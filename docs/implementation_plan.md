@@ -24,8 +24,7 @@ src/
   ├── application/      # Command handlers, Service traits
   ├── infrastructure/   # FileSystem impl, Cloud adapter
   ├── presentation/     # Window, Views, Input handling
-  ├── main.rs           # Entry point, DI container
-  └── lib.rs
+  └── main.rs           # Entry point, DI container
 ```
 
 ### Concurrency Model
@@ -36,24 +35,33 @@ src/
 
 ### 1. Project Initialization
 #### [NEW] [Cargo.toml](file:///c:/home/workspace/project/nextfiler/Cargo.toml)
-- Dependencies: `windows`, `tokio` (runtime for async), `crossbeam-channel`, `serde`, `serde_json` (config), `log`, `env_logger`.
+- Dependencies: `windows`, `tokio` (runtime for async), `crossbeam-channel`, `serde`, `toml` (config), `log`, `env_logger`.
 
 ### 2. Domain Layer
-#### [NEW] src/domain/mod.rs
+#### [NEW] src/domain.rs
 - `FileItem` struct, `FileSystem` trait 定義。
 
 ### 3. Application Layer
-#### [NEW] src/application/mod.rs
+#### [NEW] src/application.rs
 - `Navigator` (ディレクトリ履歴管理), `CommandExecutor`.
 
 ### 4. Infrastructure Layer
-#### [NEW] src/infrastructure/local_fs.rs
+#### [NEW] src/infrastructure.rs
+- モジュール宣言のみ (`pub mod local_fs;` 等)。
+#### [NEW] src/infrastructure/localfilesystem.rs
 - `FileSystem` trait のローカル実装 (Win32 `FindFirstFile` / `std::fs`).
 
 ### 5. Presentation Layer (Win32)
+#### [NEW] src/presentation.rs
+- モジュール宣言。
 #### [NEW] src/presentation/window.rs
 - `CreateWindowExW`, ウィンドウクラス登録。
 - メッセージプロシージャ (`WndProc`) の設計。
+#### [NEW] src/presentation/listview.rs
+- `ListView` コントロールのラッパー。
+- `InitCommonControlsEx` の呼び出し。
+- カラム設定 (Name, Size, Type, Modified)。
+- アイテム追加 (`LVM_INSERTITEM`, `LVM_SETITEMTEXT`)。
 
 ## Verification Plan
 
