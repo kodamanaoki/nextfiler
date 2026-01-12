@@ -7,7 +7,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_LISTVIEW_CLASSES,
-    WC_LISTVIEWW, LVS_REPORT, LVS_SHOWSELALWAYS,
+    WC_LISTVIEWW, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_EX_CHECKBOXES,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVIS_STATEIMAGEMASK,
 };
 
 pub struct ListView {
@@ -39,10 +40,17 @@ impl ListView {
             if handle.0 == 0 {
                 return Err(windows::core::Error::from_win32());
             }
+            
+            // Set extended style via message
+            SendMessageW(handle, LVM_SETEXTENDEDLISTVIEWSTYLE, WPARAM(0), LPARAM(LVS_EX_CHECKBOXES as isize));
 
             Ok(Self { handle })
         }
     }
+// ... (skip unchanged methods up to get_selected_item_index) ...
+// ... (Wait, I need to replace methods at bottom, but I also need to update imports at top. replace_file_content limits. I will do imports and new first, then methods separately)
+
+// Actually I can do imports and new first.
 
     pub fn get_handle(&self) -> HWND {
         self.handle
@@ -153,6 +161,33 @@ impl ListView {
         }
     }
 
+    pub fn get_focused_item_index(&self) -> Option<i32> {
+        unsafe {
+            let idx = SendMessageW(
+                self.handle, 
+                windows::Win32::UI::Controls::LVM_GETNEXTITEM, 
+                WPARAM(u32::MAX as usize), 
+                LPARAM(windows::Win32::UI::Controls::LVNI_FOCUSED as isize)
+            );
+            if idx.0 != -1 {
+                Some(idx.0 as i32)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn ensure_visible(&self, index: i32) {
+        unsafe {
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_ENSUREVISIBLE,
+                WPARAM(index as usize),
+                LPARAM(0) // Partial ok
+            );
+        }
+    }
+
     pub fn set_selected_item(&self, index: i32) {
         unsafe {
             let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0 | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
@@ -171,5 +206,135 @@ impl ListView {
                 LPARAM(&mut item as *mut _ as isize)
             );
         }
+    }
+
+    pub fn get_item_count(&self) -> i32 {
+        unsafe {
+            SendMessageW(self.handle, windows::Win32::UI::Controls::LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)).0 as i32
+        }
+    }
+
+    pub fn is_selected(&self, index: i32) -> bool {
+        unsafe {
+            // Get state image index
+            let state = SendMessageW(
+                self.handle, 
+                windows::Win32::UI::Controls::LVM_GETITEMSTATE, 
+                WPARAM(index as usize), 
+                LPARAM(windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0 as isize)
+            ).0 as u32;
+            
+            // Check if state image index is 2 (Checked)
+            // Mask is 0xF000, shift is 12
+            let image_index = (state & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0) >> 12;
+            image_index == 2
+        }
+    }
+
+    pub fn toggle_selection(&self, index: i32) {
+        unsafe {
+            // Get current state to determine what to set
+            let is_sel = self.is_selected(index);
+            // 1 = Unchecked, 2 = Checked
+            let new_image_index = if is_sel { 1 } else { 2 };
+            let state_val = new_image_index << 12;
+            
+            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0);
+            let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(state_val);
+
+            let mut item = windows::Win32::UI::Controls::LVITEMW {
+                stateMask: mask,
+                state: state,
+                ..Default::default()
+            };
+            
+            SendMessageW(
+                self.handle, 
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE, 
+                WPARAM(index as usize), 
+                LPARAM(&mut item as *mut _ as isize)
+            );
+        }
+    }
+
+    pub fn select_all(&self, select: bool) {
+        unsafe {
+            // 2 = Checked, 1 = Unchecked
+            let new_image_index = if select { 2 } else { 1 };
+            let state_val = new_image_index << 12;
+
+            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0);
+            let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(state_val);
+
+            let mut item = windows::Win32::UI::Controls::LVITEMW {
+                stateMask: mask,
+                state: state,
+                ..Default::default()
+            };
+            
+             SendMessageW(
+                self.handle, 
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE, 
+                WPARAM((-1i32) as usize), 
+                LPARAM(&mut item as *mut _ as isize)
+            );
+        }
+    }
+
+    pub fn set_item_focus(&self, index: i32) {
+        unsafe {
+            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(windows::Win32::UI::Controls::LVIS_FOCUSED.0);
+            let state = mask; // Set FOCUSED bit
+
+            let mut item = windows::Win32::UI::Controls::LVITEMW {
+                stateMask: mask,
+                state: state,
+                ..Default::default()
+            };
+            
+             SendMessageW(
+                self.handle, 
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE, 
+                WPARAM(index as usize), 
+                LPARAM(&mut item as *mut _ as isize)
+            );
+        }
+    }
+
+    pub fn remove_selection_and_focus(&self, index: i32) {
+        unsafe {
+            let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0 | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
+            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(mask_val);
+            let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0); // Clear bits
+
+            let mut item = windows::Win32::UI::Controls::LVITEMW {
+                stateMask: mask,
+                state: state,
+                ..Default::default()
+            };
+            
+             SendMessageW(
+                self.handle, 
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE, 
+                WPARAM(index as usize), 
+                LPARAM(&mut item as *mut _ as isize)
+            );
+             SendMessageW(
+                self.handle, 
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE, 
+                WPARAM(index as usize), 
+                LPARAM(&mut item as *mut _ as isize)
+            );
+        }
+    }
+
+    pub fn has_any_checked(&self) -> bool {
+        let count = self.get_item_count();
+        for i in 0..count {
+            if self.is_selected(i) {
+                return true;
+            }
+        }
+        false
     }
 }

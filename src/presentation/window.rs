@@ -6,12 +6,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, TranslateMessage, CW_USEDEFAULT, IDC_ARROW, MSG, WINDOW_EX_STYLE,
     WM_DESTROY, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WM_CREATE, WM_NOTIFY,
     GetClientRect, GetWindowLongPtrW, SetWindowLongPtrW, GWLP_USERDATA, CREATESTRUCTW,
+    GetDlgItem, WM_KEYDOWN,
 };
 use windows::Win32::UI::Controls::{
     NMHDR, LVN_KEYDOWN, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_RETURN, VK_BACK, SetFocus,
+    VK_RETURN, VK_BACK, VK_SPACE, VK_HOME, SetFocus, GetFocus,
 };
 use std::sync::Arc;
 use std::path::PathBuf;
@@ -138,6 +139,27 @@ impl MainWindow {
         unsafe {
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).into() {
+                
+                // Hook Space and Home keys to suppress default ListView behavior
+                if message.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
+                    let vkey = message.wParam.0 as u16;
+                    if vkey == VK_SPACE.0 || vkey == VK_HOME.0 {
+                         // Check if focus is on ListView
+                         // We hardcoded ID_LISTVIEW = 1 in wnd_proc, so we can get its HWND via GetDlgItem
+                         let list_hwnd = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 1);
+                         let focus_hwnd = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+                         
+                         if list_hwnd == focus_hwnd {
+                             // Send custom message to handle logic
+                             const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+                             windows::Win32::UI::WindowsAndMessaging::SendMessageW(self.handle, WM_APP_KEY_EVENT, message.wParam, message.lParam);
+                             
+                             // SKIP DispatchMessage to suppress default behavior (like scroll for Home)
+                             continue;
+                         }
+                    }
+                }
+
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -166,7 +188,40 @@ impl MainWindow {
 
         const ID_LISTVIEW: i32 = 1;
 
+const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+
         match message {
+            WM_APP_KEY_EVENT => unsafe {
+                let vkey = wparam.0 as u16;
+                // VK_SPACE and VK_HOME handling
+                if vkey == VK_SPACE.0 {
+                     if let Some(lv) = &(*state_ptr).list_view {
+                         if let Some(index) = lv.get_focused_item_index() {
+                             lv.toggle_selection(index);
+                             
+                             // Auto-advance to next item
+                             let next_index = index + 1;
+                             if next_index < lv.get_item_count() {
+                                 // Remove focus and selection (highlight) from current
+                                 lv.remove_selection_and_focus(index);
+                                 // Set focus and selection to next
+                                 lv.set_selected_item(next_index);
+                                 lv.ensure_visible(next_index);
+                             }
+                         }
+                     }
+                } else if vkey == VK_HOME.0 {
+                    if let Some(lv) = &(*state_ptr).list_view {
+                        let count = lv.get_item_count();
+                        if count > 0 {
+                            let any_checked = lv.has_any_checked();
+                            lv.select_all(!any_checked);
+                            // No need to ensure_visible or restore focus since we suppressed the default Scroll/Move behavior!
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
             windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
                 let listview = super::listview::ListView::new(window, ID_LISTVIEW);
                 if let Ok(lv) = listview {
@@ -212,7 +267,7 @@ impl MainWindow {
                             if (*key_info).wVKey == VK_RETURN.0 {
                                 // Enter key - Navigation or Execution
                                 if let Some(lv) = &(*state_ptr).list_view {
-                                    if let Some(index) = lv.get_selected_item_index() {
+                                    if let Some(index) = lv.get_focused_item_index() {
                                         if let Some(item) = (*state_ptr).current_items.get(index as usize) {
                                             if item.file_type.is_dir() {
                                                 if (*state_ptr).navigator.set_path(item.path.clone()).is_ok() {
@@ -233,6 +288,7 @@ impl MainWindow {
                                     let _ = (*state_ptr).refresh_list(target_name.as_deref());
                                 }
                             }
+                            // Space and Home handler removed from here
                         }
                     }
                 }
