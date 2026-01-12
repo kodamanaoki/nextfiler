@@ -7,7 +7,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_LISTVIEW_CLASSES,
-    WC_LISTVIEWW, LVS_REPORT,
+    WC_LISTVIEWW, LVS_REPORT, LVS_SHOWSELALWAYS,
 };
 
 pub struct ListView {
@@ -28,7 +28,7 @@ impl ListView {
                 WS_EX_CLIENTEDGE,
                 WC_LISTVIEWW,
                 w!(""),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(LVS_REPORT) | WS_BORDER,
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(LVS_REPORT | LVS_SHOWSELALWAYS) | WS_BORDER,
                 0, 0, 800, 600, // Initial size, will be resized by parent
                 parent,
                 HMENU(id as isize), // Use ID as hMenu for child windows
@@ -134,6 +134,42 @@ impl ListView {
                 ..Default::default()
             };
             SendMessageW(self.handle, windows::Win32::UI::Controls::LVM_SETITEMTEXTW, WPARAM(item_index as usize), LPARAM(&mut item as *mut _ as isize));
+        }
+    }
+
+    pub fn get_selected_item_index(&self) -> Option<i32> {
+        unsafe {
+            let idx = SendMessageW(
+                self.handle, 
+                windows::Win32::UI::Controls::LVM_GETNEXTITEM, 
+                WPARAM(u32::MAX as usize), // -1 to start searching from beginning
+                LPARAM(windows::Win32::UI::Controls::LVNI_SELECTED as isize)
+            );
+            if idx.0 != -1 {
+                Some(idx.0 as i32)
+            } else {
+                None
+            }
+        }
+    }
+
+    pub fn set_selected_item(&self, index: i32) {
+        unsafe {
+            let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0 | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
+            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(mask_val);
+            
+            let mut item = windows::Win32::UI::Controls::LVITEMW {
+                stateMask: mask,
+                state: mask,
+                ..Default::default()
+            };
+            
+            SendMessageW(
+                self.handle, 
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE, 
+                WPARAM(index as usize), 
+                LPARAM(&mut item as *mut _ as isize)
+            );
         }
     }
 }
