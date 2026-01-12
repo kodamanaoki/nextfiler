@@ -52,6 +52,9 @@ pub trait FileSystem: Send + Sync {
     fn parent(&self, path: &Path) -> Option<PathBuf> {
         path.parent().map(|p| p.to_path_buf())
     }
+
+    /// List available drives
+    fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>>;
 }
 
 #[cfg(test)]

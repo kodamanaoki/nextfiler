@@ -52,6 +52,10 @@ impl Navigator {
             Ok(self.list_current()?)
         }
     }
+
+    pub fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        self.file_system.list_drives()
+    }
     
     // Future: go_back, go_forward
 }

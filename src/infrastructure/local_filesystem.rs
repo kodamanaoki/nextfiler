@@ -43,4 +43,20 @@ impl FileSystem for LocalFileSystem {
     fn exists(&self, path: &Path) -> bool {
         path.exists()
     }
+
+    fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let mut drives = Vec::new();
+        unsafe {
+            let bitmask = windows::Win32::Storage::FileSystem::GetLogicalDrives();
+            if bitmask != 0 {
+                for i in 0..26 {
+                    if (bitmask >> i) & 1 == 1 {
+                        let drive_letter = (b'A' + i) as char;
+                         drives.push(format!("{}:\\", drive_letter));
+                    }
+                }
+            }
+        }
+        Ok(drives)
+    }
 }

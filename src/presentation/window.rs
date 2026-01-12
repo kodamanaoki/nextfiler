@@ -4,8 +4,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, LoadCursorW, PostQuitMessage,
     RegisterClassW, TranslateMessage, CW_USEDEFAULT, IDC_ARROW, MSG, WINDOW_EX_STYLE,
-    WM_DESTROY, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WM_CREATE, WM_NOTIFY,
+    WM_DESTROY, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WM_CREATE, WM_NOTIFY, WM_COMMAND,
     GetClientRect, GetWindowLongPtrW, SetWindowLongPtrW, GWLP_USERDATA, CREATESTRUCTW,
+    CBN_SELCHANGE,
 };
 use windows::Win32::UI::Controls::{
     NMHDR, LVN_KEYDOWN, NMLVKEYDOWN,
@@ -20,11 +21,13 @@ use crate::application::file_service::{FileService, WM_APP_FILE_OP_COMPLETE};
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::presentation::listview::ListView;
 use crate::presentation::address_bar::AddressBar;
+use crate::presentation::drive_bar::DriveBar;
 
 struct WindowState {
     navigator: Navigator,
     list_view: Option<ListView>,
     address_bar: Option<AddressBar>,
+    drive_bar: Option<DriveBar>,
     file_service: Option<FileService>,
     current_items: Vec<crate::domain::FileItem>,
 }
@@ -40,6 +43,7 @@ impl WindowState {
             navigator,
             list_view: None,
             address_bar: None,
+            drive_bar: None,
             file_service: None,
             current_items: Vec::new(),
         }
@@ -178,6 +182,7 @@ impl MainWindow {
                          // Check focus
                          let list_hwnd = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 1);
                          let address_bar_hwnd = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 2);
+                         // ID 3 is DriveBar
                          let focus_hwnd = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
                          
                          let is_list_focus = list_hwnd == focus_hwnd;
@@ -197,11 +202,6 @@ impl MainWindow {
                                  windows::Win32::UI::WindowsAndMessaging::SendMessageW(self.handle, WM_APP_KEY_EVENT, message.wParam, message.lParam);
                                  continue;
                              }
-                             // Note: ListView Enter is usually handled via LVN_KEYDOWN in WM_NOTIFY, 
-                             // but we could also handle it here if we moved it to WM_APP_KEY_EVENT entirely.
-                             // Currently ListView Enter is in WM_NOTIFY. Let's keep it there unless we want to unify.
-                             // Actually, if we want to unify, we can.
-                             // But my plan was only adding AddressBar logic.
                          }
                     }
                 }
@@ -234,8 +234,10 @@ impl MainWindow {
 
         const ID_LISTVIEW: i32 = 1;
         const ID_ADDRESSBAR: i32 = 2;
+        const ID_DRIVEBAR: i32 = 3;
 
         const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+        const WM_APP_FOCUS_LISTVIEW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 
         match message {
             WM_APP_FILE_OP_COMPLETE => unsafe {
@@ -248,6 +250,44 @@ impl MainWindow {
                     if let Some(lv) = &(*state_ptr).list_view {
                         SetFocus(lv.get_handle());
                     }
+                }
+                LRESULT(0)
+            }
+            WM_APP_FOCUS_LISTVIEW => unsafe {
+                 if !state_ptr.is_null() {
+                     if let Some(lv) = &(*state_ptr).list_view {
+                         SetFocus(lv.get_handle());
+                     }
+                 }
+                 LRESULT(0)
+            }
+            WM_COMMAND => unsafe {
+                let id = (wparam.0 as u32) & 0xFFFF;
+                let code = ((wparam.0 >> 16) as u32) & 0xFFFF;
+                
+                if id == ID_DRIVEBAR as u32 {
+                     if code == CBN_SELCHANGE {
+                         if !state_ptr.is_null() {
+                             if let Some(db) = &(*state_ptr).drive_bar {
+                                 if let Some(drive_str) = db.get_selected_drive() {
+                                     // Navigate to selected drive
+                                     let path = PathBuf::from(&drive_str);
+                                     if (*state_ptr).navigator.set_path(path).is_ok() {
+                                         // Pass Some("") to force reset selection to index 0
+                                         let _ = (*state_ptr).refresh_list(Some(""));
+                                         
+                                         // Post message to set focus later, to avoid combos stealing it back
+                                         windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                             window, 
+                                             WM_APP_FOCUS_LISTVIEW, 
+                                             WPARAM(0), 
+                                             LPARAM(0)
+                                         );
+                                     }
+                                 }
+                             }
+                         }
+                     }
                 }
                 LRESULT(0)
             }
@@ -309,6 +349,7 @@ impl MainWindow {
             windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
                 let listview = super::listview::ListView::new(window, ID_LISTVIEW);
                 let address_bar = super::address_bar::AddressBar::new(window, ID_ADDRESSBAR);
+                let drive_bar = super::drive_bar::DriveBar::new(window, ID_DRIVEBAR);
                 let file_service = FileService::new(window);
 
                 unsafe {
@@ -319,6 +360,23 @@ impl MainWindow {
                          }
                          if let Ok(ab) = address_bar {
                              (*state_ptr).address_bar = Some(ab);
+                         }
+                         if let Ok(db) = drive_bar {
+                             // Populate drives directly
+                             if let Ok(drives) = (*state_ptr).navigator.list_drives() {
+                                 for d in drives {
+                                     db.add_drive(&d);
+                                 }
+                             }
+                             // Initial selection based on current path (C:\)
+                             // Assuming C:\ is present and first or we select default?
+                             // We don't have set_selection_by_text in DriveBar yet, but it defaults to index 0?
+                             // Let's rely on user for now or impl later.
+                             // Actually, let's select index 0 by default so it's not empty.
+                             // Send CB_SETCURSEL 0
+                              windows::Win32::UI::WindowsAndMessaging::SendMessageW(db.get_handle(), windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL, WPARAM(0), LPARAM(0));
+                             
+                             (*state_ptr).drive_bar = Some(db);
                          }
                          (*state_ptr).file_service = Some(file_service);
                          
@@ -340,15 +398,20 @@ impl MainWindow {
                 
                 let width = rect.right - rect.left;
                 let height = rect.bottom - rect.top;
-                let address_bar_height = 25;
+                let top_bar_height = 25;
+                
+                let drive_bar_width = 60;
                 
                 unsafe {
                     if !state_ptr.is_null() {
+                        if let Some(db) = &(*state_ptr).drive_bar {
+                             db.resize(0, 0, drive_bar_width, top_bar_height * 8); // Height includes dropdown
+                        }
                         if let Some(ab) = &(*state_ptr).address_bar {
-                            ab.resize(0, 0, width, address_bar_height);
+                            ab.resize(drive_bar_width, 0, width - drive_bar_width, top_bar_height);
                         }
                         if let Some(lv) = &(*state_ptr).list_view {
-                            lv.resize(0, address_bar_height, width, height - address_bar_height);
+                            lv.resize(0, top_bar_height, width, height - top_bar_height);
                         }
                     }
                 }
