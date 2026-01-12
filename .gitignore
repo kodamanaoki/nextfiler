@@ -5,7 +5,5 @@
 .idea/
 *.swp
 Thumbs.db
-build.bat
-build.log
-check.bat
+*.bat
 *.log
