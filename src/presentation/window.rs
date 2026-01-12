@@ -16,9 +16,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use std::sync::Arc;
 use std::path::PathBuf;
 use crate::application::navigator::Navigator;
-use crate::infrastructure::localfilesystem::LocalFileSystem;
+use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::presentation::listview::ListView;
-use crate::presentation::addressbar::AddressBar;
+use crate::presentation::address_bar::AddressBar;
 
 struct WindowState {
     navigator: Navigator,
@@ -267,7 +267,7 @@ impl MainWindow {
             }
             windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
                 let listview = super::listview::ListView::new(window, ID_LISTVIEW);
-                let address_bar = super::addressbar::AddressBar::new(window, ID_ADDRESSBAR);
+                let address_bar = super::address_bar::AddressBar::new(window, ID_ADDRESSBAR);
                 
                 unsafe {
                     if !state_ptr.is_null() {
