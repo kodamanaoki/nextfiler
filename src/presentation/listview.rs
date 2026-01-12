@@ -116,6 +116,12 @@ impl ListView {
         }
     }
 
+    pub fn delete_all_items(&self) {
+        unsafe {
+            SendMessageW(self.handle, windows::Win32::UI::Controls::LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
+        }
+    }
+
     fn set_subitem(&self, item_index: i32, subitem_index: i32, text: &str) {
         unsafe {
             let mut text_vec: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();

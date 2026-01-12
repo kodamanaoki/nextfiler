@@ -1,11 +1,67 @@
 use windows::core::{PCWSTR, w};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM, RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, LoadCursorW, PostQuitMessage,
     RegisterClassW, TranslateMessage, CW_USEDEFAULT, IDC_ARROW, MSG, WINDOW_EX_STYLE,
-    WM_DESTROY, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_DESTROY, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WM_CREATE,
+    GetClientRect, GetWindowLongPtrW, SetWindowLongPtrW, GWLP_USERDATA, CREATESTRUCTW,
 };
+use std::sync::Arc;
+use std::path::PathBuf;
+use crate::application::navigator::Navigator;
+use crate::infrastructure::localfilesystem::LocalFileSystem;
+use crate::presentation::listview::ListView;
+
+struct WindowState {
+    navigator: Navigator,
+    list_view: Option<ListView>,
+}
+
+impl WindowState {
+    fn new() -> Self {
+        let fs = Arc::new(LocalFileSystem);
+        // Start at C:\ by default for now
+        let start_path = PathBuf::from("C:\\");
+        let navigator = Navigator::new(fs, start_path);
+        
+        Self {
+            navigator,
+            list_view: None,
+        }
+    }
+
+    fn refresh_list(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        if let Some(lv) = &self.list_view {
+            // Clear existing items
+            lv.delete_all_items();
+            
+            // Note: list_current() returns items from the current path
+            let items = self.navigator.list_current()?;
+            
+             for (i, item) in items.iter().enumerate() {
+                let size_str = if item.file_type.is_dir() { 
+                    "<DIR>".to_string() 
+                } else { 
+                    format!("{} B", item.size) 
+                };
+                
+                let type_str = match item.file_type {
+                    crate::domain::FileType::Directory => "Directory",
+                    crate::domain::FileType::File => "File",
+                    crate::domain::FileType::Symlink => "Symlink",
+                    crate::domain::FileType::Unknown => "Unknown",
+                };
+                
+                // Simple date formatting if available, else empty
+                let date_str = "----"; 
+
+                lv.add_item(i as i32, &item.name, &size_str, type_str, date_str);
+            }
+        }
+        Ok(())
+    }
+}
 
 pub struct MainWindow {
     handle: HWND,
@@ -27,6 +83,9 @@ impl MainWindow {
 
             RegisterClassW(&wc);
 
+            // Create initial state
+            let state = Box::new(WindowState::new());
+
             // Convert Rust string to UTF-16 null-terminated vector for Windows API
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
             let title_pcwstr = PCWSTR(title_wide.as_ptr());
@@ -43,7 +102,7 @@ impl MainWindow {
                 None,
                 None,
                 instance,
-                None,
+                Some(Box::into_raw(state) as *mut _), // Pass state as lpParam
             );
 
             if handle.0 == 0 {
@@ -71,6 +130,19 @@ impl MainWindow {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if message == WM_CREATE {
+            let create_struct: *mut CREATESTRUCTW = lparam.0 as *mut _;
+            unsafe {
+                if !create_struct.is_null() {
+                    let state_ptr = (*create_struct).lpCreateParams as *mut WindowState;
+                    SetWindowLongPtrW(window, GWLP_USERDATA, state_ptr as isize);
+                }
+            }
+        }
+
+        let state_ptr = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *mut WindowState };
+        // We will interact with state_ptr inside the match block carefully or wrap specific accesses
+
         const ID_LISTVIEW: i32 = 1;
 
         match message {
@@ -78,39 +150,38 @@ impl MainWindow {
                 let listview = super::listview::ListView::new(window, ID_LISTVIEW);
                 if let Ok(lv) = listview {
                     lv.set_columns();
-                    lv.add_item(0, "Note.txt", "12 KB", "Text File", "2026-01-11 12:00");
-                    lv.add_item(1, "Image.png", "2 MB", "PNG Image", "2026-01-10 09:30");
-                    lv.add_item(2, "Budget.xlsx", "45 KB", "Spreadsheet", "2026-01-05 16:45");
+                    unsafe {
+                        if !state_ptr.is_null() && !(*state_ptr).list_view.is_some() {
+                             (*state_ptr).list_view = Some(lv);
+                             let _ = (*state_ptr).refresh_list();
+                        }
+                    }
                 }
                 LRESULT(0)
             }
             windows::Win32::UI::WindowsAndMessaging::WM_SIZE => {
-                let mut rect = windows::Win32::Foundation::RECT::default();
+                let mut rect = RECT::default();
                 unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
+                    let _ = GetClientRect(window, &mut rect);
                 }
                 
                 let width = rect.right - rect.left;
                 let height = rect.bottom - rect.top;
                 
-                use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
                 unsafe {
-                    let listview_handle = GetDlgItem(window, ID_LISTVIEW);
-                    if listview_handle.0 != 0 {
-                        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOZORDER};
-                        let _ = SetWindowPos(
-                            listview_handle,
-                            HWND(0),
-                            0, 0,
-                            width, height,
-                            SWP_NOZORDER
-                        );
+                    if !state_ptr.is_null() {
+                        if let Some(lv) = &(*state_ptr).list_view {
+                            lv.resize(width, height);
+                        }
                     }
                 }
                 LRESULT(0)
             }
             WM_DESTROY => {
-                unsafe { PostQuitMessage(0) };
+                unsafe {
+                     let _ = Box::from_raw(state_ptr); // Drop state
+                     PostQuitMessage(0);
+                }
                 LRESULT(0)
             }
             _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },

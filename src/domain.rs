@@ -9,6 +9,12 @@ pub enum FileType {
     Unknown,
 }
 
+impl FileType {
+    pub fn is_dir(&self) -> bool {
+        matches!(self, FileType::Directory)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FileItem {
     pub name: String,
