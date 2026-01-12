@@ -11,11 +11,12 @@ use windows::Win32::UI::Controls::{
     NMHDR, LVN_KEYDOWN, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_RETURN, VK_BACK, VK_SPACE, VK_HOME, SetFocus, GetFocus,
+    VK_RETURN, VK_BACK, VK_SPACE, VK_HOME, VK_DELETE, SetFocus, GetFocus,
 };
 use std::sync::Arc;
 use std::path::PathBuf;
 use crate::application::navigator::Navigator;
+use crate::application::file_service::{FileService, WM_APP_FILE_OP_COMPLETE};
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::presentation::listview::ListView;
 use crate::presentation::address_bar::AddressBar;
@@ -24,6 +25,7 @@ struct WindowState {
     navigator: Navigator,
     list_view: Option<ListView>,
     address_bar: Option<AddressBar>,
+    file_service: Option<FileService>,
     current_items: Vec<crate::domain::FileItem>,
 }
 
@@ -38,12 +40,20 @@ impl WindowState {
             navigator,
             list_view: None,
             address_bar: None,
+            file_service: None,
             current_items: Vec::new(),
         }
     }
 
     fn refresh_list(&mut self, target_name: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(lv) = &self.list_view {
+            // Save selection if no target_name
+            let selected_index = if target_name.is_none() {
+                lv.get_selected_item_index()
+            } else {
+                None
+            };
+
             // Clear existing items
             lv.delete_all_items();
             
@@ -86,7 +96,16 @@ impl WindowState {
             
             // Set selection
             if !self.current_items.is_empty() {
-                lv.set_selected_item(index_to_select);
+                // Restore selection if index is valid, else use determined index
+                if let Some(old_idx) = selected_index {
+                    if (old_idx as usize) < self.current_items.len() {
+                         lv.set_selected_item(old_idx);
+                    } else {
+                         lv.set_selected_item(index_to_select);
+                    }
+                } else {
+                    lv.set_selected_item(index_to_select);
+                }
             }
         }
         Ok(())
@@ -215,6 +234,12 @@ impl MainWindow {
         const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
         match message {
+            WM_APP_FILE_OP_COMPLETE => unsafe {
+                if !state_ptr.is_null() {
+                    let _ = (*state_ptr).refresh_list(None);
+                }
+                LRESULT(0)
+            }
             WM_APP_KEY_EVENT => unsafe {
                 let vkey = wparam.0 as u16;
                 
@@ -268,7 +293,8 @@ impl MainWindow {
             windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
                 let listview = super::listview::ListView::new(window, ID_LISTVIEW);
                 let address_bar = super::address_bar::AddressBar::new(window, ID_ADDRESSBAR);
-                
+                let file_service = FileService::new(window);
+
                 unsafe {
                     if !state_ptr.is_null() {
                          if let Ok(lv) = listview {
@@ -278,6 +304,7 @@ impl MainWindow {
                          if let Ok(ab) = address_bar {
                              (*state_ptr).address_bar = Some(ab);
                          }
+                         (*state_ptr).file_service = Some(file_service);
                          
                          let _ = (*state_ptr).refresh_list(None);
                          
@@ -340,6 +367,38 @@ impl MainWindow {
                                 if (*state_ptr).navigator.go_up().is_ok() {
                                     let target_name = current_path.file_name().map(|n| n.to_string_lossy().to_string());
                                     let _ = (*state_ptr).refresh_list(target_name.as_deref());
+                                }
+                            } else if (*key_info).wVKey == VK_DELETE.0 {
+                                // Delete key
+                                if let Some(lv) = &(*state_ptr).list_view {
+                                     // Check checked items first
+                                    let mut paths_to_delete = Vec::new();
+                                    
+                                    // 1. Check checkboxes
+                                    let count = lv.get_item_count();
+                                    for i in 0..count {
+                                        if lv.is_selected(i) {
+                                            if let Some(item) = (*state_ptr).current_items.get(i as usize) {
+                                                paths_to_delete.push(item.path.clone());
+                                            }
+                                        }
+                                    }
+
+                                    // 2. If no checkboxes checked, check focused item
+                                    if paths_to_delete.is_empty() {
+                                         if let Some(index) = lv.get_focused_item_index() {
+                                             if let Some(item) = (*state_ptr).current_items.get(index as usize) {
+                                                 paths_to_delete.push(item.path.clone());
+                                             }
+                                         }
+                                    }
+                                    
+                                    // Request delete
+                                    if let Some(fs) = &(*state_ptr).file_service {
+                                        for path in paths_to_delete {
+                                            fs.request_delete(path);
+                                        }
+                                    }
                                 }
                             }
                             // Space and Home handler removed from here
