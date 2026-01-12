@@ -6,7 +6,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, TranslateMessage, CW_USEDEFAULT, IDC_ARROW, MSG, WINDOW_EX_STYLE,
     WM_DESTROY, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WM_CREATE, WM_NOTIFY,
     GetClientRect, GetWindowLongPtrW, SetWindowLongPtrW, GWLP_USERDATA, CREATESTRUCTW,
-    GetDlgItem, WM_KEYDOWN,
 };
 use windows::Win32::UI::Controls::{
     NMHDR, LVN_KEYDOWN, NMLVKEYDOWN,
@@ -19,10 +18,12 @@ use std::path::PathBuf;
 use crate::application::navigator::Navigator;
 use crate::infrastructure::localfilesystem::LocalFileSystem;
 use crate::presentation::listview::ListView;
+use crate::presentation::addressbar::AddressBar;
 
 struct WindowState {
     navigator: Navigator,
     list_view: Option<ListView>,
+    address_bar: Option<AddressBar>,
     current_items: Vec<crate::domain::FileItem>,
 }
 
@@ -36,6 +37,7 @@ impl WindowState {
         Self {
             navigator,
             list_view: None,
+            address_bar: None,
             current_items: Vec::new(),
         }
     }
@@ -47,6 +49,12 @@ impl WindowState {
             
             // Note: list_current() returns items from the current path
             self.current_items = self.navigator.list_current()?;
+
+            // Update Address Bar
+            if let Some(ab) = &self.address_bar {
+                let path = self.navigator.get_current_path();
+                ab.set_path(&path.to_string_lossy());
+            }
             
             let mut index_to_select = 0; // Default to first item
 
@@ -143,19 +151,34 @@ impl MainWindow {
                 // Hook Space and Home keys to suppress default ListView behavior
                 if message.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
                     let vkey = message.wParam.0 as u16;
-                    if vkey == VK_SPACE.0 || vkey == VK_HOME.0 {
-                         // Check if focus is on ListView
-                         // We hardcoded ID_LISTVIEW = 1 in wnd_proc, so we can get its HWND via GetDlgItem
+                    if vkey == VK_SPACE.0 || vkey == VK_HOME.0 || vkey == VK_RETURN.0 {
+                         // Check focus
                          let list_hwnd = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 1);
+                         let address_bar_hwnd = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 2);
                          let focus_hwnd = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
                          
-                         if list_hwnd == focus_hwnd {
-                             // Send custom message to handle logic
+                         let is_list_focus = list_hwnd == focus_hwnd;
+                         let is_ab_focus = address_bar_hwnd == focus_hwnd;
+
+                         if (vkey == VK_SPACE.0 || vkey == VK_HOME.0) && is_list_focus {
                              const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
                              windows::Win32::UI::WindowsAndMessaging::SendMessageW(self.handle, WM_APP_KEY_EVENT, message.wParam, message.lParam);
-                             
-                             // SKIP DispatchMessage to suppress default behavior (like scroll for Home)
                              continue;
+                         }
+                         
+                         // Enter key logic
+                         if vkey == VK_RETURN.0 {
+                             if is_ab_focus {
+                                 // AddressBar Enter: Send custom message and prevent beep/newline
+                                 const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+                                 windows::Win32::UI::WindowsAndMessaging::SendMessageW(self.handle, WM_APP_KEY_EVENT, message.wParam, message.lParam);
+                                 continue;
+                             }
+                             // Note: ListView Enter is usually handled via LVN_KEYDOWN in WM_NOTIFY, 
+                             // but we could also handle it here if we moved it to WM_APP_KEY_EVENT entirely.
+                             // Currently ListView Enter is in WM_NOTIFY. Let's keep it there unless we want to unify.
+                             // Actually, if we want to unify, we can.
+                             // But my plan was only adding AddressBar logic.
                          }
                     }
                 }
@@ -187,14 +210,35 @@ impl MainWindow {
         // We will interact with state_ptr inside the match block carefully or wrap specific accesses
 
         const ID_LISTVIEW: i32 = 1;
+        const ID_ADDRESSBAR: i32 = 2;
 
-const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+        const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
         match message {
             WM_APP_KEY_EVENT => unsafe {
                 let vkey = wparam.0 as u16;
-                // VK_SPACE and VK_HOME handling
-                if vkey == VK_SPACE.0 {
+                
+                // VK_RETURN for AddressBar
+                if vkey == VK_RETURN.0 {
+                     if let Some(ab) = &(*state_ptr).address_bar {
+                         // Check if focus is on AddressBar
+                         let ab_hwnd = ab.get_handle();
+                         let focus_hwnd = GetFocus();
+                         if ab_hwnd == focus_hwnd {
+                             // Handle navigation
+                             let path_str = ab.get_path();
+                             let path = PathBuf::from(&path_str);
+                             if (*state_ptr).navigator.set_path(path).is_ok() {
+                                 let _ = (*state_ptr).refresh_list(None);
+                                 // Set focus back to ListView? Maybe yes for UX.
+                                  if let Some(lv) = &(*state_ptr).list_view {
+                                     SetFocus(lv.get_handle());
+                                 }
+                             }
+                             return LRESULT(0);
+                         }
+                     }
+                } else if vkey == VK_SPACE.0 {
                      if let Some(lv) = &(*state_ptr).list_view {
                          if let Some(index) = lv.get_focused_item_index() {
                              lv.toggle_selection(index);
@@ -216,7 +260,6 @@ const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 
                         if count > 0 {
                             let any_checked = lv.has_any_checked();
                             lv.select_all(!any_checked);
-                            // No need to ensure_visible or restore focus since we suppressed the default Scroll/Move behavior!
                         }
                     }
                 }
@@ -224,17 +267,24 @@ const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 
             }
             windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
                 let listview = super::listview::ListView::new(window, ID_LISTVIEW);
-                if let Ok(lv) = listview {
-                    lv.set_columns();
-                    unsafe {
-                        if !state_ptr.is_null() && !(*state_ptr).list_view.is_some() {
+                let address_bar = super::addressbar::AddressBar::new(window, ID_ADDRESSBAR);
+                
+                unsafe {
+                    if !state_ptr.is_null() {
+                         if let Ok(lv) = listview {
+                             lv.set_columns();
                              (*state_ptr).list_view = Some(lv);
-                             let _ = (*state_ptr).refresh_list(None);
-                             // Set focus to ListView
-                             if let Some(lv_ref) = &(*state_ptr).list_view {
-                                 SetFocus(lv_ref.get_handle());
-                             }
-                        }
+                         }
+                         if let Ok(ab) = address_bar {
+                             (*state_ptr).address_bar = Some(ab);
+                         }
+                         
+                         let _ = (*state_ptr).refresh_list(None);
+                         
+                         // Set focus to ListView by default
+                         if let Some(lv_ref) = &(*state_ptr).list_view {
+                             SetFocus(lv_ref.get_handle());
+                         }
                     }
                 }
                 LRESULT(0)
@@ -247,11 +297,15 @@ const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 
                 
                 let width = rect.right - rect.left;
                 let height = rect.bottom - rect.top;
+                let address_bar_height = 25;
                 
                 unsafe {
                     if !state_ptr.is_null() {
+                        if let Some(ab) = &(*state_ptr).address_bar {
+                            ab.resize(0, 0, width, address_bar_height);
+                        }
                         if let Some(lv) = &(*state_ptr).list_view {
-                            lv.resize(width, height);
+                            lv.resize(0, address_bar_height, width, height - address_bar_height);
                         }
                     }
                 }

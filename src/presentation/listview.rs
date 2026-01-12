@@ -8,7 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_LISTVIEW_CLASSES,
     WC_LISTVIEWW, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_EX_CHECKBOXES,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVIS_STATEIMAGEMASK,
+    LVM_SETEXTENDEDLISTVIEWSTYLE,
 };
 
 pub struct ListView {
@@ -25,11 +25,12 @@ impl ListView {
             };
             InitCommonControlsEx(&icce);
 
-            let handle = CreateWindowExW(
-                WS_EX_CLIENTEDGE,
-                WC_LISTVIEWW,
-                w!(""),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(LVS_REPORT | LVS_SHOWSELALWAYS) | WS_BORDER,
+                let style_val = WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS;
+                let handle = CreateWindowExW(
+                    WS_EX_CLIENTEDGE,
+                    WC_LISTVIEWW,
+                    w!(""),
+                    WINDOW_STYLE(style_val),
                 0, 0, 800, 600, // Initial size, will be resized by parent
                 parent,
                 HMENU(id as isize), // Use ID as hMenu for child windows
@@ -56,14 +57,23 @@ impl ListView {
         self.handle
     }
 
-    pub fn resize(&self, width: i32, height: i32) {
+    pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
              windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                 self.handle,
                 HWND(0),
-                0, 0,
+                x, y,
                 width, height,
                 windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+            );
+             // Note: SWP_NOMOVE ignores x and y, so we must remove it if we want to move!
+             // Correcting flags: if we want to move, don't pass SWP_NOMOVE.
+             windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+                self.handle,
+                HWND(0),
+                x, y,
+                width, height,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
             );
         }
     }
