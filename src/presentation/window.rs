@@ -100,11 +100,14 @@ impl WindowState {
                 if let Some(old_idx) = selected_index {
                     if (old_idx as usize) < self.current_items.len() {
                          lv.set_selected_item(old_idx);
+                         lv.ensure_visible(old_idx);
                     } else {
                          lv.set_selected_item(index_to_select);
+                         lv.ensure_visible(index_to_select);
                     }
                 } else {
                     lv.set_selected_item(index_to_select);
+                    lv.ensure_visible(index_to_select);
                 }
             }
         }
@@ -170,7 +173,8 @@ impl MainWindow {
                 // Hook Space and Home keys to suppress default ListView behavior
                 if message.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
                     let vkey = message.wParam.0 as u16;
-                    if vkey == VK_SPACE.0 || vkey == VK_HOME.0 || vkey == VK_RETURN.0 {
+                    // 0x4B is 'K'
+                    if vkey == VK_SPACE.0 || vkey == VK_HOME.0 || vkey == VK_RETURN.0 || vkey == 0x4B {
                          // Check focus
                          let list_hwnd = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 1);
                          let address_bar_hwnd = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 2);
@@ -179,7 +183,7 @@ impl MainWindow {
                          let is_list_focus = list_hwnd == focus_hwnd;
                          let is_ab_focus = address_bar_hwnd == focus_hwnd;
 
-                         if (vkey == VK_SPACE.0 || vkey == VK_HOME.0) && is_list_focus {
+                         if (vkey == VK_SPACE.0 || vkey == VK_HOME.0 || vkey == 0x4B) && is_list_focus {
                              const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
                              windows::Win32::UI::WindowsAndMessaging::SendMessageW(self.handle, WM_APP_KEY_EVENT, message.wParam, message.lParam);
                              continue;
@@ -236,7 +240,14 @@ impl MainWindow {
         match message {
             WM_APP_FILE_OP_COMPLETE => unsafe {
                 if !state_ptr.is_null() {
-                    let _ = (*state_ptr).refresh_list(None);
+                    let op_type = wparam.0;
+                    // op_type: 0 = Delete, 1 = Create
+                    let target = if op_type == 1 { Some("New Folder") } else { None };
+                    let _ = (*state_ptr).refresh_list(target);
+                    
+                    if let Some(lv) = &(*state_ptr).list_view {
+                        SetFocus(lv.get_handle());
+                    }
                 }
                 LRESULT(0)
             }
@@ -286,6 +297,11 @@ impl MainWindow {
                             let any_checked = lv.has_any_checked();
                             lv.select_all(!any_checked);
                         }
+                    }
+                } else if vkey == 0x4B { // 'K' key
+                    if let Some(fs) = &(*state_ptr).file_service {
+                        let current_path = (*state_ptr).navigator.get_current_path();
+                        fs.request_create_dir(current_path.clone());
                     }
                 }
                 LRESULT(0)
@@ -401,7 +417,7 @@ impl MainWindow {
                                     }
                                 }
                             }
-                            // Space and Home handler removed from here
+                            // K key and Space/Home moved to message loop/WM_APP_KEY_EVENT
                         }
                     }
                 }
