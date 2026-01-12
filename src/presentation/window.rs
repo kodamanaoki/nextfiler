@@ -1,5 +1,5 @@
 use windows::core::{PCWSTR, w};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, LoadCursorW, PostQuitMessage,
@@ -71,7 +71,44 @@ impl MainWindow {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        const ID_LISTVIEW: i32 = 1;
+
         match message {
+            windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
+                let listview = super::listview::ListView::new(window, ID_LISTVIEW);
+                if let Ok(lv) = listview {
+                    lv.set_columns();
+                    lv.add_item(0, "Note.txt", "12 KB", "Text File", "2026-01-11 12:00");
+                    lv.add_item(1, "Image.png", "2 MB", "PNG Image", "2026-01-10 09:30");
+                    lv.add_item(2, "Budget.xlsx", "45 KB", "Spreadsheet", "2026-01-05 16:45");
+                }
+                LRESULT(0)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_SIZE => {
+                let mut rect = windows::Win32::Foundation::RECT::default();
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
+                }
+                
+                let width = rect.right - rect.left;
+                let height = rect.bottom - rect.top;
+                
+                use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
+                unsafe {
+                    let listview_handle = GetDlgItem(window, ID_LISTVIEW);
+                    if listview_handle.0 != 0 {
+                        use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOZORDER};
+                        let _ = SetWindowPos(
+                            listview_handle,
+                            HWND(0),
+                            0, 0,
+                            width, height,
+                            SWP_NOZORDER
+                        );
+                    }
+                }
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
