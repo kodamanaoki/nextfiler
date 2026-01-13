@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::path::PathBuf;
 use crate::application::navigator::Navigator;
 use crate::application::file_service::{FileService, WM_APP_FILE_OP_COMPLETE};
+use crate::application::history_manager::HistoryManager;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::presentation::listview::ListView;
 use crate::presentation::address_bar::AddressBar;
@@ -29,6 +30,7 @@ struct WindowState {
     address_bar: Option<AddressBar>,
     drive_bar: Option<DriveBar>,
     file_service: Option<FileService>,
+    history_manager: Arc<HistoryManager>,
     current_items: Vec<crate::domain::FileItem>,
 }
 
@@ -38,6 +40,11 @@ impl WindowState {
         // Start at C:\ by default for now
         let start_path = PathBuf::from("C:\\");
         let navigator = Navigator::new(fs, start_path);
+        let history_manager = Arc::new(HistoryManager::new());
+        
+        // Pre-populate some registered folders for testing
+        history_manager.add_registered("C:\\".to_string());
+        history_manager.add_registered("D:\\".to_string());
         
         Self {
             navigator,
@@ -45,6 +52,7 @@ impl WindowState {
             address_bar: None,
             drive_bar: None,
             file_service: None,
+            history_manager,
             current_items: Vec::new(),
         }
     }
@@ -177,8 +185,8 @@ impl MainWindow {
                 // Hook Space and Home keys to suppress default ListView behavior
                 if message.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
                     let vkey = message.wParam.0 as u16;
-                    // 0x4B is 'K'
-                    if vkey == VK_SPACE.0 || vkey == VK_HOME.0 || vkey == VK_RETURN.0 || vkey == 0x4B {
+                    // 0x4B is 'K', 0x43 is 'C', 0x4D is 'M'
+                    if vkey == VK_SPACE.0 || vkey == VK_HOME.0 || vkey == VK_RETURN.0 || vkey == 0x4B || vkey == 0x43 || vkey == 0x4D {
                          // Check focus
                          let list_hwnd = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 1);
                          let address_bar_hwnd = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 2);
@@ -188,7 +196,7 @@ impl MainWindow {
                          let is_list_focus = list_hwnd == focus_hwnd;
                          let is_ab_focus = address_bar_hwnd == focus_hwnd;
 
-                         if (vkey == VK_SPACE.0 || vkey == VK_HOME.0 || vkey == 0x4B) && is_list_focus {
+                         if (vkey == VK_SPACE.0 || vkey == VK_HOME.0 || vkey == 0x4B || vkey == 0x43 || vkey == 0x4D) && is_list_focus {
                              const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
                              windows::Win32::UI::WindowsAndMessaging::SendMessageW(self.handle, WM_APP_KEY_EVENT, message.wParam, message.lParam);
                              continue;
@@ -237,7 +245,6 @@ impl MainWindow {
         const ID_DRIVEBAR: i32 = 3;
 
         const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
-        const WM_APP_FOCUS_LISTVIEW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 
         match message {
             WM_APP_FILE_OP_COMPLETE => unsafe {
@@ -252,14 +259,6 @@ impl MainWindow {
                     }
                 }
                 LRESULT(0)
-            }
-            WM_APP_FOCUS_LISTVIEW => unsafe {
-                 if !state_ptr.is_null() {
-                     if let Some(lv) = &(*state_ptr).list_view {
-                         SetFocus(lv.get_handle());
-                     }
-                 }
-                 LRESULT(0)
             }
             WM_COMMAND => unsafe {
                 let id = (wparam.0 as u32) & 0xFFFF;
@@ -276,13 +275,6 @@ impl MainWindow {
                                          // Pass Some("") to force reset selection to index 0
                                          let _ = (*state_ptr).refresh_list(Some(""));
                                          
-                                         // Post message to set focus later, to avoid combos stealing it back
-                                         windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                             window, 
-                                             WM_APP_FOCUS_LISTVIEW, 
-                                             WPARAM(0), 
-                                             LPARAM(0)
-                                         );
                                      }
                                  }
                              }
@@ -343,8 +335,60 @@ impl MainWindow {
                         let current_path = (*state_ptr).navigator.get_current_path();
                         fs.request_create_dir(current_path.clone());
                     }
+                } else if vkey == 0x43 || vkey == 0x4D { // 'C' (Copy) or 'M' (Move)
+                    if let Some(lv) = &(*state_ptr).list_view {
+                        // Gather selected paths
+                        let mut paths = Vec::new();
+                        let count = lv.get_item_count();
+                        for i in 0..count {
+                            if lv.is_selected(i) {
+                                if let Some(item) = (*state_ptr).current_items.get(i as usize) {
+                                    paths.push(item.path.clone());
+                                }
+                            }
+                        }
+                        if paths.is_empty() {
+                            if let Some(index) = lv.get_focused_item_index() {
+                                if let Some(item) = (*state_ptr).current_items.get(index as usize) {
+                                    paths.push(item.path.clone());
+                                }
+                            }
+                        }
+
+                        if !paths.is_empty() {
+                            let title = if vkey == 0x43 { "Copy to..." } else { "Move to..." };
+                            // Default path is current path
+                             let current_path_str = (*state_ptr).navigator.get_current_path().to_string_lossy().to_string();
+                             
+                             let dialog = crate::presentation::file_operation_dialog::FileOperationDialog::new(window, (*state_ptr).history_manager.clone());
+                             if let Some(dest_str) = dialog.show(title, &current_path_str) {
+                                 // Add to history
+                                 (*state_ptr).history_manager.add_history(dest_str.clone());
+                                 
+                                 let dest_path = PathBuf::from(dest_str);
+                                 if let Some(fs) = &(*state_ptr).file_service {
+                                     for src in paths {
+                                         if vkey == 0x43 {
+                                             fs.request_copy(src, dest_path.clone());
+                                         } else {
+                                             fs.request_move(src, dest_path.clone());
+                                         }
+                                     }
+                                 }
+                             }
+                        }
+                    }
                 }
                 LRESULT(0)
+            }
+            windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS => {
+                // Forward focus to ListView if it exists
+                 unsafe {
+                     if let Some(lv) = &(*state_ptr).list_view {
+                         windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(lv.get_handle());
+                     }
+                 }
+                 LRESULT(0)
             }
             windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
                 let listview = super::listview::ListView::new(window, ID_LISTVIEW);

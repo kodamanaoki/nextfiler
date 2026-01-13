@@ -21,6 +21,7 @@ pub struct FileItem {
     pub path: PathBuf,
     pub file_type: FileType,
     pub size: u64,
+    #[allow(dead_code)]
     pub last_modified: Option<SystemTime>,
 }
 
@@ -35,6 +36,7 @@ impl FileItem {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_dir(&self) -> bool {
         self.file_type == FileType::Directory
     }

@@ -66,7 +66,7 @@ impl AddressBar {
 
     pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
-            SetWindowPos(
+            let _ = SetWindowPos(
                 self.handle,
                 HWND(0),
                 x, y,

@@ -59,7 +59,7 @@ impl ListView {
 
     pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
-             windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                 self.handle,
                 HWND(0),
                 x, y,
@@ -68,7 +68,7 @@ impl ListView {
             );
              // Note: SWP_NOMOVE ignores x and y, so we must remove it if we want to move!
              // Correcting flags: if we want to move, don't pass SWP_NOMOVE.
-             windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                 self.handle,
                 HWND(0),
                 x, y,
@@ -291,6 +291,7 @@ impl ListView {
         }
     }
 
+    #[allow(dead_code)]
     pub fn set_item_focus(&self, index: i32) {
         unsafe {
             let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(windows::Win32::UI::Controls::LVIS_FOCUSED.0);

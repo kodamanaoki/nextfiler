@@ -9,11 +9,14 @@ use windows::core::w;
 
 pub enum FileOperationRequest {
     Delete(PathBuf),
-    CreateDir(PathBuf), // Placeholder for now
+    CreateDir(PathBuf),
+    Copy(PathBuf, PathBuf), // Source, DestFolder
+    Move(PathBuf, PathBuf), // Source, DestFolder
 }
 
 pub struct FileService {
     sender: Sender<FileOperationRequest>,
+    #[allow(dead_code)]
     worker_thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -45,6 +48,14 @@ impl FileService {
         let _ = self.sender.send(FileOperationRequest::CreateDir(parent_path));
     }
 
+    pub fn request_copy(&self, src: PathBuf, dst: PathBuf) {
+        let _ = self.sender.send(FileOperationRequest::Copy(src, dst));
+    }
+
+    pub fn request_move(&self, src: PathBuf, dst: PathBuf) {
+        let _ = self.sender.send(FileOperationRequest::Move(src, dst));
+    }
+
     fn worker_loop(receiver: Receiver<FileOperationRequest>, hwnd_val: isize) {
         unsafe {
             // Must initialize COM for STA (Single Threaded Apartment) for Shell API
@@ -64,12 +75,24 @@ impl FileService {
                         Self::perform_create_dir(&parent_path, HWND(hwnd_val));
                     }
                     1 // Create
+                },
+                FileOperationRequest::Copy(src, dst) => {
+                    unsafe {
+                        Self::perform_copy(&src, &dst, HWND(hwnd_val));
+                    }
+                    2 // Copy
+                },
+                FileOperationRequest::Move(src, dst) => {
+                    unsafe {
+                        Self::perform_move(&src, &dst, HWND(hwnd_val));
+                    }
+                    3 // Move
                 }
             };
             
             // Notify main window of completion
             unsafe {
-                PostMessageW(HWND(hwnd_val), WM_APP_FILE_OP_COMPLETE, windows::Win32::Foundation::WPARAM(op_type), windows::Win32::Foundation::LPARAM(0));
+                let _ = PostMessageW(HWND(hwnd_val), WM_APP_FILE_OP_COMPLETE, windows::Win32::Foundation::WPARAM(op_type), windows::Win32::Foundation::LPARAM(0));
             }
         }
 
@@ -82,24 +105,71 @@ impl FileService {
         let file_op: Result<IFileOperation, _> = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) };
         
         if let Ok(file_op) = file_op {
-            unsafe { let _ = file_op.SetOwnerWindow(owner); }
+             unsafe {
+                 file_op.SetOperationFlags(windows::Win32::UI::Shell::FOF_ALLOWUNDO | windows::Win32::UI::Shell::FOF_NOCONFIRMATION).ok();
+                 let _ = file_op.SetOwnerWindow(owner);
+             }
 
-            let path_str = parent_path.to_string_lossy();
-            let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
-            
-            let item_result: windows::core::Result<IShellItem> = unsafe { SHCreateItemFromParsingName(
-                windows::core::PCWSTR(path_wide.as_ptr()),
+             let name_wide: Vec<u16> = parent_path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+             let psi_res: Result<windows::Win32::UI::Shell::IShellItem, _> = unsafe { SHCreateItemFromParsingName(windows::core::PCWSTR(name_wide.as_ptr()), None::<&windows::Win32::System::Com::IBindCtx>) };
+             
+             if let Ok(psi) = psi_res {
+                 let folder_name = w!("New Folder");
+                 unsafe {
+                     let _ = file_op.NewItem(&psi, windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0, folder_name, None, None);
+                     let _ = file_op.PerformOperations();
+                 }
+             }
+        }
+    }
+
+    unsafe fn perform_copy(src: &PathBuf, dst: &PathBuf, owner: HWND) {
+            unsafe {
+                let pfo_res: Result<windows::Win32::UI::Shell::IFileOperation, _> = windows::Win32::System::Com::CoCreateInstance(
+                    &windows::Win32::UI::Shell::FileOperation,
+                    None,
+                    windows::Win32::System::Com::CLSCTX_ALL,
+                );
+
+                if let Ok(pfo) = pfo_res {
+                    let _ = pfo.SetOwnerWindow(owner);
+                    pfo.SetOperationFlags(windows::Win32::UI::Shell::FOF_RENAMEONCOLLISION).ok();
+
+                    let src_wide: Vec<u16> = src.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+                    let dst_wide: Vec<u16> = dst.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+
+                    let src_psi: Result<windows::Win32::UI::Shell::IShellItem, _> = SHCreateItemFromParsingName(windows::core::PCWSTR(src_wide.as_ptr()), None::<&windows::Win32::System::Com::IBindCtx>);
+                    let dst_psi: Result<windows::Win32::UI::Shell::IShellItem, _> = SHCreateItemFromParsingName(windows::core::PCWSTR(dst_wide.as_ptr()), None::<&windows::Win32::System::Com::IBindCtx>);
+
+                    if let (Ok(s), Ok(d)) = (src_psi, dst_psi) {
+                        let _ = pfo.CopyItem(&s, &d, None, None);
+                        let _ = pfo.PerformOperations();
+                    }
+                }
+            }
+    }
+
+    unsafe fn perform_move(src: &PathBuf, dst: &PathBuf, owner: HWND) {
+        unsafe {
+             let pfo_res: Result<windows::Win32::UI::Shell::IFileOperation, _> = windows::Win32::System::Com::CoCreateInstance(
+                &windows::Win32::UI::Shell::FileOperation,
                 None,
-            ) };
+                windows::Win32::System::Com::CLSCTX_ALL,
+            );
 
-            if let Ok(parent_item) = item_result {
-                // FILE_ATTRIBUTE_DIRECTORY = 16
-                let attr = 16u32; 
-                let name = w!("New Folder");
-                
-                // NewItem(psiDestinationFolder, dwFileAttributes, pszName, pszTemplateName, ppsiItem)
-                if unsafe { file_op.NewItem(&parent_item, attr, name, None, None).is_ok() } {
-                     unsafe { let _ = file_op.PerformOperations(); }
+            if let Ok(pfo) = pfo_res {
+                let _ = pfo.SetOwnerWindow(owner);
+                pfo.SetOperationFlags(windows::Win32::UI::Shell::FOF_ALLOWUNDO).ok();
+
+                let src_wide: Vec<u16> = src.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+                let dst_wide: Vec<u16> = dst.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+
+                let src_psi: Result<windows::Win32::UI::Shell::IShellItem, _> = SHCreateItemFromParsingName(windows::core::PCWSTR(src_wide.as_ptr()), None::<&windows::Win32::System::Com::IBindCtx>);
+                let dst_psi: Result<windows::Win32::UI::Shell::IShellItem, _> = SHCreateItemFromParsingName(windows::core::PCWSTR(dst_wide.as_ptr()), None::<&windows::Win32::System::Com::IBindCtx>);
+
+                if let (Ok(s), Ok(d)) = (src_psi, dst_psi) {
+                    let _ = pfo.MoveItem(&s, &d, None, None);
+                    let _ = pfo.PerformOperations();
                 }
             }
         }

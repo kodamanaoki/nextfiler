@@ -5,6 +5,7 @@ use std::path::Path;
 pub struct LocalFileSystem;
 
 impl LocalFileSystem {
+    #[allow(dead_code)]
     pub fn new() -> Self {
         LocalFileSystem
     }
