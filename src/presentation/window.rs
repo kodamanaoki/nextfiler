@@ -32,6 +32,7 @@ struct WindowState {
     file_service: Option<FileService>,
     history_manager: Arc<HistoryManager>,
     current_items: Vec<crate::domain::FileItem>,
+    temp_focused_index: Option<i32>,
 }
 
 impl WindowState {
@@ -54,17 +55,27 @@ impl WindowState {
             file_service: None,
             history_manager,
             current_items: Vec::new(),
+            temp_focused_index: None,
         }
     }
 
     fn refresh_list(&mut self, target_name: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(lv) = &self.list_view {
-            // Save selection if no target_name
-            let selected_index = if target_name.is_none() {
-                lv.get_selected_item_index()
-            } else {
-                None
-            };
+            // Determine selection strategy
+            let mut pending_selection = None;
+            
+            // Priority 1: Explicit target name (e.g. after mkdir)
+            if target_name.is_some() {
+                // Will look for name match later
+            } 
+            // Priority 2: Temp focused index (e.g. after delete)
+            else if let Some(idx) = self.temp_focused_index {
+                pending_selection = Some(idx);
+            }
+            // Priority 3: Current selection (e.g. reload)
+            else {
+                pending_selection = lv.get_selected_item_index();
+            }
 
             // Clear existing items
             lv.delete_all_items();
@@ -79,11 +90,12 @@ impl WindowState {
             }
             
             let mut index_to_select = 0; // Default to first item
+            let mut target_index_found = None;
 
              for (i, item) in self.current_items.iter().enumerate() {
                 if let Some(target) = target_name {
                     if item.name == target {
-                        index_to_select = i as i32;
+                        target_index_found = Some(i as i32);
                     }
                 }
 
@@ -100,27 +112,39 @@ impl WindowState {
                     crate::domain::FileType::Unknown => "Unknown",
                 };
                 
-                // Simple date formatting if available, else empty
                 let date_str = "----"; 
 
                 lv.add_item(i as i32, &item.name, &size_str, type_str, date_str);
             }
             
-            // Set selection
-            if !self.current_items.is_empty() {
-                // Restore selection if index is valid, else use determined index
-                if let Some(old_idx) = selected_index {
-                    if (old_idx as usize) < self.current_items.len() {
-                         lv.set_selected_item(old_idx);
-                         lv.ensure_visible(old_idx);
-                    } else {
-                         lv.set_selected_item(index_to_select);
-                         lv.ensure_visible(index_to_select);
-                    }
-                } else {
-                    lv.set_selected_item(index_to_select);
-                    lv.ensure_visible(index_to_select);
+            // Determine final selection index
+            if let Some(idx) = target_index_found {
+                index_to_select = idx;
+            } else if let Some(idx) = self.temp_focused_index {
+                 // Restore index with bounds checking (handle deletion case)
+                 let count = self.current_items.len() as i32;
+                 if count > 0 {
+                     if idx >= count {
+                         index_to_select = count - 1;
+                     } else {
+                         index_to_select = idx;
+                     }
+                 }
+                 self.temp_focused_index = None; // Consumed
+            } else if let Some(idx) = pending_selection {
+                // Restore old selection if valid
+                if (idx as usize) < self.current_items.len() {
+                    index_to_select = idx;
                 }
+            } else if target_name == Some("") {
+                 // Explicit request to reset to 0 (Enter key on folder)
+                 index_to_select = 0;
+            }
+
+            // Apply selection
+            if !self.current_items.is_empty() {
+                 lv.set_selected_item(index_to_select);
+                 lv.ensure_visible(index_to_select);
             }
         }
         Ok(())
@@ -186,7 +210,7 @@ impl MainWindow {
                 if message.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
                     let vkey = message.wParam.0 as u16;
                     // 0x4B is 'K', 0x43 is 'C', 0x4D is 'M'
-                    if vkey == VK_SPACE.0 || vkey == VK_HOME.0 || vkey == VK_RETURN.0 || vkey == 0x4B || vkey == 0x43 || vkey == 0x4D {
+                    if vkey == VK_SPACE.0 || vkey == VK_HOME.0 || vkey == VK_RETURN.0 || vkey == 0x4B || vkey == 0x43 || vkey == 0x4D || vkey == VK_DELETE.0 {
                          // Check focus
                          let list_hwnd = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 1);
                          let address_bar_hwnd = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 2);
@@ -196,7 +220,7 @@ impl MainWindow {
                          let is_list_focus = list_hwnd == focus_hwnd;
                          let is_ab_focus = address_bar_hwnd == focus_hwnd;
 
-                         if (vkey == VK_SPACE.0 || vkey == VK_HOME.0 || vkey == 0x4B || vkey == 0x43 || vkey == 0x4D) && is_list_focus {
+                         if (vkey == VK_SPACE.0 || vkey == VK_HOME.0 || vkey == 0x4B || vkey == 0x43 || vkey == 0x4D || vkey == VK_DELETE.0) && is_list_focus {
                              const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
                              windows::Win32::UI::WindowsAndMessaging::SendMessageW(self.handle, WM_APP_KEY_EVENT, message.wParam, message.lParam);
                              continue;
@@ -253,6 +277,7 @@ impl MainWindow {
                     // op_type: 0 = Delete, 1 = Create
                     let target = if op_type == 1 { Some("New Folder") } else { None };
                     let _ = (*state_ptr).refresh_list(target);
+                    
                     
                     if let Some(lv) = &(*state_ptr).list_view {
                         SetFocus(lv.get_handle());
@@ -335,6 +360,36 @@ impl MainWindow {
                         let current_path = (*state_ptr).navigator.get_current_path();
                         fs.request_create_dir(current_path.clone());
                     }
+                } else if vkey == VK_DELETE.0 {
+                     if let Some(lv) = &(*state_ptr).list_view {
+                         // Save focused index before delete
+                         if let Some(index) = lv.get_focused_item_index() {
+                             (*state_ptr).temp_focused_index = Some(index);
+                         }
+
+                         let mut paths_to_delete = Vec::new();
+                         let count = lv.get_item_count();
+                         for i in 0..count {
+                             if lv.is_selected(i) {
+                                 if let Some(item) = (*state_ptr).current_items.get(i as usize) {
+                                     paths_to_delete.push(item.path.clone());
+                                 }
+                             }
+                         }
+                         if paths_to_delete.is_empty() {
+                             if let Some(index) = lv.get_focused_item_index() {
+                                 if let Some(item) = (*state_ptr).current_items.get(index as usize) {
+                                     paths_to_delete.push(item.path.clone());
+                                 }
+                             }
+                         }
+
+                         if let Some(fs) = &(*state_ptr).file_service {
+                             for path in paths_to_delete {
+                                 fs.request_delete(path);
+                             }
+                         }
+                     }
                 } else if vkey == 0x43 || vkey == 0x4D { // 'C' (Copy) or 'M' (Move)
                     if let Some(lv) = &(*state_ptr).list_view {
                         // Gather selected paths
@@ -475,7 +530,7 @@ impl MainWindow {
                                         if let Some(item) = (*state_ptr).current_items.get(index as usize) {
                                             if item.file_type.is_dir() {
                                                 if (*state_ptr).navigator.set_path(item.path.clone()).is_ok() {
-                                                    let _ = (*state_ptr).refresh_list(None);
+                                                    let _ = (*state_ptr).refresh_list(Some(""));
                                                 }
                                             } else {
                                                 // Handle file execution (placeholder for now)
@@ -491,40 +546,7 @@ impl MainWindow {
                                     let target_name = current_path.file_name().map(|n| n.to_string_lossy().to_string());
                                     let _ = (*state_ptr).refresh_list(target_name.as_deref());
                                 }
-                            } else if (*key_info).wVKey == VK_DELETE.0 {
-                                // Delete key
-                                if let Some(lv) = &(*state_ptr).list_view {
-                                     // Check checked items first
-                                    let mut paths_to_delete = Vec::new();
-                                    
-                                    // 1. Check checkboxes
-                                    let count = lv.get_item_count();
-                                    for i in 0..count {
-                                        if lv.is_selected(i) {
-                                            if let Some(item) = (*state_ptr).current_items.get(i as usize) {
-                                                paths_to_delete.push(item.path.clone());
-                                            }
-                                        }
-                                    }
-
-                                    // 2. If no checkboxes checked, check focused item
-                                    if paths_to_delete.is_empty() {
-                                         if let Some(index) = lv.get_focused_item_index() {
-                                             if let Some(item) = (*state_ptr).current_items.get(index as usize) {
-                                                 paths_to_delete.push(item.path.clone());
-                                             }
-                                         }
-                                    }
-                                    
-                                    // Request delete
-                                    if let Some(fs) = &(*state_ptr).file_service {
-                                        for path in paths_to_delete {
-                                            fs.request_delete(path);
-                                        }
-                                    }
-                                }
                             }
-                            // K key and Space/Home moved to message loop/WM_APP_KEY_EVENT
                         }
                     }
                 }
