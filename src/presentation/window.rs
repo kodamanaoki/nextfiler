@@ -9,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CBN_SELCHANGE,
 };
 use windows::Win32::UI::Controls::{
-    NMHDR, LVN_KEYDOWN, NMLVKEYDOWN,
+    NMHDR, LVN_KEYDOWN, NMLVKEYDOWN, NM_DBLCLK,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_BACK, VK_SPACE, VK_HOME, VK_DELETE, SetFocus, GetFocus,
@@ -533,8 +533,22 @@ impl MainWindow {
                                                     let _ = (*state_ptr).refresh_list(Some(""));
                                                 }
                                             } else {
-                                                // Handle file execution (placeholder for now)
-                                                println!("Execute: {:?}", item.path);
+                                                // Handle file execution
+                                                use windows::Win32::UI::Shell::ShellExecuteW;
+                                                use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+                                                use windows::core::PCWSTR;
+
+                                                let path_hstring = windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
+                                                let operation = windows::core::w!("open");
+                                                
+                                                let _ = ShellExecuteW(
+                                                    window,
+                                                    operation,
+                                                    PCWSTR(path_hstring.as_ptr()),
+                                                    PCWSTR::null(),
+                                                    PCWSTR::null(),
+                                                    SW_SHOW
+                                                );
                                             }
                                         }
                                     }
@@ -547,6 +561,36 @@ impl MainWindow {
                                     let _ = (*state_ptr).refresh_list(target_name.as_deref());
                                 }
                             }
+                        }
+                    } else if (*nmhdr).code == NM_DBLCLK {
+                        // Double click
+                        if let Some(lv) = &(*state_ptr).list_view {
+                             if let Some(index) = lv.get_focused_item_index() {
+                                if let Some(item) = (*state_ptr).current_items.get(index as usize) {
+                                    if item.file_type.is_dir() {
+                                        if (*state_ptr).navigator.set_path(item.path.clone()).is_ok() {
+                                            let _ = (*state_ptr).refresh_list(Some(""));
+                                        }
+                                    } else {
+                                        // Handle file execution
+                                        use windows::Win32::UI::Shell::ShellExecuteW;
+                                        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+                                        use windows::core::PCWSTR;
+
+                                        let path_hstring = windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
+                                        let operation = windows::core::w!("open");
+                                        
+                                        let _ = ShellExecuteW(
+                                            window,
+                                            operation,
+                                            PCWSTR(path_hstring.as_ptr()),
+                                            PCWSTR::null(),
+                                            PCWSTR::null(),
+                                            SW_SHOW
+                                        );
+                                    }
+                                }
+                             }
                         }
                     }
                 }
