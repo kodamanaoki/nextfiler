@@ -24,11 +24,17 @@ use crate::presentation::listview::ListView;
 use crate::presentation::address_bar::AddressBar;
 use crate::presentation::drive_bar::DriveBar;
 
+use crate::presentation::menu;
+use crate::presentation::toolbar::{self, Toolbar};
+use crate::presentation::status_bar::StatusBar;
+
 struct WindowState {
     navigator: Navigator,
     list_view: Option<ListView>,
     address_bar: Option<AddressBar>,
     drive_bar: Option<DriveBar>,
+    toolbar: Option<Toolbar>,
+    status_bar: Option<StatusBar>,
     file_service: Option<FileService>,
     history_manager: Arc<HistoryManager>,
     current_items: Vec<crate::domain::FileItem>,
@@ -52,6 +58,8 @@ impl WindowState {
             list_view: None,
             address_bar: None,
             drive_bar: None,
+            toolbar: None,
+            status_bar: None,
             file_service: None,
             history_manager,
             current_items: Vec::new(),
@@ -145,6 +153,13 @@ impl WindowState {
             if !self.current_items.is_empty() {
                  lv.set_selected_item(index_to_select);
                  lv.ensure_visible(index_to_select);
+            }
+            
+            // Update Status Bar
+            if let Some(sb) = &self.status_bar {
+                let count = self.current_items.len();
+                let text = format!("{} items", count);
+                sb.set_text(&text);
             }
         }
         Ok(())
@@ -267,10 +282,12 @@ impl MainWindow {
         const ID_LISTVIEW: i32 = 1;
         const ID_ADDRESSBAR: i32 = 2;
         const ID_DRIVEBAR: i32 = 3;
+        const ID_STATUSBAR: i32 = 4;
 
         const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
         match message {
+            // ... (WM_APP_FILE_OP_COMPLETE, WM_COMMAND, WM_APP_KEY_EVENT, WM_SETFOCUS logic remains)
             WM_APP_FILE_OP_COMPLETE => unsafe {
                 if !state_ptr.is_null() {
                     let op_type = wparam.0;
@@ -285,10 +302,50 @@ impl MainWindow {
                 }
                 LRESULT(0)
             }
+
             WM_COMMAND => unsafe {
                 let id = (wparam.0 as u32) & 0xFFFF;
                 let code = ((wparam.0 >> 16) as u32) & 0xFFFF;
                 
+                if !state_ptr.is_null() {
+                    let id_val = id as usize;
+                    if id_val == menu::IDM_FILE_EXIT {
+                            PostQuitMessage(0);
+                    } else if id_val == menu::IDM_VIEW_REFRESH {
+                            let _ = (*state_ptr).refresh_list(None);
+                    } else if id_val == menu::IDM_DIR_NEW || id_val == toolbar::ID_BTN_MKDIR as usize {
+                            const VK_K: usize = 0x4B;
+                            windows::Win32::UI::WindowsAndMessaging::SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_K), LPARAM(0));
+                    } else if id_val == menu::IDM_EDIT_COPY || id_val == toolbar::ID_BTN_COPY as usize {
+                            const VK_C: usize = 0x43;
+                            windows::Win32::UI::WindowsAndMessaging::SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_C), LPARAM(0));
+                    } else if id_val == menu::IDM_EDIT_MOVE || id_val == toolbar::ID_BTN_MOVE as usize {
+                            const VK_M: usize = 0x4D;
+                            windows::Win32::UI::WindowsAndMessaging::SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_M), LPARAM(0));
+                    } else if id_val == menu::IDM_EDIT_DELETE || id_val == toolbar::ID_BTN_DELETE as usize {
+                             windows::Win32::UI::WindowsAndMessaging::SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_DELETE.0 as usize), LPARAM(0));
+                    } else if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
+                             if let Some(lv) = &(*state_ptr).list_view {
+                                 if let Some(index) = lv.get_focused_item_index() {
+                                     if let Some(item) = (*state_ptr).current_items.get(index as usize) {
+                                         let current_name = item.name.clone();
+                                         let dialog = crate::presentation::file_operation_dialog::FileOperationDialog::new(window, (*state_ptr).history_manager.clone());
+                                         if let Some(new_name) = dialog.show("Rename", &current_name) {
+                                             if new_name != current_name {
+                                                 if let Some(fs) = &(*state_ptr).file_service {
+                                                     fs.request_rename(item.path.clone(), new_name);
+                                                 }
+                                             }
+                                         }
+                                     }
+                                 }
+                             }
+
+                    } else if id_val == toolbar::ID_BTN_UP as usize {
+                             windows::Win32::UI::WindowsAndMessaging::SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_BACK.0 as usize), LPARAM(0));
+                    }
+                }
+
                 if id == ID_DRIVEBAR as u32 {
                      if code == CBN_SELCHANGE {
                          if !state_ptr.is_null() {
@@ -446,9 +503,13 @@ impl MainWindow {
                  LRESULT(0)
             }
             windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
+                let _ = menu::create_menu(window);
+                
                 let listview = super::listview::ListView::new(window, ID_LISTVIEW);
                 let address_bar = super::address_bar::AddressBar::new(window, ID_ADDRESSBAR);
                 let drive_bar = super::drive_bar::DriveBar::new(window, ID_DRIVEBAR);
+                let toolbar = Toolbar::new(window);
+                let status_bar = StatusBar::new(window, ID_STATUSBAR);
                 let file_service = FileService::new(window);
 
                 unsafe {
@@ -460,6 +521,12 @@ impl MainWindow {
                          if let Ok(ab) = address_bar {
                              (*state_ptr).address_bar = Some(ab);
                          }
+                         if let Ok(tb) = toolbar {
+                            (*state_ptr).toolbar = Some(tb);
+                         }
+                         if let Ok(sb) = status_bar {
+                             (*state_ptr).status_bar = Some(sb);
+                         }
                          if let Ok(db) = drive_bar {
                              // Populate drives directly
                              if let Ok(drives) = (*state_ptr).navigator.list_drives() {
@@ -468,12 +535,7 @@ impl MainWindow {
                                  }
                              }
                              // Initial selection based on current path (C:\)
-                             // Assuming C:\ is present and first or we select default?
-                             // We don't have set_selection_by_text in DriveBar yet, but it defaults to index 0?
-                             // Let's rely on user for now or impl later.
-                             // Actually, let's select index 0 by default so it's not empty.
-                             // Send CB_SETCURSEL 0
-                              windows::Win32::UI::WindowsAndMessaging::SendMessageW(db.get_handle(), windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL, WPARAM(0), LPARAM(0));
+                             windows::Win32::UI::WindowsAndMessaging::SendMessageW(db.get_handle(), windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL, WPARAM(0), LPARAM(0));
                              
                              (*state_ptr).drive_bar = Some(db);
                          }
@@ -499,18 +561,51 @@ impl MainWindow {
                 let height = rect.bottom - rect.top;
                 let top_bar_height = 25;
                 
-                let drive_bar_width = 60;
+
                 
                 unsafe {
                     if !state_ptr.is_null() {
-                        if let Some(db) = &(*state_ptr).drive_bar {
-                             db.resize(0, 0, drive_bar_width, top_bar_height * 8); // Height includes dropdown
+                        // Layout:
+                        // 1. Address Bar (Top)
+                        // 2. Toolbar & DriveBar (Below Address Bar)
+                        // 3. Status Bar (Bottom)
+                        // 4. ListView (Remaining area)
+                        
+                        let ab_height = top_bar_height;
+                        let toolbar_height = top_bar_height;
+                        
+                        // Status Bar
+                        let mut sb_height = 0;
+                        if let Some(sb) = &(*state_ptr).status_bar {
+                             sb_height = sb.get_height();
+                             sb.resize(width, sb_height, height - sb_height);
                         }
+                        
+                        // 1. Address Bar
                         if let Some(ab) = &(*state_ptr).address_bar {
-                            ab.resize(drive_bar_width, 0, width - drive_bar_width, top_bar_height);
+                            ab.resize(0, 0, width, ab_height);
                         }
+                        
+                        // 2. Toolbar + DriveBar (DriveBar left, Toolbar right)
+                        let mut current_x = 0;
+                        
+                        // DriveBar (Left)
+                        if let Some(db) = &(*state_ptr).drive_bar {
+                             let db_width = 80;
+                             db.resize(current_x, ab_height, db_width, toolbar_height * 8);
+                             current_x += db_width + 10; // Width + Spacing
+                        }
+
+                        // Toolbar (Right of DriveBar)
+                        if let Some(tb) = &(*state_ptr).toolbar {
+                             tb.resize(current_x, ab_height, 0, toolbar_height); 
+                        }
+
+                        // 3. ListView
                         if let Some(lv) = &(*state_ptr).list_view {
-                            lv.resize(0, top_bar_height, width, height - top_bar_height);
+                            let list_y = ab_height + toolbar_height;
+                            let list_height = if height > list_y + sb_height { height - list_y - sb_height } else { 0 };
+                            lv.resize(0, list_y, width, list_height);
                         }
                     }
                 }
@@ -553,6 +648,9 @@ impl MainWindow {
                                         }
                                     }
                                 }
+                            } else if (*key_info).wVKey == 0x52 { // 'R' key
+                                // Trigger Rename
+                                windows::Win32::UI::WindowsAndMessaging::SendMessageW(window, WM_COMMAND, WPARAM(menu::IDM_EDIT_RENAME), LPARAM(0));
                             } else if (*key_info).wVKey == VK_BACK.0 {
                                 // Backspace - Go up
                                 let current_path = (*state_ptr).navigator.get_current_path().clone();

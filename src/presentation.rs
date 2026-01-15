@@ -4,3 +4,6 @@ pub mod listview;
 pub mod address_bar;
 pub mod drive_bar;
 pub mod file_operation_dialog;
+pub mod menu;
+pub mod toolbar;
+pub mod status_bar;

@@ -12,6 +12,7 @@ pub enum FileOperationRequest {
     CreateDir(PathBuf),
     Copy(PathBuf, PathBuf), // Source, DestFolder
     Move(PathBuf, PathBuf), // Source, DestFolder
+    Rename(PathBuf, String), // Target, NewName
 }
 
 pub struct FileService {
@@ -56,6 +57,10 @@ impl FileService {
         let _ = self.sender.send(FileOperationRequest::Move(src, dst));
     }
 
+    pub fn request_rename(&self, target: PathBuf, new_name: String) {
+        let _ = self.sender.send(FileOperationRequest::Rename(target, new_name));
+    }
+
     fn worker_loop(receiver: Receiver<FileOperationRequest>, hwnd_val: isize) {
         unsafe {
             // Must initialize COM for STA (Single Threaded Apartment) for Shell API
@@ -87,6 +92,12 @@ impl FileService {
                         Self::perform_move(&src, &dst, HWND(hwnd_val));
                     }
                     3 // Move
+                },
+                FileOperationRequest::Rename(target, new_name) => {
+                    unsafe {
+                        Self::perform_rename(&target, &new_name, HWND(hwnd_val));
+                    }
+                    4 // Rename
                 }
             };
             
@@ -201,6 +212,34 @@ impl FileService {
                 if unsafe { file_op.DeleteItems(&shell_item).is_ok() } {
                     // Perform the operation
                     unsafe { let _ = file_op.PerformOperations(); }
+                }
+            }
+        }
+    }
+
+    unsafe fn perform_rename(target: &PathBuf, new_name: &str, owner: HWND) {
+        let file_op: Result<IFileOperation, _> = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) };
+        
+        if let Ok(file_op) = file_op {
+             unsafe {
+                 let _ = file_op.SetOwnerWindow(owner);
+                 file_op.SetOperationFlags(windows::Win32::UI::Shell::FOF_ALLOWUNDO | windows::Win32::UI::Shell::FOF_RENAMEONCOLLISION).ok();
+             }
+
+             let path_str = target.to_string_lossy();
+             let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+             let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
+
+             let item_result: windows::core::Result<IShellItem> = unsafe { SHCreateItemFromParsingName(
+                windows::core::PCWSTR(path_wide.as_ptr()),
+                None,
+            ) };
+
+            if let Ok(shell_item) = item_result {
+                // Queue the rename operation
+                unsafe {
+                    let _ = file_op.RenameItem(&shell_item, windows::core::PCWSTR(new_name_wide.as_ptr()), None);
+                    let _ = file_op.PerformOperations();
                 }
             }
         }

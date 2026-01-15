@@ -293,7 +293,7 @@ impl FileOperationDialog {
                 let status_h = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("msctls_statusbar32"),
-                    w!("Up: Favorites, Down: History"),
+                    w!(""),
                     WS_CHILD | WS_VISIBLE | WINDOW_STYLE(windows::Win32::UI::Controls::SBARS_SIZEGRIP as u32),
                     0, 0, 0, 0,
                     window,
