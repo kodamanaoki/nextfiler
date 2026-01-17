@@ -230,10 +230,10 @@ impl MainWindow {
                         windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 1);
                     let address_bar_hwnd =
                         windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 2);
-                    let focus_hwnd = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
 
-                    let is_list_focus = list_hwnd == focus_hwnd;
-                    let is_ab_focus = address_bar_hwnd == focus_hwnd;
+                    // Use message target window to determine "focus" for the purpose of this key event
+                    let is_list_focus = message.hwnd == list_hwnd;
+                    let is_ab_focus = message.hwnd == address_bar_hwnd;
 
                     if is_list_focus {
                         use windows::Win32::UI::Input::KeyboardAndMouse::{
