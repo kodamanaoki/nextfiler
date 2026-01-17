@@ -265,6 +265,7 @@ impl MainWindow {
                                 || vkey == 0x44 // D
                                 || vkey == 0x4C // L
                                 || vkey == 0x41 // A
+                                || vkey == 0x52 // R (Rename)
                                 || vkey == 0xDC
                             // Backslash (VK_OEM_5)
                             {
@@ -578,6 +579,14 @@ impl MainWindow {
                             }
                         }
                     }
+                } else if vkey == 0x52 {
+                    // 'R': Rename
+                    windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                        window,
+                        WM_COMMAND,
+                        WPARAM(menu::IDM_EDIT_RENAME),
+                        LPARAM(0),
+                    );
                 } else if vkey == 0x4C {
                     // 'L': Go to Location
                     let current_path_str = (*state_ptr)
