@@ -33,6 +33,7 @@ impl HistoryManager {
         hist.iter().cloned().collect()
     }
 
+    #[allow(dead_code)]
     pub fn add_registered(&self, path: String) {
         let mut reg = self.registered.lock().unwrap();
         if !reg.contains(&path) {
@@ -44,7 +45,7 @@ impl HistoryManager {
         let reg = self.registered.lock().unwrap();
         reg.clone()
     }
-    
+
     // For dialog navigation
     // We might need an iterator-like state, but usually the UI handles the index.
     // The manager just provides the data.

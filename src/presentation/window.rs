@@ -3,7 +3,7 @@ use crate::application::history_manager::HistoryManager;
 use crate::application::navigator::Navigator;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::presentation::address_bar::AddressBar;
-use crate::presentation::drive_bar::DriveBar;
+// use crate::presentation::drive_bar::DriveBar;
 use crate::presentation::listview::ListView;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,7 +29,7 @@ struct WindowState {
     navigator: Navigator,
     list_view: Option<ListView>,
     address_bar: Option<AddressBar>,
-    drive_bar: Option<DriveBar>,
+    // drive_bar field removed
     toolbar: Option<Toolbar>,
     status_bar: Option<StatusBar>,
     file_service: Option<FileService>,
@@ -47,14 +47,15 @@ impl WindowState {
         let history_manager = Arc::new(HistoryManager::new());
 
         // Pre-populate some registered folders for testing
-        history_manager.add_registered("C:\\".to_string());
-        history_manager.add_registered("D:\\".to_string());
+        // Pre-populate some registered folders for testing
+        // history_manager.add_registered("C:\\".to_string());
+        // history_manager.add_registered("D:\\".to_string());
 
         Self {
             navigator,
             list_view: None,
             address_bar: None,
-            drive_bar: None,
+            // drive_bar: None,
             toolbar: None,
             status_bar: None,
             file_service: None,
@@ -94,7 +95,14 @@ impl WindowState {
             // Update Address Bar
             if let Some(ab) = &self.address_bar {
                 let path = self.navigator.get_current_path();
-                ab.set_path(&path.to_string_lossy());
+                let path_str = path.to_string_lossy();
+                ab.set_path(&path_str);
+                // Synch drive bar
+                if let Some(tb) = &self.toolbar {
+                    if let Some(db) = tb.get_drive_bar() {
+                        db.select_drive_from_path(&path_str);
+                    }
+                }
             }
 
             let mut index_to_select = 0; // Default to first item
@@ -232,8 +240,13 @@ impl MainWindow {
                         windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 2);
 
                     // Use message target window to determine "focus" for the purpose of this key event
+                    // For ComboBox (AddressBar), the focus is actually on its child Edit control
+                    // However, we can check if the parent of the focused window is the AddressBar
+                    let focus_hwnd = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+                    let focus_parent = windows::Win32::UI::WindowsAndMessaging::GetParent(focus_hwnd);
+                    
                     let is_list_focus = message.hwnd == list_hwnd;
-                    let is_ab_focus = message.hwnd == address_bar_hwnd;
+                    let is_ab_focus = message.hwnd == address_bar_hwnd || focus_hwnd == address_bar_hwnd || focus_parent == address_bar_hwnd;
 
                     if is_list_focus {
                         use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -429,18 +442,81 @@ impl MainWindow {
                 if id == ID_DRIVEBAR as u32 {
                     if code == CBN_SELCHANGE {
                         if !state_ptr.is_null() {
-                            if let Some(db) = &(*state_ptr).drive_bar {
-                                if let Some(drive_str) = db.get_selected_drive() {
-                                    // Navigate to selected drive
-                                    let path = PathBuf::from(&drive_str);
-                                    if (*state_ptr).navigator.set_path(path).is_ok() {
-                                        // Pass Some("") to force reset selection to index 0
-                                        let _ = (*state_ptr).refresh_list(Some(""));
+                            if let Some(tb) = &(*state_ptr).toolbar {
+                                if let Some(db) = tb.get_drive_bar() {
+                                    if let Some(drive_str) = db.get_selected_drive() {
+                                        // Navigate to selected drive
+                                        let path = PathBuf::from(&drive_str);
+                                        if (*state_ptr).navigator.set_path(path).is_ok() {
+                                            // Add to history
+                                            (*state_ptr).history_manager.add_history(drive_str.clone());
+                                            if let Some(ab) = &(*state_ptr).address_bar {
+                                                ab.add_history(&drive_str);
+                                            }
+
+                                            // Pass Some("") to force reset selection to index 0
+                                            let _ = (*state_ptr).refresh_list(Some(""));
+                                            
+                                            // Set focus to ListView
+                                            if let Some(lv) = &(*state_ptr).list_view {
+                                                SetFocus(lv.get_handle());
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                } else if id == ID_ADDRESSBAR as u32 {
+                     if code == CBN_SELCHANGE {
+                         if !state_ptr.is_null() {
+                             // Handle dropdown selection change
+                             // We need to get the text of the selected item
+                             // Or simpler: just get the text from the edit box/combobox current value
+                             // But CBN_SELCHANGE happens *before* the edit text is updated? 
+                             // Usually GetWindowText on ComboBox retrieves the current selection text after it's updated.
+                             // Let's assume standard behavior.
+                             if let Some(ab) = &(*state_ptr).address_bar {
+                                 // We need to extract the selected item text using CB_GETLBTEXT
+                                 let index = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                                     ab.get_handle(),
+                                     windows::Win32::UI::WindowsAndMessaging::CB_GETCURSEL,
+                                     WPARAM(0),
+                                     LPARAM(0)
+                                 ).0;
+                                 
+                                 if index >= 0 {
+                                      let len = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                                          ab.get_handle(), 
+                                          windows::Win32::UI::WindowsAndMessaging::CB_GETLBTEXTLEN, 
+                                          WPARAM(index as usize), 
+                                          LPARAM(0)
+                                      ).0;
+                                      
+                                      if len > 0 {
+                                          let mut buffer = vec![0u16; (len + 1) as usize];
+                                          windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                                              ab.get_handle(),
+                                              windows::Win32::UI::WindowsAndMessaging::CB_GETLBTEXT,
+                                              WPARAM(index as usize),
+                                              LPARAM(buffer.as_mut_ptr() as isize)
+                                          );
+                                          let path_str = String::from_utf16_lossy(&buffer[..len as usize]);
+                                          
+                                          // Navigate
+                                          let path = PathBuf::from(&path_str);
+                                          if (*state_ptr).navigator.set_path(path).is_ok() {
+                                               let _ = (*state_ptr).refresh_list(None);
+                                                // Set focus back to ListView?
+                                                if let Some(lv) = &(*state_ptr).list_view {
+                                                    SetFocus(lv.get_handle());
+                                                }
+                                          }
+                                      }
+                                 }
+                             }
+                         }
+                     }
                 }
                 LRESULT(0)
             },
@@ -450,16 +526,21 @@ impl MainWindow {
                 // VK_RETURN for AddressBar
                 if vkey == VK_RETURN.0 {
                     if let Some(ab) = &(*state_ptr).address_bar {
-                        // Check if focus is on AddressBar
+                        // Check if focus is on AddressBar or its child
                         let ab_hwnd = ab.get_handle();
                         let focus_hwnd = GetFocus();
-                        if ab_hwnd == focus_hwnd {
+                        let focus_parent = windows::Win32::UI::WindowsAndMessaging::GetParent(focus_hwnd);
+                        
+                        if ab_hwnd == focus_hwnd || focus_parent == ab_hwnd {
                             // Handle navigation
                             let path_str = ab.get_path();
                             let path = PathBuf::from(&path_str);
                             if (*state_ptr).navigator.set_path(path).is_ok() {
+                                ab.add_history(&path_str); // Add to history
+                                (*state_ptr).history_manager.add_history(path_str);
+                                
                                 let _ = (*state_ptr).refresh_list(None);
-                                // Set focus back to ListView? Maybe yes for UX.
+                                // Set focus back to ListView for UX
                                 if let Some(lv) = &(*state_ptr).list_view {
                                     SetFocus(lv.get_handle());
                                 }
@@ -565,6 +646,9 @@ impl MainWindow {
                             if let Some(dest_str) = dialog.show(title, &current_path_str) {
                                 // Add to history
                                 (*state_ptr).history_manager.add_history(dest_str.clone());
+                                if let Some(ab) = &(*state_ptr).address_bar {
+                                    ab.add_history(&dest_str);
+                                }
 
                                 let dest_path = PathBuf::from(dest_str);
                                 if let Some(fs) = &(*state_ptr).file_service {
@@ -600,6 +684,14 @@ impl MainWindow {
                             (*state_ptr).history_manager.clone(),
                         );
                     if let Some(target_path) = dialog.show("Go to Location", &current_path_str) {
+                        // Add to history
+                        (*state_ptr)
+                            .history_manager
+                            .add_history(target_path.clone());
+                        if let Some(ab) = &(*state_ptr).address_bar {
+                            ab.add_history(&target_path);
+                        }
+
                         let path = PathBuf::from(target_path);
                         if (*state_ptr).navigator.set_path(path).is_ok() {
                             let _ = (*state_ptr).refresh_list(None);
@@ -664,8 +756,8 @@ impl MainWindow {
 
                 let listview = super::listview::ListView::new(window, ID_LISTVIEW);
                 let address_bar = super::address_bar::AddressBar::new(window, ID_ADDRESSBAR);
-                let drive_bar = super::drive_bar::DriveBar::new(window, ID_DRIVEBAR);
-                let toolbar = Toolbar::new(window);
+                // let drive_bar = super::drive_bar::DriveBar::new(window, ID_DRIVEBAR); // Created inside Toolbar
+                let toolbar = Toolbar::new(window, ID_DRIVEBAR);
                 let status_bar = StatusBar::new(window, ID_STATUSBAR);
                 let file_service = FileService::new(window);
 
@@ -676,31 +768,41 @@ impl MainWindow {
                             (*state_ptr).list_view = Some(lv);
                         }
                         if let Ok(ab) = address_bar {
+                            // Populate history from history manager
+                            let history = (*state_ptr).history_manager.get_history();
+                            for h in history {
+                                ab.add_history(&h);
+                            }
+                            let registered = (*state_ptr).history_manager.get_registered();
+                            for r in registered {
+                                ab.add_history(&r);
+                            }
                             (*state_ptr).address_bar = Some(ab);
                         }
                         if let Ok(tb) = toolbar {
+                            // Populate drives directly
+                            if let Some(db) = tb.get_drive_bar() {
+                                if let Ok(drives) = (*state_ptr).navigator.list_drives() {
+                                    for d in drives {
+                                        db.add_drive(&d);
+                                    }
+                                }
+                                // Initial selection based on current path (C:\)
+                                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                                    db.get_handle(),
+                                    windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
                             (*state_ptr).toolbar = Some(tb);
                         }
                         if let Ok(sb) = status_bar {
                             (*state_ptr).status_bar = Some(sb);
                         }
-                        if let Ok(db) = drive_bar {
-                            // Populate drives directly
-                            if let Ok(drives) = (*state_ptr).navigator.list_drives() {
-                                for d in drives {
-                                    db.add_drive(&d);
-                                }
-                            }
-                            // Initial selection based on current path (C:\)
-                            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                db.get_handle(),
-                                windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
+                        // DriveBar is now inside Toolbar
+                        // if let Ok(db) = drive_bar { ... }
 
-                            (*state_ptr).drive_bar = Some(db);
-                        }
                         (*state_ptr).file_service = Some(file_service);
 
                         let _ = (*state_ptr).refresh_list(None);
@@ -743,22 +845,19 @@ impl MainWindow {
 
                         // 1. Address Bar
                         if let Some(ab) = &(*state_ptr).address_bar {
-                            ab.resize(0, 0, width, ab_height);
+                            // Pass a larger height to accommodate the dropdown list
+                            ab.resize(0, 0, width, ab_height * 10);
                         }
 
-                        // 2. Toolbar + DriveBar (DriveBar left, Toolbar right)
-                        let mut current_x = 0;
+                        // 2. Toolbar + DriveBar (DriveBar left, Toolbar right) included in Toolbar
+                        // Address Bar - DUPLICATE REMOVED
+                        // if let Some(ab) = &(*state_ptr).address_bar {
+                        //    ab.resize(0, 0, width, ab_height);
+                        // }
 
-                        // DriveBar (Left)
-                        if let Some(db) = &(*state_ptr).drive_bar {
-                            let db_width = 80;
-                            db.resize(current_x, ab_height, db_width, toolbar_height * 8);
-                            current_x += db_width + 10; // Width + Spacing
-                        }
-
-                        // Toolbar (Right of DriveBar)
+                        // Toolbar (includes DriveBar)
                         if let Some(tb) = &(*state_ptr).toolbar {
-                            tb.resize(current_x, ab_height, 0, toolbar_height);
+                            tb.resize(0, ab_height, width, toolbar_height);
                         }
 
                         // 3. ListView

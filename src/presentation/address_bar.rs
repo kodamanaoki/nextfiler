@@ -1,10 +1,9 @@
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, SetWindowTextW, GetWindowTextW, SetWindowPos,
-    WS_CHILD, WS_VISIBLE, WS_BORDER, ES_AUTOHSCROLL, SWP_NOZORDER,
-    HMENU, WINDOW_STYLE,
+    CreateWindowExW, GetWindowTextW, HMENU, SWP_NOZORDER, SetWindowPos, SetWindowTextW,
+    WINDOW_STYLE, WS_CHILD, WS_VISIBLE,
 };
+use windows::core::{PCWSTR, w};
 
 pub struct AddressBar {
     handle: HWND,
@@ -13,12 +12,25 @@ pub struct AddressBar {
 impl AddressBar {
     pub fn new(parent: HWND, id: i32) -> Result<Self, windows::core::Error> {
         unsafe {
+            // WS_CHILD | WS_VISIBLE | WS_VSCROLL | CBS_DROPDOWN | CBS_AUTOHSCROLL
+            let style = WS_CHILD
+                | WS_VISIBLE
+                | windows::Win32::UI::WindowsAndMessaging::WS_VSCROLL
+                | WINDOW_STYLE(
+                    (windows::Win32::UI::WindowsAndMessaging::CBS_DROPDOWN
+                        | windows::Win32::UI::WindowsAndMessaging::CBS_AUTOHSCROLL)
+                        as u32,
+                );
+
             let handle = CreateWindowExW(
                 windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE::default(),
-                w!("EDIT"),
+                w!("COMBOBOX"),
                 w!(""),
-                WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                0, 0, 0, 0, // Initial size 0, will be resized
+                style,
+                0,
+                0,
+                0,
+                0, // Initial size 0, will be resized
                 parent,
                 HMENU(id as isize),
                 None,
@@ -28,10 +40,6 @@ impl AddressBar {
             if handle.0 == 0 {
                 return Err(windows::core::Error::from_win32());
             }
-
-            // Set font to system default GUI font? Or just leave default for now.
-            // Typically we might want to get the font from the parent or stock object.
-            // Let's rely on default for mvp.
 
             Ok(Self { handle })
         }
@@ -50,7 +58,7 @@ impl AddressBar {
 
     pub fn get_path(&self) -> String {
         unsafe {
-            let len =  windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(self.handle);
+            let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(self.handle);
             if len == 0 {
                 return String::new();
             }
@@ -64,14 +72,40 @@ impl AddressBar {
         }
     }
 
+    pub fn add_history(&self, path: &str) {
+        unsafe {
+            // Check if already exists to avoid duplicates (optional but good)
+            let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            let index = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                self.handle,
+                windows::Win32::UI::WindowsAndMessaging::CB_FINDSTRINGEXACT,
+                WPARAM(usize::MAX), // Start from beginning -1
+                LPARAM(path_wide.as_ptr() as isize),
+            )
+            .0;
+
+            if index == -1 {
+                // Add to top? Or bottom? CB_INSERTSTRING with 0 adds to top
+                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    self.handle,
+                    windows::Win32::UI::WindowsAndMessaging::CB_INSERTSTRING,
+                    WPARAM(0),
+                    LPARAM(path_wide.as_ptr() as isize),
+                );
+            }
+        }
+    }
+
     pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
             let _ = SetWindowPos(
                 self.handle,
                 HWND(0),
-                x, y,
-                width, height,
-                SWP_NOZORDER
+                x,
+                y,
+                width,
+                height, // Height for ComboBox includes the dropdown list height
+                SWP_NOZORDER,
             );
         }
     }
