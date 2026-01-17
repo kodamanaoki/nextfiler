@@ -5,7 +5,9 @@ use std::time::SystemTime;
 pub enum FileType {
     Directory,
     File,
+    #[allow(dead_code)]
     Symlink,
+    #[allow(dead_code)]
     Unknown,
 }
 
@@ -23,16 +25,25 @@ pub struct FileItem {
     pub size: u64,
     #[allow(dead_code)]
     pub last_modified: Option<SystemTime>,
+    pub attributes: u32,
 }
 
 impl FileItem {
-    pub fn new(name: String, path: PathBuf, file_type: FileType, size: u64, last_modified: Option<SystemTime>) -> Self {
+    pub fn new(
+        name: String,
+        path: PathBuf,
+        file_type: FileType,
+        size: u64,
+        last_modified: Option<SystemTime>,
+        attributes: u32,
+    ) -> Self {
         Self {
             name,
             path,
             file_type,
             size,
             last_modified,
+            attributes,
         }
     }
 
@@ -46,10 +57,10 @@ impl FileItem {
 pub trait FileSystem: Send + Sync {
     /// List items in the directory
     fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>>;
-    
+
     /// Check if path exists
     fn exists(&self, path: &Path) -> bool;
-    
+
     /// Get parent directory
     fn parent(&self, path: &Path) -> Option<PathBuf> {
         path.parent().map(|p| p.to_path_buf())
@@ -57,6 +68,14 @@ pub trait FileSystem: Send + Sync {
 
     /// List available drives
     fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>>;
+
+    /// Set file attributes
+    #[allow(dead_code)]
+    fn set_attributes(
+        &self,
+        path: &Path,
+        attributes: u32,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 }
 
 #[cfg(test)]
@@ -71,6 +90,7 @@ mod tests {
             FileType::File,
             123,
             None,
+            0,
         );
         assert_eq!(item.name, "test.txt");
         assert_eq!(item.file_type, FileType::File);

@@ -1,9 +1,10 @@
 // Presentation layer
-pub mod window;
-pub mod listview;
 pub mod address_bar;
 pub mod drive_bar;
 pub mod file_operation_dialog;
+pub mod listview;
 pub mod menu;
-pub mod toolbar;
+pub mod property_dialog;
 pub mod status_bar;
+pub mod toolbar;
+pub mod window;

@@ -265,6 +265,7 @@ impl MainWindow {
                                 || vkey == VK_BACK.0
                                 || vkey == 0x44 // D
                                 || vkey == 0x4C // L
+                                || vkey == 0x41 // A
                                 || vkey == 0xDC
                             // Backslash (VK_OEM_5)
                             {
@@ -611,6 +612,30 @@ impl MainWindow {
                             // Set focus back to ListView
                             if let Some(lv) = &(*state_ptr).list_view {
                                 SetFocus(lv.get_handle());
+                            }
+                        }
+                    }
+                } else if vkey == 0x41 {
+                    // 'A': Attributes
+                    if let Some(lv) = &(*state_ptr).list_view {
+                        if let Some(index) = lv.get_focused_item_index() {
+                            if let Some(item) = (*state_ptr).current_items.get(index as usize) {
+                                let dialog =
+                                    crate::presentation::property_dialog::PropertyDialog::new(
+                                        window,
+                                    );
+                                if let Some(new_attributes) =
+                                    dialog.show(&item.name, item.attributes)
+                                {
+                                    if new_attributes != item.attributes {
+                                        if let Some(fs) = &(*state_ptr).file_service {
+                                            fs.request_change_attributes(
+                                                item.path.clone(),
+                                                new_attributes,
+                                            );
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
