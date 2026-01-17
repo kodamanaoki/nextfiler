@@ -247,7 +247,7 @@ impl MainWindow {
                            vkey == VK_PRIOR.0 || vkey == VK_NEXT.0 || // PageUp, PageDown
                            vkey == VK_SHIFT.0 || vkey == VK_CONTROL.0 || vkey == VK_MENU.0 ||
                            vkey == VK_TAB.0 || vkey == VK_ESCAPE.0 || vkey == VK_F5.0 ||
-                           vkey == VK_RETURN.0
+                           vkey == VK_RETURN.0 || vkey == VK_BACK.0
                         {
                             // Do nothing, let DispatchMessage handle it
                         } else {
@@ -262,7 +262,6 @@ impl MainWindow {
                                 || vkey == 0x43
                                 || vkey == 0x4D
                                 || vkey == VK_DELETE.0
-                                || vkey == VK_BACK.0
                                 || vkey == 0x44 // D
                                 || vkey == 0x4C // L
                                 || vkey == 0x41 // A
