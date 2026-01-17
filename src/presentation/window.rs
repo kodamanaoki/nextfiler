@@ -263,6 +263,10 @@ impl MainWindow {
                                 || vkey == 0x4D
                                 || vkey == VK_DELETE.0
                                 || vkey == VK_BACK.0
+                                || vkey == 0x44 // D
+                                || vkey == 0x4C // L
+                                || vkey == 0xDC
+                            // Backslash (VK_OEM_5)
                             {
                                 windows::Win32::UI::WindowsAndMessaging::SendMessageW(
                                     self.handle,
@@ -492,7 +496,7 @@ impl MainWindow {
                         let current_path = (*state_ptr).navigator.get_current_path();
                         fs.request_create_dir(current_path.clone());
                     }
-                } else if vkey == VK_DELETE.0 {
+                } else if vkey == VK_DELETE.0 || vkey == 0x44 {
                     if let Some(lv) = &(*state_ptr).list_view {
                         // Save focused index before delete
                         if let Some(index) = lv.get_focused_item_index() {
@@ -571,6 +575,42 @@ impl MainWindow {
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+                } else if vkey == 0x4C {
+                    // 'L': Go to Location
+                    let current_path_str = (*state_ptr)
+                        .navigator
+                        .get_current_path()
+                        .to_string_lossy()
+                        .to_string();
+                    let dialog =
+                        crate::presentation::file_operation_dialog::FileOperationDialog::new(
+                            window,
+                            (*state_ptr).history_manager.clone(),
+                        );
+                    if let Some(target_path) = dialog.show("Go to Location", &current_path_str) {
+                        let path = PathBuf::from(target_path);
+                        if (*state_ptr).navigator.set_path(path).is_ok() {
+                            let _ = (*state_ptr).refresh_list(None);
+                            if let Some(lv) = &(*state_ptr).list_view {
+                                SetFocus(lv.get_handle());
+                            }
+                        }
+                    }
+                } else if vkey == 0xDC {
+                    // Backslash: Go to Root
+                    // Backslash: Go to Root
+                    let current_path = (*state_ptr).navigator.get_current_path();
+                    // Get root (e.g., "C:\") correctly
+                    if let Some(root_path) = current_path.ancestors().last() {
+                        let root_buf = root_path.to_path_buf();
+                        if (*state_ptr).navigator.set_path(root_buf).is_ok() {
+                            let _ = (*state_ptr).refresh_list(Some(""));
+                            // Set focus back to ListView
+                            if let Some(lv) = &(*state_ptr).list_view {
+                                SetFocus(lv.get_handle());
                             }
                         }
                     }
