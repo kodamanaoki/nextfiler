@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{LVN_KEYDOWN, NM_DBLCLK, NMHDR, NMLVKEYDOWN};
+use windows::Win32::UI::Controls::{LVN_KEYDOWN, NM_DBLCLK, NM_RETURN, NMHDR, NMLVKEYDOWN};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, SetFocus, VK_BACK, VK_DELETE, VK_HOME, VK_RETURN, VK_SPACE,
 };
@@ -246,7 +246,8 @@ impl MainWindow {
                         if vkey == VK_UP.0 || vkey == VK_DOWN.0 || vkey == VK_LEFT.0 || vkey == VK_RIGHT.0 ||
                            vkey == VK_PRIOR.0 || vkey == VK_NEXT.0 || // PageUp, PageDown
                            vkey == VK_SHIFT.0 || vkey == VK_CONTROL.0 || vkey == VK_MENU.0 ||
-                           vkey == VK_TAB.0 || vkey == VK_ESCAPE.0 || vkey == VK_F5.0
+                           vkey == VK_TAB.0 || vkey == VK_ESCAPE.0 || vkey == VK_F5.0 ||
+                           vkey == VK_RETURN.0
                         {
                             // Do nothing, let DispatchMessage handle it
                         } else {
@@ -257,7 +258,6 @@ impl MainWindow {
 
                             if vkey == VK_SPACE.0
                                 || vkey == VK_HOME.0
-                                || vkey == VK_RETURN.0
                                 || vkey == 0x4B
                                 || vkey == 0x43
                                 || vkey == 0x4D
@@ -468,37 +468,6 @@ impl MainWindow {
                         }
                     }
 
-                    // Handle Enter for ListView if not AddressBar
-                    if let Some(lv) = &(*state_ptr).list_view {
-                        if let Some(index) = lv.get_focused_item_index() {
-                            if let Some(item) = (*state_ptr).current_items.get(index as usize) {
-                                if item.file_type.is_dir() {
-                                    if (*state_ptr).navigator.set_path(item.path.clone()).is_ok() {
-                                        let _ = (*state_ptr).refresh_list(Some(""));
-                                    }
-                                } else {
-                                    // Handle file execution
-                                    use windows::Win32::UI::Shell::ShellExecuteW;
-                                    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-                                    use windows::core::PCWSTR;
-
-                                    let path_hstring = windows::core::HSTRING::from(
-                                        &item.path.to_string_lossy().to_string(),
-                                    );
-                                    let operation = windows::core::w!("open");
-
-                                    let _ = ShellExecuteW(
-                                        window,
-                                        operation,
-                                        PCWSTR(path_hstring.as_ptr()),
-                                        PCWSTR::null(),
-                                        PCWSTR::null(),
-                                        SW_SHOW,
-                                    );
-                                }
-                            }
-                        }
-                    }
                 } else if vkey == VK_SPACE.0 {
                     if let Some(lv) = &(*state_ptr).list_view {
                         if let Some(index) = lv.get_focused_item_index() {
@@ -805,44 +774,6 @@ impl MainWindow {
                     if (*nmhdr).code == LVN_KEYDOWN {
                         let key_info = lparam.0 as *const NMLVKEYDOWN;
                         if !key_info.is_null() {
-                            if (*key_info).wVKey == VK_RETURN.0 {
-                                // Enter key - Navigation or Execution
-                                if let Some(lv) = &(*state_ptr).list_view {
-                                    if let Some(index) = lv.get_focused_item_index() {
-                                        if let Some(item) =
-                                            (*state_ptr).current_items.get(index as usize)
-                                        {
-                                            if item.file_type.is_dir() {
-                                                if (*state_ptr)
-                                                    .navigator
-                                                    .set_path(item.path.clone())
-                                                    .is_ok()
-                                                {
-                                                    let _ = (*state_ptr).refresh_list(Some(""));
-                                                }
-                                            } else {
-                                                // Handle file execution
-                                                use windows::Win32::UI::Shell::ShellExecuteW;
-                                                use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-                                                use windows::core::PCWSTR;
-
-                                                let path_hstring = windows::core::HSTRING::from(
-                                                    &item.path.to_string_lossy().to_string(),
-                                                );
-                                                let operation = windows::core::w!("open");
-
-                                                let _ = ShellExecuteW(
-                                                    window,
-                                                    operation,
-                                                    PCWSTR(path_hstring.as_ptr()),
-                                                    PCWSTR::null(),
-                                                    PCWSTR::null(),
-                                                    SW_SHOW,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
                             } else if (*key_info).wVKey == 0x52 {
                                 // 'R' key
                                 // Trigger Rename
@@ -864,8 +795,9 @@ impl MainWindow {
                                 }
                             }
                         }
-                    } else if (*nmhdr).code == NM_DBLCLK {
-                        // Double click
+                        }
+                    } else if (*nmhdr).code == NM_DBLCLK || (*nmhdr).code == NM_RETURN {
+                        // Double click or Enter
                         if let Some(lv) = &(*state_ptr).list_view {
                             if let Some(index) = lv.get_focused_item_index() {
                                 if let Some(item) = (*state_ptr).current_items.get(index as usize) {
