@@ -467,7 +467,6 @@ impl MainWindow {
                             return LRESULT(0);
                         }
                     }
-
                 } else if vkey == VK_SPACE.0 {
                     if let Some(lv) = &(*state_ptr).list_view {
                         if let Some(index) = lv.get_focused_item_index() {
@@ -774,7 +773,7 @@ impl MainWindow {
                     if (*nmhdr).code == LVN_KEYDOWN {
                         let key_info = lparam.0 as *const NMLVKEYDOWN;
                         if !key_info.is_null() {
-                            } else if (*key_info).wVKey == 0x52 {
+                            if (*key_info).wVKey == 0x52 {
                                 // 'R' key
                                 // Trigger Rename
                                 windows::Win32::UI::WindowsAndMessaging::SendMessageW(
@@ -794,7 +793,6 @@ impl MainWindow {
                                     let _ = (*state_ptr).refresh_list(target_name.as_deref());
                                 }
                             }
-                        }
                         }
                     } else if (*nmhdr).code == NM_DBLCLK || (*nmhdr).code == NM_RETURN {
                         // Double click or Enter
