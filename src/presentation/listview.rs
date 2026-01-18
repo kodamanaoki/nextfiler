@@ -1,15 +1,13 @@
-use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, SendMessageW,
-    WS_CHILD, WS_VISIBLE, WS_BORDER,
-    WS_EX_CLIENTEDGE, HMENU, WINDOW_STYLE,
-};
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_LISTVIEW_CLASSES,
-    WC_LISTVIEWW, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_EX_CHECKBOXES,
-    LVM_SETEXTENDEDLISTVIEWSTYLE,
+    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVS_EX_CHECKBOXES, LVS_REPORT, LVS_SHOWSELALWAYS, WC_LISTVIEWW,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, HMENU, SendMessageW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_VISIBLE,
+};
+use windows::core::w;
 
 pub struct ListView {
     handle: HWND,
@@ -25,33 +23,42 @@ impl ListView {
             };
             InitCommonControlsEx(&icce);
 
-                let style_val = WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS;
-                let handle = CreateWindowExW(
-                    WS_EX_CLIENTEDGE,
-                    WC_LISTVIEWW,
-                    w!(""),
-                    WINDOW_STYLE(style_val),
-                0, 0, 800, 600, // Initial size, will be resized by parent
+            let style_val =
+                WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS;
+            let handle = CreateWindowExW(
+                WS_EX_CLIENTEDGE,
+                WC_LISTVIEWW,
+                w!(""),
+                WINDOW_STYLE(style_val),
+                0,
+                0,
+                800,
+                600, // Initial size, will be resized by parent
                 parent,
                 HMENU(id as isize), // Use ID as hMenu for child windows
-                None, // Instance
+                None,               // Instance
                 None,
             );
-            
+
             if handle.0 == 0 {
                 return Err(windows::core::Error::from_win32());
             }
-            
+
             // Set extended style via message
-            SendMessageW(handle, LVM_SETEXTENDEDLISTVIEWSTYLE, WPARAM(0), LPARAM(LVS_EX_CHECKBOXES as isize));
+            SendMessageW(
+                handle,
+                LVM_SETEXTENDEDLISTVIEWSTYLE,
+                WPARAM(0),
+                LPARAM(LVS_EX_CHECKBOXES as isize),
+            );
 
             Ok(Self { handle })
         }
     }
-// ... (skip unchanged methods up to get_selected_item_index) ...
-// ... (Wait, I need to replace methods at bottom, but I also need to update imports at top. replace_file_content limits. I will do imports and new first, then methods separately)
+    // ... (skip unchanged methods up to get_selected_item_index) ...
+    // ... (Wait, I need to replace methods at bottom, but I also need to update imports at top. replace_file_content limits. I will do imports and new first, then methods separately)
 
-// Actually I can do imports and new first.
+    // Actually I can do imports and new first.
 
     pub fn get_handle(&self) -> HWND {
         self.handle
@@ -59,21 +66,14 @@ impl ListView {
 
     pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
-             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                 self.handle,
                 HWND(0),
-                x, y,
-                width, height,
-                windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-            );
-             // Note: SWP_NOMOVE ignores x and y, so we must remove it if we want to move!
-             // Correcting flags: if we want to move, don't pass SWP_NOMOVE.
-             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                self.handle,
-                HWND(0),
-                x, y,
-                width, height,
-                windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                x,
+                y,
+                width,
+                height,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
             );
         }
     }
@@ -89,11 +89,11 @@ impl ListView {
 
             for (index, (name, width, fmt)) in columns.iter().enumerate() {
                 let mut text: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-                
+
                 let mut col = windows::Win32::UI::Controls::LVCOLUMNW {
-                    mask: windows::Win32::UI::Controls::LVCF_FMT 
-                        | windows::Win32::UI::Controls::LVCF_WIDTH 
-                        | windows::Win32::UI::Controls::LVCF_TEXT 
+                    mask: windows::Win32::UI::Controls::LVCF_FMT
+                        | windows::Win32::UI::Controls::LVCF_WIDTH
+                        | windows::Win32::UI::Controls::LVCF_TEXT
                         | windows::Win32::UI::Controls::LVCF_SUBITEM,
                     fmt: *fmt,
                     cx: *width,
@@ -125,7 +125,12 @@ impl ListView {
                 cchTextMax: text_name.len() as i32,
                 ..Default::default()
             };
-            SendMessageW(self.handle, windows::Win32::UI::Controls::LVM_INSERTITEMW, WPARAM(0), LPARAM(&mut item as *mut _ as isize));
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_INSERTITEMW,
+                WPARAM(0),
+                LPARAM(&mut item as *mut _ as isize),
+            );
 
             // Set SubItems
             self.set_subitem(index, 1, size);
@@ -136,7 +141,12 @@ impl ListView {
 
     pub fn delete_all_items(&self) {
         unsafe {
-            SendMessageW(self.handle, windows::Win32::UI::Controls::LVM_DELETEALLITEMS, WPARAM(0), LPARAM(0));
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_DELETEALLITEMS,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 
@@ -151,17 +161,22 @@ impl ListView {
                 cchTextMax: text_vec.len() as i32,
                 ..Default::default()
             };
-            SendMessageW(self.handle, windows::Win32::UI::Controls::LVM_SETITEMTEXTW, WPARAM(item_index as usize), LPARAM(&mut item as *mut _ as isize));
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_SETITEMTEXTW,
+                WPARAM(item_index as usize),
+                LPARAM(&mut item as *mut _ as isize),
+            );
         }
     }
 
     pub fn get_selected_item_index(&self) -> Option<i32> {
         unsafe {
             let idx = SendMessageW(
-                self.handle, 
-                windows::Win32::UI::Controls::LVM_GETNEXTITEM, 
+                self.handle,
+                windows::Win32::UI::Controls::LVM_GETNEXTITEM,
                 WPARAM(u32::MAX as usize), // -1 to start searching from beginning
-                LPARAM(windows::Win32::UI::Controls::LVNI_SELECTED as isize)
+                LPARAM(windows::Win32::UI::Controls::LVNI_SELECTED as isize),
             );
             if idx.0 != -1 {
                 Some(idx.0 as i32)
@@ -174,10 +189,10 @@ impl ListView {
     pub fn get_focused_item_index(&self) -> Option<i32> {
         unsafe {
             let idx = SendMessageW(
-                self.handle, 
-                windows::Win32::UI::Controls::LVM_GETNEXTITEM, 
-                WPARAM(u32::MAX as usize), 
-                LPARAM(windows::Win32::UI::Controls::LVNI_FOCUSED as isize)
+                self.handle,
+                windows::Win32::UI::Controls::LVM_GETNEXTITEM,
+                WPARAM(u32::MAX as usize),
+                LPARAM(windows::Win32::UI::Controls::LVNI_FOCUSED as isize),
             );
             if idx.0 != -1 {
                 Some(idx.0 as i32)
@@ -193,34 +208,41 @@ impl ListView {
                 self.handle,
                 windows::Win32::UI::Controls::LVM_ENSUREVISIBLE,
                 WPARAM(index as usize),
-                LPARAM(0) // Partial ok
+                LPARAM(0), // Partial ok
             );
         }
     }
 
     pub fn set_selected_item(&self, index: i32) {
         unsafe {
-            let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0 | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
+            let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0
+                | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
             let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(mask_val);
-            
+
             let mut item = windows::Win32::UI::Controls::LVITEMW {
                 stateMask: mask,
                 state: mask,
                 ..Default::default()
             };
-            
+
             SendMessageW(
-                self.handle, 
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE, 
-                WPARAM(index as usize), 
-                LPARAM(&mut item as *mut _ as isize)
+                self.handle,
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
+                WPARAM(index as usize),
+                LPARAM(&mut item as *mut _ as isize),
             );
         }
     }
 
     pub fn get_item_count(&self) -> i32 {
         unsafe {
-            SendMessageW(self.handle, windows::Win32::UI::Controls::LVM_GETITEMCOUNT, WPARAM(0), LPARAM(0)).0 as i32
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_GETITEMCOUNT,
+                WPARAM(0),
+                LPARAM(0),
+            )
+            .0 as i32
         }
     }
 
@@ -228,12 +250,13 @@ impl ListView {
         unsafe {
             // Get state image index
             let state = SendMessageW(
-                self.handle, 
-                windows::Win32::UI::Controls::LVM_GETITEMSTATE, 
-                WPARAM(index as usize), 
-                LPARAM(windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0 as isize)
-            ).0 as u32;
-            
+                self.handle,
+                windows::Win32::UI::Controls::LVM_GETITEMSTATE,
+                WPARAM(index as usize),
+                LPARAM(windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0 as isize),
+            )
+            .0 as u32;
+
             // Check if state image index is 2 (Checked)
             // Mask is 0xF000, shift is 12
             let image_index = (state & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0) >> 12;
@@ -248,8 +271,10 @@ impl ListView {
             // 1 = Unchecked, 2 = Checked
             let new_image_index = if is_sel { 1 } else { 2 };
             let state_val = new_image_index << 12;
-            
-            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0);
+
+            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(
+                windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0,
+            );
             let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(state_val);
 
             let mut item = windows::Win32::UI::Controls::LVITEMW {
@@ -257,12 +282,12 @@ impl ListView {
                 state: state,
                 ..Default::default()
             };
-            
+
             SendMessageW(
-                self.handle, 
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE, 
-                WPARAM(index as usize), 
-                LPARAM(&mut item as *mut _ as isize)
+                self.handle,
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
+                WPARAM(index as usize),
+                LPARAM(&mut item as *mut _ as isize),
             );
         }
     }
@@ -273,7 +298,9 @@ impl ListView {
             let new_image_index = if select { 2 } else { 1 };
             let state_val = new_image_index << 12;
 
-            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0);
+            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(
+                windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0,
+            );
             let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(state_val);
 
             let mut item = windows::Win32::UI::Controls::LVITEMW {
@@ -281,12 +308,12 @@ impl ListView {
                 state: state,
                 ..Default::default()
             };
-            
-             SendMessageW(
-                self.handle, 
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE, 
-                WPARAM((-1i32) as usize), 
-                LPARAM(&mut item as *mut _ as isize)
+
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
+                WPARAM((-1i32) as usize),
+                LPARAM(&mut item as *mut _ as isize),
             );
         }
     }
@@ -294,7 +321,9 @@ impl ListView {
     #[allow(dead_code)]
     pub fn set_item_focus(&self, index: i32) {
         unsafe {
-            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(windows::Win32::UI::Controls::LVIS_FOCUSED.0);
+            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(
+                windows::Win32::UI::Controls::LVIS_FOCUSED.0,
+            );
             let state = mask; // Set FOCUSED bit
 
             let mut item = windows::Win32::UI::Controls::LVITEMW {
@@ -302,19 +331,20 @@ impl ListView {
                 state: state,
                 ..Default::default()
             };
-            
-             SendMessageW(
-                self.handle, 
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE, 
-                WPARAM(index as usize), 
-                LPARAM(&mut item as *mut _ as isize)
+
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
+                WPARAM(index as usize),
+                LPARAM(&mut item as *mut _ as isize),
             );
         }
     }
 
     pub fn remove_selection_and_focus(&self, index: i32) {
         unsafe {
-            let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0 | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
+            let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0
+                | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
             let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(mask_val);
             let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0); // Clear bits
 
@@ -323,18 +353,18 @@ impl ListView {
                 state: state,
                 ..Default::default()
             };
-            
-             SendMessageW(
-                self.handle, 
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE, 
-                WPARAM(index as usize), 
-                LPARAM(&mut item as *mut _ as isize)
+
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
+                WPARAM(index as usize),
+                LPARAM(&mut item as *mut _ as isize),
             );
-             SendMessageW(
-                self.handle, 
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE, 
-                WPARAM(index as usize), 
-                LPARAM(&mut item as *mut _ as isize)
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
+                WPARAM(index as usize),
+                LPARAM(&mut item as *mut _ as isize),
             );
         }
     }
