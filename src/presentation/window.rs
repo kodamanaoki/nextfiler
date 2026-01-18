@@ -9,10 +9,10 @@ use crate::presentation::address_bar::AddressBar;
 use crate::presentation::listview::ListView;
 use std::path::PathBuf;
 use std::sync::Arc;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM, TRUE};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM, TRUE, POINT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    LVN_KEYDOWN, NM_DBLCLK, NM_RETURN, NM_CLICK, NMHDR, NMLVKEYDOWN, NMITEMACTIVATE,
+    LVN_KEYDOWN, NM_DBLCLK, NM_RETURN, NM_CLICK, NMHDR, NMLVKEYDOWN, NMITEMACTIVATE, NM_RCLICK,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, SetFocus, VK_BACK, VK_DELETE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
@@ -24,6 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE,
     WM_COMMAND, WM_CREATE, WM_DESTROY, WM_NOTIFY, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
     DestroyWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    CreatePopupMenu, AppendMenuW, TrackPopupMenu, GetCursorPos, DestroyMenu,
+    TPM_LEFTALIGN, TPM_TOPALIGN, TPM_RIGHTBUTTON, MF_STRING, MF_SEPARATOR,
 };
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::core::{PCWSTR, w};
@@ -557,6 +559,26 @@ impl MainWindow {
                     let id_val = id as usize;
                     if id_val == menu::IDM_FILE_EXIT {
                         PostQuitMessage(0);
+                    } else if id_val == menu::IDM_FILE_OPEN {
+                         let active_idx = (*state_ptr).active_pane_index;
+                         if let Some(lv) = &(*state_ptr).panes[active_idx].list_view {
+                             if let Some(index) = lv.get_focused_item_index() {
+                                 if let Some(item) = (*state_ptr).panes[active_idx].current_items.get(index as usize) {
+                                     if item.file_type.is_dir() {
+                                         if (*state_ptr).panes[active_idx].navigator.set_path(item.path.clone()).is_ok() {
+                                              let _ = (*state_ptr).refresh_active_pane(Some(""));
+                                         }
+                                     } else {
+                                         use windows::Win32::UI::Shell::ShellExecuteW;
+                                         use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+                                         
+                                         let path_hstring = windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
+                                         let operation = windows::core::w!("open");
+                                         let _ = ShellExecuteW(window, operation, PCWSTR(path_hstring.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOW);
+                                     }
+                                 }
+                             }
+                         }
                     } else if id_val == menu::IDM_VIEW_REFRESH {
                         let _ = (*state_ptr).refresh_active_pane(None);
                     } else if id_val == menu::IDM_DIR_NEW
@@ -1257,6 +1279,46 @@ impl MainWindow {
                         // If we clicked whitespace, return 1 to prevent deselection
                         if suppress_default {
                             return LRESULT(1);
+                        }
+                    } else if (*nmhdr).code == NM_RCLICK {
+                        let item_activate = lparam.0 as *const NMITEMACTIVATE;
+                        if !item_activate.is_null() {
+                            let item_index = (*item_activate).iItem;
+
+                            if let Ok(h_menu) = CreatePopupMenu() {
+                                if item_index != -1 {
+                                    // Item Menu
+                                    let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_FILE_OPEN, w!("開く(&O)"));
+                                    let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, PCWSTR::null());
+                                    let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_COPY, w!("コピー(&C)"));
+                                    let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_MOVE, w!("移動(&M)"));
+                                    let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, PCWSTR::null());
+                                    let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_RENAME, w!("名前変更(&R)"));
+                                    let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_DELETE, w!("削除(&D)"));
+                                } else {
+                                    // Background Menu
+                                    let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_VIEW_REFRESH, w!("最新の情報に更新(&R)"));
+                                    let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, PCWSTR::null());
+                                    let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_DIR_NEW, w!("新規作成(&N)"));
+                                    let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_SELECT_ALL, w!("すべて選択(&A)"));
+                                }
+
+                                let mut point = POINT::default();
+                                let _ = GetCursorPos(&mut point);
+
+                                windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(window);
+
+                                let _ = TrackPopupMenu(
+                                    h_menu,
+                                    TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
+                                    point.x,
+                                    point.y,
+                                    0,
+                                    window,
+                                    None,
+                                );
+                                let _ = DestroyMenu(h_menu);
+                            }
                         }
                     }
                 }

@@ -1,10 +1,11 @@
-use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateMenu, CreatePopupMenu, AppendMenuW, SetMenu, MF_STRING, MF_POPUP, MF_SEPARATOR,
+    AppendMenuW, CreateMenu, CreatePopupMenu, MF_POPUP, MF_SEPARATOR, MF_STRING, SetMenu,
 };
+use windows::core::{PCWSTR, w};
 
 // Menu Command IDs
+pub const IDM_FILE_OPEN: usize = 100;
 pub const IDM_FILE_EXIT: usize = 101;
 pub const IDM_DIR_NEW: usize = 111;
 pub const IDM_EDIT_COPY: usize = 121;
@@ -27,7 +28,12 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
         // 2. Directory (ディレクトリ)
         let h_dir_menu = CreatePopupMenu()?;
         AppendMenuW(h_dir_menu, MF_STRING, IDM_DIR_NEW, w!("新規作成(&N)"))?;
-        AppendMenuW(h_menu, MF_POPUP, h_dir_menu.0 as usize, w!("ディレクトリ(&D)"))?;
+        AppendMenuW(
+            h_menu,
+            MF_POPUP,
+            h_dir_menu.0 as usize,
+            w!("ディレクトリ(&D)"),
+        )?;
 
         // 3. Edit (編集)
         let h_edit_menu = CreatePopupMenu()?;
@@ -36,12 +42,22 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
         AppendMenuW(h_edit_menu, MF_STRING, IDM_EDIT_DELETE, w!("削除(&D)"))?;
         AppendMenuW(h_edit_menu, MF_STRING, IDM_EDIT_RENAME, w!("名前変更(&R)"))?;
         AppendMenuW(h_edit_menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-        AppendMenuW(h_edit_menu, MF_STRING, IDM_EDIT_SELECT_ALL, w!("すべて選択(&A)"))?;
+        AppendMenuW(
+            h_edit_menu,
+            MF_STRING,
+            IDM_EDIT_SELECT_ALL,
+            w!("すべて選択(&A)"),
+        )?;
         AppendMenuW(h_menu, MF_POPUP, h_edit_menu.0 as usize, w!("編集(&E)"))?;
 
         // 4. View (表示)
         let h_view_menu = CreatePopupMenu()?;
-        AppendMenuW(h_view_menu, MF_STRING, IDM_VIEW_REFRESH, w!("最新の情報に更新(&R)"))?;
+        AppendMenuW(
+            h_view_menu,
+            MF_STRING,
+            IDM_VIEW_REFRESH,
+            w!("最新の情報に更新(&R)"),
+        )?;
         AppendMenuW(h_menu, MF_POPUP, h_view_menu.0 as usize, w!("表示(&V)"))?;
 
         // 5. Tools (ツール)
@@ -56,7 +72,12 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
 
         // 7. Help (ヘルプ)
         let h_help_menu = CreatePopupMenu()?;
-        AppendMenuW(h_help_menu, MF_STRING, IDM_HELP_ABOUT, w!("バージョン情報(&A)"))?;
+        AppendMenuW(
+            h_help_menu,
+            MF_STRING,
+            IDM_HELP_ABOUT,
+            w!("バージョン情報(&A)"),
+        )?;
         AppendMenuW(h_menu, MF_POPUP, h_help_menu.0 as usize, w!("ヘルプ(&H)"))?;
 
         SetMenu(window, h_menu)?;
