@@ -2,6 +2,8 @@ use crate::application::file_service::{FileService, WM_APP_FILE_OP_COMPLETE};
 use crate::application::history_manager::HistoryManager;
 use crate::application::navigator::Navigator;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
+use crate::infrastructure::config_repository::ConfigRepository;
+use crate::domain::config::{AppConfig, WindowConfig};
 use crate::presentation::address_bar::AddressBar;
 // use crate::presentation::drive_bar::DriveBar;
 use crate::presentation::listview::ListView;
@@ -14,13 +16,14 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, SetFocus, VK_BACK, VK_DELETE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
+    SetCapture, ReleaseCapture,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CBN_SELCHANGE, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG,
+    CBN_SELCHANGE, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDC_SIZEWE, LoadCursorW, MSG, SetCursor,
     PostQuitMessage, RegisterClassW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE,
     WM_COMMAND, WM_CREATE, WM_DESTROY, WM_NOTIFY, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
-    DestroyWindow,
+    DestroyWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::core::{PCWSTR, w};
@@ -67,10 +70,11 @@ struct WindowState {
     status_bar: Option<StatusBar>,
     file_service: Option<FileService>,
     history_manager: Arc<HistoryManager>,
+    config_repository: Option<ConfigRepository>,
 }
 
 impl WindowState {
-    fn new() -> Self {
+    fn new(config: &AppConfig) -> Self {
         let fs = Arc::new(LocalFileSystem);
         // Start at C:\ by default for now
         let start_path = PathBuf::from("C:\\");
@@ -81,10 +85,18 @@ impl WindowState {
         // history_manager.add_registered("C:\\".to_string());
         // history_manager.add_registered("D:\\".to_string());
 
+        let mut panes = vec![pane];
+        if config.window.is_dual_pane {
+             let fs2 = Arc::new(LocalFileSystem);
+             let start_path2 = PathBuf::from("C:\\");
+             let pane2 = Pane::new(start_path2, fs2);
+             panes.push(pane2);
+        }
+
         Self {
-            panes: vec![pane],
+            panes,
             active_pane_index: 0,
-            splitter_pos: 0.5,
+            splitter_pos: config.window.splitter_pos,
             _is_dragging_splitter: false,
             address_bar: None,
             // drive_bar: None,
@@ -92,6 +104,7 @@ impl WindowState {
             status_bar: None,
             file_service: None,
             history_manager,
+            config_repository: None,
         }
     }
 
@@ -294,8 +307,14 @@ impl MainWindow {
 
             RegisterClassW(&wc);
 
+            // Load config
+            // Use current directory for config file
+            let config_repo = ConfigRepository::new("config.toml");
+            let config = config_repo.load();
+
             // Create initial state
-            let state = Box::new(WindowState::new());
+            let mut state = Box::new(WindowState::new(&config));
+            state.config_repository = Some(config_repo);
 
             // Convert Rust string to UTF-16 null-terminated vector for Windows API
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
@@ -306,10 +325,10 @@ impl MainWindow {
                 class_name,
                 title_pcwstr,
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                config.window.x,
+                config.window.y,
+                config.window.width,
+                config.window.height,
                 None,
                 None,
                 instance,
@@ -318,6 +337,10 @@ impl MainWindow {
 
             if handle.0 == 0 {
                 return Err(windows::core::Error::from_win32());
+            }
+            
+            if config.window.is_maximized {
+                 windows::Win32::UI::WindowsAndMessaging::ShowWindow(handle, windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED);
             }
 
             Ok(Self { handle })
@@ -485,6 +508,44 @@ impl MainWindow {
                         SetFocus(lv.get_handle());
                     }
                 }
+                LRESULT(0)
+            },
+
+            WM_DESTROY => unsafe {
+                if !state_ptr.is_null() {
+                    // Save config before exit
+                    if let Some(repo) = &(*state_ptr).config_repository {
+                        use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+                        
+                        let mut wp = WINDOWPLACEMENT::default();
+                        wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                        
+                        if GetWindowPlacement(window, &mut wp).is_ok() {
+                            let rect = wp.rcNormalPosition;
+                            let width = rect.right - rect.left;
+                            let height = rect.bottom - rect.top;
+                            let is_maximized = wp.showCmd == windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32;
+                            
+                            let config = AppConfig {
+                                window: WindowConfig {
+                                    x: rect.left,
+                                    y: rect.top,
+                                    width,
+                                    height,
+                                    is_maximized,
+                                    is_dual_pane: (*state_ptr).panes.len() == 2,
+                                    splitter_pos: (*state_ptr).splitter_pos,
+                                },
+                            };
+                            
+                            let _ = repo.save(&config);
+                        }
+                    }
+                    
+                    // Cleanup state
+                    let _ = Box::from_raw(state_ptr);
+                }
+                PostQuitMessage(0);
                 LRESULT(0)
             },
 
@@ -968,6 +1029,14 @@ impl MainWindow {
                             lv.set_columns();
                             (*state_ptr).panes[0].list_view = Some(lv);
                         }
+                        
+                        // If dual pane, we need to create the second listview
+                        if (*state_ptr).panes.len() == 2 {
+                             if let Ok(lv2) = super::listview::ListView::new(window, ID_LISTVIEW_2) {
+                                 lv2.set_columns();
+                                 (*state_ptr).panes[1].list_view = Some(lv2);
+                             }
+                        }
                         if let Ok(ab) = address_bar {
                             // Populate history from history manager
                             let history = (*state_ptr).history_manager.get_history();
@@ -1193,13 +1262,77 @@ impl MainWindow {
                 }
                 LRESULT(0)
             },
-            WM_DESTROY => {
-                unsafe {
-                    let _ = Box::from_raw(state_ptr); // Drop state
-                    PostQuitMessage(0);
+
+            WM_LBUTTONDOWN => unsafe {
+                if !state_ptr.is_null() {
+                    let x = (lparam.0 & 0xFFFF) as i32;
+                    let _y = ((lparam.0 >> 16) & 0xFFFF) as i32;
+                    let count = (*state_ptr).panes.len();
+                    
+                    if count == 2 {
+                        let mut rect = RECT::default();
+                        let _ = GetClientRect(window, &mut rect);
+                        let width = rect.right - rect.left;
+                        let split_x = ((*state_ptr).splitter_pos * width as f32) as i32;
+                        
+                        if (x - split_x).abs() < 5 {
+                            (*state_ptr)._is_dragging_splitter = true;
+                            SetCapture(window);
+                        }
+                    }
                 }
                 LRESULT(0)
-            }
+            },
+
+            WM_LBUTTONUP => unsafe {
+                if !state_ptr.is_null() {
+                    if (*state_ptr)._is_dragging_splitter {
+                        (*state_ptr)._is_dragging_splitter = false;
+                        let _ = ReleaseCapture();
+                    }
+                }
+                LRESULT(0)
+            },
+
+            WM_MOUSEMOVE => unsafe {
+                if !state_ptr.is_null() {
+                    let x = (lparam.0 & 0xFFFF) as i32;
+                    let count = (*state_ptr).panes.len();
+
+                    if count == 2 {
+                        let mut rect = RECT::default();
+                        let _ = GetClientRect(window, &mut rect);
+                        let width = rect.right - rect.left;
+                        
+                        // Cursor change logic
+                        let split_x = ((*state_ptr).splitter_pos * width as f32) as i32;
+                        if (*state_ptr)._is_dragging_splitter || (x - split_x).abs() < 5 {
+                             let cursor = LoadCursorW(None, IDC_SIZEWE).unwrap_or_default();
+                             SetCursor(cursor);
+                        }
+
+                        if (*state_ptr)._is_dragging_splitter && width > 0 {
+                            let mut new_pos = x as f32 / width as f32;
+                            // Clamp
+                            if new_pos < 0.1 { new_pos = 0.1; }
+                            if new_pos > 0.9 { new_pos = 0.9; }
+                            
+                            (*state_ptr).splitter_pos = new_pos;
+                            
+                            // Trigger resize
+                             windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                                window,
+                                windows::Win32::UI::WindowsAndMessaging::WM_SIZE,
+                                WPARAM(0),
+                                LPARAM(((rect.bottom - rect.top) as isize) << 16 | (rect.right - rect.left) as isize),
+                            );
+                            InvalidateRect(window, None, TRUE);
+                        }
+                    }
+                }
+                LRESULT(0)
+            },
+
             _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
         }
     }
