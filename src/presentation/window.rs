@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM, TRUE, POINT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::Graphics::Gdi::{HBRUSH, COLOR_WINDOW};
 use windows::Win32::UI::Controls::{
     LVN_KEYDOWN, NM_DBLCLK, NM_RETURN, NM_CLICK, NMHDR, NMLVKEYDOWN, NMITEMACTIVATE, NM_RCLICK,
 };
@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDC_SIZEWE, LoadCursorW, MSG, SetCursor,
     PostQuitMessage, RegisterClassW, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE,
     WM_COMMAND, WM_CREATE, WM_DESTROY, WM_NOTIFY, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE, WS_CLIPCHILDREN,
-    DestroyWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, COLOR_WINDOW,
+    DestroyWindow, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     CreatePopupMenu, AppendMenuW, TrackPopupMenu, GetCursorPos, DestroyMenu,
     TPM_LEFTALIGN, TPM_TOPALIGN, TPM_RIGHTBUTTON, MF_STRING, MF_SEPARATOR,
 };
