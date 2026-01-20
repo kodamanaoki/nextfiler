@@ -411,7 +411,7 @@ impl MainWindow {
                         if vkey == VK_UP.0 || vkey == VK_DOWN.0 || vkey == VK_LEFT.0 || vkey == VK_RIGHT.0 ||
                            vkey == VK_PRIOR.0 || vkey == VK_NEXT.0 || // PageUp, PageDown
                            vkey == VK_SHIFT.0 || vkey == VK_CONTROL.0 || vkey == VK_MENU.0 ||
-                           vkey == VK_TAB.0 || vkey == VK_ESCAPE.0 || vkey == VK_F5.0 ||
+                           vkey == VK_TAB.0 || vkey == VK_F5.0 || // VK_ESCAPE removed
                            vkey == VK_RETURN.0 || vkey == VK_BACK.0
                         {
                             // Do nothing, let DispatchMessage handle it
@@ -434,6 +434,7 @@ impl MainWindow {
                                 || vkey == 0x41 // A
                                 || vkey == 0x52 // R (Rename)
                                 || vkey == 0xDC
+                                || vkey == VK_ESCAPE.0 // Escape
                             // Backslash (VK_OEM_5)
                             {
                                 windows::Win32::UI::WindowsAndMessaging::SendMessageW(
@@ -1024,7 +1025,16 @@ impl MainWindow {
                             SetFocus(lv.get_handle());
                         }
                     }
+                } else if vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 {
+                    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_YESNO, MB_ICONQUESTION, IDYES};
+                    let text = w!("終了しますか？");
+                    let title = w!("確認");
+                    let result = MessageBoxW(window, text, title, MB_YESNO | MB_ICONQUESTION);
+                    if result == IDYES {
+                        PostQuitMessage(0);
+                    }
                 }
+
                 LRESULT(0)
             },
             windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS => {
