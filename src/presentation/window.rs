@@ -74,15 +74,14 @@ struct WindowState {
     file_service: Option<FileService>,
     history_manager: Arc<HistoryManager>,
     config_repository: Option<ConfigRepository>,
+    file_system: Arc<LocalFileSystem>,
 }
 
 impl WindowState {
-    fn new(config: &AppConfig) -> Self {
-        let fs = Arc::new(LocalFileSystem);
+    fn new(config: &AppConfig, fs: Arc<LocalFileSystem>, history_manager: Arc<HistoryManager>) -> Self {
         // Start at C:\ by default for now
-        let start_path = PathBuf::from("C:\\");
-        let pane = Pane::new(start_path, fs);
-        let history_manager = Arc::new(HistoryManager::new());
+        let start_path = std::path::PathBuf::from("C:\\");
+        let pane = Pane::new(start_path, fs.clone());
 
         // Pre-populate some registered folders for testing
         // history_manager.add_registered("C:\\".to_string());
@@ -90,9 +89,8 @@ impl WindowState {
 
         let mut panes = vec![pane];
         if config.window.is_dual_pane {
-             let fs2 = Arc::new(LocalFileSystem);
-             let start_path2 = PathBuf::from("C:\\");
-             let pane2 = Pane::new(start_path2, fs2);
+             let start_path2 = std::path::PathBuf::from("C:\\");
+             let pane2 = Pane::new(start_path2, fs.clone());
              panes.push(pane2);
         }
 
@@ -108,6 +106,7 @@ impl WindowState {
             file_service: None,
             history_manager,
             config_repository: None,
+            file_system: fs,
         }
     }
 
@@ -260,7 +259,7 @@ impl WindowState {
         if enable {
             if self.panes.len() < 2 {
                 let current_path = self.panes[self.active_pane_index].navigator.get_current_path().to_path_buf();
-                let fs = Arc::new(LocalFileSystem);
+                let fs = self.file_system.clone();
                 let mut pane = Pane::new(current_path, fs);
                 
                 // Init ListView with ID 5
@@ -295,7 +294,13 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
-    pub fn new(title: &str, config: AppConfig, config_repository: ConfigRepository) -> Result<Self, windows::core::Error> {
+    pub fn new(
+        title: &str,
+        config: AppConfig,
+        config_repository: ConfigRepository,
+        fs: Arc<LocalFileSystem>,
+        history_manager: Arc<HistoryManager>,
+    ) -> Result<Self, windows::core::Error> {
         unsafe {
             let instance = GetModuleHandleW(None)?;
             let class_name = w!("NextFilerWindow");
@@ -312,7 +317,7 @@ impl MainWindow {
             RegisterClassW(&wc);
 
             // Create initial state
-            let mut state = Box::new(WindowState::new(&config));
+            let mut state = Box::new(WindowState::new(&config, fs, history_manager));
             state.config_repository = Some(config_repository);
 
             // Convert Rust string to UTF-16 null-terminated vector for Windows API
