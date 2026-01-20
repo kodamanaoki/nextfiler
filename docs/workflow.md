@@ -10,6 +10,10 @@ When confirming the completion of a build, follow these steps:
     *   Use tools like `read_terminal` or `command_status` to ensure the compilation was successful (exit code 0) and to check for warnings/errors.
 3.  **Confirm Success**: Only proceed if the build was clean or errors are understood.
 
+## Artifacts
+
+All artifacts (including `task.md`, `implementation_plan.md`, `walkthrough.md`) must be written in **Japanese** (日本語).
+
 ## Version Control (GitKraken)
 
 Use the GitKraken MCP server tools to manage version control.

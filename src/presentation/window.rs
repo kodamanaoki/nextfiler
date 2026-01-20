@@ -295,7 +295,7 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
-    pub fn new(title: &str) -> Result<Self, windows::core::Error> {
+    pub fn new(title: &str, config: AppConfig, config_repository: ConfigRepository) -> Result<Self, windows::core::Error> {
         unsafe {
             let instance = GetModuleHandleW(None)?;
             let class_name = w!("NextFilerWindow");
@@ -311,14 +311,9 @@ impl MainWindow {
 
             RegisterClassW(&wc);
 
-            // Load config
-            // Use current directory for config file
-            let config_repo = ConfigRepository::new("config.toml");
-            let config = config_repo.load();
-
             // Create initial state
             let mut state = Box::new(WindowState::new(&config));
-            state.config_repository = Some(config_repo);
+            state.config_repository = Some(config_repository);
 
             // Convert Rust string to UTF-16 null-terminated vector for Windows API
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
