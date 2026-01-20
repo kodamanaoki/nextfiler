@@ -33,7 +33,7 @@ impl ConfigRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::config::WindowConfig;
+
     use std::fs;
 
     #[test]
