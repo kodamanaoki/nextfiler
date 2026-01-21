@@ -1,35 +1,36 @@
-# Development Workflow
+# 開発ワークフロー
 
-## Build Verification
+## ビルド検証
 
-When confirming the completion of a build, follow these steps:
+ビルド完了を確認する際は、以下の手順に従ってください：
 
-1.  **Execute Build Command**: Run `cargo build` (or `cargo run`, `cargo check`).
-2.  **Capture Terminal State**: Explicitly obtain the state of the terminal (output, exit code) to verify the result.
-    *   Do not rely solely on visual cues if running in a background process.
-    *   Use tools like `read_terminal` or `command_status` to ensure the compilation was successful (exit code 0) and to check for warnings/errors.
-3.  **Confirm Success**: Only proceed if the build was clean or errors are understood.
+1.  **ビルドコマンドの実行**: `cargo build` (または `cargo run`, `cargo check`) を実行します。
+2.  **ターミナル状態の取得**: ターミナルの状態（出力、終了コード）を明示的に取得し、結果を検証します。
+    *   バックグラウンドプロセスで実行している場合、視覚的な手がかりだけに頼らないでください。
+    *   `read_terminal` や `command_status` などのツールを使用して、コンパイルが成功したこと（終了コード 0）を確認し、警告やエラーがないか確認してください。
+3.  **成功の確認**: ビルドがクリーンであるか、エラーが理解できている場合のみ先に進んでください。
+4.  **警告の修正**: 警告はエラーとして扱ってください。すべての警告が解決されていることを確認し、見逃さないようにしてください。
 
-## Artifacts
+## アーティファクト
 
-All artifacts (including `task.md`, `implementation_plan.md`, `walkthrough.md`) must be written in **Japanese** (日本語).
+すべてのアーティファクト（`task.md`, `implementation_plan.md`, `walkthrough.md` を含む）は **日本語** で記述してください。
 
-## Version Control (GitKraken)
+## バージョン管理 (GitKraken)
 
-Use the GitKraken MCP server tools to manage version control.
+GitKraken MCPサーバーツールを使用してバージョン管理を行ってください。
 
-1.  **Check Status**:
-    *   Tool: `mcp_GitKraken_git_status`
-    *   Action: Verify which files have been modified.
-2.  **Stage Changes**:
-    *   Tool: `mcp_GitKraken_git_add_or_commit`
-    *   Action: `add`
-    *   Description: Add specific files or all changes to the stage.
-3.  **Commit Changes**:
-    *   Tool: `mcp_GitKraken_git_add_or_commit`
-    *   Action: `commit`
-    *   Message: Provide a concise and descriptive commit message in Japanese.
-4.  **Push to Remote**:
-    *   Tool: `mcp_GitKraken_git_push`
-    *   Action: Push the commits to the remote repository.
-    *   Note: Ensure you are on the correct branch before pushing.
+1.  **ステータスの確認**:
+    *   ツール: `mcp_GitKraken_git_status`
+    *   アクション: 変更されたファイルを確認します。
+2.  **変更のステージング**:
+    *   ツール: `mcp_GitKraken_git_add_or_commit`
+    *   アクション: `add`
+    *   説明: 特定のファイルまたはすべての変更をステージに追加します。
+3.  **変更のコミット**:
+    *   ツール: `mcp_GitKraken_git_add_or_commit`
+    *   アクション: `commit`
+    *   メッセージ: 簡潔でわかりやすいコミットメッセージを日本語で記述してください。
+4.  **リモートへのプッシュ**:
+    *   ツール: `mcp_GitKraken_git_push`
+    *   アクション: コミットをリモートリポジトリにプッシュします。
+    *   注意: プッシュする前に正しいブランチにいることを確認してください。
