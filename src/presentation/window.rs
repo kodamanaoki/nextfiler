@@ -53,11 +53,49 @@ const KEY_1: u16 = 0x31;
 const KEY_2: u16 = 0x32;
 const KEY_BACKSLASH: u16 = 0xDC;
 
-struct Pane {
+pub(super) struct Pane {
     navigator: Navigator,
     list_view: Option<ListView>,
     current_items: Vec<crate::domain::FileItem>,
     temp_focused_index: Option<i32>,
+}
+
+impl Pane {
+    pub fn get_current_path(&self) -> &std::path::Path {
+        self.navigator.get_current_path()
+    }
+
+    pub fn get_selected_paths(&self) -> Vec<std::path::PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(lv) = &self.list_view {
+            let count = lv.get_item_count();
+            for i in 0..count {
+                if lv.is_selected(i) {
+                    if let Some(item) = self.current_items.get(i as usize) {
+                        paths.push(item.path.clone());
+                    }
+                }
+            }
+            if paths.is_empty() {
+                if let Some(index) = lv.get_focused_item_index() {
+                    if let Some(item) = self.current_items.get(index as usize) {
+                        paths.push(item.path.clone());
+                    }
+                }
+            }
+        }
+        paths
+    }
+
+    pub fn get_focused_index(&self) -> Option<i32> {
+        self.list_view
+            .as_ref()
+            .and_then(|lv| lv.get_focused_item_index())
+    }
+
+    pub fn set_temp_focused_index(&mut self, index: Option<i32>) {
+        self.temp_focused_index = index;
+    }
 }
 
 impl Pane {
