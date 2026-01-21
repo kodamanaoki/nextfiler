@@ -8,3 +8,4 @@ pub mod property_dialog;
 pub mod status_bar;
 pub mod toolbar;
 pub mod window;
+pub mod window_methods;
