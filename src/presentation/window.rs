@@ -41,6 +41,18 @@ const ID_STATUSBAR: i32 = 4;
 const ID_LISTVIEW_2: i32 = 5;
 const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
+// Key Constants
+const KEY_A: u16 = 0x41;
+const KEY_C: u16 = 0x43;
+const KEY_D: u16 = 0x44;
+const KEY_K: u16 = 0x4B;
+const KEY_L: u16 = 0x4C;
+const KEY_M: u16 = 0x4D;
+const KEY_R: u16 = 0x52;
+const KEY_1: u16 = 0x31;
+const KEY_2: u16 = 0x32;
+const KEY_BACKSLASH: u16 = 0xDC;
+
 struct Pane {
     navigator: Navigator,
     list_view: Option<ListView>,
@@ -265,6 +277,118 @@ impl WindowState {
         }
 
         Ok(())
+    }
+
+    fn handle_create_dir(&self, active_idx: usize) {
+        if let Some(fs) = &self.file_service {
+            let current_path = self.panes[active_idx].navigator.get_current_path();
+            fs.request_create_dir(current_path.clone());
+        }
+    }
+
+    fn handle_batch_delete(&mut self, active_idx: usize) {
+        let mut paths_to_delete = Vec::new();
+        let mut focused_index_to_save = None;
+
+        if let Some(lv) = &self.panes[active_idx].list_view {
+            // Save focused index before delete
+            if let Some(index) = lv.get_focused_item_index() {
+                focused_index_to_save = Some(index);
+            }
+
+            let count = lv.get_item_count();
+            for i in 0..count {
+                if lv.is_selected(i) {
+                    if let Some(item) = self.panes[active_idx].current_items.get(i as usize) {
+                        paths_to_delete.push(item.path.clone());
+                    }
+                }
+            }
+            if paths_to_delete.is_empty() {
+                if let Some(index) = focused_index_to_save {
+                    if let Some(item) = self.panes[active_idx].current_items.get(index as usize) {
+                        paths_to_delete.push(item.path.clone());
+                    }
+                }
+            }
+        }
+
+        if let Some(index) = focused_index_to_save {
+            self.panes[active_idx].temp_focused_index = Some(index);
+        }
+
+        if let Some(fs) = &self.file_service {
+            fs.request_delete_items(paths_to_delete);
+        }
+    }
+
+    fn handle_batch_copy_move(&mut self, active_idx: usize, is_move: bool, window: HWND) {
+        let mut paths = Vec::new();
+        if let Some(lv) = &self.panes[active_idx].list_view {
+            let count = lv.get_item_count();
+            for i in 0..count {
+                if lv.is_selected(i) {
+                    if let Some(item) = self.panes[active_idx].current_items.get(i as usize) {
+                        paths.push(item.path.clone());
+                    }
+                }
+            }
+            if paths.is_empty() {
+                if let Some(index) = lv.get_focused_item_index() {
+                    if let Some(item) = self.panes[active_idx].current_items.get(index as usize) {
+                        paths.push(item.path.clone());
+                    }
+                }
+            }
+        }
+
+        if !paths.is_empty() {
+            let pane_count = self.panes.len();
+            if pane_count > 1 {
+                // Dual Pane: Direct Copy/Move
+                let dest_idx = (active_idx + 1) % pane_count;
+                let dest_path_buf = self.panes[dest_idx]
+                    .navigator
+                    .get_current_path()
+                    .to_path_buf();
+                if let Some(fs) = &self.file_service {
+                    if !is_move {
+                        fs.request_copy_items(paths, dest_path_buf);
+                    } else {
+                        fs.request_move_items(paths, dest_path_buf);
+                    }
+                }
+            } else {
+                // Single Pane: Dialog
+                let title = if !is_move { "Copy to..." } else { "Move to..." };
+                let current_path_str = self.panes[active_idx]
+                    .navigator
+                    .get_current_path()
+                    .to_string_lossy()
+                    .to_string();
+
+                let dialog = crate::presentation::file_operation_dialog::FileOperationDialog::new(
+                    window,
+                    self.history_manager.clone(),
+                );
+                if let Some(dest_str) = dialog.show(title, &current_path_str) {
+                    // Add to history
+                    self.history_manager.add_history(dest_str.clone());
+                    if let Some(ab) = &self.address_bar {
+                        ab.add_history(&dest_str);
+                    }
+
+                    let dest_path = PathBuf::from(dest_str);
+                    if let Some(fs) = &self.file_service {
+                        if !is_move {
+                            fs.request_copy_items(paths, dest_path);
+                        } else {
+                            fs.request_move_items(paths, dest_path);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn set_dual_mode(&mut self, enable: bool, window: HWND) {
@@ -836,6 +960,8 @@ impl MainWindow {
                 }
             }
         } else if vkey == VK_HOME.0 {
+            // Toggle select all (same as Ctrl+A behavior in some file managers?)
+            // Existing logic: toggle selection of all items relative to "any checked"
             let active_idx = state.active_pane_index;
             if let Some(lv) = &state.panes[active_idx].list_view {
                 let count = lv.get_item_count();
@@ -844,130 +970,15 @@ impl MainWindow {
                     lv.select_all(!any_checked);
                 }
             }
-        } else if vkey == 0x4B {
-            // 'K' key
-            if let Some(fs) = &state.file_service {
-                let active_idx = state.active_pane_index;
-                let current_path = state.panes[active_idx].navigator.get_current_path();
-                fs.request_create_dir(current_path.clone());
-            }
-        } else if vkey == VK_DELETE.0 || vkey == 0x44 {
-            let active_idx = state.active_pane_index;
-
-            let mut paths_to_delete = Vec::new();
-            let mut focused_index_to_save = None;
-
-            if let Some(lv) = &state.panes[active_idx].list_view {
-                // Save focused index before delete
-                if let Some(index) = lv.get_focused_item_index() {
-                    focused_index_to_save = Some(index);
-                }
-
-                let count = lv.get_item_count();
-                for i in 0..count {
-                    if lv.is_selected(i) {
-                        if let Some(item) = state.panes[active_idx].current_items.get(i as usize) {
-                            paths_to_delete.push(item.path.clone());
-                        }
-                    }
-                }
-                if paths_to_delete.is_empty() {
-                    if let Some(index) = focused_index_to_save {
-                        if let Some(item) =
-                            state.panes[active_idx].current_items.get(index as usize)
-                        {
-                            paths_to_delete.push(item.path.clone());
-                        }
-                    }
-                }
-            }
-
-            if let Some(index) = focused_index_to_save {
-                state.panes[active_idx].temp_focused_index = Some(index);
-            }
-
-            if let Some(fs) = &state.file_service {
-                fs.request_delete_items(paths_to_delete);
-            }
-        } else if vkey == 0x43 || vkey == 0x4D {
-            // 'C' (Copy) or 'M' (Move)
-            let active_idx = state.active_pane_index;
-            if let Some(lv) = &state.panes[active_idx].list_view {
-                // Gather selected paths
-                let mut paths = Vec::new();
-                let count = lv.get_item_count();
-                for i in 0..count {
-                    if lv.is_selected(i) {
-                        if let Some(item) = state.panes[active_idx].current_items.get(i as usize) {
-                            paths.push(item.path.clone());
-                        }
-                    }
-                }
-                if paths.is_empty() {
-                    if let Some(index) = lv.get_focused_item_index() {
-                        if let Some(item) =
-                            state.panes[active_idx].current_items.get(index as usize)
-                        {
-                            paths.push(item.path.clone());
-                        }
-                    }
-                }
-
-                if !paths.is_empty() {
-                    let pane_count = state.panes.len();
-                    if pane_count > 1 {
-                        // Dual Pane: Direct Copy/Move
-                        let dest_idx = (active_idx + 1) % pane_count;
-                        let dest_path_buf = state.panes[dest_idx]
-                            .navigator
-                            .get_current_path()
-                            .to_path_buf();
-                        if let Some(fs) = &state.file_service {
-                            if vkey == 0x43 {
-                                fs.request_copy_items(paths, dest_path_buf);
-                            } else {
-                                fs.request_move_items(paths, dest_path_buf);
-                            }
-                        }
-                        // No history update needed for direct operation
-                    } else {
-                        // Single Pane: Dialog
-                        let title = if vkey == 0x43 {
-                            "Copy to..."
-                        } else {
-                            "Move to..."
-                        };
-                        let current_path_str = state.panes[active_idx]
-                            .navigator
-                            .get_current_path()
-                            .to_string_lossy()
-                            .to_string();
-
-                        let dialog =
-                            crate::presentation::file_operation_dialog::FileOperationDialog::new(
-                                window,
-                                state.history_manager.clone(),
-                            );
-                        if let Some(dest_str) = dialog.show(title, &current_path_str) {
-                            // Add to history
-                            state.history_manager.add_history(dest_str.clone());
-                            if let Some(ab) = &state.address_bar {
-                                ab.add_history(&dest_str);
-                            }
-
-                            let dest_path = PathBuf::from(dest_str);
-                            if let Some(fs) = &state.file_service {
-                                if vkey == 0x43 {
-                                    fs.request_copy_items(paths, dest_path);
-                                } else {
-                                    fs.request_move_items(paths, dest_path);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else if vkey == 0x52 {
+        } else if vkey == KEY_K {
+            state.handle_create_dir(state.active_pane_index);
+        } else if vkey == VK_DELETE.0 || vkey == KEY_D {
+            state.handle_batch_delete(state.active_pane_index);
+        } else if vkey == KEY_C {
+            state.handle_batch_copy_move(state.active_pane_index, false, window);
+        } else if vkey == KEY_M {
+            state.handle_batch_copy_move(state.active_pane_index, true, window);
+        } else if vkey == KEY_R {
             // 'R': Rename
             unsafe {
                 windows::Win32::UI::WindowsAndMessaging::SendMessageW(
@@ -977,7 +988,7 @@ impl MainWindow {
                     LPARAM(0),
                 );
             }
-        } else if vkey == 0x4C {
+        } else if vkey == KEY_L {
             // 'L': Go to Location
             let active_idx = state.active_pane_index;
             let current_path_str = state.panes[active_idx]
@@ -1006,7 +1017,7 @@ impl MainWindow {
                     }
                 }
             }
-        } else if vkey == 0xDC {
+        } else if vkey == KEY_BACKSLASH {
             // Backslash: Go to Root
             let active_idx = state.active_pane_index;
             let current_path = state.panes[active_idx].navigator.get_current_path();
@@ -1023,7 +1034,7 @@ impl MainWindow {
                     }
                 }
             }
-        } else if vkey == 0x41 {
+        } else if vkey == KEY_A {
             // 'A': Attributes
             let active_idx = state.active_pane_index;
             if let Some(lv) = &state.panes[active_idx].list_view {
@@ -1041,7 +1052,7 @@ impl MainWindow {
                     }
                 }
             }
-        } else if vkey == 0x31 {
+        } else if vkey == KEY_1 {
             // '1': Single Pane
             state.set_dual_mode(false, window);
             // Force resize/layout update
@@ -1066,7 +1077,7 @@ impl MainWindow {
                     SetFocus(lv.get_handle());
                 }
             }
-        } else if vkey == 0x32 {
+        } else if vkey == KEY_2 {
             // '2': Dual Pane
             state.set_dual_mode(true, window);
             // Force resize/layout update
@@ -1124,7 +1135,7 @@ impl MainWindow {
                 let key_info = lparam.0 as *const NMLVKEYDOWN;
                 if !key_info.is_null() {
                     let vkey = unsafe { (*key_info).wVKey };
-                    if vkey == 0x52 {
+                    if vkey == KEY_R {
                         // 'R' key
                         // Trigger Rename
                         unsafe {
