@@ -823,9 +823,7 @@ impl MainWindow {
                         }
 
                         if let Some(fs) = &(*state_ptr).file_service {
-                            for path in paths_to_delete {
-                                fs.request_delete(path);
-                            }
+                            fs.request_delete_items(paths_to_delete);
                         }
                     }
                 } else if vkey == 0x43 || vkey == 0x4D {
@@ -857,12 +855,10 @@ impl MainWindow {
                                 let dest_idx = (active_idx + 1) % pane_count;
                                 let dest_path_buf = (*state_ptr).panes[dest_idx].navigator.get_current_path().to_path_buf();
                                 if let Some(fs) = &(*state_ptr).file_service {
-                                    for src in paths {
-                                        if vkey == 0x43 {
-                                            fs.request_copy(src, dest_path_buf.clone());
-                                        } else {
-                                            fs.request_move(src, dest_path_buf.clone());
-                                        }
+                                    if vkey == 0x43 {
+                                        fs.request_copy_items(paths, dest_path_buf);
+                                    } else {
+                                        fs.request_move_items(paths, dest_path_buf);
                                     }
                                 }
                                 // No history update needed for direct operation
@@ -890,12 +886,10 @@ impl MainWindow {
 
                                     let dest_path = PathBuf::from(dest_str);
                                     if let Some(fs) = &(*state_ptr).file_service {
-                                        for src in paths {
-                                            if vkey == 0x43 {
-                                                fs.request_copy(src, dest_path.clone());
-                                            } else {
-                                                fs.request_move(src, dest_path.clone());
-                                            }
+                                        if vkey == 0x43 {
+                                            fs.request_copy_items(paths, dest_path);
+                                        } else {
+                                            fs.request_move_items(paths, dest_path);
                                         }
                                     }
                                 }
