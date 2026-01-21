@@ -372,16 +372,7 @@ impl MainWindow {
             let instance = GetModuleHandleW(None)?;
             let class_name = w!("NextFilerWindow");
 
-            let wc = WNDCLASSW {
-                hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hInstance: instance.into(),
-                lpszClassName: class_name,
-                lpfnWndProc: Some(Self::wnd_proc),
-                hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize),
-                ..Default::default()
-            };
-
-            RegisterClassW(&wc);
+            Self::register_window_class(instance)?;
 
             // Create initial state
             let mut state = Box::new(WindowState::new(&config, fs, history_manager));
@@ -565,13 +556,31 @@ impl MainWindow {
         LRESULT(0)
     }
 
+    unsafe fn register_window_class(
+        instance: windows::Win32::Foundation::HMODULE,
+    ) -> Result<(), windows::core::Error> {
+        let class_name = w!("NextFilerWindow");
+        let wc = WNDCLASSW {
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
+            hInstance: instance.into(),
+            lpszClassName: class_name,
+            lpfnWndProc: Some(Self::wnd_proc),
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize),
+            ..Default::default()
+        };
+
+        unsafe { RegisterClassW(&wc) };
+        Ok(())
+    }
+
     unsafe fn handle_wm_destroy(window: HWND, state_ptr: *mut WindowState) -> LRESULT {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
+
             // Save config before exit
             if let Some(repo) = &state.config_repository {
                 use windows::Win32::UI::WindowsAndMessaging::{
-                    GetWindowPlacement, WINDOWPLACEMENT,
+                    GetWindowPlacement, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
                 };
 
                 let mut wp = WINDOWPLACEMENT::default();
@@ -581,8 +590,7 @@ impl MainWindow {
                     let rect = wp.rcNormalPosition;
                     let width = rect.right - rect.left;
                     let height = rect.bottom - rect.top;
-                    let is_maximized = wp.showCmd
-                        == windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32;
+                    let is_maximized = wp.showCmd == SW_SHOWMAXIMIZED.0 as u32;
 
                     let config = AppConfig {
                         window: WindowConfig {
@@ -607,6 +615,141 @@ impl MainWindow {
         }
         unsafe {
             PostQuitMessage(0);
+        }
+        LRESULT(0)
+    }
+
+    unsafe fn handle_wm_create(state: &mut WindowState, window: HWND) -> LRESULT {
+        let _ = menu::create_menu(window);
+
+        let listview = super::listview::ListView::new(window, ID_LISTVIEW);
+        let address_bar = super::address_bar::AddressBar::new(window, ID_ADDRESSBAR);
+        let toolbar = Toolbar::new(window, ID_DRIVEBAR);
+        let status_bar = StatusBar::new(window, ID_STATUSBAR);
+        let file_service = FileService::new(window);
+
+        if let Ok(lv) = listview {
+            lv.set_columns();
+            state.panes[0].list_view = Some(lv);
+        }
+
+        // If dual pane, we need to create the second listview
+        if state.panes.len() == 2 {
+            if let Ok(lv2) = super::listview::ListView::new(window, ID_LISTVIEW_2) {
+                lv2.set_columns();
+                state.panes[1].list_view = Some(lv2);
+            }
+        }
+        if let Ok(ab) = address_bar {
+            // Populate history from history manager
+            let history = state.history_manager.get_history();
+            for h in history {
+                ab.add_history(&h);
+            }
+            let registered = state.history_manager.get_registered();
+            for r in registered {
+                ab.add_history(&r);
+            }
+            state.address_bar = Some(ab);
+        }
+        if let Ok(tb) = toolbar {
+            // Populate drives directly
+            if let Some(db) = tb.get_drive_bar() {
+                if let Ok(drives) = state.panes[0].navigator.list_drives() {
+                    for d in drives {
+                        db.add_drive(&d);
+                    }
+                }
+                // Initial selection based on current path (C:\)
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                        db.get_handle(),
+                        windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            state.toolbar = Some(tb);
+        }
+        if let Ok(sb) = status_bar {
+            state.status_bar = Some(sb);
+        }
+
+        state.file_service = Some(file_service);
+
+        let _ = state.refresh_all_panes();
+
+        // Set focus to ListView by default
+        if let Some(lv_ref) = &state.panes[0].list_view {
+            unsafe { SetFocus(lv_ref.get_handle()) };
+        }
+        LRESULT(0)
+    }
+
+    unsafe fn handle_wm_size(state: &mut WindowState, window: HWND) -> LRESULT {
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(window, &mut rect);
+        }
+
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let top_bar_height = 25;
+
+        // Layout:
+        // 1. Address Bar (Top)
+        // 2. Toolbar & DriveBar (Below Address Bar)
+        // 3. Status Bar (Bottom)
+        // 4. ListView (Remaining area)
+
+        let ab_height = top_bar_height;
+        let toolbar_height = top_bar_height;
+
+        // Status Bar
+        let mut sb_height = 0;
+        if let Some(sb) = &state.status_bar {
+            sb_height = sb.get_height();
+            sb.resize(width, sb_height, height - sb_height);
+        }
+
+        // 1. Address Bar
+        if let Some(ab) = &state.address_bar {
+            // Pass a larger height to accommodate the dropdown list
+            ab.resize(0, 0, width, ab_height * 10);
+        }
+
+        // 2. Toolbar + DriveBar (DriveBar left, Toolbar right) included in Toolbar
+        if let Some(tb) = &state.toolbar {
+            tb.resize(0, ab_height, width, toolbar_height);
+        }
+
+        // 3. ListView (Split Views)
+        let list_y = ab_height + toolbar_height;
+        let list_height = if height > list_y + sb_height {
+            height - list_y - sb_height
+        } else {
+            0
+        };
+
+        let pane_count = state.panes.len();
+        if pane_count == 1 {
+            if let Some(lv) = &state.panes[0].list_view {
+                lv.resize(0, list_y, width, list_height);
+            }
+        } else if pane_count == 2 {
+            let split_x = (state.splitter_pos * width as f32) as i32;
+            // Padding/Gap could be managed here
+            let gap = 2;
+
+            // Left Pane
+            if let Some(lv) = &state.panes[0].list_view {
+                lv.resize(0, list_y, split_x - gap, list_height);
+            }
+            // Right Pane
+            if let Some(lv) = &state.panes[1].list_view {
+                lv.resize(split_x + gap, list_y, width - split_x - gap, list_height);
+            }
         }
         LRESULT(0)
     }
@@ -1332,159 +1475,18 @@ impl MainWindow {
                 }
                 LRESULT(0)
             }
-            windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
-                let _ = menu::create_menu(window);
-
-                let listview = super::listview::ListView::new(window, ID_LISTVIEW);
-                let address_bar = super::address_bar::AddressBar::new(window, ID_ADDRESSBAR);
-                // let drive_bar = super::drive_bar::DriveBar::new(window, ID_DRIVEBAR); // Created inside Toolbar
-                let toolbar = Toolbar::new(window, ID_DRIVEBAR);
-                let status_bar = StatusBar::new(window, ID_STATUSBAR);
-                let file_service = FileService::new(window);
-
-                unsafe {
-                    if !state_ptr.is_null() {
-                        if let Ok(lv) = listview {
-                            lv.set_columns();
-                            (*state_ptr).panes[0].list_view = Some(lv);
-                        }
-
-                        // If dual pane, we need to create the second listview
-                        if (*state_ptr).panes.len() == 2 {
-                            if let Ok(lv2) = super::listview::ListView::new(window, ID_LISTVIEW_2) {
-                                lv2.set_columns();
-                                (*state_ptr).panes[1].list_view = Some(lv2);
-                            }
-                        }
-                        if let Ok(ab) = address_bar {
-                            // Populate history from history manager
-                            let history = (*state_ptr).history_manager.get_history();
-                            for h in history {
-                                ab.add_history(&h);
-                            }
-                            let registered = (*state_ptr).history_manager.get_registered();
-                            for r in registered {
-                                ab.add_history(&r);
-                            }
-                            (*state_ptr).address_bar = Some(ab);
-                        }
-                        if let Ok(tb) = toolbar {
-                            // Populate drives directly
-                            if let Some(db) = tb.get_drive_bar() {
-                                if let Ok(drives) = (*state_ptr).panes[0].navigator.list_drives() {
-                                    for d in drives {
-                                        db.add_drive(&d);
-                                    }
-                                }
-                                // Initial selection based on current path (C:\)
-                                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                    db.get_handle(),
-                                    windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                            (*state_ptr).toolbar = Some(tb);
-                        }
-                        if let Ok(sb) = status_bar {
-                            (*state_ptr).status_bar = Some(sb);
-                        }
-                        // DriveBar is now inside Toolbar
-                        // if let Ok(db) = drive_bar { ... }
-
-                        (*state_ptr).file_service = Some(file_service);
-
-                        let _ = (*state_ptr).refresh_all_panes();
-
-                        // Set focus to ListView by default
-                        if let Some(lv_ref) = &(*state_ptr).panes[0].list_view {
-                            SetFocus(lv_ref.get_handle());
-                        }
-                    }
+            windows::Win32::UI::WindowsAndMessaging::WM_CREATE => unsafe {
+                if !state_ptr.is_null() {
+                    return Self::handle_wm_create(&mut *state_ptr, window);
                 }
                 LRESULT(0)
-            }
-            windows::Win32::UI::WindowsAndMessaging::WM_SIZE => {
-                let mut rect = RECT::default();
-                unsafe {
-                    let _ = GetClientRect(window, &mut rect);
-                }
-
-                let width = rect.right - rect.left;
-                let height = rect.bottom - rect.top;
-                let top_bar_height = 25;
-
-                unsafe {
-                    if !state_ptr.is_null() {
-                        // Layout:
-                        // 1. Address Bar (Top)
-                        // 2. Toolbar & DriveBar (Below Address Bar)
-                        // 3. Status Bar (Bottom)
-                        // 4. ListView (Remaining area)
-
-                        let ab_height = top_bar_height;
-                        let toolbar_height = top_bar_height;
-
-                        // Status Bar
-                        let mut sb_height = 0;
-                        if let Some(sb) = &(*state_ptr).status_bar {
-                            sb_height = sb.get_height();
-                            sb.resize(width, sb_height, height - sb_height);
-                        }
-
-                        // 1. Address Bar
-                        if let Some(ab) = &(*state_ptr).address_bar {
-                            // Pass a larger height to accommodate the dropdown list
-                            ab.resize(0, 0, width, ab_height * 10);
-                        }
-
-                        // 2. Toolbar + DriveBar (DriveBar left, Toolbar right) included in Toolbar
-                        // Address Bar - DUPLICATE REMOVED
-                        // if let Some(ab) = &(*state_ptr).address_bar {
-                        //    ab.resize(0, 0, width, ab_height);
-                        // }
-
-                        // Toolbar (includes DriveBar)
-                        if let Some(tb) = &(*state_ptr).toolbar {
-                            tb.resize(0, ab_height, width, toolbar_height);
-                        }
-
-                        // 3. ListView (Split Views)
-                        let list_y = ab_height + toolbar_height;
-                        let list_height = if height > list_y + sb_height {
-                            height - list_y - sb_height
-                        } else {
-                            0
-                        };
-
-                        let pane_count = (*state_ptr).panes.len();
-                        if pane_count == 1 {
-                            if let Some(lv) = &(*state_ptr).panes[0].list_view {
-                                lv.resize(0, list_y, width, list_height);
-                            }
-                        } else if pane_count == 2 {
-                            let split_x = ((*state_ptr).splitter_pos * width as f32) as i32;
-                            // Padding/Gap could be managed here
-                            let gap = 2;
-
-                            // Left Pane
-                            if let Some(lv) = &(*state_ptr).panes[0].list_view {
-                                lv.resize(0, list_y, split_x - gap, list_height);
-                            }
-                            // Right Pane
-                            if let Some(lv) = &(*state_ptr).panes[1].list_view {
-                                lv.resize(
-                                    split_x + gap,
-                                    list_y,
-                                    width - split_x - gap,
-                                    list_height,
-                                );
-                            }
-                        }
-                    }
+            },
+            windows::Win32::UI::WindowsAndMessaging::WM_SIZE => unsafe {
+                if !state_ptr.is_null() {
+                    return Self::handle_wm_size(&mut *state_ptr, window);
                 }
                 LRESULT(0)
-            }
+            },
             WM_NOTIFY => unsafe {
                 if !state_ptr.is_null() {
                     return Self::handle_wm_notify(&mut *state_ptr, window, lparam);
