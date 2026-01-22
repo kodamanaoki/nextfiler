@@ -12,24 +12,27 @@ use windows::Win32::UI::Controls::{
     LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RCLICK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_DELETE, VK_HOME, VK_RETURN,
-    VK_SPACE, VK_TAB,
+    GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_HOME, VK_RETURN,
+    VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CBN_SELCHANGE, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DispatchMessageW,
     GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDC_SIZEWE,
     LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SetCursor, SetWindowLongPtrW,
     TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE,
+    WS_VISIBLE, WM_APP
 };
-use std::path::PathBuf;
 use std::sync::Arc;
+use crate::presentation::command_handler::CommandHandler;
+use crate::presentation::keyboard_handler::{KeyboardHandler, KEY_R};
+
+pub const WM_APP_KEY_EVENT: u32 = WM_APP + 1;
 use windows::core::{PCWSTR, w};
 
 
 use crate::presentation::status_bar::StatusBar;
-use crate::presentation::toolbar::{self, Toolbar};
+use crate::presentation::toolbar::Toolbar;
 use crate::presentation::window_state::WindowState;
 
 const ID_LISTVIEW: i32 = 1;
@@ -37,19 +40,6 @@ const ID_ADDRESSBAR: i32 = 2;
 const ID_DRIVEBAR: i32 = 3;
 const ID_STATUSBAR: i32 = 4;
 const ID_LISTVIEW_2: i32 = 5;
-const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
-
-// Key Constants
-const KEY_A: u16 = 0x41;
-const KEY_C: u16 = 0x43;
-const KEY_D: u16 = 0x44;
-const KEY_K: u16 = 0x4B;
-const KEY_L: u16 = 0x4C;
-const KEY_M: u16 = 0x4D;
-const KEY_R: u16 = 0x52;
-const KEY_1: u16 = 0x31;
-const KEY_2: u16 = 0x32;
-const KEY_BACKSLASH: u16 = 0xDC;
 
 
 
@@ -455,442 +445,18 @@ impl MainWindow {
         state: &mut WindowState,
         window: HWND,
         wparam: WPARAM,
-        _lparam: LPARAM,
+        lparam: LPARAM,
     ) -> LRESULT {
-        let id = (wparam.0 as u32) & 0xFFFF;
-        let code = ((wparam.0 >> 16) as u32) & 0xFFFF;
-
-        let id_val = id as usize;
-        if id_val == menu::IDM_FILE_EXIT {
-            unsafe {
-                PostQuitMessage(0);
-            }
-        } else if id_val == menu::IDM_FILE_OPEN {
-            let active_idx = state.active_pane_index;
-            let mut target_path = None;
-
-            if let Some(lv) = &state.panes[active_idx].list_view {
-                if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
-                        if item.file_type.is_dir() {
-                            target_path = Some(item.path.clone());
-                        } else {
-                            use windows::Win32::UI::Shell::ShellExecuteW;
-                            use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-                            use windows::core::PCWSTR;
-
-                            let path_hstring = windows::core::HSTRING::from(
-                                &item.path.to_string_lossy().to_string(),
-                            );
-                            let operation = windows::core::w!("open");
-                            unsafe {
-                                let _ = ShellExecuteW(
-                                    window,
-                                    operation,
-                                    PCWSTR(path_hstring.as_ptr()),
-                                    PCWSTR::null(),
-                                    PCWSTR::null(),
-                                    SW_SHOW,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(path) = target_path {
-                if state.panes[active_idx].navigator.set_path(path).is_ok() {
-                    let _ = state.refresh_active_pane(Some(""));
-                }
-            }
-        } else if id_val == menu::IDM_VIEW_REFRESH {
-            let _ = state.refresh_active_pane(None);
-        } else if id_val == menu::IDM_DIR_NEW || id_val == toolbar::ID_BTN_MKDIR as usize {
-            const VK_K: usize = 0x4B;
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                    window,
-                    WM_APP_KEY_EVENT,
-                    WPARAM(VK_K),
-                    LPARAM(0),
-                );
-            }
-        } else if id_val == menu::IDM_EDIT_COPY || id_val == toolbar::ID_BTN_COPY as usize {
-            const VK_C: usize = 0x43;
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                    window,
-                    WM_APP_KEY_EVENT,
-                    WPARAM(VK_C),
-                    LPARAM(0),
-                );
-            }
-        } else if id_val == menu::IDM_EDIT_MOVE || id_val == toolbar::ID_BTN_MOVE as usize {
-            const VK_M: usize = 0x4D;
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                    window,
-                    WM_APP_KEY_EVENT,
-                    WPARAM(VK_M),
-                    LPARAM(0),
-                );
-            }
-        } else if id_val == menu::IDM_EDIT_DELETE || id_val == toolbar::ID_BTN_DELETE as usize {
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                    window,
-                    WM_APP_KEY_EVENT,
-                    WPARAM(VK_DELETE.0 as usize),
-                    LPARAM(0),
-                );
-            }
-        } else if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
-            let active_idx = state.active_pane_index;
-            if let Some(lv) = &state.panes[active_idx].list_view {
-                if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
-                        let current_name = item.name.clone();
-                        let dialog =
-                            crate::presentation::file_operation_dialog::FileOperationDialog::new(
-                                window,
-                                state.history_manager.clone(),
-                            );
-                        if let Some(new_name) = dialog.show("Rename", &current_name) {
-                            if new_name != current_name {
-                                if let Some(fs) = &state.file_service {
-                                    fs.request_rename(item.path.clone(), new_name);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else if id_val == toolbar::ID_BTN_UP as usize {
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                    window,
-                    WM_APP_KEY_EVENT,
-                    WPARAM(VK_BACK.0 as usize),
-                    LPARAM(0),
-                );
-            }
-        }
-
-        if id == ID_DRIVEBAR as u32 {
-            if code == CBN_SELCHANGE {
-                if let Some(tb) = &state.toolbar {
-                    if let Some(db) = tb.get_drive_bar() {
-                        if let Some(drive_str) = db.get_selected_drive() {
-                            // Navigate to selected drive
-                            let path = PathBuf::from(&drive_str);
-                            let active_idx = state.active_pane_index;
-                            if state.panes[active_idx].navigator.set_path(path).is_ok() {
-                                // Add to history
-                                state.history_manager.add_history(drive_str.clone());
-                                if let Some(ab) = &state.address_bar {
-                                    ab.add_history(&drive_str);
-                                }
-
-                                // Pass Some("") to force reset selection to index 0
-                                let _ = state.refresh_active_pane(Some(""));
-
-                                // Set focus to ListView
-                                if let Some(lv) = &state.panes[active_idx].list_view {
-                                    unsafe {
-                                        SetFocus(lv.get_handle());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else if id == ID_ADDRESSBAR as u32 {
-            if code == CBN_SELCHANGE {
-                // Handle dropdown selection change
-                if let Some(ab) = &state.address_bar {
-                    // We need to extract the selected item text using CB_GETLBTEXT
-                    let index = unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                            ab.get_handle(),
-                            windows::Win32::UI::WindowsAndMessaging::CB_GETCURSEL,
-                            WPARAM(0),
-                            LPARAM(0),
-                        )
-                    }
-                    .0;
-
-                    if index >= 0 {
-                        let len = unsafe {
-                            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                ab.get_handle(),
-                                windows::Win32::UI::WindowsAndMessaging::CB_GETLBTEXTLEN,
-                                WPARAM(index as usize),
-                                LPARAM(0),
-                            )
-                        }
-                        .0;
-
-                        if len > 0 {
-                            let mut buffer = vec![0u16; (len + 1) as usize];
-                            unsafe {
-                                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                    ab.get_handle(),
-                                    windows::Win32::UI::WindowsAndMessaging::CB_GETLBTEXT,
-                                    WPARAM(index as usize),
-                                    LPARAM(buffer.as_mut_ptr() as isize),
-                                );
-                            }
-                            let path_str = String::from_utf16_lossy(&buffer[..len as usize]);
-
-                            // Navigate
-                            let path = PathBuf::from(&path_str);
-                            let active_idx = state.active_pane_index;
-                            if state.panes[active_idx].navigator.set_path(path).is_ok() {
-                                let _ = state.refresh_active_pane(None);
-                                // Set focus back to ListView?
-                                if let Some(lv) = &state.panes[active_idx].list_view {
-                                    unsafe {
-                                        SetFocus(lv.get_handle());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        LRESULT(0)
+        unsafe { CommandHandler::handle_wm_command(state, window, wparam, lparam) }
     }
 
     unsafe fn handle_app_key_event(
         state: &mut WindowState,
         window: HWND,
         wparam: WPARAM,
-        _lparam: LPARAM,
+        lparam: LPARAM,
     ) -> LRESULT {
-        let vkey = wparam.0 as u16;
-
-        // VK_RETURN for AddressBar
-        if vkey == VK_RETURN.0 {
-            let mut path_to_navigate = None;
-
-            if let Some(ab) = &state.address_bar {
-                unsafe {
-                    // Check if focus is on AddressBar or its child
-                    let ab_hwnd = ab.get_handle();
-                    let focus_hwnd = GetFocus();
-                    let focus_parent =
-                        windows::Win32::UI::WindowsAndMessaging::GetParent(focus_hwnd);
-
-                    if ab_hwnd == focus_hwnd || focus_parent == ab_hwnd {
-                        path_to_navigate = Some(ab.get_path());
-                    }
-                }
-            }
-
-            if let Some(path_str) = path_to_navigate {
-                let path = PathBuf::from(&path_str);
-                let active_idx = state.active_pane_index;
-                if state.panes[active_idx].navigator.set_path(path).is_ok() {
-                    if let Some(ab) = &state.address_bar {
-                        ab.add_history(&path_str);
-                    }
-                    state.history_manager.add_history(path_str);
-
-                    let _ = state.refresh_active_pane(None);
-                    // Set focus back to ListView for UX
-                    if let Some(lv) = &state.panes[active_idx].list_view {
-                        unsafe {
-                            SetFocus(lv.get_handle());
-                        }
-                    }
-                }
-                return LRESULT(0);
-            }
-        } else if vkey == VK_SPACE.0 {
-            let active_idx = state.active_pane_index;
-            if let Some(lv) = &state.panes[active_idx].list_view {
-                if let Some(index) = lv.get_focused_item_index() {
-                    lv.toggle_selection(index);
-
-                    // Auto-advance to next item
-                    let next_index = index + 1;
-                    if next_index < lv.get_item_count() {
-                        // Remove focus and selection (highlight) from current
-                        lv.remove_selection_and_focus(index);
-                        // Set focus and selection to next
-                        lv.set_selected_item(next_index);
-                        lv.ensure_visible(next_index);
-                    }
-                }
-            }
-        } else if vkey == VK_HOME.0 {
-            // Toggle select all (same as Ctrl+A behavior in some file managers?)
-            // Existing logic: toggle selection of all items relative to "any checked"
-            let active_idx = state.active_pane_index;
-            if let Some(lv) = &state.panes[active_idx].list_view {
-                let count = lv.get_item_count();
-                if count > 0 {
-                    let any_checked = lv.has_any_checked();
-                    lv.select_all(!any_checked);
-                }
-            }
-        } else if vkey == KEY_K {
-            state.handle_create_dir(state.active_pane_index);
-        } else if vkey == VK_DELETE.0 || vkey == KEY_D {
-            state.handle_batch_delete(state.active_pane_index);
-        } else if vkey == KEY_C {
-            state.handle_batch_copy_move(state.active_pane_index, false, window);
-        } else if vkey == KEY_M {
-            state.handle_batch_copy_move(state.active_pane_index, true, window);
-        } else if vkey == KEY_R {
-            // 'R': Rename
-            unsafe {
-                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                    window,
-                    WM_COMMAND,
-                    WPARAM(menu::IDM_EDIT_RENAME),
-                    LPARAM(0),
-                );
-            }
-        } else if vkey == KEY_L {
-            // 'L': Go to Location
-            let active_idx = state.active_pane_index;
-            let current_path_str = state.panes[active_idx]
-                .navigator
-                .get_current_path()
-                .to_string_lossy()
-                .to_string();
-            let dialog = crate::presentation::file_operation_dialog::FileOperationDialog::new(
-                window,
-                state.history_manager.clone(),
-            );
-            if let Some(target_path) = dialog.show("Go to Location", &current_path_str) {
-                // Add to history
-                state.history_manager.add_history(target_path.clone());
-                if let Some(ab) = &state.address_bar {
-                    ab.add_history(&target_path);
-                }
-
-                let path = PathBuf::from(target_path);
-                if state.panes[active_idx].navigator.set_path(path).is_ok() {
-                    let _ = state.refresh_active_pane(None);
-                    if let Some(lv) = &state.panes[active_idx].list_view {
-                        unsafe {
-                            SetFocus(lv.get_handle());
-                        }
-                    }
-                }
-            }
-        } else if vkey == KEY_BACKSLASH {
-            // Backslash: Go to Root
-            let active_idx = state.active_pane_index;
-            let current_path = state.panes[active_idx].navigator.get_current_path();
-            // Get root (e.g., "C:\") correctly
-            if let Some(root_path) = current_path.ancestors().last() {
-                let root_buf = root_path.to_path_buf();
-                if state.panes[active_idx].navigator.set_path(root_buf).is_ok() {
-                    let _ = state.refresh_active_pane(Some(""));
-                    // Set focus back to ListView
-                    if let Some(lv) = &state.panes[active_idx].list_view {
-                        unsafe {
-                            SetFocus(lv.get_handle());
-                        }
-                    }
-                }
-            }
-        } else if vkey == KEY_A {
-            // 'A': Attributes
-            let active_idx = state.active_pane_index;
-            if let Some(lv) = &state.panes[active_idx].list_view {
-                if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
-                        let dialog =
-                            crate::presentation::property_dialog::PropertyDialog::new(window);
-                        if let Some(new_attributes) = dialog.show(&item.name, item.attributes) {
-                            if new_attributes != item.attributes {
-                                if let Some(fs) = &state.file_service {
-                                    fs.request_change_attributes(item.path.clone(), new_attributes);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        } else if vkey == KEY_1 {
-            // '1': Single Pane
-            state.set_dual_mode(false, window);
-            // Force resize/layout update
-            let mut rect = RECT::default();
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
-                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                    window,
-                    windows::Win32::UI::WindowsAndMessaging::WM_SIZE,
-                    WPARAM(0),
-                    LPARAM(
-                        ((rect.bottom - rect.top) as isize) << 16
-                            | (rect.right - rect.left) as isize,
-                    ),
-                );
-                InvalidateRect(window, None, TRUE);
-            }
-
-            // Set focus
-            if let Some(lv) = &state.panes[0].list_view {
-                unsafe {
-                    SetFocus(lv.get_handle());
-                }
-            }
-        } else if vkey == KEY_2 {
-            // '2': Dual Pane
-            state.set_dual_mode(true, window);
-            // Force resize/layout update
-            let mut rect = RECT::default();
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
-                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                    window,
-                    windows::Win32::UI::WindowsAndMessaging::WM_SIZE,
-                    WPARAM(0),
-                    LPARAM(
-                        ((rect.bottom - rect.top) as isize) << 16
-                            | (rect.right - rect.left) as isize,
-                    ),
-                );
-                InvalidateRect(window, None, TRUE);
-            }
-        } else if vkey == VK_TAB.0 {
-            let old_index = state.active_pane_index;
-            let count = state.panes.len();
-            if count > 1 {
-                let new_index = (old_index + 1) % count;
-                state.active_pane_index = new_index;
-
-                state.update_ui_state();
-
-                if let Some(lv) = &state.panes[new_index].list_view {
-                    unsafe {
-                        SetFocus(lv.get_handle());
-                    }
-                }
-            }
-        } else if vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 {
-            use windows::Win32::UI::WindowsAndMessaging::{
-                IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
-            };
-            let text = w!("終了しますか？");
-            let title = w!("確認");
-            unsafe {
-                let result = MessageBoxW(window, text, title, MB_YESNO | MB_ICONQUESTION);
-                if result == IDYES {
-                    PostQuitMessage(0);
-                }
-            }
-        }
-
-        LRESULT(0)
+        unsafe { KeyboardHandler::handle_app_key_event(state, window, wparam, lparam) }
     }
 
     unsafe fn handle_wm_notify(state: &mut WindowState, window: HWND, lparam: LPARAM) -> LRESULT {
