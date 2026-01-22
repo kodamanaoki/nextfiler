@@ -294,7 +294,7 @@ impl WindowState {
                     .to_string_lossy()
                     .to_string();
 
-                let dialog = crate::presentation::file_operation_dialog::FileOperationDialog::new(
+                let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
                     window,
                     self.history_manager.clone(),
                 );

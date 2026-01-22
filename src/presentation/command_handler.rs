@@ -88,7 +88,7 @@ impl CommandHandler {
                     if let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
                         let current_name = item.name.clone();
                         let dialog =
-                            crate::presentation::file_operation_dialog::FileOperationDialog::new(
+                            crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
                                 window,
                                 state.history_manager.clone(),
                             );

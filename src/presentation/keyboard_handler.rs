@@ -115,7 +115,7 @@ impl KeyboardHandler {
                 .get_current_path()
                 .to_string_lossy()
                 .to_string();
-            let dialog = crate::presentation::file_operation_dialog::FileOperationDialog::new(
+            let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
                 window,
                 state.history_manager.clone(),
             );
@@ -156,7 +156,7 @@ impl KeyboardHandler {
                 if let Some(index) = lv.get_focused_item_index() {
                     if let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
                         let dialog =
-                            crate::presentation::property_dialog::PropertyDialog::new(window);
+                            crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
                         if let Some(new_attributes) = dialog.show(&item.name, item.attributes) {
                             if new_attributes != item.attributes {
                                 if let Some(fs) = &state.file_service {
