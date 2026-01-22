@@ -80,7 +80,7 @@ impl CommandHandler {
             const VK_M: usize = 0x4D;
             unsafe { SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_M), LPARAM(0)); }
         } else if id_val == menu::IDM_EDIT_DELETE || id_val == toolbar::ID_BTN_DELETE as usize {
-            SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_DELETE.0 as usize), LPARAM(0));
+            unsafe { SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_DELETE.0 as usize), LPARAM(0)); }
         } else if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
             let active_idx = state.active_pane_index;
             if let Some(lv) = &state.panes[active_idx].list_view {
