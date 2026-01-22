@@ -1,14 +1,9 @@
 use crate::application::file_service::{FileService, WM_APP_FILE_OP_COMPLETE};
 use crate::application::history_manager::HistoryManager;
-use crate::application::navigator::Navigator;
 use crate::domain::config::{AppConfig, WindowConfig};
 use crate::infrastructure::config_repository::ConfigRepository;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
-use crate::presentation::address_bar::AddressBar;
-// use crate::presentation::drive_bar::DriveBar;
-use crate::presentation::listview::ListView;
-use std::path::PathBuf;
-use std::sync::Arc;
+use crate::presentation::menu;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
@@ -21,18 +16,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CBN_SELCHANGE, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    CBN_SELCHANGE, CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DispatchMessageW,
     GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDC_SIZEWE,
     LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SetCursor, SetWindowLongPtrW,
     TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
     WS_VISIBLE,
 };
+use std::path::PathBuf;
+use std::sync::Arc;
 use windows::core::{PCWSTR, w};
 
-use crate::presentation::menu;
+
 use crate::presentation::status_bar::StatusBar;
 use crate::presentation::toolbar::{self, Toolbar};
+use crate::presentation::window_state::WindowState;
 
 const ID_LISTVIEW: i32 = 1;
 const ID_ADDRESSBAR: i32 = 2;
@@ -53,308 +51,7 @@ const KEY_1: u16 = 0x31;
 const KEY_2: u16 = 0x32;
 const KEY_BACKSLASH: u16 = 0xDC;
 
-pub(super) struct Pane {
-    navigator: Navigator,
-    list_view: Option<ListView>,
-    current_items: Vec<crate::domain::FileItem>,
-    temp_focused_index: Option<i32>,
-}
 
-impl Pane {
-    pub fn get_current_path(&self) -> &std::path::Path {
-        self.navigator.get_current_path()
-    }
-
-    pub fn get_selected_paths(&self) -> Vec<std::path::PathBuf> {
-        let mut paths = Vec::new();
-        if let Some(lv) = &self.list_view {
-            let count = lv.get_item_count();
-            for i in 0..count {
-                if lv.is_selected(i) {
-                    if let Some(item) = self.current_items.get(i as usize) {
-                        paths.push(item.path.clone());
-                    }
-                }
-            }
-            if paths.is_empty() {
-                if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = self.current_items.get(index as usize) {
-                        paths.push(item.path.clone());
-                    }
-                }
-            }
-        }
-        paths
-    }
-
-    pub fn get_focused_index(&self) -> Option<i32> {
-        self.list_view
-            .as_ref()
-            .and_then(|lv| lv.get_focused_item_index())
-    }
-
-    pub fn set_temp_focused_index(&mut self, index: Option<i32>) {
-        self.temp_focused_index = index;
-    }
-}
-
-impl Pane {
-    fn new(start_path: PathBuf, fs: Arc<LocalFileSystem>) -> Self {
-        let navigator = Navigator::new(fs, start_path);
-        Self {
-            navigator,
-            list_view: None,
-            current_items: Vec::new(),
-            temp_focused_index: None,
-        }
-    }
-}
-
-pub(super) struct WindowState {
-    pub(super) panes: Vec<Pane>,
-    pub(super) active_pane_index: usize,
-    pub(super) splitter_pos: f32, // Ratio 0.0 - 1.0
-    pub(super) _is_dragging_splitter: bool,
-
-    pub(super) address_bar: Option<AddressBar>,
-    // drive_bar field removed
-    pub(super) toolbar: Option<Toolbar>,
-    pub(super) status_bar: Option<StatusBar>,
-    pub(super) file_service: Option<FileService>,
-    pub(super) history_manager: Arc<HistoryManager>,
-    pub(super) config_repository: Option<ConfigRepository>,
-    pub(super) file_system: Arc<LocalFileSystem>,
-}
-
-impl WindowState {
-    fn new(
-        config: &AppConfig,
-        fs: Arc<LocalFileSystem>,
-        history_manager: Arc<HistoryManager>,
-    ) -> Self {
-        // Start at C:\ by default for now
-        let start_path = std::path::PathBuf::from("C:\\");
-        let pane = Pane::new(start_path, fs.clone());
-
-        // Pre-populate some registered folders for testing
-        // history_manager.add_registered("C:\\".to_string());
-        // history_manager.add_registered("D:\\".to_string());
-
-        let mut panes = vec![pane];
-        if config.window.is_dual_pane {
-            let start_path2 = std::path::PathBuf::from("C:\\");
-            let pane2 = Pane::new(start_path2, fs.clone());
-            panes.push(pane2);
-        }
-
-        Self {
-            panes,
-            active_pane_index: 0,
-            splitter_pos: config.window.splitter_pos,
-            _is_dragging_splitter: false,
-            address_bar: None,
-            // drive_bar: None,
-            toolbar: None,
-            status_bar: None,
-            file_service: None,
-            history_manager,
-            config_repository: None,
-            file_system: fs,
-        }
-    }
-
-    fn refresh_active_pane(
-        &mut self,
-        target_name: Option<&str>,
-    ) -> Result<(), windows::core::Error> {
-        self.refresh_pane(self.active_pane_index, target_name)
-    }
-
-    fn refresh_all_panes(&mut self) -> Result<(), windows::core::Error> {
-        for i in 0..self.panes.len() {
-            self.refresh_pane(i, None)?;
-        }
-        Ok(())
-    }
-
-    fn update_ui_state(&mut self) {
-        let pane_index = self.active_pane_index;
-        if let Some(pane) = self.panes.get(pane_index) {
-            // Update Address Bar
-            if let Some(ab) = &self.address_bar {
-                let path = pane.navigator.get_current_path();
-                let path_str = path.to_string_lossy();
-                ab.set_path(&path_str);
-                // Synch drive bar
-                if let Some(tb) = &self.toolbar {
-                    if let Some(db) = tb.get_drive_bar() {
-                        db.select_drive_from_path(&path_str);
-                    }
-                }
-            }
-
-            // Update Status Bar
-            if let Some(sb) = &self.status_bar {
-                let count = pane.current_items.len();
-                let text = format!("{} items", count);
-                sb.set_text(&text);
-            }
-        }
-    }
-
-    fn refresh_pane(
-        &mut self,
-        pane_index: usize,
-        target_name: Option<&str>,
-    ) -> Result<(), windows::core::Error> {
-        if let Some(pane) = self.panes.get_mut(pane_index) {
-            if let Some(lv) = &pane.list_view {
-                // Determine selection strategy
-                let mut pending_selection = None;
-
-                // Priority 1: Explicit target name (e.g. after mkdir)
-                if target_name.is_some() {
-                    // Will look for name match later
-                }
-                // Priority 2: Temp focused index (e.g. after delete)
-                else if let Some(idx) = pane.temp_focused_index {
-                    pending_selection = Some(idx);
-                }
-                // Priority 3: Current selection (e.g. reload)
-                else {
-                    pending_selection = lv.get_selected_item_index();
-                }
-
-                // Clear existing items
-                lv.delete_all_items();
-
-                // Note: list_current() returns items from the current path
-                pane.current_items = pane
-                    .navigator
-                    .list_current()
-                    .map_err(|_| windows::core::Error::from_win32())?;
-
-                // Update UI State if this is the active pane
-                if pane_index == self.active_pane_index {
-                    // We can't call self.update_ui_state() here because we borrowed self.panes mutably
-                    // So we duplicates the logic or defer it?
-                    // Actually, we can just update the UI state *after* this method returns in refresh_active_pane
-                    // BUT, to be safe, let's just do the specific updates here if we are active.
-                    // Update Address Bar (Only if active pane)
-                    // Note: We need access to self.address_bar, which is disjoint from self.panes
-                    // But Rust borrow checker might complain if we borrowed self.panes (field) and try to borrow self.address_bar (field)
-                    // in the same context? No, splitting borrows is fine if struct fields are disjoint.
-                    // However, we are inside `if let Some(pane) = self.panes.get_mut`.
-                    // So we hold a mutable borrow on `self.panes`.
-                    // accessing `self.address_bar` should be fine.
-                }
-
-                let mut index_to_select = 0; // Default to first item
-                let mut target_index_found = None;
-
-                for (i, item) in pane.current_items.iter().enumerate() {
-                    if let Some(target) = target_name {
-                        if item.name == target {
-                            target_index_found = Some(i as i32);
-                        }
-                    }
-
-                    let size_str = if item.file_type.is_dir() {
-                        "<DIR>".to_string()
-                    } else {
-                        format!("{} B", item.size)
-                    };
-
-                    let type_str = match item.file_type {
-                        crate::domain::FileType::Directory => "Directory",
-                        crate::domain::FileType::File => "File",
-                        crate::domain::FileType::Symlink => "Symlink",
-                        crate::domain::FileType::Unknown => "Unknown",
-                    };
-
-                    let date_str = "----";
-
-                    lv.add_item(i as i32, &item.name, &size_str, type_str, date_str);
-                }
-
-                // Determine final selection index
-                if let Some(idx) = target_index_found {
-                    index_to_select = idx;
-                } else if let Some(idx) = pane.temp_focused_index {
-                    // Restore index with bounds checking (handle deletion case)
-                    let count = pane.current_items.len() as i32;
-                    if count > 0 {
-                        if idx >= count {
-                            index_to_select = count - 1;
-                        } else {
-                            index_to_select = idx;
-                        }
-                    }
-                    pane.temp_focused_index = None; // Consumed
-                } else if let Some(idx) = pending_selection {
-                    // Restore old selection if valid
-                    if (idx as usize) < pane.current_items.len() {
-                        index_to_select = idx;
-                    }
-                } else if target_name == Some("") {
-                    // Explicit request to reset to 0 (Enter key on folder)
-                    index_to_select = 0;
-                }
-
-                // Apply selection
-                if !pane.current_items.is_empty() {
-                    lv.set_selected_item(index_to_select);
-                    lv.ensure_visible(index_to_select);
-                }
-            }
-        }
-
-        // After refreshing pane, if it's the active one, update chrome
-        if pane_index == self.active_pane_index {
-            self.update_ui_state();
-        }
-
-        Ok(())
-    }
-
-    fn set_dual_mode(&mut self, enable: bool, window: HWND) {
-        if enable {
-            if self.panes.len() < 2 {
-                let current_path = self.panes[self.active_pane_index]
-                    .navigator
-                    .get_current_path()
-                    .to_path_buf();
-                let fs = self.file_system.clone();
-                let mut pane = Pane::new(current_path, fs);
-
-                // Init ListView with ID 5
-                if let Ok(lv) = ListView::new(window, ID_LISTVIEW_2) {
-                    lv.set_columns();
-                    pane.list_view = Some(lv);
-                }
-
-                self.panes.push(pane);
-
-                // Populate the new pane
-                let old_index = self.active_pane_index;
-                self.active_pane_index = 1;
-                let _ = self.refresh_active_pane(None);
-                self.active_pane_index = old_index;
-            }
-        } else {
-            if self.panes.len() > 1 {
-                // Destroy ListView of 2nd pane
-                if let Some(lv) = &self.panes[1].list_view {
-                    unsafe {
-                        let _ = DestroyWindow(lv.get_handle());
-                    }
-                }
-                self.panes.truncate(1);
-                self.active_pane_index = 0;
-            }
-        }
-    }
-}
 
 pub struct MainWindow {
     handle: HWND,
@@ -1507,7 +1204,7 @@ impl MainWindow {
                         let split_x = ((*state_ptr).splitter_pos * width as f32) as i32;
 
                         if (x - split_x).abs() < 5 {
-                            (*state_ptr)._is_dragging_splitter = true;
+                            (*state_ptr).is_dragging_splitter = true;
                             SetCapture(window);
                         }
                     }
@@ -1517,8 +1214,8 @@ impl MainWindow {
 
             WM_LBUTTONUP => unsafe {
                 if !state_ptr.is_null() {
-                    if (*state_ptr)._is_dragging_splitter {
-                        (*state_ptr)._is_dragging_splitter = false;
+                    if (*state_ptr).is_dragging_splitter {
+                        (*state_ptr).is_dragging_splitter = false;
                         let _ = ReleaseCapture();
                     }
                 }
@@ -1537,12 +1234,12 @@ impl MainWindow {
 
                         // Cursor change logic
                         let split_x = ((*state_ptr).splitter_pos * width as f32) as i32;
-                        if (*state_ptr)._is_dragging_splitter || (x - split_x).abs() < 5 {
+                        if (*state_ptr).is_dragging_splitter || (x - split_x).abs() < 5 {
                             let cursor = LoadCursorW(None, IDC_SIZEWE).unwrap_or_default();
                             SetCursor(cursor);
                         }
 
-                        if (*state_ptr)._is_dragging_splitter && width > 0 {
+                        if (*state_ptr).is_dragging_splitter && width > 0 {
                             let mut new_pos = x as f32 / width as f32;
                             // Clamp
                             if new_pos < 0.1 {

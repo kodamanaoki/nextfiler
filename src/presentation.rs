@@ -7,5 +7,8 @@ pub mod menu;
 pub mod property_dialog;
 pub mod status_bar;
 pub mod toolbar;
+pub mod pane;
+
 pub mod window;
-pub mod window_methods;
+
+pub mod window_state;

@@ -1,0 +1,320 @@
+use crate::application::file_service::FileService;
+use crate::application::history_manager::HistoryManager;
+use crate::domain::config::AppConfig;
+use crate::infrastructure::config_repository::ConfigRepository;
+use crate::infrastructure::local_filesystem::LocalFileSystem;
+use crate::presentation::address_bar::AddressBar;
+use crate::presentation::listview::ListView;
+use crate::presentation::pane::Pane;
+use crate::presentation::status_bar::StatusBar;
+use crate::presentation::toolbar::Toolbar;
+use std::sync::Arc;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+use std::path::PathBuf;
+
+// Constant for the second List View ID
+const ID_LISTVIEW_2: i32 = 5;
+
+pub struct WindowState {
+    pub panes: Vec<Pane>,
+    pub active_pane_index: usize,
+    pub splitter_pos: f32, // Ratio 0.0 - 1.0
+    pub is_dragging_splitter: bool,
+
+    pub address_bar: Option<AddressBar>,
+    // drive_bar field removed
+    pub toolbar: Option<Toolbar>,
+    pub status_bar: Option<StatusBar>,
+    pub file_service: Option<FileService>,
+    pub history_manager: Arc<HistoryManager>,
+    pub config_repository: Option<ConfigRepository>,
+    pub file_system: Arc<LocalFileSystem>,
+}
+
+impl WindowState {
+    pub fn new(
+        config: &AppConfig,
+        fs: Arc<LocalFileSystem>,
+        history_manager: Arc<HistoryManager>,
+    ) -> Self {
+        // Start at C:\ by default for now
+        let start_path = std::path::PathBuf::from("C:\\");
+        let pane = Pane::new(start_path, fs.clone());
+
+        let mut panes = vec![pane];
+        if config.window.is_dual_pane {
+            let start_path2 = std::path::PathBuf::from("C:\\");
+            let pane2 = Pane::new(start_path2, fs.clone());
+            panes.push(pane2);
+        }
+
+        Self {
+            panes,
+            active_pane_index: 0,
+            splitter_pos: config.window.splitter_pos,
+            is_dragging_splitter: false,
+            address_bar: None,
+            // drive_bar: None,
+            toolbar: None,
+            status_bar: None,
+            file_service: None,
+            history_manager,
+            config_repository: None,
+            file_system: fs,
+        }
+    }
+
+    pub fn refresh_active_pane(
+        &mut self,
+        target_name: Option<&str>,
+    ) -> Result<(), windows::core::Error> {
+        self.refresh_pane(self.active_pane_index, target_name)
+    }
+
+    pub fn refresh_all_panes(&mut self) -> Result<(), windows::core::Error> {
+        for i in 0..self.panes.len() {
+            self.refresh_pane(i, None)?;
+        }
+        Ok(())
+    }
+
+    pub fn update_ui_state(&mut self) {
+        let pane_index = self.active_pane_index;
+        if let Some(pane) = self.panes.get(pane_index) {
+            // Update Address Bar
+            if let Some(ab) = &self.address_bar {
+                let path = pane.get_current_path();
+                let path_str = path.to_string_lossy();
+                ab.set_path(&path_str);
+                // Synch drive bar
+                if let Some(tb) = &self.toolbar {
+                    if let Some(db) = tb.get_drive_bar() {
+                        db.select_drive_from_path(&path_str);
+                    }
+                }
+            }
+
+            // Update Status Bar
+            if let Some(sb) = &self.status_bar {
+                let count = pane.current_items.len();
+                let text = format!("{} items", count);
+                sb.set_text(&text);
+            }
+        }
+    }
+
+    pub fn refresh_pane(
+        &mut self,
+        pane_index: usize,
+        target_name: Option<&str>,
+    ) -> Result<(), windows::core::Error> {
+        if let Some(pane) = self.panes.get_mut(pane_index) {
+            if let Some(lv) = &pane.list_view {
+                // Determine selection strategy
+                let mut pending_selection = None;
+
+                // Priority 1: Explicit target name (e.g. after mkdir)
+                if target_name.is_some() {
+                    // Will look for name match later
+                }
+                // Priority 2: Temp focused index (e.g. after delete)
+                else if let Some(idx) = pane.temp_focused_index {
+                    pending_selection = Some(idx);
+                }
+                // Priority 3: Current selection (e.g. reload)
+                else {
+                    pending_selection = lv.get_selected_item_index();
+                }
+
+                // Clear existing items
+                lv.delete_all_items();
+
+                // Note: list_current() returns items from the current path
+                pane.current_items = pane
+                    .navigator
+                    .list_current()
+                    .map_err(|_| windows::core::Error::from_win32())?;
+
+                if pane_index == self.active_pane_index {
+                    // This block was empty in original code, logic moved after loop
+                }
+
+                let mut index_to_select = 0; // Default to first item
+                let mut target_index_found = None;
+
+                for (i, item) in pane.current_items.iter().enumerate() {
+                    if let Some(target) = target_name {
+                        if item.name == target {
+                            target_index_found = Some(i as i32);
+                        }
+                    }
+
+                    let size_str = if item.file_type.is_dir() {
+                        "<DIR>".to_string()
+                    } else {
+                        format!("{} B", item.size)
+                    };
+
+                    let type_str = match item.file_type {
+                        crate::domain::FileType::Directory => "Directory",
+                        crate::domain::FileType::File => "File",
+                        crate::domain::FileType::Symlink => "Symlink",
+                        crate::domain::FileType::Unknown => "Unknown",
+                    };
+
+                    let date_str = "----";
+
+                    lv.add_item(i as i32, &item.name, &size_str, type_str, date_str);
+                }
+
+                // Determine final selection index
+                if let Some(idx) = target_index_found {
+                    index_to_select = idx;
+                } else if let Some(idx) = pane.temp_focused_index {
+                    // Restore index with bounds checking (handle deletion case)
+                    let count = pane.current_items.len() as i32;
+                    if count > 0 {
+                        if idx >= count {
+                            index_to_select = count - 1;
+                        } else {
+                            index_to_select = idx;
+                        }
+                    }
+                    pane.temp_focused_index = None; // Consumed
+                } else if let Some(idx) = pending_selection {
+                    // Restore old selection if valid
+                    if (idx as usize) < pane.current_items.len() {
+                        index_to_select = idx;
+                    }
+                } else if target_name == Some("") {
+                    // Explicit request to reset to 0 (Enter key on folder)
+                    index_to_select = 0;
+                }
+
+                // Apply selection
+                if !pane.current_items.is_empty() {
+                    lv.set_selected_item(index_to_select);
+                    lv.ensure_visible(index_to_select);
+                }
+            }
+        }
+
+        // After refreshing pane, if it's the active one, update chrome
+        if pane_index == self.active_pane_index {
+            self.update_ui_state();
+        }
+
+        Ok(())
+    }
+
+    pub fn set_dual_mode(&mut self, enable: bool, window: HWND) {
+        if enable {
+            if self.panes.len() < 2 {
+                let current_path = self.panes[self.active_pane_index]
+                    .get_current_path()
+                    .to_path_buf();
+                let fs = self.file_system.clone();
+                let mut pane = Pane::new(current_path, fs);
+
+                // Init ListView with ID 5
+                if let Ok(lv) = ListView::new(window, ID_LISTVIEW_2) {
+                    lv.set_columns();
+                    pane.list_view = Some(lv);
+                }
+
+                self.panes.push(pane);
+
+                // Populate the new pane
+                let old_index = self.active_pane_index;
+                self.active_pane_index = 1;
+                let _ = self.refresh_active_pane(None);
+                self.active_pane_index = old_index;
+            }
+        } else {
+            if self.panes.len() > 1 {
+                // Destroy ListView of 2nd pane
+                if let Some(lv) = &self.panes[1].list_view {
+                    unsafe {
+                        let _ = DestroyWindow(lv.get_handle());
+                    }
+                }
+                self.panes.truncate(1);
+                self.active_pane_index = 0;
+            }
+        }
+    }
+
+    pub fn handle_create_dir(&self, active_idx: usize) {
+        if let Some(fs) = &self.file_service {
+            let current_path = self.panes[active_idx].get_current_path();
+            fs.request_create_dir(current_path.to_path_buf());
+        }
+    }
+
+    pub fn handle_batch_delete(&mut self, active_idx: usize) {
+        let focused_index_to_save = self.panes[active_idx].get_focused_index();
+        let paths_to_delete = self.panes[active_idx].get_selected_paths();
+
+        if let Some(index) = focused_index_to_save {
+            self.panes[active_idx].set_temp_focused_index(Some(index));
+        }
+
+        if let Some(fs) = &self.file_service {
+            fs.request_delete_items(paths_to_delete);
+        }
+    }
+
+    pub fn handle_batch_copy_move(
+        &mut self,
+        active_idx: usize,
+        is_move: bool,
+        window: HWND,
+    ) {
+        let paths = self.panes[active_idx].get_selected_paths();
+
+        if !paths.is_empty() {
+            let pane_count = self.panes.len();
+            if pane_count > 1 {
+                // Dual Pane: Direct Copy/Move
+                let dest_idx = (active_idx + 1) % pane_count;
+                let dest_path_buf = self.panes[dest_idx].get_current_path().to_path_buf();
+                if let Some(fs) = &self.file_service {
+                    if !is_move {
+                        fs.request_copy_items(paths, dest_path_buf);
+                    } else {
+                        fs.request_move_items(paths, dest_path_buf);
+                    }
+                }
+            } else {
+                // Single Pane: Dialog
+                let title = if !is_move { "Copy to..." } else { "Move to..." };
+                let current_path_str = self.panes[active_idx]
+                    .get_current_path()
+                    .to_string_lossy()
+                    .to_string();
+
+                let dialog = crate::presentation::file_operation_dialog::FileOperationDialog::new(
+                    window,
+                    self.history_manager.clone(),
+                );
+                if let Some(dest_str) = dialog.show(title, &current_path_str) {
+                    // Add to history
+                    self.history_manager.add_history(dest_str.clone());
+                    if let Some(ab) = &self.address_bar {
+                        ab.add_history(&dest_str);
+                    }
+
+                    let dest_path = PathBuf::from(dest_str);
+                    if let Some(fs) = &self.file_service {
+                        if !is_move {
+                            fs.request_copy_items(paths, dest_path);
+                        } else {
+                            fs.request_move_items(paths, dest_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
