@@ -12,7 +12,7 @@ use windows::Win32::UI::Controls::{
     LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RCLICK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, ReleaseCapture, SetCapture, SetFocus, VK_DELETE, VK_HOME, VK_RETURN,
+    ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_DELETE, VK_HOME, VK_RETURN,
     VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{

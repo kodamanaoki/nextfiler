@@ -2,13 +2,14 @@ use crate::presentation::menu;
 use crate::presentation::window_state::WindowState;
 use std::path::PathBuf;
 use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM, RECT, TRUE};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, VK_DELETE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB, VK_ESCAPE,
+    GetFocus, VK_DELETE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB, VK_ESCAPE, SetFocus,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetParent, InvalidateRect, MessageBoxW, PostQuitMessage, SendMessageW, SetFocus,
-    IDYES, MB_ICONQUESTION, MB_YESNO, TRUE, WM_COMMAND, WM_SIZE, GetClientRect,
+    GetParent, MessageBoxW, PostQuitMessage, SendMessageW,
+    IDYES, MB_ICONQUESTION, MB_YESNO, WM_COMMAND, WM_SIZE, GetClientRect,
 };
 
 // Constants for custom keys
@@ -41,8 +42,10 @@ impl KeyboardHandler {
             if let Some(ab) = &state.address_bar {
                 // Check if focus is on AddressBar or its child
                 let ab_hwnd = ab.get_handle();
-                let focus_hwnd = GetFocus();
-                let focus_parent = GetParent(focus_hwnd);
+                let (focus_hwnd, focus_parent) = unsafe {
+                    let f = GetFocus();
+                    (f, GetParent(f))
+                };
 
                 if ab_hwnd == focus_hwnd || focus_parent == ab_hwnd {
                     path_to_navigate = Some(ab.get_path());
@@ -61,7 +64,7 @@ impl KeyboardHandler {
                     let _ = state.refresh_active_pane(None);
                     // Set focus back to ListView for UX
                     if let Some(lv) = &state.panes[active_idx].list_view {
-                        SetFocus(lv.get_handle());
+                        unsafe { SetFocus(lv.get_handle()); }
                     }
                 }
                 return LRESULT(0);
@@ -103,7 +106,7 @@ impl KeyboardHandler {
             state.handle_batch_copy_move(state.active_pane_index, true, window);
         } else if vkey == KEY_R {
             // 'R': Rename
-            SendMessageW(window, WM_COMMAND, WPARAM(menu::IDM_EDIT_RENAME), LPARAM(0));
+            unsafe { SendMessageW(window, WM_COMMAND, WPARAM(menu::IDM_EDIT_RENAME), LPARAM(0)); }
         } else if vkey == KEY_L {
             // 'L': Go to Location
             let active_idx = state.active_pane_index;
@@ -127,7 +130,7 @@ impl KeyboardHandler {
                 if state.panes[active_idx].navigator.set_path(path).is_ok() {
                     let _ = state.refresh_active_pane(None);
                     if let Some(lv) = &state.panes[active_idx].list_view {
-                        SetFocus(lv.get_handle());
+                        unsafe { SetFocus(lv.get_handle()); }
                     }
                 }
             }
@@ -142,7 +145,7 @@ impl KeyboardHandler {
                     let _ = state.refresh_active_pane(Some(""));
                     // Set focus back to ListView
                     if let Some(lv) = &state.panes[active_idx].list_view {
-                        SetFocus(lv.get_handle());
+                        unsafe { SetFocus(lv.get_handle()); }
                     }
                 }
             }
@@ -169,32 +172,36 @@ impl KeyboardHandler {
             state.set_dual_mode(false, window);
             // Force resize/layout update
             let mut rect = RECT::default();
-            let _ = GetClientRect(window, &mut rect);
-            SendMessageW(
-                window,
-                WM_SIZE,
-                WPARAM(0),
-                LPARAM(((rect.bottom - rect.top) as isize) << 16 | (rect.right - rect.left) as isize),
-            );
-            InvalidateRect(window, None, TRUE);
+            unsafe {
+                let _ = GetClientRect(window, &mut rect);
+                SendMessageW(
+                    window,
+                    WM_SIZE,
+                    WPARAM(0),
+                    LPARAM(((rect.bottom - rect.top) as isize) << 16 | (rect.right - rect.left) as isize),
+                );
+                InvalidateRect(window, None, TRUE);
+            }
 
             // Set focus
             if let Some(lv) = &state.panes[0].list_view {
-                SetFocus(lv.get_handle());
+                unsafe { SetFocus(lv.get_handle()); }
             }
         } else if vkey == KEY_2 {
             // '2': Dual Pane
             state.set_dual_mode(true, window);
             // Force resize/layout update
             let mut rect = RECT::default();
-            let _ = GetClientRect(window, &mut rect);
-            SendMessageW(
-                window,
-                WM_SIZE,
-                WPARAM(0),
-                LPARAM(((rect.bottom - rect.top) as isize) << 16 | (rect.right - rect.left) as isize),
-            );
-            InvalidateRect(window, None, TRUE);
+            unsafe {
+                let _ = GetClientRect(window, &mut rect);
+                SendMessageW(
+                    window,
+                    WM_SIZE,
+                    WPARAM(0),
+                    LPARAM(((rect.bottom - rect.top) as isize) << 16 | (rect.right - rect.left) as isize),
+                );
+                InvalidateRect(window, None, TRUE);
+            }
         } else if vkey == VK_TAB.0 {
             let old_index = state.active_pane_index;
             let count = state.panes.len();
@@ -205,15 +212,15 @@ impl KeyboardHandler {
                 state.update_ui_state();
 
                 if let Some(lv) = &state.panes[new_index].list_view {
-                    SetFocus(lv.get_handle());
+                    unsafe { SetFocus(lv.get_handle()); }
                 }
             }
         } else if vkey == VK_ESCAPE.0 {
             let text = w!("終了しますか？");
             let title = w!("確認");
-            let result = MessageBoxW(window, text, title, MB_YESNO | MB_ICONQUESTION);
+            let result = unsafe { MessageBoxW(window, text, title, MB_YESNO | MB_ICONQUESTION) };
             if result == IDYES {
-                PostQuitMessage(0);
+                unsafe { PostQuitMessage(0); }
             }
         }
 
