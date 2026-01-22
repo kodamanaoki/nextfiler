@@ -1,5 +1,5 @@
-use crate::presentation::menu;
-use crate::presentation::window_state::WindowState;
+use crate::presentation::components::menu;
+use crate::presentation::windows::window_state::WindowState;
 use std::path::PathBuf;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM, RECT, TRUE};

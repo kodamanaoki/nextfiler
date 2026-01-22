@@ -4,7 +4,7 @@ mod infrastructure;
 mod presentation;
 
 use infrastructure::config_repository::ConfigRepository;
-use presentation::window::MainWindow;
+use presentation::windows::window::MainWindow;
 
 use application::history_manager::HistoryManager;
 use infrastructure::local_filesystem::LocalFileSystem;

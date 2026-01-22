@@ -1,7 +1,7 @@
-use crate::presentation::menu;
-use crate::presentation::toolbar;
-use crate::presentation::window_state::WindowState;
-use crate::presentation::window::WM_APP_KEY_EVENT;
+use crate::presentation::components::menu;
+use crate::presentation::components::toolbar;
+use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window::WM_APP_KEY_EVENT;
 use std::path::PathBuf;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
