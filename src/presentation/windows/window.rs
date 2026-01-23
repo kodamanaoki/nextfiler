@@ -9,19 +9,22 @@ use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RCLICK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
+    LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_DELETE, VK_HOME, VK_RETURN,
     VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW, IDC_SIZEWE,
-    LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SetCursor, SetWindowLongPtrW,
-    TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
-    WS_VISIBLE, WM_APP
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    GWLP_USERDATA, IDC_ARROW, IDC_SIZEWE, LoadCursorW, MF_GRAYED, MF_SEPARATOR,
+    MF_STRING, MSG, PostQuitMessage, RegisterClassW, SetCursor, SetWindowLongPtrW,
+    TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
+    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WINDOW_EX_STYLE,
+    WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WNDCLASSW,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use std::sync::Arc;
 use crate::presentation::command_handler::CommandHandler;
@@ -587,101 +590,8 @@ impl MainWindow {
                 if suppress_default {
                     return LRESULT(1);
                 }
-            } else if code == NM_RCLICK {
-                let item_activate = lparam.0 as *const NMITEMACTIVATE;
-                if !item_activate.is_null() {
-                    let item_index = unsafe { (*item_activate).iItem };
-
-                    // Import necessary Win32 functions safely
-                    use windows::Win32::UI::WindowsAndMessaging::{
-                        AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_SEPARATOR,
-                        MF_STRING, SetForegroundWindow, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
-                        TPM_TOPALIGN, TrackPopupMenu,
-                    };
-                    use windows::core::PCWSTR;
-
-                    if let Ok(h_menu) = unsafe { CreatePopupMenu() } {
-                        if item_index != -1 {
-                            // Item Menu
-                            unsafe {
-                                let _ = AppendMenuW(
-                                    h_menu,
-                                    MF_STRING,
-                                    menu::IDM_FILE_OPEN,
-                                    windows::core::w!("開く(&O)"),
-                                );
-                                let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, PCWSTR::null());
-                                let _ = AppendMenuW(
-                                    h_menu,
-                                    MF_STRING,
-                                    menu::IDM_EDIT_COPY,
-                                    windows::core::w!("コピー(&C)"),
-                                );
-                                let _ = AppendMenuW(
-                                    h_menu,
-                                    MF_STRING,
-                                    menu::IDM_EDIT_MOVE,
-                                    windows::core::w!("移動(&M)"),
-                                );
-                                let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, PCWSTR::null());
-                                let _ = AppendMenuW(
-                                    h_menu,
-                                    MF_STRING,
-                                    menu::IDM_EDIT_RENAME,
-                                    windows::core::w!("名前変更(&R)"),
-                                );
-                                let _ = AppendMenuW(
-                                    h_menu,
-                                    MF_STRING,
-                                    menu::IDM_EDIT_DELETE,
-                                    windows::core::w!("削除(&D)"),
-                                );
-                            }
-                        } else {
-                            // Background Menu
-                            unsafe {
-                                let _ = AppendMenuW(
-                                    h_menu,
-                                    MF_STRING,
-                                    menu::IDM_VIEW_REFRESH,
-                                    windows::core::w!("最新の情報に更新(&R)"),
-                                );
-                                let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, PCWSTR::null());
-                                let _ = AppendMenuW(
-                                    h_menu,
-                                    MF_STRING,
-                                    menu::IDM_DIR_NEW,
-                                    windows::core::w!("新規作成(&N)"),
-                                );
-                                let _ = AppendMenuW(
-                                    h_menu,
-                                    MF_STRING,
-                                    menu::IDM_EDIT_SELECT_ALL,
-                                    windows::core::w!("すべて選択(&A)"),
-                                );
-                            }
-                        }
-
-                        let mut point = POINT::default();
-                        unsafe {
-                            let _ = GetCursorPos(&mut point);
-
-                            SetForegroundWindow(window);
-
-                            let _ = TrackPopupMenu(
-                                h_menu,
-                                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-                                point.x,
-                                point.y,
-                                0,
-                                window,
-                                None,
-                            );
-                            let _ = DestroyMenu(h_menu);
-                        }
-                    }
-                }
             }
+
         }
         LRESULT(0)
     }
@@ -747,6 +657,83 @@ impl MainWindow {
             windows::Win32::UI::WindowsAndMessaging::WM_SIZE => unsafe {
                 if !state_ptr.is_null() {
                     return Self::handle_wm_size(&mut *state_ptr, window);
+                }
+                LRESULT(0)
+            },
+
+            WM_CONTEXTMENU => unsafe {
+                // Handle Context Menu (Right Click)
+                if !state_ptr.is_null() {
+                    let state = &mut *state_ptr;
+                    let hwnd_target = HWND(wparam.0 as isize);
+                    
+                    let mut active_pane_idx = None;
+                    for (i, pane) in state.panes.iter().enumerate() {
+                        if let Some(lv) = &pane.list_view {
+                            if lv.get_handle() == hwnd_target {
+                                active_pane_idx = Some(i);
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(idx) = active_pane_idx {
+                        state.active_pane_index = idx;
+                        state.update_ui_state();
+
+                        let mut point = POINT::default();
+                        let _ = GetCursorPos(&mut point);
+                        
+                        let mut has_selection = false;
+                        if let Some(lv) = &state.panes[idx].list_view {
+                            if let Some(index) = lv.get_selected_item_index() {
+                                if index >= 0 {
+                                    has_selection = true;
+                                }
+                            }
+                        }
+
+                        if let Ok(h_menu) = CreatePopupMenu() {
+                            if has_selection {
+                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_FILE_OPEN, w!("開く(&O)"));
+                                let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
+                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_COPY, w!("コピー(&C)"));
+                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_CUT, w!("移動(&M)")); 
+                                let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
+                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_DELETE, w!("削除(&D)")); 
+                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_RENAME, w!("名前変更(&R)"));
+                                let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
+                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_FILE_PROPERTIES, w!("属性の変更(&A)"));
+                            } else {
+                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_DIR_NEW, w!("新規作成(&N)"));
+                                let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
+                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_VIEW_REFRESH, w!("最新の情報に更新(&E)")); 
+                                let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
+                                let _ = AppendMenuW(h_menu, MF_STRING | MF_GRAYED, 0, w!("属性の変更(&A)"));
+                            }
+
+                            let cmd = TrackPopupMenu(
+                                h_menu,
+                                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                point.x,
+                                point.y,
+                                0,
+                                window,
+                                None,
+                            );
+
+                            let _ = DestroyMenu(h_menu);
+
+                            if cmd.0 != 0 {
+                                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                                    window,
+                                    WM_COMMAND,
+                                    WPARAM(cmd.0 as usize),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
                 }
                 LRESULT(0)
             },

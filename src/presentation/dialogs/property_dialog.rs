@@ -65,7 +65,7 @@ impl PropertyDialog {
             let x = rect.left + (p_width - width) / 2;
             let y = rect.top + (p_height - height) / 2;
 
-            let title_str = format!("Properties: {}", file_name);
+            let title_str = format!("属性の変更: {}", file_name);
             let title_wide: Vec<u16> = title_str.encode_utf16().chain(std::iter::once(0)).collect();
 
             // Create state

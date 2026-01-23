@@ -16,6 +16,11 @@ pub const IDM_EDIT_SELECT_ALL: usize = 125;
 pub const IDM_VIEW_REFRESH: usize = 131;
 pub const IDM_HELP_ABOUT: usize = 191;
 
+// Context Menu Specific IDs
+pub const IDM_FILE_PROPERTIES: usize = 104;
+pub const IDM_EDIT_CUT: usize = 126;
+// pub const IDM_EDIT_PASTE: usize = 127;
+
 pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
     unsafe {
         let h_menu = CreateMenu()?;

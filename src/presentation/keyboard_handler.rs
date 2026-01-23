@@ -151,22 +151,7 @@ impl KeyboardHandler {
             }
         } else if vkey == KEY_A {
             // 'A': Attributes
-            let active_idx = state.active_pane_index;
-            if let Some(lv) = &state.panes[active_idx].list_view {
-                if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
-                        let dialog =
-                            crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
-                        if let Some(new_attributes) = dialog.show(&item.name, item.attributes) {
-                            if new_attributes != item.attributes {
-                                if let Some(fs) = &state.file_service {
-                                    fs.request_change_attributes(item.path.clone(), new_attributes);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            state.handle_show_properties(state.active_pane_index, window);
         } else if vkey == KEY_1 {
             // '1': Single Pane
             state.set_dual_mode(false, window);

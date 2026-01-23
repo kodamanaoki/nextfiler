@@ -102,6 +102,11 @@ impl CommandHandler {
                     }
                 }
             }
+        } else if id_val == menu::IDM_FILE_PROPERTIES {
+            state.handle_show_properties(state.active_pane_index, window);
+        } else if id_val == menu::IDM_EDIT_CUT {
+            const VK_M: usize = 0x4D;
+            unsafe { SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_M), LPARAM(0)); }
         } else if id_val == toolbar::ID_BTN_UP as usize {
             unsafe { SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_BACK.0 as usize), LPARAM(0)); }
         }
