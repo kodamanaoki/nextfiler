@@ -40,7 +40,3 @@ jobs:
     - name: Check formatting
       id: fmt
       run: cargo fmt -- --check
-
-    - name: Show format diff
-      if: failure() && steps.fmt.outcome == 'failure'
-      run: git diff
