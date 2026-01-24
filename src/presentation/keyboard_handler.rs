@@ -106,7 +106,9 @@ impl KeyboardHandler {
             state.handle_batch_copy_move(state.active_pane_index, true, window);
         } else if vkey == KEY_R {
             // 'R': Rename
-            unsafe { SendMessageW(window, WM_COMMAND, WPARAM(menu::IDM_EDIT_RENAME), LPARAM(0)); }
+            unsafe {
+                SendMessageW(window, WM_COMMAND, WPARAM(menu::IDM_EDIT_RENAME), LPARAM(0));
+            }
         } else if vkey == KEY_L {
             // 'L': Go to Location
             let active_idx = state.active_pane_index;
@@ -131,7 +133,9 @@ impl KeyboardHandler {
                 if state.panes[active_idx].navigator.set_path(path).is_ok() {
                     let _ = state.refresh_active_pane(None);
                     if let Some(lv) = &state.panes[active_idx].list_view {
-                        unsafe { SetFocus(lv.get_handle()); }
+                        unsafe {
+                            SetFocus(lv.get_handle());
+                        }
                     }
                 }
             }

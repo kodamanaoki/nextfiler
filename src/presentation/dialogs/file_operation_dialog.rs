@@ -370,24 +370,32 @@ impl FileOperationDialog {
         }
 
         unsafe {
-            let state_ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(window, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *const RefCell<DialogState>;
-            
+            let state_ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                window,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            ) as *const RefCell<DialogState>;
+
             if state_ptr.is_null() {
-                 return DefWindowProcW(window, message, wparam, lparam);
+                return DefWindowProcW(window, message, wparam, lparam);
             }
-            
+
             // Do NOT borrow state here globally, as DefWindowProcW might re-enter.
             // let mut state = (*state_ptr).borrow_mut();
-    
+
             match message {
                 windows::Win32::UI::WindowsAndMessaging::WM_SIZE => {
-                     let status_bar = (*state_ptr).borrow().status_bar;
-                     let _ = SendMessageW(status_bar, windows::Win32::UI::WindowsAndMessaging::WM_SIZE, wparam, lparam);
-                     LRESULT(0)
+                    let status_bar = (*state_ptr).borrow().status_bar;
+                    let _ = SendMessageW(
+                        status_bar,
+                        windows::Win32::UI::WindowsAndMessaging::WM_SIZE,
+                        wparam,
+                        lparam,
+                    );
+                    LRESULT(0)
                 }
                 WM_COMMAND => {
                     let id = (wparam.0 as u32) & 0xFFFF;
-                    
+
                     // Helper to restore parent focus before destroy
                     let restore_parent = || {
                         let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(window);
@@ -396,33 +404,35 @@ impl FileOperationDialog {
                             SetFocus(parent);
                         }
                     };
-    
-                    if id == 1 { // OK
-                         let edit_handle = (*state_ptr).borrow().edit_handle;
-                         
-                         let len = GetWindowTextLengthW(edit_handle);
-                         let mut buffer = vec![0u16; (len + 1) as usize];
-                         GetWindowTextW(edit_handle, &mut buffer);
-                         let result = String::from_utf16_lossy(&buffer[..len as usize]);
-                         
-                         (*state_ptr).borrow_mut().result_path = Some(result);
-                         restore_parent();
-                         let _ = DestroyWindow(window);
-                    } else if id == 2 { // Cancel
-                         (*state_ptr).borrow_mut().result_path = None;
-                         restore_parent();
-                         let _ = DestroyWindow(window);
+
+                    if id == 1 {
+                        // OK
+                        let edit_handle = (*state_ptr).borrow().edit_handle;
+
+                        let len = GetWindowTextLengthW(edit_handle);
+                        let mut buffer = vec![0u16; (len + 1) as usize];
+                        GetWindowTextW(edit_handle, &mut buffer);
+                        let result = String::from_utf16_lossy(&buffer[..len as usize]);
+
+                        (*state_ptr).borrow_mut().result_path = Some(result);
+                        restore_parent();
+                        let _ = DestroyWindow(window);
+                    } else if id == 2 {
+                        // Cancel
+                        (*state_ptr).borrow_mut().result_path = None;
+                        restore_parent();
+                        let _ = DestroyWindow(window);
                     }
                     LRESULT(0)
                 }
                 WM_CLOSE => {
-                     let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(window);
-                     if parent.0 != 0 {
-                         EnableWindow(parent, true);
-                         SetFocus(parent);
-                     }
-                     let _ = DestroyWindow(window);
-                     LRESULT(0)
+                    let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(window);
+                    if parent.0 != 0 {
+                        EnableWindow(parent, true);
+                        SetFocus(parent);
+                    }
+                    let _ = DestroyWindow(window);
+                    LRESULT(0)
                 }
                 WM_DESTROY => {
                     // Do NOT call PostQuitMessage(0) here, as it will close the entire application.
