@@ -91,4 +91,3 @@ mod tests {
         assert_eq!(registered[0], "path/a");
     }
 }
-
