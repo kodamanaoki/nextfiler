@@ -353,6 +353,7 @@ impl WindowState {
     }
 
     /// 検索文字列に文字を追加 (タイムアウト時は検索終了)
+    #[allow(dead_code)]
     pub fn append_search_char(&mut self, c: char) {
         use std::time::Duration;
         let now = Instant::now();

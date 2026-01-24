@@ -293,7 +293,7 @@ impl KeyboardHandler {
     }
 
     /// 検索モード中の文字入力を処理
-    /// 同じ文字なら次の候補へ、異なる文字なら検索文字列に追加
+    /// 同じ文字なら次の候補へ、異なる文字なら検索文字列に追加（マッチしなければ新規検索）
     fn handle_search_input(state: &mut WindowState, c: char) {
         let c_lower = c.to_ascii_lowercase();
         let current_query = state.search_query.clone();
@@ -304,9 +304,25 @@ impl KeyboardHandler {
             state.search_last_input = std::time::Instant::now();
             Self::perform_search_and_jump(state, true);
         } else {
-            // 異なる文字なら追加
-            state.append_search_char(c);
-            Self::perform_search_and_jump(state, false);
+            // 異なる文字: まず連結した文字列でマッチするか確認
+            let combined_query = format!("{}{}", current_query, c_lower);
+            
+            // 一時的に検索文字列を連結した状態にしてマッチを確認
+            state.search_query = combined_query.clone();
+            
+            if state.find_matching_item_from(None).is_some() {
+                // マッチした場合: 連結した文字列で検索
+                state.search_last_input = std::time::Instant::now();
+                state.search_last_match_index = None; // 先頭から検索
+                Self::perform_search_and_jump(state, false);
+            } else {
+                // マッチしなかった場合: 2回目の文字で新規検索開始
+                state.search_query.clear();
+                state.search_query.push(c_lower);
+                state.search_last_input = std::time::Instant::now();
+                state.search_last_match_index = None;
+                Self::perform_search_and_jump(state, false);
+            }
         }
     }
 }
