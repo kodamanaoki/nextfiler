@@ -71,8 +71,8 @@ impl KeyboardHandler {
             }
         } else if vkey == VK_SPACE.0 {
             let active_idx = state.active_pane_index;
-            if let Some(lv) = &state.panes[active_idx].list_view 
-                && let Some(index) = lv.get_focused_item_index() {
+            if let Some(lv) = &state.panes[active_idx].list_view {
+                if let Some(index) = lv.get_focused_item_index() {
                     lv.toggle_selection(index);
 
                     // Auto-advance to next item
@@ -85,6 +85,7 @@ impl KeyboardHandler {
                         lv.ensure_visible(next_index);
                     }
                 }
+            }
         } else if vkey == VK_HOME.0 {
             // Toggle select all
             let active_idx = state.active_pane_index;
