@@ -287,10 +287,11 @@ impl WindowState {
                     .to_string_lossy()
                     .to_string();
 
-                let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
-                    window,
-                    self.history_manager.clone(),
-                );
+                let dialog =
+                    crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+                        window,
+                        self.history_manager.clone(),
+                    );
                 if let Some(dest_str) = dialog.show(title, &current_path_str) {
                     // Add to history
                     self.history_manager.add_history(dest_str.clone());

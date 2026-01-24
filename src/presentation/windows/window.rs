@@ -311,8 +311,10 @@ impl MainWindow {
     unsafe fn handle_wm_create(state: &mut WindowState, window: HWND) -> LRESULT {
         let _ = menu::create_menu(window);
 
-        let listview = crate::presentation::components::listview::ListView::new(window, ID_LISTVIEW);
-        let address_bar = crate::presentation::components::address_bar::AddressBar::new(window, ID_ADDRESSBAR);
+        let listview =
+            crate::presentation::components::listview::ListView::new(window, ID_LISTVIEW);
+        let address_bar =
+            crate::presentation::components::address_bar::AddressBar::new(window, ID_ADDRESSBAR);
         let toolbar = Toolbar::new(window, ID_DRIVEBAR);
         let status_bar = StatusBar::new(window, ID_STATUSBAR);
         let file_service = FileService::new(window);
@@ -324,7 +326,9 @@ impl MainWindow {
 
         // If dual pane, we need to create the second listview
         if state.panes.len() == 2 {
-            if let Ok(lv2) = crate::presentation::components::listview::ListView::new(window, ID_LISTVIEW_2) {
+            if let Ok(lv2) =
+                crate::presentation::components::listview::ListView::new(window, ID_LISTVIEW_2)
+            {
                 lv2.set_columns();
                 state.panes[1].list_view = Some(lv2);
             }
@@ -569,8 +573,7 @@ impl MainWindow {
                         // Check if modifiers are pressed
                         let _ctrl_pressed = unsafe {
                             windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
-                                windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0
-                                    as i32,
+                                windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
                             ) < 0
                         };
                         let _shift_pressed = unsafe {
@@ -588,7 +591,6 @@ impl MainWindow {
                     return LRESULT(1);
                 }
             }
-
         }
         LRESULT(0)
     }
@@ -663,7 +665,7 @@ impl MainWindow {
                 if !state_ptr.is_null() {
                     let state = &mut *state_ptr;
                     let hwnd_target = HWND(wparam.0 as isize);
-                    
+
                     let mut active_pane_idx = None;
                     for (i, pane) in state.panes.iter().enumerate() {
                         if let Some(lv) = &pane.list_view {
@@ -680,7 +682,7 @@ impl MainWindow {
 
                         let mut point = POINT::default();
                         let _ = GetCursorPos(&mut point);
-                        
+
                         let mut has_selection = false;
                         if let Some(lv) = &state.panes[idx].list_view {
                             if let Some(index) = lv.get_selected_item_index() {
