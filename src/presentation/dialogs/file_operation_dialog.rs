@@ -85,7 +85,6 @@ impl FileOperationDialog {
                 initial_input: default_path.to_string(),
                 temp_input: default_path.to_string(),
             }));
-            
             // Raw pointer to pass to CreateWindow
             let state_ptr = Rc::into_raw(state.clone());
 
@@ -123,7 +122,7 @@ impl FileOperationDialog {
                 }
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
-                
+
                 // Check if window is destroyed
                 if !windows::Win32::UI::WindowsAndMessaging::IsWindow(handle).as_bool() {
                     break;
@@ -132,7 +131,7 @@ impl FileOperationDialog {
 
             // Enable parent
             EnableWindow(self.parent, true);
-            
+
             // Re-acquire Rc to get result
             let state = Rc::from_raw(state_ptr); // This balances the into_raw
             state.borrow().result_path.clone()
@@ -167,11 +166,13 @@ impl FileOperationDialog {
                 // 2. Logic block: Determine what to do, without holding borrow during API calls if possible,
                 // or release borrow before API calls.
                 
-                // Step A: Check if we need to save current input as temp.
                 let (should_save_temp, edit_handle) = unsafe {
                     let state = (*state_ptr).borrow();
                     // If going down from initial state (-1), we need to save temp.
-                    (vk == VK_DOWN.0 && state.history_index == -1, state.edit_handle)
+                    (
+                        vk == VK_DOWN.0 && state.history_index == -1,
+                        state.edit_handle,
+                    )
                 };
 
                 if should_save_temp {
