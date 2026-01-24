@@ -267,17 +267,18 @@ impl FileOperationDialog {
     ) -> LRESULT {
         if message == WM_CREATE {
             unsafe {
-            let create_struct = lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
-            let state_ptr = (*create_struct).lpCreateParams as *const RefCell<DialogState>;
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                window,
-                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                state_ptr as isize
-            );
+                let create_struct =
+                    lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+                let state_ptr = (*create_struct).lpCreateParams as *const RefCell<DialogState>;
+                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                    window,
+                    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                    state_ptr as isize,
+                );
             
-            let (edit_handle, initial_input, _status_bar) = {
-                let mut state = (*state_ptr).borrow_mut();
-                state.window = window;
+                let (edit_handle, initial_input, _status_bar) = {
+                    let mut state = (*state_ptr).borrow_mut();
+                    state.window = window;
 
                 // Create Layout
                 // Edit Box
@@ -376,10 +377,10 @@ impl FileOperationDialog {
                 None,
             );
 
-            // Set Focus to Edit
-            let _ = SetFocus(edit_handle);
+                // Set Focus to Edit
+                let _ = SetFocus(edit_handle);
 
-            return LRESULT(0);
+                return LRESULT(0);
             }
         }
 
