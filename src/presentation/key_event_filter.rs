@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetDlgItem, GetParent, GetWindowLongPtrW, GWLP_USERDATA, MSG, SendMessageW, WM_KEYDOWN,
+    GWLP_USERDATA, GetDlgItem, GetParent, GetWindowLongPtrW, MSG, SendMessageW, WM_KEYDOWN,
 };
 
 /// メッセージループ内でキーイベントをフィルタリングする構造体

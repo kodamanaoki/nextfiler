@@ -14,9 +14,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_BACK,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, VK_BACK};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
@@ -397,13 +395,11 @@ impl MainWindow {
                 if let Ok(h_menu) = CreatePopupMenu() {
                     if has_selection {
                         // 選択あり: ファイル操作メニュー
-                        let _ =
-                            AppendMenuW(h_menu, MF_STRING, menu::IDM_FILE_OPEN, w!("開く(&O)"));
+                        let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_FILE_OPEN, w!("開く(&O)"));
                         let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
                         let _ =
                             AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_COPY, w!("コピー(&C)"));
-                        let _ =
-                            AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_CUT, w!("移動(&M)"));
+                        let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_CUT, w!("移動(&M)"));
                         let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
                         let _ =
                             AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_DELETE, w!("削除(&D)"));
@@ -432,18 +428,17 @@ impl MainWindow {
                             w!("最新の情報に更新(&E)"),
                         );
                         let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
-                        let _ = AppendMenuW(
-                            h_menu,
-                            MF_STRING | MF_GRAYED,
-                            0,
-                            w!("属性の変更(&A)"),
-                        );
+                        let _ = AppendMenuW(h_menu, MF_STRING | MF_GRAYED, 0, w!("属性の変更(&A)"));
                     }
 
                     // メニューを表示
                     let cmd = TrackPopupMenu(
                         h_menu,
-                        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                        TPM_LEFTALIGN
+                            | TPM_TOPALIGN
+                            | TPM_RETURNCMD
+                            | TPM_NONOTIFY
+                            | TPM_RIGHTBUTTON,
                         point.x,
                         point.y,
                         0,
