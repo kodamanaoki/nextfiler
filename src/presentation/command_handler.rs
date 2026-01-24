@@ -1,5 +1,6 @@
 use crate::presentation::components::menu;
 use crate::presentation::components::toolbar;
+use crate::presentation::keyboard_handler::{KEY_C, KEY_K, KEY_M};
 use crate::presentation::windows::window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
 use std::path::PathBuf;
@@ -72,19 +73,16 @@ impl CommandHandler {
         } else if id_val == menu::IDM_VIEW_REFRESH {
             let _ = state.refresh_active_pane(None);
         } else if id_val == menu::IDM_DIR_NEW || id_val == toolbar::ID_BTN_MKDIR as usize {
-            const VK_K: usize = 0x4B;
             unsafe {
-                SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_K), LPARAM(0));
+                SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(KEY_K as usize), LPARAM(0));
             }
         } else if id_val == menu::IDM_EDIT_COPY || id_val == toolbar::ID_BTN_COPY as usize {
-            const VK_C: usize = 0x43;
             unsafe {
-                SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_C), LPARAM(0));
+                SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(KEY_C as usize), LPARAM(0));
             }
         } else if id_val == menu::IDM_EDIT_MOVE || id_val == toolbar::ID_BTN_MOVE as usize {
-            const VK_M: usize = 0x4D;
             unsafe {
-                SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_M), LPARAM(0));
+                SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(KEY_M as usize), LPARAM(0));
             }
         } else if id_val == menu::IDM_EDIT_DELETE || id_val == toolbar::ID_BTN_DELETE as usize {
             unsafe {
@@ -119,9 +117,8 @@ impl CommandHandler {
         } else if id_val == menu::IDM_FILE_PROPERTIES {
             state.handle_show_properties(state.active_pane_index, window);
         } else if id_val == menu::IDM_EDIT_CUT {
-            const VK_M: usize = 0x4D;
             unsafe {
-                SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_M), LPARAM(0));
+                SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(KEY_M as usize), LPARAM(0));
             }
         } else if id_val == toolbar::ID_BTN_UP as usize {
             unsafe {

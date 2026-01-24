@@ -2,6 +2,9 @@
 // メッセージループ内でキーイベントをフィルタリングし、
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
+use crate::presentation::keyboard_handler::{
+    KEY_1, KEY_2, KEY_A, KEY_BACKSLASH, KEY_C, KEY_D, KEY_K, KEY_L, KEY_M, KEY_R,
+};
 use crate::presentation::windows::window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -146,18 +149,18 @@ impl KeyEventFilter {
         is_searching: bool,
     ) -> bool {
         vkey == VK_SPACE.0
-            || vkey == 0x31 // 1
-            || vkey == 0x32 // 2
+            || vkey == KEY_1
+            || vkey == KEY_2
             || vkey == VK_HOME.0
-            || vkey == 0x4B // K
-            || vkey == 0x43 // C
-            || vkey == 0x4D // M
+            || vkey == KEY_K
+            || vkey == KEY_C
+            || vkey == KEY_M
             || vkey == VK_DELETE.0
-            || vkey == 0x44 // D
-            || vkey == 0x4C // L
-            || vkey == 0x41 // A
-            || vkey == 0x52 // R (Rename)
-            || vkey == 0xDC // Backslash
+            || vkey == KEY_D
+            || vkey == KEY_L
+            || vkey == KEY_A
+            || vkey == KEY_R
+            || vkey == KEY_BACKSLASH
             || vkey == VK_ESCAPE.0
             || (ctrl_pressed && is_alpha) // Ctrl+A-Z でインクリメンタルサーチ開始
             || (is_searching && is_alpha) // 検索モード中の A-Z
