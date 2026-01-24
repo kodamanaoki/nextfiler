@@ -114,6 +114,14 @@ impl MainWindow {
                     let address_bar_hwnd =
                         windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 2);
 
+                    // Get WindowState to check is_searching
+                    let state_ptr = GetWindowLongPtrW(self.handle, GWLP_USERDATA) as *mut WindowState;
+                    let is_searching = if !state_ptr.is_null() {
+                        (*state_ptr).is_searching
+                    } else {
+                        false
+                    };
+
                     // Use message target window to determine "focus" for the purpose of this key event
                     // For ComboBox (AddressBar), the focus is actually on its child Edit control
                     // However, we can check if the parent of the focused window is the AddressBar
@@ -170,22 +178,30 @@ impl MainWindow {
                             const WM_APP_KEY_EVENT: u32 =
                                 windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
+                            // Check if Ctrl is pressed for incremental search
+                            let ctrl_pressed = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                                windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
+                            ) < 0;
+
+                            // A-Z key range check (0x41='A', 0x5A='Z')
+                            let is_alpha = vkey >= 0x41 && vkey <= 0x5A;
+
                             if vkey == VK_SPACE.0
                                 || vkey == 0x31 // 1
                                 || vkey == 0x32 // 2
                                 || vkey == VK_HOME.0
-                                || vkey == 0x4B
-                                || vkey == 0x43
-                                || vkey == 0x4D
+                                || vkey == 0x4B // K
+                                || vkey == 0x43 // C
+                                || vkey == 0x4D // M
                                 || vkey == VK_DELETE.0
                                 || vkey == 0x44 // D
                                 || vkey == 0x4C // L
                                 || vkey == 0x41 // A
                                 || vkey == 0x52 // R (Rename)
-                                || vkey == 0xDC
+                                || vkey == 0xDC // Backslash
                                 || vkey == VK_ESCAPE.0
-                            // Escape
-                            // Backslash (VK_OEM_5)
+                                || (ctrl_pressed && is_alpha) // Ctrl+A-Z for incremental search start
+                                || (is_searching && is_alpha) // A-Z during search mode
                             {
                                 windows::Win32::UI::WindowsAndMessaging::SendMessageW(
                                     self.handle,
