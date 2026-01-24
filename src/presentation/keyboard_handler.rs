@@ -64,7 +64,9 @@ impl KeyboardHandler {
                     let _ = state.refresh_active_pane(None);
                     // Set focus back to ListView for UX
                     if let Some(lv) = &state.panes[active_idx].list_view {
-                        unsafe { SetFocus(lv.get_handle()); }
+                        unsafe {
+                            SetFocus(lv.get_handle());
+                        }
                     }
                 }
                 return LRESULT(0);
@@ -150,7 +152,9 @@ impl KeyboardHandler {
                     let _ = state.refresh_active_pane(Some(""));
                     // Set focus back to ListView
                     if let Some(lv) = &state.panes[active_idx].list_view {
-                        unsafe { SetFocus(lv.get_handle()); }
+                        unsafe {
+                            SetFocus(lv.get_handle());
+                        }
                     }
                 }
             }
