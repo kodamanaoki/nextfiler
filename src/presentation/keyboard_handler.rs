@@ -36,7 +36,7 @@ impl KeyboardHandler {
         let vkey = wparam.0 as u16;
 
         // Ctrlキーが押されているかチェック
-        let ctrl_pressed = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+        let ctrl_pressed = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
 
         // ========== インクリメンタルサーチ処理 ==========
         // タイムアウトチェック
