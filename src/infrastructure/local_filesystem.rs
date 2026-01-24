@@ -198,7 +198,7 @@ mod tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let temp_path = temp_dir.path();
         let file_path = temp_path.join("exists_test.txt");
-                {
+        {
             File::create(&file_path).expect("Failed to create file");
         }
 
