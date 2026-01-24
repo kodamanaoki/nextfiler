@@ -15,7 +15,7 @@ use windows::Win32::UI::Controls::{
     LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_DELETE, VK_HOME, VK_RETURN, VK_SPACE,
+    ReleaseCapture, SetCapture, SetFocus, VK_BACK,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
@@ -98,142 +98,16 @@ impl MainWindow {
     }
 
     pub fn run(&self) -> Result<(), windows::core::Error> {
+        use crate::presentation::key_event_filter::KeyEventFilter;
+
+        let filter = KeyEventFilter::new(self.handle);
         unsafe {
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).into() {
-                // Hook Space and Home keys to suppress default ListView behavior
-                // Hook keys to suppress default ListView behavior (disable incremental search)
-                if message.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN {
-                    let vkey = message.wParam.0 as u16;
-
-                    // Check focus
-                    let list_hwnd =
-                        windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 1);
-                    let list_hwnd2 =
-                        windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 5); // ID_LISTVIEW_2
-                    let address_bar_hwnd =
-                        windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 2);
-
-                    // Get WindowState to check is_searching
-                    let state_ptr =
-                        GetWindowLongPtrW(self.handle, GWLP_USERDATA) as *mut WindowState;
-                    let is_searching = if !state_ptr.is_null() {
-                        (*state_ptr).is_searching
-                    } else {
-                        false
-                    };
-
-                    // Use message target window to determine "focus" for the purpose of this key event
-                    // For ComboBox (AddressBar), the focus is actually on its child Edit control
-                    // However, we can check if the parent of the focused window is the AddressBar
-                    let focus_hwnd = windows::Win32::UI::Input::KeyboardAndMouse::GetFocus();
-                    let focus_parent =
-                        windows::Win32::UI::WindowsAndMessaging::GetParent(focus_hwnd);
-
-                    if vkey == 0x31 || vkey == 0x32 {
-                        // Pass '1' and '2' if list view creates them
-                        let is_list_focus = focus_hwnd == list_hwnd || focus_hwnd == list_hwnd2;
-                        if is_list_focus {
-                            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                self.handle,
-                                WM_APP_KEY_EVENT,
-                                WPARAM(vkey as usize),
-                                LPARAM(0),
-                            );
-                            continue;
-                        }
-                    }
-
-                    if vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB.0 {
-                        windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                            self.handle,
-                            WM_APP_KEY_EVENT,
-                            WPARAM(vkey as usize),
-                            LPARAM(0),
-                        );
-                        continue;
-                    }
-                    let is_list_focus = message.hwnd == list_hwnd || message.hwnd == list_hwnd2;
-                    let is_ab_focus = message.hwnd == address_bar_hwnd
-                        || focus_hwnd == address_bar_hwnd
-                        || focus_parent == address_bar_hwnd;
-
-                    if is_list_focus {
-                        use windows::Win32::UI::Input::KeyboardAndMouse::{
-                            VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_MENU, VK_NEXT,
-                            VK_PRIOR, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
-                        };
-
-                        // Navigation and System keys -> Dispatch (Allow)
-                        // F5 for refresh is standard
-                        if vkey == VK_UP.0 || vkey == VK_DOWN.0 || vkey == VK_LEFT.0 || vkey == VK_RIGHT.0 ||
-                           vkey == VK_PRIOR.0 || vkey == VK_NEXT.0 || // PageUp, PageDown
-                           vkey == VK_SHIFT.0 || vkey == VK_CONTROL.0 || vkey == VK_MENU.0 ||
-                           vkey == VK_TAB.0 || vkey == VK_F5.0 || // VK_ESCAPE removed
-                           vkey == VK_RETURN.0 || vkey == VK_BACK.0
-                        {
-                            // Do nothing, let DispatchMessage handle it
-                        } else {
-                            // Block everything else (disable incremental search)
-                            // But handle commands
-                            const WM_APP_KEY_EVENT: u32 =
-                                windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
-
-                            // Check if Ctrl is pressed for incremental search
-                            let ctrl_pressed =
-                                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
-                                    windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0
-                                        as i32,
-                                ) < 0;
-
-                            // A-Z key range check (0x41='A', 0x5A='Z')
-                            let is_alpha = (0x41..=0x5A).contains(&vkey);
-
-                            if vkey == VK_SPACE.0
-                                || vkey == 0x31 // 1
-                                || vkey == 0x32 // 2
-                                || vkey == VK_HOME.0
-                                || vkey == 0x4B // K
-                                || vkey == 0x43 // C
-                                || vkey == 0x4D // M
-                                || vkey == VK_DELETE.0
-                                || vkey == 0x44 // D
-                                || vkey == 0x4C // L
-                                || vkey == 0x41 // A
-                                || vkey == 0x52 // R (Rename)
-                                || vkey == 0xDC // Backslash
-                                || vkey == VK_ESCAPE.0
-                                || (ctrl_pressed && is_alpha) // Ctrl+A-Z for incremental search start
-                                || (is_searching && is_alpha)
-                            // A-Z during search mode
-                            {
-                                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                    self.handle,
-                                    WM_APP_KEY_EVENT,
-                                    message.wParam,
-                                    message.lParam,
-                                );
-                            }
-
-                            // Continue loop without DispatchMessage, effectively consuming the key
-                            continue;
-                        }
-                    }
-
-                    // Enter key logic for AddressBar
-                    if vkey == VK_RETURN.0 && is_ab_focus {
-                        const WM_APP_KEY_EVENT: u32 =
-                            windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
-                        windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                            self.handle,
-                            WM_APP_KEY_EVENT,
-                            message.wParam,
-                            message.lParam,
-                        );
-                        continue;
-                    }
+                // キーイベントをフィルタリング（ListView のデフォルト挙動を抑制）
+                if filter.process_keydown(&message) {
+                    continue;
                 }
-
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
             }

@@ -1,0 +1,165 @@
+// キーイベントフィルター
+// メッセージループ内でキーイベントをフィルタリングし、
+// ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
+
+use crate::presentation::windows::window::WM_APP_KEY_EVENT;
+use crate::presentation::windows::window_state::WindowState;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F5, VK_HOME,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetDlgItem, GetParent, GetWindowLongPtrW, GWLP_USERDATA, MSG, SendMessageW, WM_KEYDOWN,
+};
+
+/// メッセージループ内でキーイベントをフィルタリングする構造体
+pub struct KeyEventFilter {
+    main_hwnd: HWND,
+}
+
+impl KeyEventFilter {
+    /// 新しい KeyEventFilter を作成
+    pub fn new(main_hwnd: HWND) -> Self {
+        Self { main_hwnd }
+    }
+
+    /// WM_KEYDOWN メッセージを処理
+    /// 戻り値: true = メッセージを消費 (continue)、false = 通常処理 (Dispatch)
+    pub unsafe fn process_keydown(&self, message: &MSG) -> bool {
+        if message.message != WM_KEYDOWN {
+            return false;
+        }
+
+        unsafe {
+            let vkey = message.wParam.0 as u16;
+
+            // 各コントロールのハンドルを取得
+            let list_hwnd = GetDlgItem(self.main_hwnd, 1); // ID_LISTVIEW
+            let list_hwnd2 = GetDlgItem(self.main_hwnd, 5); // ID_LISTVIEW_2
+            let address_bar_hwnd = GetDlgItem(self.main_hwnd, 2); // ID_ADDRESSBAR
+
+            // WindowState から is_searching を取得
+            let state_ptr = GetWindowLongPtrW(self.main_hwnd, GWLP_USERDATA) as *mut WindowState;
+            let is_searching = if !state_ptr.is_null() {
+                (*state_ptr).is_searching
+            } else {
+                false
+            };
+
+            // フォーカス状態を確認
+            let focus_hwnd = GetFocus();
+            let focus_parent = GetParent(focus_hwnd);
+
+            // '1' と '2' キーの処理（リストビューにフォーカスがある場合）
+            if vkey == 0x31 || vkey == 0x32 {
+                let is_list_focus = focus_hwnd == list_hwnd || focus_hwnd == list_hwnd2;
+                if is_list_focus {
+                    SendMessageW(
+                        self.main_hwnd,
+                        WM_APP_KEY_EVENT,
+                        WPARAM(vkey as usize),
+                        LPARAM(0),
+                    );
+                    return true;
+                }
+            }
+
+            // Tab キーの処理
+            if vkey == VK_TAB.0 {
+                SendMessageW(
+                    self.main_hwnd,
+                    WM_APP_KEY_EVENT,
+                    WPARAM(vkey as usize),
+                    LPARAM(0),
+                );
+                return true;
+            }
+
+            let is_list_focus = message.hwnd == list_hwnd || message.hwnd == list_hwnd2;
+            let is_ab_focus = message.hwnd == address_bar_hwnd
+                || focus_hwnd == address_bar_hwnd
+                || focus_parent == address_bar_hwnd;
+
+            // リストビューにフォーカスがある場合のキー処理
+            if is_list_focus {
+                // ナビゲーションキーとシステムキーは通常処理を許可
+                if self.is_navigation_key(vkey) {
+                    return false;
+                }
+
+                // その他のキーはカスタム処理
+                let ctrl_pressed = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let is_alpha = (0x41..=0x5A).contains(&vkey);
+
+                if self.should_handle_as_command(vkey, ctrl_pressed, is_alpha, is_searching) {
+                    SendMessageW(
+                        self.main_hwnd,
+                        WM_APP_KEY_EVENT,
+                        message.wParam,
+                        message.lParam,
+                    );
+                }
+
+                // メッセージを消費してデフォルト動作を抑制
+                return true;
+            }
+
+            // アドレスバーで Enter キーの処理
+            if vkey == VK_RETURN.0 && is_ab_focus {
+                SendMessageW(
+                    self.main_hwnd,
+                    WM_APP_KEY_EVENT,
+                    message.wParam,
+                    message.lParam,
+                );
+                return true;
+            }
+
+            false
+        }
+    }
+
+    /// ナビゲーションキーかどうかを判定
+    fn is_navigation_key(&self, vkey: u16) -> bool {
+        vkey == VK_UP.0
+            || vkey == VK_DOWN.0
+            || vkey == VK_LEFT.0
+            || vkey == VK_RIGHT.0
+            || vkey == VK_PRIOR.0
+            || vkey == VK_NEXT.0
+            || vkey == VK_SHIFT.0
+            || vkey == VK_CONTROL.0
+            || vkey == VK_MENU.0
+            || vkey == VK_TAB.0
+            || vkey == VK_F5.0
+            || vkey == VK_RETURN.0
+            || vkey == VK_BACK.0
+    }
+
+    /// コマンドとして処理すべきキーかどうかを判定
+    fn should_handle_as_command(
+        &self,
+        vkey: u16,
+        ctrl_pressed: bool,
+        is_alpha: bool,
+        is_searching: bool,
+    ) -> bool {
+        vkey == VK_SPACE.0
+            || vkey == 0x31 // 1
+            || vkey == 0x32 // 2
+            || vkey == VK_HOME.0
+            || vkey == 0x4B // K
+            || vkey == 0x43 // C
+            || vkey == 0x4D // M
+            || vkey == VK_DELETE.0
+            || vkey == 0x44 // D
+            || vkey == 0x4C // L
+            || vkey == 0x41 // A
+            || vkey == 0x52 // R (Rename)
+            || vkey == 0xDC // Backslash
+            || vkey == VK_ESCAPE.0
+            || (ctrl_pressed && is_alpha) // Ctrl+A-Z でインクリメンタルサーチ開始
+            || (is_searching && is_alpha) // 検索モード中の A-Z
+    }
+}
