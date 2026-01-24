@@ -144,3 +144,66 @@ impl FileSystem for LocalFileSystem {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_list_directory() {
+        // Create a temporary directory
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_path = temp_dir.path();
+
+        // Create a file
+        let file_path = temp_path.join("test_file.txt");
+        let mut file = File::create(&file_path).expect("Failed to create test file");
+        writeln!(file, "Hello").expect("Failed to write to test file");
+
+        // Create a subdirectory
+        let dir_path = temp_path.join("test_subdir");
+        std::fs::create_dir(&dir_path).expect("Failed to create test subdir");
+
+        // Initialize LocalFileSystem
+        let fs = LocalFileSystem::new();
+
+        // List directory
+        let items = fs.list_directory(temp_path).expect("Failed to list directory");
+
+        // Verify content
+        let mut found_file = false;
+        let mut found_dir = false;
+
+        for item in items {
+            if item.name == "test_file.txt" {
+                assert_eq!(item.file_type, FileType::File);
+                found_file = true;
+            } else if item.name == "test_subdir" {
+                assert_eq!(item.file_type, FileType::Directory);
+                found_dir = true;
+            }
+        }
+
+        assert!(found_file, "test_file.txt not found");
+        assert!(found_dir, "test_subdir not found");
+    }
+
+    #[test]
+    fn test_exists() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_path = temp_dir.path();
+        let file_path = temp_path.join("exists_test.txt");
+        
+        {
+            File::create(&file_path).expect("Failed to create file");
+        }
+
+        let fs = LocalFileSystem::new();
+        assert!(fs.exists(&file_path), "File should exist");
+        assert!(fs.exists(temp_path), "Directory should exist");
+        assert!(!fs.exists(&temp_path.join("non_existent")), "Non-existent path should not exist");
+    }
+}
