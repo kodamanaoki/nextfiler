@@ -3,7 +3,10 @@ use crate::application::history_manager::HistoryManager;
 use crate::domain::config::{AppConfig, WindowConfig};
 use crate::infrastructure::config_repository::ConfigRepository;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
+use crate::presentation::command_handler::CommandHandler;
 use crate::presentation::components::menu;
+use crate::presentation::keyboard_handler::{KEY_R, KeyboardHandler};
+use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
@@ -12,23 +15,17 @@ use windows::Win32::UI::Controls::{
     LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_DELETE, VK_HOME, VK_RETURN,
-    VK_SPACE,
+    ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_DELETE, VK_HOME, VK_RETURN, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    GWLP_USERDATA, IDC_ARROW, IDC_SIZEWE, LoadCursorW, MF_GRAYED, MF_SEPARATOR,
-    MF_STRING, MSG, PostQuitMessage, RegisterClassW, SetCursor, SetWindowLongPtrW,
-    TrackPopupMenu, TranslateMessage, CREATESTRUCTW,
-    TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WINDOW_EX_STYLE,
-    WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WNDCLASSW,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    AppendMenuW, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
+    IDC_ARROW, IDC_SIZEWE, LoadCursorW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage,
+    RegisterClassW, SetCursor, SetWindowLongPtrW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+    WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NOTIFY, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
-use std::sync::Arc;
-use crate::presentation::command_handler::CommandHandler;
-use crate::presentation::keyboard_handler::{KeyboardHandler, KEY_R};
 
 pub const WM_APP_KEY_EVENT: u32 = WM_APP + 1;
 use windows::core::{PCWSTR, w};
@@ -695,30 +692,79 @@ impl MainWindow {
 
                         if let Ok(h_menu) = CreatePopupMenu() {
                             if has_selection {
-                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_FILE_OPEN, w!("開く(&O)"));
+                                let _ = AppendMenuW(
+                                    h_menu,
+                                    MF_STRING,
+                                    menu::IDM_FILE_OPEN,
+                                    w!("開く(&O)"),
+                                );
                                 let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
-                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_COPY, w!("コピー(&C)"));
-                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_CUT, w!("移動(&M)")); 
+                                let _ = AppendMenuW(
+                                    h_menu,
+                                    MF_STRING,
+                                    menu::IDM_EDIT_COPY,
+                                    w!("コピー(&C)"),
+                                );
+                                let _ = AppendMenuW(
+                                    h_menu,
+                                    MF_STRING,
+                                    menu::IDM_EDIT_CUT,
+                                    w!("移動(&M)"),
+                                );
                                 let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
-                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_DELETE, w!("削除(&D)")); 
-                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_RENAME, w!("名前変更(&R)"));
+                                let _ = AppendMenuW(
+                                    h_menu,
+                                    MF_STRING,
+                                    menu::IDM_EDIT_DELETE,
+                                    w!("削除(&D)"),
+                                );
+                                let _ = AppendMenuW(
+                                    h_menu,
+                                    MF_STRING,
+                                    menu::IDM_EDIT_RENAME,
+                                    w!("名前変更(&R)"),
+                                );
                                 let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
-                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_FILE_PROPERTIES, w!("属性の変更(&A)"));
+                                let _ = AppendMenuW(
+                                    h_menu,
+                                    MF_STRING,
+                                    menu::IDM_FILE_PROPERTIES,
+                                    w!("属性の変更(&A)"),
+                                );
                             } else {
-                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_DIR_NEW, w!("新規作成(&N)"));
+                                let _ = AppendMenuW(
+                                    h_menu,
+                                    MF_STRING,
+                                    menu::IDM_DIR_NEW,
+                                    w!("新規作成(&N)"),
+                                );
                                 let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
-                                let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_VIEW_REFRESH, w!("最新の情報に更新(&E)")); 
+                                let _ = AppendMenuW(
+                                    h_menu,
+                                    MF_STRING,
+                                    menu::IDM_VIEW_REFRESH,
+                                    w!("最新の情報に更新(&E)"),
+                                );
                                 let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
-                                let _ = AppendMenuW(h_menu, MF_STRING | MF_GRAYED, 0, w!("属性の変更(&A)"));
+                                let _ = AppendMenuW(
+                                    h_menu,
+                                    MF_STRING | MF_GRAYED,
+                                    0,
+                                    w!("属性の変更(&A)"),
+                                );
                             }
 
                             let cmd = TrackPopupMenu(
                                 h_menu,
-                                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                                TPM_LEFTALIGN
+                                    | TPM_TOPALIGN
+                                    | TPM_RETURNCMD
+                                    | TPM_NONOTIFY
+                                    | TPM_RIGHTBUTTON,
                                 point.x,
                                 point.y,
                                 0,
-                                window,
+                                hwnd_target,
                                 None,
                             );
 

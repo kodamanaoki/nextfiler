@@ -1,21 +1,21 @@
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM, RECT};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, LoadCursorW,
-    RegisterClassW, TranslateMessage, SendMessageW, SetWindowTextW, GetWindowTextW, GetWindowTextLengthW,
-    DestroyWindow, GetWindowRect,
-    WS_VISIBLE, WS_CHILD, WS_BORDER, WS_POPUP, WS_CAPTION, WS_SYSMENU,
-    WM_CREATE, WM_DESTROY, WM_COMMAND, WM_KEYDOWN, WM_CLOSE,
-    IDC_ARROW, WNDCLASSW, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
-    BS_DEFPUSHBUTTON, ES_AUTOHSCROLL, CallWindowProcW,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_UP, VK_DOWN, VK_ESCAPE, VK_RETURN};
-use windows::Win32::UI::Controls::EM_SETSEL;
+use crate::application::history_manager::HistoryManager;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use crate::application::history_manager::HistoryManager;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::EM_SETSEL;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BS_DEFPUSHBUTTON, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, ES_AUTOHSCROLL, GetMessageW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, IDC_ARROW, LoadCursorW, MSG, RegisterClassW, SendMessageW, SetWindowTextW,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
+    WM_KEYDOWN, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+};
+use windows::core::{PCWSTR, w};
 
 // Shared state for the dialog instance
 struct DialogState {
@@ -37,7 +37,10 @@ pub struct FileOperationDialog {
 
 impl FileOperationDialog {
     pub fn new(parent: HWND, history_manager: Arc<HistoryManager>) -> Self {
-        Self { parent, history_manager }
+        Self {
+            parent,
+            history_manager,
+        }
     }
 
     pub fn show(&self, title: &str, default_path: &str) -> Option<String> {
@@ -50,7 +53,9 @@ impl FileOperationDialog {
                 hInstance: instance.into(),
                 lpszClassName: class_name,
                 lpfnWndProc: Some(Self::wnd_proc),
-                hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 as isize + 1),
+                hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
+                    windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 as isize + 1,
+                ),
                 ..Default::default()
             };
 
@@ -89,7 +94,10 @@ impl FileOperationDialog {
                 class_name,
                 PCWSTR(title_wide.as_ptr()),
                 WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
-                x, y, width, height,
+                x,
+                y,
+                width,
+                height,
                 self.parent,
                 None,
                 instance,
@@ -137,11 +145,18 @@ impl FileOperationDialog {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let state_ptr = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(window, windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA) as *const RefCell<DialogState> };
+        let state_ptr = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                window,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+            ) as *const RefCell<DialogState>
+        };
         if state_ptr.is_null() {
-            unsafe { return DefWindowProcW(window, message, wparam, lparam); }
+            unsafe {
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
         }
-        
+
         // 1. Get old_proc properly (short borrow)
         let old_proc = unsafe { (*state_ptr).borrow().edit_old_proc.unwrap_or(0) };
 
@@ -228,9 +243,18 @@ impl FileOperationDialog {
 
         unsafe {
             if old_proc != 0 {
-                 CallWindowProcW(Some(std::mem::transmute::<isize, unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>(old_proc)), window, message, wparam, lparam)
+                CallWindowProcW(
+                    Some(std::mem::transmute::<
+                        isize,
+                        unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                    >(old_proc)),
+                    window,
+                    message,
+                    wparam,
+                    lparam,
+                )
             } else {
-                 DefWindowProcW(window, message, wparam, lparam)
+                DefWindowProcW(window, message, wparam, lparam)
             }
         }
     }
@@ -255,19 +279,24 @@ impl FileOperationDialog {
                 let mut state = (*state_ptr).borrow_mut();
                 state.window = window;
 
-                // Create Layout
-                // Edit Box
-                let edit_h = CreateWindowExW(
-                    WINDOW_EX_STYLE(windows::Win32::UI::WindowsAndMessaging::WS_EX_CLIENTEDGE.0),
-                    w!("EDIT"),
-                    w!(""),
-                    WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                    20, 20, 440, 25,
-                    window,
-                    None,
-                    GetModuleHandleW(None).unwrap(),
-                    None
-                );
+                    // Create Layout
+                    // Edit Box
+                    let edit_h = CreateWindowExW(
+                        WINDOW_EX_STYLE(
+                            windows::Win32::UI::WindowsAndMessaging::WS_EX_CLIENTEDGE.0,
+                        ),
+                        w!("EDIT"),
+                        w!(""),
+                        WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                        20,
+                        20,
+                        440,
+                        25,
+                        window,
+                        None,
+                        GetModuleHandleW(None).unwrap(),
+                        None,
+                    );
                 state.edit_handle = edit_h;
                 
                 // Subclass Edit Control

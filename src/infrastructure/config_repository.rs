@@ -44,8 +44,6 @@ mod tests {
 
         // Ensure clean state (NamedTempFile creates the file, so it exists initially)
         // We can just use it.
-
-
         let default_config = repo.load();
         assert_eq!(default_config.window.width, 1024); // Default
 

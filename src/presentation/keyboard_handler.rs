@@ -1,16 +1,16 @@
 use crate::presentation::components::menu;
 use crate::presentation::windows::window_state::WindowState;
 use std::path::PathBuf;
-use windows::core::w;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM, RECT, TRUE};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, VK_DELETE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB, VK_ESCAPE, SetFocus,
+    GetFocus, SetFocus, VK_DELETE, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetParent, MessageBoxW, PostQuitMessage, SendMessageW,
-    IDYES, MB_ICONQUESTION, MB_YESNO, WM_COMMAND, WM_SIZE, GetClientRect,
+    GetClientRect, GetParent, IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW, PostQuitMessage,
+    SendMessageW, WM_COMMAND, WM_SIZE,
 };
+use windows::core::w;
 
 // Constants for custom keys
 pub const KEY_C: u16 = 0x43;
@@ -163,7 +163,10 @@ impl KeyboardHandler {
                     window,
                     WM_SIZE,
                     WPARAM(0),
-                    LPARAM((((rect.bottom - rect.top) as isize) << 16) | ((rect.right - rect.left) as isize)),
+                    LPARAM(
+                        (((rect.bottom - rect.top) as isize) << 16)
+                            | ((rect.right - rect.left) as isize),
+                    ),
                 );
                 InvalidateRect(window, None, TRUE);
             }
@@ -183,7 +186,10 @@ impl KeyboardHandler {
                     window,
                     WM_SIZE,
                     WPARAM(0),
-                    LPARAM((((rect.bottom - rect.top) as isize) << 16) | ((rect.right - rect.left) as isize)),
+                    LPARAM(
+                        (((rect.bottom - rect.top) as isize) << 16)
+                            | ((rect.right - rect.left) as isize),
+                    ),
                 );
                 InvalidateRect(window, None, TRUE);
             }

@@ -1,10 +1,8 @@
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, SetWindowPos, SendMessageW, 
-    WS_CHILD, WS_VISIBLE, WS_CLIPSIBLINGS, 
-    SWP_NOZORDER, WM_SETTEXT,
-    WINDOW_EX_STYLE,
+    CreateWindowExW, SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WM_SETTEXT,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
 
 pub struct StatusBar {
@@ -19,7 +17,10 @@ impl StatusBar {
                 w!("msctls_statusbar32"),
                 None,
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-                0, 0, 0, 0,
+                0,
+                0,
+                0,
+                0,
                 parent,
                 windows::Win32::UI::WindowsAndMessaging::HMENU(id as isize),
                 None,
@@ -36,21 +37,20 @@ impl StatusBar {
     
     pub fn resize(&self, width: i32, height: i32, y: i32) {
         unsafe {
-             let _ = SetWindowPos(
-                 self.handle,
-                 HWND(0),
-                 0, y,
-                 width, height,
-                 SWP_NOZORDER
-             );
+            let _ = SetWindowPos(self.handle, HWND(0), 0, y, width, height, SWP_NOZORDER);
         }
     }
     
     pub fn set_text(&self, text: &str) {
-         let text_wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-         unsafe {
-             SendMessageW(self.handle, WM_SETTEXT, WPARAM(0), LPARAM(text_wide.as_ptr() as isize));
-         }
+        let text_wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            SendMessageW(
+                self.handle,
+                WM_SETTEXT,
+                WPARAM(0),
+                LPARAM(text_wide.as_ptr() as isize),
+            );
+        }
     }
     
     #[allow(dead_code)]

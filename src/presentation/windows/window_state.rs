@@ -8,10 +8,10 @@ use crate::presentation::components::listview::ListView;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
+use std::path::PathBuf;
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
-use std::path::PathBuf;
 
 // Constant for the second List View ID
 const ID_LISTVIEW_2: i32 = 5;
@@ -232,15 +232,15 @@ impl WindowState {
                 self.active_pane_index = old_index;
             }
         } else if self.panes.len() > 1 {
-                // Destroy ListView of 2nd pane
-                if let Some(lv) = &self.panes[1].list_view {
-                    unsafe {
-                        let _ = DestroyWindow(lv.get_handle());
-                    }
+            // Destroy ListView of 2nd pane
+            if let Some(lv) = &self.panes[1].list_view {
+                unsafe {
+                    let _ = DestroyWindow(lv.get_handle());
                 }
-                self.panes.truncate(1);
-                self.active_pane_index = 0;
             }
+            self.panes.truncate(1);
+            self.active_pane_index = 0;
+        }
     }
 
     pub fn handle_create_dir(&self, active_idx: usize) {
@@ -263,12 +263,7 @@ impl WindowState {
         }
     }
 
-    pub fn handle_batch_copy_move(
-        &mut self,
-        active_idx: usize,
-        is_move: bool,
-        window: HWND,
-    ) {
+    pub fn handle_batch_copy_move(&mut self, active_idx: usize, is_move: bool, window: HWND) {
         let paths = self.panes[active_idx].get_selected_paths();
 
         if !paths.is_empty() {
