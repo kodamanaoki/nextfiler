@@ -171,7 +171,9 @@ mod tests {
         let fs = LocalFileSystem::new();
 
         // List directory
-        let items = fs.list_directory(temp_path).expect("Failed to list directory");
+        let items = fs
+            .list_directory(temp_path)
+            .expect("Failed to list directory");
 
         // Verify content
         let mut found_file = false;
@@ -196,14 +198,16 @@ mod tests {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let temp_path = temp_dir.path();
         let file_path = temp_path.join("exists_test.txt");
-        
-        {
+                {
             File::create(&file_path).expect("Failed to create file");
         }
 
         let fs = LocalFileSystem::new();
         assert!(fs.exists(&file_path), "File should exist");
         assert!(fs.exists(temp_path), "Directory should exist");
-        assert!(!fs.exists(&temp_path.join("non_existent")), "Non-existent path should not exist");
+        assert!(
+            !fs.exists(&temp_path.join("non_existent")),
+            "Non-existent path should not exist"
+        );
     }
 }
