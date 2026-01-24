@@ -27,7 +27,7 @@ struct DialogState {
     result_path: Option<String>,
     history_index: isize, // -1 means current input, >= 0 means history index/registered
     initial_input: String,
-    temp_input: String,   // To store what user typed before scrolling history
+    temp_input: String, // To store what user typed before scrolling history
 }
 
 pub struct FileOperationDialog {
