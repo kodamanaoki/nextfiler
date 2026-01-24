@@ -55,10 +55,6 @@ impl ListView {
             Ok(Self { handle })
         }
     }
-    // ... (skip unchanged methods up to get_selected_item_index) ...
-    // ... (Wait, I need to replace methods at bottom, but I also need to update imports at top. replace_file_content limits. I will do imports and new first, then methods separately)
-
-    // Actually I can do imports and new first.
 
     pub fn get_handle(&self) -> HWND {
         self.handle
