@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
 #[derive(Default, Serialize, Deserialize, Debug, Clone)]
 pub struct AppConfig {
     pub window: WindowConfig,
 }
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct WindowConfig {
     pub x: i32,
     pub y: i32,

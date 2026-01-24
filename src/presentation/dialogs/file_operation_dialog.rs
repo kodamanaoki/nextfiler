@@ -279,7 +279,7 @@ impl FileOperationDialog {
                 let old_proc = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
                     edit_h, 
                     windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC, 
-                    Self::edit_subclass_proc as usize
+                    (Self::edit_subclass_proc as usize) as isize
                 );
                 state.edit_old_proc = Some(old_proc);
 
