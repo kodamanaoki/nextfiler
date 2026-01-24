@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, SetFocus, VK_DELETE, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
+    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetParent, IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW, PostQuitMessage,
@@ -34,6 +34,37 @@ impl KeyboardHandler {
         _lparam: LPARAM,
     ) -> LRESULT {
         let vkey = wparam.0 as u16;
+
+        // Ctrlキーが押されているかチェック
+        let ctrl_pressed = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+
+        // ========== インクリメンタルサーチ処理 ==========
+        // タイムアウトチェック
+        let timed_out = state.check_search_timeout();
+        if timed_out {
+            // ステータスバーを通常表示に戻す
+            state.update_ui_state();
+        }
+
+        // A-Zキーの範囲チェック (0x41='A', 0x5A='Z')
+        if vkey >= 0x41 && vkey <= 0x5A {
+            let c = (vkey as u8) as char;
+
+            // 検索モード中: A-Z (Ctrl有無問わず) で続きを入力
+            if state.is_searching {
+                state.append_search_char(c);
+                Self::perform_search_and_jump(state);
+                return LRESULT(0);
+            }
+
+            // 検索モード開始: Ctrl+A-Z
+            if ctrl_pressed {
+                state.start_search(c);
+                Self::perform_search_and_jump(state);
+                return LRESULT(0);
+            }
+        }
+        // ========== インクリメンタルサーチ処理終わり ==========
 
         // VK_RETURN for AddressBar
         if vkey == VK_RETURN.0 {
@@ -231,5 +262,21 @@ impl KeyboardHandler {
         }
 
         LRESULT(0)
+    }
+
+    /// 検索を実行し、マッチしたアイテムにカーソルを移動
+    fn perform_search_and_jump(state: &mut WindowState) {
+        // マッチするアイテムを検索してカーソル移動
+        if let Some(index) = state.find_matching_item() {
+            if let Some(lv) = &state.panes[state.active_pane_index].list_view {
+                lv.set_selected_item(index);
+                lv.ensure_visible(index);
+            }
+        }
+
+        // ステータスバーに検索文字列を表示
+        if let Some(sb) = &state.status_bar {
+            sb.set_text(&format!("Search: {}", state.search_query));
+        }
     }
 }

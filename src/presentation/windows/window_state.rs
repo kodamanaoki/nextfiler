@@ -10,6 +10,7 @@ use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
@@ -30,6 +31,11 @@ pub struct WindowState {
     pub history_manager: Arc<HistoryManager>,
     pub config_repository: Option<ConfigRepository>,
     pub file_system: Arc<LocalFileSystem>,
+
+    // インクリメンタルサーチ用
+    pub is_searching: bool,
+    pub search_query: String,
+    pub search_last_input: Instant,
 }
 
 impl WindowState {
@@ -62,6 +68,10 @@ impl WindowState {
             history_manager,
             config_repository: None,
             file_system: fs,
+            // インクリメンタルサーチ初期化
+            is_searching: false,
+            search_query: String::new(),
+            search_last_input: Instant::now(),
         }
     }
 
@@ -328,4 +338,60 @@ impl WindowState {
             }
         }
     }
+
+    // ========== インクリメンタルサーチ ==========
+
+    /// 検索モードを開始し、最初の文字を設定
+    pub fn start_search(&mut self, c: char) {
+        self.is_searching = true;
+        self.search_query.clear();
+        self.search_query.push(c.to_ascii_lowercase());
+        self.search_last_input = Instant::now();
+    }
+
+    /// 検索文字列に文字を追加 (タイムアウト時は検索終了)
+    pub fn append_search_char(&mut self, c: char) {
+        use std::time::Duration;
+        let now = Instant::now();
+        if now.duration_since(self.search_last_input) > Duration::from_secs(1) {
+            // タイムアウト: 検索終了
+            self.end_search();
+            return;
+        }
+        self.search_query.push(c.to_ascii_lowercase());
+        self.search_last_input = now;
+    }
+
+    /// 検索モードを終了
+    pub fn end_search(&mut self) {
+        self.is_searching = false;
+        self.search_query.clear();
+    }
+
+    /// 検索文字列がタイムアウトしているかチェック
+    pub fn check_search_timeout(&mut self) -> bool {
+        use std::time::Duration;
+        if self.is_searching {
+            let now = Instant::now();
+            if now.duration_since(self.search_last_input) > Duration::from_secs(1) {
+                self.end_search();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// アクティブペインで前方一致するアイテムのインデックスを返す
+    pub fn find_matching_item(&self) -> Option<i32> {
+        let pane = self.panes.get(self.active_pane_index)?;
+        let query_lower = self.search_query.to_lowercase();
+
+        for (i, item) in pane.current_items.iter().enumerate() {
+            if item.name.to_lowercase().starts_with(&query_lower) {
+                return Some(i as i32);
+            }
+        }
+        None
+    }
 }
+
