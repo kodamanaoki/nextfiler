@@ -1,6 +1,8 @@
 use crate::domain::config::AppConfig;
 use std::fs;
 use std::path::PathBuf;
+#[cfg(test)]
+use tempfile;
 
 pub struct ConfigRepository {
     file_path: PathBuf,
@@ -34,17 +36,15 @@ impl ConfigRepository {
 mod tests {
     use super::*;
 
-    use std::fs;
-
     #[test]
     fn test_save_and_load() {
-        let file_name = "test_config.toml";
-        let repo = ConfigRepository::new(file_name);
+        let temp_file = tempfile::NamedTempFile::new().unwrap();
+        let file_path = temp_file.path().to_str().unwrap().to_string();
+        let repo = ConfigRepository::new(&file_path);
 
-        // Ensure clean state
-        if PathBuf::from(file_name).exists() {
-            fs::remove_file(file_name).unwrap();
-        }
+        // Ensure clean state (NamedTempFile creates the file, so it exists initially)
+        // We can just use it.
+
 
         let default_config = repo.load();
         assert_eq!(default_config.window.width, 1024); // Default
@@ -59,7 +59,6 @@ mod tests {
         assert_eq!(loaded_config.window.width, 1280);
         assert_eq!(loaded_config.window.splitter_pos, 0.7);
 
-        // Cleanup
-        fs::remove_file(file_name).unwrap();
+        // Cleanup is handled automatically by NamedTempFile
     }
 }

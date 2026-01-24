@@ -50,3 +50,45 @@ impl HistoryManager {
     // We might need an iterator-like state, but usually the UI handles the index.
     // The manager just provides the data.
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_history_limit() {
+        let manager = HistoryManager::new();
+        for i in 0..MAX_HISTORY + 5 {
+            manager.add_history(format!("path/{}", i));
+        }
+
+        let history = manager.get_history();
+        assert_eq!(history.len(), MAX_HISTORY);
+        assert_eq!(history[0], format!("path/{}", MAX_HISTORY + 4));
+    }
+
+    #[test]
+    fn test_history_duplication() {
+        let manager = HistoryManager::new();
+        manager.add_history("path/a".to_string());
+        manager.add_history("path/b".to_string());
+        manager.add_history("path/a".to_string()); // Duplicate
+
+        let history = manager.get_history();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0], "path/a");
+        assert_eq!(history[1], "path/b");
+    }
+
+    #[test]
+    fn test_registered_duplication() {
+        let manager = HistoryManager::new();
+        manager.add_registered("path/a".to_string());
+        manager.add_registered("path/a".to_string());
+
+        let registered = manager.get_registered();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0], "path/a");
+    }
+}
+
