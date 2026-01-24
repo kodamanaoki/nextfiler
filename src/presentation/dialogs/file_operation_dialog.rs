@@ -279,36 +279,36 @@ impl FileOperationDialog {
                 let mut state = (*state_ptr).borrow_mut();
                 state.window = window;
 
-                    // Create Layout
-                    // Edit Box
-                    let edit_h = CreateWindowExW(
-                        WINDOW_EX_STYLE(
-                            windows::Win32::UI::WindowsAndMessaging::WS_EX_CLIENTEDGE.0,
-                        ),
-                        w!("EDIT"),
-                        w!(""),
-                        WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                        20,
-                        20,
-                        440,
-                        25,
-                        window,
-                        None,
-                        GetModuleHandleW(None).unwrap(),
-                        None,
-                    );
+                // Create Layout
+                // Edit Box
+                let edit_h = CreateWindowExW(
+                    WINDOW_EX_STYLE(
+                        windows::Win32::UI::WindowsAndMessaging::WS_EX_CLIENTEDGE.0,
+                    ),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                    20,
+                    20,
+                    440,
+                    25,
+                    window,
+                    None,
+                    GetModuleHandleW(None).unwrap(),
+                    None,
+                );
                 state.edit_handle = edit_h;
-                
+
                 // Subclass Edit Control
-                 windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
                     edit_h,
                     windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                    state_ptr as isize
+                    state_ptr as isize,
                 );
                 let old_proc = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                    edit_h, 
-                    windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC, 
-                    (Self::edit_subclass_proc as usize) as isize
+                    edit_h,
+                    windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
+                    (Self::edit_subclass_proc as usize) as isize,
                 );
                 state.edit_old_proc = Some(old_proc);
 
@@ -317,36 +317,47 @@ impl FileOperationDialog {
                     WINDOW_EX_STYLE::default(),
                     w!("msctls_statusbar32"),
                     w!(""),
-                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(windows::Win32::UI::Controls::SBARS_SIZEGRIP),
-                    0, 0, 0, 0,
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WINDOW_STYLE(windows::Win32::UI::Controls::SBARS_SIZEGRIP),
+                    0,
+                    0,
+                    0,
+                    0,
                     window,
                     windows::Win32::UI::WindowsAndMessaging::HMENU(100),
                     GetModuleHandleW(None).unwrap(),
-                    None
+                    None,
                 );
                 state.status_bar = status_h;
-                
+
                 (edit_h, state.initial_input.clone(), status_h)
             }; // Borrow dropped here
 
             // Set initial text
-            let text_wide: Vec<u16> = initial_input.encode_utf16().chain(std::iter::once(0)).collect();
+            let text_wide: Vec<u16> = initial_input
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
-            
+
             // Select all
-             let _ = SendMessageW(edit_handle, EM_SETSEL, WPARAM(0), LPARAM(-1));
-            
+            let _ = SendMessageW(edit_handle, EM_SETSEL, WPARAM(0), LPARAM(-1));
+
             // OK Button
             let _ = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("BUTTON"),
                 w!("OK"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                280, 80, 80, 30,
+                280,
+                80,
+                80,
+                30,
                 window,
                 windows::Win32::UI::WindowsAndMessaging::HMENU(1),
                 GetModuleHandleW(None).unwrap(),
-                None
+                None,
             );
 
             // Cancel Button
@@ -355,13 +366,16 @@ impl FileOperationDialog {
                 w!("BUTTON"),
                 w!("Cancel"),
                 WS_CHILD | WS_VISIBLE,
-                380, 80, 80, 30,
+                380,
+                80,
+                80,
+                30,
                 window,
                 windows::Win32::UI::WindowsAndMessaging::HMENU(2),
                 GetModuleHandleW(None).unwrap(),
-                None
+                None,
             );
-            
+
             // Set Focus to Edit
             let _ = SetFocus(edit_handle);
 

@@ -27,11 +27,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NOTIFY, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
-pub const WM_APP_KEY_EVENT: u32 = WM_APP + 1;
-use windows::core::{PCWSTR, w};
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::windows::window_state::WindowState;
+
+use windows::core::{PCWSTR, w};
 
 const ID_LISTVIEW: i32 = 1;
 const ID_ADDRESSBAR: i32 = 2;
