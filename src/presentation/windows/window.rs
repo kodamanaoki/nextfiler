@@ -184,7 +184,7 @@ impl MainWindow {
                             ) < 0;
 
                             // A-Z key range check (0x41='A', 0x5A='Z')
-                            let is_alpha = vkey >= 0x41 && vkey <= 0x5A;
+                            let is_alpha = (0x41..=0x5A).contains(&vkey);
 
                             if vkey == VK_SPACE.0
                                 || vkey == 0x31 // 1

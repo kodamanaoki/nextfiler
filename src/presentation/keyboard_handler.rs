@@ -47,7 +47,7 @@ impl KeyboardHandler {
         }
 
         // A-Zキーの範囲チェック (0x41='A', 0x5A='Z')
-        if vkey >= 0x41 && vkey <= 0x5A {
+        if (0x41..=0x5A).contains(&vkey) {
             let c = (vkey as u8) as char;
 
             // 検索モード中: A-Z (Ctrl有無問わず) で続きを入力
@@ -299,7 +299,7 @@ impl KeyboardHandler {
         let current_query = state.search_query.clone();
 
         // 検索文字列が1文字で、同じ文字が入力された場合は次の候補へ
-        if current_query.len() == 1 && current_query.chars().next() == Some(c_lower) {
+        if current_query.len() == 1 && current_query.starts_with(c_lower) {
             // 同じ文字の次の候補を検索
             state.search_last_input = std::time::Instant::now();
             Self::perform_search_and_jump(state, true);
