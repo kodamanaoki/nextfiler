@@ -88,11 +88,10 @@ impl WindowState {
                 let path_str = path.to_string_lossy();
                 ab.set_path(&path_str);
                 // Synch drive bar
-                if let Some(tb) = &self.toolbar {
-                    if let Some(db) = tb.get_drive_bar() {
+                if let Some(tb) = &self.toolbar 
+                    && let Some(db) = tb.get_drive_bar() {
                         db.select_drive_from_path(&path_str);
                     }
-                }
             }
 
             // Update Status Bar
@@ -144,11 +143,10 @@ impl WindowState {
                 let mut target_index_found = None;
 
                 for (i, item) in pane.current_items.iter().enumerate() {
-                    if let Some(target) = target_name {
-                        if item.name == target {
+                    if let Some(target) = target_name 
+                        && item.name == target {
                             target_index_found = Some(i as i32);
                         }
-                    }
 
                     let size_str = if item.file_type.is_dir() {
                         "<DIR>".to_string()
@@ -231,8 +229,7 @@ impl WindowState {
                 let _ = self.refresh_active_pane(None);
                 self.active_pane_index = old_index;
             }
-        } else {
-            if self.panes.len() > 1 {
+        } else if self.panes.len() > 1 {
                 // Destroy ListView of 2nd pane
                 if let Some(lv) = &self.panes[1].list_view {
                     unsafe {
@@ -242,7 +239,6 @@ impl WindowState {
                 self.panes.truncate(1);
                 self.active_pane_index = 0;
             }
-        }
     }
 
     pub fn handle_create_dir(&self, active_idx: usize) {
@@ -318,20 +314,16 @@ impl WindowState {
         }
     }
     pub fn handle_show_properties(&self, active_idx: usize, window: HWND) {
-        if let Some(lv) = &self.panes[active_idx].list_view {
-            if let Some(index) = lv.get_focused_item_index() {
-                if let Some(item) = self.panes[active_idx].current_items.get(index as usize) {
-                    let dialog =
-                        crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
-                    if let Some(new_attributes) = dialog.show(&item.name, item.attributes) {
-                        if new_attributes != item.attributes {
-                            if let Some(fs) = &self.file_service {
-                                fs.request_change_attributes(item.path.clone(), new_attributes);
-                            }
-                        }
+        if let Some(lv) = &self.panes[active_idx].list_view 
+            && let Some(index) = lv.get_focused_item_index() 
+            && let Some(item) = self.panes[active_idx].current_items.get(index as usize) {
+                let dialog =
+                    crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
+                if let Some(new_attributes) = dialog.show(&item.name, item.attributes) 
+                    && new_attributes != item.attributes 
+                    && let Some(fs) = &self.file_service {
+                        fs.request_change_attributes(item.path.clone(), new_attributes);
                     }
-                }
             }
-        }
     }
 }

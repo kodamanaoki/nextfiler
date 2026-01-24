@@ -145,7 +145,7 @@ impl FileService {
         }
     }
 
-    unsafe fn perform_create_dir(parent_path: &PathBuf, owner: HWND) {
+    unsafe fn perform_create_dir(parent_path: &Path, owner: HWND) {
         let file_op: Result<IFileOperation, _> =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) };
 
@@ -188,7 +188,7 @@ impl FileService {
         }
     }
 
-    unsafe fn perform_rename(target: &PathBuf, new_name: &str, owner: HWND) {
+    unsafe fn perform_rename(target: &Path, new_name: &str, owner: HWND) {
         let file_op: Result<IFileOperation, _> =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) };
 
@@ -226,7 +226,7 @@ impl FileService {
         }
     }
 
-    unsafe fn perform_change_attributes(target: &PathBuf, attributes: u32) {
+    unsafe fn perform_change_attributes(target: &Path, attributes: u32) {
         use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
         use windows::core::PCWSTR;
 
@@ -270,7 +270,7 @@ impl FileService {
         }
     }
 
-    unsafe fn perform_batch_copy(srcs: &[PathBuf], dst: &PathBuf, owner: HWND) {
+    unsafe fn perform_batch_copy(srcs: &[PathBuf], dst: &Path, owner: HWND) {
         let file_op: Result<IFileOperation, _> =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) };
 
@@ -310,7 +310,7 @@ impl FileService {
         }
     }
 
-    unsafe fn perform_batch_move(srcs: &[PathBuf], dst: &PathBuf, owner: HWND) {
+    unsafe fn perform_batch_move(srcs: &[PathBuf], dst: &Path, owner: HWND) {
         let file_op: Result<IFileOperation, _> =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) };
 

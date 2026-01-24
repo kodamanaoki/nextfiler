@@ -37,37 +37,34 @@ impl CommandHandler {
             let active_idx = state.active_pane_index;
             let mut target_path = None;
 
-            if let Some(lv) = &state.panes[active_idx].list_view {
-                if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
-                        if item.file_type.is_dir() {
-                            target_path = Some(item.path.clone());
-                        } else {
-                            use windows::Win32::UI::Shell::ShellExecuteW;
+            if let Some(lv) = &state.panes[active_idx].list_view 
+                && let Some(index) = lv.get_focused_item_index() 
+                && let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
+                    if item.file_type.is_dir() {
+                        target_path = Some(item.path.clone());
+                    } else {
+                        use windows::Win32::UI::Shell::ShellExecuteW;
 
-                            let path_hstring =
-                                windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
-                            let operation = w!("open");
-                            unsafe {
-                                let _ = ShellExecuteW(
-                                    window,
-                                    operation,
-                                    PCWSTR(path_hstring.as_ptr()),
-                                    PCWSTR::null(),
-                                    PCWSTR::null(),
-                                    SW_SHOW,
-                                );
-                            }
+                        let path_hstring =
+                            windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
+                        let operation = w!("open");
+                        unsafe {
+                            let _ = ShellExecuteW(
+                                window,
+                                operation,
+                                PCWSTR(path_hstring.as_ptr()),
+                                PCWSTR::null(),
+                                PCWSTR::null(),
+                                SW_SHOW,
+                            );
                         }
                     }
                 }
-            }
 
-            if let Some(path) = target_path {
-                if state.panes[active_idx].navigator.set_path(path).is_ok() {
+            if let Some(path) = target_path 
+                && state.panes[active_idx].navigator.set_path(path).is_ok() {
                     let _ = state.refresh_active_pane(Some(""));
                 }
-            }
         } else if id_val == menu::IDM_VIEW_REFRESH {
             let _ = state.refresh_active_pane(None);
         } else if id_val == menu::IDM_DIR_NEW || id_val == toolbar::ID_BTN_MKDIR as usize {
@@ -83,25 +80,21 @@ impl CommandHandler {
             unsafe { SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_DELETE.0 as usize), LPARAM(0)); }
         } else if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
             let active_idx = state.active_pane_index;
-            if let Some(lv) = &state.panes[active_idx].list_view {
-                if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
-                        let current_name = item.name.clone();
-                        let dialog =
-                            crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
-                                window,
-                                state.history_manager.clone(),
-                            );
-                        if let Some(new_name) = dialog.show("Rename", &current_name) {
-                            if new_name != current_name {
-                                if let Some(fs) = &state.file_service {
-                                    fs.request_rename(item.path.clone(), new_name);
-                                }
-                            }
+            if let Some(lv) = &state.panes[active_idx].list_view 
+                && let Some(index) = lv.get_focused_item_index() 
+                && let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
+                    let current_name = item.name.clone();
+                    let dialog =
+                        crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+                            window,
+                            state.history_manager.clone(),
+                        );
+                    if let Some(new_name) = dialog.show("Rename", &current_name) 
+                        && new_name != current_name 
+                        && let Some(fs) = &state.file_service {
+                            fs.request_rename(item.path.clone(), new_name);
                         }
-                    }
                 }
-            }
         } else if id_val == menu::IDM_FILE_PROPERTIES {
             state.handle_show_properties(state.active_pane_index, window);
         } else if id_val == menu::IDM_EDIT_CUT {
@@ -111,37 +104,33 @@ impl CommandHandler {
             unsafe { SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(VK_BACK.0 as usize), LPARAM(0)); }
         }
 
-        if id == ID_DRIVEBAR as u32 {
-            if code == CBN_SELCHANGE {
-                if let Some(tb) = &state.toolbar {
-                    if let Some(db) = tb.get_drive_bar() {
-                        if let Some(drive_str) = db.get_selected_drive() {
-                            // Navigate to selected drive
-                            let path = PathBuf::from(&drive_str);
-                            let active_idx = state.active_pane_index;
-                            if state.panes[active_idx].navigator.set_path(path).is_ok() {
-                                // Add to history
-                                state.history_manager.add_history(drive_str.clone());
-                                if let Some(ab) = &state.address_bar {
-                                    ab.add_history(&drive_str);
-                                }
+        if id == ID_DRIVEBAR {
+            if code == CBN_SELCHANGE 
+                && let Some(tb) = &state.toolbar 
+                && let Some(db) = tb.get_drive_bar() 
+                && let Some(drive_str) = db.get_selected_drive() {
+                    // Navigate to selected drive
+                    let path = PathBuf::from(&drive_str);
+                    let active_idx = state.active_pane_index;
+                    if state.panes[active_idx].navigator.set_path(path).is_ok() {
+                        // Add to history
+                        state.history_manager.add_history(drive_str.clone());
+                        if let Some(ab) = &state.address_bar {
+                            ab.add_history(&drive_str);
+                        }
 
-                                // Pass Some("") to force reset selection to index 0
-                                let _ = state.refresh_active_pane(Some(""));
+                        // Pass Some("") to force reset selection to index 0
+                        let _ = state.refresh_active_pane(Some(""));
 
-                                // Set focus to ListView
-                                if let Some(lv) = &state.panes[active_idx].list_view {
-                                    unsafe { SetFocus(lv.get_handle()); }
-                                }
-                            }
+                        // Set focus to ListView
+                        if let Some(lv) = &state.panes[active_idx].list_view {
+                            unsafe { SetFocus(lv.get_handle()); }
                         }
                     }
                 }
-            }
-        } else if id == ID_ADDRESSBAR as u32 {
-            if code == CBN_SELCHANGE {
-                // Handle dropdown selection change
-                if let Some(ab) = &state.address_bar {
+        } else if id == ID_ADDRESSBAR {
+            if code == CBN_SELCHANGE 
+                && let Some(ab) = &state.address_bar {
                     // We need to extract the selected item text using CB_GETLBTEXT
                     let index = unsafe {
                         SendMessageW(
@@ -188,7 +177,6 @@ impl CommandHandler {
                     }
                 }
             }
-        }
         LRESULT(0)
     }
 }

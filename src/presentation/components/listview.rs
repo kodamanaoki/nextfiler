@@ -279,7 +279,7 @@ impl ListView {
 
             let mut item = windows::Win32::UI::Controls::LVITEMW {
                 stateMask: mask,
-                state: state,
+                state,
                 ..Default::default()
             };
 
@@ -305,7 +305,7 @@ impl ListView {
 
             let mut item = windows::Win32::UI::Controls::LVITEMW {
                 stateMask: mask,
-                state: state,
+                state,
                 ..Default::default()
             };
 
@@ -328,7 +328,7 @@ impl ListView {
 
             let mut item = windows::Win32::UI::Controls::LVITEMW {
                 stateMask: mask,
-                state: state,
+                state,
                 ..Default::default()
             };
 
@@ -350,7 +350,7 @@ impl ListView {
 
             let mut item = windows::Win32::UI::Controls::LVITEMW {
                 stateMask: mask,
-                state: state,
+                state,
                 ..Default::default()
             };
 

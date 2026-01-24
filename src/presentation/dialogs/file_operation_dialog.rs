@@ -182,9 +182,7 @@ impl FileOperationDialog {
                          // Go into history
                          if state.history_index < (history.len() as isize) - 1 {
                             state.history_index += 1;
-                            if let Some(path) = history.get(state.history_index as usize) {
-                                Some(path.clone())
-                            } else { None }
+                            history.get(state.history_index as usize).map(|path| path.clone())
                          } else { None }
                     } else { // UP
                          // Go into registered or back to current
@@ -193,18 +191,14 @@ impl FileOperationDialog {
                             if state.history_index == -1 {
                                  Some(state.temp_input.clone())
                             } else {
-                                if let Some(path) = history.get(state.history_index as usize) {
-                                    Some(path.clone())
-                                } else { None }
+                                history.get(state.history_index as usize).map(|path| path.clone())
                             }
                         } else {
                             // Map negative index < -1 to registered
                              let reg_idx = (-state.history_index) - 2; 
                              if (reg_idx as usize) < registered.len() {
                                  state.history_index -= 1;
-                                 if let Some(path) = registered.get(reg_idx as usize) {
-                                      Some(path.clone())
-                                 } else { None }
+                                 registered.get(reg_idx as usize).map(|path| path.clone())
                              } else { None }
                         }
                     }
@@ -234,7 +228,7 @@ impl FileOperationDialog {
 
         unsafe {
             if old_proc != 0 {
-                 CallWindowProcW(Some(std::mem::transmute(old_proc)), window, message, wparam, lparam)
+                 CallWindowProcW(Some(std::mem::transmute::<isize, unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>(old_proc)), window, message, wparam, lparam)
             } else {
                  DefWindowProcW(window, message, wparam, lparam)
             }
@@ -285,7 +279,7 @@ impl FileOperationDialog {
                 let old_proc = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
                     edit_h, 
                     windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC, 
-                    Self::edit_subclass_proc as isize
+                    Self::edit_subclass_proc as usize
                 );
                 state.edit_old_proc = Some(old_proc);
 
@@ -294,7 +288,7 @@ impl FileOperationDialog {
                     WINDOW_EX_STYLE::default(),
                     w!("msctls_statusbar32"),
                     w!(""),
-                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(windows::Win32::UI::Controls::SBARS_SIZEGRIP as u32),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(windows::Win32::UI::Controls::SBARS_SIZEGRIP),
                     0, 0, 0, 0,
                     window,
                     windows::Win32::UI::WindowsAndMessaging::HMENU(100),

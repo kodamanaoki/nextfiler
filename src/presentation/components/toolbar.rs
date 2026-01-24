@@ -21,10 +21,7 @@ pub struct Toolbar {
 
 impl Toolbar {
     pub fn new(parent: HWND, id_drive_bar: i32) -> Result<Self, windows::core::Error> {
-        let drive_bar = match DriveBar::new(parent, id_drive_bar) {
-            Ok(db) => Some(db),
-            Err(_) => None,
-        };
+        let drive_bar = DriveBar::new(parent, id_drive_bar).ok();
 
         let mut buttons = Vec::new();
 

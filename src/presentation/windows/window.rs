@@ -273,8 +273,10 @@ impl MainWindow {
                     GetWindowPlacement, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
                 };
 
-                let mut wp = WINDOWPLACEMENT::default();
-                wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
 
                 if unsafe { GetWindowPlacement(window, &mut wp).is_ok() } {
                     let rect = wp.rcNormalPosition;
@@ -324,12 +326,11 @@ impl MainWindow {
         }
 
         // If dual pane, we need to create the second listview
-        if state.panes.len() == 2 {
-            if let Ok(lv2) = crate::presentation::components::listview::ListView::new(window, ID_LISTVIEW_2) {
+        if state.panes.len() == 2 
+            && let Ok(lv2) = crate::presentation::components::listview::ListView::new(window, ID_LISTVIEW_2) {
                 lv2.set_columns();
                 state.panes[1].list_view = Some(lv2);
             }
-        }
         if let Ok(ab) = address_bar {
             // Populate history from history manager
             let history = state.history_manager.get_history();
@@ -532,11 +533,10 @@ impl MainWindow {
                     }
                 }
 
-                if let Some(path) = target_path {
-                    if state.panes[active_idx].navigator.set_path(path).is_ok() {
+                if let Some(path) = target_path 
+                    && state.panes[active_idx].navigator.set_path(path).is_ok() {
                         let _ = state.refresh_active_pane(Some(""));
                     }
-                }
             } else if code == NM_CLICK {
                 // Handle mouse click
                 let item_activate = lparam.0 as *const NMITEMACTIVATE;
@@ -669,12 +669,11 @@ impl MainWindow {
                     
                     let mut active_pane_idx = None;
                     for (i, pane) in state.panes.iter().enumerate() {
-                        if let Some(lv) = &pane.list_view {
-                            if lv.get_handle() == hwnd_target {
+                        if let Some(lv) = &pane.list_view 
+                            && lv.get_handle() == hwnd_target {
                                 active_pane_idx = Some(i);
                                 break;
                             }
-                        }
                     }
 
                     if let Some(idx) = active_pane_idx {
@@ -766,12 +765,11 @@ impl MainWindow {
             },
 
             WM_LBUTTONUP => unsafe {
-                if !state_ptr.is_null() {
-                    if (*state_ptr).is_dragging_splitter {
+                if !state_ptr.is_null() 
+                    && (*state_ptr).is_dragging_splitter {
                         (*state_ptr).is_dragging_splitter = false;
                         let _ = ReleaseCapture();
                     }
-                }
                 LRESULT(0)
             },
 
@@ -795,12 +793,7 @@ impl MainWindow {
                         if (*state_ptr).is_dragging_splitter && width > 0 {
                             let mut new_pos = x as f32 / width as f32;
                             // Clamp
-                            if new_pos < 0.1 {
-                                new_pos = 0.1;
-                            }
-                            if new_pos > 0.9 {
-                                new_pos = 0.9;
-                            }
+                            new_pos = new_pos.clamp(0.1, 0.9);
 
                             (*state_ptr).splitter_pos = new_pos;
 
