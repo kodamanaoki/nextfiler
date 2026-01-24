@@ -107,4 +107,3 @@ mod tests {
         assert!(registered.is_empty());
     }
 }
-

@@ -228,9 +228,7 @@ mod tests {
     fn test_list_directory_nonexistent() {
         // 存在しないディレクトリの一覧取得がエラーになることを確認
         let fs = LocalFileSystem::new();
-        let result =
-            fs.list_directory(std::path::Path::new("C:\\nonexistent_path_12345_xyz"));
+        let result = fs.list_directory(std::path::Path::new("C:\\nonexistent_path_12345_xyz"));
         assert!(result.is_err(), "存在しないパスはエラーになるべき");
     }
 }
-

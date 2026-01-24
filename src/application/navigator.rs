@@ -80,10 +80,7 @@ mod tests {
     }
 
     impl FileSystem for MockFileSystem {
-        fn list_directory(
-            &self,
-            path: &Path,
-        ) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+        fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
             // テスト用にダミーのファイルリストを返す
             Ok(vec![FileItem::new(
                 "dummy.txt".to_string(),
