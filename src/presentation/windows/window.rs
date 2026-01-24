@@ -27,6 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NOTIFY, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
+pub const WM_APP_KEY_EVENT: u32 = WM_APP + 1;
+
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::windows::window_state::WindowState;
