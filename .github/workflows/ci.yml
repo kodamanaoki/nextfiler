@@ -29,74 +29,18 @@ jobs:
           ${{ runner.os }}-cargo-
 
     - name: Check
-      shell: powershell
-      run: |
-        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-        # 通常実行（画面表示用、カラーあり）
-        cargo check --verbose
-        
-        if ($LASTEXITCODE -ne 0) {
-            # 失敗時：ログ取得用にカラーなしで再実行
-            cargo check --verbose --color never > check_log.txt 2>&1
-            
-            # Summaryに出力
-            echo "### Cargo Check Error Log" >> $env:GITHUB_STEP_SUMMARY
-            echo '```rust' >> $env:GITHUB_STEP_SUMMARY
-            Get-Content check_log.txt >> $env:GITHUB_STEP_SUMMARY
-            echo '```' >> $env:GITHUB_STEP_SUMMARY
-            
-            exit 1
-        }
+      run: cargo check --verbose
 
     - name: Run tests
-      shell: powershell
-      run: |
-        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-        cargo test --verbose
-        
-        if ($LASTEXITCODE -ne 0) {
-            cargo test --verbose --color never > test_log.txt 2>&1
-            
-            echo "### Cargo Test Error Log" >> $env:GITHUB_STEP_SUMMARY
-            echo '```rust' >> $env:GITHUB_STEP_SUMMARY
-            Get-Content test_log.txt >> $env:GITHUB_STEP_SUMMARY
-            echo '```' >> $env:GITHUB_STEP_SUMMARY
-            
-            exit 1
-        }
+      run: cargo test --verbose
 
     - name: Run clippy
-      shell: powershell
-      run: |
-        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-        cargo clippy -- -D warnings
-        
-        if ($LASTEXITCODE -ne 0) {
-            # Clippyの場合、引数の --color never は -- の前に置くのが安全です
-            cargo clippy --color never -- -D warnings > clippy_log.txt 2>&1
-            
-            echo "### Cargo Clippy Error Log" >> $env:GITHUB_STEP_SUMMARY
-            echo '```rust' >> $env:GITHUB_STEP_SUMMARY
-            Get-Content clippy_log.txt >> $env:GITHUB_STEP_SUMMARY
-            echo '```' >> $env:GITHUB_STEP_SUMMARY
-            
-            exit 1
-        }
+      run: cargo clippy -- -D warnings
 
     - name: Check formatting
-      shell: powershell
-      run: |
-        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-        cargo fmt -- --check
-        
-        if ($LASTEXITCODE -ne 0) {
-            # フォーマットエラーは差分(diff)として表示されるため言語指定をdiffに
-            cargo fmt -- --check --color never > fmt_log.txt 2>&1
-            
-            echo "### Cargo Fmt Error Log" >> $env:GITHUB_STEP_SUMMARY
-            echo '```diff' >> $env:GITHUB_STEP_SUMMARY
-            Get-Content fmt_log.txt >> $env:GITHUB_STEP_SUMMARY
-            echo '```' >> $env:GITHUB_STEP_SUMMARY
-            
-            exit 1
-        }
+      id: fmt
+      run: cargo fmt -- --check
+
+    - name: Show format diff
+      if: failure() && steps.fmt.outcome == 'failure'
+      run: git diff
