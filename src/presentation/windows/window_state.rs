@@ -405,7 +405,11 @@ impl WindowState {
         // start_idxから先頭に戻って一周検索
         for offset in 0..item_count {
             let i = ((start_idx + offset) % item_count) as usize;
-            if pane.current_items[i].name.to_lowercase().starts_with(&query_lower) {
+            if pane.current_items[i]
+                .name
+                .to_lowercase()
+                .starts_with(&query_lower)
+            {
                 return Some(i as i32);
             }
         }
@@ -418,4 +422,3 @@ impl WindowState {
         self.find_matching_item_from(None)
     }
 }
-

@@ -115,7 +115,8 @@ impl MainWindow {
                         windows::Win32::UI::WindowsAndMessaging::GetDlgItem(self.handle, 2);
 
                     // Get WindowState to check is_searching
-                    let state_ptr = GetWindowLongPtrW(self.handle, GWLP_USERDATA) as *mut WindowState;
+                    let state_ptr =
+                        GetWindowLongPtrW(self.handle, GWLP_USERDATA) as *mut WindowState;
                     let is_searching = if !state_ptr.is_null() {
                         (*state_ptr).is_searching
                     } else {
@@ -179,9 +180,11 @@ impl MainWindow {
                                 windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
                             // Check if Ctrl is pressed for incremental search
-                            let ctrl_pressed = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
-                                windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0 as i32,
-                            ) < 0;
+                            let ctrl_pressed =
+                                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                                    windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0
+                                        as i32,
+                                ) < 0;
 
                             // A-Z key range check (0x41='A', 0x5A='Z')
                             let is_alpha = (0x41..=0x5A).contains(&vkey);
@@ -201,7 +204,8 @@ impl MainWindow {
                                 || vkey == 0xDC // Backslash
                                 || vkey == VK_ESCAPE.0
                                 || (ctrl_pressed && is_alpha) // Ctrl+A-Z for incremental search start
-                                || (is_searching && is_alpha) // A-Z during search mode
+                                || (is_searching && is_alpha)
+                            // A-Z during search mode
                             {
                                 windows::Win32::UI::WindowsAndMessaging::SendMessageW(
                                     self.handle,

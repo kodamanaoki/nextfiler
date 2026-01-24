@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
+    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_HOME, VK_RETURN,
+    VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetParent, IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW, PostQuitMessage,
@@ -306,10 +307,10 @@ impl KeyboardHandler {
         } else {
             // 異なる文字: まず連結した文字列でマッチするか確認
             let combined_query = format!("{}{}", current_query, c_lower);
-            
+
             // 一時的に検索文字列を連結した状態にしてマッチを確認
             state.search_query = combined_query.clone();
-            
+
             if state.find_matching_item_from(None).is_some() {
                 // マッチした場合: 連結した文字列で検索
                 state.search_last_input = std::time::Instant::now();
