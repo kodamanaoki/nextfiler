@@ -233,10 +233,9 @@ impl FileOperationDialog {
                         SendMessageW(edit_handle, EM_SETSEL, WPARAM(0), LPARAM(-1));
                     }
                 }
-                
+
                 return LRESULT(0);
             } else if vk == VK_RETURN.0 {
-
                 unsafe {
                     // Handle Enter key -> Trigger OK button
                     let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(window);
