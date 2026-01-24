@@ -642,7 +642,7 @@ impl MainWindow {
                 // Forward focus to ListView if it exists
                 unsafe {
                     let active_idx = (*state_ptr).active_pane_index;
-                    if let Some(lv) = &(*state_ptr).panes[active_idx].list_view {
+                    if let Some(lv) = &(&(*state_ptr).panes)[active_idx].list_view {
                         windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(lv.get_handle());
                     }
                 }
