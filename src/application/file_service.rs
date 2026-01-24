@@ -1,5 +1,5 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
