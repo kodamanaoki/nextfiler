@@ -52,15 +52,14 @@ impl KeyboardHandler {
 
             // 検索モード中: A-Z (Ctrl有無問わず) で続きを入力
             if state.is_searching {
-                state.append_search_char(c);
-                Self::perform_search_and_jump(state);
+                Self::handle_search_input(state, c);
                 return LRESULT(0);
             }
 
             // 検索モード開始: Ctrl+A-Z
             if ctrl_pressed {
                 state.start_search(c);
-                Self::perform_search_and_jump(state);
+                Self::perform_search_and_jump(state, false);
                 return LRESULT(0);
             }
         }
@@ -265,18 +264,49 @@ impl KeyboardHandler {
     }
 
     /// 検索を実行し、マッチしたアイテムにカーソルを移動
-    fn perform_search_and_jump(state: &mut WindowState) {
-        // マッチするアイテムを検索してカーソル移動
-        if let Some(index) = state.find_matching_item() {
+    fn perform_search_and_jump(state: &mut WindowState, find_next: bool) {
+        // 検索開始位置を決定
+        let start_from = if find_next {
+            state.search_last_match_index
+        } else {
+            None
+        };
+
+        // マッチするアイテムを検索
+        if let Some(index) = state.find_matching_item_from(start_from) {
             if let Some(lv) = &state.panes[state.active_pane_index].list_view {
+                // 移動元のカーソル選択を解除
+                lv.select_all(false);
+
+                // 新しいアイテムにフォーカスを移動
                 lv.set_selected_item(index);
                 lv.ensure_visible(index);
             }
+            // マッチしたインデックスを記録
+            state.search_last_match_index = Some(index);
         }
 
         // ステータスバーに検索文字列を表示
         if let Some(sb) = &state.status_bar {
             sb.set_text(&format!("Search: {}", state.search_query));
+        }
+    }
+
+    /// 検索モード中の文字入力を処理
+    /// 同じ文字なら次の候補へ、異なる文字なら検索文字列に追加
+    fn handle_search_input(state: &mut WindowState, c: char) {
+        let c_lower = c.to_ascii_lowercase();
+        let current_query = state.search_query.clone();
+
+        // 検索文字列が1文字で、同じ文字が入力された場合は次の候補へ
+        if current_query.len() == 1 && current_query.chars().next() == Some(c_lower) {
+            // 同じ文字の次の候補を検索
+            state.search_last_input = std::time::Instant::now();
+            Self::perform_search_and_jump(state, true);
+        } else {
+            // 異なる文字なら追加
+            state.append_search_char(c);
+            Self::perform_search_and_jump(state, false);
         }
     }
 }
