@@ -1,9 +1,9 @@
-use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WM_SETTEXT,
     WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE,
 };
+use windows::core::w;
 
 pub struct StatusBar {
     handle: HWND,
@@ -27,20 +27,20 @@ impl StatusBar {
                 None,
             )
         };
-        
+
         if handle.0 == 0 {
-             return Err(windows::core::Error::from_win32());
+            return Err(windows::core::Error::from_win32());
         }
-        
+
         Ok(Self { handle })
     }
-    
+
     pub fn resize(&self, width: i32, height: i32, y: i32) {
         unsafe {
             let _ = SetWindowPos(self.handle, HWND(0), 0, y, width, height, SWP_NOZORDER);
         }
     }
-    
+
     pub fn set_text(&self, text: &str) {
         let text_wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
@@ -52,12 +52,12 @@ impl StatusBar {
             );
         }
     }
-    
+
     #[allow(dead_code)]
     pub fn get_handle(&self) -> HWND {
         self.handle
     }
-    
+
     pub fn get_height(&self) -> i32 {
         // Status bar default height usually around 20-23 pixels
         // We can ask it but hardcoding a reasonable default for layout calculation is common
