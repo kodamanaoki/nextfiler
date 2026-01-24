@@ -186,7 +186,6 @@ impl CommandHandler {
                     }
                 }
             }
-        }
         LRESULT(0)
     }
 }
