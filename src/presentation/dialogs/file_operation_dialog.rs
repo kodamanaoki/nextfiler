@@ -182,7 +182,7 @@ impl FileOperationDialog {
                          // Go into history
                          if state.history_index < (history.len() as isize) - 1 {
                             state.history_index += 1;
-                            history.get(state.history_index as usize).map(|path| path.clone())
+                            history.get(state.history_index as usize).cloned()
                          } else { None }
                     } else { // UP
                          // Go into registered or back to current
@@ -191,14 +191,14 @@ impl FileOperationDialog {
                             if state.history_index == -1 {
                                  Some(state.temp_input.clone())
                             } else {
-                                history.get(state.history_index as usize).map(|path| path.clone())
+                                history.get(state.history_index as usize).cloned()
                             }
                         } else {
                             // Map negative index < -1 to registered
                              let reg_idx = (-state.history_index) - 2; 
                              if (reg_idx as usize) < registered.len() {
                                  state.history_index -= 1;
-                                 registered.get(reg_idx as usize).map(|path| path.clone())
+                                 registered.get(reg_idx as usize).cloned()
                              } else { None }
                         }
                     }

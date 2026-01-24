@@ -163,7 +163,7 @@ impl KeyboardHandler {
                     window,
                     WM_SIZE,
                     WPARAM(0),
-                    LPARAM(((rect.bottom - rect.top) as isize) << 16 | (rect.right - rect.left) as isize),
+                    LPARAM((((rect.bottom - rect.top) as isize) << 16) | ((rect.right - rect.left) as isize)),
                 );
                 InvalidateRect(window, None, TRUE);
             }
@@ -183,7 +183,7 @@ impl KeyboardHandler {
                     window,
                     WM_SIZE,
                     WPARAM(0),
-                    LPARAM(((rect.bottom - rect.top) as isize) << 16 | (rect.right - rect.left) as isize),
+                    LPARAM((((rect.bottom - rect.top) as isize) << 16) | ((rect.right - rect.left) as isize)),
                 );
                 InvalidateRect(window, None, TRUE);
             }

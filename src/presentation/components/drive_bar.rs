@@ -112,8 +112,8 @@ impl DriveBar {
     pub fn select_drive_from_path(&self, path: &str) {
         // Simple logic: extract "X:" from path and find it in combobox
         let path = std::path::Path::new(path);
-        if let Some(component) = path.components().next() {
-            if let std::path::Component::Prefix(prefix_component) = component {
+        if let Some(component) = path.components().next() 
+            && let std::path::Component::Prefix(prefix_component) = component {
                 if let std::path::Prefix::Disk(disk_byte) = prefix_component.kind() {
                     let drive_letter = (disk_byte as char).to_ascii_uppercase();
                     let drive_str = format!("{}:", drive_letter);
