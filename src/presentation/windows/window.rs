@@ -566,27 +566,25 @@ impl MainWindow {
                             state.update_ui_state();
                         }
                         suppress_default = true;
-                    } else {
-                        if let Some(idx) = new_pane_index {
-                            state.active_pane_index = idx;
+                    } else if let Some(idx) = new_pane_index {
+                        state.active_pane_index = idx;
 
-                            // Check if modifiers are pressed
-                            let _ctrl_pressed = unsafe {
-                                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
-                                    windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0
-                                        as i32,
-                                ) < 0
-                            };
-                            let _shift_pressed = unsafe {
-                                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
-                                    windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
-                                ) < 0
-                            };
+                        // Check if modifiers are pressed
+                        let _ctrl_pressed = unsafe {
+                            windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                                windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL.0
+                                    as i32,
+                            ) < 0
+                        };
+                        let _shift_pressed = unsafe {
+                            windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                                windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
+                            ) < 0
+                        };
 
-                            // We need to visually update the list view for focus changes?
-                            // Default behavior handles selection, but we want to ensure our concept of "active pane" is updated.
-                            state.update_ui_state();
-                        }
+                        // We need to visually update the list view for focus changes?
+                        // Default behavior handles selection, but we want to ensure our concept of "active pane" is updated.
+                        state.update_ui_state();
                     }
                 }
                 if suppress_default {
