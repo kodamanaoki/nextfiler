@@ -276,7 +276,7 @@ impl KeyboardHandler {
         if let Some(index) = state.find_matching_item_from(start_from) {
             if let Some(lv) = &state.panes[state.active_pane_index].list_view {
                 // 移動元のカーソル選択を解除
-                lv.select_all(false);
+                lv.clear_all_selection_and_focus();
 
                 // 新しいアイテムにフォーカスを移動
                 lv.set_selected_item(index);

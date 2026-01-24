@@ -378,4 +378,28 @@ impl ListView {
         }
         false
     }
+
+    /// 全アイテムの選択とフォーカスを解除
+    pub fn clear_all_selection_and_focus(&self) {
+        unsafe {
+            let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0
+                | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
+            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(mask_val);
+            let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0); // Clear bits
+
+            let mut item = windows::Win32::UI::Controls::LVITEMW {
+                stateMask: mask,
+                state,
+                ..Default::default()
+            };
+
+            // -1 to target all items
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
+                WPARAM((-1i32) as usize),
+                LPARAM(&mut item as *mut _ as isize),
+            );
+        }
+    }
 }
