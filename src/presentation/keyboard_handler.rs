@@ -115,10 +115,11 @@ impl KeyboardHandler {
                 .get_current_path()
                 .to_string_lossy()
                 .to_string();
-            let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
-                window,
-                state.history_manager.clone(),
-            );
+            let dialog =
+                crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+                    window,
+                    state.history_manager.clone(),
+                );
             if let Some(target_path) = dialog.show("Go to Location", &current_path_str) {
                 // Add to history
                 state.history_manager.add_history(target_path.clone());
@@ -173,7 +174,9 @@ impl KeyboardHandler {
 
             // Set focus
             if let Some(lv) = &state.panes[0].list_view {
-                unsafe { SetFocus(lv.get_handle()); }
+                unsafe {
+                    SetFocus(lv.get_handle());
+                }
             }
         } else if vkey == KEY_2 {
             // '2': Dual Pane
@@ -203,7 +206,9 @@ impl KeyboardHandler {
                 state.update_ui_state();
 
                 if let Some(lv) = &state.panes[new_index].list_view {
-                    unsafe { SetFocus(lv.get_handle()); }
+                    unsafe {
+                        SetFocus(lv.get_handle());
+                    }
                 }
             }
         } else if vkey == VK_ESCAPE.0 {
@@ -211,7 +216,9 @@ impl KeyboardHandler {
             let title = w!("確認");
             let result = unsafe { MessageBoxW(window, text, title, MB_YESNO | MB_ICONQUESTION) };
             if result == IDYES {
-                unsafe { PostQuitMessage(0); }
+                unsafe {
+                    PostQuitMessage(0);
+                }
             }
         }
 

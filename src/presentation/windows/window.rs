@@ -29,8 +29,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub const WM_APP_KEY_EVENT: u32 = WM_APP + 1;
 use windows::core::{PCWSTR, w};
-
-
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::windows::window_state::WindowState;
@@ -40,8 +38,6 @@ const ID_ADDRESSBAR: i32 = 2;
 const ID_DRIVEBAR: i32 = 3;
 const ID_STATUSBAR: i32 = 4;
 const ID_LISTVIEW_2: i32 = 5;
-
-
 
 pub struct MainWindow {
     handle: HWND,
