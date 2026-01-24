@@ -192,36 +192,42 @@ impl FileOperationDialog {
                     let mut state = unsafe { (*state_ptr).borrow_mut() };
                     let registered = state.history_manager.get_registered();
                     let history = state.history_manager.get_history();
-                    
+
                     if vk == VK_DOWN.0 {
-                         // Go into history
-                         if state.history_index < (history.len() as isize) - 1 {
+                        // Go into history
+                        if state.history_index < (history.len() as isize) - 1 {
                             state.history_index += 1;
                             history.get(state.history_index as usize).cloned()
-                         } else { None }
-                    } else { // UP
-                         // Go into registered or back to current
+                        } else {
+                            None
+                        }
+                    } else {
+                        // UP
+                        // Go into registered or back to current
                         if state.history_index > -1 {
                             state.history_index -= 1;
                             if state.history_index == -1 {
-                                 Some(state.temp_input.clone())
+                                Some(state.temp_input.clone())
                             } else {
                                 history.get(state.history_index as usize).cloned()
                             }
                         } else {
                             // Map negative index < -1 to registered
-                             let reg_idx = (-state.history_index) - 2; 
-                             if (reg_idx as usize) < registered.len() {
-                                 state.history_index -= 1;
-                                 registered.get(reg_idx as usize).cloned()
-                             } else { None }
+                            let reg_idx = (-state.history_index) - 2;
+                            if (reg_idx as usize) < registered.len() {
+                                state.history_index -= 1;
+                                registered.get(reg_idx as usize).cloned()
+                            } else {
+                                None
+                            }
                         }
                     }
                 };
 
                 // Step C: Apply text update (API Call)
                 if let Some(text) = text_to_set {
-                    let text_wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+                    let text_wide: Vec<u16> =
+                        text.encode_utf16().chain(std::iter::once(0)).collect();
                     unsafe {
                         let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
                         SendMessageW(edit_handle, EM_SETSEL, WPARAM(0), LPARAM(-1));
