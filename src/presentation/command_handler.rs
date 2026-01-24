@@ -45,8 +45,9 @@ impl CommandHandler {
                         } else {
                             use windows::Win32::UI::Shell::ShellExecuteW;
 
-                            let path_hstring =
-                                windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
+                            let path_hstring = windows::core::HSTRING::from(
+                                &item.path.to_string_lossy().to_string(),
+                            );
                             let operation = w!("open");
                             unsafe {
                                 let _ = ShellExecuteW(

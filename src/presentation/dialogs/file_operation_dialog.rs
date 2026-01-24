@@ -137,7 +137,7 @@ impl FileOperationDialog {
             state.borrow().result_path.clone()
         }
     }
-    
+
     unsafe extern "system" fn edit_subclass_proc(
         window: HWND,
         message: u32,
@@ -162,10 +162,9 @@ impl FileOperationDialog {
         if message == WM_KEYDOWN {
             let vk = wparam.0 as u16;
             if vk == VK_UP.0 || vk == VK_DOWN.0 {
-                
                 // 2. Logic block: Determine what to do, without holding borrow during API calls if possible,
                 // or release borrow before API calls.
-                
+
                 let (should_save_temp, edit_handle) = unsafe {
                     let state = (*state_ptr).borrow();
                     // If going down from initial state (-1), we need to save temp.
@@ -182,7 +181,7 @@ impl FileOperationDialog {
                         let mut buffer = vec![0u16; (len + 1) as usize];
                         GetWindowTextW(edit_handle, &mut buffer);
                         let temp_text = String::from_utf16_lossy(&buffer[..len as usize]);
-                        
+
                         // Update state
                         (*state_ptr).borrow_mut().temp_input = temp_text;
                     }
@@ -237,6 +236,7 @@ impl FileOperationDialog {
                 
                 return LRESULT(0);
             } else if vk == VK_RETURN.0 {
+
                 unsafe {
                     // Handle Enter key -> Trigger OK button
                     let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(window);
@@ -282,7 +282,7 @@ impl FileOperationDialog {
                     windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
                     state_ptr as isize,
                 );
-            
+
                 let (edit_handle, initial_input, _status_bar) = {
                     let mut state = (*state_ptr).borrow_mut();
                     state.window = window;
