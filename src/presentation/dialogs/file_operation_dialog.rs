@@ -280,60 +280,60 @@ impl FileOperationDialog {
                     let mut state = (*state_ptr).borrow_mut();
                     state.window = window;
 
-                // Create Layout
-                // Edit Box
-                let edit_h = CreateWindowExW(
-                    WINDOW_EX_STYLE(
-                        windows::Win32::UI::WindowsAndMessaging::WS_EX_CLIENTEDGE.0,
-                    ),
-                    w!("EDIT"),
-                    w!(""),
-                    WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
-                    20,
-                    20,
-                    440,
-                    25,
-                    window,
-                    None,
-                    GetModuleHandleW(None).unwrap(),
-                    None,
-                );
-                state.edit_handle = edit_h;
+                    // Create Layout
+                    // Edit Box
+                    let edit_h = CreateWindowExW(
+                        WINDOW_EX_STYLE(
+                            windows::Win32::UI::WindowsAndMessaging::WS_EX_CLIENTEDGE.0,
+                        ),
+                        w!("EDIT"),
+                        w!(""),
+                        WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                        20,
+                        20,
+                        440,
+                        25,
+                        window,
+                        None,
+                        GetModuleHandleW(None).unwrap(),
+                        None,
+                    );
+                    state.edit_handle = edit_h;
 
-                // Subclass Edit Control
-                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                    edit_h,
-                    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                    state_ptr as isize,
-                );
-                let old_proc = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                    edit_h,
-                    windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
-                    (Self::edit_subclass_proc as usize) as isize,
-                );
-                state.edit_old_proc = Some(old_proc);
+                    // Subclass Edit Control
+                    windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                        edit_h,
+                        windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                        state_ptr as isize,
+                    );
+                    let old_proc = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                        edit_h,
+                        windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
+                        (Self::edit_subclass_proc as usize) as isize,
+                    );
+                    state.edit_old_proc = Some(old_proc);
 
-                // Create Status Bar
-                let status_h = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("msctls_statusbar32"),
-                    w!(""),
-                    WS_CHILD
-                        | WS_VISIBLE
-                        | WINDOW_STYLE(windows::Win32::UI::Controls::SBARS_SIZEGRIP),
-                    0,
-                    0,
-                    0,
-                    0,
-                    window,
-                    windows::Win32::UI::WindowsAndMessaging::HMENU(100),
-                    GetModuleHandleW(None).unwrap(),
-                    None,
-                );
-                state.status_bar = status_h;
+                    // Create Status Bar
+                    let status_h = CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        w!("msctls_statusbar32"),
+                        w!(""),
+                        WS_CHILD
+                            | WS_VISIBLE
+                            | WINDOW_STYLE(windows::Win32::UI::Controls::SBARS_SIZEGRIP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        window,
+                        windows::Win32::UI::WindowsAndMessaging::HMENU(100),
+                        GetModuleHandleW(None).unwrap(),
+                        None,
+                    );
+                    state.status_bar = status_h;
 
-                (edit_h, state.initial_input.clone(), status_h)
-            }; // Borrow dropped here
+                    (edit_h, state.initial_input.clone(), status_h)
+                }; // Borrow dropped here
 
                 // Set initial text
                 let text_wide: Vec<u16> = initial_input
