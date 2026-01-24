@@ -59,3 +59,99 @@ impl Navigator {
 
     // Future: go_back, go_forward
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{FileItem, FileSystem, FileType};
+    use std::path::Path;
+
+    // テスト用のモックファイルシステム
+    struct MockFileSystem {
+        existing_paths: Vec<PathBuf>,
+    }
+
+    impl MockFileSystem {
+        fn new(paths: Vec<&str>) -> Self {
+            Self {
+                existing_paths: paths.iter().map(|p| PathBuf::from(p)).collect(),
+            }
+        }
+    }
+
+    impl FileSystem for MockFileSystem {
+        fn list_directory(
+            &self,
+            path: &Path,
+        ) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+            // テスト用にダミーのファイルリストを返す
+            Ok(vec![FileItem::new(
+                "dummy.txt".to_string(),
+                path.join("dummy.txt"),
+                FileType::File,
+                100,
+                None,
+                0,
+            )])
+        }
+
+        fn exists(&self, path: &Path) -> bool {
+            self.existing_paths.contains(&path.to_path_buf())
+        }
+
+        fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+            Ok(vec!["C:\\".to_string()])
+        }
+
+        fn set_attributes(
+            &self,
+            _path: &Path,
+            _attributes: u32,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_navigator_new() {
+        // Navigator の初期化テスト
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
+        let nav = Navigator::new(fs, PathBuf::from("C:\\test"));
+
+        assert_eq!(nav.get_current_path(), &PathBuf::from("C:\\test"));
+    }
+
+    #[test]
+    fn test_navigator_set_path_success() {
+        // 存在するパスへの遷移が成功することを確認
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\test", "C:\\test\\subdir"]));
+        let mut nav = Navigator::new(fs, PathBuf::from("C:\\test"));
+
+        let result = nav.set_path(PathBuf::from("C:\\test\\subdir"));
+        assert!(result.is_ok());
+        assert_eq!(nav.get_current_path(), &PathBuf::from("C:\\test\\subdir"));
+    }
+
+    #[test]
+    fn test_navigator_set_path_nonexistent() {
+        // 存在しないパスへの遷移がエラーになることを確認
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
+        let mut nav = Navigator::new(fs, PathBuf::from("C:\\test"));
+
+        let result = nav.set_path(PathBuf::from("C:\\nonexistent"));
+        assert!(result.is_err());
+        // パスは変更されていないことを確認
+        assert_eq!(nav.get_current_path(), &PathBuf::from("C:\\test"));
+    }
+
+    #[test]
+    fn test_navigator_go_up() {
+        // 親ディレクトリへの遷移テスト
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\subdir", "C:\\test"]));
+        let mut nav = Navigator::new(fs, PathBuf::from("C:\\test\\subdir"));
+
+        let result = nav.go_up();
+        assert!(result.is_ok());
+        assert_eq!(nav.get_current_path(), &PathBuf::from("C:\\test"));
+    }
+}

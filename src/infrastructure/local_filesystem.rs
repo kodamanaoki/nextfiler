@@ -210,4 +210,27 @@ mod tests {
             "Non-existent path should not exist"
         );
     }
+
+    #[test]
+    fn test_list_drives() {
+        // ドライブ一覧が取得できることを確認
+        let fs = LocalFileSystem::new();
+        let drives = fs.list_drives().expect("ドライブ一覧の取得に失敗");
+        assert!(!drives.is_empty(), "ドライブが1つ以上存在するべき");
+        // Windows では通常 C: ドライブが存在する
+        assert!(
+            drives.iter().any(|d| d.starts_with("C:")),
+            "C:ドライブが見つかるべき"
+        );
+    }
+
+    #[test]
+    fn test_list_directory_nonexistent() {
+        // 存在しないディレクトリの一覧取得がエラーになることを確認
+        let fs = LocalFileSystem::new();
+        let result =
+            fs.list_directory(std::path::Path::new("C:\\nonexistent_path_12345_xyz"));
+        assert!(result.is_err(), "存在しないパスはエラーになるべき");
+    }
 }
+

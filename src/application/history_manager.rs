@@ -90,4 +90,21 @@ mod tests {
         assert_eq!(registered.len(), 1);
         assert_eq!(registered[0], "path/a");
     }
+
+    #[test]
+    fn test_history_empty_initially() {
+        // 初期状態では履歴が空であることを確認
+        let manager = HistoryManager::new();
+        let history = manager.get_history();
+        assert!(history.is_empty());
+    }
+
+    #[test]
+    fn test_registered_empty_initially() {
+        // 初期状態では登録フォルダが空であることを確認
+        let manager = HistoryManager::new();
+        let registered = manager.get_registered();
+        assert!(registered.is_empty());
+    }
 }
+

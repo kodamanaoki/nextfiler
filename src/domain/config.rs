@@ -29,3 +29,33 @@ impl Default for WindowConfig {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_window_config_default() {
+        // WindowConfig のデフォルト値が期待通りであることを確認
+        let config = WindowConfig::default();
+        assert_eq!(config.x, 100);
+        assert_eq!(config.y, 100);
+        assert_eq!(config.width, 1024);
+        assert_eq!(config.height, 768);
+        assert!(!config.is_maximized);
+        assert!(!config.is_dual_pane);
+        assert_eq!(config.splitter_pos, 0.5);
+    }
+
+    #[test]
+    fn test_app_config_serialization() {
+        // AppConfig がシリアライズ・デシリアライズ可能であることを確認
+        let config = AppConfig::default();
+        let toml_str = toml::to_string(&config).expect("シリアライズに失敗");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("デシリアライズに失敗");
+
+        assert_eq!(loaded.window.width, config.window.width);
+        assert_eq!(loaded.window.height, config.window.height);
+        assert_eq!(loaded.window.splitter_pos, config.window.splitter_pos);
+    }
+}
