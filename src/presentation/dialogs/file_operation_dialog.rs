@@ -335,47 +335,47 @@ impl FileOperationDialog {
                 (edit_h, state.initial_input.clone(), status_h)
             }; // Borrow dropped here
 
-            // Set initial text
-            let text_wide: Vec<u16> = initial_input
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
+                // Set initial text
+                let text_wide: Vec<u16> = initial_input
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
 
-            // Select all
-            let _ = SendMessageW(edit_handle, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                // Select all
+                let _ = SendMessageW(edit_handle, EM_SETSEL, WPARAM(0), LPARAM(-1));
 
-            // OK Button
-            let _ = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                w!("OK"),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                280,
-                80,
-                80,
-                30,
-                window,
-                windows::Win32::UI::WindowsAndMessaging::HMENU(1),
-                GetModuleHandleW(None).unwrap(),
-                None,
-            );
+                // OK Button
+                let _ = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("BUTTON"),
+                    w!("OK"),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                    280,
+                    80,
+                    80,
+                    30,
+                    window,
+                    windows::Win32::UI::WindowsAndMessaging::HMENU(1),
+                    GetModuleHandleW(None).unwrap(),
+                    None,
+                );
 
-            // Cancel Button
-            let _ = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                w!("Cancel"),
-                WS_CHILD | WS_VISIBLE,
-                380,
-                80,
-                80,
-                30,
-                window,
-                windows::Win32::UI::WindowsAndMessaging::HMENU(2),
-                GetModuleHandleW(None).unwrap(),
-                None,
-            );
+                // Cancel Button
+                let _ = CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("BUTTON"),
+                    w!("Cancel"),
+                    WS_CHILD | WS_VISIBLE,
+                    380,
+                    80,
+                    80,
+                    30,
+                    window,
+                    windows::Win32::UI::WindowsAndMessaging::HMENU(2),
+                    GetModuleHandleW(None).unwrap(),
+                    None,
+                );
 
                 // Set Focus to Edit
                 let _ = SetFocus(edit_handle);
