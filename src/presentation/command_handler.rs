@@ -138,9 +138,8 @@ impl CommandHandler {
                     }
                 }
             }
-        } else if id == ID_ADDRESSBAR {
-            if code == CBN_SELCHANGE {
-                if let Some(ab) = &state.address_bar {
+        } else if id == ID_ADDRESSBAR && code == CBN_SELCHANGE {
+            if let Some(ab) = &state.address_bar {
                     // We need to extract the selected item text using CB_GETLBTEXT
                     let index = unsafe {
                         SendMessageW(

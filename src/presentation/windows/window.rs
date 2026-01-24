@@ -768,11 +768,9 @@ impl MainWindow {
             },
 
             WM_LBUTTONUP => unsafe {
-                if !state_ptr.is_null() {
-                    if (*state_ptr).is_dragging_splitter {
-                        (*state_ptr).is_dragging_splitter = false;
-                        let _ = ReleaseCapture();
-                    }
+                if !state_ptr.is_null() && (*state_ptr).is_dragging_splitter {
+                    (*state_ptr).is_dragging_splitter = false;
+                    let _ = ReleaseCapture();
                 }
                 LRESULT(0)
             },
@@ -807,7 +805,7 @@ impl MainWindow {
                                 windows::Win32::UI::WindowsAndMessaging::WM_SIZE,
                                 WPARAM(0),
                                 LPARAM(
-                                    ((rect.bottom - rect.top) as isize) << 16
+                                    (((rect.bottom - rect.top) as isize) << 16)
                                         | (rect.right - rect.left) as isize,
                                 ),
                             );
