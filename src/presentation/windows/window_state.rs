@@ -1,8 +1,8 @@
 use crate::application::file_service::FileService;
 use crate::application::history_manager::HistoryManager;
+use crate::domain::FileSystem;
 use crate::domain::config::AppConfig;
 use crate::infrastructure::config_repository::ConfigRepository;
-use crate::domain::FileSystem;
 use crate::presentation::components::address_bar::AddressBar;
 use crate::presentation::components::listview::ListView;
 use crate::presentation::components::pane::Pane;

@@ -1,8 +1,7 @@
-use crate::application::file_service::{FileService, WM_APP_FILE_OP_COMPLETE};
 use crate::application::history_manager::HistoryManager;
+use crate::domain::FileSystem;
 use crate::domain::config::{AppConfig, WindowConfig};
 use crate::infrastructure::config_repository::ConfigRepository;
-use crate::domain::FileSystem;
 use crate::presentation::command_handler::CommandHandler;
 use crate::presentation::components::menu;
 use crate::presentation::keyboard_handler::{KEY_R, KeyboardHandler};

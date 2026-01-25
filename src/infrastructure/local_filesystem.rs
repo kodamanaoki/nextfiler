@@ -144,7 +144,8 @@ impl FileSystem for LocalFileSystem {
 
     fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
         let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
-        let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+        let file_op: IFileOperation =
+            unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
             file_op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION)?;
@@ -300,17 +301,28 @@ impl FileSystem for LocalFileSystem {
 
             let src_str = src.to_string_lossy();
             let src_wide: Vec<u16> = src_str.encode_utf16().chain(std::iter::once(0)).collect();
-            let src_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(src_wide.as_ptr()), None)?;
+            let src_item: IShellItem =
+                SHCreateItemFromParsingName(PCWSTR(src_wide.as_ptr()), None)?;
 
-            let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
+            let new_name_wide: Vec<u16> =
+                new_name.encode_utf16().chain(std::iter::once(0)).collect();
             
             if let Some(parent_path) = src.parent() {
-                 let parent_str = parent_path.to_string_lossy();
-                 let parent_wide: Vec<u16> = parent_str.encode_utf16().chain(std::iter::once(0)).collect();
-                 let parent_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None)?;
-                 
-                 let _ = file_op.CopyItem(&src_item, &parent_item, PCWSTR(new_name_wide.as_ptr()), None);
-                 file_op.PerformOperations()?;
+                let parent_str = parent_path.to_string_lossy();
+                let parent_wide: Vec<u16> = parent_str
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let parent_item: IShellItem =
+                    SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None)?;
+
+                let _ = file_op.CopyItem(
+                    &src_item,
+                    &parent_item,
+                    PCWSTR(new_name_wide.as_ptr()),
+                    None,
+                );
+                file_op.PerformOperations()?;
             } else {
                 return Err("Source has no parent".into());
             }
@@ -336,7 +348,9 @@ mod tests {
         std::fs::create_dir(&dir_path).expect("Failed to create test subdir");
 
         let fs = LocalFileSystem::new();
-        let items = fs.list_directory(temp_path).expect("Failed to list directory");
+        let items = fs
+            .list_directory(temp_path)
+            .expect("Failed to list directory");
 
         let mut found_file = false;
         let mut found_dir = false;
