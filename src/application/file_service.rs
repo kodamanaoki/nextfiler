@@ -55,9 +55,14 @@ impl FileService {
     }
 
     pub fn request_create_file(&self, parent_path: PathBuf) {
-        let _ = self
+        log::info!("request_create_file called with: {:?}", parent_path);
+        match self
             .sender
-            .send(FileOperationRequest::CreateFile(parent_path));
+            .send(FileOperationRequest::CreateFile(parent_path))
+        {
+            Ok(_) => log::info!("CreateFile request sent successfully"),
+            Err(e) => log::error!("Failed to send CreateFile request: {:?}", e),
+        }
     }
 
     pub fn request_rename(&self, target: PathBuf, new_name: String) {
