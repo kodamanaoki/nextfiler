@@ -52,7 +52,6 @@ impl FileService {
     }
 
     pub fn request_create_file(&self, parent_path: PathBuf) {
-        log::info!("request_create_file called with: {:?}", parent_path);
         let _ = self
             .sender
             .send(FileOperationRequest::CreateFile(parent_path));

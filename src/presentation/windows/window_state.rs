@@ -359,13 +359,9 @@ impl WindowState {
     }
 
     pub fn handle_create_file(&self, active_idx: usize) {
-        log::info!("handle_create_file called for pane {}", active_idx);
         if let Some(fs) = &self.file_service {
             let current_path = self.panes[active_idx].get_current_path();
-            log::info!("Calling request_create_file with path: {:?}", current_path);
             fs.request_create_file(current_path.to_path_buf());
-        } else {
-            log::warn!("file_service is None!");
         }
     }
 
