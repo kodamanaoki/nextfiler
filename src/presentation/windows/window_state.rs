@@ -276,7 +276,7 @@ impl WindowState {
                         let operation = windows::core::w!("edit");
 
                         unsafe {
-                            let _ = ShellExecuteW(
+                            let result = ShellExecuteW(
                                 window,
                                 operation,
                                 PCWSTR(path_hstring.as_ptr()),
@@ -284,6 +284,20 @@ impl WindowState {
                                 PCWSTR::null(),
                                 SW_SHOW,
                             );
+                            let result_int = result.0 as isize;
+
+                            // If 'edit' fails (<=32), try 'open'
+                            if result_int <= 32 {
+                                let operation_open = windows::core::w!("open");
+                                let _ = ShellExecuteW(
+                                    window,
+                                    operation_open,
+                                    PCWSTR(path_hstring.as_ptr()),
+                                    PCWSTR::null(),
+                                    PCWSTR::null(),
+                                    SW_SHOW,
+                                );
+                            }
                         }
                     }
                 }
