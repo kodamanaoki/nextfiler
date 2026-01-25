@@ -90,17 +90,31 @@ impl KeyboardHandler {
                 return LRESULT(0);
             }
 
-            // ========== インクリメンタルサーチ処理 (一般入力) ==========
-            // ここでタイムアウトチェックを行う
-            let timed_out = state.check_search_timeout();
-            if timed_out {
-                state.update_ui_state();
-            }
+            // ========== 単独キーコマンドの優先処理 ==========
+            // 以下のキーはコマンドキーなので、検索モード中でも検索を終了してコマンド処理へ
+            let is_command_key = matches!(
+                vkey,
+                KEY_K | KEY_N | KEY_C | KEY_M | KEY_D | KEY_R | KEY_A | KEY_L | KEY_1 | KEY_2
+            );
+            if is_command_key {
+                // 検索モード中なら終了
+                if state.is_searching {
+                    state.end_search();
+                    state.update_ui_state();
+                }
+                // A-Zブロックを抜けて、後続のコマンド処理へ
+            } else {
+                // コマンドキー以外の場合はインクリメンタルサーチ処理
+                let timed_out = state.check_search_timeout();
+                if timed_out {
+                    state.update_ui_state();
+                }
 
-            // 検索モード中: A-Z (Ctrl無し) で続きを入力
-            if state.is_searching {
-                Self::handle_search_input(state, c);
-                return LRESULT(0);
+                // 検索モード中: A-Z (Ctrl無し) で続きを入力
+                if state.is_searching {
+                    Self::handle_search_input(state, c);
+                    return LRESULT(0);
+                }
             }
         }
         // ========== インクリメンタルサーチ処理終わり ==========
