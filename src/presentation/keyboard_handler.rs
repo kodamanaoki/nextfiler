@@ -19,6 +19,7 @@ pub const KEY_D: u16 = 0x44;
 pub const KEY_K: u16 = 0x4B;
 pub const KEY_L: u16 = 0x4C;
 pub const KEY_M: u16 = 0x4D;
+pub const KEY_N: u16 = 0x4E;
 pub const KEY_R: u16 = 0x52;
 pub const KEY_A: u16 = 0x41;
 pub const KEY_1: u16 = 0x31;
@@ -39,9 +40,7 @@ impl KeyboardHandler {
         // Ctrlキーが押されているかチェック
         let ctrl_pressed = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
 
-
-
-// タイムアウトチェック (移動しました)
+        // タイムアウトチェック (移動しました)
 
         // A-Zキーの範囲チェック (0x41='A', 0x5A='Z')
         if (0x41..=0x5A).contains(&vkey) {
@@ -64,7 +63,7 @@ impl KeyboardHandler {
                     // 現在選択中のアイテムが同じ文字で始まっているか確認
                     let mut start_from_current = false;
                     let mut current_focused_index = None;
-                    
+
                     {
                         let active_pane = &state.panes[state.active_pane_index];
                         if let Some(lv) = &active_pane.list_view {
@@ -80,10 +79,10 @@ impl KeyboardHandler {
                     }
 
                     state.start_search(c);
-                    
+
                     if start_from_current {
                         state.search_last_match_index = current_focused_index;
-                        Self::perform_search_and_jump(state, true); 
+                        Self::perform_search_and_jump(state, true);
                     } else {
                         Self::perform_search_and_jump(state, false);
                     }
@@ -171,6 +170,8 @@ impl KeyboardHandler {
             }
         } else if vkey == KEY_K {
             state.handle_create_dir(state.active_pane_index);
+        } else if vkey == KEY_N {
+            state.handle_create_file(state.active_pane_index);
         } else if vkey == VK_DELETE.0 || vkey == KEY_D {
             state.handle_batch_delete(state.active_pane_index);
         } else if vkey == KEY_C {

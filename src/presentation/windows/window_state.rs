@@ -262,6 +262,13 @@ impl WindowState {
         }
     }
 
+    pub fn handle_create_file(&self, active_idx: usize) {
+        if let Some(fs) = &self.file_service {
+            let current_path = self.panes[active_idx].get_current_path();
+            fs.request_create_file(current_path.to_path_buf());
+        }
+    }
+
     pub fn handle_batch_delete(&mut self, active_idx: usize) {
         let focused_index_to_save = self.panes[active_idx].get_focused_index();
         let paths_to_delete = self.panes[active_idx].get_selected_paths();

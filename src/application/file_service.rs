@@ -13,6 +13,7 @@ use windows::core::w;
 
 pub enum FileOperationRequest {
     CreateDir(PathBuf),
+    CreateFile(PathBuf),
     Rename(PathBuf, String),        // Target, NewName
     ChangeAttributes(PathBuf, u32), // Target, Attributes
     // Batch operations
@@ -51,6 +52,12 @@ impl FileService {
         let _ = self
             .sender
             .send(FileOperationRequest::CreateDir(parent_path));
+    }
+
+    pub fn request_create_file(&self, parent_path: PathBuf) {
+        let _ = self
+            .sender
+            .send(FileOperationRequest::CreateFile(parent_path));
     }
 
     pub fn request_rename(&self, target: PathBuf, new_name: String) {
@@ -95,7 +102,13 @@ impl FileService {
                     unsafe {
                         Self::perform_create_dir(&parent_path, HWND(hwnd_val));
                     }
-                    1 // Create
+                    1 // Create Dir
+                }
+                FileOperationRequest::CreateFile(parent_path) => {
+                    unsafe {
+                        Self::perform_create_file(&parent_path, HWND(hwnd_val));
+                    }
+                    2 // Create File
                 }
                 FileOperationRequest::Rename(target, new_name) => {
                     unsafe {
@@ -179,6 +192,49 @@ impl FileService {
                         &psi,
                         windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY.0,
                         folder_name,
+                        None,
+                        None,
+                    );
+                    let _ = file_op.PerformOperations();
+                }
+            }
+        }
+    }
+
+    unsafe fn perform_create_file(parent_path: &Path, owner: HWND) {
+        let file_op: Result<IFileOperation, _> =
+            unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) };
+
+        if let Ok(file_op) = file_op {
+            unsafe {
+                file_op
+                    .SetOperationFlags(
+                        windows::Win32::UI::Shell::FOF_ALLOWUNDO
+                            | windows::Win32::UI::Shell::FOF_NOCONFIRMATION,
+                    )
+                    .ok();
+                let _ = file_op.SetOwnerWindow(owner);
+            }
+
+            let name_wide: Vec<u16> = parent_path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let psi_res: Result<windows::Win32::UI::Shell::IShellItem, _> = unsafe {
+                SHCreateItemFromParsingName(
+                    windows::core::PCWSTR(name_wide.as_ptr()),
+                    None::<&windows::Win32::System::Com::IBindCtx>,
+                )
+            };
+
+            if let Ok(psi) = psi_res {
+                let file_name = w!("New File");
+                unsafe {
+                    let _ = file_op.NewItem(
+                        &psi,
+                        windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL.0,
+                        file_name,
                         None,
                         None,
                     );
