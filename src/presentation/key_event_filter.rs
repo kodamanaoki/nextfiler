@@ -6,7 +6,7 @@ use crate::presentation::keyboard_handler::{
     KEY_1, KEY_2, KEY_A, KEY_B, KEY_BACKSLASH, KEY_C, KEY_D, KEY_E, KEY_I, KEY_K, KEY_L, KEY_M,
     KEY_N, KEY_R,
 };
-use crate::presentation::windows::window::WM_APP_KEY_EVENT;
+use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
