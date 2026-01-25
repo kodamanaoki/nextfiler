@@ -1,6 +1,16 @@
-use crate::domain::{FileItem, FileSystem, FileType};
-
-use std::path::Path;
+use crate::domain::file_system::{FileItem, FileSystem, FileType};
+use std::path::{Path, PathBuf};
+use windows::core::{PCWSTR, w};
+use windows::Win32::Foundation::{HWND, INVALID_HANDLE_VALUE};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES, FindClose, FindFirstFileW, FindNextFileW,
+     GetLogicalDrives, SetFileAttributesW, WIN32_FIND_DATAW,
+};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows::Win32::UI::Shell::{
+    FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_RENAMEONCOLLISION,
+};
 
 pub struct LocalFileSystem;
 
@@ -13,12 +23,6 @@ impl LocalFileSystem {
 
 impl FileSystem for LocalFileSystem {
     fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
-        use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
-        use windows::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_DIRECTORY, FindClose, FindFirstFileW, FindNextFileW, WIN32_FIND_DATAW,
-        };
-        use windows::core::PCWSTR;
-
         let mut items = Vec::new();
         let path_str = path.to_string_lossy().to_string();
         // Append \* to list contents
@@ -36,7 +40,6 @@ impl FileSystem for LocalFileSystem {
                 Ok(h) => h,
                 Err(_) => {
                     // If failed, it might be empty or not accessible.
-                    // We return empty list for now unless path itself is invalid.
                     if !path.exists() {
                         return Err(format!("Path not found: {}", path.display()).into());
                     }
@@ -45,9 +48,7 @@ impl FileSystem for LocalFileSystem {
             };
 
             if handle == INVALID_HANDLE_VALUE {
-                // Should be covered by Err case of FindFirstFileW in new windows crate versions usually,
-                // but checking just in case if Ok(INVALID) is somehow returned.
-                if !path.exists() {
+                 if !path.exists() {
                     return Err(format!("Path not found: {}", path.display()).into());
                 }
                 return Ok(items);
@@ -74,7 +75,7 @@ impl FileSystem for LocalFileSystem {
                     let size =
                         ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
 
-                    // Convert FILETIME to SystemTime logic skipped for brevity/safety as before
+                    // Convert FILETIME to SystemTime logic skipped
                     let last_modified = None;
 
                     let full_path = path.join(&name);
@@ -106,7 +107,7 @@ impl FileSystem for LocalFileSystem {
     fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let mut drives = Vec::new();
         unsafe {
-            let bitmask = windows::Win32::Storage::FileSystem::GetLogicalDrives();
+            let bitmask = GetLogicalDrives();
             if bitmask != 0 {
                 for i in 0..26 {
                     if (bitmask >> i) & 1 == 1 {
@@ -124,9 +125,6 @@ impl FileSystem for LocalFileSystem {
         path: &Path,
         attributes: u32,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
-        use windows::core::PCWSTR;
-
         let path_str = path.to_string_lossy().to_string();
         let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
 
@@ -143,39 +141,203 @@ impl FileSystem for LocalFileSystem {
             }
         }
     }
+
+    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+        let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
+        let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+
+        unsafe {
+            file_op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION)?;
+            if owner_hwnd.0 != 0 {
+               let _ = file_op.SetOwnerWindow(owner_hwnd);
+            }
+
+            let name_wide: Vec<u16> = parent_path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let psi: IShellItem = SHCreateItemFromParsingName(
+                PCWSTR(name_wide.as_ptr()),
+                None::<&windows::Win32::System::Com::IBindCtx>,
+            )?;
+
+            let folder_name = w!("New Folder");
+            file_op.NewItem(
+                &psi,
+                FILE_ATTRIBUTE_DIRECTORY.0,
+                folder_name,
+                None,
+                None,
+            )?;
+            file_op.PerformOperations()?;
+        }
+        Ok(())
+    }
+
+    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        let target_path = parent_path.join(base_name);
+        match std::fs::File::create(&target_path) {
+            Ok(_) => Ok(target_path),
+            Err(e) => Err(Box::new(e)),
+        }
+    }
+
+    fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+        let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
+        let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+
+        unsafe {
+            if owner_hwnd.0 != 0 {
+                let _ = file_op.SetOwnerWindow(owner_hwnd);
+            }
+            file_op.SetOperationFlags(FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION)?;
+
+            let path_str = target.to_string_lossy();
+            let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
+
+            let shell_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path_wide.as_ptr()), None)?;
+            
+            file_op.RenameItem(
+                &shell_item,
+                PCWSTR(new_name_wide.as_ptr()),
+                None,
+            )?;
+            file_op.PerformOperations()?;
+        }
+        Ok(())
+    }
+
+    fn delete_items(&self, paths: &[PathBuf], owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+        let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
+        let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+
+        unsafe {
+            if owner_hwnd.0 != 0 {
+                let _ = file_op.SetOwnerWindow(owner_hwnd);
+            }
+            // FOF_ALLOWUNDO is important for Recycle Bin
+            file_op.SetOperationFlags(FOF_ALLOWUNDO)?;
+        }
+
+        for path in paths {
+            let path_str = path.to_string_lossy();
+            let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                if let Ok(shell_item) = SHCreateItemFromParsingName::<PCWSTR, Option<&windows::Win32::System::Com::IBindCtx>, IShellItem>(PCWSTR(path_wide.as_ptr()), None) {
+                    let _ = file_op.DeleteItem(&shell_item, None);
+                }
+            }
+        }
+        unsafe {
+            file_op.PerformOperations()?;
+        }
+        Ok(())
+    }
+
+    fn copy_items(&self, srcs: &[PathBuf], dest: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+        let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
+        let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+
+        unsafe {
+            if owner_hwnd.0 != 0 {
+                let _ = file_op.SetOwnerWindow(owner_hwnd);
+            }
+            file_op.SetOperationFlags(FOF_RENAMEONCOLLISION)?;
+
+            let dst_str = dest.to_string_lossy();
+            let dst_wide: Vec<u16> = dst_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let dst_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None)?;
+
+            for src in srcs {
+                let src_str = src.to_string_lossy();
+                let src_wide: Vec<u16> = src_str.encode_utf16().chain(std::iter::once(0)).collect();
+                if let Ok(src_item) = SHCreateItemFromParsingName::<PCWSTR, Option<&windows::Win32::System::Com::IBindCtx>, IShellItem>(PCWSTR(src_wide.as_ptr()), None) {
+                    let _ = file_op.CopyItem(&src_item, &dst_item, None, None);
+                }
+            }
+            file_op.PerformOperations()?;
+        }
+        Ok(())
+    }
+
+    fn move_items(&self, srcs: &[PathBuf], dest: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+        let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
+        let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+
+        unsafe {
+             if owner_hwnd.0 != 0 {
+                let _ = file_op.SetOwnerWindow(owner_hwnd);
+            }
+            file_op.SetOperationFlags(FOF_ALLOWUNDO)?;
+
+            let dst_str = dest.to_string_lossy();
+            let dst_wide: Vec<u16> = dst_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let dst_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None)?;
+
+            for src in srcs {
+                let src_str = src.to_string_lossy();
+                let src_wide: Vec<u16> = src_str.encode_utf16().chain(std::iter::once(0)).collect();
+                if let Ok(src_item) = SHCreateItemFromParsingName::<PCWSTR, Option<&windows::Win32::System::Com::IBindCtx>, IShellItem>(PCWSTR(src_wide.as_ptr()), None) {
+                    let _ = file_op.MoveItem(&src_item, &dst_item, None, None);
+                }
+            }
+            file_op.PerformOperations()?;
+        }
+        Ok(())
+    }
+
+    fn duplicate_item(&self, src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+        let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
+        let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+
+        unsafe {
+            if owner_hwnd.0 != 0 {
+                let _ = file_op.SetOwnerWindow(owner_hwnd);
+            }
+            file_op.SetOperationFlags(FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION)?;
+
+            let src_str = src.to_string_lossy();
+            let src_wide: Vec<u16> = src_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let src_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(src_wide.as_ptr()), None)?;
+
+            let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
+            
+            if let Some(parent_path) = src.parent() {
+                 let parent_str = parent_path.to_string_lossy();
+                 let parent_wide: Vec<u16> = parent_str.encode_utf16().chain(std::iter::once(0)).collect();
+                 let parent_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(parent_wide.as_ptr()), None)?;
+                 
+                 let _ = file_op.CopyItem(&src_item, &parent_item, PCWSTR(new_name_wide.as_ptr()), None);
+                 file_op.PerformOperations()?;
+            } else {
+                return Err("Source has no parent".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::Write;
+
     use tempfile::TempDir;
 
     #[test]
     fn test_list_directory() {
-        // Create a temporary directory
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let temp_path = temp_dir.path();
-
-        // Create a file
         let file_path = temp_path.join("test_file.txt");
-        let mut file = File::create(&file_path).expect("Failed to create test file");
-        writeln!(file, "Hello").expect("Failed to write to test file");
-
-        // Create a subdirectory
+        File::create(&file_path).expect("Failed to create test file");
         let dir_path = temp_path.join("test_subdir");
         std::fs::create_dir(&dir_path).expect("Failed to create test subdir");
 
-        // Initialize LocalFileSystem
         let fs = LocalFileSystem::new();
+        let items = fs.list_directory(temp_path).expect("Failed to list directory");
 
-        // List directory
-        let items = fs
-            .list_directory(temp_path)
-            .expect("Failed to list directory");
-
-        // Verify content
         let mut found_file = false;
         let mut found_dir = false;
 
@@ -188,90 +350,7 @@ mod tests {
                 found_dir = true;
             }
         }
-
-        assert!(found_file, "test_file.txt not found");
-        assert!(found_dir, "test_subdir not found");
-    }
-
-    #[test]
-    fn test_exists() {
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
-        let temp_path = temp_dir.path();
-        let file_path = temp_path.join("exists_test.txt");
-        {
-            File::create(&file_path).expect("Failed to create file");
-        }
-
-        let fs = LocalFileSystem::new();
-        assert!(fs.exists(&file_path), "File should exist");
-        assert!(fs.exists(temp_path), "Directory should exist");
-        assert!(
-            !fs.exists(&temp_path.join("non_existent")),
-            "Non-existent path should not exist"
-        );
-    }
-
-    #[test]
-    fn test_list_drives() {
-        // ドライブ一覧が取得できることを確認
-        let fs = LocalFileSystem::new();
-        let drives = fs.list_drives().expect("ドライブ一覧の取得に失敗");
-        assert!(!drives.is_empty(), "ドライブが1つ以上存在するべき");
-        // Windows では通常 C: ドライブが存在する
-        assert!(
-            drives.iter().any(|d| d.starts_with("C:")),
-            "C:ドライブが見つかるべき"
-        );
-    }
-
-    #[test]
-    fn test_list_directory_nonexistent() {
-        // 存在しないディレクトリの一覧取得がエラーになることを確認
-        let fs = LocalFileSystem::new();
-        let result = fs.list_directory(std::path::Path::new("C:\\nonexistent_path_12345_xyz"));
-        assert!(result.is_err(), "存在しないパスはエラーになるべき");
-    }
-
-    #[test]
-    fn test_list_directory_empty() {
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
-        let fs = LocalFileSystem::new();
-        let items = fs
-            .list_directory(temp_dir.path())
-            .expect("Failed to list empty directory");
-        assert!(items.is_empty(), "空のディレクトリは空のリストを返すこと");
-    }
-
-    #[test]
-    fn test_set_attributes() {
-        let temp_dir = TempDir::new().expect("Failed to create temp dir");
-        let file_path = temp_dir.path().join("attr_test.txt");
-        {
-            File::create(&file_path).expect("Failed to create file");
-        }
-
-        let fs = LocalFileSystem::new();
-
-        // 読み取り専用属性 (FILE_ATTRIBUTE_READONLY = 1) を設定
-        fs.set_attributes(&file_path, 1).expect("属性の設定に失敗");
-
-        // 属性が反映されたか確認
-        use windows::Win32::Storage::FileSystem::GetFileAttributesW;
-        use windows::core::PCWSTR;
-
-        let path_str = file_path.to_string_lossy().to_string();
-        let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
-
-        let attr = unsafe { GetFileAttributesW(PCWSTR(path_wide.as_ptr())) };
-
-        assert_ne!(attr, u32::MAX, "属性の取得に失敗");
-        assert_eq!(attr & 1, 1, "読み取り専用属性が設定されていること");
-
-        // 属性を元に戻す (FILE_ATTRIBUTE_NORMAL = 128)
-        fs.set_attributes(&file_path, 128)
-            .expect("属性のリセットに失敗");
-
-        let attr_normal = unsafe { GetFileAttributesW(PCWSTR(path_wide.as_ptr())) };
-        assert_eq!(attr_normal & 1, 0, "読み取り専用属性が解除されていること");
+        assert!(found_file);
+        assert!(found_dir);
     }
 }

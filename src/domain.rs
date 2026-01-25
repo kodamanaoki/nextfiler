@@ -1,88 +1,14 @@
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+
 
 pub mod config;
 
-#[derive(Debug, Clone, PartialEq, Eq, Copy)]
-pub enum FileType {
-    Directory,
-    File,
-    #[allow(dead_code)]
-    Symlink,
-    #[allow(dead_code)]
-    Unknown,
-}
-
-impl FileType {
-    pub fn is_dir(&self) -> bool {
-        matches!(self, FileType::Directory)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct FileItem {
-    pub name: String,
-    pub path: PathBuf,
-    pub file_type: FileType,
-    pub size: u64,
-    #[allow(dead_code)]
-    pub last_modified: Option<SystemTime>,
-    pub attributes: u32,
-}
-
-impl FileItem {
-    pub fn new(
-        name: String,
-        path: PathBuf,
-        file_type: FileType,
-        size: u64,
-        last_modified: Option<SystemTime>,
-        attributes: u32,
-    ) -> Self {
-        Self {
-            name,
-            path,
-            file_type,
-            size,
-            last_modified,
-            attributes,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn is_dir(&self) -> bool {
-        self.file_type == FileType::Directory
-    }
-}
-
-/// Abstract interactions with the file system
-pub trait FileSystem: Send + Sync {
-    /// List items in the directory
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>>;
-
-    /// Check if path exists
-    fn exists(&self, path: &Path) -> bool;
-
-    /// Get parent directory
-    fn parent(&self, path: &Path) -> Option<PathBuf> {
-        path.parent().map(|p| p.to_path_buf())
-    }
-
-    /// List available drives
-    fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>>;
-
-    /// Set file attributes
-    #[allow(dead_code)]
-    fn set_attributes(
-        &self,
-        path: &Path,
-        attributes: u32,
-    ) -> Result<(), Box<dyn std::error::Error>>;
-}
+pub mod file_system;
+pub use file_system::*;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn test_file_item_creation() {
@@ -126,6 +52,34 @@ mod tests {
             _path: &Path,
             _attributes: u32,
         ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+
+        fn create_dir(&self, _parent_path: &Path, _owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+
+        fn create_file(&self, _parent_path: &Path, _base_name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+            Ok(PathBuf::from("dummy"))
+        }
+
+        fn rename(&self, _target: &Path, _new_name: &str, _owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+
+        fn delete_items(&self, _paths: &[PathBuf], _owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+
+        fn copy_items(&self, _srcs: &[PathBuf], _dest: &Path, _owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+
+        fn move_items(&self, _srcs: &[PathBuf], _dest: &Path, _owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+
+        fn duplicate_item(&self, _src: &Path, _new_name: &str, _owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
     }

@@ -2,7 +2,7 @@ use crate::application::file_service::{FileService, WM_APP_FILE_OP_COMPLETE};
 use crate::application::history_manager::HistoryManager;
 use crate::domain::config::{AppConfig, WindowConfig};
 use crate::infrastructure::config_repository::ConfigRepository;
-use crate::infrastructure::local_filesystem::LocalFileSystem;
+use crate::domain::FileSystem;
 use crate::presentation::command_handler::CommandHandler;
 use crate::presentation::components::menu;
 use crate::presentation::keyboard_handler::{KEY_R, KeyboardHandler};
@@ -48,7 +48,7 @@ impl MainWindow {
         title: &str,
         config: AppConfig,
         config_repository: ConfigRepository,
-        fs: Arc<LocalFileSystem>,
+        fs: Arc<dyn FileSystem>,
         history_manager: Arc<HistoryManager>,
     ) -> Result<Self, windows::core::Error> {
         unsafe {
@@ -218,7 +218,7 @@ impl MainWindow {
             crate::presentation::components::address_bar::AddressBar::new(window, ID_ADDRESSBAR);
         let toolbar = Toolbar::new(window, ID_DRIVEBAR);
         let status_bar = StatusBar::new(window, ID_STATUSBAR);
-        let file_service = FileService::new(window);
+        let file_service = FileService::new(window, state.file_system.clone());
 
         if let Ok(lv) = listview {
             lv.set_columns();

@@ -2,7 +2,7 @@ use crate::application::file_service::FileService;
 use crate::application::history_manager::HistoryManager;
 use crate::domain::config::AppConfig;
 use crate::infrastructure::config_repository::ConfigRepository;
-use crate::infrastructure::local_filesystem::LocalFileSystem;
+use crate::domain::FileSystem;
 use crate::presentation::components::address_bar::AddressBar;
 use crate::presentation::components::listview::ListView;
 use crate::presentation::components::pane::Pane;
@@ -30,7 +30,7 @@ pub struct WindowState {
     pub file_service: Option<FileService>,
     pub history_manager: Arc<HistoryManager>,
     pub config_repository: Option<ConfigRepository>,
-    pub file_system: Arc<LocalFileSystem>,
+    pub file_system: Arc<dyn FileSystem>,
 
     // インクリメンタルサーチ用
     pub is_searching: bool,
@@ -42,7 +42,7 @@ pub struct WindowState {
 impl WindowState {
     pub fn new(
         config: &AppConfig,
-        fs: Arc<LocalFileSystem>,
+        fs: Arc<dyn FileSystem>,
         history_manager: Arc<HistoryManager>,
     ) -> Self {
         // Start at C:\ by default for now

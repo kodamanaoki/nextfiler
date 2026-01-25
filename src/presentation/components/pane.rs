@@ -1,5 +1,5 @@
 use crate::application::navigator::Navigator;
-use crate::infrastructure::local_filesystem::LocalFileSystem;
+use crate::domain::FileSystem;
 use crate::presentation::components::listview::ListView;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +12,7 @@ pub struct Pane {
 }
 
 impl Pane {
-    pub fn new(start_path: PathBuf, fs: Arc<LocalFileSystem>) -> Self {
+    pub fn new(start_path: PathBuf, fs: Arc<dyn FileSystem>) -> Self {
         let navigator = Navigator::new(fs, start_path);
         Self {
             navigator,
