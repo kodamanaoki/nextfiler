@@ -349,10 +349,8 @@ impl WindowState {
                             self.history_manager.clone(),
                         );
                     if let Some(new_name) = dialog.show("Duplicate", &current_name) {
-                        if new_name != current_name {
-                            if let Some(fs) = &self.file_service {
-                                fs.request_duplicate_item(item.path.clone(), new_name);
-                            }
+                        if let Some(fs) = &self.file_service {
+                            fs.request_duplicate_item(item.path.clone(), new_name);
                         }
                     }
                 }
