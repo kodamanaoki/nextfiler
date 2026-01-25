@@ -4,9 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
-};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub enum FileOperationRequest {
@@ -96,7 +94,11 @@ impl FileService {
             .send(FileOperationRequest::DuplicateItem(source, new_name));
     }
 
-    fn worker_loop(receiver: Receiver<FileOperationRequest>, hwnd_val: isize, fs: Arc<dyn FileSystem>) {
+    fn worker_loop(
+        receiver: Receiver<FileOperationRequest>,
+        hwnd_val: isize,
+        fs: Arc<dyn FileSystem>,
+    ) {
         unsafe {
             // Must initialize COM for STA (Single Threaded Apartment) for Shell API (used by LocalFileSystem)
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -115,7 +117,7 @@ impl FileService {
                     let mut base_name = "New File".to_string();
                     let mut counter = 2;
                     let mut target_path = parent_path.join(&base_name);
-                    
+
                     while fs.exists(&target_path) {
                         base_name = format!("New File ({})", counter);
                         target_path = parent_path.join(&base_name);
@@ -129,37 +131,37 @@ impl FileService {
                 }
                 FileOperationRequest::Rename(target, new_name) => {
                     if let Err(e) = fs.rename(&target, &new_name, Some(hwnd_val)) {
-                         log::error!("Rename failed: {:?}", e);
+                        log::error!("Rename failed: {:?}", e);
                     }
                     4 // Rename
                 }
                 FileOperationRequest::ChangeAttributes(target, attributes) => {
                     if let Err(e) = fs.set_attributes(&target, attributes) {
-                         log::error!("ChangeAttributes failed: {:?}", e);
+                        log::error!("ChangeAttributes failed: {:?}", e);
                     }
                     5 // Attributes
                 }
                 FileOperationRequest::DeleteItems(paths) => {
                     if let Err(e) = fs.delete_items(&paths, Some(hwnd_val)) {
-                         log::error!("DeleteItems failed: {:?}", e);
+                        log::error!("DeleteItems failed: {:?}", e);
                     }
                     6 // Batch Delete
                 }
                 FileOperationRequest::CopyItems(srcs, dst) => {
                     if let Err(e) = fs.copy_items(&srcs, &dst, Some(hwnd_val)) {
-                         log::error!("CopyItems failed: {:?}", e);
+                        log::error!("CopyItems failed: {:?}", e);
                     }
                     7 // Batch Copy
                 }
                 FileOperationRequest::MoveItems(srcs, dst) => {
                     if let Err(e) = fs.move_items(&srcs, &dst, Some(hwnd_val)) {
-                         log::error!("MoveItems failed: {:?}", e);
+                        log::error!("MoveItems failed: {:?}", e);
                     }
                     8 // Batch Move
                 }
                 FileOperationRequest::DuplicateItem(source, new_name) => {
                     if let Err(e) = fs.duplicate_item(&source, &new_name, Some(hwnd_val)) {
-                         log::error!("DuplicateItem failed: {:?}", e);
+                        log::error!("DuplicateItem failed: {:?}", e);
                     }
                     9 // Duplicate
                 }

@@ -1,6 +1,5 @@
 use crate::domain::file_system::{FileItem, FileSystem, FileType};
 use std::path::{Path, PathBuf};
-use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::{HWND, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES, FindClose, FindFirstFileW, FindNextFileW,
@@ -8,9 +7,10 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, FOF_ALLOWUNDO,
-    FOF_NOCONFIRMATION, FOF_RENAMEONCOLLISION,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_RENAMEONCOLLISION, FileOperation, IFileOperation,
+    IShellItem, SHCreateItemFromParsingName,
 };
+use windows::core::{PCWSTR, w};
 
 pub struct LocalFileSystem;
 
@@ -48,7 +48,7 @@ impl FileSystem for LocalFileSystem {
             };
 
             if handle == INVALID_HANDLE_VALUE {
-                 if !path.exists() {
+                if !path.exists() {
                     return Err(format!("Path not found: {}", path.display()).into());
                 }
                 return Ok(items);
@@ -142,7 +142,11 @@ impl FileSystem for LocalFileSystem {
         }
     }
 
-    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
         let file_op: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
@@ -150,7 +154,7 @@ impl FileSystem for LocalFileSystem {
         unsafe {
             file_op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION)?;
             if owner_hwnd.0 != 0 {
-               let _ = file_op.SetOwnerWindow(owner_hwnd);
+                let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
 
             let name_wide: Vec<u16> = parent_path
@@ -164,19 +168,17 @@ impl FileSystem for LocalFileSystem {
             )?;
 
             let folder_name = w!("New Folder");
-            file_op.NewItem(
-                &psi,
-                FILE_ATTRIBUTE_DIRECTORY.0,
-                folder_name,
-                None,
-                None,
-            )?;
+            file_op.NewItem(&psi, FILE_ATTRIBUTE_DIRECTORY.0, folder_name, None, None)?;
             file_op.PerformOperations()?;
         }
         Ok(())
     }
 
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let target_path = parent_path.join(base_name);
         match std::fs::File::create(&target_path) {
             Ok(_) => Ok(target_path),
@@ -184,7 +186,12 @@ impl FileSystem for LocalFileSystem {
         }
     }
 
-    fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+    fn rename(
+        &self,
+        target: &Path,
+        new_name: &str,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
         let file_op: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
@@ -197,22 +204,23 @@ impl FileSystem for LocalFileSystem {
 
             let path_str = target.to_string_lossy();
             let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
-            let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
+            let new_name_wide: Vec<u16> =
+                new_name.encode_utf16().chain(std::iter::once(0)).collect();
 
             let shell_item: IShellItem =
                 SHCreateItemFromParsingName(PCWSTR(path_wide.as_ptr()), None)?;
-            
-            file_op.RenameItem(
-                &shell_item,
-                PCWSTR(new_name_wide.as_ptr()),
-                None,
-            )?;
+
+            file_op.RenameItem(&shell_item, PCWSTR(new_name_wide.as_ptr()), None)?;
             file_op.PerformOperations()?;
         }
         Ok(())
     }
 
-    fn delete_items(&self, paths: &[PathBuf], owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
         let file_op: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
@@ -344,7 +352,7 @@ impl FileSystem for LocalFileSystem {
 
             let new_name_wide: Vec<u16> =
                 new_name.encode_utf16().chain(std::iter::once(0)).collect();
-            
+
             if let Some(parent_path) = src.parent() {
                 let parent_str = parent_path.to_string_lossy();
                 let parent_wide: Vec<u16> = parent_str

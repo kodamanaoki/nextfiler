@@ -79,24 +79,56 @@ pub trait FileSystem: Send + Sync {
     // ========== Write Operations ==========
 
     /// Create a new directory
-    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>>;
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 
     /// Create a new file
     /// Returns the path of the created file
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, Box<dyn std::error::Error>>;
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>>;
 
     /// Rename an item
-    fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>>;
+    fn rename(
+        &self,
+        target: &Path,
+        new_name: &str,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 
     /// batch delete
-    fn delete_items(&self, paths: &[PathBuf], owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>>;
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 
     /// batch copy
-    fn copy_items(&self, srcs: &[PathBuf], dest: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>>;
+    fn copy_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 
     /// batch move
-    fn move_items(&self, srcs: &[PathBuf], dest: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>>;
+    fn move_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 
     /// duplicate item
-    fn duplicate_item(&self, src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>>;
+    fn duplicate_item(
+        &self,
+        src: &Path,
+        new_name: &str,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 }

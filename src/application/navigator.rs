@@ -108,31 +108,63 @@ mod tests {
             Ok(())
         }
 
-        fn create_dir(&self, _parent_path: &Path, _owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+        fn create_dir(
+            &self,
+            _parent_path: &Path,
+            _owner: Option<isize>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
 
-        fn create_file(&self, _parent_path: &Path, _base_name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        fn create_file(
+            &self,
+            _parent_path: &Path,
+            _base_name: &str,
+        ) -> Result<PathBuf, Box<dyn std::error::Error>> {
             Ok(PathBuf::from("dummy"))
         }
 
-        fn rename(&self, _target: &Path, _new_name: &str, _owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+        fn rename(
+            &self,
+            _target: &Path,
+            _new_name: &str,
+            _owner: Option<isize>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
 
-        fn delete_items(&self, _paths: &[PathBuf], _owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+        fn delete_items(
+            &self,
+            _paths: &[PathBuf],
+            _owner: Option<isize>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
 
-        fn copy_items(&self, _srcs: &[PathBuf], _dest: &Path, _owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+        fn copy_items(
+            &self,
+            _srcs: &[PathBuf],
+            _dest: &Path,
+            _owner: Option<isize>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
 
-        fn move_items(&self, _srcs: &[PathBuf], _dest: &Path, _owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+        fn move_items(
+            &self,
+            _srcs: &[PathBuf],
+            _dest: &Path,
+            _owner: Option<isize>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
 
-        fn duplicate_item(&self, _src: &Path, _new_name: &str, _owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+        fn duplicate_item(
+            &self,
+            _src: &Path,
+            _new_name: &str,
+            _owner: Option<isize>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
     }
