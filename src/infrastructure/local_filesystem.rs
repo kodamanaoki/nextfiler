@@ -4,7 +4,7 @@ use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::{HWND, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES, FindClose, FindFirstFileW, FindNextFileW,
-     GetLogicalDrives, SetFileAttributesW, WIN32_FIND_DATAW,
+    GetLogicalDrives, SetFileAttributesW, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
