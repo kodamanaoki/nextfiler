@@ -63,8 +63,32 @@ impl KeyboardHandler {
                     Self::perform_search_and_jump(state, true);
                 } else {
                     // 新規検索リセット
+                    // 現在選択中のアイテムが同じ文字で始まっているか確認
+                    let mut start_from_current = false;
+                    let mut current_focused_index = None;
+                    
+                    {
+                        let active_pane = &state.panes[state.active_pane_index];
+                        if let Some(lv) = &active_pane.list_view {
+                            if let Some(idx) = lv.get_focused_item_index() {
+                                if let Some(item) = active_pane.current_items.get(idx as usize) {
+                                    if item.name.to_lowercase().starts_with(c_lower) {
+                                        start_from_current = true;
+                                        current_focused_index = Some(idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     state.start_search(c);
-                    Self::perform_search_and_jump(state, false);
+                    
+                    if start_from_current {
+                        state.search_last_match_index = current_focused_index;
+                        Self::perform_search_and_jump(state, true); 
+                    } else {
+                        Self::perform_search_and_jump(state, false);
+                    }
                 }
                 return LRESULT(0);
             }
