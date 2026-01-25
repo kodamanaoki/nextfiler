@@ -3,7 +3,7 @@ use crate::presentation::components::menu;
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::windows::window_state::WindowState;
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, HMODULE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows::Win32::UI::WindowsAndMessaging::{

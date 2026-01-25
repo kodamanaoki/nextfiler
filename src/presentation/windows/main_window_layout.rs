@@ -1,7 +1,8 @@
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, LoadCursorW, ReleaseCapture, SetCapture, SetCursor, IDC_SIZEWE,
+    GetClientRect, LoadCursorW, SetCursor, IDC_SIZEWE,
 };
 
 pub struct MainWindowLayout;
