@@ -305,6 +305,39 @@ impl WindowState {
         }
     }
 
+    pub fn handle_show_file_properties(&self, active_idx: usize, window: HWND) {
+        if let Some(lv) = &self.panes[active_idx].list_view {
+            if let Some(index) = lv.get_focused_item_index() {
+                if let Some(item) = self.panes[active_idx].current_items.get(index as usize) {
+                    use windows::Win32::UI::Shell::{
+                        SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW,
+                    };
+                    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+                    use windows::core::PCWSTR;
+
+                    let path_hstring =
+                        windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
+
+                    let mut info = SHELLEXECUTEINFOW {
+                        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                        fMask: SEE_MASK_INVOKEIDLIST,
+                        hwnd: window,
+                        lpVerb: windows::core::w!("properties"),
+                        lpFile: PCWSTR(path_hstring.as_ptr()),
+                        nShow: SW_SHOW.0,
+                        ..Default::default()
+                    };
+
+                    unsafe {
+                        if let Err(e) = ShellExecuteExW(&mut info) {
+                            log::error!("ShellExecuteExW failed: {:?}", e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn handle_create_file(&self, active_idx: usize) {
         log::info!("handle_create_file called for pane {}", active_idx);
         if let Some(fs) = &self.file_service {

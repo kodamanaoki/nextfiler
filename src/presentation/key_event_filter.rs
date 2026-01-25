@@ -3,7 +3,8 @@
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
 use crate::presentation::keyboard_handler::{
-    KEY_1, KEY_2, KEY_A, KEY_BACKSLASH, KEY_C, KEY_D, KEY_E, KEY_K, KEY_L, KEY_M, KEY_N, KEY_R,
+    KEY_1, KEY_2, KEY_A, KEY_BACKSLASH, KEY_C, KEY_D, KEY_E, KEY_I, KEY_K, KEY_L, KEY_M, KEY_N,
+    KEY_R,
 };
 use crate::presentation::windows::window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
@@ -157,6 +158,7 @@ impl KeyEventFilter {
             || vkey == KEY_M
             || vkey == KEY_N // Added KEY_N
             || vkey == KEY_E
+            || vkey == KEY_I
             || vkey == VK_DELETE.0
             || vkey == KEY_D
             || vkey == KEY_L
