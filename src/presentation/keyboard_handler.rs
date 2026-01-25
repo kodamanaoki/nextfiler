@@ -59,8 +59,21 @@ impl KeyboardHandler {
 
             // 検索モード開始: Ctrl+A-Z
             if ctrl_pressed {
-                state.start_search(c);
-                Self::perform_search_and_jump(state, false);
+                let c_lower = c.to_ascii_lowercase();
+                // 既に検索モードで、かつクエリが1文字で、かつその文字が同じ場合
+                if state.is_searching
+                    && state.search_query.len() == 1
+                    && state.search_query.starts_with(c_lower)
+                {
+                    // タイムアウト延長
+                    state.search_last_input = std::time::Instant::now();
+                    // 同じ文字の次の候補を検索
+                    Self::perform_search_and_jump(state, true);
+                } else {
+                    // 新規検索リセット
+                    state.start_search(c);
+                    Self::perform_search_and_jump(state, false);
+                }
                 return LRESULT(0);
             }
         }
