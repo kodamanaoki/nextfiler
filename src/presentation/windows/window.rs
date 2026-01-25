@@ -7,8 +7,8 @@ use crate::presentation::command_handler::CommandHandler;
 use crate::presentation::components::menu;
 use crate::presentation::keyboard_handler::{KEY_R, KeyboardHandler};
 use std::sync::Arc;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
-use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -724,17 +724,8 @@ impl MainWindow {
 
                             (*state_ptr).splitter_pos = new_pos;
 
-                            // Trigger resize
-                            windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                                window,
-                                windows::Win32::UI::WindowsAndMessaging::WM_SIZE,
-                                WPARAM(0),
-                                LPARAM(
-                                    (((rect.bottom - rect.top) as isize) << 16)
-                                        | (rect.right - rect.left) as isize,
-                                ),
-                            );
-                            InvalidateRect(window, None, TRUE);
+                            // Update layout directly to avoid flicker
+                            Self::handle_wm_size(&mut *state_ptr, window);
                         }
                     }
                 }

@@ -39,9 +39,7 @@ impl KeyboardHandler {
         // Ctrlキーが押されているかチェック
         let ctrl_pressed = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
 
-        if (0x41..=0x5A).contains(&vkey) {
 
-        }
 
 // タイムアウトチェック (移動しました)
 
