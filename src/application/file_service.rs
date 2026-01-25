@@ -201,46 +201,23 @@ impl FileService {
         }
     }
 
-    unsafe fn perform_create_file(parent_path: &Path, owner: HWND) {
-        let file_op: Result<IFileOperation, _> =
-            unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) };
+    unsafe fn perform_create_file(parent_path: &Path, _owner: HWND) {
+        // "New File" という名前で作成、既存なら "New File (2)" のようにする
+        let mut file_name = "New File".to_string();
+        let mut target_path = parent_path.join(&file_name);
+        let mut counter = 2;
 
-        if let Ok(file_op) = file_op {
-            unsafe {
-                file_op
-                    .SetOperationFlags(
-                        windows::Win32::UI::Shell::FOF_ALLOWUNDO
-                            | windows::Win32::UI::Shell::FOF_NOCONFIRMATION,
-                    )
-                    .ok();
-                let _ = file_op.SetOwnerWindow(owner);
-            }
+        while target_path.exists() {
+            file_name = format!("New File ({})", counter);
+            target_path = parent_path.join(&file_name);
+            counter += 1;
+        }
 
-            let name_wide: Vec<u16> = parent_path
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let psi_res: Result<windows::Win32::UI::Shell::IShellItem, _> = unsafe {
-                SHCreateItemFromParsingName(
-                    windows::core::PCWSTR(name_wide.as_ptr()),
-                    None::<&windows::Win32::System::Com::IBindCtx>,
-                )
-            };
-
-            if let Ok(psi) = psi_res {
-                let file_name = w!("New File");
-                unsafe {
-                    let _ = file_op.NewItem(
-                        &psi,
-                        windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_NORMAL.0,
-                        file_name,
-                        None,
-                        None,
-                    );
-                    let _ = file_op.PerformOperations();
-                }
-            }
+        // ファイル作成
+        if let Err(e) = std::fs::File::create(&target_path) {
+            log::error!("Failed to create file: {:?}", e);
+        } else {
+            log::info!("Created file: {:?}", target_path);
         }
     }
 
