@@ -22,6 +22,7 @@ pub const KEY_M: u16 = 0x4D;
 pub const KEY_N: u16 = 0x4E;
 pub const KEY_E: u16 = 0x45;
 pub const KEY_I: u16 = 0x49;
+pub const KEY_B: u16 = 0x42;
 pub const KEY_R: u16 = 0x52;
 pub const KEY_A: u16 = 0x41;
 pub const KEY_1: u16 = 0x31;
@@ -115,6 +116,7 @@ impl KeyboardHandler {
                     | KEY_2
                     | KEY_E
                     | KEY_I
+                    | KEY_B
             );
             if is_command_key {
                 // 検索モード中なら終了
@@ -210,6 +212,8 @@ impl KeyboardHandler {
             state.handle_edit_file(state.active_pane_index, window);
         } else if vkey == KEY_I {
             state.handle_show_file_properties(state.active_pane_index, window);
+        } else if vkey == KEY_B {
+            state.handle_duplicate_file(state.active_pane_index, window);
         } else if vkey == VK_DELETE.0 || vkey == KEY_D {
             state.handle_batch_delete(state.active_pane_index);
         } else if vkey == KEY_C {

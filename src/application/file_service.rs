@@ -20,6 +20,7 @@ pub enum FileOperationRequest {
     DeleteItems(Vec<PathBuf>),
     CopyItems(Vec<PathBuf>, PathBuf), // Sources, DestFolder
     MoveItems(Vec<PathBuf>, PathBuf), // Sources, DestFolder
+    DuplicateItem(PathBuf, String),   // Source, NewName
 }
 
 pub struct FileService {
@@ -95,6 +96,12 @@ impl FileService {
         }
     }
 
+    pub fn request_duplicate_item(&self, source: PathBuf, new_name: String) {
+        let _ = self
+            .sender
+            .send(FileOperationRequest::DuplicateItem(source, new_name));
+    }
+
     fn worker_loop(receiver: Receiver<FileOperationRequest>, hwnd_val: isize) {
         unsafe {
             // Must initialize COM for STA (Single Threaded Apartment) for Shell API
@@ -144,6 +151,12 @@ impl FileService {
                         Self::perform_batch_move(&srcs, &dst, HWND(hwnd_val));
                     }
                     8 // Batch Move
+                }
+                FileOperationRequest::DuplicateItem(source, new_name) => {
+                    unsafe {
+                        Self::perform_duplicate_item(&source, &new_name, HWND(hwnd_val));
+                    }
+                    9 // Duplicate
                 }
             };
 
@@ -385,6 +398,57 @@ impl FileService {
                 }
                 unsafe {
                     let _ = file_op.PerformOperations();
+                }
+            }
+        }
+    }
+
+    unsafe fn perform_duplicate_item(source: &Path, new_name: &str, owner: HWND) {
+        let file_op: Result<IFileOperation, _> =
+            unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) };
+
+        if let Ok(file_op) = file_op {
+            unsafe {
+                let _ = file_op.SetOwnerWindow(owner);
+                file_op
+                    .SetOperationFlags(
+                        windows::Win32::UI::Shell::FOF_ALLOWUNDO
+                            | windows::Win32::UI::Shell::FOF_RENAMEONCOLLISION,
+                    )
+                    .ok();
+            }
+
+            let src_str = source.to_string_lossy();
+            let src_wide: Vec<u16> = src_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let src_item_result: windows::core::Result<IShellItem> = unsafe {
+                SHCreateItemFromParsingName(windows::core::PCWSTR(src_wide.as_ptr()), None)
+            };
+
+            let new_name_wide: Vec<u16> =
+                new_name.encode_utf16().chain(std::iter::once(0)).collect();
+            let dst_dir = source.parent();
+
+            if let (Ok(src_item), Some(parent_path)) = (src_item_result, dst_dir) {
+                let parent_str = parent_path.to_string_lossy();
+                let parent_wide: Vec<u16> = parent_str
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let parent_item_result: windows::core::Result<IShellItem> = unsafe {
+                    SHCreateItemFromParsingName(windows::core::PCWSTR(parent_wide.as_ptr()), None)
+                };
+
+                if let Ok(parent_item) = parent_item_result {
+                    unsafe {
+                        // CopyItem(psiItem, psiDestinationFolder, pszCopyName, pfopsItem)
+                        let _ = file_op.CopyItem(
+                            &src_item,
+                            &parent_item,
+                            windows::core::PCWSTR(new_name_wide.as_ptr()),
+                            None,
+                        );
+                        let _ = file_op.PerformOperations();
+                    }
                 }
             }
         }

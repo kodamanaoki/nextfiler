@@ -338,6 +338,28 @@ impl WindowState {
         }
     }
 
+    pub fn handle_duplicate_file(&self, active_idx: usize, window: HWND) {
+        if let Some(lv) = &self.panes[active_idx].list_view {
+            if let Some(index) = lv.get_focused_item_index() {
+                if let Some(item) = self.panes[active_idx].current_items.get(index as usize) {
+                    let current_name = item.name.clone();
+                    let dialog =
+                        crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+                            window,
+                            self.history_manager.clone(),
+                        );
+                    if let Some(new_name) = dialog.show("Duplicate", &current_name) {
+                        if new_name != current_name {
+                            if let Some(fs) = &self.file_service {
+                                fs.request_duplicate_item(item.path.clone(), new_name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn handle_create_file(&self, active_idx: usize) {
         log::info!("handle_create_file called for pane {}", active_idx);
         if let Some(fs) = &self.file_service {
