@@ -261,9 +261,9 @@ mod tests {
 
         let path_str = file_path.to_string_lossy().to_string();
         let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
-        
+
         let attr = unsafe { GetFileAttributesW(PCWSTR(path_wide.as_ptr())) };
-        
+
         assert_ne!(attr, u32::MAX, "属性の取得に失敗");
         assert_eq!(attr & 1, 1, "読み取り専用属性が設定されていること");
 
