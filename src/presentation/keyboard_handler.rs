@@ -40,9 +40,7 @@ impl KeyboardHandler {
         let ctrl_pressed = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
 
         if (0x41..=0x5A).contains(&vkey) {
-             let c = (vkey as u8) as char;
-             log::info!("Key event: char='{}', vkey={:#x}, ctrl={}, is_searching={}, query='{}'", 
-                 c, vkey, ctrl_pressed, state.is_searching, state.search_query);
+
         }
 
 // タイムアウトチェック (移動しました)
@@ -51,29 +49,19 @@ impl KeyboardHandler {
         if (0x41..=0x5A).contains(&vkey) {
             let c = (vkey as u8) as char;
 
-            // 検索モード中: A-Z (Ctrl有無問わず) で続きを入力
-            if state.is_searching {
-                log::info!("-> Handling as search input (blocking check priority)");
-                Self::handle_search_input(state, c);
-                return LRESULT(0);
-            }
-
-            // 検索モード開始: Ctrl+A-Z
+            // 検索モード開始/次へ: Ctrl+A-Z (最優先)
             if ctrl_pressed {
-                log::info!("-> Handling as Ctrl shortcut search start/next");
                 let c_lower = c.to_ascii_lowercase();
                 // 既に検索モードで、かつクエリが1文字で、かつその文字が同じ場合
                 if state.is_searching
                     && state.search_query.len() == 1
                     && state.search_query.starts_with(c_lower)
                 {
-                    log::info!("-> Cycling to next candidate");
                     // タイムアウト延長
                     state.search_last_input = std::time::Instant::now();
                     // 同じ文字の次の候補を検索
                     Self::perform_search_and_jump(state, true);
                 } else {
-                    log::info!("-> Starting new search");
                     // 新規検索リセット
                     state.start_search(c);
                     Self::perform_search_and_jump(state, false);
@@ -88,7 +76,11 @@ impl KeyboardHandler {
                 state.update_ui_state();
             }
 
-            // 検索モード中: A-Z (Ctrl有無問わず) で続きを入力
+            // 検索モード中: A-Z (Ctrl無し) で続きを入力
+            if state.is_searching {
+                Self::handle_search_input(state, c);
+                return LRESULT(0);
+            }
         }
         // ========== インクリメンタルサーチ処理終わり ==========
 
