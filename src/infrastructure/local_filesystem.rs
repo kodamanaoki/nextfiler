@@ -233,7 +233,8 @@ impl FileSystem for LocalFileSystem {
                     PCWSTR,
                     Option<&windows::Win32::System::Com::IBindCtx>,
                     IShellItem,
-                >(PCWSTR(path_wide.as_ptr()), None) {
+                >(PCWSTR(path_wide.as_ptr()), None)
+                {
                     let _ = file_op.DeleteItem(&shell_item, None);
                 }
             }
@@ -244,7 +245,12 @@ impl FileSystem for LocalFileSystem {
         Ok(())
     }
 
-    fn copy_items(&self, srcs: &[PathBuf], dest: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+    fn copy_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
         let file_op: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
@@ -267,7 +273,8 @@ impl FileSystem for LocalFileSystem {
                     PCWSTR,
                     Option<&windows::Win32::System::Com::IBindCtx>,
                     IShellItem,
-                >(PCWSTR(src_wide.as_ptr()), None) {
+                >(PCWSTR(src_wide.as_ptr()), None)
+                {
                     let _ = file_op.CopyItem(&src_item, &dst_item, None, None);
                 }
             }
@@ -276,13 +283,18 @@ impl FileSystem for LocalFileSystem {
         Ok(())
     }
 
-    fn move_items(&self, srcs: &[PathBuf], dest: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+    fn move_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
         let file_op: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
-             if owner_hwnd.0 != 0 {
+            if owner_hwnd.0 != 0 {
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
             file_op.SetOperationFlags(FOF_ALLOWUNDO)?;
@@ -299,7 +311,8 @@ impl FileSystem for LocalFileSystem {
                     PCWSTR,
                     Option<&windows::Win32::System::Com::IBindCtx>,
                     IShellItem,
-                >(PCWSTR(src_wide.as_ptr()), None) {
+                >(PCWSTR(src_wide.as_ptr()), None)
+                {
                     let _ = file_op.MoveItem(&src_item, &dst_item, None, None);
                 }
             }
@@ -308,7 +321,12 @@ impl FileSystem for LocalFileSystem {
         Ok(())
     }
 
-    fn duplicate_item(&self, src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+    fn duplicate_item(
+        &self,
+        src: &Path,
+        new_name: &str,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
         let file_op: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
