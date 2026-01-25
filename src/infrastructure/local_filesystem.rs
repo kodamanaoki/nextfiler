@@ -231,4 +231,52 @@ mod tests {
         let result = fs.list_directory(std::path::Path::new("C:\\nonexistent_path_12345_xyz"));
         assert!(result.is_err(), "存在しないパスはエラーになるべき");
     }
+
+    #[test]
+    fn test_list_directory_empty() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let fs = LocalFileSystem::new();
+        let items = fs
+            .list_directory(temp_dir.path())
+            .expect("Failed to list empty directory");
+        assert!(items.is_empty(), "空のディレクトリは空のリストを返すこと");
+    }
+
+    #[test]
+    fn test_set_attributes() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let file_path = temp_dir.path().join("attr_test.txt");
+        {
+            File::create(&file_path).expect("Failed to create file");
+        }
+
+        let fs = LocalFileSystem::new();
+        
+        // 読み取り専用属性 (FILE_ATTRIBUTE_READONLY = 1) を設定
+        fs.set_attributes(&file_path, 1)
+            .expect("属性の設定に失敗");
+
+        // 属性が反映されたか確認
+        use windows::Win32::Storage::FileSystem::GetFileAttributesW;
+        use windows::core::PCWSTR;
+
+        let path_str = file_path.to_string_lossy().to_string();
+        let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        
+        let attr = unsafe {
+            GetFileAttributesW(PCWSTR(path_wide.as_ptr()))
+        };
+        
+        assert_ne!(attr, u32::MAX, "属性の取得に失敗");
+        assert_eq!(attr & 1, 1, "読み取り専用属性が設定されていること");
+
+        // 属性を元に戻す (FILE_ATTRIBUTE_NORMAL = 128)
+        fs.set_attributes(&file_path, 128)
+            .expect("属性のリセットに失敗");
+            
+        let attr_normal = unsafe {
+            GetFileAttributesW(PCWSTR(path_wide.as_ptr()))
+        };
+        assert_eq!(attr_normal & 1, 0, "読み取り専用属性が解除されていること");
+    }
 }

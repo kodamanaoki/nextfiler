@@ -98,4 +98,40 @@ mod tests {
         assert_eq!(item.file_type, FileType::File);
         assert!(!item.is_dir());
     }
+
+    #[test]
+    fn test_file_type_is_dir() {
+        assert!(FileType::Directory.is_dir());
+        assert!(!FileType::File.is_dir());
+        assert!(!FileType::Symlink.is_dir());
+        assert!(!FileType::Unknown.is_dir());
+    }
+
+    struct MockFileSystem;
+    impl FileSystem for MockFileSystem {
+        fn list_directory(&self, _path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+            Ok(vec![])
+        }
+        fn exists(&self, _path: &Path) -> bool {
+            true
+        }
+        fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+            Ok(vec![])
+        }
+        fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_filesystem_parent() {
+        let fs = MockFileSystem;
+        let path = PathBuf::from("C:\\foo\\bar");
+        let parent = fs.parent(&path);
+        assert_eq!(parent, Some(PathBuf::from("C:\\foo")));
+
+        let root = PathBuf::from("C:\\");
+        let parent_root = fs.parent(&root);
+        assert_eq!(parent_root, None);
+    }
 }
