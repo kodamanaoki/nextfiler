@@ -105,9 +105,9 @@ impl FileService {
                     1 // Create Dir
                 }
                 FileOperationRequest::CreateFile(parent_path) => {
-                    unsafe {
-                        Self::perform_create_file(&parent_path, HWND(hwnd_val));
-                    }
+                    log::info!("Processing CreateFile request for: {:?}", parent_path);
+                    Self::perform_create_file(&parent_path);
+                    log::info!("CreateFile request completed");
                     2 // Create File
                 }
                 FileOperationRequest::Rename(target, new_name) => {
@@ -201,23 +201,25 @@ impl FileService {
         }
     }
 
-    unsafe fn perform_create_file(parent_path: &Path, _owner: HWND) {
+    fn perform_create_file(parent_path: &Path) {
+        log::info!("perform_create_file called with: {:?}", parent_path);
         // "New File" という名前で作成、既存なら "New File (2)" のようにする
         let mut file_name = "New File".to_string();
         let mut target_path = parent_path.join(&file_name);
         let mut counter = 2;
 
         while target_path.exists() {
+            log::info!("File {:?} exists, trying next name", target_path);
             file_name = format!("New File ({})", counter);
             target_path = parent_path.join(&file_name);
             counter += 1;
         }
 
+        log::info!("Creating file at: {:?}", target_path);
         // ファイル作成
-        if let Err(e) = std::fs::File::create(&target_path) {
-            log::error!("Failed to create file: {:?}", e);
-        } else {
-            log::info!("Created file: {:?}", target_path);
+        match std::fs::File::create(&target_path) {
+            Ok(_) => log::info!("Successfully created file: {:?}", target_path),
+            Err(e) => log::error!("Failed to create file {:?}: {:?}", target_path, e),
         }
     }
 
