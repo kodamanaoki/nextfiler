@@ -186,7 +186,8 @@ impl FileSystem for LocalFileSystem {
 
     fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
         let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
-        let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+        let file_op: IFileOperation =
+            unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
             if owner_hwnd.0 != 0 {
@@ -198,7 +199,8 @@ impl FileSystem for LocalFileSystem {
             let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
             let new_name_wide: Vec<u16> = new_name.encode_utf16().chain(std::iter::once(0)).collect();
 
-            let shell_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path_wide.as_ptr()), None)?;
+            let shell_item: IShellItem =
+                SHCreateItemFromParsingName(PCWSTR(path_wide.as_ptr()), None)?;
             
             file_op.RenameItem(
                 &shell_item,
@@ -212,7 +214,8 @@ impl FileSystem for LocalFileSystem {
 
     fn delete_items(&self, paths: &[PathBuf], owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
         let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
-        let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+        let file_op: IFileOperation =
+            unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
             if owner_hwnd.0 != 0 {
@@ -226,7 +229,11 @@ impl FileSystem for LocalFileSystem {
             let path_str = path.to_string_lossy();
             let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
             unsafe {
-                if let Ok(shell_item) = SHCreateItemFromParsingName::<PCWSTR, Option<&windows::Win32::System::Com::IBindCtx>, IShellItem>(PCWSTR(path_wide.as_ptr()), None) {
+                if let Ok(shell_item) = SHCreateItemFromParsingName::<
+                    PCWSTR,
+                    Option<&windows::Win32::System::Com::IBindCtx>,
+                    IShellItem,
+                >(PCWSTR(path_wide.as_ptr()), None) {
                     let _ = file_op.DeleteItem(&shell_item, None);
                 }
             }
@@ -239,7 +246,8 @@ impl FileSystem for LocalFileSystem {
 
     fn copy_items(&self, srcs: &[PathBuf], dest: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
         let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
-        let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+        let file_op: IFileOperation =
+            unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
             if owner_hwnd.0 != 0 {
@@ -249,12 +257,17 @@ impl FileSystem for LocalFileSystem {
 
             let dst_str = dest.to_string_lossy();
             let dst_wide: Vec<u16> = dst_str.encode_utf16().chain(std::iter::once(0)).collect();
-            let dst_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None)?;
+            let dst_item: IShellItem =
+                SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None)?;
 
             for src in srcs {
                 let src_str = src.to_string_lossy();
                 let src_wide: Vec<u16> = src_str.encode_utf16().chain(std::iter::once(0)).collect();
-                if let Ok(src_item) = SHCreateItemFromParsingName::<PCWSTR, Option<&windows::Win32::System::Com::IBindCtx>, IShellItem>(PCWSTR(src_wide.as_ptr()), None) {
+                if let Ok(src_item) = SHCreateItemFromParsingName::<
+                    PCWSTR,
+                    Option<&windows::Win32::System::Com::IBindCtx>,
+                    IShellItem,
+                >(PCWSTR(src_wide.as_ptr()), None) {
                     let _ = file_op.CopyItem(&src_item, &dst_item, None, None);
                 }
             }
@@ -265,7 +278,8 @@ impl FileSystem for LocalFileSystem {
 
     fn move_items(&self, srcs: &[PathBuf], dest: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
         let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
-        let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+        let file_op: IFileOperation =
+            unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
              if owner_hwnd.0 != 0 {
@@ -275,12 +289,17 @@ impl FileSystem for LocalFileSystem {
 
             let dst_str = dest.to_string_lossy();
             let dst_wide: Vec<u16> = dst_str.encode_utf16().chain(std::iter::once(0)).collect();
-            let dst_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None)?;
+            let dst_item: IShellItem =
+                SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None)?;
 
             for src in srcs {
                 let src_str = src.to_string_lossy();
                 let src_wide: Vec<u16> = src_str.encode_utf16().chain(std::iter::once(0)).collect();
-                if let Ok(src_item) = SHCreateItemFromParsingName::<PCWSTR, Option<&windows::Win32::System::Com::IBindCtx>, IShellItem>(PCWSTR(src_wide.as_ptr()), None) {
+                if let Ok(src_item) = SHCreateItemFromParsingName::<
+                    PCWSTR,
+                    Option<&windows::Win32::System::Com::IBindCtx>,
+                    IShellItem,
+                >(PCWSTR(src_wide.as_ptr()), None) {
                     let _ = file_op.MoveItem(&src_item, &dst_item, None, None);
                 }
             }
@@ -291,7 +310,8 @@ impl FileSystem for LocalFileSystem {
 
     fn duplicate_item(&self, src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
         let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
-        let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
+        let file_op: IFileOperation =
+            unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
             if owner_hwnd.0 != 0 {
