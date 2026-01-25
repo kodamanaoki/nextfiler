@@ -125,9 +125,17 @@ impl MainWindow {
             None
         };
 
-        let _ = state.refresh_active_pane(target_name);
-        // 他のペインも更新（必要であれば）
-        // state.refresh_all_panes(); // Active pane is already refreshed above
+        // 全ペインを更新
+        // アクティブなペインは target_name (新規作成時など) を指定して更新
+        // 非アクティブなペインは通常更新
+        for i in 0..state.panes.len() {
+            let target = if i == state.active_pane_index {
+                target_name
+            } else {
+                None
+            };
+            let _ = state.refresh_pane(i, target);
+        }
 
         let active_idx = state.active_pane_index;
         if let Some(lv) = &state.panes[active_idx].list_view {
