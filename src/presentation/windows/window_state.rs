@@ -262,6 +262,35 @@ impl WindowState {
         }
     }
 
+    pub fn handle_edit_file(&self, active_idx: usize, window: HWND) {
+        if let Some(lv) = &self.panes[active_idx].list_view {
+            if let Some(index) = lv.get_focused_item_index() {
+                if let Some(item) = self.panes[active_idx].current_items.get(index as usize) {
+                    if !item.file_type.is_dir() {
+                        use windows::Win32::UI::Shell::ShellExecuteW;
+                        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+                        use windows::core::PCWSTR;
+
+                        let path_hstring =
+                            windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
+                        let operation = windows::core::w!("edit");
+
+                        unsafe {
+                            let _ = ShellExecuteW(
+                                window,
+                                operation,
+                                PCWSTR(path_hstring.as_ptr()),
+                                PCWSTR::null(),
+                                PCWSTR::null(),
+                                SW_SHOW,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn handle_create_file(&self, active_idx: usize) {
         log::info!("handle_create_file called for pane {}", active_idx);
         if let Some(fs) = &self.file_service {
