@@ -113,7 +113,9 @@ impl MainWindowLayout {
 
         if count == 2 {
             let mut rect = RECT::default();
-            let _ = GetClientRect(window, &mut rect);
+            unsafe {
+                let _ = GetClientRect(window, &mut rect);
+            }
             let width = rect.right - rect.left;
 
             // Cursor change logic

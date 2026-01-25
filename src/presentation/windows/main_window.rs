@@ -40,7 +40,7 @@ impl MainWindow {
             let class_name = w!("NextFilerWindow");
 
             // Delegate registration to Initializer
-            MainWindowInitializer::register_window_class(instance, Some(Self::wnd_proc))?;
+            MainWindowInitializer::register_window_class(instance, Self::wnd_proc)?;
 
             // Create initial state
             let mut state = Box::new(WindowState::new(&config, fs, history_manager));
