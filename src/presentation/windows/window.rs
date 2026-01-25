@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_SIZEWE, LoadCursorW, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage,
     RegisterClassW, SetCursor, SetWindowLongPtrW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_NOTIFY, WNDCLASSW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
@@ -622,6 +622,7 @@ impl MainWindow {
             },
 
             WM_DESTROY => unsafe { Self::handle_wm_destroy(window, state_ptr) },
+            WM_ERASEBKGND => LRESULT(1), // Prevent flickering by not erasing background
 
             WM_COMMAND => unsafe {
                 if !state_ptr.is_null() {
