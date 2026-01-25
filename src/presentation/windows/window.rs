@@ -115,20 +115,40 @@ impl MainWindow {
 
     unsafe fn handle_file_op_complete(state: &mut WindowState, wparam: WPARAM) -> LRESULT {
         let op_type = wparam.0;
-        // op_type: 0 = Delete, 1 = Create
-        // We don't use target name for now as we refresh all panes
-        let _ = if op_type == 1 {
+        log::info!("handle_file_op_complete called with op_type={}", op_type);
+
+        // op_type: 1 = CreateDir, 2 = CreateFile, 4 = Rename, etc.
+        let target_name = if op_type == 1 {
             Some("New Folder")
+        } else if op_type == 2 {
+            Some("New File")
         } else {
             None
         };
-        let _ = state.refresh_all_panes();
+
+        log::info!("Refreshing panes with target_name: {:?}", target_name);
+        match state.refresh_active_pane(target_name) {
+            Ok(_) => log::info!("Panes refreshed successfully"),
+            Err(e) => log::error!("Failed to refresh panes: {:?}", e),
+        }
+        // 他のペインも更新（必要であれば）
+        // state.refresh_all_panes(); // Active pane is already refreshed above
 
         let active_idx = state.active_pane_index;
         if let Some(lv) = &state.panes[active_idx].list_view {
             unsafe {
-                SetFocus(lv.get_handle());
+                let hwnd = lv.get_handle();
+                log::info!("Setting focus to ListView handle: {:?}", hwnd);
+                let prev = SetFocus(hwnd);
+                if prev.0 == 0 {
+                    let err = windows::Win32::Foundation::GetLastError();
+                    log::warn!("SetFocus returned NULL, last error: {:?}", err);
+                } else {
+                    log::info!("SetFocus successful, previous focus: {:?}", prev);
+                }
             }
+        } else {
+            log::warn!("ListView not found for active pane {}", active_idx);
         }
         LRESULT(0)
     }
