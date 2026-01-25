@@ -86,13 +86,17 @@ impl MainWindowLayout {
 
         if count == 2 {
             let mut rect = RECT::default();
-            let _ = GetClientRect(window, &mut rect);
+            unsafe {
+                let _ = GetClientRect(window, &mut rect);
+            }
             let width = rect.right - rect.left;
             let split_x = (state.splitter_pos * width as f32) as i32;
 
             if (x - split_x).abs() < 5 {
                 state.is_dragging_splitter = true;
-                SetCapture(window);
+                unsafe {
+                    SetCapture(window);
+                }
             }
         }
     }
@@ -100,7 +104,9 @@ impl MainWindowLayout {
     pub unsafe fn handle_splitter_lbuttonup(state: &mut WindowState) {
         if state.is_dragging_splitter {
             state.is_dragging_splitter = false;
-            let _ = ReleaseCapture();
+            unsafe {
+                let _ = ReleaseCapture();
+            }
         }
     }
 
