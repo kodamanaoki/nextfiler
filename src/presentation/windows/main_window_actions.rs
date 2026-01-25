@@ -2,16 +2,15 @@ use crate::presentation::components::menu;
 use crate::presentation::keyboard_handler::KEY_R;
 use crate::presentation::windows::main_window_initializer::{ID_LISTVIEW, ID_LISTVIEW_2};
 use crate::presentation::windows::window_state::WindowState;
-use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::UI::Controls::{NMHDR, NMITEMACTIVATE, NM_CLICK, NM_DBLCLK, NM_RETURN};
-use windows::Win32::UI::Controls::{LVN_KEYDOWN, NMLVKEYDOWN};
+use windows::Win32::UI::Controls::{LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, SendMessageW, TrackPopupMenu,
-    MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_COMMAND,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    SendMessageW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+    TrackPopupMenu, WM_COMMAND,
 };
+use windows::core::w;
 
 pub struct MainWindowActions;
 

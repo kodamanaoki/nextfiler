@@ -7,8 +7,8 @@ mod domain;
 mod infrastructure;
 mod presentation;
 
-use infrastructure::config_repository::ConfigRepository;
 use crate::presentation::windows::main_window::MainWindow;
+use infrastructure::config_repository::ConfigRepository;
 
 use application::history_manager::HistoryManager;
 use infrastructure::local_filesystem::LocalFileSystem;

@@ -270,7 +270,11 @@ impl MainWindow {
 
             WM_CONTEXTMENU => unsafe {
                 if !state_ptr.is_null() {
-                    return MainWindowActions::handle_wm_context_menu(&mut *state_ptr, window, wparam);
+                    return MainWindowActions::handle_wm_context_menu(
+                        &mut *state_ptr,
+                        window,
+                        wparam,
+                    );
                 }
                 LRESULT(0)
             },
