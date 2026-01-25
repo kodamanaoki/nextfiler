@@ -45,13 +45,7 @@ impl KeyboardHandler {
                  c, vkey, ctrl_pressed, state.is_searching, state.search_query);
         }
 
-        // ========== インクリメンタルサーチ処理 ==========
-        // タイムアウトチェック
-        let timed_out = state.check_search_timeout();
-        if timed_out {
-            // ステータスバーを通常表示に戻す
-            state.update_ui_state();
-        }
+// タイムアウトチェック (移動しました)
 
         // A-Zキーの範囲チェック (0x41='A', 0x5A='Z')
         if (0x41..=0x5A).contains(&vkey) {
@@ -86,6 +80,15 @@ impl KeyboardHandler {
                 }
                 return LRESULT(0);
             }
+
+            // ========== インクリメンタルサーチ処理 (一般入力) ==========
+            // ここでタイムアウトチェックを行う
+            let timed_out = state.check_search_timeout();
+            if timed_out {
+                state.update_ui_state();
+            }
+
+            // 検索モード中: A-Z (Ctrl有無問わず) で続きを入力
         }
         // ========== インクリメンタルサーチ処理終わり ==========
 

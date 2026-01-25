@@ -378,7 +378,7 @@ impl WindowState {
         use std::time::Duration;
         if self.is_searching {
             let now = Instant::now();
-            if now.duration_since(self.search_last_input) > Duration::from_secs(1) {
+            if now.duration_since(self.search_last_input) > Duration::from_secs(3) {
                 self.end_search();
                 return true;
             }
