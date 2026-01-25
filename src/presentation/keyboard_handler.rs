@@ -36,6 +36,7 @@ impl KeyboardHandler {
         _lparam: LPARAM,
     ) -> LRESULT {
         let vkey = wparam.0 as u16;
+        log::info!("handle_app_key_event called with vkey=0x{:X}", vkey);
 
         // Ctrlキーが押されているかチェック
         let ctrl_pressed = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
@@ -44,6 +45,12 @@ impl KeyboardHandler {
 
         // A-Zキーの範囲チェック (0x41='A', 0x5A='Z')
         if (0x41..=0x5A).contains(&vkey) {
+            log::info!(
+                "A-Z key detected: '{}', ctrl={}, is_searching={}",
+                (vkey as u8) as char,
+                ctrl_pressed,
+                state.is_searching
+            );
             let c = (vkey as u8) as char;
 
             // 検索モード開始/次へ: Ctrl+A-Z (最優先)
