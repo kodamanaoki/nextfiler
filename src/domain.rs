@@ -109,7 +109,10 @@ mod tests {
 
     struct MockFileSystem;
     impl FileSystem for MockFileSystem {
-        fn list_directory(&self, _path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+        fn list_directory(
+            &self,
+            _path: &Path,
+        ) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
             Ok(vec![])
         }
         fn exists(&self, _path: &Path) -> bool {
@@ -118,7 +121,11 @@ mod tests {
         fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
             Ok(vec![])
         }
-        fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), Box<dyn std::error::Error>> {
+        fn set_attributes(
+            &self,
+            _path: &Path,
+            _attributes: u32,
+        ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
     }

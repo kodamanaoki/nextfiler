@@ -251,10 +251,9 @@ mod tests {
         }
 
         let fs = LocalFileSystem::new();
-        
+
         // 読み取り専用属性 (FILE_ATTRIBUTE_READONLY = 1) を設定
-        fs.set_attributes(&file_path, 1)
-            .expect("属性の設定に失敗");
+        fs.set_attributes(&file_path, 1).expect("属性の設定に失敗");
 
         // 属性が反映されたか確認
         use windows::Win32::Storage::FileSystem::GetFileAttributesW;
@@ -263,9 +262,7 @@ mod tests {
         let path_str = file_path.to_string_lossy().to_string();
         let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
         
-        let attr = unsafe {
-            GetFileAttributesW(PCWSTR(path_wide.as_ptr()))
-        };
+        let attr = unsafe { GetFileAttributesW(PCWSTR(path_wide.as_ptr())) };
         
         assert_ne!(attr, u32::MAX, "属性の取得に失敗");
         assert_eq!(attr & 1, 1, "読み取り専用属性が設定されていること");
@@ -273,10 +270,8 @@ mod tests {
         // 属性を元に戻す (FILE_ATTRIBUTE_NORMAL = 128)
         fs.set_attributes(&file_path, 128)
             .expect("属性のリセットに失敗");
-            
-        let attr_normal = unsafe {
-            GetFileAttributesW(PCWSTR(path_wide.as_ptr()))
-        };
+
+        let attr_normal = unsafe { GetFileAttributesW(PCWSTR(path_wide.as_ptr())) };
         assert_eq!(attr_normal & 1, 0, "読み取り専用属性が解除されていること");
     }
 }
