@@ -111,12 +111,7 @@ impl MainWindowActions {
 
                     // コマンドを実行
                     if cmd.0 != 0 {
-                        SendMessageW(
-                            window,
-                            WM_COMMAND,
-                            WPARAM(cmd.0 as usize),
-                            LPARAM(0),
-                        );
+                        SendMessageW(window, WM_COMMAND, WPARAM(cmd.0 as usize), LPARAM(0));
                     }
                 }
             }
@@ -234,12 +229,8 @@ impl MainWindowActions {
                         state.active_pane_index = idx;
 
                         // Check if modifiers are pressed
-                        let _ctrl_pressed = unsafe {
-                            GetKeyState(VK_CONTROL.0 as i32) < 0
-                        };
-                        let _shift_pressed = unsafe {
-                            GetKeyState(VK_SHIFT.0 as i32) < 0
-                        };
+                        let _ctrl_pressed = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+                        let _shift_pressed = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
 
                         // We need to visually update the list view for focus changes?
                         // Default behavior handles selection, but we want to ensure our concept of "active pane" is updated.

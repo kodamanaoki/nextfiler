@@ -1,9 +1,7 @@
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, LoadCursorW, SetCursor, IDC_SIZEWE,
-};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IDC_SIZEWE, LoadCursorW, SetCursor};
 
 pub struct MainWindowLayout;
 
@@ -110,11 +108,7 @@ impl MainWindowLayout {
         }
     }
 
-    pub unsafe fn handle_splitter_mousemove(
-        state: &mut WindowState,
-        window: HWND,
-        lparam: LPARAM,
-    ) {
+    pub unsafe fn handle_splitter_mousemove(state: &mut WindowState, window: HWND, lparam: LPARAM) {
         let x = (lparam.0 & 0xFFFF) as i32;
         let count = state.panes.len();
 

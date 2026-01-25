@@ -3,12 +3,12 @@ use crate::presentation::components::menu;
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::windows::window_state::WindowState;
-use windows::core::w;
-use windows::Win32::Foundation::{HWND, HMODULE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows::Win32::UI::WindowsAndMessaging::{
-    LoadCursorW, RegisterClassW, SendMessageW, CB_SETCURSEL, IDC_ARROW, WNDCLASSW,
+    CB_SETCURSEL, IDC_ARROW, LoadCursorW, RegisterClassW, SendMessageW, WNDCLASSW,
 };
+use windows::core::w;
 
 // IDs used for child windows
 pub const ID_LISTVIEW: i32 = 1;
@@ -85,12 +85,7 @@ impl MainWindowInitializer {
                 }
                 // Initial selection based on current path (C:\)
                 unsafe {
-                    SendMessageW(
-                        db.get_handle(),
-                        CB_SETCURSEL,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                    SendMessageW(db.get_handle(), CB_SETCURSEL, WPARAM(0), LPARAM(0));
                 }
             }
             state.toolbar = Some(tb);
