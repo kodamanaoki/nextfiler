@@ -192,7 +192,6 @@ impl KeyboardHandler {
         } else if vkey == KEY_K {
             state.handle_create_dir(state.active_pane_index);
         } else if vkey == KEY_N {
-            log::info!("KEY_N pressed, calling handle_create_file");
             state.handle_create_file(state.active_pane_index);
         } else if vkey == VK_DELETE.0 || vkey == KEY_D {
             state.handle_batch_delete(state.active_pane_index);

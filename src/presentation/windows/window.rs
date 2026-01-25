@@ -115,7 +115,6 @@ impl MainWindow {
 
     unsafe fn handle_file_op_complete(state: &mut WindowState, wparam: WPARAM) -> LRESULT {
         let op_type = wparam.0;
-        log::info!("handle_file_op_complete called with op_type={}", op_type);
 
         // op_type: 1 = CreateDir, 2 = CreateFile, 4 = Rename, etc.
         let target_name = if op_type == 1 {
@@ -126,11 +125,7 @@ impl MainWindow {
             None
         };
 
-        log::info!("Refreshing panes with target_name: {:?}", target_name);
-        match state.refresh_active_pane(target_name) {
-            Ok(_) => log::info!("Panes refreshed successfully"),
-            Err(e) => log::error!("Failed to refresh panes: {:?}", e),
-        }
+        let _ = state.refresh_active_pane(target_name);
         // 他のペインも更新（必要であれば）
         // state.refresh_all_panes(); // Active pane is already refreshed above
 
@@ -138,13 +133,9 @@ impl MainWindow {
         if let Some(lv) = &state.panes[active_idx].list_view {
             unsafe {
                 let hwnd = lv.get_handle();
-                log::info!("Setting focus to ListView handle: {:?}", hwnd);
                 let prev = SetFocus(hwnd);
                 if prev.0 == 0 {
-                    let err = windows::Win32::Foundation::GetLastError();
-                    log::warn!("SetFocus returned NULL, last error: {:?}", err);
-                } else {
-                    log::info!("SetFocus successful, previous focus: {:?}", prev);
+                    let _err = windows::Win32::Foundation::GetLastError();
                 }
             }
         } else {
