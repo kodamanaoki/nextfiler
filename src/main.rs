@@ -15,7 +15,7 @@ use infrastructure::local_filesystem::LocalFileSystem;
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let fs = Arc::new(LocalFileSystem);
     let history_manager = Arc::new(HistoryManager::new());
