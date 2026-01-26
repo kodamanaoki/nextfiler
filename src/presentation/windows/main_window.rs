@@ -184,6 +184,8 @@ impl MainWindow {
 
             // Cleanup state
             unsafe {
+                // First clear the pointer so subsequent messages don't use it
+                SetWindowLongPtrW(window, GWLP_USERDATA, 0);
                 let _ = Box::from_raw(state_ptr);
             }
         }
@@ -256,9 +258,11 @@ impl MainWindow {
             windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS => {
                 // Forward focus to ListView if it exists
                 unsafe {
-                    let active_idx = (*state_ptr).active_pane_index;
-                    if let Some(lv) = &(&(*state_ptr).panes)[active_idx].list_view {
-                        windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(lv.get_handle());
+                    if !state_ptr.is_null() {
+                        let active_idx = (*state_ptr).active_pane_index;
+                        if let Some(lv) = &(&(*state_ptr).panes)[active_idx].list_view {
+                            windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(lv.get_handle());
+                        }
                     }
                 }
                 LRESULT(0)
