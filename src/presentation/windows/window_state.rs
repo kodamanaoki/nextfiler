@@ -37,7 +37,7 @@ pub struct WindowState {
     pub search_query: String,
     pub search_last_input: Instant,
     pub search_last_match_index: Option<i32>, // 前回マッチしたインデックス
-    
+
     // File Operation Status
     pub processing_tasks_count: usize,
 }
@@ -113,13 +113,12 @@ impl WindowState {
 
             // Update Status Bar
             self.update_status_bar();
-
         }
     }
 
     pub fn update_status_bar(&mut self) {
         if let Some(pane) = self.panes.get(self.active_pane_index) {
-             if let Some(sb) = &self.status_bar {
+            if let Some(sb) = &self.status_bar {
                 if self.processing_tasks_count > 0 {
                     let text = format!("Processing... ({})", self.processing_tasks_count);
                     sb.set_text(&text);
@@ -131,7 +130,6 @@ impl WindowState {
             }
         }
     }
-
 
     pub fn refresh_pane(
         &mut self,
@@ -332,7 +330,10 @@ impl WindowState {
     pub fn handle_show_file_properties(&mut self, active_idx: usize, window: HWND) {
         let item_data = if let Some(lv) = &self.panes[active_idx].list_view {
             if let Some(index) = lv.get_focused_item_index() {
-                self.panes[active_idx].current_items.get(index as usize).map(|item| (item.path.clone(), item.name.clone()))
+                self.panes[active_idx]
+                    .current_items
+                    .get(index as usize)
+                    .map(|item| (item.path.clone(), item.name.clone()))
             } else {
                 None
             }
@@ -370,7 +371,10 @@ impl WindowState {
     pub fn handle_duplicate_file(&mut self, active_idx: usize, window: HWND) {
         let item_data = if let Some(lv) = &self.panes[active_idx].list_view {
             if let Some(index) = lv.get_focused_item_index() {
-                self.panes[active_idx].current_items.get(index as usize).map(|item| (item.name.clone(), item.path.clone()))
+                self.panes[active_idx]
+                    .current_items
+                    .get(index as usize)
+                    .map(|item| (item.name.clone(), item.path.clone()))
             } else {
                 None
             }
@@ -417,12 +421,12 @@ impl WindowState {
         }
 
         if self.file_service.is_some() {
-             self.processing_tasks_count += 1;
-             self.update_status_bar();
-             
-             if let Some(fs) = &self.file_service {
-                 fs.request_delete_items(paths_to_delete);
-             }
+            self.processing_tasks_count += 1;
+            self.update_status_bar();
+
+            if let Some(fs) = &self.file_service {
+                fs.request_delete_items(paths_to_delete);
+            }
         }
     }
 
@@ -435,7 +439,7 @@ impl WindowState {
                 // Dual Pane: Direct Copy/Move
                 let dest_idx = (active_idx + 1) % pane_count;
                 let dest_path_buf = self.panes[dest_idx].get_current_path().to_path_buf();
-                
+
                 if self.file_service.is_some() {
                     self.processing_tasks_count += 1;
                     self.update_status_bar();
@@ -469,9 +473,9 @@ impl WindowState {
 
                     let dest_path = PathBuf::from(dest_str);
                     if self.file_service.is_some() {
-                         self.processing_tasks_count += 1;
-                         self.update_status_bar();
-                         if let Some(fs) = &self.file_service {
+                        self.processing_tasks_count += 1;
+                        self.update_status_bar();
+                        if let Some(fs) = &self.file_service {
                             if !is_move {
                                 fs.request_copy_items(paths, dest_path);
                             } else {
@@ -486,7 +490,10 @@ impl WindowState {
     pub fn handle_show_properties(&mut self, active_idx: usize, window: HWND) {
         let item_data = if let Some(lv) = &self.panes[active_idx].list_view {
             if let Some(index) = lv.get_focused_item_index() {
-                self.panes[active_idx].current_items.get(index as usize).map(|item| (item.path.clone(), item.name.clone(), item.attributes))
+                self.panes[active_idx]
+                    .current_items
+                    .get(index as usize)
+                    .map(|item| (item.path.clone(), item.name.clone(), item.attributes))
             } else {
                 None
             }
@@ -495,14 +502,13 @@ impl WindowState {
         };
 
         if let Some((path, name, attributes)) = item_data {
-            let dialog =
-                crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
+            let dialog = crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
             if let Some(new_attributes) = dialog.show(&name, attributes) {
                 if new_attributes != attributes {
                     if self.file_service.is_some() {
                         self.processing_tasks_count += 1;
                         self.update_status_bar();
-                        
+
                         if let Some(fs) = &self.file_service {
                             fs.request_change_attributes(path, new_attributes);
                         }

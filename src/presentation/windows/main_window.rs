@@ -126,7 +126,7 @@ impl MainWindow {
             };
             let _ = state.refresh_pane(i, target);
         }
-        
+
         // ステータスバー更新
         state.update_status_bar();
 
