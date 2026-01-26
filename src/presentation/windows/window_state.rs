@@ -275,12 +275,14 @@ impl WindowState {
     }
 
     pub fn handle_create_dir(&mut self, active_idx: usize) {
-        if let Some(fs) = &self.file_service {
+        if self.file_service.is_some() {
             self.processing_tasks_count += 1;
             self.update_status_bar();
 
-            let current_path = self.panes[active_idx].get_current_path();
-            fs.request_create_dir(current_path.to_path_buf());
+            if let Some(fs) = &self.file_service {
+                let current_path = self.panes[active_idx].get_current_path();
+                fs.request_create_dir(current_path.to_path_buf());
+            }
         }
     }
 
@@ -327,55 +329,67 @@ impl WindowState {
         }
     }
 
-    pub fn handle_show_file_properties(&self, active_idx: usize, window: HWND) {
-        if let Some(lv) = &self.panes[active_idx].list_view {
+    pub fn handle_show_file_properties(&mut self, active_idx: usize, window: HWND) {
+        let item_data = if let Some(lv) = &self.panes[active_idx].list_view {
             if let Some(index) = lv.get_focused_item_index() {
-                if let Some(item) = self.panes[active_idx].current_items.get(index as usize) {
-                    use windows::Win32::UI::Shell::{
-                        SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW,
-                    };
-                    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-                    use windows::core::PCWSTR;
+                self.panes[active_idx].current_items.get(index as usize).map(|item| (item.path.clone(), item.name.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-                    let path_hstring =
-                        windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
+        if let Some((path, _name)) = item_data {
+            use windows::Win32::UI::Shell::{
+                SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+            use windows::core::PCWSTR;
 
-                    let mut info = SHELLEXECUTEINFOW {
-                        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-                        fMask: SEE_MASK_INVOKEIDLIST,
-                        hwnd: window,
-                        lpVerb: windows::core::w!("properties"),
-                        lpFile: PCWSTR(path_hstring.as_ptr()),
-                        nShow: SW_SHOW.0,
-                        ..Default::default()
-                    };
+            let path_hstring = windows::core::HSTRING::from(&path.to_string_lossy().to_string());
 
-                    unsafe {
-                        if let Err(e) = ShellExecuteExW(&mut info) {
-                            log::error!("ShellExecuteExW failed: {:?}", e);
-                        }
-                    }
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_INVOKEIDLIST,
+                hwnd: window,
+                lpVerb: windows::core::w!("properties"),
+                lpFile: PCWSTR(path_hstring.as_ptr()),
+                nShow: SW_SHOW.0,
+                ..Default::default()
+            };
+
+            unsafe {
+                if let Err(e) = ShellExecuteExW(&mut info) {
+                    log::error!("ShellExecuteExW failed: {:?}", e);
                 }
             }
         }
     }
 
-    pub fn handle_duplicate_file(&self, active_idx: usize, window: HWND) {
-        if let Some(lv) = &self.panes[active_idx].list_view {
+    pub fn handle_duplicate_file(&mut self, active_idx: usize, window: HWND) {
+        let item_data = if let Some(lv) = &self.panes[active_idx].list_view {
             if let Some(index) = lv.get_focused_item_index() {
-                if let Some(item) = self.panes[active_idx].current_items.get(index as usize) {
-                    let current_name = item.name.clone();
-                    let dialog =
-                        crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
-                            window,
-                            self.history_manager.clone(),
-                        );
-                    if let Some(new_name) = dialog.show("Duplicate", &current_name) {
-                        if let Some(fs) = &self.file_service {
-                            self.processing_tasks_count += 1;
-                            self.update_status_bar();
-                            fs.request_duplicate_item(item.path.clone(), new_name);
-                        }
+                self.panes[active_idx].current_items.get(index as usize).map(|item| (item.name.clone(), item.path.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((current_name, path)) = item_data {
+            let dialog =
+                crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+                    window,
+                    self.history_manager.clone(),
+                );
+            if let Some(new_name) = dialog.show("Duplicate", &current_name) {
+                if self.file_service.is_some() {
+                    self.processing_tasks_count += 1;
+                    self.update_status_bar();
+                    if let Some(fs) = &self.file_service {
+                        fs.request_duplicate_item(path, new_name);
                     }
                 }
             }
@@ -383,12 +397,14 @@ impl WindowState {
     }
 
     pub fn handle_create_file(&mut self, active_idx: usize) {
-        if let Some(fs) = &self.file_service {
+        if self.file_service.is_some() {
             self.processing_tasks_count += 1;
             self.update_status_bar();
 
-            let current_path = self.panes[active_idx].get_current_path();
-            fs.request_create_file(current_path.to_path_buf());
+            if let Some(fs) = &self.file_service {
+                let current_path = self.panes[active_idx].get_current_path();
+                fs.request_create_file(current_path.to_path_buf());
+            }
         }
     }
 
@@ -400,10 +416,13 @@ impl WindowState {
             self.panes[active_idx].set_temp_focused_index(Some(index));
         }
 
-        if let Some(fs) = &self.file_service {
-            self.processing_tasks_count += 1;
-            self.update_status_bar();
-            fs.request_delete_items(paths_to_delete);
+        if self.file_service.is_some() {
+             self.processing_tasks_count += 1;
+             self.update_status_bar();
+             
+             if let Some(fs) = &self.file_service {
+                 fs.request_delete_items(paths_to_delete);
+             }
         }
     }
 
@@ -416,13 +435,16 @@ impl WindowState {
                 // Dual Pane: Direct Copy/Move
                 let dest_idx = (active_idx + 1) % pane_count;
                 let dest_path_buf = self.panes[dest_idx].get_current_path().to_path_buf();
-                if let Some(fs) = &self.file_service {
+                
+                if self.file_service.is_some() {
                     self.processing_tasks_count += 1;
                     self.update_status_bar();
-                    if !is_move {
-                        fs.request_copy_items(paths, dest_path_buf);
-                    } else {
-                        fs.request_move_items(paths, dest_path_buf);
+                    if let Some(fs) = &self.file_service {
+                        if !is_move {
+                            fs.request_copy_items(paths, dest_path_buf);
+                        } else {
+                            fs.request_move_items(paths, dest_path_buf);
+                        }
                     }
                 }
             } else {
@@ -446,32 +468,43 @@ impl WindowState {
                     }
 
                     let dest_path = PathBuf::from(dest_str);
-                    if let Some(fs) = &self.file_service {
-                        self.processing_tasks_count += 1;
-                        self.update_status_bar();
-                        if !is_move {
-                            fs.request_copy_items(paths, dest_path);
-                        } else {
-                            fs.request_move_items(paths, dest_path);
+                    if self.file_service.is_some() {
+                         self.processing_tasks_count += 1;
+                         self.update_status_bar();
+                         if let Some(fs) = &self.file_service {
+                            if !is_move {
+                                fs.request_copy_items(paths, dest_path);
+                            } else {
+                                fs.request_move_items(paths, dest_path);
+                            }
                         }
                     }
                 }
             }
         }
     }
-    pub fn handle_show_properties(&self, active_idx: usize, window: HWND) {
-        if let Some(lv) = &self.panes[active_idx].list_view {
+    pub fn handle_show_properties(&mut self, active_idx: usize, window: HWND) {
+        let item_data = if let Some(lv) = &self.panes[active_idx].list_view {
             if let Some(index) = lv.get_focused_item_index() {
-                if let Some(item) = self.panes[active_idx].current_items.get(index as usize) {
-                    let dialog =
-                        crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
-                    if let Some(new_attributes) = dialog.show(&item.name, item.attributes) {
-                        if new_attributes != item.attributes {
-                            if let Some(fs) = &self.file_service {
-                                self.processing_tasks_count += 1;
-                                self.update_status_bar();
-                                fs.request_change_attributes(item.path.clone(), new_attributes);
-                            }
+                self.panes[active_idx].current_items.get(index as usize).map(|item| (item.path.clone(), item.name.clone(), item.attributes))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((path, name, attributes)) = item_data {
+            let dialog =
+                crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
+            if let Some(new_attributes) = dialog.show(&name, attributes) {
+                if new_attributes != attributes {
+                    if self.file_service.is_some() {
+                        self.processing_tasks_count += 1;
+                        self.update_status_bar();
+                        
+                        if let Some(fs) = &self.file_service {
+                            fs.request_change_attributes(path, new_attributes);
                         }
                     }
                 }
