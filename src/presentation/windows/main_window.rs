@@ -110,6 +110,11 @@ impl MainWindow {
             None
         };
 
+        // デクリメント処理
+        if state.processing_tasks_count > 0 {
+            state.processing_tasks_count -= 1;
+        }
+
         // 全ペインを更新
         // アクティブなペインは target_name (新規作成時など) を指定して更新
         // 非アクティブなペインは通常更新
@@ -121,6 +126,9 @@ impl MainWindow {
             };
             let _ = state.refresh_pane(i, target);
         }
+        
+        // ステータスバー更新
+        state.update_status_bar();
 
         let active_idx = state.active_pane_index;
         if let Some(lv) = &state.panes[active_idx].list_view {

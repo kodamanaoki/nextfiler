@@ -37,6 +37,9 @@ pub struct WindowState {
     pub search_query: String,
     pub search_last_input: Instant,
     pub search_last_match_index: Option<i32>, // 前回マッチしたインデックス
+    
+    // File Operation Status
+    pub processing_tasks_count: usize,
 }
 
 impl WindowState {
@@ -74,6 +77,7 @@ impl WindowState {
             search_query: String::new(),
             search_last_input: Instant::now(),
             search_last_match_index: None,
+            processing_tasks_count: 0,
         }
     }
 
@@ -108,13 +112,26 @@ impl WindowState {
             }
 
             // Update Status Bar
-            if let Some(sb) = &self.status_bar {
-                let count = pane.current_items.len();
-                let text = format!("{} items", count);
-                sb.set_text(&text);
+            self.update_status_bar();
+
+        }
+    }
+
+    pub fn update_status_bar(&mut self) {
+        if let Some(pane) = self.panes.get(self.active_pane_index) {
+             if let Some(sb) = &self.status_bar {
+                if self.processing_tasks_count > 0 {
+                    let text = format!("Processing... ({})", self.processing_tasks_count);
+                    sb.set_text(&text);
+                } else {
+                    let count = pane.current_items.len();
+                    let text = format!("{} items", count);
+                    sb.set_text(&text);
+                }
             }
         }
     }
+
 
     pub fn refresh_pane(
         &mut self,
@@ -215,6 +232,8 @@ impl WindowState {
         // After refreshing pane, if it's the active one, update chrome
         if pane_index == self.active_pane_index {
             self.update_ui_state();
+            // Ensure status bar reflects processing state
+            self.update_status_bar();
         }
 
         Ok(())
@@ -255,8 +274,11 @@ impl WindowState {
         }
     }
 
-    pub fn handle_create_dir(&self, active_idx: usize) {
+    pub fn handle_create_dir(&mut self, active_idx: usize) {
         if let Some(fs) = &self.file_service {
+            self.processing_tasks_count += 1;
+            self.update_status_bar();
+
             let current_path = self.panes[active_idx].get_current_path();
             fs.request_create_dir(current_path.to_path_buf());
         }
@@ -350,6 +372,8 @@ impl WindowState {
                         );
                     if let Some(new_name) = dialog.show("Duplicate", &current_name) {
                         if let Some(fs) = &self.file_service {
+                            self.processing_tasks_count += 1;
+                            self.update_status_bar();
                             fs.request_duplicate_item(item.path.clone(), new_name);
                         }
                     }
@@ -358,8 +382,11 @@ impl WindowState {
         }
     }
 
-    pub fn handle_create_file(&self, active_idx: usize) {
+    pub fn handle_create_file(&mut self, active_idx: usize) {
         if let Some(fs) = &self.file_service {
+            self.processing_tasks_count += 1;
+            self.update_status_bar();
+
             let current_path = self.panes[active_idx].get_current_path();
             fs.request_create_file(current_path.to_path_buf());
         }
@@ -374,6 +401,8 @@ impl WindowState {
         }
 
         if let Some(fs) = &self.file_service {
+            self.processing_tasks_count += 1;
+            self.update_status_bar();
             fs.request_delete_items(paths_to_delete);
         }
     }
@@ -388,6 +417,8 @@ impl WindowState {
                 let dest_idx = (active_idx + 1) % pane_count;
                 let dest_path_buf = self.panes[dest_idx].get_current_path().to_path_buf();
                 if let Some(fs) = &self.file_service {
+                    self.processing_tasks_count += 1;
+                    self.update_status_bar();
                     if !is_move {
                         fs.request_copy_items(paths, dest_path_buf);
                     } else {
@@ -416,6 +447,8 @@ impl WindowState {
 
                     let dest_path = PathBuf::from(dest_str);
                     if let Some(fs) = &self.file_service {
+                        self.processing_tasks_count += 1;
+                        self.update_status_bar();
                         if !is_move {
                             fs.request_copy_items(paths, dest_path);
                         } else {
@@ -435,6 +468,8 @@ impl WindowState {
                     if let Some(new_attributes) = dialog.show(&item.name, item.attributes) {
                         if new_attributes != item.attributes {
                             if let Some(fs) = &self.file_service {
+                                self.processing_tasks_count += 1;
+                                self.update_status_bar();
                                 fs.request_change_attributes(item.path.clone(), new_attributes);
                             }
                         }
