@@ -424,8 +424,31 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
+    struct ComGuard;
+
+    impl ComGuard {
+        fn new() -> Self {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            ComGuard
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+
     #[test]
     fn test_list_directory() {
+        // list_directory uses FindFirstFileW which doesn't need COM, but good to have consistency if it changes.
+        // Actually it doesn't need it right now.
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let temp_path = temp_dir.path();
         let file_path = temp_path.join("test_file.txt");
@@ -467,5 +490,111 @@ mod tests {
         let parent_entry = parent_entry.unwrap();
         assert_eq!(parent_entry.file_type, FileType::ParentDir);
         assert_eq!(parent_entry.path, temp_path.to_path_buf());
+    }
+
+    #[test]
+    fn test_create_dir() {
+        let _com = ComGuard::new();
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_path = temp_dir.path();
+        let fs = LocalFileSystem::new();
+
+        // New Folder creation usually creates "New Folder"
+        fs.create_dir(temp_path, None)
+            .expect("Failed to create directory");
+
+        // IFileOperation is async or might take time, but here it waits.
+        // However, "New Folder" might collide if running multiple times, but here it's fresh temp dir.
+        let new_folder_path = temp_path.join("New Folder");
+        assert!(new_folder_path.exists());
+    }
+
+    #[test]
+    fn test_create_file() {
+        let _com = ComGuard::new(); // create_file uses basic fs IO but keeping structure
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_path = temp_dir.path();
+        let fs = LocalFileSystem::new();
+
+        let new_file_path = fs
+            .create_file(temp_path, "new_file.txt")
+            .expect("Failed to create file");
+
+        assert!(new_file_path.exists());
+        assert_eq!(new_file_path.file_name().unwrap(), "new_file.txt");
+    }
+
+    #[test]
+    fn test_rename() {
+        let _com = ComGuard::new();
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_path = temp_dir.path();
+        let file_path = temp_path.join("old_name.txt");
+        File::create(&file_path).expect("Failed to create file");
+
+        let fs = LocalFileSystem::new();
+        fs.rename(&file_path, "new_name.txt", None)
+            .expect("Failed to rename");
+
+        assert!(!file_path.exists());
+        assert!(temp_path.join("new_name.txt").exists());
+    }
+
+    #[test]
+    fn test_copy_items() {
+        let _com = ComGuard::new();
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_path = temp_dir.path();
+        let source_dir = temp_path.join("source");
+        std::fs::create_dir(&source_dir).expect("Failed to create source dir");
+        let file_path = source_dir.join("test_copy.txt");
+        File::create(&file_path).expect("Failed to create file");
+
+        let dest_dir = temp_path.join("dest");
+        std::fs::create_dir(&dest_dir).expect("Failed to create dest dir");
+
+        let fs = LocalFileSystem::new();
+        fs.copy_items(&[file_path.clone()], &dest_dir, None)
+            .expect("Failed to copy items");
+
+        assert!(file_path.exists()); // Original should still exist
+        assert!(dest_dir.join("test_copy.txt").exists());
+    }
+
+    #[test]
+    fn test_move_items() {
+        let _com = ComGuard::new();
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_path = temp_dir.path();
+        let source_dir = temp_path.join("source");
+        std::fs::create_dir(&source_dir).expect("Failed to create source dir");
+        let file_path = source_dir.join("test_move.txt");
+        File::create(&file_path).expect("Failed to create file");
+
+        let dest_dir = temp_path.join("dest");
+        std::fs::create_dir(&dest_dir).expect("Failed to create dest dir");
+
+        let fs = LocalFileSystem::new();
+        fs.move_items(&[file_path.clone()], &dest_dir, None)
+            .expect("Failed to move items");
+
+        assert!(!file_path.exists()); // Original should be gone
+        assert!(dest_dir.join("test_move.txt").exists());
+    }
+
+    #[test]
+    fn test_delete_items() {
+        let _com = ComGuard::new();
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_path = temp_dir.path();
+        let file_path = temp_path.join("test_delete.txt");
+        File::create(&file_path).expect("Failed to create file");
+
+        let fs = LocalFileSystem::new();
+        fs.delete_items(&[file_path.clone()], None)
+            .expect("Failed to delete items");
+
+        // Wait a bit for async operation? IFileOperation PerformOperations is synchronous usually.
+        assert!(!file_path.exists());
     }
 }
