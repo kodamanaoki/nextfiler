@@ -270,9 +270,14 @@ impl FileSystem for LocalFileSystem {
             file_op.SetOperationFlags(FOF_RENAMEONCOLLISION)?;
 
             let dst_str = dest.to_string_lossy();
+            log::info!("copy_items: dest = {}", dst_str); // Debug log
             let dst_wide: Vec<u16> = dst_str.encode_utf16().chain(std::iter::once(0)).collect();
-            let dst_item: IShellItem =
-                SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None)?;
+
+            let dst_item_res = SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None);
+            if let Err(ref e) = dst_item_res {
+                log::error!("SHCreateItemFromParsingName (dest) failed: {:?}", e);
+            }
+            let dst_item: IShellItem = dst_item_res?;
 
             for src in srcs {
                 let src_str = src.to_string_lossy();
@@ -286,7 +291,12 @@ impl FileSystem for LocalFileSystem {
                     let _ = file_op.CopyItem(&src_item, &dst_item, None, None);
                 }
             }
-            file_op.PerformOperations()?;
+            // PerformOperations
+            let op_result = file_op.PerformOperations();
+            if let Err(e) = op_result {
+                // Avoid using e.message() or ? which might trigger the panic
+                return Err(format!("File operation failed with HRESULT: {:?}", e.code()).into());
+            }
         }
         Ok(())
     }
