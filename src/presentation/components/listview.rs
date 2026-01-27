@@ -182,6 +182,27 @@ impl ListView {
         }
     }
 
+    pub fn get_selected_item_indices(&self) -> Vec<i32> {
+        let mut indices = Vec::new();
+        unsafe {
+            let mut idx = -1;
+            loop {
+                let next_idx = SendMessageW(
+                    self.handle,
+                    windows::Win32::UI::Controls::LVM_GETNEXTITEM,
+                    WPARAM(idx as usize),
+                    LPARAM(windows::Win32::UI::Controls::LVNI_SELECTED as isize),
+                );
+                if next_idx.0 == -1 {
+                    break;
+                }
+                indices.push(next_idx.0 as i32);
+                idx = next_idx.0 as i32;
+            }
+        }
+        indices
+    }
+
     pub fn get_focused_item_index(&self) -> Option<i32> {
         unsafe {
             let idx = SendMessageW(

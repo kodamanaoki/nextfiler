@@ -1,2 +1,3 @@
 pub mod file_operation_dialog;
 pub mod property_dialog;
+pub mod timestamp_dialog;

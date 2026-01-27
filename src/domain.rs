@@ -112,6 +112,14 @@ mod tests {
         ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
+
+        fn update_last_modified(
+            &self,
+            _path: &Path,
+            _time: std::time::SystemTime,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
     }
 
     #[test]

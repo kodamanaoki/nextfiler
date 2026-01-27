@@ -1,5 +1,6 @@
 use crate::domain::file_system::{FileItem, FileSystem, FileType};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use windows::Win32::Foundation::{HWND, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES, FindClose, FindFirstFileW, FindNextFileW,
@@ -369,6 +370,7 @@ impl FileSystem for LocalFileSystem {
         Ok(())
     }
 
+    /// duplicate item
     fn duplicate_item(
         &self,
         src: &Path,
@@ -413,6 +415,63 @@ impl FileSystem for LocalFileSystem {
                 return Err("Source has no parent".into());
             }
         }
+        Ok(())
+    }
+
+    fn update_last_modified(
+        &self,
+        path: &Path,
+        time: SystemTime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SetFileTime,
+        };
+
+        // Convert SystemTime to FILETIME
+        // SystemTime is counted from 1970-01-01, FILETIME from 1601-01-01.
+        // Rust's std::os::windows::fs::MetadataExt can give u64 filetime, but converting from SystemTime manually is needed or use a crate.
+        // Actually, since 1.60, `File::set_modified` is simpler, but for directory we need handle.
+        // Let's do manual conversion or use bit shifting.
+        // 116444736000000000 is the offset in 100ns intervals between 1601 and 1970.
+        let duration = time
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        let intervals = duration.as_nanos() as u64 / 100 + 116444736000000000;
+        let ft = FILETIME {
+            dwLowDateTime: (intervals & 0xFFFFFFFF) as u32,
+            dwHighDateTime: (intervals >> 32) as u32,
+        };
+
+        let path_str = path.to_string_lossy();
+        let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+
+        unsafe {
+            // FILE_FLAG_BACKUP_SEMANTICS is required to open a directory handle
+            let handle = CreateFileW(
+                PCWSTR(path_wide.as_ptr()),
+                FILE_WRITE_ATTRIBUTES.0, // Access
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )?;
+
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(format!("Failed to open file: {}", path_str).into());
+            }
+
+            // Set LastWriteTime
+            let result = SetFileTime(handle, None, None, Some(&ft));
+            let _ = windows::Win32::Foundation::CloseHandle(handle);
+
+            if result.is_err() {
+                return Err(format!("Failed to set file time: {}", path_str).into());
+            }
+        }
+
         Ok(())
     }
 }
@@ -596,5 +655,57 @@ mod tests {
 
         // Wait a bit for async operation? IFileOperation PerformOperations is synchronous usually.
         assert!(!file_path.exists());
+    }
+
+    #[test]
+    fn test_update_last_modified() {
+        let _com = ComGuard::new();
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let temp_path = temp_dir.path();
+        let file_path = temp_path.join("test_timestamp.txt");
+        File::create(&file_path).expect("Failed to create file");
+
+        let fs = LocalFileSystem::new();
+
+        // Define a time clearly in the past/future
+        // Note: Windows FILETIME resolution is high, but SystemTime might vary.
+        // Let's use SystemTime::now() + 1 hour.
+        let new_time = SystemTime::now() + std::time::Duration::from_secs(3600);
+
+        fs.update_last_modified(&file_path, new_time)
+            .expect("Failed to update last modified time");
+
+        let metadata = std::fs::metadata(&file_path).expect("Failed to get metadata");
+        let modified = metadata.modified().expect("Failed to get modified time");
+
+        // Check difference. It should be very close to new_time.
+        let diff = modified
+            .duration_since(new_time)
+            .unwrap_or_else(|e| e.duration());
+
+        assert!(diff.as_secs() < 2, "Time difference too large: {:?}", diff);
+
+        // Test Directory
+        let dir_path = temp_path.join("test_timestamp_dir");
+        std::fs::create_dir(&dir_path).expect("Failed to create dir");
+
+        let new_time_dir = SystemTime::now() - std::time::Duration::from_secs(3600);
+        fs.update_last_modified(&dir_path, new_time_dir)
+            .expect("Failed to update dir last modified time");
+
+        let metadata_dir = std::fs::metadata(&dir_path).expect("Failed to get dir metadata");
+        let modified_dir = metadata_dir
+            .modified()
+            .expect("Failed to get dir modified time");
+
+        let diff_dir = modified_dir
+            .duration_since(new_time_dir)
+            .unwrap_or_else(|e| e.duration());
+
+        assert!(
+            diff_dir.as_secs() < 2,
+            "Dir time difference too large: {:?}",
+            diff_dir
+        );
     }
 }

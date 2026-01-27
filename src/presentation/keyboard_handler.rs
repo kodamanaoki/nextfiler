@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 // Constants for custom keys
+pub const KEY_T: u16 = 0x54;
 pub const KEY_C: u16 = 0x43;
 pub const KEY_D: u16 = 0x44;
 pub const KEY_K: u16 = 0x4B;
@@ -111,6 +112,7 @@ impl KeyboardHandler {
                     | KEY_E
                     | KEY_I
                     | KEY_B
+                    | KEY_T
             );
             if is_command_key {
                 // 検索モード中なら終了
@@ -208,6 +210,8 @@ impl KeyboardHandler {
             state.handle_show_file_properties(state.active_pane_index, window);
         } else if vkey == KEY_B {
             state.handle_duplicate_file(state.active_pane_index, window);
+        } else if vkey == KEY_T {
+            state.handle_update_timestamp(state.active_pane_index, window);
         } else if vkey == VK_DELETE.0 || vkey == KEY_D {
             state.handle_batch_delete(state.active_pane_index);
         } else if vkey == KEY_C {

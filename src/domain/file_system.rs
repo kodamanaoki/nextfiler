@@ -132,4 +132,11 @@ pub trait FileSystem: Send + Sync {
         new_name: &str,
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>>;
+
+    /// Update the last modified time of a file or directory
+    fn update_last_modified(
+        &self,
+        path: &Path,
+        time: SystemTime,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 }

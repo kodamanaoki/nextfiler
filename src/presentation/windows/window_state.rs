@@ -8,9 +8,10 @@ use crate::presentation::components::listview::ListView;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
@@ -514,6 +515,103 @@ impl WindowState {
                             fs.request_change_attributes(path, new_attributes);
                         }
                     }
+                }
+            }
+        }
+    }
+
+    pub fn handle_update_timestamp(&mut self, active_idx: usize, window: HWND) {
+        let (targets, default_time) = {
+            let pane = &self.panes[active_idx];
+            let mut targets = Vec::new();
+            let mut default_time = SystemTime::now();
+
+            if let Some(lv) = &pane.list_view {
+                // Check selection first
+                let indices = lv.get_selected_item_indices();
+                if !indices.is_empty() {
+                    for idx in indices {
+                        if let Some(item) = pane.current_items.get(idx as usize) {
+                            targets.push(item.path.clone());
+                            // Use the first item's time as default
+                            if targets.len() == 1 {
+                                // item.last_modified is Option<SystemTime>
+                                // If None, maybe use now or UNKNOWN
+                                if let Some(t) = item.last_modified {
+                                    default_time = t;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Fallback to focused item
+                    if let Some(idx) = lv.get_focused_item_index() {
+                        if let Some(item) = pane.current_items.get(idx as usize) {
+                            targets.push(item.path.clone());
+                            if let Some(t) = item.last_modified {
+                                default_time = t;
+                            }
+                        }
+                    }
+                }
+            }
+            (targets, default_time)
+        };
+
+        if targets.is_empty() {
+            return;
+        }
+
+        // Format default time to "YYYY-MM-DD HH:MM:SS"
+        let dt: DateTime<Local> = default_time.into();
+        let time_str = dt.format("%Y-%m-%d %H:%M:%S").to_string();
+
+        let dialog = crate::presentation::dialogs::timestamp_dialog::TimestampDialog::new(window);
+        if let Some(input_str) = dialog.show("タイムスタンプ変更", &time_str) {
+            // Parse input
+            // NaiveDateTime::parse_from_str expects exact format
+            if let Ok(naive_dt) = NaiveDateTime::parse_from_str(&input_str, "%Y-%m-%d %H:%M:%S") {
+                // Convert NaiveDateTime (Local) to SystemTime
+                // Need to assume Local time zone
+                // use Local.from_local_datetime
+                if let Some(local_dt) = Local.from_local_datetime(&naive_dt).single() {
+                    let system_time: SystemTime = local_dt.into();
+
+                    // Apply to all targets
+                    // Since this is synchronous and simple, doing it here.
+                    // Ideally should use FileService/async if it takes time.
+                    for path in targets {
+                        if let Err(e) = self.file_system.update_last_modified(&path, system_time) {
+                            log::error!("Failed to update timestamp for {:?}: {:?}", path, e);
+                            // Show error? For now just log.
+                        }
+                    }
+                    // Refresh pane
+                    let _ = self.refresh_active_pane(None);
+                } else {
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        MB_ICONERROR, MB_OK, MessageBoxW,
+                    };
+                    use windows::core::w;
+                    unsafe {
+                        MessageBoxW(
+                            window,
+                            w!("無効な日時です (Ambiguous or Invalid)"),
+                            w!("エラー"),
+                            MB_OK | MB_ICONERROR,
+                        );
+                    }
+                }
+            } else {
+                use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+                use windows::core::w;
+                unsafe {
+                    MessageBoxW(
+                        window,
+                        w!("日時の形式が正しくありません (YYYY-MM-DD HH:MM:SS)"),
+                        w!("エラー"),
+                        MB_OK | MB_ICONERROR,
+                    );
                 }
             }
         }
