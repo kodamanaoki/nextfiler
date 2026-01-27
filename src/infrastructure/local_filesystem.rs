@@ -269,6 +269,15 @@ impl FileSystem for LocalFileSystem {
             }
             file_op.SetOperationFlags(FOF_RENAMEONCOLLISION)?;
 
+            // Ensure destination directory exists
+            if !dest.exists() {
+                log::info!("copy_items: Creating destination directory: {:?}", dest);
+                if let Err(e) = std::fs::create_dir_all(dest) {
+                    log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
+                    return Err(Box::new(e));
+                }
+            }
+
             let dst_str = dest.to_string_lossy();
             log::info!("copy_items: dest = {}", dst_str); // Debug log
             let dst_wide: Vec<u16> = dst_str.encode_utf16().chain(std::iter::once(0)).collect();
@@ -316,6 +325,15 @@ impl FileSystem for LocalFileSystem {
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
             file_op.SetOperationFlags(FOF_ALLOWUNDO)?;
+
+            // Ensure destination directory exists
+            if !dest.exists() {
+                log::info!("move_items: Creating destination directory: {:?}", dest);
+                if let Err(e) = std::fs::create_dir_all(dest) {
+                    log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
+                    return Err(Box::new(e));
+                }
+            }
 
             let dst_str = dest.to_string_lossy();
             let dst_wide: Vec<u16> = dst_str.encode_utf16().chain(std::iter::once(0)).collect();
