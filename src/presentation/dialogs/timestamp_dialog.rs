@@ -1,25 +1,32 @@
+use chrono::{Datelike, Local, TimeZone, Timelike};
 use std::cell::RefCell;
 use std::rc::Rc;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use std::time::SystemTime;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::EM_LIMITTEXT;
-use windows::Win32::UI::Controls::EM_SETSEL;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Controls::{
+    DTM_GETSYSTEMTIME, DTM_SETFORMATW, DTM_SETSYSTEMTIME, GDT_VALID,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    ES_AUTOHSCROLL, GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IDC_ARROW,
-    LoadCursorW, MSG, RegisterClassW, SendMessageW, SetWindowTextW, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    GetMessageW, GetWindowRect, IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG, RegisterClassW,
+    SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_DESTROY, WM_KEYDOWN, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
+
+// DateTimePicker constants
+const DATETIMEPICK_CLASSW: PCWSTR = w!("SysDateTimePick32");
+const DTS_UPDOWN: u32 = 1;
 
 // Shared state for the dialog instance
 struct DialogState {
     window: HWND,
-    edit_handle: HWND,
-    result_input: Option<String>,
-    initial_input: String,
+    dtp_handle: HWND,
+    result_input: Option<SystemTime>,
+    initial_time: SystemTime,
 }
 
 pub struct TimestampDialog {
@@ -31,7 +38,7 @@ impl TimestampDialog {
         Self { parent }
     }
 
-    pub fn show(&self, title: &str, initial_timestamp: &str) -> Option<String> {
+    pub fn show(&self, title: &str, initial_timestamp: SystemTime) -> Option<SystemTime> {
         unsafe {
             let instance = GetModuleHandleW(None).unwrap();
             let class_name = w!("NextFilerTimestampDialog");
@@ -64,9 +71,9 @@ impl TimestampDialog {
             // Create state
             let state = Rc::new(RefCell::new(DialogState {
                 window: HWND(0),
-                edit_handle: HWND(0),
+                dtp_handle: HWND(0),
                 result_input: None,
-                initial_input: initial_timestamp.to_string(),
+                initial_time: initial_timestamp,
             }));
             // Raw pointer to pass to CreateWindow
             let state_ptr = Rc::into_raw(state.clone());
@@ -92,14 +99,16 @@ impl TimestampDialog {
             }
 
             // Disable parent
-            EnableWindow(self.parent, false);
+            let _ = EnableWindow(self.parent, false);
 
             // Message loop
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).into() {
+                if IsDialogMessageW(handle, &message).as_bool() {
+                    continue;
+                }
+
                 if message.message == WM_KEYDOWN && message.wParam.0 == VK_ESCAPE.0 as usize {
-                    EnableWindow(self.parent, true);
-                    SetFocus(self.parent);
                     let _ = DestroyWindow(handle);
                 }
                 TranslateMessage(&message);
@@ -111,31 +120,13 @@ impl TimestampDialog {
             }
 
             // Enable parent
-            EnableWindow(self.parent, true);
+            let _ = EnableWindow(self.parent, true);
+            let _ = SetFocus(self.parent);
 
             // Re-acquire Rc to get result
             let state = Rc::from_raw(state_ptr);
-            state.borrow().result_input.clone()
+            state.borrow().result_input
         }
-    }
-
-    unsafe extern "system" fn edit_subclass_proc(
-        window: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        // Special handling for Enter key in Edit control
-        if message == WM_KEYDOWN && wparam.0 == VK_RETURN.0 as usize {
-            unsafe {
-                let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(window);
-                if parent.0 != 0 {
-                    SendMessageW(parent, WM_COMMAND, WPARAM(1), LPARAM(0));
-                }
-            }
-            return LRESULT(0);
-        }
-        unsafe { DefWindowProcW(window, message, wparam, lparam) }
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -155,18 +146,16 @@ impl TimestampDialog {
                     state_ptr as isize,
                 );
 
-                let (edit_handle, initial_input) = {
+                let (dtp_handle, initial_time) = {
                     let mut state = (*state_ptr).borrow_mut();
                     state.window = window;
 
-                    // Edit Box
-                    let edit_h = CreateWindowExW(
-                        WINDOW_EX_STYLE(
-                            windows::Win32::UI::WindowsAndMessaging::WS_EX_CLIENTEDGE.0,
-                        ),
-                        w!("EDIT"),
-                        w!(""),
-                        WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                    // DateTimePicker
+                    let h_dtp = CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        DATETIMEPICK_CLASSW,
+                        PCWSTR::null(),
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(DTS_UPDOWN),
                         20,
                         30,
                         240,
@@ -176,37 +165,34 @@ impl TimestampDialog {
                         GetModuleHandleW(None).unwrap(),
                         None,
                     );
-                    state.edit_handle = edit_h;
+                    state.dtp_handle = h_dtp;
 
-                    // Subclass to handle Enter key
-                    windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                        edit_h,
-                        windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
-                        (Self::edit_subclass_proc as usize) as isize,
+                    // Set format: yyyy-MM-dd HH:mm:ss
+                    SendMessageW(
+                        h_dtp,
+                        DTM_SETFORMATW,
+                        WPARAM(0),
+                        LPARAM(w!("yyyy-MM-dd HH:mm:ss").as_ptr() as isize),
                     );
 
-                    // Limit text length to 19 characters (YYYY-MM-DD HH:MM:SS)
-                    let _ = SendMessageW(edit_h, EM_LIMITTEXT, WPARAM(19), LPARAM(0));
-
-                    (edit_h, state.initial_input.clone())
+                    (h_dtp, state.initial_time)
                 };
 
-                // Set initial text
-                let text_wide: Vec<u16> = initial_input
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
-
-                // Select all
-                let _ = SendMessageW(edit_handle, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                // Set initial time
+                let st = system_time_to_st(initial_time);
+                SendMessageW(
+                    dtp_handle,
+                    DTM_SETSYSTEMTIME,
+                    WPARAM(GDT_VALID.0 as usize),
+                    LPARAM(&st as *const _ as isize),
+                );
 
                 // OK Button
                 let _ = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     w!("OK"),
-                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                     50,
                     70,
                     80,
@@ -222,7 +208,7 @@ impl TimestampDialog {
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     w!("Cancel"),
-                    WS_CHILD | WS_VISIBLE,
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                     150,
                     70,
                     80,
@@ -233,9 +219,7 @@ impl TimestampDialog {
                     None,
                 );
 
-                // Set Focus to Edit
-                let _ = SetFocus(edit_handle);
-
+                let _ = SetFocus(dtp_handle);
                 return LRESULT(0);
             }
         }
@@ -254,40 +238,30 @@ impl TimestampDialog {
                 WM_COMMAND => {
                     let id = (wparam.0 as u32) & 0xFFFF;
 
-                    let restore_parent = || {
-                        let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(window);
-                        if parent.0 != 0 {
-                            EnableWindow(parent, true);
-                            SetFocus(parent);
-                        }
-                    };
-
                     if id == 1 {
                         // OK
-                        let edit_handle = (*state_ptr).borrow().edit_handle;
-
-                        let len = GetWindowTextLengthW(edit_handle);
-                        let mut buffer = vec![0u16; (len + 1) as usize];
-                        GetWindowTextW(edit_handle, &mut buffer);
-                        let result = String::from_utf16_lossy(&buffer[..len as usize]);
-
-                        (*state_ptr).borrow_mut().result_input = Some(result);
-                        restore_parent();
+                        let dtp_handle = (*state_ptr).borrow().dtp_handle;
+                        let mut st = SYSTEMTIME::default();
+                        if SendMessageW(
+                            dtp_handle,
+                            DTM_GETSYSTEMTIME,
+                            WPARAM(0),
+                            LPARAM(&mut st as *mut _ as isize),
+                        )
+                        .0 == GDT_VALID.0 as isize
+                        {
+                            let result = st_to_system_time(st);
+                            (*state_ptr).borrow_mut().result_input = Some(result);
+                        }
                         let _ = DestroyWindow(window);
                     } else if id == 2 {
                         // Cancel
                         (*state_ptr).borrow_mut().result_input = None;
-                        restore_parent();
                         let _ = DestroyWindow(window);
                     }
                     LRESULT(0)
                 }
                 WM_CLOSE => {
-                    let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(window);
-                    if parent.0 != 0 {
-                        EnableWindow(parent, true);
-                        SetFocus(parent);
-                    }
                     let _ = DestroyWindow(window);
                     LRESULT(0)
                 }
@@ -296,4 +270,33 @@ impl TimestampDialog {
             }
         }
     }
+}
+
+fn system_time_to_st(st: SystemTime) -> SYSTEMTIME {
+    let dt = chrono::DateTime::<Local>::from(st);
+    SYSTEMTIME {
+        wYear: dt.year() as u16,
+        wMonth: dt.month() as u16,
+        wDay: dt.day() as u16,
+        wHour: dt.hour() as u16,
+        wMinute: dt.minute() as u16,
+        wSecond: dt.second() as u16,
+        wMilliseconds: 0,
+        ..Default::default()
+    }
+}
+
+fn st_to_system_time(st: SYSTEMTIME) -> SystemTime {
+    let dt = Local
+        .with_ymd_and_hms(
+            st.wYear as i32,
+            st.wMonth as u32,
+            st.wDay as u32,
+            st.wHour as u32,
+            st.wMinute as u32,
+            st.wSecond as u32,
+        )
+        .single()
+        .unwrap_or_else(Local::now);
+    dt.into()
 }

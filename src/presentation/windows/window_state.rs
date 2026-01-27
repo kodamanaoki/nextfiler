@@ -8,7 +8,6 @@ use crate::presentation::components::listview::ListView;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
-use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
@@ -562,58 +561,16 @@ impl WindowState {
             return;
         }
 
-        // Format default time to "YYYY-MM-DD HH:MM:SS"
-        let dt: DateTime<Local> = default_time.into();
-        let time_str = dt.format("%Y-%m-%d %H:%M:%S").to_string();
-
         let dialog = crate::presentation::dialogs::timestamp_dialog::TimestampDialog::new(window);
-        if let Some(input_str) = dialog.show("タイムスタンプ変更", &time_str) {
-            // Parse input
-            // NaiveDateTime::parse_from_str expects exact format
-            if let Ok(naive_dt) = NaiveDateTime::parse_from_str(&input_str, "%Y-%m-%d %H:%M:%S") {
-                // Convert NaiveDateTime (Local) to SystemTime
-                // Need to assume Local time zone
-                // use Local.from_local_datetime
-                if let Some(local_dt) = Local.from_local_datetime(&naive_dt).single() {
-                    let system_time: SystemTime = local_dt.into();
-
-                    // Apply to all targets
-                    // Since this is synchronous and simple, doing it here.
-                    // Ideally should use FileService/async if it takes time.
-                    for path in targets {
-                        if let Err(e) = self.file_system.update_last_modified(&path, system_time) {
-                            log::error!("Failed to update timestamp for {:?}: {:?}", path, e);
-                            // Show error? For now just log.
-                        }
-                    }
-                    // Refresh pane
-                    let _ = self.refresh_active_pane(None);
-                } else {
-                    use windows::Win32::UI::WindowsAndMessaging::{
-                        MB_ICONERROR, MB_OK, MessageBoxW,
-                    };
-                    use windows::core::w;
-                    unsafe {
-                        MessageBoxW(
-                            window,
-                            w!("無効な日時です (Ambiguous or Invalid)"),
-                            w!("エラー"),
-                            MB_OK | MB_ICONERROR,
-                        );
-                    }
-                }
-            } else {
-                use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-                use windows::core::w;
-                unsafe {
-                    MessageBoxW(
-                        window,
-                        w!("日時の形式が正しくありません (YYYY-MM-DD HH:MM:SS)"),
-                        w!("エラー"),
-                        MB_OK | MB_ICONERROR,
-                    );
+        if let Some(system_time) = dialog.show("タイムスタンプ変更", default_time) {
+            // Apply to all targets
+            for path in targets {
+                if let Err(e) = self.file_system.update_last_modified(&path, system_time) {
+                    log::error!("Failed to update timestamp for {:?}: {:?}", path, e);
                 }
             }
+            // Refresh pane
+            let _ = self.refresh_active_pane(None);
         }
     }
 

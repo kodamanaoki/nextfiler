@@ -1,6 +1,6 @@
 use crate::domain::file_system::{FileItem, FileSystem, FileType};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{HWND, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES, FindClose, FindFirstFileW, FindNextFileW,
@@ -88,8 +88,14 @@ impl FileSystem for LocalFileSystem {
                     let size =
                         ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
 
-                    // Convert FILETIME to SystemTime logic skipped
-                    let last_modified = None;
+                    // Convert FILETIME to SystemTime
+                    let last_modified = {
+                        let ft = find_data.ftLastWriteTime;
+                        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+                        // 1601-01-01 to 1970-01-01 is 11644473600 seconds
+                        let unix_ticks = ticks.saturating_sub(11644473600 * 10_000_000);
+                        Some(UNIX_EPOCH + std::time::Duration::from_nanos(unix_ticks * 100))
+                    };
 
                     let full_path = path.join(&name);
 
@@ -526,6 +532,7 @@ mod tests {
         for item in items {
             if item.name == "test_file.txt" {
                 assert_eq!(item.file_type, FileType::File);
+                assert!(item.last_modified.is_some());
                 found_file = true;
             } else if item.name == "test_subdir" {
                 assert_eq!(item.file_type, FileType::Directory);

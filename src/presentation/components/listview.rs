@@ -1,7 +1,7 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
-    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVS_EX_CHECKBOXES, LVS_REPORT, LVS_SHOWSELALWAYS, WC_LISTVIEWW,
+    ICC_DATE_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_CHECKBOXES, LVS_REPORT, LVS_SHOWSELALWAYS, WC_LISTVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, HMENU, SendMessageW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE,
@@ -19,7 +19,7 @@ impl ListView {
             // Initialize Common Controls
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: ICC_LISTVIEW_CLASSES,
+                dwICC: ICC_LISTVIEW_CLASSES | ICC_DATE_CLASSES,
             };
             InitCommonControlsEx(&icce);
 

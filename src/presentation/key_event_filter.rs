@@ -4,7 +4,7 @@
 
 use crate::presentation::keyboard_handler::{
     KEY_1, KEY_2, KEY_A, KEY_B, KEY_BACKSLASH, KEY_C, KEY_D, KEY_E, KEY_I, KEY_K, KEY_L, KEY_M,
-    KEY_N, KEY_R,
+    KEY_N, KEY_R, KEY_T,
 };
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
@@ -37,6 +37,18 @@ impl KeyEventFilter {
 
         unsafe {
             let vkey = message.wParam.0 as u16;
+
+            // フォーカス状態を確認
+            let focus_hwnd = GetFocus();
+
+            // メインウィンドウまたはその直接の子（リストビュー等）以外にフォーカスがある場合は
+            // 他のダイアログやコントロールへの入力とみなし、フィルタリングをスキップする
+            if focus_hwnd != self.main_hwnd {
+                let focus_parent = GetParent(focus_hwnd);
+                if focus_parent != self.main_hwnd {
+                    return false;
+                }
+            }
 
             // 各コントロールのハンドルを取得
             let list_hwnd = GetDlgItem(self.main_hwnd, 1); // ID_LISTVIEW
@@ -159,6 +171,7 @@ impl KeyEventFilter {
             || vkey == KEY_N // Added KEY_N
             || vkey == KEY_E
             || vkey == KEY_I
+            || vkey == KEY_T
             || vkey == KEY_B
             || vkey == VK_DELETE.0
             || vkey == KEY_D
