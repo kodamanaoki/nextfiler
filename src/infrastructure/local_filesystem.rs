@@ -24,6 +24,18 @@ impl LocalFileSystem {
 impl FileSystem for LocalFileSystem {
     fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
         let mut items = Vec::new();
+
+        if let Some(parent) = path.parent() {
+            items.push(FileItem::new(
+                "..".to_string(),
+                parent.to_path_buf(),
+                FileType::ParentDir,
+                0,
+                None,
+                FILE_ATTRIBUTE_DIRECTORY.0,
+            ));
+        }
+
         let path_str = path.to_string_lossy().to_string();
         // Append \* to list contents
         let pattern = if path_str.ends_with('\\') {
@@ -440,5 +452,20 @@ mod tests {
         }
         assert!(found_file);
         assert!(found_dir);
+
+        // Test listing subdirectory to verify ".." exists and points to parent
+        let sub_items = fs
+            .list_directory(&dir_path)
+            .expect("Failed to list subdirectory");
+
+        // Find ".."
+        let parent_entry = sub_items.iter().find(|i| i.name == "..");
+        assert!(
+            parent_entry.is_some(),
+            "'..' entry not found in subdirectory"
+        );
+        let parent_entry = parent_entry.unwrap();
+        assert_eq!(parent_entry.file_type, FileType::ParentDir);
+        assert_eq!(parent_entry.path, temp_path.to_path_buf());
     }
 }

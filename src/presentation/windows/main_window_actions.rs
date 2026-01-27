@@ -160,34 +160,50 @@ impl MainWindowActions {
                 // Double click or Enter
                 let active_idx = state.active_pane_index;
                 let mut target_path = None;
+                let mut target_select_name = Some("".to_string()); // Default to reset to top
 
                 if let Some(lv) = &state.panes[active_idx].list_view {
                     if let Some(index) = lv.get_focused_item_index() {
                         if let Some(item) =
                             state.panes[active_idx].current_items.get(index as usize)
                         {
-                            if item.file_type.is_dir() {
-                                target_path = Some(item.path.clone());
-                            } else {
-                                // Handle file execution
-                                use windows::Win32::UI::Shell::ShellExecuteW;
-                                use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-                                use windows::core::PCWSTR;
+                            match item.file_type {
+                                crate::domain::FileType::ParentDir => {
+                                    target_path = Some(item.path.clone());
+                                    // Get current folder name to select it in the parent view
+                                    let current_path = state.panes[active_idx]
+                                        .navigator
+                                        .get_current_path()
+                                        .to_path_buf();
+                                    if let Some(name) = current_path.file_name() {
+                                        target_select_name =
+                                            Some(name.to_string_lossy().to_string());
+                                    }
+                                }
+                                crate::domain::FileType::Directory => {
+                                    target_path = Some(item.path.clone());
+                                }
+                                _ => {
+                                    // Handle file execution
+                                    use windows::Win32::UI::Shell::ShellExecuteW;
+                                    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+                                    use windows::core::PCWSTR;
 
-                                let path_hstring = windows::core::HSTRING::from(
-                                    &item.path.to_string_lossy().to_string(),
-                                );
-                                let operation = windows::core::w!("open");
-
-                                unsafe {
-                                    let _ = ShellExecuteW(
-                                        window,
-                                        operation,
-                                        PCWSTR(path_hstring.as_ptr()),
-                                        PCWSTR::null(),
-                                        PCWSTR::null(),
-                                        SW_SHOW,
+                                    let path_hstring = windows::core::HSTRING::from(
+                                        &item.path.to_string_lossy().to_string(),
                                     );
+                                    let operation = windows::core::w!("open");
+
+                                    unsafe {
+                                        let _ = ShellExecuteW(
+                                            window,
+                                            operation,
+                                            PCWSTR(path_hstring.as_ptr()),
+                                            PCWSTR::null(),
+                                            PCWSTR::null(),
+                                            SW_SHOW,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -196,7 +212,7 @@ impl MainWindowActions {
 
                 if let Some(path) = target_path {
                     if state.panes[active_idx].navigator.set_path(path).is_ok() {
-                        let _ = state.refresh_active_pane(Some(""));
+                        let _ = state.refresh_active_pane(target_select_name.as_deref());
                     }
                 }
             } else if code == NM_CLICK {

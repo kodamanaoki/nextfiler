@@ -188,6 +188,7 @@ impl WindowState {
                         crate::domain::FileType::File => "File",
                         crate::domain::FileType::Symlink => "Symlink",
                         crate::domain::FileType::Unknown => "Unknown",
+                        crate::domain::FileType::ParentDir => "",
                     };
 
                     let date_str = "----";

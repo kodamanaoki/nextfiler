@@ -9,11 +9,12 @@ pub enum FileType {
     Symlink,
     #[allow(dead_code)]
     Unknown,
+    ParentDir,
 }
 
 impl FileType {
     pub fn is_dir(&self) -> bool {
-        matches!(self, FileType::Directory)
+        matches!(self, FileType::Directory | FileType::ParentDir)
     }
 }
 
