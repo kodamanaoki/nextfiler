@@ -1,7 +1,9 @@
 use i18n_embed::DesktopLanguageRequester;
 use i18n_embed::fluent::{FluentLanguageLoader, fluent_language_loader};
 use rust_embed::RustEmbed;
+use std::str::FromStr;
 use std::sync::OnceLock;
+use unic_langid::LanguageIdentifier;
 
 #[derive(RustEmbed)]
 #[folder = "assets/i18n"]
@@ -9,9 +11,20 @@ struct Localizations;
 
 pub static LOADER: OnceLock<FluentLanguageLoader> = OnceLock::new();
 
-pub fn init() {
+pub fn init(language: Option<String>) {
     let loader = fluent_language_loader!();
-    let requested_languages = DesktopLanguageRequester::requested_languages();
+
+    let requested_languages = if let Some(lang_code) = language {
+        match LanguageIdentifier::from_str(&lang_code) {
+            Ok(lang_id) => vec![lang_id],
+            Err(e) => {
+                log::error!("Invalid language code configured: {}. Using system default. Error: {}", lang_code, e);
+                DesktopLanguageRequester::requested_languages()
+            }
+        }
+    } else {
+        DesktopLanguageRequester::requested_languages()
+    };
     let _ = i18n_embed::select(&loader, &Localizations, &requested_languages);
 
     // Set fallback language to English if not found

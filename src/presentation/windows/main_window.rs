@@ -176,6 +176,7 @@ impl MainWindow {
                             is_dual_pane: state.panes.len() == 2,
                             splitter_pos: state.splitter_pos,
                         },
+                        language: state.language.clone(),
                     };
 
                     let _ = repo.save(&config);

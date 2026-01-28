@@ -16,13 +16,13 @@ use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    infrastructure::i18n::init();
+    let config_repo = ConfigRepository::new("config.toml");
+    let config = config_repo.load();
+
+    infrastructure::i18n::init(config.language.clone());
 
     let fs = Arc::new(LocalFileSystem);
     let history_manager = Arc::new(HistoryManager::new());
-
-    let config_repo = ConfigRepository::new("config.toml");
-    let config = config_repo.load();
 
     let window = MainWindow::new("NextFiler", config, config_repo, fs, history_manager)?;
     window.run()?;

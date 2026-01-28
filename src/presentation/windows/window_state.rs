@@ -23,6 +23,7 @@ pub struct WindowState {
     pub active_pane_index: usize,
     pub splitter_pos: f32, // Ratio 0.0 - 1.0
     pub is_dragging_splitter: bool,
+    pub language: Option<String>,
 
     pub address_bar: Option<AddressBar>,
     // drive_bar field removed
@@ -65,6 +66,7 @@ impl WindowState {
             active_pane_index: 0,
             splitter_pos: config.window.splitter_pos,
             is_dragging_splitter: false,
+            language: config.language.clone(),
             address_bar: None,
             // drive_bar: None,
             toolbar: None,
