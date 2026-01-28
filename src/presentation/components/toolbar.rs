@@ -26,20 +26,21 @@ impl Toolbar {
         let mut buttons = Vec::new();
 
         let items = [
-            (w!("上へ"), ID_BTN_UP),
-            (w!("コピー"), ID_BTN_COPY),
-            (w!("移動"), ID_BTN_MOVE),
-            (w!("削除"), ID_BTN_DELETE),
-            (w!("名前変更"), ID_BTN_RENAME),
-            (w!("新規フォルダ"), ID_BTN_MKDIR),
+            (crate::fl!("toolbar-up"), ID_BTN_UP),
+            (crate::fl!("toolbar-copy"), ID_BTN_COPY),
+            (crate::fl!("toolbar-move"), ID_BTN_MOVE),
+            (crate::fl!("toolbar-delete"), ID_BTN_DELETE),
+            (crate::fl!("toolbar-rename"), ID_BTN_RENAME),
+            (crate::fl!("toolbar-mkdir"), ID_BTN_MKDIR),
         ];
 
-        for (text, id) in items {
+        for (text_str, id) in items {
+            let text_wide = windows::core::HSTRING::from(&text_str);
             unsafe {
                 let handle = CreateWindowExW(
                     windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
-                    text,
+                    windows::core::PCWSTR(text_wide.as_ptr()),
                     windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
                         (WS_CHILD | WS_VISIBLE | WS_TABSTOP).0 | BS_PUSHBUTTON as u32,
                     ),

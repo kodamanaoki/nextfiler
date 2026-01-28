@@ -1,0 +1,44 @@
+menu-file = ファイル(&F)
+menu-file-exit = 終了(&X)
+menu-dir = ディレクトリ(&D)
+menu-dir-new = 新規作成(&N)
+menu-edit = 編集(&E)
+menu-edit-copy = コピー(&C)
+menu-edit-move = 移動(&M)
+menu-edit-delete = 削除(&D)
+menu-edit-rename = 名前変更(&R)
+menu-edit-select-all = すべて選択(&A)
+menu-view = 表示(&V)
+menu-view-refresh = 最新の情報に更新(&R)
+menu-tools = ツール(&T)
+menu-settings = 設定(&S)
+menu-help = ヘルプ(&H)
+menu-help-about = バージョン情報(&A)
+
+status-processing = 処理中... ({$count})
+status-items = {$count} 項目
+file-type-dir = ファイルフォルダー
+file-type-file = {$ext} ファイル
+file-type-file-generic = ファイル
+file-date-unknown = ----
+
+op-duplicate-title = 複製
+op-copy-title = コピー先...
+op-move-title = 移動先...
+
+dialog-property-title = 属性の変更: {$filename}
+dialog-property-readonly = 読み取り専用
+dialog-property-hidden = 隠しファイル
+dialog-property-system = システム
+dialog-property-archive = アーカイブ
+dialog-property-ok = OK
+dialog-property-cancel = キャンセル
+
+dialog-timestamp-title = タイムスタンプ変更
+
+toolbar-up = 上へ
+toolbar-copy = コピー
+toolbar-move = 移動
+toolbar-delete = 削除
+toolbar-rename = 名前変更
+toolbar-mkdir = 新規フォルダ

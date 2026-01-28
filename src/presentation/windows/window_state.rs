@@ -121,11 +121,11 @@ impl WindowState {
         if let Some(pane) = self.panes.get(self.active_pane_index) {
             if let Some(sb) = &self.status_bar {
                 if self.processing_tasks_count > 0 {
-                    let text = format!("Processing... ({})", self.processing_tasks_count);
+                    let text = crate::fl!("status-processing", count = self.processing_tasks_count);
                     sb.set_text(&text);
                 } else {
                     let count = pane.current_items.len();
-                    let text = format!("{} items", count);
+                    let text = crate::fl!("status-items", count = count);
                     sb.set_text(&text);
                 }
             }
@@ -185,18 +185,21 @@ impl WindowState {
                     };
 
                     let type_str = if item.file_type.is_dir() {
-                        "File folder".to_string()
+                        crate::fl!("file-type-dir")
                     } else if let Some(ext) = item.path.extension() {
-                        format!("{} File", ext.to_string_lossy().to_string().to_uppercase())
+                        crate::fl!(
+                            "file-type-file",
+                            ext = ext.to_string_lossy().to_string().to_uppercase()
+                        )
                     } else {
-                        "File".to_string()
+                        crate::fl!("file-type-file-generic")
                     };
 
                     let date_str = if let Some(modified) = item.last_modified {
                         let dt: DateTime<Local> = modified.into();
                         dt.format("%Y/%m/%d %H:%M").to_string()
                     } else {
-                        "----".to_string()
+                        crate::fl!("file-date-unknown")
                     };
 
                     lv.add_item(i as i32, &item.name, &size_str, &type_str, &date_str);
@@ -395,7 +398,8 @@ impl WindowState {
                     window,
                     self.history_manager.clone(),
                 );
-            if let Some(new_name) = dialog.show("Duplicate", &current_name) {
+            let title = crate::fl!("op-duplicate-title");
+            if let Some(new_name) = dialog.show(&title, &current_name) {
                 if self.file_service.is_some() {
                     self.processing_tasks_count += 1;
                     self.update_status_bar();
@@ -460,7 +464,11 @@ impl WindowState {
                 }
             } else {
                 // Single Pane: Dialog
-                let title = if !is_move { "Copy to..." } else { "Move to..." };
+                let title = if !is_move {
+                    crate::fl!("op-copy-title")
+                } else {
+                    crate::fl!("op-move-title")
+                };
                 let current_path_str = self.panes[active_idx]
                     .get_current_path()
                     .to_string_lossy()
@@ -471,7 +479,7 @@ impl WindowState {
                         window,
                         self.history_manager.clone(),
                     );
-                if let Some(dest_str) = dialog.show(title, &current_path_str) {
+                if let Some(dest_str) = dialog.show(&title, &current_path_str) {
                     // Add to history
                     self.history_manager.add_history(dest_str.clone());
                     if let Some(ab) = &self.address_bar {
@@ -568,7 +576,8 @@ impl WindowState {
         }
 
         let dialog = crate::presentation::dialogs::timestamp_dialog::TimestampDialog::new(window);
-        if let Some(system_time) = dialog.show("タイムスタンプ変更", default_time) {
+        let title = crate::fl!("dialog-timestamp-title");
+        if let Some(system_time) = dialog.show(&title, default_time) {
             // Apply to all targets
             for path in targets {
                 if let Err(e) = self.file_system.update_last_modified(&path, system_time) {

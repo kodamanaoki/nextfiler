@@ -1,0 +1,44 @@
+menu-file = File(&F)
+menu-file-exit = Exit(&X)
+menu-dir = Directory(&D)
+menu-dir-new = New(&N)
+menu-edit = Edit(&E)
+menu-edit-copy = Copy(&C)
+menu-edit-move = Move(&M)
+menu-edit-delete = Delete(&D)
+menu-edit-rename = Rename(&R)
+menu-edit-select-all = Select All(&A)
+menu-view = View(&V)
+menu-view-refresh = Refresh(&R)
+menu-tools = Tools(&T)
+menu-settings = Settings(&S)
+menu-help = Help(&H)
+menu-help-about = About(&A)
+
+status-processing = Processing... ({$count})
+status-items = {$count} items
+file-type-dir = File folder
+file-type-file = {$ext} File
+file-type-file-generic = File
+file-date-unknown = ----
+
+op-duplicate-title = Duplicate
+op-copy-title = Copy to...
+op-move-title = Move to...
+
+dialog-property-title = Properties: {$filename}
+dialog-property-readonly = Read-only
+dialog-property-hidden = Hidden
+dialog-property-system = System
+dialog-property-archive = Archive
+dialog-property-ok = OK
+dialog-property-cancel = Cancel
+
+dialog-timestamp-title = Change Timestamp
+
+toolbar-up = Up
+toolbar-copy = Copy
+toolbar-move = Move
+toolbar-delete = Delete
+toolbar-rename = Rename
+toolbar-mkdir = New Folder

@@ -2,7 +2,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateMenu, CreatePopupMenu, MF_POPUP, MF_SEPARATOR, MF_STRING, SetMenu,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
 // Menu Command IDs
 pub const IDM_FILE_OPEN: usize = 100;
@@ -27,63 +27,165 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
 
         // 1. File (ファイル)
         let h_file_menu = CreatePopupMenu()?;
-        AppendMenuW(h_file_menu, MF_STRING, IDM_FILE_EXIT, w!("終了(&X)"))?;
-        AppendMenuW(h_menu, MF_POPUP, h_file_menu.0 as usize, w!("ファイル(&F)"))?;
+        let text_exit = crate::fl!("menu-file-exit");
+        let wide_exit = windows::core::HSTRING::from(&text_exit);
+        AppendMenuW(
+            h_file_menu,
+            MF_STRING,
+            IDM_FILE_EXIT,
+            PCWSTR(wide_exit.as_ptr()),
+        )?;
+
+        let text_file = crate::fl!("menu-file");
+        let wide_file = windows::core::HSTRING::from(&text_file);
+        AppendMenuW(
+            h_menu,
+            MF_POPUP,
+            h_file_menu.0 as usize,
+            PCWSTR(wide_file.as_ptr()),
+        )?;
 
         // 2. Directory (ディレクトリ)
         let h_dir_menu = CreatePopupMenu()?;
-        AppendMenuW(h_dir_menu, MF_STRING, IDM_DIR_NEW, w!("新規作成(&N)"))?;
+        let text_new = crate::fl!("menu-dir-new");
+        let wide_new = windows::core::HSTRING::from(&text_new);
+        AppendMenuW(
+            h_dir_menu,
+            MF_STRING,
+            IDM_DIR_NEW,
+            PCWSTR(wide_new.as_ptr()),
+        )?;
+
+        let text_dir = crate::fl!("menu-dir");
+        let wide_dir = windows::core::HSTRING::from(&text_dir);
         AppendMenuW(
             h_menu,
             MF_POPUP,
             h_dir_menu.0 as usize,
-            w!("ディレクトリ(&D)"),
+            PCWSTR(wide_dir.as_ptr()),
         )?;
 
         // 3. Edit (編集)
         let h_edit_menu = CreatePopupMenu()?;
-        AppendMenuW(h_edit_menu, MF_STRING, IDM_EDIT_COPY, w!("コピー(&C)"))?;
-        AppendMenuW(h_edit_menu, MF_STRING, IDM_EDIT_MOVE, w!("移動(&M)"))?;
-        AppendMenuW(h_edit_menu, MF_STRING, IDM_EDIT_DELETE, w!("削除(&D)"))?;
-        AppendMenuW(h_edit_menu, MF_STRING, IDM_EDIT_RENAME, w!("名前変更(&R)"))?;
+        let text_copy = crate::fl!("menu-edit-copy");
+        let wide_copy = windows::core::HSTRING::from(&text_copy);
+        AppendMenuW(
+            h_edit_menu,
+            MF_STRING,
+            IDM_EDIT_COPY,
+            PCWSTR(wide_copy.as_ptr()),
+        )?;
+
+        let text_move = crate::fl!("menu-edit-move");
+        let wide_move = windows::core::HSTRING::from(&text_move);
+        AppendMenuW(
+            h_edit_menu,
+            MF_STRING,
+            IDM_EDIT_MOVE,
+            PCWSTR(wide_move.as_ptr()),
+        )?;
+
+        let text_delete = crate::fl!("menu-edit-delete");
+        let wide_delete = windows::core::HSTRING::from(&text_delete);
+        AppendMenuW(
+            h_edit_menu,
+            MF_STRING,
+            IDM_EDIT_DELETE,
+            PCWSTR(wide_delete.as_ptr()),
+        )?;
+
+        let text_rename = crate::fl!("menu-edit-rename");
+        let wide_rename = windows::core::HSTRING::from(&text_rename);
+        AppendMenuW(
+            h_edit_menu,
+            MF_STRING,
+            IDM_EDIT_RENAME,
+            PCWSTR(wide_rename.as_ptr()),
+        )?;
+
         AppendMenuW(h_edit_menu, MF_SEPARATOR, 0, PCWSTR::null())?;
+
+        let text_select_all = crate::fl!("menu-edit-select-all");
+        let wide_select_all = windows::core::HSTRING::from(&text_select_all);
         AppendMenuW(
             h_edit_menu,
             MF_STRING,
             IDM_EDIT_SELECT_ALL,
-            w!("すべて選択(&A)"),
+            PCWSTR(wide_select_all.as_ptr()),
         )?;
-        AppendMenuW(h_menu, MF_POPUP, h_edit_menu.0 as usize, w!("編集(&E)"))?;
+
+        let text_edit = crate::fl!("menu-edit");
+        let wide_edit = windows::core::HSTRING::from(&text_edit);
+        AppendMenuW(
+            h_menu,
+            MF_POPUP,
+            h_edit_menu.0 as usize,
+            PCWSTR(wide_edit.as_ptr()),
+        )?;
 
         // 4. View (表示)
         let h_view_menu = CreatePopupMenu()?;
+        let text_refresh = crate::fl!("menu-view-refresh");
+        let wide_refresh = windows::core::HSTRING::from(&text_refresh);
         AppendMenuW(
             h_view_menu,
             MF_STRING,
             IDM_VIEW_REFRESH,
-            w!("最新の情報に更新(&R)"),
+            PCWSTR(wide_refresh.as_ptr()),
         )?;
-        AppendMenuW(h_menu, MF_POPUP, h_view_menu.0 as usize, w!("表示(&V)"))?;
+
+        let text_view = crate::fl!("menu-view");
+        let wide_view = windows::core::HSTRING::from(&text_view);
+        AppendMenuW(
+            h_menu,
+            MF_POPUP,
+            h_view_menu.0 as usize,
+            PCWSTR(wide_view.as_ptr()),
+        )?;
 
         // 5. Tools (ツール)
         let h_tools_menu = CreatePopupMenu()?;
         // Placeholder
-        AppendMenuW(h_menu, MF_POPUP, h_tools_menu.0 as usize, w!("ツール(&T)"))?;
+        let text_tools = crate::fl!("menu-tools");
+        let wide_tools = windows::core::HSTRING::from(&text_tools);
+        AppendMenuW(
+            h_menu,
+            MF_POPUP,
+            h_tools_menu.0 as usize,
+            PCWSTR(wide_tools.as_ptr()),
+        )?;
 
         // 6. Settings (設定)
         let h_settings_menu = CreatePopupMenu()?;
         // Placeholder
-        AppendMenuW(h_menu, MF_POPUP, h_settings_menu.0 as usize, w!("設定(&S)"))?;
+        let text_settings = crate::fl!("menu-settings");
+        let wide_settings = windows::core::HSTRING::from(&text_settings);
+        AppendMenuW(
+            h_menu,
+            MF_POPUP,
+            h_settings_menu.0 as usize,
+            PCWSTR(wide_settings.as_ptr()),
+        )?;
 
         // 7. Help (ヘルプ)
         let h_help_menu = CreatePopupMenu()?;
+        let text_about = crate::fl!("menu-help-about");
+        let wide_about = windows::core::HSTRING::from(&text_about);
         AppendMenuW(
             h_help_menu,
             MF_STRING,
             IDM_HELP_ABOUT,
-            w!("バージョン情報(&A)"),
+            PCWSTR(wide_about.as_ptr()),
         )?;
-        AppendMenuW(h_menu, MF_POPUP, h_help_menu.0 as usize, w!("ヘルプ(&H)"))?;
+
+        let text_help = crate::fl!("menu-help");
+        let wide_help = windows::core::HSTRING::from(&text_help);
+        AppendMenuW(
+            h_menu,
+            MF_POPUP,
+            h_help_menu.0 as usize,
+            PCWSTR(wide_help.as_ptr()),
+        )?;
 
         SetMenu(window, h_menu)?;
     }

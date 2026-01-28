@@ -65,7 +65,7 @@ impl PropertyDialog {
             let x = rect.left + (p_width - width) / 2;
             let y = rect.top + (p_height - height) / 2;
 
-            let title_str = format!("属性の変更: {}", file_name);
+            let title_str = crate::fl!("dialog-property-title", filename = file_name);
             let title_wide: Vec<u16> = title_str.encode_utf16().chain(std::iter::once(0)).collect();
 
             // Create state
@@ -173,10 +173,12 @@ impl PropertyDialog {
                     )
                 };
 
-                state.chk_readonly = create_checkbox("Read-only", 20, 101);
-                state.chk_hidden = create_checkbox("Hidden", 50, 102);
-                state.chk_system = create_checkbox("System", 80, 103);
-                state.chk_archive = create_checkbox("Archive", 110, 104);
+                state.chk_readonly =
+                    create_checkbox(&crate::fl!("dialog-property-readonly"), 20, 101);
+                state.chk_hidden = create_checkbox(&crate::fl!("dialog-property-hidden"), 50, 102);
+                state.chk_system = create_checkbox(&crate::fl!("dialog-property-system"), 80, 103);
+                state.chk_archive =
+                    create_checkbox(&crate::fl!("dialog-property-archive"), 110, 104);
 
                 // Set initial state
                 let set_check = |hwnd: HWND, attr: u32| {
@@ -197,7 +199,9 @@ impl PropertyDialog {
                 CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
-                    w!("OK"),
+                    PCWSTR(
+                        windows::core::HSTRING::from(&crate::fl!("dialog-property-ok")).as_ptr(),
+                    ),
                     WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                     80,
                     160,
@@ -213,7 +217,10 @@ impl PropertyDialog {
                 CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
-                    w!("Cancel"),
+                    PCWSTR(
+                        windows::core::HSTRING::from(&crate::fl!("dialog-property-cancel"))
+                            .as_ptr(),
+                    ),
                     WS_CHILD | WS_VISIBLE,
                     180,
                     160,
