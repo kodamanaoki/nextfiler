@@ -1,6 +1,7 @@
 use crate::domain::file_system::{FileItem, FileSystem, FileType};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::FILETIME;
 use windows::Win32::Foundation::{HWND, INVALID_HANDLE_VALUE};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES, FindClose, FindFirstFileW, FindNextFileW,
@@ -12,6 +13,24 @@ use windows::Win32::UI::Shell::{
     IShellItem, SHCreateItemFromParsingName,
 };
 use windows::core::{PCWSTR, w};
+
+fn system_time_to_filetime(time: SystemTime) -> FILETIME {
+    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let intervals = duration.as_nanos() as u64 / 100 + 116444736000000000;
+    FILETIME {
+        dwLowDateTime: (intervals & 0xFFFFFFFF) as u32,
+        dwHighDateTime: (intervals >> 32) as u32,
+    }
+}
+
+fn filetime_to_system_time(ft: FILETIME) -> Option<SystemTime> {
+    let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+    if ticks == 0 {
+        return None;
+    }
+    let unix_ticks = ticks.checked_sub(116444736000000000)?;
+    Some(UNIX_EPOCH + std::time::Duration::from_nanos(unix_ticks * 100))
+}
 
 pub struct LocalFileSystem;
 
@@ -89,13 +108,7 @@ impl FileSystem for LocalFileSystem {
                         ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
 
                     // Convert FILETIME to SystemTime
-                    let last_modified = {
-                        let ft = find_data.ftLastWriteTime;
-                        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
-                        // 1601-01-01 to 1970-01-01 is 11644473600 seconds
-                        let unix_ticks = ticks.saturating_sub(11644473600 * 10_000_000);
-                        Some(UNIX_EPOCH + std::time::Duration::from_nanos(unix_ticks * 100))
-                    };
+                    let last_modified = filetime_to_system_time(find_data.ftLastWriteTime);
 
                     let full_path = path.join(&name);
 
@@ -429,26 +442,13 @@ impl FileSystem for LocalFileSystem {
         path: &Path,
         time: SystemTime,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use windows::Win32::Foundation::FILETIME;
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
             FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SetFileTime,
         };
 
         // Convert SystemTime to FILETIME
-        // SystemTime is counted from 1970-01-01, FILETIME from 1601-01-01.
-        // Rust's std::os::windows::fs::MetadataExt can give u64 filetime, but converting from SystemTime manually is needed or use a crate.
-        // Actually, since 1.60, `File::set_modified` is simpler, but for directory we need handle.
-        // Let's do manual conversion or use bit shifting.
-        // 116444736000000000 is the offset in 100ns intervals between 1601 and 1970.
-        let duration = time
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        let intervals = duration.as_nanos() as u64 / 100 + 116444736000000000;
-        let ft = FILETIME {
-            dwLowDateTime: (intervals & 0xFFFFFFFF) as u32,
-            dwHighDateTime: (intervals >> 32) as u32,
-        };
+        let ft = system_time_to_filetime(time);
 
         let path_str = path.to_string_lossy();
         let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();

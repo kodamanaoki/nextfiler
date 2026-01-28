@@ -8,6 +8,7 @@ use crate::presentation::components::listview::ListView;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
+use chrono::{DateTime, Local};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
@@ -178,22 +179,27 @@ impl WindowState {
                     }
 
                     let size_str = if item.file_type.is_dir() {
-                        "<DIR>".to_string()
+                        " <DIR>".to_string()
                     } else {
-                        format!("{} B", item.size)
+                        format_with_commas(item.size)
                     };
 
-                    let type_str = match item.file_type {
-                        crate::domain::FileType::Directory => "Directory",
-                        crate::domain::FileType::File => "File",
-                        crate::domain::FileType::Symlink => "Symlink",
-                        crate::domain::FileType::Unknown => "Unknown",
-                        crate::domain::FileType::ParentDir => "",
+                    let type_str = if item.file_type.is_dir() {
+                        "File folder".to_string()
+                    } else if let Some(ext) = item.path.extension() {
+                        format!("{} File", ext.to_string_lossy().to_string().to_uppercase())
+                    } else {
+                        "File".to_string()
                     };
 
-                    let date_str = "----";
+                    let date_str = if let Some(modified) = item.last_modified {
+                        let dt: DateTime<Local> = modified.into();
+                        dt.format("%Y/%m/%d %H:%M").to_string()
+                    } else {
+                        "----".to_string()
+                    };
 
-                    lv.add_item(i as i32, &item.name, &size_str, type_str, date_str);
+                    lv.add_item(i as i32, &item.name, &size_str, &type_str, &date_str);
                 }
 
                 // Determine final selection index
@@ -654,4 +660,16 @@ impl WindowState {
     pub fn find_matching_item(&self) -> Option<i32> {
         self.find_matching_item_from(None)
     }
+}
+
+fn format_with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut result = String::new();
+    for (i, c) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            result.insert(0, ',');
+        }
+        result.insert(0, c);
+    }
+    result
 }
