@@ -72,6 +72,12 @@ impl CommandHandler {
             }
         } else if id_val == menu::IDM_VIEW_REFRESH {
             let _ = state.refresh_active_pane(None);
+        } else if id_val == menu::IDM_VIEW_TREE {
+            state.show_tree_view = !state.show_tree_view;
+            use crate::presentation::windows::main_window_layout::MainWindowLayout;
+            unsafe {
+                let _ = MainWindowLayout::handle_wm_size(state, window);
+            }
         } else if id_val == menu::IDM_DIR_NEW || id_val == toolbar::ID_BTN_MKDIR as usize {
             unsafe {
                 SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(KEY_K as usize), LPARAM(0));

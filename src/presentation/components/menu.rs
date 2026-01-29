@@ -14,6 +14,7 @@ pub const IDM_EDIT_DELETE: usize = 123;
 pub const IDM_EDIT_RENAME: usize = 124;
 pub const IDM_EDIT_SELECT_ALL: usize = 125;
 pub const IDM_VIEW_REFRESH: usize = 131;
+pub const IDM_VIEW_TREE: usize = 132;
 pub const IDM_HELP_ABOUT: usize = 191;
 
 // Context Menu Specific IDs
@@ -132,6 +133,15 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
             MF_STRING,
             IDM_VIEW_REFRESH,
             PCWSTR(wide_refresh.as_ptr()),
+        )?;
+
+        let text_tree = crate::fl!("menu-view-tree");
+        let wide_tree = windows::core::HSTRING::from(&text_tree);
+        AppendMenuW(
+            h_view_menu,
+            MF_STRING,
+            IDM_VIEW_TREE,
+            PCWSTR(wide_tree.as_ptr()),
         )?;
 
         let text_view = crate::fl!("menu-view");

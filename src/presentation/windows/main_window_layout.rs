@@ -47,7 +47,11 @@ impl MainWindowLayout {
         };
 
         // TreeView split calculation
-        let tree_width = (width as f32 * state.tree_splitter_pos) as i32;
+        let tree_width = if state.show_tree_view {
+            (width as f32 * state.tree_splitter_pos) as i32
+        } else {
+            0
+        };
 
         if let Some(tv) = &state.tree_view {
             tv.resize(0, list_y, tree_width, list_height);
@@ -103,7 +107,11 @@ impl MainWindowLayout {
         let width = rect.right - rect.left;
         let gap = 2;
 
-        let tree_width = (width as f32 * state.tree_splitter_pos) as i32;
+        let tree_width = if state.show_tree_view {
+            (width as f32 * state.tree_splitter_pos) as i32
+        } else {
+            0
+        };
         let content_x = tree_width + gap;
         let content_width = if width > content_x {
             width - content_x
@@ -112,7 +120,7 @@ impl MainWindowLayout {
         };
 
         // Check Tree Splitter
-        if (x - tree_width).abs() < 5 {
+        if state.show_tree_view && (x - tree_width).abs() < 5 {
             state.is_dragging_tree_splitter = true;
             unsafe {
                 SetCapture(window);
@@ -163,7 +171,11 @@ impl MainWindowLayout {
         let width = rect.right - rect.left;
         let gap = 2;
 
-        let tree_width = (width as f32 * state.tree_splitter_pos) as i32;
+        let tree_width = if state.show_tree_view {
+            (width as f32 * state.tree_splitter_pos) as i32
+        } else {
+            0
+        };
         let content_x = tree_width + gap;
         let content_width = if width > content_x {
             width - content_x
@@ -179,7 +191,7 @@ impl MainWindowLayout {
         let split_x_abs = content_x + split_x_rel;
 
         // Cursor change logic
-        let near_tree_split = (x - tree_width).abs() < 5;
+        let near_tree_split = state.show_tree_view && (x - tree_width).abs() < 5;
         let near_pane_split = count == 2 && (x - split_x_abs).abs() < 5;
 
         if state.is_dragging_splitter
