@@ -15,12 +15,7 @@ impl MainWindowLayout {
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
         let top_bar_height = 25;
-
-        // Layout:
-        // 1. Address Bar (Top)
-        // 2. Toolbar & DriveBar (Below Address Bar)
-        // 3. Status Bar (Bottom)
-        // 4. ListView (Remaining area)
+        let gap = 2;
 
         let ab_height = top_bar_height;
         let toolbar_height = top_bar_height;
@@ -38,12 +33,12 @@ impl MainWindowLayout {
             ab.resize(0, 0, width, ab_height * 10);
         }
 
-        // 2. Toolbar + DriveBar (DriveBar left, Toolbar right) included in Toolbar
+        // 2. Toolbar
         if let Some(tb) = &state.toolbar {
             tb.resize(0, ab_height, width, toolbar_height);
         }
 
-        // 3. ListView (Split Views)
+        // 3. Main Content Area (Tree + List)
         let list_y = ab_height + toolbar_height;
         let list_height = if height > list_y + sb_height {
             height - list_y - sb_height
@@ -51,23 +46,42 @@ impl MainWindowLayout {
             0
         };
 
+        // TreeView split calculation
+        let tree_width = (width as f32 * state.tree_splitter_pos) as i32;
+
+        if let Some(tv) = &state.tree_view {
+            tv.resize(0, list_y, tree_width, list_height);
+        }
+
+        // List View Content Area
+        let content_x = tree_width + gap;
+        let content_width = if width > content_x {
+            width - content_x
+        } else {
+            0
+        };
+
         let pane_count = state.panes.len();
         if pane_count == 1 {
             if let Some(lv) = &state.panes[0].list_view {
-                lv.resize(0, list_y, width, list_height);
+                lv.resize(content_x, list_y, content_width, list_height);
             }
         } else if pane_count == 2 {
-            let split_x = (state.splitter_pos * width as f32) as i32;
-            // Padding/Gap could be managed here
-            let gap = 2;
+            let split_x_rel = (state.splitter_pos * content_width as f32) as i32;
+            let split_x_abs = content_x + split_x_rel;
 
-            // Left Pane
+            // Left Pane (Pane 0)
             if let Some(lv) = &state.panes[0].list_view {
-                lv.resize(0, list_y, split_x - gap, list_height);
+                lv.resize(content_x, list_y, split_x_rel - gap, list_height);
             }
-            // Right Pane
+            // Right Pane (Pane 1)
             if let Some(lv) = &state.panes[1].list_view {
-                lv.resize(split_x + gap, list_y, width - split_x - gap, list_height);
+                lv.resize(
+                    split_x_abs + gap,
+                    list_y,
+                    content_width - split_x_rel - gap,
+                    list_height,
+                );
             }
         }
         LRESULT(0)
@@ -82,15 +96,36 @@ impl MainWindowLayout {
         let _y = ((lparam.0 >> 16) & 0xFFFF) as i32;
         let count = state.panes.len();
 
-        if count == 2 {
-            let mut rect = RECT::default();
-            unsafe {
-                let _ = GetClientRect(window, &mut rect);
-            }
-            let width = rect.right - rect.left;
-            let split_x = (state.splitter_pos * width as f32) as i32;
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(window, &mut rect);
+        }
+        let width = rect.right - rect.left;
+        let gap = 2;
 
-            if (x - split_x).abs() < 5 {
+        let tree_width = (width as f32 * state.tree_splitter_pos) as i32;
+        let content_x = tree_width + gap;
+        let content_width = if width > content_x {
+            width - content_x
+        } else {
+            0
+        };
+
+        // Check Tree Splitter
+        if (x - tree_width).abs() < 5 {
+            state.is_dragging_tree_splitter = true;
+            unsafe {
+                SetCapture(window);
+            }
+            return;
+        }
+
+        // Check Pane Splitter
+        if count == 2 {
+            let split_x_rel = (state.splitter_pos * content_width as f32) as i32;
+            let split_x_abs = content_x + split_x_rel;
+
+            if (x - split_x_abs).abs() < 5 {
                 state.is_dragging_splitter = true;
                 unsafe {
                     SetCapture(window);
@@ -100,8 +135,17 @@ impl MainWindowLayout {
     }
 
     pub unsafe fn handle_splitter_lbuttonup(state: &mut WindowState) {
+        let mut released = false;
         if state.is_dragging_splitter {
             state.is_dragging_splitter = false;
+            released = true;
+        }
+        if state.is_dragging_tree_splitter {
+            state.is_dragging_tree_splitter = false;
+            released = true;
+        }
+
+        if released {
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -112,33 +156,62 @@ impl MainWindowLayout {
         let x = (lparam.0 & 0xFFFF) as i32;
         let count = state.panes.len();
 
-        if count == 2 {
-            let mut rect = RECT::default();
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(window, &mut rect);
+        }
+        let width = rect.right - rect.left;
+        let gap = 2;
+
+        let tree_width = (width as f32 * state.tree_splitter_pos) as i32;
+        let content_x = tree_width + gap;
+        let content_width = if width > content_x {
+            width - content_x
+        } else {
+            0
+        };
+
+        let split_x_rel = if count == 2 {
+            (state.splitter_pos * content_width as f32) as i32
+        } else {
+            0
+        };
+        let split_x_abs = content_x + split_x_rel;
+
+        // Cursor change logic
+        let near_tree_split = (x - tree_width).abs() < 5;
+        let near_pane_split = count == 2 && (x - split_x_abs).abs() < 5;
+
+        if state.is_dragging_splitter
+            || state.is_dragging_tree_splitter
+            || near_tree_split
+            || near_pane_split
+        {
             unsafe {
-                let _ = GetClientRect(window, &mut rect);
+                let cursor = LoadCursorW(None, IDC_SIZEWE).unwrap_or_default();
+                SetCursor(cursor);
             }
-            let width = rect.right - rect.left;
+        }
 
-            // Cursor change logic
-            let split_x = (state.splitter_pos * width as f32) as i32;
-            if state.is_dragging_splitter || (x - split_x).abs() < 5 {
-                unsafe {
-                    let cursor = LoadCursorW(None, IDC_SIZEWE).unwrap_or_default();
-                    SetCursor(cursor);
-                }
+        // Handle Tree Resize
+        if state.is_dragging_tree_splitter && width > 0 {
+            let mut new_pos = x as f32 / width as f32;
+            new_pos = new_pos.clamp(0.1, 0.5); // Limit free view to 50% max for sanity
+            state.tree_splitter_pos = new_pos;
+            unsafe {
+                Self::handle_wm_size(state, window);
             }
+        }
 
-            if state.is_dragging_splitter && width > 0 {
-                let mut new_pos = x as f32 / width as f32;
-                // Clamp
-                new_pos = new_pos.clamp(0.1, 0.9);
-
-                state.splitter_pos = new_pos;
-
-                // Update layout directly to avoid flicker
-                unsafe {
-                    Self::handle_wm_size(state, window);
-                }
+        // Handle Pane Resize
+        if state.is_dragging_splitter && content_width > 0 {
+            // Rel position relative to content area
+            let rel_x = x - content_x; // x relative to content start
+            let mut new_pos = rel_x as f32 / content_width as f32;
+            new_pos = new_pos.clamp(0.1, 0.9);
+            state.splitter_pos = new_pos;
+            unsafe {
+                Self::handle_wm_size(state, window);
             }
         }
     }

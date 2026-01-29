@@ -4,8 +4,10 @@ use crate::presentation::windows::main_window_initializer::{ID_LISTVIEW, ID_LIST
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Controls::{
-    LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
+    LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN, NMTREEVIEWW,
+    TVE_EXPAND, TVGN_CHILD, TVM_DELETEITEM, TVM_GETNEXTITEM, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
 };
+
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_GRAYED, MF_SEPARATOR, MF_STRING,
@@ -256,6 +258,105 @@ impl MainWindowActions {
                 }
                 if suppress_default {
                     return LRESULT(1);
+                }
+            } else if code == TVN_SELCHANGEDW {
+                let nm_tree = lparam.0 as *const NMTREEVIEWW;
+                if !nm_tree.is_null() {
+                    let h_item = unsafe { (*nm_tree).itemNew.hItem };
+                    let path_opt = state.tree_item_map.get(&h_item.0).cloned();
+                    if let Some(path) = path_opt {
+                        let active_idx = state.active_pane_index;
+                        if state.panes[active_idx].navigator.set_path(path).is_ok() {
+                            let _ = state.refresh_active_pane(None);
+                        }
+                    }
+                }
+            } else if code == TVN_ITEMEXPANDINGW {
+                let nm_tree = lparam.0 as *const NMTREEVIEWW;
+                if !nm_tree.is_null() {
+                    let action = unsafe { (*nm_tree).action };
+                    if action.0 == TVE_EXPAND.0 {
+                        let h_item = unsafe { (*nm_tree).itemNew.hItem };
+                        let h_item_isize = h_item.0;
+
+                        // Check for dummy child
+                        if let Some(tv) = &state.tree_view {
+                            let tv_hwnd = tv.get_handle();
+                            unsafe {
+                                let h_child = SendMessageW(
+                                    tv_hwnd,
+                                    TVM_GETNEXTITEM,
+                                    WPARAM(TVGN_CHILD as usize),
+                                    LPARAM(h_item_isize),
+                                );
+
+                                if h_child.0 != 0 {
+                                    // Check text
+                                    let mut buffer = [0u16; 256];
+                                    let mut item = windows::Win32::UI::Controls::TVITEMW {
+                                        mask: windows::Win32::UI::Controls::TVIF_TEXT,
+                                        hItem: windows::Win32::UI::Controls::HTREEITEM(h_child.0),
+                                        pszText: windows::core::PWSTR(buffer.as_mut_ptr()),
+                                        cchTextMax: 256,
+                                        ..Default::default()
+                                    };
+
+                                    SendMessageW(
+                                        tv_hwnd,
+                                        windows::Win32::UI::Controls::TVM_GETITEMW,
+                                        WPARAM(0),
+                                        LPARAM(&mut item as *mut _ as isize),
+                                    );
+
+                                    let text = String::from_utf16_lossy(&buffer);
+                                    let trimmed = text.trim_matches(char::from(0));
+
+                                    if trimmed.is_empty() {
+                                        // It is dummy, delete it and populate
+                                        SendMessageW(
+                                            tv_hwnd,
+                                            TVM_DELETEITEM,
+                                            WPARAM(0),
+                                            LPARAM(h_child.0 as isize),
+                                        );
+
+                                        if let Some(path) =
+                                            state.tree_item_map.get(&h_item_isize).cloned()
+                                        {
+                                            if let Ok(items) =
+                                                state.file_system.list_directory(&path)
+                                            {
+                                                let mut dirs: Vec<_> = items
+                                                    .into_iter()
+                                                    .filter(|i| i.file_type.is_dir())
+                                                    .collect();
+                                                // Sort dirs
+                                                dirs.sort_by(|a, b| a.name.cmp(&b.name));
+
+                                                for dir in dirs {
+                                                    if dir.name == "." || dir.name == ".." {
+                                                        continue;
+                                                    }
+                                                    let icon_index = crate::presentation::icon_helper::get_file_icon_index(&dir.path);
+                                                    let h_new = tv.insert_item(
+                                                        &dir.name,
+                                                        Some(h_item_isize),
+                                                        0,
+                                                        icon_index,
+                                                    );
+                                                    state
+                                                        .tree_item_map
+                                                        .insert(h_new, dir.path.clone());
+                                                    // Add dummy to child
+                                                    tv.insert_item("", Some(h_new), 0, -1);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

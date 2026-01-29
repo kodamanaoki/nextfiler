@@ -2,6 +2,7 @@ use crate::application::file_service::FileService;
 use crate::presentation::components::menu;
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
+use crate::presentation::components::treeview::TreeView;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
@@ -16,6 +17,7 @@ pub const ID_ADDRESSBAR: i32 = 2;
 pub const ID_DRIVEBAR: i32 = 3;
 pub const ID_STATUSBAR: i32 = 4;
 pub const ID_LISTVIEW_2: i32 = 5;
+pub const ID_TREEVIEW: i32 = 6;
 
 pub struct MainWindowInitializer;
 
@@ -47,6 +49,7 @@ impl MainWindowInitializer {
             crate::presentation::components::address_bar::AddressBar::new(window, ID_ADDRESSBAR);
         let toolbar = Toolbar::new(window, ID_DRIVEBAR);
         let status_bar = StatusBar::new(window, ID_STATUSBAR);
+        let tree_view = TreeView::new(window, ID_TREEVIEW);
         let file_service = FileService::new(window, state.file_system.clone());
 
         if let Ok(lv) = listview {
@@ -92,6 +95,21 @@ impl MainWindowInitializer {
         }
         if let Ok(sb) = status_bar {
             state.status_bar = Some(sb);
+        }
+
+        if let Ok(tv) = tree_view {
+            // Populate drives
+            if let Ok(drives) = state.file_system.list_drives() {
+                for drive in drives {
+                    let path = std::path::Path::new(&drive);
+                    let icon_index = crate::presentation::icon_helper::get_file_icon_index(path);
+                    let h_item = tv.insert_item(&drive, None, 0, icon_index);
+                    state.tree_item_map.insert(h_item, path.to_path_buf());
+                    // Add dummy item to show expand button
+                    tv.insert_item("", Some(h_item), 0, -1);
+                }
+            }
+            state.tree_view = Some(tv);
         }
 
         state.file_service = Some(file_service);

@@ -5,3 +5,4 @@ pub mod menu;
 pub mod pane;
 pub mod status_bar;
 pub mod toolbar;
+pub mod treeview;

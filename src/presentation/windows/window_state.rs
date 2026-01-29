@@ -3,6 +3,8 @@ use crate::application::history_manager::HistoryManager;
 use crate::domain::FileSystem;
 use crate::domain::config::AppConfig;
 use crate::infrastructure::config_repository::ConfigRepository;
+use crate::presentation::components::treeview::TreeView;
+
 use crate::presentation::components::address_bar::AddressBar;
 use crate::presentation::components::listview::ListView;
 use crate::presentation::components::pane::Pane;
@@ -19,12 +21,20 @@ use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 // Constant for the second List View ID
 const ID_LISTVIEW_2: i32 = 5;
 
+// ... imports ...
+use std::collections::HashMap;
+
 pub struct WindowState {
     pub panes: Vec<Pane>,
     pub active_pane_index: usize,
-    pub splitter_pos: f32, // Ratio 0.0 - 1.0
+    pub splitter_pos: f32, // Ratio 0.0 - 1.0 (Between Panes)
     pub is_dragging_splitter: bool,
     pub language: Option<String>,
+
+    pub tree_view: Option<TreeView>,
+    pub tree_splitter_pos: f32, // Ratio 0.0 - 1.0 (Between Tree and Panes)
+    pub is_dragging_tree_splitter: bool,
+    pub tree_item_map: HashMap<isize, PathBuf>,
 
     pub address_bar: Option<AddressBar>,
     // drive_bar field removed
@@ -35,11 +45,11 @@ pub struct WindowState {
     pub config_repository: Option<ConfigRepository>,
     pub file_system: Arc<dyn FileSystem>,
 
-    // インクリメンタルサーチ用
+    // ... fields remain the same ...
     pub is_searching: bool,
     pub search_query: String,
     pub search_last_input: Instant,
-    pub search_last_match_index: Option<i32>, // 前回マッチしたインデックス
+    pub search_last_match_index: Option<i32>,
 
     // File Operation Status
     pub processing_tasks_count: usize,
@@ -51,7 +61,7 @@ impl WindowState {
         fs: Arc<dyn FileSystem>,
         history_manager: Arc<HistoryManager>,
     ) -> Self {
-        // Start at C:\ by default for now
+        // ... (panes init) ...
         let start_path = std::path::PathBuf::from("C:\\");
         let pane = Pane::new(start_path, fs.clone());
 
@@ -68,6 +78,12 @@ impl WindowState {
             splitter_pos: config.window.splitter_pos,
             is_dragging_splitter: false,
             language: config.language.clone(),
+
+            tree_view: None,
+            tree_splitter_pos: 0.25, // Default 25% for tree view
+            is_dragging_tree_splitter: false,
+            tree_item_map: HashMap::new(),
+
             address_bar: None,
             // drive_bar: None,
             toolbar: None,
@@ -76,7 +92,7 @@ impl WindowState {
             history_manager,
             config_repository: None,
             file_system: fs,
-            // インクリメンタルサーチ初期化
+            // ...
             is_searching: false,
             search_query: String::new(),
             search_last_input: Instant::now(),
