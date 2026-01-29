@@ -8,6 +8,7 @@ use crate::presentation::components::listview::ListView;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
+use crate::presentation::icon_helper;
 use chrono::{DateTime, Local};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -204,7 +205,10 @@ impl WindowState {
                         crate::fl!("file-date-unknown")
                     };
 
-                    lv.add_item(i as i32, &item.name, &size_str, &type_str, &date_str);
+                    let icon_index = icon_helper::get_file_icon_index(&item.path);
+                    lv.add_item(
+                        i as i32, &item.name, &size_str, &type_str, &date_str, icon_index,
+                    );
                 }
 
                 // Determine final selection index

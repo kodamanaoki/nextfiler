@@ -18,7 +18,11 @@ pub fn init(language: Option<String>) {
         match LanguageIdentifier::from_str(&lang_code) {
             Ok(lang_id) => vec![lang_id],
             Err(e) => {
-                log::error!("Invalid language code configured: {}. Using system default. Error: {}", lang_code, e);
+                log::error!(
+                    "Invalid language code configured: {}. Using system default. Error: {}",
+                    lang_code,
+                    e
+                );
                 DesktopLanguageRequester::requested_languages()
             }
         }

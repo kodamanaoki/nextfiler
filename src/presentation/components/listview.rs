@@ -1,7 +1,9 @@
+use crate::presentation::icon_helper;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
-    ICC_DATE_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_CHECKBOXES, LVS_REPORT, LVS_SHOWSELALWAYS, WC_LISTVIEWW,
+    ICC_DATE_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVS_EX_CHECKBOXES, LVS_REPORT,
+    LVS_SHOWSELALWAYS, LVSIL_SMALL, WC_LISTVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, HMENU, SendMessageW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE,
@@ -50,6 +52,15 @@ impl ListView {
                 LVM_SETEXTENDEDLISTVIEWSTYLE,
                 WPARAM(0),
                 LPARAM(LVS_EX_CHECKBOXES as isize),
+            );
+
+            // Set System Image List
+            let image_list = icon_helper::get_system_image_list(true);
+            SendMessageW(
+                handle,
+                LVM_SETIMAGELIST,
+                WPARAM(LVSIL_SMALL as usize),
+                LPARAM(image_list.0),
             );
 
             Ok(Self { handle })
@@ -109,16 +120,25 @@ impl ListView {
         }
     }
 
-    pub fn add_item(&self, index: i32, name: &str, size: &str, type_: &str, modified: &str) {
+    pub fn add_item(
+        &self,
+        index: i32,
+        name: &str,
+        size: &str,
+        type_: &str,
+        modified: &str,
+        icon_index: i32,
+    ) {
         unsafe {
             // Insert item (Row)
             let mut text_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
             let mut item = windows::Win32::UI::Controls::LVITEMW {
-                mask: windows::Win32::UI::Controls::LVIF_TEXT,
+                mask: windows::Win32::UI::Controls::LVIF_TEXT | LVIF_IMAGE,
                 iItem: index,
                 iSubItem: 0,
                 pszText: windows::core::PWSTR(text_name.as_mut_ptr()),
                 cchTextMax: text_name.len() as i32,
+                iImage: icon_index,
                 ..Default::default()
             };
             SendMessageW(
