@@ -11,8 +11,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, PostQuitMessage, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE,
-    WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NOTIFY, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_INITMENUPOPUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CheckMenuItem, GetMenu, MF_BYCOMMAND, MF_CHECKED, MF_UNCHECKED,
 };
 use windows::core::{PCWSTR, w};
 
@@ -205,6 +208,30 @@ impl MainWindow {
         unsafe { CommandHandler::handle_wm_command(state, window, wparam, lparam) }
     }
 
+
+
+    pub unsafe fn handle_wm_init_menu_popup(state: &mut WindowState, window: HWND) -> LRESULT {
+        // メニューハンドルの取得
+        let h_menu = unsafe { GetMenu(window) };
+        if h_menu.0 == 0 {
+            return LRESULT(0);
+        }
+
+        // フォルダツリー表示項目のチェック状態更新
+        let check_state = if state.show_tree_view {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+
+        use crate::presentation::components::menu::IDM_VIEW_TREE;
+        unsafe {
+            let _ = CheckMenuItem(h_menu, IDM_VIEW_TREE as u32, (MF_BYCOMMAND | check_state).0);
+        }
+
+        LRESULT(0)
+    }
+
     unsafe fn handle_app_key_event(
         state: &mut WindowState,
         window: HWND,
@@ -247,6 +274,12 @@ impl MainWindow {
             WM_COMMAND => unsafe {
                 if !state_ptr.is_null() {
                     return Self::handle_wm_command(&mut *state_ptr, window, wparam, lparam);
+                }
+                LRESULT(0)
+            },
+            WM_INITMENUPOPUP => unsafe {
+                if !state_ptr.is_null() {
+                    return Self::handle_wm_init_menu_popup(&mut *state_ptr, window);
                 }
                 LRESULT(0)
             },
