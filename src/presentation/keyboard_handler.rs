@@ -29,6 +29,7 @@ pub const KEY_R: u16 = 0x52;
 pub const KEY_A: u16 = 0x41;
 pub const KEY_1: u16 = 0x31;
 pub const KEY_2: u16 = 0x32;
+pub const KEY_3: u16 = 0x33;
 pub const KEY_BACKSLASH: u16 = 0xDC;
 
 pub struct KeyboardHandler;
@@ -109,6 +110,7 @@ impl KeyboardHandler {
                     | KEY_L
                     | KEY_1
                     | KEY_2
+                    | KEY_3
                     | KEY_E
                     | KEY_I
                     | KEY_B
@@ -315,6 +317,11 @@ impl KeyboardHandler {
                     ),
                 );
                 InvalidateRect(window, None, TRUE);
+            }
+        } else if vkey == KEY_3 {
+            // '3': Toggle Tree View
+            unsafe {
+                SendMessageW(window, WM_COMMAND, WPARAM(menu::IDM_VIEW_TREE), LPARAM(0));
             }
         } else if vkey == VK_TAB.0 {
             let old_index = state.active_pane_index;

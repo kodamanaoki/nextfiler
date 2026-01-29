@@ -3,8 +3,8 @@
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
 use crate::presentation::keyboard_handler::{
-    KEY_1, KEY_2, KEY_A, KEY_B, KEY_BACKSLASH, KEY_C, KEY_D, KEY_E, KEY_I, KEY_K, KEY_L, KEY_M,
-    KEY_N, KEY_R, KEY_T,
+    KEY_1, KEY_2, KEY_3, KEY_A, KEY_B, KEY_BACKSLASH, KEY_C, KEY_D, KEY_E, KEY_I, KEY_K, KEY_L,
+    KEY_M, KEY_N, KEY_R, KEY_T,
 };
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
@@ -67,8 +67,8 @@ impl KeyEventFilter {
             let focus_hwnd = GetFocus();
             let focus_parent = GetParent(focus_hwnd);
 
-            // '1' と '2' キーの処理（リストビューにフォーカスがある場合）
-            if vkey == 0x31 || vkey == 0x32 {
+            // '1', '2', '3' キーの処理（リストビューにフォーカスがある場合）
+            if vkey == 0x31 || vkey == 0x32 || vkey == 0x33 {
                 let is_list_focus = focus_hwnd == list_hwnd || focus_hwnd == list_hwnd2;
                 if is_list_focus {
                     SendMessageW(
@@ -164,6 +164,7 @@ impl KeyEventFilter {
         vkey == VK_SPACE.0
             || vkey == KEY_1
             || vkey == KEY_2
+            || vkey == KEY_3
             || vkey == VK_HOME.0
             || vkey == KEY_K
             || vkey == KEY_C
