@@ -114,37 +114,7 @@ impl MainWindowInitializer {
         }
 
         state.file_service = Some(file_service);
-
-        // Apply theme to all created controls
-        if state.theme.should_use_dark_mode() {
-            // Main Window
-            unsafe {
-                use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
-                let use_dark_mode = 1i32;
-                let _ = DwmSetWindowAttribute(
-                    window,
-                    DWMWINDOWATTRIBUTE(20),
-                    &use_dark_mode as *const i32 as *const _,
-                    std::mem::size_of::<i32>() as u32,
-                );
-            }
-
-            // Child controls
-            if let Some(lv) = &state.panes[0].list_view {
-                state.theme.apply_dark_mode_to_window(lv.get_handle());
-            }
-            if state.panes.len() == 2 {
-                if let Some(lv2) = &state.panes[1].list_view {
-                    state.theme.apply_dark_mode_to_window(lv2.get_handle());
-                }
-            }
-            if let Some(tv) = &state.tree_view {
-                state.theme.apply_dark_mode_to_window(tv.get_handle());
-            }
-            if let Some(sb) = &state.status_bar {
-                state.theme.apply_dark_mode_to_window(sb.get_handle());
-            }
-        }
+        state.apply_theme_all(window);
 
         let _ = state.refresh_all_panes();
 

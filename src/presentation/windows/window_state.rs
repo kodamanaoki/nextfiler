@@ -55,6 +55,18 @@ pub struct WindowState {
 
     // File Operation Status
     pub processing_tasks_count: usize,
+
+    pub h_font: Option<windows::Win32::Graphics::Gdi::HFONT>,
+}
+
+impl Drop for WindowState {
+    fn drop(&mut self) {
+        if let Some(h_font) = self.h_font {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(h_font);
+            }
+        }
+    }
 }
 
 impl WindowState {
@@ -95,14 +107,9 @@ impl WindowState {
             history_manager,
             config_repository: None,
             file_system: fs,
-            theme: crate::presentation::theme::Theme::new(
-                config
-                    .theme
-                    .as_ref()
-                    .map(|t| t.mode.as_str())
-                    .unwrap_or("system"),
-            ),
+            theme: crate::presentation::theme::Theme::new(&config.theme),
             // ...
+            h_font: None,
             is_searching: false,
             search_query: String::new(),
             search_last_input: Instant::now(),
@@ -752,6 +759,64 @@ impl WindowState {
                 tv.select_item(h_item);
             }
         }
+    }
+
+    /// 全コントロールに現在のテーマとフォントを適用する
+    pub fn apply_theme_all(&mut self, window: HWND) {
+        // フォントの更新
+        if let Some(old_font) = self.h_font {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(old_font);
+            }
+        }
+        self.h_font = self.theme.create_font().ok();
+
+        // 各コントロールへの適用
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFONT};
+
+        let h_font = self.h_font.unwrap_or_default();
+        let w_font = WPARAM(h_font.0 as usize);
+
+        // Panes (ListViews)
+        for pane in &self.panes {
+            if let Some(lv) = &pane.list_view {
+                let hwnd = lv.get_handle();
+                self.theme.apply_dark_mode_to_window(hwnd);
+                unsafe {
+                    let _ = SendMessageW(hwnd, WM_SETFONT, w_font, LPARAM(1));
+                }
+            }
+        }
+
+        // TreeView
+        if let Some(tv) = &self.tree_view {
+            let hwnd = tv.get_handle();
+            self.theme.apply_dark_mode_to_window(hwnd);
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_SETFONT, w_font, LPARAM(1));
+            }
+        }
+
+        // StatusBar
+        if let Some(sb) = &self.status_bar {
+            let hwnd = sb.get_handle();
+            self.theme.apply_dark_mode_to_window(hwnd);
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_SETFONT, w_font, LPARAM(1));
+            }
+        }
+
+        // Toolbar / AddressBar (これらは子ウィンドウが多いので個別に調整が必要な場合がある)
+        if let Some(ab) = &self.address_bar {
+            let hwnd = ab.get_handle();
+            unsafe {
+                let _ = SendMessageW(hwnd, WM_SETFONT, w_font, LPARAM(1));
+            }
+        }
+
+        // メインウィンドウ自体のダークモード適用
+        self.theme.apply_dark_mode_to_window(window);
     }
 }
 

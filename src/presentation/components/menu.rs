@@ -15,6 +15,9 @@ pub const IDM_EDIT_RENAME: usize = 124;
 pub const IDM_EDIT_SELECT_ALL: usize = 125;
 pub const IDM_VIEW_REFRESH: usize = 131;
 pub const IDM_VIEW_TREE: usize = 132;
+pub const IDM_SETTINGS_THEME_SYSTEM: usize = 141;
+pub const IDM_SETTINGS_THEME_LIGHT: usize = 142;
+pub const IDM_SETTINGS_THEME_DARK: usize = 143;
 pub const IDM_HELP_ABOUT: usize = 191;
 
 // Context Menu Specific IDs
@@ -166,8 +169,45 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
         )?;
 
         // 6. Settings (設定)
-        let h_settings_menu = CreatePopupMenu()?;
-        // Placeholder
+        let h_settings_menu = CreateMenu()?;
+        let h_theme_menu = CreatePopupMenu()?;
+
+        let text_theme_system = crate::fl!("menu-settings-theme-system");
+        let wide_theme_system = windows::core::HSTRING::from(&text_theme_system);
+        AppendMenuW(
+            h_theme_menu,
+            MF_STRING,
+            IDM_SETTINGS_THEME_SYSTEM,
+            PCWSTR(wide_theme_system.as_ptr()),
+        )?;
+
+        let text_theme_light = crate::fl!("menu-settings-theme-light");
+        let wide_theme_light = windows::core::HSTRING::from(&text_theme_light);
+        AppendMenuW(
+            h_theme_menu,
+            MF_STRING,
+            IDM_SETTINGS_THEME_LIGHT,
+            PCWSTR(wide_theme_light.as_ptr()),
+        )?;
+
+        let text_theme_dark = crate::fl!("menu-settings-theme-dark");
+        let wide_theme_dark = windows::core::HSTRING::from(&text_theme_dark);
+        AppendMenuW(
+            h_theme_menu,
+            MF_STRING,
+            IDM_SETTINGS_THEME_DARK,
+            PCWSTR(wide_theme_dark.as_ptr()),
+        )?;
+
+        let text_theme = crate::fl!("menu-settings-theme");
+        let wide_theme = windows::core::HSTRING::from(&text_theme);
+        AppendMenuW(
+            h_settings_menu,
+            MF_POPUP,
+            h_theme_menu.0 as usize,
+            PCWSTR(wide_theme.as_ptr()),
+        )?;
+
         let text_settings = crate::fl!("menu-settings");
         let wide_settings = windows::core::HSTRING::from(&text_settings);
         AppendMenuW(

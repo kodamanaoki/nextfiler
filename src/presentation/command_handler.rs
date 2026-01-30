@@ -129,6 +129,37 @@ impl CommandHandler {
             unsafe {
                 SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(KEY_M as usize), LPARAM(0));
             }
+        } else if id_val == menu::IDM_SETTINGS_THEME_SYSTEM
+            || id_val == menu::IDM_SETTINGS_THEME_LIGHT
+            || id_val == menu::IDM_SETTINGS_THEME_DARK
+        {
+            let mode = if id_val == menu::IDM_SETTINGS_THEME_SYSTEM {
+                "system"
+            } else if id_val == menu::IDM_SETTINGS_THEME_LIGHT {
+                "light"
+            } else {
+                "dark"
+            };
+
+            state.theme =
+                crate::presentation::theme::Theme::new(&Some(crate::domain::config::ThemeConfig {
+                    mode: mode.to_string(),
+                    font_family: state.theme.font_family.clone(),
+                    font_size: state.theme.font_size,
+                }));
+
+            state.apply_theme_all(window);
+
+            // Save config
+            if let Some(repo) = &state.config_repository {
+                let mut config = repo.load();
+                config.theme = Some(crate::domain::config::ThemeConfig {
+                    mode: mode.to_string(),
+                    font_family: state.theme.font_family.clone(),
+                    font_size: state.theme.font_size,
+                });
+                let _ = repo.save(&config);
+            }
         } else if id_val == toolbar::ID_BTN_UP as usize {
             unsafe {
                 SendMessageW(

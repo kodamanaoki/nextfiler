@@ -2,7 +2,7 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -23,18 +23,65 @@ impl From<&str> for ThemeMode {
 
 pub struct Theme {
     pub mode: ThemeMode,
+    pub font_family: Option<String>,
+    pub font_size: Option<i32>,
 }
 
 impl Theme {
-    pub fn new(mode_str: &str) -> Self {
-        Self {
-            mode: ThemeMode::from(mode_str),
+    pub fn new(config: &Option<crate::domain::config::ThemeConfig>) -> Self {
+        if let Some(c) = config {
+            Self {
+                mode: ThemeMode::from(c.mode.as_str()),
+                font_family: c.font_family.clone(),
+                font_size: c.font_size,
+            }
+        } else {
+            Self {
+                mode: ThemeMode::System,
+                font_family: None,
+                font_size: None,
+            }
+        }
+    }
+
+    /// 設定に基づいたフォントを作成する
+    pub fn create_font(
+        &self,
+    ) -> Result<windows::Win32::Graphics::Gdi::HFONT, windows::core::Error> {
+        use windows::Win32::Graphics::Gdi::{CreateFontW, FW_NORMAL};
+
+        let family = self.font_family.as_deref().unwrap_or("Segoe UI");
+        let wide_family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+
+        // 9pt (default) -> height = -pt * dpi / 72.
+        // 簡易的に -12 (approx 9pt at 96dpi) か、指定サイズを使用。
+        let size = self.font_size.unwrap_or(9);
+        let height = -((size * 96) / 72); // 簡易計算。実際は GetDeviceCaps で DPI 取得すべき。
+
+        unsafe {
+            Ok(CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                PCWSTR(wide_family.as_ptr()),
+            ))
         }
     }
 
     /// ウィンドウにダークモード属性を適用する (Windows 10 1809+)
     pub fn apply_dark_mode_to_window(&self, hwnd: HWND) {
-        if self.should_use_dark_mode() {
+        let is_dark = self.should_use_dark_mode();
+        if is_dark {
             unsafe {
                 let _ = windows::Win32::UI::Controls::SetWindowTheme(
                     hwnd,
@@ -42,6 +89,30 @@ impl Theme {
                     windows::core::PCWSTR::null(),
                 );
             }
+        } else {
+            unsafe {
+                // ライトモードに戻す
+                let _ = windows::Win32::UI::Controls::SetWindowTheme(
+                    hwnd,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                );
+            }
+        }
+
+        // DWM Immersive Dark Mode (タイトルバー対応)
+        unsafe {
+            use windows::Win32::Graphics::Dwm::{
+                DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+            };
+            let use_dark_mode = if is_dark { 1i32 } else { 0i32 };
+            // DWMWA_USE_IMMERSIVE_DARK_MODE is 20
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &use_dark_mode as *const i32 as *const _,
+                std::mem::size_of::<i32>() as u32,
+            );
         }
     }
 

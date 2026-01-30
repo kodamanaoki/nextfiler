@@ -234,9 +234,40 @@ impl MainWindow {
             MF_UNCHECKED
         };
 
-        use crate::presentation::components::menu::IDM_VIEW_TREE;
+        use crate::presentation::components::menu::{
+            IDM_SETTINGS_THEME_DARK, IDM_SETTINGS_THEME_LIGHT, IDM_SETTINGS_THEME_SYSTEM,
+            IDM_VIEW_TREE,
+        };
         unsafe {
             let _ = CheckMenuItem(h_menu, IDM_VIEW_TREE as u32, (MF_BYCOMMAND | check_state).0);
+
+            // テーマのチェック状態更新
+            let (sys, light, dark) = match state.theme.mode {
+                crate::presentation::theme::ThemeMode::System => {
+                    (MF_CHECKED, MF_UNCHECKED, MF_UNCHECKED)
+                }
+                crate::presentation::theme::ThemeMode::Light => {
+                    (MF_UNCHECKED, MF_CHECKED, MF_UNCHECKED)
+                }
+                crate::presentation::theme::ThemeMode::Dark => {
+                    (MF_UNCHECKED, MF_UNCHECKED, MF_CHECKED)
+                }
+            };
+            let _ = CheckMenuItem(
+                h_menu,
+                IDM_SETTINGS_THEME_SYSTEM as u32,
+                (MF_BYCOMMAND | sys).0,
+            );
+            let _ = CheckMenuItem(
+                h_menu,
+                IDM_SETTINGS_THEME_LIGHT as u32,
+                (MF_BYCOMMAND | light).0,
+            );
+            let _ = CheckMenuItem(
+                h_menu,
+                IDM_SETTINGS_THEME_DARK as u32,
+                (MF_BYCOMMAND | dark).0,
+            );
         }
 
         LRESULT(0)
