@@ -45,6 +45,7 @@ pub struct WindowState {
     pub history_manager: Arc<HistoryManager>,
     pub config_repository: Option<ConfigRepository>,
     pub file_system: Arc<dyn FileSystem>,
+    pub theme: crate::presentation::theme::Theme,
 
     // ... fields remain the same ...
     pub is_searching: bool,
@@ -94,6 +95,13 @@ impl WindowState {
             history_manager,
             config_repository: None,
             file_system: fs,
+            theme: crate::presentation::theme::Theme::new(
+                config
+                    .theme
+                    .as_ref()
+                    .map(|t| t.mode.as_str())
+                    .unwrap_or("system"),
+            ),
             // ...
             is_searching: false,
             search_query: String::new(),

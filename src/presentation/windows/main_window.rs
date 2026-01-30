@@ -181,6 +181,17 @@ impl MainWindow {
                             splitter_pos: state.splitter_pos,
                         },
                         language: state.language.clone(),
+                        theme: Some(crate::domain::config::ThemeConfig {
+                            mode: match state.theme.mode {
+                                crate::presentation::theme::ThemeMode::System => {
+                                    "system".to_string()
+                                }
+                                crate::presentation::theme::ThemeMode::Light => "light".to_string(),
+                                crate::presentation::theme::ThemeMode::Dark => "dark".to_string(),
+                            },
+                            font_family: None,
+                            font_size: None,
+                        }),
                     };
 
                     let _ = repo.save(&config);

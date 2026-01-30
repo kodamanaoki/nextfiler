@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 pub struct AppConfig {
     pub window: WindowConfig,
     pub language: Option<String>,
+    pub theme: Option<ThemeConfig>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct ThemeConfig {
+    pub mode: String, // "system", "light", "dark"
+    pub font_family: Option<String>,
+    pub font_size: Option<i32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
