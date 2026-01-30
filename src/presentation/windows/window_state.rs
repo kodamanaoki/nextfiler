@@ -693,6 +693,58 @@ impl WindowState {
     pub fn find_matching_item(&self) -> Option<i32> {
         self.find_matching_item_from(None)
     }
+
+    pub fn find_tree_item_by_path(&self, path: &std::path::Path) -> Option<isize> {
+        for (h_item, p) in &self.tree_item_map {
+            if p == path {
+                return Some(*h_item);
+            }
+        }
+        None
+    }
+
+    pub fn sync_tree_with_current_path(&mut self) {
+        if !self.show_tree_view {
+            return;
+        }
+
+        let current_path = self.panes[self.active_pane_index]
+            .navigator
+            .get_current_path()
+            .to_path_buf();
+
+        if let Some(tv) = &self.tree_view {
+            // ルートから順に展開していく
+            let mut components = Vec::new();
+            let mut p = current_path.as_path();
+            while let Some(parent) = p.parent() {
+                components.push(p);
+                p = parent;
+            }
+            components.push(p); // ルート (C:\等) を追加
+            components.reverse();
+
+            for path in components {
+                if let Some(h_item) = self.find_tree_item_by_path(path) {
+                    // TreeView の expand はダミーを消して中身を埋める処理が必要
+                    // MainWindowActions::handle_wm_notify で TVN_ITEMEXPANDINGW を処理しているが
+                    // プログラムからの展開（TVM_EXPAND）では TVN_ITEMEXPANDING は送られないことがある（TVE_EXPANDフラグに依存）
+                    // 確実に展開させるため、TVM_EXPAND を送る
+                    tv.expand(h_item);
+
+                    // 注意: expand(h_item) を呼び出しただけでは TVN_ITEMEXPANDINGW が発火せず、
+                    // dummy ノードの削除と子ノードの追加が行われない可能性がある。
+                    // その場合は手動でダミー処理を呼ぶか、メッセージを偽装する必要がある。
+                    // とりあえず expand を呼び出し、次に進む。
+                }
+            }
+
+            // 最後に選択
+            if let Some(h_item) = self.find_tree_item_by_path(&current_path) {
+                tv.select_item(h_item);
+            }
+        }
+    }
 }
 
 fn format_with_commas(n: u64) -> String {

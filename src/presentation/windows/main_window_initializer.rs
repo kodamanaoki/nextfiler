@@ -3,11 +3,12 @@ use crate::presentation::components::menu;
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::components::treeview::TreeView;
+use crate::presentation::windows::main_window::WM_APP_SYNC_TREE;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_SETCURSEL, IDC_ARROW, LoadCursorW, RegisterClassW, SendMessageW, WNDCLASSW,
+    CB_SETCURSEL, IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, WNDCLASSW,
 };
 use windows::core::w;
 
@@ -121,6 +122,12 @@ impl MainWindowInitializer {
         if let Some(lv_ref) = &state.panes[0].list_view {
             unsafe { SetFocus(lv_ref.get_handle()) };
         }
+
+        // Post sync message to expand tree after initialization
+        unsafe {
+            let _ = PostMessageW(window, WM_APP_SYNC_TREE, WPARAM(0), LPARAM(0));
+        }
+
         LRESULT(0)
     }
 }

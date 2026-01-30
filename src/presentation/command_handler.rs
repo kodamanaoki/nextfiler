@@ -78,6 +78,9 @@ impl CommandHandler {
             unsafe {
                 let _ = MainWindowLayout::handle_wm_size(state, window);
             }
+            if state.show_tree_view {
+                state.sync_tree_with_current_path();
+            }
         } else if id_val == menu::IDM_DIR_NEW || id_val == toolbar::ID_BTN_MKDIR as usize {
             unsafe {
                 SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(KEY_K as usize), LPARAM(0));

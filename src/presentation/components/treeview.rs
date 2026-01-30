@@ -4,8 +4,8 @@ use windows::Win32::UI::Controls::{
     ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TVE_EXPAND, TVGN_CARET,
     TVGN_ROOT, TVI_LAST, TVI_ROOT, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_TEXT,
     TVINSERTSTRUCTW, TVITEMW, TVM_DELETEITEM, TVM_EXPAND, TVM_GETNEXTITEM, TVM_INSERTITEMW,
-    TVM_SETIMAGELIST, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
-    TVSIL_NORMAL, WC_TREEVIEWW,
+    TVM_SELECTITEM, TVM_SETIMAGELIST, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT,
+    TVS_SHOWSELALWAYS, TVSIL_NORMAL, WC_TREEVIEWW,
 };
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -182,6 +182,17 @@ impl TreeView {
                 LPARAM(0),
             );
             h_item.0 as isize
+        }
+    }
+
+    pub fn select_item(&self, h_item: isize) {
+        unsafe {
+            SendMessageW(
+                self.handle,
+                TVM_SELECTITEM,
+                WPARAM(TVGN_CARET as usize),
+                LPARAM(h_item),
+            );
         }
     }
 }

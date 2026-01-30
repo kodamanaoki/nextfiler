@@ -9,17 +9,18 @@ use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
+    CheckMenuItem, GetMenu, MF_BYCOMMAND, MF_CHECKED, MF_UNCHECKED,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, PostQuitMessage, SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE,
     WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY, WM_INITMENUPOPUP, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CheckMenuItem, GetMenu, MF_BYCOMMAND, MF_CHECKED, MF_UNCHECKED,
-};
 use windows::core::{PCWSTR, w};
 
 pub const WM_APP_KEY_EVENT: u32 = WM_APP + 1;
+pub const WM_APP_SYNC_TREE: u32 = WM_APP + 3;
 
 use crate::presentation::windows::main_window_actions::MainWindowActions;
 use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
@@ -208,8 +209,6 @@ impl MainWindow {
         unsafe { CommandHandler::handle_wm_command(state, window, wparam, lparam) }
     }
 
-
-
     pub unsafe fn handle_wm_init_menu_popup(state: &mut WindowState, window: HWND) -> LRESULT {
         // メニューハンドルの取得
         let h_menu = unsafe { GetMenu(window) };
@@ -265,6 +264,12 @@ impl MainWindow {
             WM_APP_FILE_OP_COMPLETE => unsafe {
                 if !state_ptr.is_null() {
                     return Self::handle_file_op_complete(&mut *state_ptr, wparam);
+                }
+                LRESULT(0)
+            },
+            WM_APP_SYNC_TREE => unsafe {
+                if !state_ptr.is_null() {
+                    (*state_ptr).sync_tree_with_current_path();
                 }
                 LRESULT(0)
             },
