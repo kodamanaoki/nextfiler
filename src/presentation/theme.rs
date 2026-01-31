@@ -78,35 +78,24 @@ impl Theme {
         }
     }
 
-    /// ウィンドウにダークモード属性を適用する (Windows 10 1809+)
+    /// ウィンドウにテーマを適用する
     pub fn apply_dark_mode_to_window(&self, hwnd: HWND) {
-        let is_dark = self.should_use_dark_mode();
-        if is_dark {
-            unsafe {
-                let _ = windows::Win32::UI::Controls::SetWindowTheme(
-                    hwnd,
-                    w!("DarkMode_Explorer"),
-                    windows::core::PCWSTR::null(),
-                );
-            }
-        } else {
-            unsafe {
-                // ライトモードに戻す
-                let _ = windows::Win32::UI::Controls::SetWindowTheme(
-                    hwnd,
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                );
-            }
+        // ItemsViewテーマを適用（ライト/ダーク両対応）
+        unsafe {
+            let _ = windows::Win32::UI::Controls::SetWindowTheme(
+                hwnd,
+                w!("ItemsView"),
+                windows::core::PCWSTR::null(),
+            );
         }
 
         // DWM Immersive Dark Mode (タイトルバー対応)
+        let is_dark = self.should_use_dark_mode();
         unsafe {
             use windows::Win32::Graphics::Dwm::{
                 DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
             };
             let use_dark_mode = if is_dark { 1i32 } else { 0i32 };
-            // DWMWA_USE_IMMERSIVE_DARK_MODE is 20
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -121,6 +110,27 @@ impl Theme {
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
             ThemeMode::System => is_system_dark_mode(),
+        }
+    }
+
+    /// ListViewにテーマを適用（ヘッダー含む）
+    pub fn apply_theme_to_listview(&self, hwnd: HWND) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Controls::{LVM_GETHEADER, SetWindowTheme};
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+        // ListViewボディにItemsViewテーマを適用
+        unsafe {
+            let _ = SetWindowTheme(hwnd, w!("ItemsView"), PCWSTR::null());
+        }
+
+        // ヘッダーコントロールにもItemsViewテーマを適用
+        unsafe {
+            let header = SendMessageW(hwnd, LVM_GETHEADER, WPARAM(0), LPARAM(0));
+            if header.0 != 0 {
+                let header_hwnd = HWND(header.0 as isize);
+                let _ = SetWindowTheme(header_hwnd, w!("ItemsView"), PCWSTR::null());
+            }
         }
     }
 }

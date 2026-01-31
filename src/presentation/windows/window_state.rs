@@ -782,7 +782,7 @@ impl WindowState {
         for pane in &self.panes {
             if let Some(lv) = &pane.list_view {
                 let hwnd = lv.get_handle();
-                self.theme.apply_dark_mode_to_window(hwnd);
+                self.theme.apply_theme_to_listview(hwnd);
                 unsafe {
                     let _ = SendMessageW(hwnd, WM_SETFONT, w_font, LPARAM(1));
                 }

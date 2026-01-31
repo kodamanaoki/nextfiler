@@ -2,11 +2,11 @@ use crate::presentation::icon_helper;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
     ICC_DATE_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVS_EX_CHECKBOXES, LVS_REPORT,
-    LVS_SHOWSELALWAYS, LVSIL_SMALL, WC_LISTVIEWW,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVSIL_SMALL, WC_LISTVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SendMessageW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE,
+    CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CHILD,
     WS_VISIBLE,
 };
 use windows::core::w;
@@ -28,7 +28,7 @@ impl ListView {
             let style_val =
                 WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS;
             let handle = CreateWindowExW(
-                WS_EX_CLIENTEDGE,
+                WINDOW_EX_STYLE::default(), // フラットな見た目のためWS_EX_CLIENTEDGEを削除
                 WC_LISTVIEWW,
                 w!(""),
                 WINDOW_STYLE(style_val),
@@ -46,12 +46,13 @@ impl ListView {
                 return Err(windows::core::Error::from_win32());
             }
 
-            // Set extended style via message
+            // 拡張スタイルを設定（モダンな外観）
+            let extended_styles = LVS_EX_CHECKBOXES | LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT;
             SendMessageW(
                 handle,
                 LVM_SETEXTENDEDLISTVIEWSTYLE,
                 WPARAM(0),
-                LPARAM(LVS_EX_CHECKBOXES as isize),
+                LPARAM(extended_styles as isize),
             );
 
             // Set System Image List

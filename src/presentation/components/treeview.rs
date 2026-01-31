@@ -4,12 +4,12 @@ use windows::Win32::UI::Controls::{
     ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TVE_EXPAND, TVGN_CARET,
     TVGN_ROOT, TVI_LAST, TVI_ROOT, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_TEXT,
     TVINSERTSTRUCTW, TVITEMW, TVM_DELETEITEM, TVM_EXPAND, TVM_GETNEXTITEM, TVM_INSERTITEMW,
-    TVM_SELECTITEM, TVM_SETIMAGELIST, TVS_HASBUTTONS, TVS_HASLINES, TVS_LINESATROOT,
-    TVS_SHOWSELALWAYS, TVSIL_NORMAL, WC_TREEVIEWW,
+    TVM_SELECTITEM, TVM_SETEXTENDEDSTYLE, TVM_SETIMAGELIST, TVS_EX_DOUBLEBUFFER, TVS_HASBUTTONS,
+    TVS_LINESATROOT, TVS_SHOWSELALWAYS, TVSIL_NORMAL, WC_TREEVIEWW,
 };
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SendMessageW, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_EX_CLIENTEDGE,
+    CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CHILD,
     WS_VISIBLE,
 };
 use windows::core::w;
@@ -27,16 +27,16 @@ impl TreeView {
             };
             InitCommonControlsEx(&icce);
 
+            // TVS_HASLINESを削除（モダンなTreeViewは線なし）
             let style_val = WS_CHILD.0
                 | WS_VISIBLE.0
                 | WS_BORDER.0
                 | TVS_HASBUTTONS
-                | TVS_HASLINES
                 | TVS_LINESATROOT
                 | TVS_SHOWSELALWAYS;
 
             let handle = CreateWindowExW(
-                WS_EX_CLIENTEDGE,
+                WINDOW_EX_STYLE::default(), // フラットな見た目のためWS_EX_CLIENTEDGEを削除
                 WC_TREEVIEWW,
                 w!(""),
                 WINDOW_STYLE(style_val),
@@ -61,6 +61,14 @@ impl TreeView {
                 TVM_SETIMAGELIST,
                 WPARAM(TVSIL_NORMAL as usize),
                 LPARAM(image_list.0),
+            );
+
+            // ダブルバッファリングを有効化
+            SendMessageW(
+                handle,
+                TVM_SETEXTENDEDSTYLE,
+                WPARAM(TVS_EX_DOUBLEBUFFER as usize),
+                LPARAM(TVS_EX_DOUBLEBUFFER as isize),
             );
 
             Ok(Self { handle })
