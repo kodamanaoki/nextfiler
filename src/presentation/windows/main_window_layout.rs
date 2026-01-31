@@ -14,41 +14,49 @@ impl MainWindowLayout {
 
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-        let top_bar_height = 25;
-        let gap = 2;
 
-        let ab_height = top_bar_height;
-        let toolbar_height = top_bar_height;
+        // --- Header Layout Parameters (2px consistency) ---
+        let top_margin = 2;
+        let ab_box_height = 26;
+        let bridge_margin = 2;
+        let tb_box_height = 26;
+        let bottom_margin = 2;
 
-        // Status Bar
-        let mut sb_height = 0;
-        if let Some(sb) = &state.status_bar {
-            sb_height = sb.get_height();
-            sb.resize(width, sb_height, height - sb_height);
-        }
+        let total_header_height =
+            top_margin + ab_box_height + bridge_margin + tb_box_height + bottom_margin; // 58px
+        // --------------------------------------------------
 
-        // 1. Address Bar
+        // 1. Address Bar (Row 1)
         if let Some(ab) = &state.address_bar {
-            // Pass a larger height to accommodate the dropdown list
-            ab.resize(0, 0, width, ab_height * 10);
+            // Set internal selection field height
+            ab.set_item_height(-1, ab_box_height - 6);
+            // Height for ComboBox includes dropdown list
+            ab.resize(2, top_margin, width - 4, ab_box_height * 10);
         }
 
-        // 2. Toolbar
+        // 2. Toolbar (Row 2)
         if let Some(tb) = &state.toolbar {
-            tb.resize(0, ab_height, width, toolbar_height);
+            let tb_y = top_margin + ab_box_height + bridge_margin; // 2 + 26 + 2 = 30
+            tb.resize(2, tb_y, width - 4, tb_box_height);
         }
 
-        // 3. Main Content Area (Tree + List)
-        let list_y = ab_height + toolbar_height;
-        let list_height = if height > list_y + sb_height {
-            height - list_y - sb_height
+        let sb_height = 22;
+        let tree_width = if state.show_tree_view {
+            (width as f32 * state.tree_splitter_pos) as i32
         } else {
             0
         };
 
-        // TreeView split calculation
-        let tree_width = if state.show_tree_view {
-            (width as f32 * state.tree_splitter_pos) as i32
+        // 3. Status Bar
+        if let Some(sb) = &state.status_bar {
+            sb.resize(width, sb_height, height - sb_height);
+        }
+
+        // Content Area (ListView/TreeView)
+        let gap = 2;
+        let list_y = total_header_height; // 58
+        let list_height = if height > total_header_height + sb_height {
+            height - total_header_height - sb_height
         } else {
             0
         };

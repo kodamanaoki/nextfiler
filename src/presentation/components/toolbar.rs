@@ -70,17 +70,22 @@ impl Toolbar {
     pub fn resize(&self, x: i32, y: i32, _width: i32, height: i32) {
         let mut current_x = x;
 
+        // Content heights and offsets for centering
+        let control_height = 26;
+        let y_offset = (height - control_height) / 2;
+
         // Resize DriveBar
         if let Some(db) = &self.drive_bar {
-            let db_width = 80;
+            let db_width = 100;
+            // Set internal selection field height
+            db.set_item_height(-1, control_height - 6);
             // ComboBox height needs to include dropdown list
-            db.resize(current_x, y, db_width, height * 8);
+            db.resize(current_x, y + y_offset, db_width, height * 8);
             current_x += db_width + 10;
         }
 
         // Layout buttons horizontally starting from current_x, y
-        let btn_width = 80;
-        let btn_height = height;
+        let btn_width = 90;
         let margin = 2;
 
         for (hwnd, _) in &self.buttons {
@@ -89,9 +94,9 @@ impl Toolbar {
                     *hwnd,
                     HWND(0),
                     current_x,
-                    y,
+                    y + y_offset - 1, // Move 1px up as requested
                     btn_width,
-                    btn_height,
+                    control_height,
                     SWP_NOZORDER,
                 );
             }
@@ -99,13 +104,34 @@ impl Toolbar {
         }
     }
 
+    pub fn set_font(&self, h_font: windows::Win32::Graphics::Gdi::HFONT) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFONT};
+
+        let w_font = WPARAM(h_font.0 as usize);
+
+        // DriveBar
+        if let Some(db) = &self.drive_bar {
+            unsafe {
+                let _ = SendMessageW(db.get_handle(), WM_SETFONT, w_font, LPARAM(1));
+            }
+        }
+
+        // Buttons
+        for (hwnd, _) in &self.buttons {
+            unsafe {
+                let _ = SendMessageW(*hwnd, WM_SETFONT, w_font, LPARAM(1));
+            }
+        }
+    }
+
     #[allow(dead_code)]
     pub fn get_total_width(&self) -> i32 {
         let mut width = 0;
         if self.drive_bar.is_some() {
-            width += 80 + 10;
+            width += 100 + 10;
         }
-        let btn_width = 80;
+        let btn_width = 90;
         let margin = 2;
         width += (btn_width + margin) * self.buttons.len() as i32;
         width

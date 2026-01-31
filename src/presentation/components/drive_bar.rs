@@ -1,8 +1,8 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_ADDSTRING, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CBS_DROPDOWNLIST,
-    CreateWindowExW, HMENU, SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_STYLE, WS_BORDER,
-    WS_CHILD, WS_VISIBLE, WS_VSCROLL,
+    CB_ADDSTRING, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETITEMHEIGHT,
+    CBS_DROPDOWNLIST, CreateWindowExW, HMENU, SWP_NOZORDER, SendMessageW, SetWindowPos,
+    WINDOW_STYLE, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -13,8 +13,7 @@ pub struct DriveBar {
 impl DriveBar {
     pub fn new(parent: HWND, id: i32) -> Result<Self, windows::core::Error> {
         // CBS_DROPDOWNLIST | WS_CHILD | WS_VISIBLE | WS_VSCROLL
-        let style =
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32);
+        let style = WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32);
         unsafe {
             let handle = CreateWindowExW(
                 windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE::default(),
@@ -139,6 +138,17 @@ impl DriveBar {
                     }
                 }
             }
+        }
+    }
+
+    pub fn set_item_height(&self, index: i32, height: i32) {
+        unsafe {
+            SendMessageW(
+                self.handle,
+                CB_SETITEMHEIGHT,
+                WPARAM(index as usize),
+                LPARAM(height as isize),
+            );
         }
     }
 }

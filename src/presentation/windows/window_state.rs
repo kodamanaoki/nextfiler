@@ -807,12 +807,12 @@ impl WindowState {
             }
         }
 
-        // Toolbar / AddressBar (これらは子ウィンドウが多いので個別に調整が必要な場合がある)
+        // Toolbar / AddressBar
+        if let Some(tb) = &self.toolbar {
+            tb.set_font(h_font);
+        }
         if let Some(ab) = &self.address_bar {
-            let hwnd = ab.get_handle();
-            unsafe {
-                let _ = SendMessageW(hwnd, WM_SETFONT, w_font, LPARAM(1));
-            }
+            ab.set_font(h_font);
         }
 
         // メインウィンドウ自体のダークモード適用

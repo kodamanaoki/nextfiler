@@ -58,6 +58,7 @@ impl StatusBar {
         self.handle
     }
 
+    #[allow(dead_code)]
     pub fn get_height(&self) -> i32 {
         // Status bar default height usually around 20-23 pixels
         // We can ask it but hardcoding a reasonable default for layout calculation is common

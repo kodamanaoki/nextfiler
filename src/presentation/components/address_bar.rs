@@ -1,7 +1,7 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowTextW, HMENU, SWP_NOZORDER, SetWindowPos, SetWindowTextW,
-    WINDOW_STYLE, WS_CHILD, WS_VISIBLE,
+    CB_SETITEMHEIGHT, CreateWindowExW, GetWindowTextW, HMENU, SWP_NOZORDER, SetWindowPos,
+    SetWindowTextW, WINDOW_STYLE, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -106,6 +106,31 @@ impl AddressBar {
                 width,
                 height, // Height for ComboBox includes the dropdown list height
                 SWP_NOZORDER,
+            );
+        }
+    }
+
+    pub fn set_font(&self, h_font: windows::Win32::Graphics::Gdi::HFONT) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+
+        let w_font = WPARAM(h_font.0 as usize);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                self.handle,
+                windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+                w_font,
+                LPARAM(1),
+            );
+        }
+    }
+
+    pub fn set_item_height(&self, index: i32, height: i32) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                self.handle,
+                CB_SETITEMHEIGHT,
+                WPARAM(index as usize),
+                LPARAM(height as isize),
             );
         }
     }
