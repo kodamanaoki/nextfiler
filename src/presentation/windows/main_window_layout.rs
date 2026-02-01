@@ -11,12 +11,12 @@ impl MainWindowLayout {
         let top_margin = 2;
         let side_margin = 2;
         let ab_box_height = 26;
-        let bridge_margin = 2;
+        let bridge_margin = 4;
         let tb_box_height = 26;
-        let bottom_margin = 2;
+        let bottom_margin = 1;
 
         let total_header_height =
-            top_margin + ab_box_height + bridge_margin + tb_box_height + bottom_margin; // 58px
+            top_margin + ab_box_height + bridge_margin + tb_box_height + bottom_margin; // 59px
         // --------------------------------------------------
 
         // 1. Address Bar (Row 1)

@@ -70,9 +70,9 @@ impl Toolbar {
             return;
         }
 
-        // Use 2/3 for buttons, 1/3 for drive bar
-        let buttons_width = (width * 2) / 3;
-        let drive_bar_width = width - buttons_width;
+        // Use 1/3 for drive bar, 2/3 for buttons
+        let drive_bar_width = width / 3;
+        let buttons_width = width - drive_bar_width;
 
         let btn_w = if button_count > 0 {
             buttons_width / button_count
@@ -80,22 +80,24 @@ impl Toolbar {
             0
         };
 
+        // 1. Position DriveBar at the left
+        if let Some(db) = &self.drive_bar {
+            db.resize(x, y, drive_bar_width, height * 10);
+        }
+
+        // 2. Position Buttons after DriveBar
         for (i, (handle, _id)) in self.buttons.iter().enumerate() {
             unsafe {
                 let _ = SetWindowPos(
                     *handle,
                     None,
-                    x + (i as i32 * btn_w),
-                    y,
+                    x + drive_bar_width + (i as i32 * btn_w),
+                    y - 1,
                     btn_w,
                     height,
                     SWP_NOZORDER,
                 );
             }
-        }
-
-        if let Some(db) = &self.drive_bar {
-            db.resize(x + buttons_width, y, drive_bar_width, height);
         }
     }
 

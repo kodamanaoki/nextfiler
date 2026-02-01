@@ -1,7 +1,8 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, HMENU, SendMessageW, SetWindowTextW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_VISIBLE,
+    CB_ADDSTRING, CB_SETEDITSEL, CBS_DROPDOWN, CreateWindowExW, GetWindowTextLengthW,
+    GetWindowTextW, HMENU, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
+    WS_CHILD, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -11,17 +12,17 @@ pub struct AddressBar {
 
 impl AddressBar {
     pub fn new(parent: HWND, id: i32) -> Result<Self, windows::core::Error> {
-        let style_val = WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0;
+        let style_val = WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_VSCROLL.0 | CBS_DROPDOWN as u32;
         unsafe {
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
-                w!("EDIT"),
+                w!("COMBOBOX"),
                 w!(""),
                 WINDOW_STYLE(style_val),
                 0,
                 0,
                 0,
-                0, // Initial size 0, will be resized
+                200, // 高さはレイアウト時に更新されるが、初期値としてドロップダウン分を確保
                 Some(parent),
                 Some(HMENU(id as isize as *mut _)),
                 None,
@@ -70,8 +71,16 @@ impl AddressBar {
         }
     }
 
-    pub fn add_history(&self, _path: &str) {
-        // Editコントロールには履歴機能はないが、WindowStateで管理される
+    pub fn add_history(&self, path: &str) {
+        unsafe {
+            let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            SendMessageW(
+                self.handle,
+                CB_ADDSTRING,
+                Some(WPARAM(0)),
+                Some(LPARAM(path_wide.as_ptr() as isize)),
+            );
+        }
     }
 
     pub fn set_focus(&self) {
@@ -81,9 +90,8 @@ impl AddressBar {
     }
 
     pub fn select_all(&self) {
-        use windows::Win32::UI::Controls::EM_SETSEL;
         unsafe {
-            SendMessageW(self.handle, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            SendMessageW(self.handle, CB_SETEDITSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
     }
 }
