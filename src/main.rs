@@ -15,7 +15,10 @@ use infrastructure::local_filesystem::LocalFileSystem;
 use std::sync::Arc;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,i18n_embed=warn"),
+    )
+    .init();
     let config_repo = ConfigRepository::new("config.toml");
     let config = config_repo.load();
 
