@@ -17,6 +17,7 @@ impl MainWindowLayout {
 
         // --- Header Layout Parameters (2px consistency) ---
         let top_margin = 2;
+        let side_margin = 2;
         let ab_box_height = 26;
         let bridge_margin = 2;
         let tb_box_height = 26;
@@ -31,13 +32,18 @@ impl MainWindowLayout {
             // Set internal selection field height
             ab.set_item_height(-1, ab_box_height - 6);
             // Height for ComboBox includes dropdown list
-            ab.resize(2, top_margin, width - 4, ab_box_height * 10);
+            ab.resize(
+                side_margin,
+                top_margin,
+                width - side_margin * 2,
+                ab_box_height * 10,
+            );
         }
 
         // 2. Toolbar (Row 2)
         if let Some(tb) = &state.toolbar {
             let tb_y = top_margin + ab_box_height + bridge_margin; // 2 + 26 + 2 = 30
-            tb.resize(2, tb_y, width - 4, tb_box_height);
+            tb.resize(side_margin, tb_y, width - side_margin * 2, tb_box_height);
         }
 
         let sb_height = 22;
