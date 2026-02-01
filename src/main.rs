@@ -1,6 +1,7 @@
 #![allow(clippy::collapsible_if)]
 #![allow(clippy::collapsible_else_if)]
 #![allow(clippy::collapsible_match)]
+#![allow(dead_code)]
 
 mod application;
 mod domain;
@@ -27,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fs = Arc::new(LocalFileSystem);
     let history_manager = Arc::new(HistoryManager::new());
 
-    let window = MainWindow::new("NextFiler", config, config_repo, fs, history_manager)?;
+    let window = MainWindow::new("NextFiler", fs, history_manager, config_repo)?;
     window.run()?;
 
     Ok(())

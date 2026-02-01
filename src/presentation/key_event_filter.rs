@@ -8,6 +8,7 @@ use crate::presentation::keyboard_handler::{
 };
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
+use std::ptr::null_mut;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F5, VK_HOME,
@@ -44,16 +45,17 @@ impl KeyEventFilter {
             // メインウィンドウまたはその直接の子（リストビュー等）以外にフォーカスがある場合は
             // 他のダイアログやコントロールへの入力とみなし、フィルタリングをスキップする
             if focus_hwnd != self.main_hwnd {
-                let focus_parent = GetParent(focus_hwnd);
+                let focus_parent = GetParent(focus_hwnd).unwrap_or_default();
                 if focus_parent != self.main_hwnd {
                     return false;
                 }
             }
 
             // 各コントロールのハンドルを取得
-            let list_hwnd = GetDlgItem(self.main_hwnd, 1); // ID_LISTVIEW
-            let list_hwnd2 = GetDlgItem(self.main_hwnd, 5); // ID_LISTVIEW_2
-            let address_bar_hwnd = GetDlgItem(self.main_hwnd, 2); // ID_ADDRESSBAR
+            // GetDlgItem returns windows::core::Result<HWND>
+            let list_hwnd = GetDlgItem(Some(self.main_hwnd), 1).unwrap_or(HWND(null_mut())); // ID_LISTVIEW
+            let list_hwnd2 = GetDlgItem(Some(self.main_hwnd), 5).unwrap_or(HWND(null_mut())); // ID_LISTVIEW_2
+            let address_bar_hwnd = GetDlgItem(Some(self.main_hwnd), 2).unwrap_or(HWND(null_mut())); // ID_ADDRESSBAR
 
             // WindowState から is_searching を取得
             let state_ptr = GetWindowLongPtrW(self.main_hwnd, GWLP_USERDATA) as *mut WindowState;
@@ -63,9 +65,9 @@ impl KeyEventFilter {
                 false
             };
 
-            // フォーカス状態を確認
+            // フォーカス状態を確認 (再取得は不要だがコンテキスト維持のため)
             let focus_hwnd = GetFocus();
-            let focus_parent = GetParent(focus_hwnd);
+            let focus_parent = GetParent(focus_hwnd).unwrap_or_default();
 
             // '1', '2', '3' キーの処理（リストビューにフォーカスがある場合）
             if vkey == 0x31 || vkey == 0x32 || vkey == 0x33 {
@@ -74,8 +76,8 @@ impl KeyEventFilter {
                     SendMessageW(
                         self.main_hwnd,
                         WM_APP_KEY_EVENT,
-                        WPARAM(vkey as usize),
-                        LPARAM(0),
+                        Some(WPARAM(vkey as usize)),
+                        Some(LPARAM(0)),
                     );
                     return true;
                 }
@@ -86,8 +88,8 @@ impl KeyEventFilter {
                 SendMessageW(
                     self.main_hwnd,
                     WM_APP_KEY_EVENT,
-                    WPARAM(vkey as usize),
-                    LPARAM(0),
+                    Some(WPARAM(vkey as usize)),
+                    Some(LPARAM(0)),
                 );
                 return true;
             }
@@ -112,8 +114,8 @@ impl KeyEventFilter {
                     SendMessageW(
                         self.main_hwnd,
                         WM_APP_KEY_EVENT,
-                        message.wParam,
-                        message.lParam,
+                        Some(message.wParam),
+                        Some(message.lParam),
                     );
                 }
 
@@ -126,8 +128,8 @@ impl KeyEventFilter {
                 SendMessageW(
                     self.main_hwnd,
                     WM_APP_KEY_EVENT,
-                    message.wParam,
-                    message.lParam,
+                    Some(message.wParam),
+                    Some(message.lParam),
                 );
                 return true;
             }

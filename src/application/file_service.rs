@@ -33,7 +33,7 @@ impl FileService {
         let (sender, receiver) = unbounded();
 
         // Pass HWND as isize to be Send safe
-        let hwnd_val = notify_hwnd.0;
+        let hwnd_val = notify_hwnd.0 as isize;
 
         let thread_handle = thread::spawn(move || {
             Self::worker_loop(receiver, hwnd_val, fs);
@@ -169,7 +169,7 @@ impl FileService {
             // Notify main window of completion
             unsafe {
                 let _ = PostMessageW(
-                    HWND(hwnd_val),
+                    Some(HWND(hwnd_val as *mut _)),
                     WM_APP_FILE_OP_COMPLETE,
                     windows::Win32::Foundation::WPARAM(op_type),
                     windows::Win32::Foundation::LPARAM(0),

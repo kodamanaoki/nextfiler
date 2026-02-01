@@ -1,20 +1,12 @@
 use crate::presentation::windows::window_state::WindowState;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT};
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IDC_SIZEWE, LoadCursorW, SetCursor};
 
 pub struct MainWindowLayout;
 
 impl MainWindowLayout {
-    pub unsafe fn handle_wm_size(state: &mut WindowState, window: HWND) -> LRESULT {
-        let mut rect = RECT::default();
-        unsafe {
-            let _ = GetClientRect(window, &mut rect);
-        }
-
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-
+    pub unsafe fn layout(_window: HWND, state: &mut WindowState, width: i32, height: i32) {
         // --- Header Layout Parameters (2px consistency) ---
         let top_margin = 2;
         let side_margin = 2;
@@ -29,8 +21,6 @@ impl MainWindowLayout {
 
         // 1. Address Bar (Row 1)
         if let Some(ab) = &state.address_bar {
-            // Set internal selection field height
-            ab.set_item_height(-1, ab_box_height - 6);
             // Height for ComboBox includes dropdown list
             ab.resize(
                 side_margin,
@@ -102,16 +92,14 @@ impl MainWindowLayout {
                 );
             }
         }
-        LRESULT(0)
     }
 
-    pub unsafe fn handle_splitter_lbuttondown(
-        state: &mut WindowState,
+    pub unsafe fn handle_lbutton_down(
         window: HWND,
-        lparam: LPARAM,
-    ) {
-        let x = (lparam.0 & 0xFFFF) as i32;
-        let _y = ((lparam.0 >> 16) & 0xFFFF) as i32;
+        state: &mut WindowState,
+        x: i32,
+        _y: i32,
+    ) -> bool {
         let count = state.panes.len();
 
         let mut rect = RECT::default();
@@ -139,7 +127,7 @@ impl MainWindowLayout {
             unsafe {
                 SetCapture(window);
             }
-            return;
+            return true;
         }
 
         // Check Pane Splitter
@@ -152,11 +140,13 @@ impl MainWindowLayout {
                 unsafe {
                     SetCapture(window);
                 }
+                return true;
             }
         }
+        false
     }
 
-    pub unsafe fn handle_splitter_lbuttonup(state: &mut WindowState) {
+    pub unsafe fn handle_lbutton_up(_window: HWND, state: &mut WindowState) {
         let mut released = false;
         if state.is_dragging_splitter {
             state.is_dragging_splitter = false;
@@ -174,8 +164,7 @@ impl MainWindowLayout {
         }
     }
 
-    pub unsafe fn handle_splitter_mousemove(state: &mut WindowState, window: HWND, lparam: LPARAM) {
-        let x = (lparam.0 & 0xFFFF) as i32;
+    pub unsafe fn handle_mouse_move(window: HWND, state: &mut WindowState, x: i32, _y: i32) {
         let count = state.panes.len();
 
         let mut rect = RECT::default();
@@ -215,7 +204,7 @@ impl MainWindowLayout {
         {
             unsafe {
                 let cursor = LoadCursorW(None, IDC_SIZEWE).unwrap_or_default();
-                SetCursor(cursor);
+                SetCursor(Some(cursor));
             }
         }
 
@@ -225,7 +214,11 @@ impl MainWindowLayout {
             new_pos = new_pos.clamp(0.1, 0.5); // Limit free view to 50% max for sanity
             state.tree_splitter_pos = new_pos;
             unsafe {
-                Self::handle_wm_size(state, window);
+                let mut rect = RECT::default();
+                let _ = GetClientRect(window, &mut rect);
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                Self::layout(window, state, w, h);
             }
         }
 
@@ -237,7 +230,11 @@ impl MainWindowLayout {
             new_pos = new_pos.clamp(0.1, 0.9);
             state.splitter_pos = new_pos;
             unsafe {
-                Self::handle_wm_size(state, window);
+                let mut rect = RECT::default();
+                let _ = GetClientRect(window, &mut rect);
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                Self::layout(window, state, w, h);
             }
         }
     }

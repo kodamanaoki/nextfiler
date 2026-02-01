@@ -63,7 +63,7 @@ impl Drop for WindowState {
     fn drop(&mut self) {
         if let Some(h_font) = self.h_font {
             unsafe {
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(h_font);
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(h_font.into());
             }
         }
     }
@@ -348,7 +348,7 @@ impl WindowState {
 
                         unsafe {
                             let result = ShellExecuteW(
-                                window,
+                                Some(window),
                                 operation,
                                 PCWSTR(path_hstring.as_ptr()),
                                 PCWSTR::null(),
@@ -361,7 +361,7 @@ impl WindowState {
                             if result_int <= 32 {
                                 let operation_open = windows::core::w!("open");
                                 let _ = ShellExecuteW(
-                                    window,
+                                    Some(window),
                                     operation_open,
                                     PCWSTR(path_hstring.as_ptr()),
                                     PCWSTR::null(),
@@ -742,7 +742,7 @@ impl WindowState {
             for path in components {
                 if let Some(h_item) = self.find_tree_item_by_path(path) {
                     // TreeView の expand はダミーを消して中身を埋める処理が必要
-                    // MainWindowActions::handle_wm_notify で TVN_ITEMEXPANDINGW を処理しているが
+                    // MainWindowActions::handle_wm_notify で TVN_ITEMEXPANDINGW は処理しているが
                     // プログラムからの展開（TVM_EXPAND）では TVN_ITEMEXPANDING は送られないことがある（TVE_EXPANDフラグに依存）
                     // 確実に展開させるため、TVM_EXPAND を送る
                     tv.expand(h_item);
@@ -762,11 +762,11 @@ impl WindowState {
     }
 
     /// 全コントロールに現在のテーマとフォントを適用する
-    pub fn apply_theme_all(&mut self, window: HWND) {
+    pub fn apply_theme_all(&mut self, _window: HWND) {
         // フォントの更新
         if let Some(old_font) = self.h_font {
             unsafe {
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(old_font);
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(old_font.into());
             }
         }
         self.h_font = self.theme.create_font().ok();
@@ -784,7 +784,7 @@ impl WindowState {
                 let hwnd = lv.get_handle();
                 self.theme.apply_theme_to_listview(hwnd);
                 unsafe {
-                    let _ = SendMessageW(hwnd, WM_SETFONT, w_font, LPARAM(1));
+                    let _ = SendMessageW(hwnd, WM_SETFONT, Some(w_font), Some(LPARAM(1)));
                 }
             }
         }
@@ -794,7 +794,7 @@ impl WindowState {
             let hwnd = tv.get_handle();
             self.theme.apply_dark_mode_to_window(hwnd);
             unsafe {
-                let _ = SendMessageW(hwnd, WM_SETFONT, w_font, LPARAM(1));
+                let _ = SendMessageW(hwnd, WM_SETFONT, Some(w_font), Some(LPARAM(1)));
             }
         }
 
@@ -803,31 +803,18 @@ impl WindowState {
             let hwnd = sb.get_handle();
             self.theme.apply_dark_mode_to_window(hwnd);
             unsafe {
-                let _ = SendMessageW(hwnd, WM_SETFONT, w_font, LPARAM(1));
+                let _ = SendMessageW(hwnd, WM_SETFONT, Some(w_font), Some(LPARAM(1)));
             }
         }
-
-        // Toolbar / AddressBar
-        if let Some(tb) = &self.toolbar {
-            tb.set_font(h_font);
-        }
-        if let Some(ab) = &self.address_bar {
-            ab.set_font(h_font);
-        }
-
-        // メインウィンドウ自体のダークモード適用
-        self.theme.apply_dark_mode_to_window(window);
     }
 }
 
 fn format_with_commas(n: u64) -> String {
-    let s = n.to_string();
-    let mut result = String::new();
-    for (i, c) in s.chars().rev().enumerate() {
-        if i > 0 && i % 3 == 0 {
-            result.insert(0, ',');
-        }
-        result.insert(0, c);
+    let mut s = n.to_string();
+    let mut i = s.len() as isize - 3;
+    while i > 0 {
+        s.insert(i as usize, ',');
+        i -= 3;
     }
-    result
+    s
 }

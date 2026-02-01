@@ -10,10 +10,10 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, GetWindowRect, IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG, RegisterClassW,
-    SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_DESTROY, WM_KEYDOWN, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    GetMessageW, GetWindowRect, HMENU, IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG,
+    RegisterClassW, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -49,7 +49,7 @@ impl TimestampDialog {
                 lpszClassName: class_name,
                 lpfnWndProc: Some(Self::wnd_proc),
                 hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
-                    windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 as isize + 1,
+                    (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as *mut core::ffi::c_void,
                 ),
                 ..Default::default()
             };
@@ -70,8 +70,8 @@ impl TimestampDialog {
 
             // Create state
             let state = Rc::new(RefCell::new(DialogState {
-                window: HWND(0),
-                dtp_handle: HWND(0),
+                window: HWND(std::ptr::null_mut()),
+                dtp_handle: HWND(std::ptr::null_mut()),
                 result_input: None,
                 initial_time: initial_timestamp,
             }));
@@ -87,16 +87,15 @@ impl TimestampDialog {
                 y,
                 width,
                 height,
-                self.parent,
+                Some(self.parent),
                 None,
-                instance,
+                Some(instance.into()),
                 Some(state_ptr as *mut _),
-            );
-
-            if handle.0 == 0 {
+            )
+            .inspect_err(|_e| {
                 let _ = Rc::from_raw(state_ptr);
-                return None;
-            }
+            })
+            .ok()?;
 
             // Disable parent
             let _ = EnableWindow(self.parent, false);
@@ -111,17 +110,17 @@ impl TimestampDialog {
                 if message.message == WM_KEYDOWN && message.wParam.0 == VK_ESCAPE.0 as usize {
                     let _ = DestroyWindow(handle);
                 }
-                TranslateMessage(&message);
+                let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
 
-                if !windows::Win32::UI::WindowsAndMessaging::IsWindow(handle).as_bool() {
+                if !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(handle)).as_bool() {
                     break;
                 }
             }
 
             // Enable parent
             let _ = EnableWindow(self.parent, true);
-            let _ = SetFocus(self.parent);
+            let _ = SetFocus(Some(self.parent));
 
             // Re-acquire Rc to get result
             let state = Rc::from_raw(state_ptr);
@@ -160,19 +159,20 @@ impl TimestampDialog {
                         30,
                         240,
                         25,
-                        window,
+                        Some(window),
                         None,
-                        GetModuleHandleW(None).unwrap(),
+                        Some(GetModuleHandleW(None).unwrap().into()),
                         None,
-                    );
+                    )
+                    .unwrap();
                     state.dtp_handle = h_dtp;
 
                     // Set format: yyyy-MM-dd HH:mm:ss
                     SendMessageW(
                         h_dtp,
                         DTM_SETFORMATW,
-                        WPARAM(0),
-                        LPARAM(w!("yyyy-MM-dd HH:mm:ss").as_ptr() as isize),
+                        Some(WPARAM(0)),
+                        Some(LPARAM(w!("yyyy-MM-dd HH:mm:ss").as_ptr() as isize)),
                     );
 
                     (h_dtp, state.initial_time)
@@ -183,8 +183,8 @@ impl TimestampDialog {
                 SendMessageW(
                     dtp_handle,
                     DTM_SETSYSTEMTIME,
-                    WPARAM(GDT_VALID.0 as usize),
-                    LPARAM(&st as *const _ as isize),
+                    Some(WPARAM(GDT_VALID.0 as usize)),
+                    Some(LPARAM(&st as *const _ as isize)),
                 );
 
                 // OK Button
@@ -197,9 +197,9 @@ impl TimestampDialog {
                     70,
                     80,
                     30,
-                    window,
-                    windows::Win32::UI::WindowsAndMessaging::HMENU(1),
-                    GetModuleHandleW(None).unwrap(),
+                    Some(window),
+                    Some(HMENU(1_isize as *mut _)),
+                    Some(GetModuleHandleW(None).unwrap().into()),
                     None,
                 );
 
@@ -213,13 +213,13 @@ impl TimestampDialog {
                     70,
                     80,
                     30,
-                    window,
-                    windows::Win32::UI::WindowsAndMessaging::HMENU(2),
-                    GetModuleHandleW(None).unwrap(),
+                    Some(window),
+                    Some(HMENU(2_isize as *mut _)),
+                    Some(GetModuleHandleW(None).unwrap().into()),
                     None,
                 );
 
-                let _ = SetFocus(dtp_handle);
+                let _ = SetFocus(Some(dtp_handle));
                 return LRESULT(0);
             }
         }
@@ -245,8 +245,8 @@ impl TimestampDialog {
                         if SendMessageW(
                             dtp_handle,
                             DTM_GETSYSTEMTIME,
-                            WPARAM(0),
-                            LPARAM(&mut st as *mut _ as isize),
+                            Some(WPARAM(0)),
+                            Some(LPARAM(&mut st as *mut _ as isize)),
                         )
                         .0 == GDT_VALID.0 as isize
                         {

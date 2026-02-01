@@ -25,7 +25,7 @@ impl TreeView {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
                 dwICC: ICC_TREEVIEW_CLASSES,
             };
-            InitCommonControlsEx(&icce);
+            let _ = InitCommonControlsEx(&icce);
 
             // TVS_HASLINESを削除（モダンなTreeViewは線なし）
             let style_val = WS_CHILD.0
@@ -44,31 +44,27 @@ impl TreeView {
                 0,
                 200, // Initial width
                 600,
-                parent,
-                HMENU(id as isize),
+                Some(parent),
+                Some(HMENU(id as isize as *mut _)),
                 None,
                 None,
-            );
-
-            if handle.0 == 0 {
-                return Err(windows::core::Error::from_win32());
-            }
+            )?;
 
             // Set System Image List
             let image_list = icon_helper::get_system_image_list(true);
             SendMessageW(
                 handle,
                 TVM_SETIMAGELIST,
-                WPARAM(TVSIL_NORMAL as usize),
-                LPARAM(image_list.0),
+                Some(WPARAM(TVSIL_NORMAL as usize)),
+                Some(LPARAM(image_list.0)),
             );
 
             // ダブルバッファリングを有効化
             SendMessageW(
                 handle,
                 TVM_SETEXTENDEDSTYLE,
-                WPARAM(TVS_EX_DOUBLEBUFFER as usize),
-                LPARAM(TVS_EX_DOUBLEBUFFER as isize),
+                Some(WPARAM(TVS_EX_DOUBLEBUFFER as usize)),
+                Some(LPARAM(TVS_EX_DOUBLEBUFFER as isize)),
             );
 
             Ok(Self { handle })
@@ -83,7 +79,7 @@ impl TreeView {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                 self.handle,
-                HWND(0),
+                None,
                 x,
                 y,
                 width,
@@ -113,28 +109,9 @@ impl TreeView {
                 ..Default::default()
             };
 
-            // Note: TVGN_ROOT is technically a specific value, but hParent takes HTREEITEM.
-            // When hParent is TVI_ROOT (which is commonly NULL or a specific constant), it adds to root.
-            // In windows crate, TVI_ROOT might be defined. Let's check or assume TVI_ROOT (0xFFFF0000) behavior.
-            // Actually, inserting with hParent = 0 adds to root usually, or TVI_ROOT.
-            // Let's use TVI_ROOT constant if available, otherwise 0 or TVGN_ROOT.
-            // TVGN_ROOT is for GetNextItem.
-            // For InsertItem, we use hParent. If None, we want root.
-            // Constant TVI_ROOT is usually ((HTREEITEM)0xFFFF0000).
-
-            // Let's rely on `parent` being correct HTREEITEM specific value if strictly child,
-            // or 0/TVI_ROOT if root.
-            // For safety, let's accept `parent` as isize.
-
-            // Correction: Win32 InsertStruct expects hParent.
-            // TVI_ROOT = -65536 (0xFFFF0000)
-
             let h_parent_val = parent
                 .map(windows::Win32::UI::Controls::HTREEITEM)
                 .unwrap_or(TVI_ROOT);
-
-            // We need to use TV_INSERTSTRUCTW
-            // Win32 metadata structure might differ slightly in rust naming.
 
             let mut insert_struct = TVINSERTSTRUCTW {
                 hParent: h_parent_val,
@@ -145,8 +122,8 @@ impl TreeView {
             let h_item = SendMessageW(
                 self.handle,
                 TVM_INSERTITEMW,
-                WPARAM(0),
-                LPARAM(&mut insert_struct as *mut _ as isize),
+                Some(WPARAM(0)),
+                Some(LPARAM(&mut insert_struct as *mut _ as isize)),
             );
 
             h_item.0 as isize
@@ -159,12 +136,16 @@ impl TreeView {
             SendMessageW(
                 self.handle,
                 TVM_DELETEITEM,
-                WPARAM(0),
-                LPARAM(TVGN_ROOT as isize),
+                Some(WPARAM(0)),
+                Some(LPARAM(TVGN_ROOT as isize)),
             );
             // TVM_DELETEITEM with TVI_ROOT deletes all. TVI_ROOT is 0xFFFF0000.
-            // Wait, lParam should be HTREEITEM. passing TVI_ROOT deletes all.
-            SendMessageW(self.handle, TVM_DELETEITEM, WPARAM(0), LPARAM(TVI_ROOT.0));
+            SendMessageW(
+                self.handle,
+                TVM_DELETEITEM,
+                Some(WPARAM(0)),
+                Some(LPARAM(TVI_ROOT.0)),
+            );
         }
     }
 
@@ -174,8 +155,8 @@ impl TreeView {
             SendMessageW(
                 self.handle,
                 TVM_EXPAND,
-                WPARAM(TVE_EXPAND.0 as usize),
-                LPARAM(h_item),
+                Some(WPARAM(TVE_EXPAND.0 as usize)),
+                Some(LPARAM(h_item)),
             );
         }
     }
@@ -186,8 +167,8 @@ impl TreeView {
             let h_item = SendMessageW(
                 self.handle,
                 TVM_GETNEXTITEM,
-                WPARAM(TVGN_CARET as usize),
-                LPARAM(0),
+                Some(WPARAM(TVGN_CARET as usize)),
+                Some(LPARAM(0)),
             );
             h_item.0 as isize
         }
@@ -198,8 +179,8 @@ impl TreeView {
             SendMessageW(
                 self.handle,
                 TVM_SELECTITEM,
-                WPARAM(TVGN_CARET as usize),
-                LPARAM(h_item),
+                Some(WPARAM(TVGN_CARET as usize)),
+                Some(LPARAM(h_item)),
             );
         }
     }

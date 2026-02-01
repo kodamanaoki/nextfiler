@@ -33,7 +33,7 @@ impl MainWindowInitializer {
             hInstance: instance.into(),
             lpszClassName: class_name,
             lpfnWndProc: Some(wnd_proc),
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize),
+            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut core::ffi::c_void),
             ..Default::default()
         };
 
@@ -41,7 +41,10 @@ impl MainWindowInitializer {
         Ok(())
     }
 
-    pub unsafe fn handle_wm_create(state: &mut WindowState, window: HWND) -> LRESULT {
+    pub unsafe fn initialize(
+        window: HWND,
+        state: &mut WindowState,
+    ) -> Result<(), windows::core::Error> {
         let _ = menu::create_menu(window);
 
         let listview =
@@ -89,7 +92,12 @@ impl MainWindowInitializer {
                 }
                 // Initial selection based on current path (C:\)
                 unsafe {
-                    SendMessageW(db.get_handle(), CB_SETCURSEL, WPARAM(0), LPARAM(0));
+                    SendMessageW(
+                        db.get_handle(),
+                        CB_SETCURSEL,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(0)),
+                    );
                 }
             }
             state.toolbar = Some(tb);
@@ -121,14 +129,14 @@ impl MainWindowInitializer {
         // Set focus to ListView by default
         use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
         if let Some(lv_ref) = &state.panes[0].list_view {
-            unsafe { SetFocus(lv_ref.get_handle()) };
+            let _ = unsafe { SetFocus(Some(lv_ref.get_handle())) };
         }
 
         // Post sync message to expand tree after initialization
         unsafe {
-            let _ = PostMessageW(window, WM_APP_SYNC_TREE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(window), WM_APP_SYNC_TREE, WPARAM(0), LPARAM(0));
         }
 
-        LRESULT(0)
+        Ok(())
     }
 }

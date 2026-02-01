@@ -17,9 +17,9 @@ const ID_DRIVEBAR: u32 = 3;
 pub struct CommandHandler;
 
 impl CommandHandler {
-    pub unsafe fn handle_wm_command(
-        state: &mut WindowState,
+    pub unsafe fn handle(
         window: HWND,
+        state: &mut WindowState,
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> LRESULT {
@@ -52,7 +52,7 @@ impl CommandHandler {
                             let operation = w!("open");
                             unsafe {
                                 let _ = ShellExecuteW(
-                                    window,
+                                    Some(window),
                                     operation,
                                     PCWSTR(path_hstring.as_ptr()),
                                     PCWSTR::null(),
@@ -76,30 +76,52 @@ impl CommandHandler {
             state.show_tree_view = !state.show_tree_view;
             use crate::presentation::windows::main_window_layout::MainWindowLayout;
             unsafe {
-                let _ = MainWindowLayout::handle_wm_size(state, window);
+                let mut rect = windows::Win32::Foundation::RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
+                MainWindowLayout::layout(
+                    window,
+                    state,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                );
             }
             if state.show_tree_view {
                 state.sync_tree_with_current_path();
             }
         } else if id_val == menu::IDM_DIR_NEW || id_val == toolbar::ID_BTN_MKDIR as usize {
             unsafe {
-                SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(KEY_K as usize), LPARAM(0));
+                SendMessageW(
+                    window,
+                    WM_APP_KEY_EVENT,
+                    Some(WPARAM(KEY_K as usize)),
+                    Some(LPARAM(0)),
+                );
             }
         } else if id_val == menu::IDM_EDIT_COPY || id_val == toolbar::ID_BTN_COPY as usize {
             unsafe {
-                SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(KEY_C as usize), LPARAM(0));
+                SendMessageW(
+                    window,
+                    WM_APP_KEY_EVENT,
+                    Some(WPARAM(KEY_C as usize)),
+                    Some(LPARAM(0)),
+                );
             }
         } else if id_val == menu::IDM_EDIT_MOVE || id_val == toolbar::ID_BTN_MOVE as usize {
             unsafe {
-                SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(KEY_M as usize), LPARAM(0));
+                SendMessageW(
+                    window,
+                    WM_APP_KEY_EVENT,
+                    Some(WPARAM(KEY_M as usize)),
+                    Some(LPARAM(0)),
+                );
             }
         } else if id_val == menu::IDM_EDIT_DELETE || id_val == toolbar::ID_BTN_DELETE as usize {
             unsafe {
                 SendMessageW(
                     window,
                     WM_APP_KEY_EVENT,
-                    WPARAM(VK_DELETE.0 as usize),
-                    LPARAM(0),
+                    Some(WPARAM(VK_DELETE.0 as usize)),
+                    Some(LPARAM(0)),
                 );
             }
         } else if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
@@ -127,7 +149,12 @@ impl CommandHandler {
             state.handle_show_properties(state.active_pane_index, window);
         } else if id_val == menu::IDM_EDIT_CUT {
             unsafe {
-                SendMessageW(window, WM_APP_KEY_EVENT, WPARAM(KEY_M as usize), LPARAM(0));
+                SendMessageW(
+                    window,
+                    WM_APP_KEY_EVENT,
+                    Some(WPARAM(KEY_M as usize)),
+                    Some(LPARAM(0)),
+                );
             }
         } else if id_val == menu::IDM_SETTINGS_THEME_SYSTEM
             || id_val == menu::IDM_SETTINGS_THEME_LIGHT
@@ -165,8 +192,8 @@ impl CommandHandler {
                 SendMessageW(
                     window,
                     WM_APP_KEY_EVENT,
-                    WPARAM(VK_BACK.0 as usize),
-                    LPARAM(0),
+                    Some(WPARAM(VK_BACK.0 as usize)),
+                    Some(LPARAM(0)),
                 );
             }
         }
@@ -191,9 +218,7 @@ impl CommandHandler {
 
                                 // Set focus to ListView
                                 if let Some(lv) = &state.panes[active_idx].list_view {
-                                    unsafe {
-                                        SetFocus(lv.get_handle());
-                                    }
+                                    let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                                 }
                             }
                         }
@@ -203,16 +228,23 @@ impl CommandHandler {
         } else if id == ID_ADDRESSBAR && code == CBN_SELCHANGE {
             if let Some(ab) = &state.address_bar {
                 // We need to extract the selected item text using CB_GETLBTEXT
-                let index =
-                    unsafe { SendMessageW(ab.get_handle(), CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 };
+                let index = unsafe {
+                    SendMessageW(
+                        ab.get_handle(),
+                        CB_GETCURSEL,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(0)),
+                    )
+                    .0
+                };
 
                 if index >= 0 {
                     let len = unsafe {
                         SendMessageW(
                             ab.get_handle(),
                             CB_GETLBTEXTLEN,
-                            WPARAM(index as usize),
-                            LPARAM(0),
+                            Some(WPARAM(index as usize)),
+                            Some(LPARAM(0)),
                         )
                         .0
                     };
@@ -223,8 +255,8 @@ impl CommandHandler {
                             SendMessageW(
                                 ab.get_handle(),
                                 CB_GETLBTEXT,
-                                WPARAM(index as usize),
-                                LPARAM(buffer.as_mut_ptr() as isize),
+                                Some(WPARAM(index as usize)),
+                                Some(LPARAM(buffer.as_mut_ptr() as isize)),
                             );
                         }
                         let path_str = String::from_utf16_lossy(&buffer[..len as usize]);
@@ -236,9 +268,7 @@ impl CommandHandler {
                             let _ = state.refresh_active_pane(None);
                             // Set focus back to ListView?
                             if let Some(lv) = &state.panes[active_idx].list_view {
-                                unsafe {
-                                    SetFocus(lv.get_handle());
-                                }
+                                let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                             }
                         }
                     }

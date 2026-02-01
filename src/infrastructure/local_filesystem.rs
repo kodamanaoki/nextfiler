@@ -179,13 +179,15 @@ impl FileSystem for LocalFileSystem {
         parent_path: &Path,
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
+        let owner_hwnd = owner
+            .map(|h| HWND(h as *mut _))
+            .unwrap_or(HWND(std::ptr::null_mut()));
         let file_op: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
             file_op.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMATION)?;
-            if owner_hwnd.0 != 0 {
+            if !owner_hwnd.0.is_null() {
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
 
@@ -224,12 +226,14 @@ impl FileSystem for LocalFileSystem {
         new_name: &str,
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
+        let owner_hwnd = owner
+            .map(|h| HWND(h as *mut _))
+            .unwrap_or(HWND(std::ptr::null_mut()));
         let file_op: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
-            if owner_hwnd.0 != 0 {
+            if !owner_hwnd.0.is_null() {
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
             file_op.SetOperationFlags(FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION)?;
@@ -253,12 +257,14 @@ impl FileSystem for LocalFileSystem {
         paths: &[PathBuf],
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
+        let owner_hwnd = owner
+            .map(|h| HWND(h as *mut _))
+            .unwrap_or(HWND(std::ptr::null_mut()));
         let file_op: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
-            if owner_hwnd.0 != 0 {
+            if !owner_hwnd.0.is_null() {
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
             // FOF_ALLOWUNDO is important for Recycle Bin
@@ -291,12 +297,14 @@ impl FileSystem for LocalFileSystem {
         dest: &Path,
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
+        let owner_hwnd = owner
+            .map(|h| HWND(h as *mut _))
+            .unwrap_or(HWND(std::ptr::null_mut()));
         let file_op: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
-            if owner_hwnd.0 != 0 {
+            if !owner_hwnd.0.is_null() {
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
             file_op.SetOperationFlags(FOF_RENAMEONCOLLISION)?;
@@ -348,12 +356,14 @@ impl FileSystem for LocalFileSystem {
         dest: &Path,
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
+        let owner_hwnd = owner
+            .map(|h| HWND(h as *mut _))
+            .unwrap_or(HWND(std::ptr::null_mut()));
         let file_op: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
-            if owner_hwnd.0 != 0 {
+            if !owner_hwnd.0.is_null() {
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
             file_op.SetOperationFlags(FOF_ALLOWUNDO)?;
@@ -396,12 +406,14 @@ impl FileSystem for LocalFileSystem {
         new_name: &str,
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let owner_hwnd = owner.map(HWND).unwrap_or(HWND(0));
+        let owner_hwnd = owner
+            .map(|h| HWND(h as *mut _))
+            .unwrap_or(HWND(std::ptr::null_mut()));
         let file_op: IFileOperation =
             unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
         unsafe {
-            if owner_hwnd.0 != 0 {
+            if !owner_hwnd.0.is_null() {
                 let _ = file_op.SetOwnerWindow(owner_hwnd);
             }
             file_op.SetOperationFlags(FOF_ALLOWUNDO | FOF_RENAMEONCOLLISION)?;

@@ -237,7 +237,7 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
             PCWSTR(wide_help.as_ptr()),
         )?;
 
-        SetMenu(window, h_menu)?;
+        SetMenu(window, Some(h_menu))?;
     }
     Ok(())
 }

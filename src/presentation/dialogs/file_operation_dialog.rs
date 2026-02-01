@@ -1,7 +1,5 @@
-use crate::application::history_manager::HistoryManager;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
@@ -10,14 +8,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, ES_AUTOHSCROLL, GetMessageW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IDC_ARROW, LoadCursorW, MSG, RegisterClassW, SendMessageW, SetWindowTextW,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WM_KEYDOWN, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    DispatchMessageW, GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
+    IDC_ARROW, LoadCursorW, MSG, RegisterClassW, SendMessageW, SetWindowTextW, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
+    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
-// Shared state for the dialog instance
+use crate::application::history_manager::HistoryManager;
+use std::sync::Arc;
+
+pub struct FileOperationDialog {
+    parent: HWND,
+    history_manager: Arc<HistoryManager>,
+}
+
 struct DialogState {
     window: HWND,
     edit_handle: HWND,
@@ -25,14 +30,9 @@ struct DialogState {
     edit_old_proc: Option<isize>,
     history_manager: Arc<HistoryManager>,
     result_path: Option<String>,
-    history_index: isize, // -1 means current input, >= 0 means history index/registered
+    history_index: isize,
     initial_input: String,
-    temp_input: String, // To store what user typed before scrolling history
-}
-
-pub struct FileOperationDialog {
-    parent: HWND,
-    history_manager: Arc<HistoryManager>,
+    temp_input: String,
 }
 
 impl FileOperationDialog {
@@ -46,7 +46,7 @@ impl FileOperationDialog {
     pub fn show(&self, title: &str, default_path: &str) -> Option<String> {
         unsafe {
             let instance = GetModuleHandleW(None).unwrap();
-            let class_name = w!("NextFilerDialog");
+            let class_name = w!("FileOperationDialogClass");
 
             let wc = WNDCLASSW {
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
@@ -54,7 +54,7 @@ impl FileOperationDialog {
                 lpszClassName: class_name,
                 lpfnWndProc: Some(Self::wnd_proc),
                 hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
-                    windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 as isize + 1,
+                    (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as *mut core::ffi::c_void,
                 ),
                 ..Default::default()
             };
@@ -75,9 +75,9 @@ impl FileOperationDialog {
 
             // Create state
             let state = Rc::new(RefCell::new(DialogState {
-                window: HWND(0),
-                edit_handle: HWND(0),
-                status_bar: HWND(0),
+                window: HWND(std::ptr::null_mut()),
+                edit_handle: HWND(std::ptr::null_mut()),
+                status_bar: HWND(std::ptr::null_mut()),
                 edit_old_proc: None,
                 history_manager: self.history_manager.clone(),
                 result_path: None,
@@ -97,40 +97,38 @@ impl FileOperationDialog {
                 y,
                 width,
                 height,
-                self.parent,
+                Some(self.parent),
                 None,
-                instance,
+                Some(instance.into()),
                 Some(state_ptr as *mut _),
-            );
-
-            if handle.0 == 0 {
-                // Reconstruct Rc to drop it if creation failed
+            )
+            .inspect_err(|_e| {
                 let _ = Rc::from_raw(state_ptr);
-                return None;
-            }
+            })
+            .ok()?;
 
             // Disable parent
-            EnableWindow(self.parent, false);
+            let _ = EnableWindow(self.parent, false);
 
             // Message loop
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).into() {
                 if message.message == WM_KEYDOWN && message.wParam.0 == VK_ESCAPE.0 as usize {
-                    EnableWindow(self.parent, true);
-                    SetFocus(self.parent);
+                    let _ = EnableWindow(self.parent, true);
+                    let _ = SetFocus(Some(self.parent));
                     let _ = DestroyWindow(handle);
                 }
-                TranslateMessage(&message);
+                let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
 
                 // Check if window is destroyed
-                if !windows::Win32::UI::WindowsAndMessaging::IsWindow(handle).as_bool() {
+                if !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(handle)).as_bool() {
                     break;
                 }
             }
 
             // Enable parent
-            EnableWindow(self.parent, true);
+            let _ = EnableWindow(self.parent, true);
 
             // Re-acquire Rc to get result
             let state = Rc::from_raw(state_ptr); // This balances the into_raw
@@ -179,7 +177,7 @@ impl FileOperationDialog {
                         // API Call: GetWindowTextLength/W
                         let len = GetWindowTextLengthW(edit_handle);
                         let mut buffer = vec![0u16; (len + 1) as usize];
-                        GetWindowTextW(edit_handle, &mut buffer);
+                        let _ = GetWindowTextW(edit_handle, &mut buffer);
                         let temp_text = String::from_utf16_lossy(&buffer[..len as usize]);
 
                         // Update state
@@ -230,7 +228,8 @@ impl FileOperationDialog {
                         text.encode_utf16().chain(std::iter::once(0)).collect();
                     unsafe {
                         let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
-                        SendMessageW(edit_handle, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                        let _ =
+                            SendMessageW(edit_handle, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
                     }
                 }
 
@@ -239,8 +238,8 @@ impl FileOperationDialog {
                 unsafe {
                     // Handle Enter key -> Trigger OK button
                     let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(window);
-                    if parent.0 != 0 {
-                        SendMessageW(parent, WM_COMMAND, WPARAM(1), LPARAM(0));
+                    if let Ok(p) = parent {
+                        let _ = SendMessageW(p, WM_COMMAND, Some(WPARAM(1)), Some(LPARAM(0)));
                     }
                 }
                 return LRESULT(0);
@@ -286,6 +285,8 @@ impl FileOperationDialog {
                     let mut state = (*state_ptr).borrow_mut();
                     state.window = window;
 
+                    let instance = Some(GetModuleHandleW(None).unwrap().into());
+
                     // Create Layout
                     // Edit Box
                     let edit_h = CreateWindowExW(
@@ -294,16 +295,22 @@ impl FileOperationDialog {
                         ),
                         w!("EDIT"),
                         w!(""),
-                        WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+                        WS_CHILD
+                            | WS_VISIBLE
+                            | WS_BORDER
+                            | WINDOW_STYLE(
+                                windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32,
+                            ),
                         20,
                         20,
                         440,
                         25,
-                        window,
+                        Some(window),
                         None,
-                        GetModuleHandleW(None).unwrap(),
+                        instance,
                         None,
-                    );
+                    )
+                    .unwrap();
                     state.edit_handle = edit_h;
 
                     // Subclass Edit Control
@@ -331,11 +338,12 @@ impl FileOperationDialog {
                         0,
                         0,
                         0,
-                        window,
-                        windows::Win32::UI::WindowsAndMessaging::HMENU(100),
-                        GetModuleHandleW(None).unwrap(),
+                        Some(window),
+                        Some(HMENU(100_isize as *mut _)),
+                        instance,
                         None,
-                    );
+                    )
+                    .unwrap();
                     state.status_bar = status_h;
 
                     (edit_h, state.initial_input.clone(), status_h)
@@ -349,7 +357,9 @@ impl FileOperationDialog {
                 let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
 
                 // Select all
-                let _ = SendMessageW(edit_handle, EM_SETSEL, WPARAM(0), LPARAM(-1));
+                let _ = SendMessageW(edit_handle, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+
+                let instance = Some(GetModuleHandleW(None).unwrap().into());
 
                 // OK Button
                 let _ = CreateWindowExW(
@@ -361,9 +371,9 @@ impl FileOperationDialog {
                     80,
                     80,
                     30,
-                    window,
-                    windows::Win32::UI::WindowsAndMessaging::HMENU(1),
-                    GetModuleHandleW(None).unwrap(),
+                    Some(window),
+                    Some(HMENU(1_isize as *mut _)),
+                    instance,
                     None,
                 );
 
@@ -377,14 +387,14 @@ impl FileOperationDialog {
                     80,
                     80,
                     30,
-                    window,
-                    windows::Win32::UI::WindowsAndMessaging::HMENU(2),
-                    GetModuleHandleW(None).unwrap(),
+                    Some(window),
+                    Some(HMENU(2_isize as *mut _)),
+                    instance,
                     None,
                 );
 
                 // Set Focus to Edit
-                let _ = SetFocus(edit_handle);
+                let _ = SetFocus(Some(edit_handle));
 
                 return LRESULT(0);
             }
@@ -409,8 +419,8 @@ impl FileOperationDialog {
                     let _ = SendMessageW(
                         status_bar,
                         windows::Win32::UI::WindowsAndMessaging::WM_SIZE,
-                        wparam,
-                        lparam,
+                        Some(wparam),
+                        Some(lparam),
                     );
                     LRESULT(0)
                 }
@@ -420,9 +430,9 @@ impl FileOperationDialog {
                     // Helper to restore parent focus before destroy
                     let restore_parent = || {
                         let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(window);
-                        if parent.0 != 0 {
-                            EnableWindow(parent, true);
-                            SetFocus(parent);
+                        if let Ok(p) = parent {
+                            let _ = EnableWindow(p, true);
+                            let _ = SetFocus(Some(p));
                         }
                     };
 
@@ -432,7 +442,7 @@ impl FileOperationDialog {
 
                         let len = GetWindowTextLengthW(edit_handle);
                         let mut buffer = vec![0u16; (len + 1) as usize];
-                        GetWindowTextW(edit_handle, &mut buffer);
+                        let _ = GetWindowTextW(edit_handle, &mut buffer);
                         let result = String::from_utf16_lossy(&buffer[..len as usize]);
 
                         (*state_ptr).borrow_mut().result_path = Some(result);
@@ -448,9 +458,9 @@ impl FileOperationDialog {
                 }
                 WM_CLOSE => {
                     let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(window);
-                    if parent.0 != 0 {
-                        EnableWindow(parent, true);
-                        SetFocus(parent);
+                    if let Ok(p) = parent {
+                        let _ = EnableWindow(p, true);
+                        let _ = SetFocus(Some(p));
                     }
                     let _ = DestroyWindow(window);
                     LRESULT(0)

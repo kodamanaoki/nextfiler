@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-windows = { version = "0.52", features = [
+windows = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Graphics_Gdi",
@@ -19,20 +19,20 @@ windows = { version = "0.52", features = [
     "Win32_Security",
     "Win32_Graphics_Dwm",
 ] }
-tokio = { version = "1", features = ["full"] }
-crossbeam-channel = "0.5"
-serde = { version = "1.0", features = ["derive"] }
-toml = "0.8"
-log = "0.4"
-env_logger = "0.11"
-chrono = "0.4"
-i18n-embed = { version = "0.15", features = ["fluent-system", "desktop-requester"] }
+tokio = { version = "1.43", features = ["full"] }
+crossbeam-channel = "0.5.15"
+serde = { version = "1.0.217", features = ["derive"] }
+toml = "0.8.19"
+log = "0.4.25"
+env_logger = "0.11.6"
+chrono = "0.4.39"
+i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester"] }
 i18n-embed-fl = "0.9"
 rust-embed = "8.5"
-unic-langid = "0.9"
+unic-langid = "0.9.5"
 
 [dev-dependencies]
-tempfile = "3.10"
+tempfile = "3.16"
 
 [build-dependencies]
-winres = "0.1"
+winres = "0.1.12"

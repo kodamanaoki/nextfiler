@@ -5,14 +5,14 @@ use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Controls::{
     LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN, NMTREEVIEWW,
-    TVE_EXPAND, TVGN_CHILD, TVM_DELETEITEM, TVM_GETNEXTITEM, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
+    TVE_EXPAND, TVGN_CHILD, TVM_GETNEXTITEM, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
 };
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    SendMessageW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
-    TrackPopupMenu, WM_COMMAND,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MENU_ITEM_FLAGS, MF_GRAYED,
+    MF_SEPARATOR, MF_STRING, SendMessageW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu, WM_COMMAND,
 };
 use windows::core::w;
 
@@ -25,7 +25,7 @@ impl MainWindowActions {
         wparam: WPARAM,
     ) -> LRESULT {
         unsafe {
-            let hwnd_target = HWND(wparam.0 as isize);
+            let hwnd_target = HWND(wparam.0 as *mut _);
 
             // リストビューのペインを特定
             let mut active_pane_idx = None;
@@ -59,53 +59,83 @@ impl MainWindowActions {
                 if let Ok(h_menu) = CreatePopupMenu() {
                     if has_selection {
                         // 選択あり: ファイル操作メニュー
-                        let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_FILE_OPEN, w!("開く(&O)"));
-                        let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
-                        let _ =
-                            AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_COPY, w!("コピー(&C)"));
-                        let _ = AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_CUT, w!("移動(&M)"));
-                        let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
-                        let _ =
-                            AppendMenuW(h_menu, MF_STRING, menu::IDM_EDIT_DELETE, w!("削除(&D)"));
                         let _ = AppendMenuW(
                             h_menu,
-                            MF_STRING,
+                            MENU_ITEM_FLAGS(MF_STRING.0),
+                            menu::IDM_FILE_OPEN,
+                            w!("開く(&O)"),
+                        );
+                        let _ = AppendMenuW(h_menu, MENU_ITEM_FLAGS(MF_SEPARATOR.0), 0, None);
+                        let _ = AppendMenuW(
+                            h_menu,
+                            MENU_ITEM_FLAGS(MF_STRING.0),
+                            menu::IDM_EDIT_COPY,
+                            w!("コピー(&C)"),
+                        );
+                        let _ = AppendMenuW(
+                            h_menu,
+                            MENU_ITEM_FLAGS(MF_STRING.0),
+                            menu::IDM_EDIT_CUT,
+                            w!("移動(&M)"),
+                        );
+                        let _ = AppendMenuW(h_menu, MENU_ITEM_FLAGS(MF_SEPARATOR.0), 0, None);
+                        let _ = AppendMenuW(
+                            h_menu,
+                            MENU_ITEM_FLAGS(MF_STRING.0),
+                            menu::IDM_EDIT_DELETE,
+                            w!("削除(&D)"),
+                        );
+                        let _ = AppendMenuW(
+                            h_menu,
+                            MENU_ITEM_FLAGS(MF_STRING.0),
                             menu::IDM_EDIT_RENAME,
                             w!("名前変更(&R)"),
                         );
-                        let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
+                        let _ = AppendMenuW(h_menu, MENU_ITEM_FLAGS(MF_SEPARATOR.0), 0, None);
                         let _ = AppendMenuW(
                             h_menu,
-                            MF_STRING,
+                            MENU_ITEM_FLAGS(MF_STRING.0),
                             menu::IDM_FILE_PROPERTIES,
                             w!("属性の変更(&A)"),
                         );
                     } else {
                         // 選択なし: 新規作成・更新メニュー
-                        let _ =
-                            AppendMenuW(h_menu, MF_STRING, menu::IDM_DIR_NEW, w!("新規作成(&N)"));
-                        let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
                         let _ = AppendMenuW(
                             h_menu,
-                            MF_STRING,
+                            MENU_ITEM_FLAGS(MF_STRING.0),
+                            menu::IDM_DIR_NEW,
+                            w!("新規作成(&N)"),
+                        );
+                        let _ = AppendMenuW(h_menu, MENU_ITEM_FLAGS(MF_SEPARATOR.0), 0, None);
+                        let _ = AppendMenuW(
+                            h_menu,
+                            MENU_ITEM_FLAGS(MF_STRING.0),
                             menu::IDM_VIEW_REFRESH,
                             w!("最新の情報に更新(&E)"),
                         );
-                        let _ = AppendMenuW(h_menu, MF_SEPARATOR, 0, None);
-                        let _ = AppendMenuW(h_menu, MF_STRING | MF_GRAYED, 0, w!("属性の変更(&A)"));
+                        let _ = AppendMenuW(h_menu, MENU_ITEM_FLAGS(MF_SEPARATOR.0), 0, None);
+                        let _ = AppendMenuW(
+                            h_menu,
+                            MENU_ITEM_FLAGS(MF_STRING.0 | MF_GRAYED.0),
+                            0,
+                            w!("属性の変更(&A)"),
+                        );
                     }
 
                     // メニューを表示
                     let cmd = TrackPopupMenu(
                         h_menu,
-                        TPM_LEFTALIGN
-                            | TPM_TOPALIGN
-                            | TPM_RETURNCMD
-                            | TPM_NONOTIFY
-                            | TPM_RIGHTBUTTON,
+                        TRACK_POPUP_MENU_FLAGS(
+                            (TPM_LEFTALIGN
+                                | TPM_TOPALIGN
+                                | TPM_RETURNCMD
+                                | TPM_NONOTIFY
+                                | TPM_RIGHTBUTTON)
+                                .0,
+                        ),
                         point.x,
                         point.y,
-                        0,
+                        Some(0),
                         hwnd_target,
                         None,
                     );
@@ -114,7 +144,12 @@ impl MainWindowActions {
 
                     // コマンドを実行
                     if cmd.0 != 0 {
-                        SendMessageW(window, WM_COMMAND, WPARAM(cmd.0 as usize), LPARAM(0));
+                        SendMessageW(
+                            window,
+                            WM_COMMAND,
+                            Some(WPARAM(cmd.0 as usize)),
+                            Some(LPARAM(0)),
+                        );
                     }
                 }
             }
@@ -141,8 +176,8 @@ impl MainWindowActions {
                             SendMessageW(
                                 window,
                                 WM_COMMAND,
-                                WPARAM(menu::IDM_EDIT_RENAME),
-                                LPARAM(0),
+                                Some(WPARAM(menu::IDM_EDIT_RENAME)),
+                                Some(LPARAM(0)),
                             );
                         }
                     } else if vkey == VK_BACK.0 {
@@ -198,7 +233,7 @@ impl MainWindowActions {
 
                                     unsafe {
                                         let _ = ShellExecuteW(
-                                            window,
+                                            Some(window),
                                             operation,
                                             PCWSTR(path_hstring.as_ptr()),
                                             PCWSTR::null(),
@@ -286,8 +321,8 @@ impl MainWindowActions {
                                 let h_child = SendMessageW(
                                     tv_hwnd,
                                     TVM_GETNEXTITEM,
-                                    WPARAM(TVGN_CHILD as usize),
-                                    LPARAM(h_item_isize),
+                                    Some(WPARAM(TVGN_CHILD as usize)),
+                                    Some(LPARAM(h_item_isize)),
                                 );
 
                                 if h_child.0 != 0 {
@@ -304,8 +339,8 @@ impl MainWindowActions {
                                     SendMessageW(
                                         tv_hwnd,
                                         windows::Win32::UI::Controls::TVM_GETITEMW,
-                                        WPARAM(0),
-                                        LPARAM(&mut item as *mut _ as isize),
+                                        Some(WPARAM(0)),
+                                        Some(LPARAM(&mut item as *mut _ as isize)),
                                     );
 
                                     let text = String::from_utf16_lossy(&buffer);
@@ -315,11 +350,10 @@ impl MainWindowActions {
                                         // It is dummy, delete it and populate
                                         SendMessageW(
                                             tv_hwnd,
-                                            TVM_DELETEITEM,
-                                            WPARAM(0),
-                                            LPARAM(h_child.0 as isize),
+                                            windows::Win32::UI::Controls::TVM_DELETEITEM,
+                                            Some(WPARAM(0)), // Not used for TVM_DELETEITEM
+                                            Some(LPARAM(h_child.0)), // Handle of the item to delete
                                         );
-
                                         if let Some(path) =
                                             state.tree_item_map.get(&h_item_isize).cloned()
                                         {

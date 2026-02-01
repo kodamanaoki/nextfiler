@@ -68,69 +68,60 @@ impl Theme {
                 0,
                 0,
                 0,
-                0,
-                0,
-                0,
-                0,
-                0,
+                windows::Win32::Graphics::Gdi::FONT_CHARSET(0),
+                windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_QUALITY(1), // DEFAULT_QUALITY
+                0,                                              // Default pitch and family
                 PCWSTR(wide_family.as_ptr()),
             ))
         }
     }
 
-    /// ウィンドウにテーマを適用する
-    pub fn apply_dark_mode_to_window(&self, hwnd: HWND) {
-        // ItemsViewテーマを適用（ライト/ダーク両対応）
-        unsafe {
-            let _ = windows::Win32::UI::Controls::SetWindowTheme(
-                hwnd,
-                w!("ItemsView"),
-                windows::core::PCWSTR::null(),
-            );
-        }
-
-        // DWM Immersive Dark Mode (タイトルバー対応)
-        let is_dark = self.should_use_dark_mode();
-        unsafe {
-            use windows::Win32::Graphics::Dwm::{
-                DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
-            };
-            let use_dark_mode = if is_dark { 1i32 } else { 0i32 };
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &use_dark_mode as *const i32 as *const _,
-                std::mem::size_of::<i32>() as u32,
-            );
-        }
-    }
-
-    pub fn should_use_dark_mode(&self) -> bool {
-        match self.mode {
-            ThemeMode::Dark => true,
-            ThemeMode::Light => false,
-            ThemeMode::System => is_system_dark_mode(),
-        }
-    }
-
-    /// ListViewにテーマを適用（ヘッダー含む）
+    /// 外観モードを適用する (Explorer style)
     pub fn apply_theme_to_listview(&self, hwnd: HWND) {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
-        use windows::Win32::UI::Controls::{LVM_GETHEADER, SetWindowTheme};
-        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let mode = self.get_current_mode();
+        let sub_factory = match mode {
+            ThemeMode::Dark => w!("DarkMode_Explorer"),
+            _ => w!("Explorer"),
+        };
 
-        // ListViewボディにItemsViewテーマを適用
         unsafe {
-            let _ = SetWindowTheme(hwnd, w!("ItemsView"), PCWSTR::null());
+            let _ = windows::Win32::UI::Controls::SetWindowTheme(hwnd, sub_factory, PCWSTR::null());
         }
+    }
 
-        // ヘッダーコントロールにもItemsViewテーマを適用
-        unsafe {
-            let header = SendMessageW(hwnd, LVM_GETHEADER, WPARAM(0), LPARAM(0));
-            if header.0 != 0 {
-                let header_hwnd = HWND(header.0 as isize);
-                let _ = SetWindowTheme(header_hwnd, w!("ItemsView"), PCWSTR::null());
+    pub fn apply_dark_mode_to_window(&self, hwnd: HWND) {
+        let mode = self.get_current_mode();
+        if mode == ThemeMode::Dark {
+            unsafe {
+                let _ = windows::Win32::UI::Controls::SetWindowTheme(
+                    hwnd,
+                    w!("DarkMode_ItemsView"),
+                    PCWSTR::null(),
+                );
             }
+        } else {
+            unsafe {
+                let _ = windows::Win32::UI::Controls::SetWindowTheme(
+                    hwnd,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                );
+            }
+        }
+    }
+
+    pub fn get_current_mode(&self) -> ThemeMode {
+        match self.mode {
+            ThemeMode::System => {
+                if is_system_dark_mode() {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                }
+            }
+            m => m,
         }
     }
 }
@@ -141,7 +132,7 @@ pub fn is_system_dark_mode() -> bool {
         let mut hkey = HKEY::default();
         let subkey = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
 
-        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_READ, &mut hkey).is_ok() {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey, Some(0), KEY_READ, &mut hkey).is_ok() {
             let mut value_type = 0u32;
             let mut data = 0u32;
             let mut data_size = std::mem::size_of::<u32>() as u32;
