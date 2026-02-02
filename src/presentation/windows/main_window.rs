@@ -229,6 +229,13 @@ impl MainWindow {
                         LRESULT(0)
                     }
                 }
+                crate::application::file_service::WM_APP_FILE_OP_COMPLETE => {
+                    if !state_ptr.is_null() {
+                        let state = &mut *state_ptr;
+                        state.handle_file_op_complete(wparam.0);
+                    }
+                    LRESULT(0)
+                }
                 _ => windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
                     hwnd, msg, wparam, lparam,
                 ),

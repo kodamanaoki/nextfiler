@@ -635,6 +635,23 @@ impl WindowState {
         }
     }
 
+    pub fn handle_file_op_complete(&mut self, _op_type: usize) {
+        if self.processing_tasks_count > 0 {
+            self.processing_tasks_count -= 1;
+        }
+        self.update_status_bar();
+        // Refresh active pane to show changes
+        let _ = self.refresh_active_pane(None);
+
+        // Restore focus to active list view
+        if let Some(lv) = &self.panes[self.active_pane_index].list_view {
+            use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+            unsafe {
+                let _ = SetFocus(Some(lv.get_handle()));
+            }
+        }
+    }
+
     // ========== インクリメンタルサーチ ==========
 
     /// 検索モードを開始し、最初の文字を設定

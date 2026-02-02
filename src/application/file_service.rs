@@ -26,7 +26,7 @@ pub struct FileService {
 }
 
 // Custom message to notify main window
-pub const WM_APP_FILE_OP_COMPLETE: u32 = WM_APP + 2;
+pub const WM_APP_FILE_OP_COMPLETE: u32 = WM_APP + 3;
 
 impl FileService {
     pub fn new(notify_hwnd: HWND, fs: Arc<dyn FileSystem>) -> Self {
