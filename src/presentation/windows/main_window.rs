@@ -131,10 +131,16 @@ impl MainWindow {
                     LRESULT(0)
                 }
                 windows::Win32::UI::WindowsAndMessaging::WM_PAINT => {
-                    use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+                    use windows::Win32::Graphics::Gdi::{
+                        BeginPaint, COLOR_WINDOW, EndPaint, FillRect, HBRUSH, PAINTSTRUCT,
+                    };
                     let mut ps = PAINTSTRUCT::default();
-                    let _hdc = BeginPaint(hwnd, &mut ps);
-                    // Drawing logic if needed
+                    let hdc = BeginPaint(hwnd, &mut ps);
+
+                    // Fill background to clear artifacts
+                    let brush = HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _);
+                    let _ = FillRect(hdc, &ps.rcPaint, brush);
+
                     let _ = EndPaint(hwnd, &ps);
                     LRESULT(0)
                 }

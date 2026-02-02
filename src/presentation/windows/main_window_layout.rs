@@ -10,10 +10,10 @@ impl MainWindowLayout {
         // --- Header Layout Parameters (2px consistency) ---
         let top_margin = 2;
         let side_margin = 2;
-        let ab_box_height = 26;
-        let bridge_margin = 4;
-        let tb_box_height = 26;
-        let bottom_margin = 1;
+        let ab_box_height = 30;
+        let bridge_margin = 6;
+        let tb_box_height = 32;
+        let bottom_margin = 6;
 
         let total_header_height =
             top_margin + ab_box_height + bridge_margin + tb_box_height + bottom_margin; // 59px
@@ -36,7 +36,7 @@ impl MainWindowLayout {
             tb.resize(side_margin, tb_y, width - side_margin * 2, tb_box_height);
         }
 
-        let sb_height = 22;
+        let sb_height = 30;
         let tree_width = if state.show_tree_view {
             (width as f32 * state.tree_splitter_pos) as i32
         } else {

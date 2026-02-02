@@ -1,8 +1,8 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CB_ADDSTRING, CB_SETEDITSEL, CBS_DROPDOWN, CreateWindowExW, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
-    WS_CHILD, WS_VISIBLE, WS_VSCROLL,
+    GetWindowTextW, HMENU, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
+    WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -12,7 +12,8 @@ pub struct AddressBar {
 
 impl AddressBar {
     pub fn new(parent: HWND, id: i32) -> Result<Self, windows::core::Error> {
-        let style_val = WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_VSCROLL.0 | CBS_DROPDOWN as u32;
+        let style_val =
+            WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | WS_VSCROLL.0 | CBS_DROPDOWN as u32;
         unsafe {
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -91,7 +92,23 @@ impl AddressBar {
 
     pub fn select_all(&self) {
         unsafe {
-            SendMessageW(self.handle, CB_SETEDITSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            SendMessageW(
+                self.handle,
+                CB_SETEDITSEL,
+                Some(WPARAM(0)),
+                Some(LPARAM(-1)),
+            );
+        }
+    }
+
+    pub fn set_font(&self, h_font: windows::Win32::Graphics::Gdi::HFONT) {
+        unsafe {
+            SendMessageW(
+                self.handle,
+                WM_SETFONT,
+                Some(WPARAM(h_font.0 as usize)),
+                Some(LPARAM(1)),
+            );
         }
     }
 }

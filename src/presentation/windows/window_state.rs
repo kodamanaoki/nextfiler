@@ -57,6 +57,7 @@ pub struct WindowState {
     pub processing_tasks_count: usize,
 
     pub h_font: Option<windows::Win32::Graphics::Gdi::HFONT>,
+    pub ui_font: Option<windows::Win32::Graphics::Gdi::HFONT>,
 }
 
 impl Drop for WindowState {
@@ -64,6 +65,11 @@ impl Drop for WindowState {
         if let Some(h_font) = self.h_font {
             unsafe {
                 let _ = windows::Win32::Graphics::Gdi::DeleteObject(h_font.into());
+            }
+        }
+        if let Some(ui_font) = self.ui_font {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(ui_font.into());
             }
         }
     }
@@ -110,6 +116,7 @@ impl WindowState {
             theme: crate::presentation::theme::Theme::new(&config.theme),
             // ...
             h_font: None,
+            ui_font: None,
             is_searching: false,
             search_query: String::new(),
             search_last_input: Instant::now(),
@@ -763,13 +770,15 @@ impl WindowState {
 
     /// 全コントロールに現在のテーマとフォントを適用する
     pub fn apply_theme_all(&mut self, _window: HWND) {
-        // フォントの更新
-        if let Some(old_font) = self.h_font {
+        self.h_font = self.theme.create_font().ok();
+
+        // UIフォントの更新 (システムメニューフォント)
+        if let Some(old_ui_font) = self.ui_font {
             unsafe {
-                let _ = windows::Win32::Graphics::Gdi::DeleteObject(old_font.into());
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(old_ui_font.into());
             }
         }
-        self.h_font = self.theme.create_font().ok();
+        self.ui_font = self.theme.create_system_menu_font().ok();
 
         // 各コントロールへの適用
         use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -777,6 +786,9 @@ impl WindowState {
 
         let h_font = self.h_font.unwrap_or_default();
         let w_font = WPARAM(h_font.0 as usize);
+
+        let ui_font = self.ui_font.unwrap_or_default();
+        // let w_ui_font = WPARAM(ui_font.0 as usize);
 
         // Panes (ListViews)
         for pane in &self.panes {
@@ -803,8 +815,23 @@ impl WindowState {
             let hwnd = sb.get_handle();
             self.theme.apply_dark_mode_to_window(hwnd);
             unsafe {
-                let _ = SendMessageW(hwnd, WM_SETFONT, Some(w_font), Some(LPARAM(1)));
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETFONT,
+                    Some(WPARAM(ui_font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
             }
+        }
+
+        // Address Bar
+        if let Some(ab) = &self.address_bar {
+            ab.set_font(ui_font);
+        }
+
+        // Toolbar (includes DriveBar)
+        if let Some(tb) = &self.toolbar {
+            tb.set_font(ui_font);
         }
     }
 }

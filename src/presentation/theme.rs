@@ -1,6 +1,12 @@
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::{
+    CreateFontIndirectW, GetDC, GetDeviceCaps, LOGPIXELSY, ReleaseDC,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -56,7 +62,16 @@ impl Theme {
         // 9pt (default) -> height = -pt * dpi / 72.
         // 簡易的に -12 (approx 9pt at 96dpi) か、指定サイズを使用。
         let size = self.font_size.unwrap_or(9);
-        let height = -((size * 96) / 72); // 簡易計算。実際は GetDeviceCaps で DPI 取得すべき。
+
+        // DPIを取得して計算
+        let dpi = unsafe {
+            let dc = GetDC(None);
+            let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY);
+            ReleaseDC(None, dc);
+            dpi
+        };
+
+        let height = -((size * dpi) / 72);
 
         unsafe {
             Ok(CreateFontW(
@@ -75,6 +90,30 @@ impl Theme {
                 0,                                              // Default pitch and family
                 PCWSTR(wide_family.as_ptr()),
             ))
+        }
+    }
+
+    /// システムのメニューフォントを作成する (AddressBar, Toolbar等用)
+    pub fn create_system_menu_font(
+        &self,
+    ) -> Result<windows::Win32::Graphics::Gdi::HFONT, windows::core::Error> {
+        unsafe {
+            let mut ncm = NONCLIENTMETRICSW {
+                cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
+                ..Default::default()
+            };
+
+            SystemParametersInfoW(
+                SPI_GETNONCLIENTMETRICS,
+                ncm.cbSize,
+                Some(&mut ncm as *mut _ as *mut std::ffi::c_void),
+                windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            )?;
+
+            // lfMenuFont を使用
+            let logfont = &ncm.lfMenuFont;
+
+            Ok(CreateFontIndirectW(logfont))
         }
     }
 

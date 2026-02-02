@@ -70,12 +70,20 @@ impl Toolbar {
             return;
         }
 
+        let gap = 4;
+
         // Use 1/3 for drive bar, 2/3 for buttons
         let drive_bar_width = width / 3;
-        let buttons_width = width - drive_bar_width;
+        let buttons_area_width = width - drive_bar_width;
 
-        let btn_w = if button_count > 0 {
-            buttons_width / button_count
+        // Calculate available width for buttons after subtracting gaps
+        // Gap structure: [DriveBar] [GAP] [Btn1] [GAP] [Btn2] ...
+        // So we need 'button_count' gaps in the buttons area
+        let total_gap_width = gap * button_count;
+        let available_width_for_buttons = buttons_area_width - total_gap_width;
+
+        let btn_w = if button_count > 0 && available_width_for_buttons > 0 {
+            available_width_for_buttons / button_count
         } else {
             0
         };
@@ -86,18 +94,14 @@ impl Toolbar {
         }
 
         // 2. Position Buttons after DriveBar
-        for (i, (handle, _id)) in self.buttons.iter().enumerate() {
+        // Start after DriveBar + Gap
+        let mut current_x = x + drive_bar_width + gap;
+
+        for (handle, _id) in &self.buttons {
             unsafe {
-                let _ = SetWindowPos(
-                    *handle,
-                    None,
-                    x + drive_bar_width + (i as i32 * btn_w),
-                    y - 1,
-                    btn_w,
-                    height,
-                    SWP_NOZORDER,
-                );
+                let _ = SetWindowPos(*handle, None, current_x, y, btn_w, height, SWP_NOZORDER);
             }
+            current_x += btn_w + gap;
         }
     }
 
