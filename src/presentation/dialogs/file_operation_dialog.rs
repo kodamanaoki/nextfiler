@@ -322,7 +322,7 @@ impl FileOperationDialog {
                     let old_proc = windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
                         edit_h,
                         windows::Win32::UI::WindowsAndMessaging::GWLP_WNDPROC,
-                        (Self::edit_subclass_proc as usize) as isize,
+                        (Self::edit_subclass_proc as *const () as usize) as isize,
                     );
                     state.edit_old_proc = Some(old_proc);
 
@@ -372,6 +372,7 @@ impl FileOperationDialog {
                     80,
                     30,
                     Some(window),
+                    #[allow(unknown_lints, clippy::manual_dangling_ptr)]
                     Some(HMENU(1_isize as *mut _)),
                     instance,
                     None,
@@ -388,6 +389,7 @@ impl FileOperationDialog {
                     80,
                     30,
                     Some(window),
+                    #[allow(unknown_lints, clippy::manual_dangling_ptr)]
                     Some(HMENU(2_isize as *mut _)),
                     instance,
                     None,

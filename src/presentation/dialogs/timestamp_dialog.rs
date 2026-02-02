@@ -198,6 +198,7 @@ impl TimestampDialog {
                     80,
                     30,
                     Some(window),
+                    #[allow(unknown_lints, clippy::manual_dangling_ptr)]
                     Some(HMENU(1_isize as *mut _)),
                     Some(GetModuleHandleW(None).unwrap().into()),
                     None,
@@ -214,6 +215,7 @@ impl TimestampDialog {
                     80,
                     30,
                     Some(window),
+                    #[allow(unknown_lints, clippy::manual_dangling_ptr)]
                     Some(HMENU(2_isize as *mut _)),
                     Some(GetModuleHandleW(None).unwrap().into()),
                     None,
