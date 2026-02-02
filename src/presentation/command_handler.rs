@@ -145,6 +145,7 @@ impl CommandHandler {
                     }
                 }
             }
+            state.restore_active_pane_focus();
         } else if id_val == menu::IDM_FILE_PROPERTIES {
             state.handle_show_properties(state.active_pane_index, window);
         } else if id_val == menu::IDM_EDIT_CUT {

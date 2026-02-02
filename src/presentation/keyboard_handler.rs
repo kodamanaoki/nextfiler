@@ -256,6 +256,7 @@ impl KeyboardHandler {
                     }
                 }
             }
+            state.restore_active_pane_focus();
         } else if vkey == KEY_BACKSLASH {
             // Backslash: Go to Root
             let active_idx = state.active_pane_index;

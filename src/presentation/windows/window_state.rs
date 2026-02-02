@@ -454,6 +454,7 @@ impl WindowState {
                     }
                 }
             }
+            self.restore_active_pane_focus();
         }
     }
 
@@ -546,6 +547,7 @@ impl WindowState {
                     }
                 }
             }
+            self.restore_active_pane_focus();
         }
     }
     pub fn handle_show_properties(&mut self, active_idx: usize, window: HWND) {
@@ -576,6 +578,7 @@ impl WindowState {
                     }
                 }
             }
+            self.restore_active_pane_focus();
         }
     }
 
@@ -633,6 +636,7 @@ impl WindowState {
             // Refresh pane
             let _ = self.refresh_active_pane(None);
         }
+        self.restore_active_pane_focus();
     }
 
     pub fn handle_file_op_complete(&mut self, _op_type: usize) {
@@ -644,6 +648,11 @@ impl WindowState {
         let _ = self.refresh_active_pane(None);
 
         // Restore focus to active list view
+        self.restore_active_pane_focus();
+    }
+
+    /// アクティブなペインのリストビューにフォーカスを戻す
+    pub fn restore_active_pane_focus(&self) {
         if let Some(lv) = &self.panes[self.active_pane_index].list_view {
             use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
             unsafe {
