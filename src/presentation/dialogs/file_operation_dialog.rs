@@ -11,7 +11,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
     IDC_ARROW, LoadCursorW, MSG, RegisterClassW, SendMessageW, SetWindowTextW, TranslateMessage,
     WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, DeleteObject, GetDC, GetDeviceCaps, HFONT, LOGPIXELSY, ReleaseDC, FW_NORMAL,
+    FONT_CHARSET, FONT_OUTPUT_PRECISION, FONT_CLIP_PRECISION, FONT_QUALITY,
 };
 use windows::core::{PCWSTR, w};
 
@@ -33,6 +37,17 @@ struct DialogState {
     history_index: isize,
     initial_input: String,
     temp_input: String,
+    h_font: Option<HFONT>,
+}
+
+impl Drop for DialogState {
+    fn drop(&mut self) {
+        if let Some(h_font) = self.h_font {
+            unsafe {
+                let _ = DeleteObject(h_font.into());
+            }
+        }
+    }
 }
 
 impl FileOperationDialog {
@@ -66,8 +81,8 @@ impl FileOperationDialog {
             let _ = GetWindowRect(self.parent, &mut rect);
             let p_width = rect.right - rect.left;
             let p_height = rect.bottom - rect.top;
-            let width = 500;
-            let height = 180;
+            let width = 600;
+            let height = 200;
             let x = rect.left + (p_width - width) / 2;
             let y = rect.top + (p_height - height) / 2;
 
@@ -84,6 +99,7 @@ impl FileOperationDialog {
                 history_index: -1,
                 initial_input: default_path.to_string(),
                 temp_input: default_path.to_string(),
+                h_font: None,
             }));
             // Raw pointer to pass to CreateWindow
             let state_ptr = Rc::into_raw(state.clone());
@@ -301,10 +317,10 @@ impl FileOperationDialog {
                             | WINDOW_STYLE(
                                 windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32,
                             ),
+                        30,
                         20,
-                        20,
-                        440,
-                        25,
+                        520,
+                        30,
                         Some(window),
                         None,
                         instance,
@@ -312,6 +328,44 @@ impl FileOperationDialog {
                     )
                     .unwrap();
                     state.edit_handle = edit_h;
+
+                    // Create Font
+                    let h_font = {
+                        let size = 9;
+                        let dc = GetDC(None);
+                        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY);
+                        ReleaseDC(None, dc);
+                        let height = -((size * dpi) / 72);
+                        
+                        let family = "Segoe UI";
+                        let wide_family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+
+                        CreateFontW(
+                            height,
+                            0,
+                            0,
+                            0,
+                            FW_NORMAL.0 as i32,
+                            0,
+                            0,
+                            0,
+                            FONT_CHARSET(0),
+                            FONT_OUTPUT_PRECISION(0),
+                            FONT_CLIP_PRECISION(0),
+                            FONT_QUALITY(1), // DEFAULT_QUALITY
+                            0,
+                            PCWSTR(wide_family.as_ptr()),
+                        )
+                    };
+                    state.h_font = Some(h_font);
+
+                    // Apply font to edit
+                    SendMessageW(
+                        edit_h,
+                        WM_SETFONT,
+                        Some(WPARAM(h_font.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
 
                     // Subclass Edit Control
                     windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
@@ -345,6 +399,14 @@ impl FileOperationDialog {
                     )
                     .unwrap();
                     state.status_bar = status_h;
+                    
+                    // Apply font to status bar
+                     SendMessageW(
+                        status_h,
+                        WM_SETFONT,
+                        Some(WPARAM(h_font.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
 
                     (edit_h, state.initial_input.clone(), status_h)
                 }; // Borrow dropped here
@@ -367,8 +429,8 @@ impl FileOperationDialog {
                     w!("BUTTON"),
                     w!("OK"),
                     WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                    280,
-                    80,
+                    380,
+                    65,
                     80,
                     30,
                     Some(window),
@@ -384,8 +446,8 @@ impl FileOperationDialog {
                     w!("BUTTON"),
                     w!("Cancel"),
                     WS_CHILD | WS_VISIBLE,
-                    380,
-                    80,
+                    470,
+                    65,
                     80,
                     30,
                     Some(window),
@@ -394,6 +456,22 @@ impl FileOperationDialog {
                     instance,
                     None,
                 );
+                
+                // Set font for buttons (borrow state to get font)
+                let h_font = (*state_ptr).borrow().h_font;
+                if let Some(font) = h_font {
+                     // We need to find the button windows, but since we didn't save handles,
+                     // we can't easily set font unless we iterate child windows or save handles.
+                     // IMPORTANT: Since we are inside WM_CREATE, we know ID 1 and 2 are our buttons.
+                     // GetDlgItem is the easiest way.
+                     use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
+                     if let Ok(btn_ok) = GetDlgItem(Some(window), 1) {
+                        let _ = SendMessageW(btn_ok, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                     }
+                     if let Ok(btn_cancel) = GetDlgItem(Some(window), 2) {
+                        let _ = SendMessageW(btn_cancel, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                     }
+                }
 
                 // Set Focus to Edit
                 let _ = SetFocus(Some(edit_handle));
