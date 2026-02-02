@@ -220,6 +220,15 @@ impl MainWindow {
                     LRESULT(0)
                 }
                 WM_DESTROY => Self::handle_wm_destroy(hwnd, state_ptr),
+                WM_APP_KEY_EVENT => {
+                    use crate::presentation::keyboard_handler::KeyboardHandler;
+                    if !state_ptr.is_null() {
+                        let state = &mut *state_ptr;
+                        KeyboardHandler::handle_app_key_event(state, hwnd, wparam, lparam)
+                    } else {
+                        LRESULT(0)
+                    }
+                }
                 _ => windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
                     hwnd, msg, wparam, lparam,
                 ),
