@@ -109,6 +109,18 @@ impl MainWindow {
             }
 
             match msg {
+                windows::Win32::UI::WindowsAndMessaging::WM_ACTIVATE => {
+                    let active = (wparam.0 & 0xFFFF) as u32;
+                    if active == windows::Win32::UI::WindowsAndMessaging::WA_ACTIVE
+                        || active == windows::Win32::UI::WindowsAndMessaging::WA_CLICKACTIVE
+                    {
+                        if !state_ptr.is_null() {
+                            let state = &mut *state_ptr;
+                            state.restore_active_pane_focus();
+                        }
+                    }
+                    LRESULT(0)
+                }
                 windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
                     use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
                     if !state_ptr.is_null() {
