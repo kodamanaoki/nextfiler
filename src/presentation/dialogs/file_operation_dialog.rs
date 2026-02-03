@@ -11,11 +11,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GetMessageW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU,
-    IDC_ARROW, LoadCursorW, MSG, RegisterClassW, SendMessageW, SetWindowTextW, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN,
-    WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    AdjustWindowRectEx, BS_DEFPUSHBUTTON, CallWindowProcW, CreateWindowExW, DefWindowProcW,
+    DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, HMENU, IDC_ARROW, LoadCursorW, MSG, RegisterClassW, SendMessageW,
+    SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -81,8 +82,19 @@ impl FileOperationDialog {
             let _ = GetWindowRect(self.parent, &mut rect);
             let p_width = rect.right - rect.left;
             let p_height = rect.bottom - rect.top;
-            let width = 600;
-            let height = 200;
+
+            let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER;
+            let ex_style = WINDOW_EX_STYLE::default();
+            let mut window_rect = RECT {
+                left: 0,
+                top: 0,
+                right: 580, // Client area width: EditBox(x=30, width=520) -> Right margin 30
+                bottom: 110, // Client area height: EditBox(20+30) + Margin(15) + Button(30) + Margin(15) = 110
+            };
+            let _ = AdjustWindowRectEx(&mut window_rect, style, false, ex_style);
+
+            let width = window_rect.right - window_rect.left;
+            let height = window_rect.bottom - window_rect.top;
             let x = rect.left + (p_width - width) / 2;
             let y = rect.top + (p_height - height) / 2;
 
@@ -105,10 +117,10 @@ impl FileOperationDialog {
             let state_ptr = Rc::into_raw(state.clone());
 
             let handle = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
+                ex_style,
                 class_name,
                 PCWSTR(title_wide.as_ptr()),
-                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
+                style,
                 x,
                 y,
                 width,
