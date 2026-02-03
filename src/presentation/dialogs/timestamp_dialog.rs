@@ -61,8 +61,8 @@ impl TimestampDialog {
             let _ = GetWindowRect(self.parent, &mut rect);
             let p_width = rect.right - rect.left;
             let p_height = rect.bottom - rect.top;
-            let width = 300;
-            let height = 150;
+            let width = 320;
+            let height = 160;
             let x = rect.left + (p_width - width) / 2;
             let y = rect.top + (p_height - height) / 2;
 
@@ -155,9 +155,9 @@ impl TimestampDialog {
                         DATETIMEPICK_CLASSW,
                         PCWSTR::null(),
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(DTS_UPDOWN),
-                        20,
                         30,
-                        240,
+                        20,
+                        244,
                         25,
                         Some(window),
                         None,
@@ -193,8 +193,8 @@ impl TimestampDialog {
                     w!("BUTTON"),
                     w!("OK"),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                    50,
-                    70,
+                    104,
+                    60,
                     80,
                     30,
                     Some(window),
@@ -210,8 +210,8 @@ impl TimestampDialog {
                     w!("BUTTON"),
                     w!("Cancel"),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                    150,
-                    70,
+                    194,
+                    60,
                     80,
                     30,
                     Some(window),
