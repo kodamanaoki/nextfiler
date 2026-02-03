@@ -1,10 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
-    FONT_QUALITY, FW_NORMAL, GetDC, GetDeviceCaps, HFONT, LOGPIXELSY, ReleaseDC,
-};
+use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -38,18 +35,10 @@ struct DialogState {
     history_index: isize,
     initial_input: String,
     temp_input: String,
-    h_font: Option<HFONT>,
+    h_font: HFONT,
 }
 
-impl Drop for DialogState {
-    fn drop(&mut self) {
-        if let Some(h_font) = self.h_font {
-            unsafe {
-                let _ = DeleteObject(h_font.into());
-            }
-        }
-    }
-}
+// No custom Drop implementation needed, h_font is managed by the caller
 
 impl FileOperationDialog {
     pub fn new(parent: HWND, history_manager: Arc<HistoryManager>) -> Self {
@@ -59,7 +48,7 @@ impl FileOperationDialog {
         }
     }
 
-    pub fn show(&self, title: &str, default_path: &str) -> Option<String> {
+    pub fn show(&self, title: &str, default_path: &str, h_font: HFONT) -> Option<String> {
         unsafe {
             let instance = GetModuleHandleW(None).unwrap();
             let class_name = w!("FileOperationDialogClass");
@@ -111,7 +100,7 @@ impl FileOperationDialog {
                 history_index: -1,
                 initial_input: default_path.to_string(),
                 temp_input: default_path.to_string(),
-                h_font: None,
+                h_font,
             }));
             // Raw pointer to pass to CreateWindow
             let state_ptr = Rc::into_raw(state.clone());
@@ -341,36 +330,8 @@ impl FileOperationDialog {
                     .unwrap();
                     state.edit_handle = edit_h;
 
-                    // Create Font
-                    let h_font = {
-                        let size = 9;
-                        let dc = GetDC(None);
-                        let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY);
-                        ReleaseDC(None, dc);
-                        let height = -((size * dpi) / 72);
-
-                        let family = "Segoe UI";
-                        let wide_family: Vec<u16> =
-                            family.encode_utf16().chain(std::iter::once(0)).collect();
-
-                        CreateFontW(
-                            height,
-                            0,
-                            0,
-                            0,
-                            FW_NORMAL.0 as i32,
-                            0,
-                            0,
-                            0,
-                            FONT_CHARSET(0),
-                            FONT_OUTPUT_PRECISION(0),
-                            FONT_CLIP_PRECISION(0),
-                            FONT_QUALITY(1), // DEFAULT_QUALITY
-                            0,
-                            PCWSTR(wide_family.as_ptr()),
-                        )
-                    };
-                    state.h_font = Some(h_font);
+                    // Create Font - REMOVED: Using passed font
+                    let h_font = state.h_font;
 
                     // Apply font to edit
                     SendMessageW(
@@ -444,28 +405,26 @@ impl FileOperationDialog {
 
                 // Set font for buttons (borrow state to get font)
                 let h_font = (*state_ptr).borrow().h_font;
-                if let Some(font) = h_font {
-                    // We need to find the button windows, but since we didn't save handles,
-                    // we can't easily set font unless we iterate child windows or save handles.
-                    // IMPORTANT: Since we are inside WM_CREATE, we know ID 1 and 2 are our buttons.
-                    // GetDlgItem is the easiest way.
-                    use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
-                    if let Ok(btn_ok) = GetDlgItem(Some(window), 1) {
-                        let _ = SendMessageW(
-                            btn_ok,
-                            WM_SETFONT,
-                            Some(WPARAM(font.0 as usize)),
-                            Some(LPARAM(1)),
-                        );
-                    }
-                    if let Ok(btn_cancel) = GetDlgItem(Some(window), 2) {
-                        let _ = SendMessageW(
-                            btn_cancel,
-                            WM_SETFONT,
-                            Some(WPARAM(font.0 as usize)),
-                            Some(LPARAM(1)),
-                        );
-                    }
+                // We need to find the button windows, but since we didn't save handles,
+                // we can't easily set font unless we iterate child windows or save handles.
+                // IMPORTANT: Since we are inside WM_CREATE, we know ID 1 and 2 are our buttons.
+                // GetDlgItem is the easiest way.
+                use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
+                if let Ok(btn_ok) = GetDlgItem(Some(window), 1) {
+                    let _ = SendMessageW(
+                        btn_ok,
+                        WM_SETFONT,
+                        Some(WPARAM(h_font.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                }
+                if let Ok(btn_cancel) = GetDlgItem(Some(window), 2) {
+                    let _ = SendMessageW(
+                        btn_cancel,
+                        WM_SETFONT,
+                        Some(WPARAM(h_font.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
                 }
 
                 // Set Focus to Edit

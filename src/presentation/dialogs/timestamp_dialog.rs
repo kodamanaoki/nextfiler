@@ -3,6 +3,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::SystemTime;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     DTM_GETSYSTEMTIME, DTM_SETFORMATW, DTM_SETSYSTEMTIME, GDT_VALID,
@@ -12,8 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetMessageW, GetWindowRect, HMENU, IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG,
     RegisterClassW, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -27,6 +28,7 @@ struct DialogState {
     dtp_handle: HWND,
     result_input: Option<SystemTime>,
     initial_time: SystemTime,
+    h_font: HFONT,
 }
 
 pub struct TimestampDialog {
@@ -38,7 +40,12 @@ impl TimestampDialog {
         Self { parent }
     }
 
-    pub fn show(&self, title: &str, initial_timestamp: SystemTime) -> Option<SystemTime> {
+    pub fn show(
+        &self,
+        title: &str,
+        initial_timestamp: SystemTime,
+        h_font: HFONT,
+    ) -> Option<SystemTime> {
         unsafe {
             let instance = GetModuleHandleW(None).unwrap();
             let class_name = w!("NextFilerTimestampDialog");
@@ -74,6 +81,7 @@ impl TimestampDialog {
                 dtp_handle: HWND(std::ptr::null_mut()),
                 result_input: None,
                 initial_time: initial_timestamp,
+                h_font,
             }));
             // Raw pointer to pass to CreateWindow
             let state_ptr = Rc::into_raw(state.clone());
@@ -145,7 +153,7 @@ impl TimestampDialog {
                     state_ptr as isize,
                 );
 
-                let (dtp_handle, initial_time) = {
+                let (dtp_handle, initial_time, h_font) = {
                     let mut state = (*state_ptr).borrow_mut();
                     state.window = window;
 
@@ -175,8 +183,13 @@ impl TimestampDialog {
                         Some(LPARAM(w!("yyyy-MM-dd HH:mm:ss").as_ptr() as isize)),
                     );
 
-                    (h_dtp, state.initial_time)
+                    (h_dtp, state.initial_time, state.h_font)
                 };
+
+                // Apply font to DTP
+                let w_font = WPARAM(h_font.0 as usize);
+                let l_param = LPARAM(1);
+                let _ = SendMessageW(dtp_handle, WM_SETFONT, Some(w_font), Some(l_param));
 
                 // Set initial time
                 let st = system_time_to_st(initial_time);
@@ -188,7 +201,7 @@ impl TimestampDialog {
                 );
 
                 // OK Button
-                let _ = CreateWindowExW(
+                let btn_ok = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     w!("OK"),
@@ -202,10 +215,12 @@ impl TimestampDialog {
                     Some(HMENU(1_isize as *mut _)),
                     Some(GetModuleHandleW(None).unwrap().into()),
                     None,
-                );
+                )
+                .unwrap();
+                let _ = SendMessageW(btn_ok, WM_SETFONT, Some(w_font), Some(l_param));
 
                 // Cancel Button
-                let _ = CreateWindowExW(
+                let btn_cancel = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     w!("Cancel"),
@@ -219,7 +234,9 @@ impl TimestampDialog {
                     Some(HMENU(2_isize as *mut _)),
                     Some(GetModuleHandleW(None).unwrap().into()),
                     None,
-                );
+                )
+                .unwrap();
+                let _ = SendMessageW(btn_cancel, WM_SETFONT, Some(w_font), Some(l_param));
 
                 let _ = SetFocus(Some(dtp_handle));
                 return LRESULT(0);

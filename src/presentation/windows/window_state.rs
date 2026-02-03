@@ -445,7 +445,9 @@ impl WindowState {
                     self.history_manager.clone(),
                 );
             let title = crate::fl!("op-duplicate-title");
-            if let Some(new_name) = dialog.show(&title, &current_name) {
+            if let Some(new_name) =
+                dialog.show(&title, &current_name, self.ui_font.unwrap_or_default())
+            {
                 if self.file_service.is_some() {
                     self.processing_tasks_count += 1;
                     self.update_status_bar();
@@ -526,7 +528,9 @@ impl WindowState {
                         window,
                         self.history_manager.clone(),
                     );
-                if let Some(dest_str) = dialog.show(&title, &current_path_str) {
+                if let Some(dest_str) =
+                    dialog.show(&title, &current_path_str, self.ui_font.unwrap_or_default())
+                {
                     // Add to history
                     self.history_manager.add_history(dest_str.clone());
                     if let Some(ab) = &self.address_bar {
@@ -566,7 +570,9 @@ impl WindowState {
 
         if let Some((path, name, attributes)) = item_data {
             let dialog = crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
-            if let Some(new_attributes) = dialog.show(&name, attributes) {
+            if let Some(new_attributes) =
+                dialog.show(&name, attributes, self.ui_font.unwrap_or_default())
+            {
                 if new_attributes != attributes {
                     if self.file_service.is_some() {
                         self.processing_tasks_count += 1;
@@ -626,7 +632,9 @@ impl WindowState {
 
         let dialog = crate::presentation::dialogs::timestamp_dialog::TimestampDialog::new(window);
         let title = crate::fl!("dialog-timestamp-title");
-        if let Some(system_time) = dialog.show(&title, default_time) {
+        if let Some(system_time) =
+            dialog.show(&title, default_time, self.ui_font.unwrap_or_default())
+        {
             // Apply to all targets
             for path in targets {
                 if let Err(e) = self.file_system.update_last_modified(&path, system_time) {

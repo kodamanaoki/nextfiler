@@ -135,7 +135,9 @@ impl CommandHandler {
                                 window,
                                 state.history_manager.clone(),
                             );
-                        if let Some(new_name) = dialog.show("Rename", &current_name) {
+                        if let Some(new_name) =
+                            dialog.show("Rename", &current_name, state.ui_font.unwrap_or_default())
+                        {
                             if new_name != current_name {
                                 if let Some(fs) = &state.file_service {
                                     fs.request_rename(item.path.clone(), new_name);
