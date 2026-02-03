@@ -60,7 +60,7 @@ impl PropertyDialog {
             let _ = GetWindowRect(self.parent, &mut rect);
             let p_width = rect.right - rect.left;
             let p_height = rect.bottom - rect.top;
-            let width = 300;
+            let width = 320;
             let height = 250;
             let x = rect.left + (p_width - width) / 2;
             let y = rect.top + (p_height - height) / 2;
@@ -161,9 +161,9 @@ impl PropertyDialog {
                         w!("BUTTON"),
                         PCWSTR(text_wide.as_ptr()),
                         WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                        20,
+                        30,
                         y,
-                        200,
+                        244,
                         25,
                         Some(window),
                         Some(HMENU(id as *mut _)),
@@ -203,8 +203,8 @@ impl PropertyDialog {
                         windows::core::HSTRING::from(&crate::fl!("dialog-property-ok")).as_ptr(),
                     ),
                     WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                    80,
-                    160,
+                    104,
+                    150,
                     80,
                     30,
                     Some(window),
@@ -223,8 +223,8 @@ impl PropertyDialog {
                             .as_ptr(),
                     ),
                     WS_CHILD | WS_VISIBLE,
-                    180,
-                    160,
+                    194,
+                    150,
                     80,
                     30,
                     Some(window),
