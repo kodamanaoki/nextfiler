@@ -647,6 +647,37 @@ impl WindowState {
         self.restore_active_pane_focus();
     }
 
+    pub fn handle_execute_file(&mut self, _active_idx: usize, window: HWND) {
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            window,
+            self.history_manager.clone(),
+        );
+        let title = "Run"; // TODO: i18n
+        // Use empty string as default
+        if let Some(command) = dialog.show(title, "", self.ui_font.unwrap_or_default()) {
+            if !command.is_empty() {
+                use windows::Win32::UI::Shell::ShellExecuteW;
+                use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+                use windows::core::{HSTRING, PCWSTR};
+
+                let command_hstring = HSTRING::from(&command);
+                let operation = windows::core::w!("open");
+
+                unsafe {
+                    let _ = ShellExecuteW(
+                        Some(window),
+                        operation,
+                        PCWSTR(command_hstring.as_ptr()),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOW,
+                    );
+                }
+            }
+        }
+        self.restore_active_pane_focus();
+    }
+
     pub fn handle_file_op_complete(&mut self, _op_type: usize) {
         if self.processing_tasks_count > 0 {
             self.processing_tasks_count -= 1;

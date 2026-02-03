@@ -30,6 +30,7 @@ pub const KEY_A: u16 = 0x41;
 pub const KEY_1: u16 = 0x31;
 pub const KEY_2: u16 = 0x32;
 pub const KEY_3: u16 = 0x33;
+pub const KEY_X: u16 = 0x58;
 pub const KEY_BACKSLASH: u16 = 0xDC;
 
 pub struct KeyboardHandler;
@@ -115,6 +116,7 @@ impl KeyboardHandler {
                     | KEY_I
                     | KEY_B
                     | KEY_T
+                    | KEY_X
             );
             if is_command_key {
                 // 検索モード中なら終了
@@ -210,6 +212,8 @@ impl KeyboardHandler {
             state.handle_show_file_properties(state.active_pane_index, window);
         } else if vkey == KEY_B {
             state.handle_duplicate_file(state.active_pane_index, window);
+        } else if vkey == KEY_X {
+            state.handle_execute_file(state.active_pane_index, window);
         } else if vkey == KEY_T {
             state.handle_update_timestamp(state.active_pane_index, window);
         } else if vkey == VK_DELETE.0 || vkey == KEY_D {
