@@ -14,9 +14,11 @@ pub enum FileOperationRequest {
     ChangeAttributes(PathBuf, u32), // Target, Attributes
     // Batch operations
     DeleteItems(Vec<PathBuf>),
-    CopyItems(Vec<PathBuf>, PathBuf), // Sources, DestFolder
-    MoveItems(Vec<PathBuf>, PathBuf), // Sources, DestFolder
-    DuplicateItem(PathBuf, String),   // Source, NewName
+    CopyItems(Vec<PathBuf>, PathBuf),     // Sources, DestFolder
+    MoveItems(Vec<PathBuf>, PathBuf),     // Sources, DestFolder
+    DuplicateItem(PathBuf, String),       // Source, NewName
+    CompressItems(Vec<PathBuf>, PathBuf), // Sources, DestZip
+    ExtractItems(PathBuf, PathBuf),       // SourceZip, DestFolder
 }
 
 pub struct FileService {
@@ -93,6 +95,20 @@ impl FileService {
             .send(FileOperationRequest::DuplicateItem(source, new_name));
     }
 
+    pub fn request_compress_items(&self, srcs: Vec<PathBuf>, dst: PathBuf) {
+        if !srcs.is_empty() {
+            let _ = self
+                .sender
+                .send(FileOperationRequest::CompressItems(srcs, dst));
+        }
+    }
+
+    pub fn request_extract_items(&self, src: PathBuf, dst: PathBuf) {
+        let _ = self
+            .sender
+            .send(FileOperationRequest::ExtractItems(src, dst));
+    }
+
     fn worker_loop(
         receiver: Receiver<FileOperationRequest>,
         hwnd_val: isize,
@@ -163,6 +179,18 @@ impl FileService {
                         log::error!("DuplicateItem failed: {:?}", e);
                     }
                     9 // Duplicate
+                }
+                FileOperationRequest::CompressItems(srcs, dst) => {
+                    if let Err(e) = fs.compress_items(&srcs, &dst, Some(hwnd_val)) {
+                        log::error!("CompressItems failed: {:?}", e);
+                    }
+                    10 // Compress
+                }
+                FileOperationRequest::ExtractItems(src, dst) => {
+                    if let Err(e) = fs.extract_items(&src, &dst, Some(hwnd_val)) {
+                        log::error!("ExtractItems failed: {:?}", e);
+                    }
+                    11 // Extract
                 }
             };
 

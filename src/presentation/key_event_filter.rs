@@ -4,7 +4,7 @@
 
 use crate::presentation::keyboard_handler::{
     KEY_1, KEY_2, KEY_3, KEY_A, KEY_B, KEY_BACKSLASH, KEY_C, KEY_D, KEY_E, KEY_I, KEY_K, KEY_L,
-    KEY_M, KEY_N, KEY_R, KEY_T, KEY_X,
+    KEY_M, KEY_N, KEY_P, KEY_R, KEY_T, KEY_U, KEY_X,
 };
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
@@ -182,6 +182,8 @@ impl KeyEventFilter {
             || vkey == KEY_A
             || vkey == KEY_R
             || vkey == KEY_X
+            || vkey == KEY_P
+            || vkey == KEY_U
             || vkey == KEY_BACKSLASH
             || vkey == VK_ESCAPE.0
             || (ctrl_pressed && is_alpha) // Ctrl+A-Z でインクリメンタルサーチ開始

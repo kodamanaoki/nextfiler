@@ -460,6 +460,103 @@ impl WindowState {
         }
     }
 
+    pub fn handle_compress(&mut self, active_idx: usize, window: HWND) {
+        let paths = self.panes[active_idx].get_selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+
+        // Determine default zip name
+        let default_name = if paths.len() == 1 {
+            let stem = paths[0].file_stem().unwrap_or_default().to_string_lossy();
+            format!("{}.zip", stem)
+        } else {
+            // Use the name of the parent folder or just "Archive.zip"
+            // For now, let's use the first item's name + .zip or "Archive.zip"
+            if let Some(first) = paths.first() {
+                let stem = first.file_stem().unwrap_or_default().to_string_lossy();
+                format!("{}.zip", stem)
+            } else {
+                "Archive.zip".to_string()
+            }
+        };
+
+        let current_path = self.panes[active_idx].get_current_path();
+        let default_dest = current_path.join(&default_name);
+
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            window,
+            self.history_manager.clone(),
+        );
+        // title: "Compress" (TODO: i18n)
+        let title = "Compress";
+
+        // We want the user to input the FULL path for destination?
+        // FileOperationDialog currently takes an initial value and returns a String.
+        // It uses "edit_value" which was "Go to Location" path or "New Name".
+        // Here we want to specify the destination ZIP path.
+        // Let's pass the default full path string.
+
+        if let Some(dest_str) = dialog.show(
+            title,
+            &default_dest.to_string_lossy(),
+            self.ui_font.unwrap_or_default(),
+        ) {
+            let dest_path = PathBuf::from(dest_str);
+            if self.file_service.is_some() {
+                self.processing_tasks_count += 1;
+                self.update_status_bar();
+                if let Some(fs) = &self.file_service {
+                    fs.request_compress_items(paths, dest_path);
+                }
+            }
+        }
+        self.restore_active_pane_focus();
+    }
+
+    pub fn handle_extract(&mut self, active_idx: usize, window: HWND) {
+        let paths = self.panes[active_idx].get_selected_paths();
+        // Only support single item extraction for now or iterate?
+        // Plan said: "Select a zip file".
+        // Let's handle the first selected item if it looks like a zip.
+
+        if let Some(src_path) = paths.first() {
+            // Check extension? Optional but good for UX.
+            // We can just try to extract.
+
+            // Default destination: current folder?
+            let current_path = self.panes[active_idx].get_current_path();
+
+            // Suggest extracting to a folder with the same name as the zip
+            let stem = src_path.file_stem().unwrap_or_default();
+            let default_dest = current_path.join(stem);
+
+            let dialog =
+                crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+                    window,
+                    self.history_manager.clone(),
+                );
+            let title = "Extract"; // TODO: i18n
+
+            if let Some(dest_str) = dialog.show(
+                title,
+                &default_dest.to_string_lossy(),
+                self.ui_font.unwrap_or_default(),
+            ) {
+                let dest_path = PathBuf::from(dest_str);
+
+                if self.file_service.is_some() {
+                    self.processing_tasks_count += 1;
+                    self.update_status_bar();
+                    if let Some(fs) = &self.file_service {
+                        fs.request_extract_items(src_path.clone(), dest_path);
+                    }
+                }
+            }
+        }
+        self.restore_active_pane_focus();
+    }
+
     pub fn handle_create_file(&mut self, active_idx: usize) {
         if self.file_service.is_some() {
             self.processing_tasks_count += 1;

@@ -175,6 +175,24 @@ mod tests {
         ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
+
+        fn compress_items(
+            &self,
+            _srcs: &[PathBuf],
+            _dest: &Path,
+            _owner: Option<isize>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+
+        fn extract_items(
+            &self,
+            _src: &Path,
+            _dest: &Path,
+            _owner: Option<isize>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
     }
 
     #[test]

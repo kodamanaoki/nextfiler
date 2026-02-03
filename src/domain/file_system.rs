@@ -139,4 +139,22 @@ pub trait FileSystem: Send + Sync {
         path: &Path,
         time: SystemTime,
     ) -> Result<(), Box<dyn std::error::Error>>;
+
+    // ========== Compression / Decompression ==========
+
+    /// Compress items into a single archive
+    fn compress_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
+
+    /// Extract an archive to a destination
+    fn extract_items(
+        &self,
+        src: &Path,
+        dest: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>>;
 }
