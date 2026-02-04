@@ -165,7 +165,12 @@ impl KeyboardHandler {
             if let Some(path_str) = path_to_navigate {
                 let path = PathBuf::from(&path_str);
                 let active_idx = state.active_pane_index;
-                if state.panes[active_idx].navigator.set_path(path).is_ok() {
+                let virtual_path = crate::domain::virtual_path::VirtualPath::from_physical(path);
+                if state.panes[active_idx]
+                    .navigator
+                    .set_path(virtual_path)
+                    .is_ok()
+                {
                     if let Some(ab) = &state.address_bar {
                         ab.add_history(&path_str);
                     }
@@ -246,8 +251,7 @@ impl KeyboardHandler {
             let current_path_str = state.panes[active_idx]
                 .navigator
                 .get_current_path()
-                .to_string_lossy()
-                .to_string();
+                .to_string_lossy();
             let dialog =
                 crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
                     window,
@@ -265,7 +269,12 @@ impl KeyboardHandler {
                 }
 
                 let path = PathBuf::from(target_path);
-                if state.panes[active_idx].navigator.set_path(path).is_ok() {
+                let virtual_path = crate::domain::virtual_path::VirtualPath::from_physical(path);
+                if state.panes[active_idx]
+                    .navigator
+                    .set_path(virtual_path)
+                    .is_ok()
+                {
                     let _ = state.refresh_active_pane(None);
                     if let Some(lv) = &state.panes[active_idx].list_view {
                         let _ = unsafe { SetFocus(Some(lv.get_handle())) };
@@ -278,15 +287,25 @@ impl KeyboardHandler {
             let active_idx = state.active_pane_index;
             let current_path = state.panes[active_idx].navigator.get_current_path();
             // Get root (e.g., "C:\") correctly
-            if let Some(root_path) = current_path.ancestors().last() {
-                let root_buf = root_path.to_path_buf();
-                if state.panes[active_idx].navigator.set_path(root_buf).is_ok() {
-                    let _ = state.refresh_active_pane(Some(""));
-                    // Set focus back to ListView
-                    if let Some(lv) = &state.panes[active_idx].list_view {
-                        let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+            if let Some(p) = current_path.as_physical_path() {
+                if let Some(root_path) = p.ancestors().last() {
+                    let root_buf = root_path.to_path_buf();
+                    let virtual_root =
+                        crate::domain::virtual_path::VirtualPath::from_physical(root_buf);
+                    if state.panes[active_idx]
+                        .navigator
+                        .set_path(virtual_root)
+                        .is_ok()
+                    {
+                        let _ = state.refresh_active_pane(Some(""));
+                        if let Some(lv) = &state.panes[active_idx].list_view {
+                            let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                        }
                     }
                 }
+            } else {
+                // For archive, maybe handle differently (go to archive file location?)
+                // For now doing nothing or going to C:\
             }
         } else if vkey == KEY_A {
             // 'A': Attributes

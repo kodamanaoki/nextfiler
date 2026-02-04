@@ -45,6 +45,8 @@ pub struct WindowState {
     pub history_manager: Arc<HistoryManager>,
     pub config_repository: Option<ConfigRepository>,
     pub file_system: Arc<dyn FileSystem>,
+    pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
+    pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     pub theme: crate::presentation::theme::Theme,
 
     // ... fields remain the same ...
@@ -80,15 +82,33 @@ impl WindowState {
         config: &AppConfig,
         fs: Arc<dyn FileSystem>,
         history_manager: Arc<HistoryManager>,
+        factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
+        providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     ) -> Self {
-        // ... (panes init) ...
+        use crate::presentation::components::pane::Pane;
+
         let start_path = std::path::PathBuf::from("C:\\");
-        let pane = Pane::new(start_path, fs.clone());
+        // We need to clone factory and providers for the second pane if needed.
+        // Factory is Box, so it cannot be cloned easily unless we use Arc or clone method.
+        // Changing Factory to Arc<dyn ...> might be better.
+        // For now, let's assume we can change the signature to Arc.
+
+        let pane = Pane::new(
+            start_path.clone(),
+            fs.clone(),
+            factory.clone_box(),
+            providers.clone(),
+        );
 
         let mut panes = vec![pane];
         if config.window.is_dual_pane {
             let start_path2 = std::path::PathBuf::from("C:\\");
-            let pane2 = Pane::new(start_path2, fs.clone());
+            let pane2 = Pane::new(
+                start_path2,
+                fs.clone(),
+                factory.clone_box(),
+                providers.clone(),
+            );
             panes.push(pane2);
         }
 
@@ -113,6 +133,8 @@ impl WindowState {
             history_manager,
             config_repository: None,
             file_system: fs,
+            archive_factory: factory,
+            archive_providers: providers,
             theme: crate::presentation::theme::Theme::new(&config.theme),
             // ...
             h_font: None,
@@ -300,7 +322,9 @@ impl WindowState {
                     .get_current_path()
                     .to_path_buf();
                 let fs = self.file_system.clone();
-                let mut pane = Pane::new(current_path, fs);
+                let factory = self.archive_factory.clone_box();
+                let providers = self.archive_providers.clone();
+                let mut pane = Pane::new(current_path, fs, factory, providers);
 
                 // Init ListView with ID 5
                 if let Ok(lv) = ListView::new(window, ID_LISTVIEW_2) {
@@ -528,8 +552,8 @@ impl WindowState {
             let current_path = self.panes[active_idx].get_current_path();
 
             // Suggest extracting to a folder with the same name as the zip
-            let stem = src_path.file_stem().unwrap_or_default();
-            let default_dest = current_path.join(stem);
+            let stem = src_path.file_stem().unwrap_or_default().to_string_lossy();
+            let default_dest = current_path.join(&stem);
 
             let dialog =
                 crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(

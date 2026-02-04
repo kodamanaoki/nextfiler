@@ -3,13 +3,12 @@ use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
 pub enum FileType {
-    Directory,
     File,
-    #[allow(dead_code)]
+    Directory,
     Symlink,
-    #[allow(dead_code)]
-    Unknown,
+    Archive,
     ParentDir,
+    Unknown,
 }
 
 impl FileType {

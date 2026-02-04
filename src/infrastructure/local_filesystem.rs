@@ -96,12 +96,27 @@ impl FileSystem for LocalFileSystem {
 
                 // Skip . and ..
                 if name != "." && name != ".." {
-                    let file_type =
-                        if (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-                            FileType::Directory
+                    let is_directory =
+                        (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                    let is_reparse_point = (find_data.dwFileAttributes
+                        & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0)
+                        != 0;
+
+                    let file_type = if is_directory {
+                        FileType::Directory
+                    } else {
+                        // シンプルなアーカイブ判定（拡張子のみ）
+                        // 将来的にはArchiveProviderを使用して判定する
+                        if name.to_lowercase().ends_with(".zip") {
+                            FileType::Archive
+                        } else if is_reparse_point {
+                            // シンボリックリンク等（ファイルとして扱うが型はSymlinkにする）
+                            // 注: ディレクトリのシンボリックリンクは is_directory が true になることが多い
+                            FileType::Symlink
                         } else {
                             FileType::File
-                        };
+                        }
+                    };
 
                     // Combine high and low part of file size
                     let size =

@@ -1,35 +1,90 @@
+use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct Navigator {
-    file_system: Arc<dyn FileSystem>,
-    current_path: PathBuf,
-    history: Vec<PathBuf>,
+    local_fs: Arc<dyn FileSystem>,
+    current_fs: Arc<dyn FileSystem>,
+    current_path: VirtualPath,
+    history: Vec<VirtualPath>,
     history_index: usize,
+    providers: Vec<Arc<dyn ArchiveProvider>>,
+    archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
 }
 
 impl Navigator {
-    pub fn new(file_system: Arc<dyn FileSystem>, start_path: PathBuf) -> Self {
+    pub fn new(
+        local_fs: Arc<dyn FileSystem>,
+        archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
+        providers: Vec<Arc<dyn ArchiveProvider>>,
+        start_path: PathBuf,
+    ) -> Self {
+        let initial_path = VirtualPath::from_physical(start_path);
         Self {
-            file_system,
-            current_path: start_path.clone(),
-            history: vec![start_path],
+            local_fs: local_fs.clone(),
+            current_fs: local_fs,
+            current_path: initial_path.clone(),
+            history: vec![initial_path],
             history_index: 0,
+            providers,
+            archive_fs_factory,
         }
     }
 
-    pub fn get_current_path(&self) -> &PathBuf {
+    pub fn get_current_path(&self) -> &VirtualPath {
         &self.current_path
     }
 
-    pub fn set_path(&mut self, path: PathBuf) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
-        if !self.file_system.exists(&path) {
-            return Err(format!("Path does not exist: {:?}", path).into());
+    pub fn set_path(
+        &mut self,
+        path: VirtualPath,
+    ) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+        match &path {
+            VirtualPath::Physical(p) => {
+                if !self.local_fs.exists(p) {
+                    return Err(format!("Path does not exist: {:?}", p).into());
+                }
+                self.current_fs = self.local_fs.clone();
+            }
+            VirtualPath::Archive {
+                archive_path,
+                internal_path,
+            } => {
+                let mut need_create_fs = true;
+                if let VirtualPath::Archive {
+                    archive_path: current_arch,
+                    ..
+                } = &self.current_path
+                {
+                    if current_arch == archive_path {
+                        need_create_fs = false;
+                    }
+                }
+
+                if need_create_fs {
+                    let provider = self
+                        .providers
+                        .iter()
+                        .find(|p| p.supports(archive_path))
+                        .ok_or_else(|| {
+                            format!("No provider found for archive: {:?}", archive_path)
+                        })?;
+
+                    self.current_fs = self
+                        .archive_fs_factory
+                        .create(archive_path.clone(), provider.clone());
+                }
+
+                if !self.current_fs.exists(internal_path) {
+                    return Err(
+                        format!("Path does not exist in archive: {:?}", internal_path).into(),
+                    );
+                }
+            }
         }
 
-        // Future improvement: handle history properly if this is a new navigation vs back/forward
-        // For now, simple append
         if self.history_index < self.history.len() - 1 {
             self.history.truncate(self.history_index + 1);
         }
@@ -41,32 +96,68 @@ impl Navigator {
     }
 
     pub fn list_current(&self) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
-        self.file_system.list_directory(&self.current_path)
+        match &self.current_path {
+            VirtualPath::Physical(p) => self.current_fs.list_directory(p),
+            VirtualPath::Archive { internal_path, .. } => {
+                self.current_fs.list_directory(internal_path)
+            }
+        }
     }
 
     pub fn go_up(&mut self) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
-        if let Some(parent) = self.file_system.parent(&self.current_path) {
+        if let Some(parent) = self.current_path.parent() {
             self.set_path(parent)
         } else {
-            // Already at root or error
             Ok(self.list_current()?)
         }
     }
 
     pub fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
-        self.file_system.list_drives()
+        self.local_fs.list_drives()
     }
-
-    // Future: go_back, go_forward
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{FileItem, FileSystem, FileType};
-    use std::path::Path;
+    use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+    use crate::domain::{FileItem, FileType};
+    use std::path::{Path, PathBuf};
 
-    // テスト用のモックファイルシステム
+    struct MockArchiveProvider;
+    impl ArchiveProvider for MockArchiveProvider {
+        fn supported_extensions(&self) -> &[&str] {
+            &["zip"]
+        }
+        fn list_entries(&self, _: &Path) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>> {
+            Ok(vec![])
+        }
+        fn list_directory(
+            &self,
+            _: &Path,
+            _: &Path,
+        ) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>> {
+            Ok(vec![])
+        }
+        fn exists(&self, _: &Path, _: &Path) -> bool {
+            true
+        }
+        fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            Ok(vec![])
+        }
+    }
+
+    struct MockFactory;
+    impl ArchiveFileSystemFactory for MockFactory {
+        fn create(&self, _: PathBuf, _: Arc<dyn ArchiveProvider>) -> Arc<dyn FileSystem> {
+            Arc::new(MockFileSystem::new(vec![]))
+        }
+
+        fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory> {
+            Box::new(MockFactory)
+        }
+    }
+
     struct MockFileSystem {
         existing_paths: Vec<PathBuf>,
     }
@@ -81,7 +172,6 @@ mod tests {
 
     impl FileSystem for MockFileSystem {
         fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
-            // テスト用にダミーのファイルリストを返す
             Ok(vec![FileItem::new(
                 "dummy.txt".to_string(),
                 path.join("dummy.txt"),
@@ -99,97 +189,74 @@ mod tests {
         fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
             Ok(vec!["C:\\".to_string()])
         }
-
-        fn set_attributes(
-            &self,
-            _path: &Path,
-            _attributes: u32,
-        ) -> Result<(), Box<dyn std::error::Error>> {
+        fn set_attributes(&self, _: &Path, _: u32) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
-
-        fn create_dir(
-            &self,
-            _parent_path: &Path,
-            _owner: Option<isize>,
-        ) -> Result<(), Box<dyn std::error::Error>> {
+        fn create_dir(&self, _: &Path, _: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
-
-        fn create_file(
-            &self,
-            _parent_path: &Path,
-            _base_name: &str,
-        ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        fn create_file(&self, _: &Path, _: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
             Ok(PathBuf::from("dummy"))
         }
-
         fn rename(
             &self,
-            _target: &Path,
-            _new_name: &str,
-            _owner: Option<isize>,
+            _: &Path,
+            _: &str,
+            _: Option<isize>,
         ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
-
         fn delete_items(
             &self,
-            _paths: &[PathBuf],
-            _owner: Option<isize>,
+            _: &[PathBuf],
+            _: Option<isize>,
         ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
-
         fn copy_items(
             &self,
-            _srcs: &[PathBuf],
-            _dest: &Path,
-            _owner: Option<isize>,
+            _: &[PathBuf],
+            _: &Path,
+            _: Option<isize>,
         ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
-
         fn move_items(
             &self,
-            _srcs: &[PathBuf],
-            _dest: &Path,
-            _owner: Option<isize>,
+            _: &[PathBuf],
+            _: &Path,
+            _: Option<isize>,
         ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
-
         fn duplicate_item(
             &self,
-            _src: &Path,
-            _new_name: &str,
-            _owner: Option<isize>,
+            _: &Path,
+            _: &str,
+            _: Option<isize>,
         ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
-
         fn update_last_modified(
             &self,
-            _path: &Path,
-            _time: std::time::SystemTime,
+            _: &Path,
+            _: std::time::SystemTime,
         ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
-
         fn compress_items(
             &self,
-            _srcs: &[PathBuf],
-            _dest: &Path,
-            _owner: Option<isize>,
+            _: &[PathBuf],
+            _: &Path,
+            _: Option<isize>,
         ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
-
         fn extract_items(
             &self,
-            _src: &Path,
-            _dest: &Path,
-            _owner: Option<isize>,
+            _: &Path,
+            _: &Path,
+            _: Option<isize>,
         ) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
@@ -197,44 +264,58 @@ mod tests {
 
     #[test]
     fn test_navigator_new() {
-        // Navigator の初期化テスト
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
-        let nav = Navigator::new(fs, PathBuf::from("C:\\test"));
+        let nav = Navigator::new(fs, Box::new(MockFactory), vec![], PathBuf::from("C:\\test"));
 
-        assert_eq!(nav.get_current_path(), &PathBuf::from("C:\\test"));
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("C:\\test"))
+        );
     }
 
     #[test]
     fn test_navigator_set_path_success() {
-        // 存在するパスへの遷移が成功することを確認
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test", "C:\\test\\subdir"]));
-        let mut nav = Navigator::new(fs, PathBuf::from("C:\\test"));
+        let mut nav = Navigator::new(fs, Box::new(MockFactory), vec![], PathBuf::from("C:\\test"));
 
-        let result = nav.set_path(PathBuf::from("C:\\test\\subdir"));
+        let result = nav.set_path(VirtualPath::from_physical(PathBuf::from(
+            "C:\\test\\subdir",
+        )));
         assert!(result.is_ok());
-        assert_eq!(nav.get_current_path(), &PathBuf::from("C:\\test\\subdir"));
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("C:\\test\\subdir"))
+        );
     }
 
     #[test]
     fn test_navigator_set_path_nonexistent() {
-        // 存在しないパスへの遷移がエラーになることを確認
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
-        let mut nav = Navigator::new(fs, PathBuf::from("C:\\test"));
+        let mut nav = Navigator::new(fs, Box::new(MockFactory), vec![], PathBuf::from("C:\\test"));
 
-        let result = nav.set_path(PathBuf::from("C:\\nonexistent"));
+        let result = nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\nonexistent")));
         assert!(result.is_err());
-        // パスは変更されていないことを確認
-        assert_eq!(nav.get_current_path(), &PathBuf::from("C:\\test"));
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("C:\\test"))
+        );
     }
 
     #[test]
     fn test_navigator_go_up() {
-        // 親ディレクトリへの遷移テスト
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\subdir", "C:\\test"]));
-        let mut nav = Navigator::new(fs, PathBuf::from("C:\\test\\subdir"));
+        let mut nav = Navigator::new(
+            fs,
+            Box::new(MockFactory),
+            vec![],
+            PathBuf::from("C:\\test\\subdir"),
+        );
 
         let result = nav.go_up();
         assert!(result.is_ok());
-        assert_eq!(nav.get_current_path(), &PathBuf::from("C:\\test"));
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("C:\\test"))
+        );
     }
 }

@@ -1,7 +1,9 @@
 use crate::application::navigator::Navigator;
 use crate::domain::FileSystem;
+use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::listview::ListView;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct Pane {
@@ -12,8 +14,13 @@ pub struct Pane {
 }
 
 impl Pane {
-    pub fn new(start_path: PathBuf, fs: Arc<dyn FileSystem>) -> Self {
-        let navigator = Navigator::new(fs, start_path);
+    pub fn new(
+        start_path: PathBuf,
+        fs: Arc<dyn FileSystem>,
+        factory: Box<dyn ArchiveFileSystemFactory>,
+        providers: Vec<Arc<dyn ArchiveProvider>>,
+    ) -> Self {
+        let navigator = Navigator::new(fs, factory, providers, start_path);
         Self {
             navigator,
             list_view: None,
@@ -22,7 +29,7 @@ impl Pane {
         }
     }
 
-    pub fn get_current_path(&self) -> &Path {
+    pub fn get_current_path(&self) -> &VirtualPath {
         self.navigator.get_current_path()
     }
 

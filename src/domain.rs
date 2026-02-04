@@ -3,6 +3,9 @@ pub mod config;
 pub mod file_system;
 pub use file_system::*;
 
+pub mod archive_provider;
+pub mod virtual_path;
+
 #[cfg(test)]
 mod tests {
     use super::*;

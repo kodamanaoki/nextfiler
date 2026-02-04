@@ -36,36 +36,47 @@ impl CommandHandler {
             }
         } else if id_val == menu::IDM_FILE_OPEN {
             let active_idx = state.active_pane_index;
-            let mut target_path = None;
+            let mut target_virtual_path = None;
 
             if let Some(lv) = &state.panes[active_idx].list_view {
                 if let Some(index) = lv.get_focused_item_index() {
                     if let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
-                        if item.file_type.is_dir() {
-                            target_path = Some(item.path.clone());
-                        } else {
-                            use windows::Win32::UI::Shell::ShellExecuteW;
-
-                            let path_hstring = windows::core::HSTRING::from(
-                                &item.path.to_string_lossy().to_string(),
-                            );
-                            let operation = w!("open");
-                            unsafe {
-                                let _ = ShellExecuteW(
-                                    Some(window),
-                                    operation,
-                                    PCWSTR(path_hstring.as_ptr()),
-                                    PCWSTR::null(),
-                                    PCWSTR::null(),
-                                    SW_SHOW,
+                        match item.file_type {
+                            crate::domain::FileType::Directory => {
+                                let current = state.panes[active_idx].navigator.get_current_path();
+                                target_virtual_path = Some(current.join(&item.name));
+                            }
+                            crate::domain::FileType::Archive => {
+                                let path = item.path.clone();
+                                target_virtual_path =
+                                    Some(crate::domain::virtual_path::VirtualPath::Archive {
+                                        archive_path: path,
+                                        internal_path: std::path::PathBuf::from(""),
+                                    });
+                            }
+                            _ => {
+                                use windows::Win32::UI::Shell::ShellExecuteW;
+                                let path_hstring = windows::core::HSTRING::from(
+                                    &item.path.to_string_lossy().to_string(),
                                 );
+                                let operation = w!("open");
+                                unsafe {
+                                    let _ = ShellExecuteW(
+                                        Some(window),
+                                        operation,
+                                        PCWSTR(path_hstring.as_ptr()),
+                                        PCWSTR::null(),
+                                        PCWSTR::null(),
+                                        SW_SHOW,
+                                    );
+                                }
                             }
                         }
                     }
                 }
             }
 
-            if let Some(path) = target_path {
+            if let Some(path) = target_virtual_path {
                 if state.panes[active_idx].navigator.set_path(path).is_ok() {
                     let _ = state.refresh_active_pane(Some(""));
                 }
@@ -209,7 +220,9 @@ impl CommandHandler {
                             // Navigate to selected drive
                             let path = PathBuf::from(&drive_str);
                             let active_idx = state.active_pane_index;
-                            if state.panes[active_idx].navigator.set_path(path).is_ok() {
+                            let vpath =
+                                crate::domain::virtual_path::VirtualPath::from_physical(path);
+                            if state.panes[active_idx].navigator.set_path(vpath).is_ok() {
                                 // Add to history
                                 state.history_manager.add_history(drive_str.clone());
                                 if let Some(ab) = &state.address_bar {
@@ -267,7 +280,10 @@ impl CommandHandler {
                         // Navigate
                         let path = PathBuf::from(&path_str);
                         let active_idx = state.active_pane_index;
-                        if state.panes[active_idx].navigator.set_path(path).is_ok() {
+                        // TODO: Support Archive navigation from address bar (parsing path string)
+                        // For now assume physical
+                        let vpath = crate::domain::virtual_path::VirtualPath::from_physical(path);
+                        if state.panes[active_idx].navigator.set_path(vpath).is_ok() {
                             let _ = state.refresh_active_pane(None);
                             // Set focus back to ListView?
                             if let Some(lv) = &state.panes[active_idx].list_view {

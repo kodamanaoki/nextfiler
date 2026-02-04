@@ -1,0 +1,181 @@
+use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::{FileItem, FileSystem, FileType};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+pub struct ArchiveFileSystem {
+    archive_path: PathBuf,
+    provider: Arc<dyn ArchiveProvider>,
+}
+
+impl ArchiveFileSystem {
+    pub fn new(archive_path: PathBuf, provider: Arc<dyn ArchiveProvider>) -> Self {
+        Self {
+            archive_path,
+            provider,
+        }
+    }
+}
+
+impl FileSystem for ArchiveFileSystem {
+    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+        let entries = self.provider.list_directory(&self.archive_path, path)?;
+
+        let mut items = Vec::new();
+
+        // 親ディレクトリ ".." の追加
+        // ルートかどうかの判定 (空文字列 or .)
+        let is_root = path.as_os_str().is_empty() || path == Path::new(".");
+
+        items.push(FileItem::new(
+            "..".to_string(),
+            if is_root {
+                PathBuf::from("..")
+            } else {
+                path.parent().unwrap_or(Path::new("")).to_path_buf()
+            },
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        ));
+
+        for entry in entries {
+            let file_type = if entry.is_dir {
+                FileType::Directory
+            } else {
+                FileType::File
+            };
+
+            items.push(FileItem::new(
+                entry.name,
+                PathBuf::from(&entry.path),
+                file_type,
+                entry.size,
+                entry.last_modified,
+                0,
+            ));
+        }
+
+        Ok(items)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.provider.exists(&self.archive_path, path)
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        Ok(Vec::new())
+    }
+
+    fn set_attributes(
+        &self,
+        _path: &Path,
+        _attributes: u32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err("Read-only archive".into())
+    }
+
+    fn create_dir(
+        &self,
+        _parent_path: &Path,
+        _owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err("Read-only archive".into())
+    }
+
+    fn create_file(
+        &self,
+        _parent_path: &Path,
+        _base_name: &str,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        Err("Read-only archive".into())
+    }
+
+    fn rename(
+        &self,
+        _target: &Path,
+        _new_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err("Read-only archive".into())
+    }
+
+    fn delete_items(
+        &self,
+        _paths: &[PathBuf],
+        _owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err("Read-only archive".into())
+    }
+
+    fn copy_items(
+        &self,
+        _srcs: &[PathBuf],
+        _dest: &Path,
+        _owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err("Read-only archive (copy not implemented yet)".into())
+    }
+
+    fn move_items(
+        &self,
+        _srcs: &[PathBuf],
+        _dest: &Path,
+        _owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err("Read-only archive".into())
+    }
+
+    fn duplicate_item(
+        &self,
+        _src: &Path,
+        _new_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err("Read-only archive".into())
+    }
+
+    fn update_last_modified(
+        &self,
+        _path: &Path,
+        _time: SystemTime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err("Read-only archive".into())
+    }
+
+    fn compress_items(
+        &self,
+        _srcs: &[PathBuf],
+        _dest: &Path,
+        _owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err("Read-only archive".into())
+    }
+
+    fn extract_items(
+        &self,
+        _src: &Path,
+        _dest: &Path,
+        _owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        Err("Read-only archive".into())
+    }
+}
+
+pub struct ArchiveFileSystemFactoryImpl;
+
+impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
+    fn create(
+        &self,
+        archive_path: PathBuf,
+        provider: Arc<dyn ArchiveProvider>,
+    ) -> Arc<dyn FileSystem> {
+        Arc::new(ArchiveFileSystem::new(archive_path, provider))
+    }
+
+    fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory> {
+        Box::new(Self)
+    }
+}

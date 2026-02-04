@@ -1,18 +1,21 @@
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::keyboard_handler::KEY_R;
 use crate::presentation::windows::main_window_initializer::{ID_LISTVIEW, ID_LISTVIEW_2};
 use crate::presentation::windows::window_state::WindowState;
+use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Controls::{
-    LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN, NMTREEVIEWW,
-    TVE_EXPAND, TVGN_CHILD, TVM_GETNEXTITEM, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
+    HTREEITEM, LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
+    NMTREEVIEWW, TVE_EXPAND, TVGN_CHILD, TVM_GETNEXTITEM, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
 };
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MENU_ITEM_FLAGS, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, SendMessageW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu, WM_COMMAND,
+    MF_SEPARATOR, MF_STRING, SW_SHOWNORMAL, SendMessageW, TPM_LEFTALIGN, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu,
+    WM_COMMAND,
 };
 use windows::core::w;
 
@@ -185,10 +188,10 @@ impl MainWindowActions {
                         let active_idx = state.active_pane_index;
                         let current_path =
                             state.panes[active_idx].navigator.get_current_path().clone();
+                        // 遷移前のフォルダ名を取得（フォーカス復帰用）
+                        let target_name = current_path.file_name();
+
                         if state.panes[active_idx].navigator.go_up().is_ok() {
-                            let target_name = current_path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string());
                             let _ = state.refresh_active_pane(target_name.as_deref());
                         }
                     }
@@ -196,7 +199,6 @@ impl MainWindowActions {
             } else if code == NM_DBLCLK || code == NM_RETURN {
                 // Double click or Enter
                 let active_idx = state.active_pane_index;
-                let mut target_path = None;
                 let mut target_select_name = Some("".to_string()); // Default to reset to top
 
                 if let Some(lv) = &state.panes[active_idx].list_view {
@@ -206,24 +208,44 @@ impl MainWindowActions {
                         {
                             match item.file_type {
                                 crate::domain::FileType::ParentDir => {
-                                    target_path = Some(item.path.clone());
-                                    // Get current folder name to select it in the parent view
+                                    // 遷移前のフォルダ名（現在のカレント）を取得
                                     let current_path = state.panes[active_idx]
                                         .navigator
                                         .get_current_path()
-                                        .to_path_buf();
+                                        .clone();
                                     if let Some(name) = current_path.file_name() {
-                                        target_select_name =
-                                            Some(name.to_string_lossy().to_string());
+                                        target_select_name = Some(name);
+                                    }
+
+                                    if state.panes[active_idx].navigator.go_up().is_ok() {
+                                        let _ = state
+                                            .refresh_active_pane(target_select_name.as_deref());
                                     }
                                 }
                                 crate::domain::FileType::Directory => {
-                                    target_path = Some(item.path.clone());
+                                    let current =
+                                        state.panes[active_idx].navigator.get_current_path();
+                                    let new_path = current.join(&item.name);
+                                    if state.panes[active_idx].navigator.set_path(new_path).is_ok()
+                                    {
+                                        let _ = state.refresh_active_pane(None);
+                                    }
+                                }
+                                crate::domain::FileType::Archive => {
+                                    // アーカイブに入る（現在は物理パスからの遷移のみ想定）
+                                    let path = item.path.clone();
+                                    let new_path = VirtualPath::Archive {
+                                        archive_path: path,
+                                        internal_path: PathBuf::from(""),
+                                    };
+                                    if state.panes[active_idx].navigator.set_path(new_path).is_ok()
+                                    {
+                                        let _ = state.refresh_active_pane(None);
+                                    }
                                 }
                                 _ => {
                                     // Handle file execution
                                     use windows::Win32::UI::Shell::ShellExecuteW;
-                                    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
                                     use windows::core::PCWSTR;
 
                                     let path_hstring = windows::core::HSTRING::from(
@@ -238,18 +260,12 @@ impl MainWindowActions {
                                             PCWSTR(path_hstring.as_ptr()),
                                             PCWSTR::null(),
                                             PCWSTR::null(),
-                                            SW_SHOW,
+                                            SW_SHOWNORMAL,
                                         );
                                     }
                                 }
                             }
                         }
-                    }
-                }
-
-                if let Some(path) = target_path {
-                    if state.panes[active_idx].navigator.set_path(path).is_ok() {
-                        let _ = state.refresh_active_pane(target_select_name.as_deref());
                     }
                 }
             } else if code == NM_CLICK {
@@ -286,8 +302,6 @@ impl MainWindowActions {
                         let _ctrl_pressed = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
                         let _shift_pressed = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
 
-                        // We need to visually update the list view for focus changes?
-                        // Default behavior handles selection, but we want to ensure our concept of "active pane" is updated.
                         state.update_ui_state();
                     }
                 }
@@ -301,7 +315,12 @@ impl MainWindowActions {
                     let path_opt = state.tree_item_map.get(&h_item.0).cloned();
                     if let Some(path) = path_opt {
                         let active_idx = state.active_pane_index;
-                        if state.panes[active_idx].navigator.set_path(path).is_ok() {
+                        // TreeViewからの選択は物理パスとみなして遷移
+                        if state.panes[active_idx]
+                            .navigator
+                            .set_path(VirtualPath::from_physical(path))
+                            .is_ok()
+                        {
                             let _ = state.refresh_active_pane(None);
                         }
                     }
@@ -330,7 +349,7 @@ impl MainWindowActions {
                                     let mut buffer = [0u16; 256];
                                     let mut item = windows::Win32::UI::Controls::TVITEMW {
                                         mask: windows::Win32::UI::Controls::TVIF_TEXT,
-                                        hItem: windows::Win32::UI::Controls::HTREEITEM(h_child.0),
+                                        hItem: HTREEITEM(h_child.0),
                                         pszText: windows::core::PWSTR(buffer.as_mut_ptr()),
                                         cchTextMax: 256,
                                         ..Default::default()
@@ -357,6 +376,7 @@ impl MainWindowActions {
                                         if let Some(path) =
                                             state.tree_item_map.get(&h_item_isize).cloned()
                                         {
+                                            // TreeView population always uses local_fs (Physical)
                                             if let Ok(items) =
                                                 state.file_system.list_directory(&path)
                                             {

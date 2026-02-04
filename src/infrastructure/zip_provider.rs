@@ -1,0 +1,201 @@
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use zip::read::ZipArchive;
+
+pub struct ZipArchiveProvider;
+
+impl ZipArchiveProvider {
+    pub fn new() -> Self {
+        ZipArchiveProvider
+    }
+}
+
+impl ArchiveProvider for ZipArchiveProvider {
+    fn supported_extensions(&self) -> &[&str] {
+        &["zip"]
+    }
+
+    fn list_entries(
+        &self,
+        archive_path: &Path,
+    ) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>> {
+        let file = File::open(archive_path)?;
+        let mut archive = ZipArchive::new(file)?;
+        let mut entries = Vec::new();
+
+        for i in 0..archive.len() {
+            let file = archive.by_index(i)?;
+            let name = file.name().to_string();
+            let is_dir = file.is_dir();
+            let size = file.size();
+            let compressed_size = file.compressed_size();
+
+            entries.push(ArchiveEntry {
+                name, // ここでのnameはフルパス
+                path: file.name().to_string(),
+                is_dir,
+                size,
+                compressed_size,
+                last_modified: None, // TODO: Convert zip::DateTime to SystemTime if needed
+            });
+        }
+
+        Ok(entries)
+    }
+
+    fn list_directory(
+        &self,
+        archive_path: &Path,
+        internal_path: &Path,
+    ) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>> {
+        let file = File::open(archive_path)?;
+        let mut archive = ZipArchive::new(file)?;
+        let mut entries = Vec::new();
+
+        let target_dir = internal_path.to_string_lossy().replace('\\', "/");
+        let target_prefix = if target_dir.is_empty() {
+            String::new()
+        } else if target_dir.ends_with('/') {
+            target_dir
+        } else {
+            format!("{}/", target_dir)
+        };
+
+        let mut found_names = HashSet::new();
+
+        for i in 0..archive.len() {
+            let file = archive.by_index(i)?;
+            let name = file.name();
+
+            // Mac __MACOSX ignore
+            if name.starts_with("__MACOSX/") {
+                continue;
+            }
+
+            if !name.starts_with(&target_prefix) {
+                continue;
+            }
+
+            let relative_path = &name[target_prefix.len()..];
+            if relative_path.is_empty() {
+                continue;
+            }
+
+            // Extract the first component
+            let (entry_name, is_dir_entry) = if let Some(idx) = relative_path.find('/') {
+                if idx == relative_path.len() - 1 {
+                    // It's a directory entry (e.g. "folder/")
+                    (&relative_path[0..idx], true)
+                } else {
+                    // It's a file in a subdirectory (e.g. "folder/file.txt") -> treat "folder" as dir
+                    (&relative_path[0..idx], true)
+                }
+            } else {
+                // File in current dir
+                (relative_path, false)
+            };
+
+            if entry_name.is_empty() {
+                continue;
+            }
+
+            if found_names.insert(entry_name.to_string()) {
+                let full_path_in_archive = if target_prefix.is_empty() {
+                    entry_name.to_string()
+                } else {
+                    format!("{}{}", target_prefix, entry_name)
+                };
+
+                let size = if is_dir_entry { 0 } else { file.size() };
+                let compressed_size = if is_dir_entry {
+                    0
+                } else {
+                    file.compressed_size()
+                };
+
+                entries.push(ArchiveEntry {
+                    name: entry_name.to_string(),
+                    path: full_path_in_archive,
+                    is_dir: is_dir_entry,
+                    size,
+                    compressed_size,
+                    last_modified: None,
+                });
+            }
+        }
+
+        // Sort: Directories first, then files
+        entries.sort_by(|a, b| {
+            if a.is_dir != b.is_dir {
+                return b.is_dir.cmp(&a.is_dir);
+            }
+            a.name.cmp(&b.name)
+        });
+
+        Ok(entries)
+    }
+
+    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+        let file = match File::open(archive_path) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        let mut archive = match ZipArchive::new(file) {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+
+        let path_str = entry_path.to_string_lossy().replace('\\', "/");
+        if path_str.is_empty() {
+            return true;
+        }
+
+        // 1. 完全一致チェック
+        if archive.by_name(&path_str).is_ok() {
+            return true;
+        }
+
+        // 2. ディレクトリとしてのチェック（/を付与してチェック）
+        let dir_path = if path_str.ends_with('/') {
+            path_str.clone()
+        } else {
+            format!("{}/", path_str)
+        };
+
+        if archive.by_name(&dir_path).is_ok() {
+            return true;
+        }
+
+        // 3. 暗黙的ディレクトリのチェック（サブエントリがあるか）
+        // 大きなアーカイブでは遅い可能性があるが、正確性のために全走査
+        for i in 0..archive.len() {
+            if let Ok(file) = archive.by_index(i) {
+                if file.name().starts_with(&dir_path) {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    fn read_entry(
+        &self,
+        archive_path: &Path,
+        entry_path: &Path,
+    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let file = File::open(archive_path)?;
+        let mut archive = ZipArchive::new(file)?;
+
+        let path_str = entry_path.to_string_lossy().replace('\\', "/");
+        let mut file = archive.by_name(&path_str)?;
+
+        let mut buffer = Vec::new();
+        file.read_to_end(&mut buffer)?;
+
+        Ok(buffer)
+    }
+}

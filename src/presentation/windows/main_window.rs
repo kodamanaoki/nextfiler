@@ -24,6 +24,8 @@ impl MainWindow {
         fs: Arc<dyn FileSystem>,
         history_manager: Arc<HistoryManager>,
         config_repository: ConfigRepository,
+        factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
+        providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     ) -> Result<Self, windows::core::Error> {
         unsafe {
             let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
@@ -44,7 +46,13 @@ impl MainWindow {
             RegisterClassW(&wnd_class);
 
             let config = config_repository.load();
-            let mut state = Box::new(WindowState::new(&config, fs, history_manager));
+            let mut state = Box::new(WindowState::new(
+                &config,
+                fs,
+                history_manager,
+                factory,
+                providers,
+            ));
             state.config_repository = Some(config_repository);
 
             // Convert Rust string to UTF-16 null-terminated vector for Windows API
