@@ -1,20 +1,21 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, HMENU, IDC_ARROW, LoadCursorW,
-    MSG, RegisterClassW, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION,
+    DestroyWindow, HMENU, IDC_ARROW, LoadCursorW, RegisterClassW, SendMessageW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WNDCLASSW, WS_BORDER, WS_CAPTION,
     WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
+
+use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 // Shared state for the dialog instance
 struct DialogState {
@@ -57,15 +58,8 @@ impl PropertyDialog {
 
             RegisterClassW(&wc);
 
-            // Calculate center of parent
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(self.parent, &mut rect);
-            let p_width = rect.right - rect.left;
-            let p_height = rect.bottom - rect.top;
-            let width = 320;
-            let height = 250;
-            let x = rect.left + (p_width - width) / 2;
-            let y = rect.top + (p_height - height) / 2;
+            let (width, height) = (320, 250);
+            let (x, y) = DialogHelper::center_in_parent(self.parent, width, height);
 
             let title_str = crate::fl!("dialog-property-title", filename = file_name);
             let title_wide: Vec<u16> = title_str.encode_utf16().chain(std::iter::once(0)).collect();
@@ -105,27 +99,8 @@ impl PropertyDialog {
             })
             .ok()?;
 
-            // Disable parent
-            let _ = EnableWindow(self.parent, false);
-
             // Message loop
-            let mut message = MSG::default();
-            while GetMessageW(&mut message, None, 0, 0).into() {
-                if message.message == WM_KEYDOWN && message.wParam.0 == VK_ESCAPE.0 as usize {
-                    let _ = EnableWindow(self.parent, true);
-                    let _ = SetFocus(Some(self.parent));
-                    let _ = DestroyWindow(handle);
-                }
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-
-                if !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(handle)).as_bool() {
-                    break;
-                }
-            }
-
-            // Enable parent
-            let _ = EnableWindow(self.parent, true);
+            DialogHelper::run_modal_loop(self.parent, handle);
 
             // Re-acquire Rc to get result
             let state = Rc::from_raw(state_ptr); // This balances the into_raw
@@ -183,16 +158,11 @@ impl PropertyDialog {
                 state.chk_archive =
                     create_checkbox(&crate::fl!("dialog-property-archive"), 110, 104);
 
-                let w_font = WPARAM(state.h_font.0 as usize);
-                let l_param = LPARAM(1);
-                for &hwnd in &[
-                    state.chk_readonly,
-                    state.chk_hidden,
-                    state.chk_system,
-                    state.chk_archive,
-                ] {
-                    let _ = SendMessageW(hwnd, WM_SETFONT, Some(w_font), Some(l_param));
-                }
+                DialogHelper::apply_font_to_controls(
+                    window,
+                    &[1, 2, 101, 102, 103, 104],
+                    state.h_font,
+                );
 
                 // Set initial state
                 let set_check = |hwnd: HWND, attr: u32| {
@@ -210,7 +180,7 @@ impl PropertyDialog {
                 set_check(state.chk_archive, FILE_ATTRIBUTE_ARCHIVE.0);
 
                 // OK Button
-                let btn_ok = CreateWindowExW(
+                let _btn_ok = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     PCWSTR(
@@ -228,10 +198,9 @@ impl PropertyDialog {
                     None,
                 )
                 .unwrap();
-                let _ = SendMessageW(btn_ok, WM_SETFONT, Some(w_font), Some(l_param));
 
                 // Cancel Button
-                let btn_cancel = CreateWindowExW(
+                let _btn_cancel = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     PCWSTR(
@@ -250,7 +219,6 @@ impl PropertyDialog {
                     None,
                 )
                 .unwrap();
-                let _ = SendMessageW(btn_cancel, WM_SETFONT, Some(w_font), Some(l_param));
 
                 return LRESULT(0);
             }

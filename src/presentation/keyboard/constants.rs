@@ -1,0 +1,20 @@
+// Constants for custom keys
+pub const KEY_T: u16 = 0x54;
+pub const KEY_C: u16 = 0x43;
+pub const KEY_D: u16 = 0x44;
+pub const KEY_K: u16 = 0x4B;
+pub const KEY_L: u16 = 0x4C;
+pub const KEY_M: u16 = 0x4D;
+pub const KEY_N: u16 = 0x4E;
+pub const KEY_E: u16 = 0x45;
+pub const KEY_I: u16 = 0x49;
+pub const KEY_B: u16 = 0x42;
+pub const KEY_R: u16 = 0x52;
+pub const KEY_A: u16 = 0x41;
+pub const KEY_1: u16 = 0x31;
+pub const KEY_2: u16 = 0x32;
+pub const KEY_3: u16 = 0x33;
+pub const KEY_X: u16 = 0x58;
+pub const KEY_P: u16 = 0x50;
+pub const KEY_U: u16 = 0x55;
+pub const KEY_BACKSLASH: u16 = 0xDC;

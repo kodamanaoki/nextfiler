@@ -1,4 +1,3 @@
-use crate::presentation::icon_helper;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
     ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TVE_EXPAND, TVGN_CARET,
@@ -8,9 +7,12 @@ use windows::Win32::UI::Controls::{
     TVS_LINESATROOT, TVS_SHOWSELALWAYS, TVSIL_NORMAL, WC_TREEVIEWW,
 };
 
+use crate::presentation::icon_helper;
+use crate::presentation::theme::Theme;
+use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CHILD,
-    WS_VISIBLE,
+    CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER,
+    WS_CHILD, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -182,6 +184,22 @@ impl TreeView {
                 Some(WPARAM(TVGN_CARET as usize)),
                 Some(LPARAM(h_item)),
             );
+        }
+    }
+
+    /// テーマとフォントを適用する
+    pub fn apply_theme(&self, theme: &Theme, font: HFONT) {
+        unsafe {
+            // フォントの適用
+            SendMessageW(
+                self.handle,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)), // Redraw
+            );
+
+            // テーマ（ダークモード等）の適用
+            theme.apply_theme_to_listview(self.handle);
         }
     }
 }

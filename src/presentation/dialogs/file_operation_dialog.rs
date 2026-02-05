@@ -1,23 +1,23 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+    EnableWindow, SetFocus, VK_DOWN, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, BS_DEFPUSHBUTTON, CallWindowProcW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, IDC_ARROW, LoadCursorW, MSG, RegisterClassW, SendMessageW,
-    SetWindowTextW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    BS_DEFPUSHBUTTON, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, LoadCursorW, RegisterClassW,
+    SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_DESTROY, WM_KEYDOWN, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
+    WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::application::history_manager::HistoryManager;
+use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use std::sync::Arc;
 
 pub struct FileOperationDialog {
@@ -66,26 +66,12 @@ impl FileOperationDialog {
 
             RegisterClassW(&wc);
 
-            // Calculate center of parent
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(self.parent, &mut rect);
-            let p_width = rect.right - rect.left;
-            let p_height = rect.bottom - rect.top;
-
             let style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER;
             let ex_style = WINDOW_EX_STYLE::default();
-            let mut window_rect = RECT {
-                left: 0,
-                top: 0,
-                right: 580, // Client area width: EditBox(x=30, width=520) -> Right margin 30
-                bottom: 110, // Client area height: EditBox(20+30) + Margin(15) + Button(30) + Margin(15) = 110
-            };
-            let _ = AdjustWindowRectEx(&mut window_rect, style, false, ex_style);
-
-            let width = window_rect.right - window_rect.left;
-            let height = window_rect.bottom - window_rect.top;
-            let x = rect.left + (p_width - width) / 2;
-            let y = rect.top + (p_height - height) / 2;
+            // Client area width: EditBox(x=30, width=520) -> Right margin 30 = 580
+            // Client area height: EditBox(20+30) + Margin(15) + Button(30) + Margin(15) = 110
+            let (width, height) = DialogHelper::calculate_window_size(580, 110, style, ex_style);
+            let (x, y) = DialogHelper::center_in_parent(self.parent, width, height);
 
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
 
@@ -124,28 +110,8 @@ impl FileOperationDialog {
             })
             .ok()?;
 
-            // Disable parent
-            let _ = EnableWindow(self.parent, false);
-
             // Message loop
-            let mut message = MSG::default();
-            while GetMessageW(&mut message, None, 0, 0).into() {
-                if message.message == WM_KEYDOWN && message.wParam.0 == VK_ESCAPE.0 as usize {
-                    let _ = EnableWindow(self.parent, true);
-                    let _ = SetFocus(Some(self.parent));
-                    let _ = DestroyWindow(handle);
-                }
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-
-                // Check if window is destroyed
-                if !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(handle)).as_bool() {
-                    break;
-                }
-            }
-
-            // Enable parent
-            let _ = EnableWindow(self.parent, true);
+            DialogHelper::run_modal_loop(self.parent, handle);
 
             // Re-acquire Rc to get result
             let state = Rc::from_raw(state_ptr); // This balances the into_raw
@@ -403,29 +369,8 @@ impl FileOperationDialog {
                     None,
                 );
 
-                // Set font for buttons (borrow state to get font)
                 let h_font = (*state_ptr).borrow().h_font;
-                // We need to find the button windows, but since we didn't save handles,
-                // we can't easily set font unless we iterate child windows or save handles.
-                // IMPORTANT: Since we are inside WM_CREATE, we know ID 1 and 2 are our buttons.
-                // GetDlgItem is the easiest way.
-                use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
-                if let Ok(btn_ok) = GetDlgItem(Some(window), 1) {
-                    let _ = SendMessageW(
-                        btn_ok,
-                        WM_SETFONT,
-                        Some(WPARAM(h_font.0 as usize)),
-                        Some(LPARAM(1)),
-                    );
-                }
-                if let Ok(btn_cancel) = GetDlgItem(Some(window), 2) {
-                    let _ = SendMessageW(
-                        btn_cancel,
-                        WM_SETFONT,
-                        Some(WPARAM(h_font.0 as usize)),
-                        Some(LPARAM(1)),
-                    );
-                }
+                DialogHelper::apply_font_to_controls(window, &[1, 2], h_font);
 
                 // Set Focus to Edit
                 let _ = SetFocus(Some(edit_handle));

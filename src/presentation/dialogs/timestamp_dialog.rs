@@ -2,21 +2,22 @@ use chrono::{Datelike, Local, TimeZone, Timelike};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::SystemTime;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     DTM_GETSYSTEMTIME, DTM_SETFORMATW, DTM_SETSYSTEMTIME, GDT_VALID,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetMessageW, GetWindowRect, HMENU, IDC_ARROW, IsDialogMessageW, LoadCursorW, MSG,
-    RegisterClassW, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BS_DEFPUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, HMENU, IDC_ARROW,
+    LoadCursorW, RegisterClassW, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
+
+use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 // DateTimePicker constants
 const DATETIMEPICK_CLASSW: PCWSTR = w!("SysDateTimePick32");
@@ -63,15 +64,8 @@ impl TimestampDialog {
 
             RegisterClassW(&wc);
 
-            // Calculate center of parent
-            let mut rect = RECT::default();
-            let _ = GetWindowRect(self.parent, &mut rect);
-            let p_width = rect.right - rect.left;
-            let p_height = rect.bottom - rect.top;
-            let width = 320;
-            let height = 160;
-            let x = rect.left + (p_width - width) / 2;
-            let y = rect.top + (p_height - height) / 2;
+            let (width, height) = (320, 160);
+            let (x, y) = DialogHelper::center_in_parent(self.parent, width, height);
 
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
 
@@ -105,30 +99,8 @@ impl TimestampDialog {
             })
             .ok()?;
 
-            // Disable parent
-            let _ = EnableWindow(self.parent, false);
-
             // Message loop
-            let mut message = MSG::default();
-            while GetMessageW(&mut message, None, 0, 0).into() {
-                if IsDialogMessageW(handle, &message).as_bool() {
-                    continue;
-                }
-
-                if message.message == WM_KEYDOWN && message.wParam.0 == VK_ESCAPE.0 as usize {
-                    let _ = DestroyWindow(handle);
-                }
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-
-                if !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(handle)).as_bool() {
-                    break;
-                }
-            }
-
-            // Enable parent
-            let _ = EnableWindow(self.parent, true);
-            let _ = SetFocus(Some(self.parent));
+            DialogHelper::run_modal_loop(self.parent, handle);
 
             // Re-acquire Rc to get result
             let state = Rc::from_raw(state_ptr);
@@ -186,10 +158,13 @@ impl TimestampDialog {
                     (h_dtp, state.initial_time, state.h_font)
                 };
 
-                // Apply font to DTP
-                let w_font = WPARAM(h_font.0 as usize);
-                let l_param = LPARAM(1);
-                let _ = SendMessageW(dtp_handle, WM_SETFONT, Some(w_font), Some(l_param));
+                DialogHelper::apply_font_to_controls(window, &[1, 2], h_font);
+                let _ = SendMessageW(
+                    dtp_handle,
+                    WM_SETFONT,
+                    Some(WPARAM(h_font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
 
                 // Set initial time
                 let st = system_time_to_st(initial_time);
@@ -201,7 +176,7 @@ impl TimestampDialog {
                 );
 
                 // OK Button
-                let btn_ok = CreateWindowExW(
+                let _btn_ok = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     w!("OK"),
@@ -217,10 +192,9 @@ impl TimestampDialog {
                     None,
                 )
                 .unwrap();
-                let _ = SendMessageW(btn_ok, WM_SETFONT, Some(w_font), Some(l_param));
 
                 // Cancel Button
-                let btn_cancel = CreateWindowExW(
+                let _btn_cancel = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     w!("Cancel"),
@@ -236,7 +210,6 @@ impl TimestampDialog {
                     None,
                 )
                 .unwrap();
-                let _ = SendMessageW(btn_cancel, WM_SETFONT, Some(w_font), Some(l_param));
 
                 let _ = SetFocus(Some(dtp_handle));
                 return LRESULT(0);

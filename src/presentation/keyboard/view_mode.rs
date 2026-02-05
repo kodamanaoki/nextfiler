@@ -1,0 +1,62 @@
+use super::KeyboardHandler;
+use super::constants::*;
+use crate::presentation::components::menu;
+use crate::presentation::windows::window_state::WindowState;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COMMAND, WM_SIZE};
+
+impl KeyboardHandler {
+    pub fn handle_view_mode(state: &mut WindowState, window: HWND, vkey: u16) -> Option<LRESULT> {
+        if vkey == KEY_1 {
+            state.set_dual_mode(false, window);
+            let rect = RECT::default();
+            unsafe {
+                let _ = SendMessageW(
+                    window,
+                    WM_SIZE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(
+                        (((rect.bottom - rect.top) as isize) << 16)
+                            | ((rect.right - rect.left) as isize),
+                    )),
+                );
+                let _ = InvalidateRect(Some(window), None, TRUE.into());
+            }
+
+            if let Some(lv) = &state.panes[0].list_view {
+                let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+            }
+            return Some(LRESULT(0));
+        } else if vkey == KEY_2 {
+            state.set_dual_mode(true, window);
+            let rect = RECT::default();
+            unsafe {
+                let _ = SendMessageW(
+                    window,
+                    WM_SIZE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(
+                        (((rect.bottom - rect.top) as isize) << 16)
+                            | ((rect.right - rect.left) as isize),
+                    )),
+                );
+                let _ = InvalidateRect(Some(window), None, TRUE.into());
+            }
+            return Some(LRESULT(0));
+        } else if vkey == KEY_3 {
+            unsafe {
+                let _ = SendMessageW(
+                    window,
+                    WM_COMMAND,
+                    Some(WPARAM(menu::IDM_VIEW_TREE)),
+                    Some(LPARAM(0)),
+                );
+            }
+            return Some(LRESULT(0));
+        }
+
+        None
+    }
+}

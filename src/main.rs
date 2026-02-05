@@ -8,6 +8,9 @@ mod domain;
 mod infrastructure;
 mod presentation;
 
+#[cfg(test)]
+pub mod test_mocks;
+
 use crate::presentation::windows::main_window::MainWindow;
 use infrastructure::config_repository::ConfigRepository;
 

@@ -1,13 +1,15 @@
 use crate::presentation::icon_helper;
+use crate::presentation::theme::Theme;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
     ICC_DATE_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER,
     LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVSIL_SMALL, WC_LISTVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CHILD,
-    WS_VISIBLE,
+    CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER,
+    WS_CHILD, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -436,6 +438,22 @@ impl ListView {
                 Some(WPARAM((-1i32) as usize)),
                 Some(LPARAM(&mut item as *mut _ as isize)),
             );
+        }
+    }
+
+    /// テーマとフォントを適用する
+    pub fn apply_theme(&self, theme: &Theme, font: HFONT) {
+        unsafe {
+            // フォントの適用
+            SendMessageW(
+                self.handle,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)), // Redraw
+            );
+
+            // テーマ（ダークモード等）の適用
+            theme.apply_theme_to_listview(self.handle);
         }
     }
 }
