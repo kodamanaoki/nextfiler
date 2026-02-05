@@ -7,3 +7,4 @@ pub mod keyboard;
 pub mod keyboard_handler;
 pub mod theme;
 pub mod windows;
+pub mod image_loader;

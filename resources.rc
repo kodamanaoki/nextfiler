@@ -1,0 +1,7 @@
+// SVG Resources
+101 RCDATA "assets/icons/copy.svg"
+102 RCDATA "assets/icons/move.svg"
+103 RCDATA "assets/icons/delete.svg"
+104 RCDATA "assets/icons/rename.svg"
+105 RCDATA "assets/icons/mkdir.svg"
+106 RCDATA "assets/icons/up.svg"

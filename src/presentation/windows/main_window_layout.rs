@@ -31,7 +31,7 @@ impl MainWindowLayout {
         }
 
         // 2. Toolbar (Row 2)
-        if let Some(tb) = &state.toolbar {
+        if let Some(tb) = &mut state.toolbar {
             let tb_y = top_margin + ab_box_height + bridge_margin; // 2 + 26 + 2 = 30
             tb.resize(side_margin, tb_y, width - side_margin * 2, tb_box_height);
         }
