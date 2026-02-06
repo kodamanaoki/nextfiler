@@ -8,6 +8,6 @@ fn main() {
         res.compile().expect("Failed to compile Windows resources");
 
         // SVGリソースをコンパイル
-        embed_resource::compile("resources.rc", &[""]);
+        embed_resource::compile("resources.rc", [""]);
     }
 }

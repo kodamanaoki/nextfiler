@@ -81,7 +81,7 @@ impl ImageLoader {
         let module = unsafe { GetModuleHandleW(None) }
             .map_err(|e| format!("GetModuleHandleW failed: {:?}", e))?;
         let resource_name = PCWSTR(resource_id as usize as *const u16);
-        let rt_rcdata = PCWSTR(10 as usize as *const u16); // RT_RCDATA
+        let rt_rcdata = PCWSTR(10_usize as *const u16); // RT_RCDATA
 
         let res_info = unsafe { FindResourceW(Some(module), resource_name, rt_rcdata) };
         if res_info.is_invalid() {

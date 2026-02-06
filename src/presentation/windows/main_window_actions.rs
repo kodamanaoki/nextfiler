@@ -228,7 +228,7 @@ impl MainWindowActions {
                                     let new_path = current.join(&item.name);
                                     if state.panes[active_idx].navigator.set_path(new_path).is_ok()
                                     {
-                                        let _ = state.refresh_active_pane(None);
+                                        let _ = state.refresh_active_pane(Some(""));
                                     }
                                 }
                                 crate::domain::FileType::Archive => {
@@ -240,7 +240,7 @@ impl MainWindowActions {
                                     };
                                     if state.panes[active_idx].navigator.set_path(new_path).is_ok()
                                     {
-                                        let _ = state.refresh_active_pane(None);
+                                        let _ = state.refresh_active_pane(Some(""));
                                     }
                                 }
                                 _ => {
