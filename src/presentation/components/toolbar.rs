@@ -81,7 +81,7 @@ impl Toolbar {
         self.drive_bar.as_ref()
     }
 
-    pub fn resize(&mut self, x: i32, y: i32, width: i32, height: i32) {
+    pub fn resize(&mut self, x: i32, y: i32, _width: i32, height: i32) {
         let button_count = self.buttons.len() as i32;
         if button_count == 0 {
             return;
@@ -90,7 +90,7 @@ impl Toolbar {
         let gap = 4;
         let btn_size = height.min(32);
 
-        let drive_bar_width = width / 3;
+        let drive_bar_width = 200;
         if let Some(db) = &self.drive_bar {
             db.resize(x, y, drive_bar_width, height * 10);
         }
