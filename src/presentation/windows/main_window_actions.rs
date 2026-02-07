@@ -309,6 +309,9 @@ impl MainWindowActions {
                     return LRESULT(1);
                 }
             } else if code == TVN_SELCHANGEDW {
+                if state.ignore_tree_selection_change {
+                    return LRESULT(0);
+                }
                 let nm_tree = lparam.0 as *const NMTREEVIEWW;
                 if !nm_tree.is_null() {
                     let h_item = unsafe { (*nm_tree).itemNew.hItem };

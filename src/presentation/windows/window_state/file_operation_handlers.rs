@@ -523,7 +523,9 @@ impl WindowState {
         self.update_status_bar();
         // Refresh all panes and sync tree to show changes
         let _ = self.refresh_all_panes();
-        self.sync_tree_with_current_path();
+
+        // Suppress auto-navigation during refresh
+        self.ignore_tree_selection_change = true;
 
         // Update TreeView content (Active path and its parent)
         if let Some(pane) = self.panes.get(self.active_pane_index) {
@@ -531,6 +533,34 @@ impl WindowState {
             self.refresh_tree_path(&path);
             if let Some(parent) = path.parent() {
                 self.refresh_tree_path(parent);
+            }
+        }
+
+        self.ignore_tree_selection_change = false;
+
+        // Sync Logic
+        let current_pane_path = if let Some(pane) = self.panes.get(self.active_pane_index) {
+            pane.get_current_path().to_path_buf()
+        } else {
+            PathBuf::new()
+        };
+
+        if self.find_tree_item_by_path(&current_pane_path).is_some() {
+            // Path exists (Copy/Properties), restore selection
+            self.sync_tree_with_current_path();
+        } else {
+            // Path gone (Delete), sync pane to whatever Tree selected (Parent)
+            if let Some(tree_path) = self.get_tree_selected_path() {
+                if let Some(pane) = self.panes.get_mut(self.active_pane_index) {
+                    use crate::domain::virtual_path::VirtualPath;
+                    if pane
+                        .navigator
+                        .set_path(VirtualPath::from_physical(tree_path))
+                        .is_ok()
+                    {
+                        let _ = self.refresh_active_pane(None);
+                    }
+                }
             }
         }
 

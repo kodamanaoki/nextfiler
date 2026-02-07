@@ -37,6 +37,7 @@ pub struct WindowState {
     pub tree_view: Option<TreeView>,
     pub tree_splitter_pos: f32, // Ratio 0.0 - 1.0 (Between Tree and Panes)
     pub is_dragging_tree_splitter: bool,
+    pub ignore_tree_selection_change: bool,
     pub show_tree_view: bool,
     pub tree_item_map: HashMap<isize, PathBuf>,
 
@@ -125,6 +126,7 @@ impl WindowState {
             tree_view: None,
             tree_splitter_pos: 0.25, // Default 25% for tree view
             is_dragging_tree_splitter: false,
+            ignore_tree_selection_change: false,
             show_tree_view: true,
             tree_item_map: HashMap::new(),
 
