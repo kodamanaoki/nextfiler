@@ -29,6 +29,8 @@ impl KeyboardHandler {
             state.handle_show_path_attributes(path, name, attributes, window);
         } else if vkey == KEY_C {
             state.handle_copy_move_path(path, false, window);
+        } else if vkey == KEY_B {
+            state.handle_duplicate_path(path, window);
         } else if vkey == KEY_M {
             state.handle_copy_move_path(path, true, window);
         } else {

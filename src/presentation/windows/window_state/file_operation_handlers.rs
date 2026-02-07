@@ -109,7 +109,7 @@ impl WindowState {
                 self.panes[active_idx]
                     .current_items
                     .get(index as usize)
-                    .map(|item| (item.name.clone(), item.path.clone()))
+                    .map(|item| item.path.clone())
             } else {
                 None
             }
@@ -117,22 +117,30 @@ impl WindowState {
             None
         };
 
-        if let Some((current_name, path)) = item_data {
-            let dialog =
-                crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
-                    window,
-                    self.history_manager.clone(),
-                );
-            let title = crate::fl!("op-duplicate-title");
-            if let Some(new_name) =
-                dialog.show(&title, &current_name, self.ui_font.unwrap_or_default())
-            {
-                if self.file_service.is_some() {
-                    self.processing_tasks_count += 1;
-                    self.update_status_bar();
-                    if let Some(fs) = &self.file_service {
-                        fs.request_duplicate_item(path, new_name);
-                    }
+        if let Some(path) = item_data {
+            self.handle_duplicate_path(path, window);
+        }
+    }
+
+    pub fn handle_duplicate_path(&mut self, path: PathBuf, window: HWND) {
+        let current_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            window,
+            self.history_manager.clone(),
+        );
+        let title = crate::fl!("op-duplicate-title");
+        if let Some(new_name) = dialog.show(&title, &current_name, self.ui_font.unwrap_or_default())
+        {
+            if self.file_service.is_some() {
+                self.processing_tasks_count += 1;
+                self.update_status_bar();
+                if let Some(fs) = &self.file_service {
+                    fs.request_duplicate_item(path, new_name);
                 }
             }
         }

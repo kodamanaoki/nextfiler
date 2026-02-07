@@ -65,7 +65,10 @@ impl KeyboardHandler {
                 // ユーザーの「リストビューの選択ファイルが対象になるのを修正」という要望に基づき、
                 // 明確にペインを意識しない操作以外はブロックするのが安全。
                 // K, N, X はフォルダ非依存（現在のパス依存）なので通す。
-                if vkey != constants::KEY_K && vkey != constants::KEY_N && vkey != constants::KEY_X
+                if vkey != constants::KEY_K
+                    && vkey != constants::KEY_N
+                    && vkey != constants::KEY_X
+                    && vkey != constants::KEY_B
                 {
                     return LRESULT(0);
                 }
