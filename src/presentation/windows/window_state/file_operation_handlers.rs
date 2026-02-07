@@ -60,12 +60,12 @@ impl WindowState {
     }
 
     pub fn handle_show_file_properties(&mut self, active_idx: usize, window: HWND) {
-        let item_data = if let Some(lv) = &self.panes[active_idx].list_view {
+        let path = if let Some(lv) = &self.panes[active_idx].list_view {
             if let Some(index) = lv.get_focused_item_index() {
                 self.panes[active_idx]
                     .current_items
                     .get(index as usize)
-                    .map(|item| (item.path.clone(), item.name.clone()))
+                    .map(|item| item.path.clone())
             } else {
                 None
             }
@@ -73,28 +73,32 @@ impl WindowState {
             None
         };
 
-        if let Some((path, _name)) = item_data {
-            use windows::Win32::UI::Shell::{
-                SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW,
-            };
-            use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+        if let Some(path) = path {
+            self.handle_show_path_properties(path, window);
+        }
+    }
 
-            let path_hstring = windows::core::HSTRING::from(&path.to_string_lossy().to_string());
+    pub fn handle_show_path_properties(&mut self, path: PathBuf, window: HWND) {
+        use windows::Win32::UI::Shell::{
+            SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
 
-            let mut info = SHELLEXECUTEINFOW {
-                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-                fMask: SEE_MASK_INVOKEIDLIST,
-                hwnd: window,
-                lpVerb: windows::core::w!("properties"),
-                lpFile: PCWSTR(path_hstring.as_ptr()),
-                nShow: SW_SHOW.0,
-                ..Default::default()
-            };
+        let path_hstring = windows::core::HSTRING::from(&path.to_string_lossy().to_string());
 
-            unsafe {
-                if let Err(e) = ShellExecuteExW(&mut info) {
-                    log::error!("ShellExecuteExW failed: {:?}", e);
-                }
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            hwnd: window,
+            lpVerb: windows::core::w!("properties"),
+            lpFile: PCWSTR(path_hstring.as_ptr()),
+            nShow: SW_SHOW.0,
+            ..Default::default()
+        };
+
+        unsafe {
+            if let Err(e) = ShellExecuteExW(&mut info) {
+                log::error!("ShellExecuteExW failed: {:?}", e);
             }
         }
     }
@@ -131,8 +135,34 @@ impl WindowState {
                     }
                 }
             }
-            self.restore_active_pane_focus();
         }
+        self.restore_focus();
+    }
+
+    pub fn handle_rename_path(&mut self, path: PathBuf, window: HWND) {
+        let current_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            window,
+            self.history_manager.clone(),
+        );
+        if let Some(new_name) =
+            dialog.show("Rename", &current_name, self.ui_font.unwrap_or_default())
+        {
+            if new_name != current_name {
+                if self.file_service.is_some() {
+                    self.processing_tasks_count += 1;
+                    self.update_status_bar();
+                    if let Some(fs) = &self.file_service {
+                        fs.request_rename(path, new_name);
+                    }
+                }
+            }
+        }
+        self.restore_focus();
     }
 
     pub fn handle_compress(&mut self, active_idx: usize, window: HWND) {
@@ -238,37 +268,46 @@ impl WindowState {
             self.panes[active_idx].set_temp_focused_index(Some(index));
         }
 
+        self.handle_delete_paths(paths_to_delete);
+    }
+
+    pub fn handle_delete_path(&mut self, path: PathBuf) {
+        self.handle_delete_paths(vec![path]);
+    }
+    pub fn handle_delete_paths(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+
         if self.file_service.is_some() {
             self.processing_tasks_count += 1;
             self.update_status_bar();
 
             if let Some(fs) = &self.file_service {
-                fs.request_delete_items(paths_to_delete);
+                fs.request_delete_items(paths);
             }
         }
     }
 
+    pub fn handle_copy_move_path(&mut self, path: PathBuf, is_move: bool, window: HWND) {
+        self.handle_batch_copy_move_generic(vec![path], is_move, window);
+    }
+
     pub fn handle_batch_copy_move(&mut self, active_idx: usize, is_move: bool, window: HWND) {
         let paths = self.panes[active_idx].get_selected_paths();
+        self.handle_batch_copy_move_generic(paths, is_move, window);
+    }
 
+    fn handle_batch_copy_move_generic(&mut self, paths: Vec<PathBuf>, is_move: bool, window: HWND) {
         if !paths.is_empty() {
+            let active_idx = self.active_pane_index;
             let pane_count = self.panes.len();
             if pane_count > 1 {
                 // Dual Pane: Direct Copy/Move
                 let dest_idx = (active_idx + 1) % pane_count;
                 let dest_path_buf = self.panes[dest_idx].get_current_path().to_path_buf();
 
-                if self.file_service.is_some() {
-                    self.processing_tasks_count += 1;
-                    self.update_status_bar();
-                    if let Some(fs) = &self.file_service {
-                        if !is_move {
-                            fs.request_copy_items(paths, dest_path_buf);
-                        } else {
-                            fs.request_move_items(paths, dest_path_buf);
-                        }
-                    }
-                }
+                self.handle_copy_move_paths(paths, dest_path_buf, is_move);
             } else {
                 // Single Pane: Dialog
                 let title = if !is_move {
@@ -296,20 +335,33 @@ impl WindowState {
                     }
 
                     let dest_path = PathBuf::from(dest_str);
-                    if self.file_service.is_some() {
-                        self.processing_tasks_count += 1;
-                        self.update_status_bar();
-                        if let Some(fs) = &self.file_service {
-                            if !is_move {
-                                fs.request_copy_items(paths, dest_path);
-                            } else {
-                                fs.request_move_items(paths, dest_path);
-                            }
-                        }
-                    }
+                    self.handle_copy_move_paths(paths, dest_path, is_move);
                 }
             }
-            self.restore_active_pane_focus();
+            self.restore_focus();
+        }
+    }
+
+    pub fn handle_copy_move_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        dest_path: PathBuf,
+        is_move: bool,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+
+        if self.file_service.is_some() {
+            self.processing_tasks_count += 1;
+            self.update_status_bar();
+            if let Some(fs) = &self.file_service {
+                if !is_move {
+                    fs.request_copy_items(paths, dest_path);
+                } else {
+                    fs.request_move_items(paths, dest_path);
+                }
+            }
         }
     }
 
@@ -328,23 +380,33 @@ impl WindowState {
         };
 
         if let Some((path, name, attributes)) = item_data {
-            let dialog = crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
-            if let Some(new_attributes) =
-                dialog.show(&name, attributes, self.ui_font.unwrap_or_default())
-            {
-                if new_attributes != attributes {
-                    if self.file_service.is_some() {
-                        self.processing_tasks_count += 1;
-                        self.update_status_bar();
+            self.handle_show_path_attributes(path, name, attributes, window);
+        }
+    }
 
-                        if let Some(fs) = &self.file_service {
-                            fs.request_change_attributes(path, new_attributes);
-                        }
+    pub fn handle_show_path_attributes(
+        &mut self,
+        path: PathBuf,
+        name: String,
+        attributes: u32,
+        window: HWND,
+    ) {
+        let dialog = crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
+        if let Some(new_attributes) =
+            dialog.show(&name, attributes, self.ui_font.unwrap_or_default())
+        {
+            if new_attributes != attributes {
+                if self.file_service.is_some() {
+                    self.processing_tasks_count += 1;
+                    self.update_status_bar();
+
+                    if let Some(fs) = &self.file_service {
+                        fs.request_change_attributes(path, new_attributes);
                     }
                 }
             }
-            self.restore_active_pane_focus();
         }
+        self.restore_focus();
     }
 
     pub fn handle_update_timestamp(&mut self, active_idx: usize, window: HWND) {
@@ -383,6 +445,25 @@ impl WindowState {
             (targets, default_time)
         };
 
+        self.handle_update_paths_timestamp(targets, default_time, window);
+    }
+
+    pub fn handle_update_path_timestamp(&mut self, path: PathBuf, window: HWND) {
+        let mut default_time = SystemTime::now();
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            if let Ok(modified) = metadata.modified() {
+                default_time = modified;
+            }
+        }
+        self.handle_update_paths_timestamp(vec![path], default_time, window);
+    }
+
+    fn handle_update_paths_timestamp(
+        &mut self,
+        targets: Vec<PathBuf>,
+        default_time: SystemTime,
+        window: HWND,
+    ) {
         if targets.is_empty() {
             return;
         }
@@ -401,7 +482,7 @@ impl WindowState {
             // Refresh pane
             let _ = self.refresh_active_pane(None);
         }
-        self.restore_active_pane_focus();
+        self.restore_focus();
     }
 
     pub fn handle_execute_file(&mut self, _active_idx: usize, window: HWND) {
@@ -432,7 +513,7 @@ impl WindowState {
                 }
             }
         }
-        self.restore_active_pane_focus();
+        self.restore_focus();
     }
 
     pub fn handle_file_op_complete(&mut self, _op_type: usize) {
@@ -440,11 +521,21 @@ impl WindowState {
             self.processing_tasks_count -= 1;
         }
         self.update_status_bar();
-        // Refresh active pane to show changes
-        let _ = self.refresh_active_pane(None);
+        // Refresh all panes and sync tree to show changes
+        let _ = self.refresh_all_panes();
+        self.sync_tree_with_current_path();
 
-        // Restore focus to active list view
-        self.restore_active_pane_focus();
+        // Update TreeView content (Active path and its parent)
+        if let Some(pane) = self.panes.get(self.active_pane_index) {
+            let path = pane.get_current_path().to_path_buf();
+            self.refresh_tree_path(&path);
+            if let Some(parent) = path.parent() {
+                self.refresh_tree_path(parent);
+            }
+        }
+
+        // Restore focus
+        self.restore_focus();
     }
 
     /// アクティブなペインのリストビューにフォーカスを戻す

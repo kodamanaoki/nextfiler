@@ -249,6 +249,13 @@ impl MainWindow {
                         LRESULT(0)
                     }
                 }
+                WM_APP_SYNC_TREE => {
+                    if !state_ptr.is_null() {
+                        let state = &mut *state_ptr;
+                        state.sync_tree_with_current_path();
+                    }
+                    LRESULT(0)
+                }
                 crate::application::file_service::WM_APP_FILE_OP_COMPLETE => {
                     if !state_ptr.is_null() {
                         let state = &mut *state_ptr;

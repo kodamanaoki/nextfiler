@@ -1,10 +1,10 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
     ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TVE_EXPAND, TVGN_CARET,
-    TVGN_ROOT, TVI_LAST, TVI_ROOT, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_TEXT,
-    TVINSERTSTRUCTW, TVITEMW, TVM_DELETEITEM, TVM_EXPAND, TVM_GETNEXTITEM, TVM_INSERTITEMW,
-    TVM_SELECTITEM, TVM_SETEXTENDEDSTYLE, TVM_SETIMAGELIST, TVS_EX_DOUBLEBUFFER, TVS_HASBUTTONS,
-    TVS_LINESATROOT, TVS_SHOWSELALWAYS, TVSIL_NORMAL, WC_TREEVIEWW,
+    TVGN_CHILD, TVGN_ROOT, TVI_LAST, TVI_ROOT, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE,
+    TVIF_TEXT, TVINSERTSTRUCTW, TVITEMW, TVM_DELETEITEM, TVM_EXPAND, TVM_GETNEXTITEM,
+    TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETEXTENDEDSTYLE, TVM_SETIMAGELIST, TVS_EX_DOUBLEBUFFER,
+    TVS_HASBUTTONS, TVS_LINESATROOT, TVS_SHOWSELALWAYS, TVSIL_NORMAL, WC_TREEVIEWW,
 };
 
 use crate::presentation::icon_helper;
@@ -148,6 +148,37 @@ impl TreeView {
                 Some(WPARAM(0)),
                 Some(LPARAM(TVI_ROOT.0)),
             );
+        }
+    }
+
+    pub fn delete_children(&self, h_item: isize) {
+        unsafe {
+            // 子要素があるか確認
+            let mut h_child = SendMessageW(
+                self.handle,
+                TVM_GETNEXTITEM,
+                Some(WPARAM(TVGN_CHILD as usize)),
+                Some(LPARAM(h_item)),
+            );
+
+            // すべての子要素を削除
+            while h_child.0 != 0 {
+                let h_next = SendMessageW(
+                    self.handle,
+                    TVM_GETNEXTITEM,
+                    Some(WPARAM(windows::Win32::UI::Controls::TVGN_NEXT as usize)),
+                    Some(LPARAM(h_child.0)),
+                );
+
+                SendMessageW(
+                    self.handle,
+                    TVM_DELETEITEM,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(h_child.0)),
+                );
+
+                h_child = h_next;
+            }
         }
     }
 

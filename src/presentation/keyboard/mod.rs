@@ -2,6 +2,7 @@ pub mod constants;
 pub mod file_ops;
 pub mod navigation;
 pub mod search;
+pub mod tree_ops;
 pub mod view_mode;
 
 use crate::presentation::windows::window_state::WindowState;
@@ -20,6 +21,15 @@ impl KeyboardHandler {
         let vkey = wparam.0 as u16;
         let ctrl_pressed = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
 
+        // フォーカス確認
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        let focus_hwnd = unsafe { GetFocus() };
+        let is_tree_focus = state
+            .tree_view
+            .as_ref()
+            .map(|tv| focus_hwnd == tv.get_handle())
+            .unwrap_or(false);
+
         // 1. 検索処理 (A-Z)
         if let Some(res) = Self::handle_search(state, vkey, ctrl_pressed) {
             return res;
@@ -32,11 +42,36 @@ impl KeyboardHandler {
         }
 
         // 2. ナビゲーション・選択 (Return, Space, Home, Tab, Esc, L, \)
+        if is_tree_focus {
+            // ツリービューフォーカス時は一部のナビゲーション（Space, Home）をブロック
+            if vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE.0
+                || vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_HOME.0
+            {
+                return LRESULT(0);
+            }
+        }
         if let Some(res) = Self::handle_navigation(state, window, vkey) {
             return res;
         }
 
         // 3. ファイル操作 (K, N, E, I, B, X, P, U, T, D, Del, C, M, R, A)
+        if is_tree_focus {
+            if let Some(res) = Self::handle_tree_ops(state, window, vkey) {
+                return res;
+            }
+            // ツリービューで未処理のコマンドキー（E, B, P, U等）はリストビューに流さない
+            if is_command_key(vkey) {
+                // ただし、K, N, X はアクティブペイン（リストビュー）への操作として許容する計画だったが
+                // ユーザーの「リストビューの選択ファイルが対象になるのを修正」という要望に基づき、
+                // 明確にペインを意識しない操作以外はブロックするのが安全。
+                // K, N, X はフォルダ非依存（現在のパス依存）なので通す。
+                if vkey != constants::KEY_K && vkey != constants::KEY_N && vkey != constants::KEY_X
+                {
+                    return LRESULT(0);
+                }
+            }
+        }
+
         if let Some(res) = Self::handle_file_ops(state, window, vkey) {
             return res;
         }

@@ -407,6 +407,67 @@ impl WindowState {
         }
     }
 
+    pub fn refresh_tree_path(&mut self, path: &std::path::Path) {
+        if let Some(h_item) = self.find_tree_item_by_path(path) {
+            if let Some(tv) = &self.tree_view {
+                tv.delete_children(h_item);
+                // Clean up map
+                self.tree_item_map
+                    .retain(|_, p| !p.starts_with(path) || p == path);
+
+                // Repopulate
+                if let Ok(items) = self.file_system.list_directory(path) {
+                    let mut dirs: Vec<_> =
+                        items.into_iter().filter(|i| i.file_type.is_dir()).collect();
+                    dirs.sort_by(|a, b| a.name.cmp(&b.name));
+
+                    for dir in dirs {
+                        if dir.name == "." || dir.name == ".." {
+                            continue;
+                        }
+                        let icon_index =
+                            crate::presentation::icon_helper::get_file_icon_index(&dir.path);
+                        let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
+                        self.tree_item_map.insert(h_new, dir.path.clone());
+                        // Add dummy to child
+                        tv.insert_item("", Some(h_new), 0, -1);
+                    }
+                }
+                // Ensure expanded
+                tv.expand(h_item);
+            }
+        }
+    }
+
+    /// ツリービューで選択されているアイテムのパスを取得する
+    pub fn get_tree_selected_path(&self) -> Option<PathBuf> {
+        let tv = self.tree_view.as_ref()?;
+        let h_item = tv.get_selected_item();
+        if h_item == 0 {
+            return None;
+        }
+        self.tree_item_map.get(&h_item).cloned()
+    }
+
+    /// 現在フォーカスがあるコントロールを考慮してフォーカスを戻す
+    pub fn restore_focus(&self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+        unsafe {
+            let focus_hwnd = GetFocus();
+
+            // TreeViewにフォーカスがある、またはTreeView自体がフォーカスされていた場合は維持
+            if let Some(tv) = &self.tree_view {
+                if focus_hwnd == tv.get_handle() {
+                    let _ = SetFocus(Some(tv.get_handle()));
+                    return;
+                }
+            }
+
+            // それ以外はListViewに戻す
+            self.restore_active_pane_focus();
+        }
+    }
+
     /// 全コントロールに現在のテーマとフォントを適用する
     pub fn apply_theme_all(&mut self, _window: HWND) {
         self.h_font = self.theme.create_font().ok();

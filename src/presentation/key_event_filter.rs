@@ -56,6 +56,7 @@ impl KeyEventFilter {
             let list_hwnd = GetDlgItem(Some(self.main_hwnd), 1).unwrap_or(HWND(null_mut())); // ID_LISTVIEW
             let list_hwnd2 = GetDlgItem(Some(self.main_hwnd), 5).unwrap_or(HWND(null_mut())); // ID_LISTVIEW_2
             let address_bar_hwnd = GetDlgItem(Some(self.main_hwnd), 2).unwrap_or(HWND(null_mut())); // ID_ADDRESSBAR
+            let tree_hwnd = GetDlgItem(Some(self.main_hwnd), 6).unwrap_or(HWND(null_mut())); // ID_TREEVIEW
 
             // WindowState から is_searching を取得
             let state_ptr = GetWindowLongPtrW(self.main_hwnd, GWLP_USERDATA) as *mut WindowState;
@@ -98,6 +99,7 @@ impl KeyEventFilter {
             let is_ab_focus = message.hwnd == address_bar_hwnd
                 || focus_hwnd == address_bar_hwnd
                 || focus_parent == address_bar_hwnd;
+            let is_tree_focus = message.hwnd == tree_hwnd || focus_hwnd == tree_hwnd;
 
             // リストビューにフォーカスがある場合のキー処理
             if is_list_focus {
@@ -121,6 +123,30 @@ impl KeyEventFilter {
 
                 // メッセージを消費してデフォルト動作を抑制
                 return true;
+            }
+
+            // ツリービューにフォーカスがある場合のキー処理
+            if is_tree_focus {
+                // 矢印キーなどはデフォルト挙動（展開・選択）を優先
+                if self.is_tree_navigation_key(vkey) {
+                    return false;
+                }
+
+                let ctrl_pressed = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                let is_alpha = (0x41..=0x5A).contains(&vkey);
+
+                if self.should_handle_as_command(vkey, ctrl_pressed, is_alpha, is_searching) {
+                    SendMessageW(
+                        self.main_hwnd,
+                        WM_APP_KEY_EVENT,
+                        Some(message.wParam),
+                        Some(message.lParam),
+                    );
+                    // コマンドとして処理した場合は消費
+                    return true;
+                }
+                // それ以外はデフォルト挙動（文字入力によるジャンプ等）を許可
+                return false;
             }
 
             // アドレスバーで Enter キーの処理
@@ -153,6 +179,11 @@ impl KeyEventFilter {
             || vkey == VK_F5.0
             || vkey == VK_RETURN.0
             || vkey == VK_BACK.0
+    }
+
+    /// ツリービューの基本操作キー
+    fn is_tree_navigation_key(&self, vkey: u16) -> bool {
+        vkey == VK_UP.0 || vkey == VK_DOWN.0 || vkey == VK_LEFT.0 || vkey == VK_RIGHT.0
     }
 
     /// コマンドとして処理すべきキーかどうかを判定
