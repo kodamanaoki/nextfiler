@@ -7,7 +7,8 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Controls::{
     HTREEITEM, LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
-    NMTREEVIEWW, TVE_EXPAND, TVGN_CHILD, TVM_GETNEXTITEM, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
+    NMTREEVIEWW, TVE_EXPAND, TVGN_CHILD, TVM_GETNEXTITEM, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
+    TVN_SELCHANGEDW,
 };
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
@@ -421,6 +422,14 @@ impl MainWindowActions {
                                 }
                             }
                         }
+                    }
+                }
+            } else if code == TVN_ITEMEXPANDEDW {
+                // 描画崩れを防ぐために強制再描画を行う
+                if let Some(tv) = &state.tree_view {
+                    unsafe {
+                        use windows::Win32::Graphics::Gdi::InvalidateRect;
+                        let _ = InvalidateRect(Some(tv.get_handle()), None, true);
                     }
                 }
             }

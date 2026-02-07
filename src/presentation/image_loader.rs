@@ -48,7 +48,7 @@ impl ImageLoader {
                 return Err("CreateBitmap color failed".into());
             }
 
-            let mask_data = vec![0u8; ((width + 15) / 16 * 2 * height) as usize];
+            let mask_data = vec![0u8; (width.div_ceil(16) * 2 * height) as usize];
             let h_mask = CreateBitmap(
                 width as i32,
                 height as i32,
