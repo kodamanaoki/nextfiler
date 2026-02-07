@@ -27,6 +27,12 @@ use std::collections::HashMap;
 mod file_operation_handlers;
 mod search_controller;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusedPane {
+    ListView,
+    TreeView,
+}
+
 pub struct WindowState {
     pub panes: Vec<Pane>,
     pub active_pane_index: usize,
@@ -64,6 +70,7 @@ pub struct WindowState {
 
     pub h_font: Option<windows::Win32::Graphics::Gdi::HFONT>,
     pub ui_font: Option<windows::Win32::Graphics::Gdi::HFONT>,
+    pub last_focused_pane: FocusedPane,
 }
 
 impl Drop for WindowState {
@@ -149,6 +156,7 @@ impl WindowState {
             search_last_input: Instant::now(),
             search_last_match_index: None,
             processing_tasks_count: 0,
+            last_focused_pane: FocusedPane::ListView,
         }
     }
 
@@ -523,6 +531,22 @@ impl WindowState {
         // Toolbar (includes DriveBar)
         if let Some(tb) = &self.toolbar {
             tb.set_font(ui_font);
+        }
+    }
+
+    /// 現在のフォーカス位置を保存する
+    pub fn save_focus(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        unsafe {
+            let focus_hwnd = GetFocus();
+            if let Some(tv) = &self.tree_view {
+                if focus_hwnd == tv.get_handle() {
+                    self.last_focused_pane = FocusedPane::TreeView;
+                    return;
+                }
+            }
+            // デフォルトはListViewとする
+            self.last_focused_pane = FocusedPane::ListView;
         }
     }
 }

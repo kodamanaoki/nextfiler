@@ -576,8 +576,27 @@ impl WindowState {
         self.restore_focus();
     }
 
-    /// アクティブなペインのリストビューにフォーカスを戻す
+    /// 保存されたフォーカス状態に基づいてフォーカスを戻す
     pub fn restore_active_pane_focus(&self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        match self.last_focused_pane {
+            super::FocusedPane::TreeView => {
+                if let Some(tv) = &self.tree_view {
+                    unsafe {
+                        let _ = SetFocus(Some(tv.get_handle()));
+                    }
+                } else {
+                    // TreeViewがない場合はListViewに戻す
+                    self.restore_listview_focus();
+                }
+            }
+            super::FocusedPane::ListView => {
+                self.restore_listview_focus();
+            }
+        }
+    }
+
+    fn restore_listview_focus(&self) {
         if let Some(lv) = &self.panes[self.active_pane_index].list_view {
             use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
             unsafe {
