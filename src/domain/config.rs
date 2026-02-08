@@ -22,6 +22,7 @@ pub struct WindowConfig {
     pub height: i32,
     pub is_maximized: bool,
     pub is_dual_pane: bool,
+    pub show_tree_view: bool,
     pub splitter_pos: Option<f32>,
 }
 
@@ -34,6 +35,7 @@ impl Default for WindowConfig {
             height: 768,
             is_maximized: false,
             is_dual_pane: false,
+            show_tree_view: true,
             splitter_pos: None,
         }
     }
@@ -53,7 +55,7 @@ mod tests {
         assert_eq!(config.height, 768);
         assert!(!config.is_maximized);
         assert!(!config.is_dual_pane);
-        assert!(!config.is_dual_pane);
+        assert!(config.show_tree_view);
         assert_eq!(config.splitter_pos, None);
     }
 
