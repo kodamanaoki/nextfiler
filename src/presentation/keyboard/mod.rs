@@ -42,7 +42,12 @@ impl KeyboardHandler {
             state.update_ui_state();
         }
 
-        // 2. ナビゲーション・選択 (Return, Space, Home, Tab, Esc, L, \)
+        // 2. 表示モード (1, 2, 3) - ツリーフォーカス時も有効にするためここで処理
+        if let Some(res) = Self::handle_view_mode(state, window, vkey) {
+            return res;
+        }
+
+        // 3. ナビゲーション・選択 (Return, Space, Home, Tab, Esc, L, \)
         if is_tree_focus {
             // ツリービューフォーカス時は一部のナビゲーション（Space, Home）をブロック
             if vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_SPACE.0
@@ -55,7 +60,7 @@ impl KeyboardHandler {
             return res;
         }
 
-        // 3. ファイル操作 (K, N, E, I, B, X, P, U, T, D, Del, C, M, R, A)
+        // 4. ファイル操作 (K, N, E, I, B, X, P, U, T, D, Del, C, M, R, A)
         if is_tree_focus {
             if let Some(res) = Self::handle_tree_ops(state, window, vkey) {
                 return res;
@@ -81,9 +86,6 @@ impl KeyboardHandler {
         }
 
         // 4. 表示モード (1, 2, 3)
-        if let Some(res) = Self::handle_view_mode(state, window, vkey) {
-            return res;
-        }
 
         LRESULT(0)
     }

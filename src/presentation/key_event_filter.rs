@@ -58,12 +58,12 @@ impl KeyEventFilter {
             let address_bar_hwnd = GetDlgItem(Some(self.main_hwnd), 2).unwrap_or(HWND(null_mut())); // ID_ADDRESSBAR
             let tree_hwnd = GetDlgItem(Some(self.main_hwnd), 6).unwrap_or(HWND(null_mut())); // ID_TREEVIEW
 
-            // WindowState から is_searching を取得
+            // WindowState から is_searching, show_tree_view を取得
             let state_ptr = GetWindowLongPtrW(self.main_hwnd, GWLP_USERDATA) as *mut WindowState;
-            let is_searching = if !state_ptr.is_null() {
-                (*state_ptr).is_searching
+            let (is_searching, show_tree_view) = if !state_ptr.is_null() {
+                ((*state_ptr).is_searching, (*state_ptr).show_tree_view)
             } else {
-                false
+                (false, false)
             };
 
             // フォーカス状態を確認 (再取得は不要だがコンテキスト維持のため)
@@ -99,7 +99,8 @@ impl KeyEventFilter {
             let is_ab_focus = message.hwnd == address_bar_hwnd
                 || focus_hwnd == address_bar_hwnd
                 || focus_parent == address_bar_hwnd;
-            let is_tree_focus = message.hwnd == tree_hwnd || focus_hwnd == tree_hwnd;
+            let is_tree_focus =
+                (message.hwnd == tree_hwnd || focus_hwnd == tree_hwnd) && show_tree_view;
 
             // リストビューにフォーカスがある場合のキー処理
             if is_list_focus {

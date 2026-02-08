@@ -85,10 +85,6 @@ impl CommandHandler {
             let _ = state.refresh_active_pane(None);
         } else if id_val == menu::IDM_VIEW_TREE {
             state.show_tree_view = !state.show_tree_view;
-            log::info!(
-                "Tree view toggled. New show_tree_view={}",
-                state.show_tree_view
-            );
             use crate::presentation::windows::main_window_layout::MainWindowLayout;
             unsafe {
                 let mut rect = windows::Win32::Foundation::RECT::default();
@@ -102,6 +98,11 @@ impl CommandHandler {
             }
             if state.show_tree_view {
                 state.sync_tree_with_current_path();
+            } else {
+                // ツリー非表示時は、フォーカス履歴を強制的にListViewとする
+                state.last_focused_pane =
+                    crate::presentation::windows::window_state::FocusedPane::ListView;
+                state.restore_active_pane_focus();
             }
         } else if id_val == menu::IDM_DIR_NEW || id_val == toolbar::ID_BTN_MKDIR as usize {
             unsafe {

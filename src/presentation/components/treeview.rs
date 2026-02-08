@@ -91,6 +91,19 @@ impl TreeView {
         }
     }
 
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                self.handle,
+                if visible {
+                    windows::Win32::UI::WindowsAndMessaging::SW_SHOW
+                } else {
+                    windows::Win32::UI::WindowsAndMessaging::SW_HIDE
+                },
+            );
+        }
+    }
+
     pub fn insert_item(
         &self,
         text: &str,

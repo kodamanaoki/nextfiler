@@ -58,7 +58,10 @@ impl MainWindowLayout {
         };
 
         if let Some(tv) = &state.tree_view {
-            tv.resize(0, list_y, tree_width, list_height);
+            tv.set_visible(state.show_tree_view);
+            if state.show_tree_view {
+                tv.resize(0, list_y, tree_width, list_height);
+            }
         }
 
         // List View Content Area
