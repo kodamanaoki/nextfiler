@@ -5,14 +5,15 @@ use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COMMAND, WM_SIZE};
+use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW, WM_COMMAND, WM_SIZE};
 
 impl KeyboardHandler {
     pub fn handle_view_mode(state: &mut WindowState, window: HWND, vkey: u16) -> Option<LRESULT> {
         if vkey == KEY_1 {
             state.set_dual_mode(false, window);
-            let rect = RECT::default();
+            let mut rect = RECT::default();
             unsafe {
+                let _ = GetClientRect(window, &mut rect);
                 let _ = SendMessageW(
                     window,
                     WM_SIZE,
@@ -31,8 +32,9 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         } else if vkey == KEY_2 {
             state.set_dual_mode(true, window);
-            let rect = RECT::default();
+            let mut rect = RECT::default();
             unsafe {
+                let _ = GetClientRect(window, &mut rect);
                 let _ = SendMessageW(
                     window,
                     WM_SIZE,

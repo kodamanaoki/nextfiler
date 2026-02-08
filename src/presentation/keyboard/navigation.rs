@@ -132,17 +132,76 @@ impl KeyboardHandler {
             }
             return Some(LRESULT(0));
         } else if vkey == VK_TAB.0 {
-            let old_index = state.active_pane_index;
-            let count = state.panes.len();
-            if count > 1 {
-                let new_index = (old_index + 1) % count;
-                state.active_pane_index = new_index;
-                state.update_ui_state();
+            use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 
-                if let Some(lv) = &state.panes[new_index].list_view {
-                    let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+            // フォーカス位置の判定
+            let focus_hwnd = unsafe { GetFocus() };
+            let mut is_tree_focused = state
+                .tree_view
+                .as_ref()
+                .map(|tv| focus_hwnd == tv.get_handle())
+                .unwrap_or(false);
+
+            // リストビューにフォーカスがあるか確認
+            let mut current_pane_index = None;
+            for (i, pane) in state.panes.iter().enumerate() {
+                if let Some(lv) = &pane.list_view {
+                    if focus_hwnd == lv.get_handle() {
+                        current_pane_index = Some(i);
+                        break;
+                    }
                 }
             }
+
+            // 何もフォーカスされていない場合や、他のコントロール（アドレスバー等）の場合は
+            // TreeViewが表示されていればTreeViewから、そうでなければPane 0から開始するとみなす
+            if !is_tree_focused && current_pane_index.is_none() {
+                if state.show_tree_view && state.tree_view.is_some() {
+                    is_tree_focused = true;
+                } else {
+                    current_pane_index = Some(state.panes.len() - 1); // 次へ進むと 0 になるように
+                }
+            }
+
+            // 次のフォーカス先を決定
+            if is_tree_focused {
+                // Tree -> Pane 0 (if valid)
+                if !state.panes.is_empty() {
+                    state.active_pane_index = 0;
+                    state.update_ui_state();
+                    if let Some(lv) = &state.panes[0].list_view {
+                        let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                    }
+                }
+            } else if let Some(idx) = current_pane_index {
+                // Pane N -> Pane N+1 or Tree
+                let next_idx = idx + 1;
+                if next_idx < state.panes.len() {
+                    // Go to next pane
+                    state.active_pane_index = next_idx;
+                    state.update_ui_state();
+                    if let Some(lv) = &state.panes[next_idx].list_view {
+                        let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                    }
+                } else {
+                    // End of panes -> TreeView (if shown) or loop to Pane 0
+                    if state.show_tree_view && state.tree_view.is_some() {
+                        if let Some(tv) = &state.tree_view {
+                            let _ = unsafe { SetFocus(Some(tv.get_handle())) };
+                            // TreeViewに移動したことをStateに記録しても良いが、
+                            // active_pane_index はPaneのコンテキストなので変更しない、または維持する
+                        }
+                    } else {
+                        // Loop to Pane 0
+                        state.active_pane_index = 0;
+                        state.update_ui_state();
+                        if let Some(lv) = &state.panes[0].list_view {
+                            let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                        }
+                    }
+                }
+            }
+
             return Some(LRESULT(0));
         } else if vkey == VK_ESCAPE.0 {
             let text = w!("終了しますか？");
