@@ -239,7 +239,25 @@ impl MainWindow {
                     }
                     LRESULT(0)
                 }
+                windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
+                    log::info!("WM_CLOSE received.");
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                    LRESULT(0)
+                }
                 WM_DESTROY => Self::handle_wm_destroy(hwnd, state_ptr),
+                windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY => {
+                    log::info!("WM_NCDESTROY received.");
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    LRESULT(0)
+                }
+                windows::Win32::UI::WindowsAndMessaging::WM_QUERYENDSESSION => {
+                    log::info!("WM_QUERYENDSESSION received.");
+                    LRESULT(1) // TRUE to allow shutdown
+                }
+                windows::Win32::UI::WindowsAndMessaging::WM_ENDSESSION => {
+                    log::info!("WM_ENDSESSION received. Skipping config save (shutdown/logoff).");
+                    LRESULT(0)
+                }
                 WM_APP_KEY_EVENT => {
                     use crate::presentation::keyboard_handler::KeyboardHandler;
                     if !state_ptr.is_null() {
@@ -271,6 +289,7 @@ impl MainWindow {
     }
 
     unsafe fn handle_wm_destroy(window: HWND, state_ptr: *mut WindowState) -> LRESULT {
+        log::info!("handle_wm_destroy entered.");
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
 
@@ -301,7 +320,19 @@ impl MainWindow {
                         == windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32;
                 }
                 config.window.splitter_pos = Some(state.splitter_pos);
-                let _ = config_repo.save(&config);
+                let current_panes_count = state.panes.len();
+                let current_show_tree = state.show_tree_view;
+                log::info!(
+                    "Current state right before save: panes_count={}, show_tree_view={}",
+                    current_panes_count,
+                    current_show_tree
+                );
+
+                // Update config object locally for legacy compatibility or rely on save_config
+                // calling save_config() is cleaner as it encapsulates the logic
+                state.save_config(Some(window));
+            } else {
+                log::warn!("Config repository or window handle missing during destroy.");
             }
 
             // Cleanup theme
@@ -310,7 +341,10 @@ impl MainWindow {
             // Drop WindowState
             let _ = unsafe { Box::from_raw(state_ptr) };
             unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, 0) };
+        } else {
+            log::warn!("state_ptr is null in handle_wm_destroy.");
         }
+        log::info!("PostQuitMessage(0) being called.");
         unsafe { PostQuitMessage(0) };
         LRESULT(0)
     }

@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_BACK, VK_DELETE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, CBN_SELCHANGE, PostQuitMessage, SW_SHOW,
-    SendMessageW,
+    CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, CBN_SELCHANGE, SW_SHOW, SendMessageW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -33,7 +32,7 @@ impl CommandHandler {
         let id_val = id as usize;
         if id_val == menu::IDM_FILE_EXIT {
             unsafe {
-                PostQuitMessage(0);
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
             }
         } else if id_val == menu::IDM_FILE_OPEN {
             let active_idx = state.active_pane_index;
@@ -86,6 +85,10 @@ impl CommandHandler {
             let _ = state.refresh_active_pane(None);
         } else if id_val == menu::IDM_VIEW_TREE {
             state.show_tree_view = !state.show_tree_view;
+            log::info!(
+                "Tree view toggled. New show_tree_view={}",
+                state.show_tree_view
+            );
             use crate::presentation::windows::main_window_layout::MainWindowLayout;
             unsafe {
                 let mut rect = windows::Win32::Foundation::RECT::default();

@@ -123,6 +123,12 @@ impl WindowState {
             panes.push(pane2);
         }
 
+        log::info!(
+            "WindowState initialized with: is_dual_pane={}, show_tree_view={}",
+            config.window.is_dual_pane,
+            config.window.show_tree_view
+        );
+
         Self {
             panes,
             active_pane_index: 0,
@@ -134,7 +140,7 @@ impl WindowState {
             tree_splitter_pos: 0.25, // Default 25% for tree view
             is_dragging_tree_splitter: false,
             ignore_tree_selection_change: false,
-            show_tree_view: true,
+            show_tree_view: config.window.show_tree_view,
             tree_item_map: HashMap::new(),
 
             address_bar: None,
@@ -329,6 +335,11 @@ impl WindowState {
     }
 
     pub fn set_dual_mode(&mut self, enable: bool, window: HWND) {
+        log::info!(
+            "set_dual_mode called with enable={}. Current panes count={}",
+            enable,
+            self.panes.len()
+        );
         if enable {
             if self.panes.len() < 2 {
                 let current_path = self.panes[self.active_pane_index]
@@ -363,6 +374,9 @@ impl WindowState {
             self.panes.truncate(1);
             self.active_pane_index = 0;
         }
+
+        // Ensure UI update
+        let _ = self.refresh_all_panes();
     }
 
     pub fn find_tree_item_by_path(&self, path: &std::path::Path) -> Option<isize> {
@@ -547,6 +561,52 @@ impl WindowState {
             }
             // デフォルトはListViewとする
             self.last_focused_pane = FocusedPane::ListView;
+        }
+    }
+
+    pub fn save_config(&self, window_handle: Option<windows::Win32::Foundation::HWND>) {
+        if let Some(repo) = &self.config_repository {
+            let mut config = repo.load();
+            config.window.is_dual_pane = self.panes.len() > 1;
+            config.window.show_tree_view = self.show_tree_view;
+            config.window.splitter_pos = Some(self.splitter_pos);
+
+            if let Some(hwnd) = window_handle {
+                let mut placement = windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT {
+                    length: std::mem::size_of::<
+                        windows::Win32::UI::WindowsAndMessaging::WINDOWPLACEMENT,
+                    >() as u32,
+                    ..Default::default()
+                };
+                if unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowPlacement(
+                        hwnd,
+                        &mut placement,
+                    )
+                }
+                .is_ok()
+                {
+                    config.window.x = placement.rcNormalPosition.left;
+                    config.window.y = placement.rcNormalPosition.top;
+                    config.window.width =
+                        placement.rcNormalPosition.right - placement.rcNormalPosition.left;
+                    config.window.height =
+                        placement.rcNormalPosition.bottom - placement.rcNormalPosition.top;
+                    config.window.is_maximized = placement.showCmd
+                        == windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32;
+                }
+            }
+
+            log::info!(
+                "Saving config. dual_pane={}, show_tree={}",
+                config.window.is_dual_pane,
+                config.window.show_tree_view
+            );
+            if let Err(e) = repo.save(&config) {
+                log::error!("Failed to save config: {:?}", e);
+            } else {
+                log::info!("Config saved successfully.");
+            }
         }
     }
 }

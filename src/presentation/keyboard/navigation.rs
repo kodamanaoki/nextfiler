@@ -7,7 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, SetFocus, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetParent, IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW, PostQuitMessage,
+    GetParent, IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
 };
 use windows::core::w;
 
@@ -210,7 +210,7 @@ impl KeyboardHandler {
                 unsafe { MessageBoxW(Some(window), text, title, MB_YESNO | MB_ICONQUESTION) };
             if result == IDYES {
                 unsafe {
-                    PostQuitMessage(0);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
                 }
             }
             return Some(LRESULT(0));

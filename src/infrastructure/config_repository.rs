@@ -15,19 +15,47 @@ impl ConfigRepository {
     }
 
     pub fn load(&self) -> AppConfig {
+        let abs_path = fs::canonicalize(&self.file_path).unwrap_or(self.file_path.clone());
+        log::info!(
+            "Loading config from: {:?}. (Current dir: {:?})",
+            abs_path,
+            std::env::current_dir().ok()
+        );
         if self.file_path.exists() {
-            if let Ok(content) = fs::read_to_string(&self.file_path) {
-                if let Ok(config) = toml::from_str(&content) {
-                    return config;
-                }
+            match fs::read_to_string(&self.file_path) {
+                Ok(content) => match toml::from_str::<AppConfig>(&content) {
+                    Ok(config) => {
+                        log::info!(
+                            "Config loaded successfully: is_dual_pane={}, show_tree_view={}",
+                            config.window.is_dual_pane,
+                            config.window.show_tree_view
+                        );
+                        return config;
+                    }
+                    Err(e) => log::error!("Failed to parse config TOML at {:?}: {:?}", abs_path, e),
+                },
+                Err(e) => log::error!("Failed to read config file at {:?}: {:?}", abs_path, e),
             }
+        } else {
+            log::info!(
+                "Config file does not exist at {:?}, using defaults.",
+                abs_path
+            );
         }
         AppConfig::default()
     }
 
     pub fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+        let abs_path = fs::canonicalize(&self.file_path).unwrap_or(self.file_path.clone());
+        log::info!(
+            "Saving config to: {:?}. values: is_dual_pane={}, show_tree_view={}",
+            abs_path,
+            config.window.is_dual_pane,
+            config.window.show_tree_view
+        );
         let content = toml::to_string(config)?;
         fs::write(&self.file_path, content)?;
+        log::info!("Config saved successfully to: {:?}", abs_path);
         Ok(())
     }
 }

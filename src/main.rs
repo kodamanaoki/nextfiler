@@ -23,7 +23,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         env_logger::Env::default().default_filter_or("info,i18n_embed=warn"),
     )
     .init();
-    let config_repo = ConfigRepository::new("config.toml");
+    let exe_path = std::env::current_exe().unwrap_or_default();
+    let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
+    let config_path = exe_dir.join("config.toml");
+    let config_repo = ConfigRepository::new(config_path.to_str().unwrap_or("config.toml"));
     let config = config_repo.load();
 
     infrastructure::i18n::init(config.language.clone());
@@ -48,6 +51,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         providers,
     )?;
     window.run()?;
+    log::info!("Application exited main loop gracefully.");
 
     Ok(())
 }
