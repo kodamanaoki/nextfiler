@@ -300,7 +300,7 @@ impl MainWindow {
                     config.window.is_maximized = placement.showCmd
                         == windows::Win32::UI::WindowsAndMessaging::SW_SHOWMAXIMIZED.0 as u32;
                 }
-                config.window.splitter_pos = state.splitter_pos;
+                config.window.splitter_pos = Some(state.splitter_pos);
                 let _ = config_repo.save(&config);
             }
 

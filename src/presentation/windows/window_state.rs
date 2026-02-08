@@ -126,7 +126,7 @@ impl WindowState {
         Self {
             panes,
             active_pane_index: 0,
-            splitter_pos: config.window.splitter_pos,
+            splitter_pos: config.window.splitter_pos.unwrap_or(0.5),
             is_dragging_splitter: false,
             language: config.language.clone(),
 

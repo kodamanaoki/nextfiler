@@ -49,13 +49,13 @@ mod tests {
 
         let mut new_config = default_config.clone();
         new_config.window.width = 1280;
-        new_config.window.splitter_pos = 0.7;
+        new_config.window.splitter_pos = Some(0.7);
 
         repo.save(&new_config).unwrap();
 
         let loaded_config = repo.load();
         assert_eq!(loaded_config.window.width, 1280);
-        assert_eq!(loaded_config.window.splitter_pos, 0.7);
+        assert_eq!(loaded_config.window.splitter_pos, Some(0.7));
 
         // Cleanup is handled automatically by NamedTempFile
     }
