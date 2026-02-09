@@ -71,6 +71,9 @@ pub struct WindowState {
     pub h_font: Option<windows::Win32::Graphics::Gdi::HFONT>,
     pub ui_font: Option<windows::Win32::Graphics::Gdi::HFONT>,
     pub last_focused_pane: FocusedPane,
+
+    // Pending selection for tree view after file operations (e.g. rename)
+    pub pending_tree_selection_path: Option<PathBuf>,
 }
 
 impl Drop for WindowState {
@@ -163,6 +166,7 @@ impl WindowState {
             search_last_match_index: None,
             processing_tasks_count: 0,
             last_focused_pane: FocusedPane::ListView,
+            pending_tree_selection_path: None,
         }
     }
 

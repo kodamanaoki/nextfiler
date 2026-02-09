@@ -162,6 +162,12 @@ impl WindowState {
         {
             if new_name != current_name {
                 if self.file_service.is_some() {
+                    let new_path = path
+                        .parent()
+                        .unwrap_or(path.parent().unwrap())
+                        .join(&new_name);
+                    self.pending_tree_selection_path = Some(new_path);
+
                     self.processing_tasks_count += 1;
                     self.update_status_bar();
                     if let Some(fs) = &self.file_service {
@@ -547,26 +553,40 @@ impl WindowState {
         self.ignore_tree_selection_change = false;
 
         // Sync Logic
-        let current_pane_path = if let Some(pane) = self.panes.get(self.active_pane_index) {
-            pane.get_current_path().to_path_buf()
-        } else {
-            PathBuf::new()
-        };
+        // Check if there is a pending tree selection (e.g. from rename)
+        if let Some(pending_path) = self.pending_tree_selection_path.take() {
+            // Expand parent first to ensure node exists
+            if let Some(parent) = pending_path.parent() {
+                self.refresh_tree_path(parent);
+            }
 
-        if self.find_tree_item_by_path(&current_pane_path).is_some() {
-            // Path exists (Copy/Properties), restore selection
-            self.sync_tree_with_current_path();
+            if let Some(h_item) = self.find_tree_item_by_path(&pending_path) {
+                if let Some(tv) = &self.tree_view {
+                    tv.select_item(h_item);
+                }
+            }
         } else {
-            // Path gone (Delete), sync pane to whatever Tree selected (Parent)
-            if let Some(tree_path) = self.get_tree_selected_path() {
-                if let Some(pane) = self.panes.get_mut(self.active_pane_index) {
-                    use crate::domain::virtual_path::VirtualPath;
-                    if pane
-                        .navigator
-                        .set_path(VirtualPath::from_physical(tree_path))
-                        .is_ok()
-                    {
-                        let _ = self.refresh_active_pane(None);
+            let current_pane_path = if let Some(pane) = self.panes.get(self.active_pane_index) {
+                pane.get_current_path().to_path_buf()
+            } else {
+                PathBuf::new()
+            };
+
+            if self.find_tree_item_by_path(&current_pane_path).is_some() {
+                // Path exists (Copy/Properties), restore selection
+                self.sync_tree_with_current_path();
+            } else {
+                // Path gone (Delete), sync pane to whatever Tree selected (Parent)
+                if let Some(tree_path) = self.get_tree_selected_path() {
+                    if let Some(pane) = self.panes.get_mut(self.active_pane_index) {
+                        use crate::domain::virtual_path::VirtualPath;
+                        if pane
+                            .navigator
+                            .set_path(VirtualPath::from_physical(tree_path))
+                            .is_ok()
+                        {
+                            let _ = self.refresh_active_pane(None);
+                        }
                     }
                 }
             }
@@ -584,6 +604,8 @@ impl WindowState {
                 if let Some(tv) = &self.tree_view {
                     unsafe {
                         let _ = SetFocus(Some(tv.get_handle()));
+                        // Ensure we invalidate to redraw correctly if needed
+                        // windows::Win32::Graphics::Gdi::InvalidateRect(tv.get_handle(), None, true);
                     }
                 } else {
                     // TreeViewがない場合はListViewに戻す
