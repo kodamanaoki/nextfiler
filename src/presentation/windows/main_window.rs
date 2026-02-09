@@ -253,7 +253,7 @@ impl MainWindow {
                 }
                 windows::Win32::UI::WindowsAndMessaging::WM_ENDSESSION => LRESULT(0),
                 WM_APP_KEY_EVENT => {
-                    use crate::presentation::keyboard_handler::KeyboardHandler;
+                    use crate::presentation::keyboard::KeyboardHandler;
                     if !state_ptr.is_null() {
                         let state = &mut *state_ptr;
                         KeyboardHandler::handle_app_key_event(state, hwnd, wparam, lparam)

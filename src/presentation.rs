@@ -5,6 +5,5 @@ pub mod icon_helper;
 pub mod image_loader;
 pub mod key_event_filter;
 pub mod keyboard;
-pub mod keyboard_handler;
 pub mod theme;
 pub mod windows;

@@ -2,7 +2,7 @@
 // メッセージループ内でキーイベントをフィルタリングし、
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
-use crate::presentation::keyboard_handler::{
+use crate::presentation::keyboard::constants::{
     KEY_1, KEY_2, KEY_3, KEY_A, KEY_B, KEY_BACKSLASH, KEY_C, KEY_D, KEY_E, KEY_I, KEY_K, KEY_L,
     KEY_M, KEY_N, KEY_P, KEY_R, KEY_T, KEY_U, KEY_X,
 };

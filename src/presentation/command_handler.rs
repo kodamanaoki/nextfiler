@@ -1,6 +1,6 @@
 use crate::presentation::components::menu;
 use crate::presentation::components::toolbar;
-use crate::presentation::keyboard_handler::{KEY_C, KEY_K, KEY_M};
+use crate::presentation::keyboard::constants::{KEY_C, KEY_K, KEY_M};
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
 use std::path::PathBuf;

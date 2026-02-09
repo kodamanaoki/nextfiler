@@ -1,6 +1,6 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
-use crate::presentation::keyboard_handler::KEY_R;
+use crate::presentation::keyboard::constants::KEY_R;
 use crate::presentation::windows::main_window_initializer::{ID_LISTVIEW, ID_LISTVIEW_2};
 use crate::presentation::windows::window_state::WindowState;
 use std::path::PathBuf;
