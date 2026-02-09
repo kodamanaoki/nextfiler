@@ -126,12 +126,6 @@ impl WindowState {
             panes.push(pane2);
         }
 
-        log::info!(
-            "WindowState initialized with: is_dual_pane={}, show_tree_view={}",
-            config.window.is_dual_pane,
-            config.window.show_tree_view
-        );
-
         Self {
             panes,
             active_pane_index: 0,
@@ -339,11 +333,6 @@ impl WindowState {
     }
 
     pub fn set_dual_mode(&mut self, enable: bool, window: HWND) {
-        log::info!(
-            "set_dual_mode called with enable={}. Current panes count={}",
-            enable,
-            self.panes.len()
-        );
         if enable {
             if self.panes.len() < 2 {
                 let current_path = self.panes[self.active_pane_index]
@@ -601,15 +590,8 @@ impl WindowState {
                 }
             }
 
-            log::info!(
-                "Saving config. dual_pane={}, show_tree={}",
-                config.window.is_dual_pane,
-                config.window.show_tree_view
-            );
             if let Err(e) = repo.save(&config) {
                 log::error!("Failed to save config: {:?}", e);
-            } else {
-                log::info!("Config saved successfully.");
             }
         }
     }

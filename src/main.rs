@@ -51,7 +51,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         providers,
     )?;
     window.run()?;
-    log::info!("Application exited main loop gracefully.");
 
     Ok(())
 }

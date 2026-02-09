@@ -334,7 +334,6 @@ impl FileSystem for LocalFileSystem {
             }
 
             let dst_str = dest.to_string_lossy();
-            log::info!("copy_items: dest = {}", dst_str); // Debug log
             let dst_wide: Vec<u16> = dst_str.encode_utf16().chain(std::iter::once(0)).collect();
 
             let dst_item_res = SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None);
