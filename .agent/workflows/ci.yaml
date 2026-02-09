@@ -1,0 +1,16 @@
+name: Rust CI Check
+description: コミット前に必ず実行する品質チェック（Format, Check, Clippy, Test）
+steps:
+  - name: Format Check
+    command: cargo fmt -- --check --color never 2>&1
+    on_failure:
+      message: "フォーマットエラーがあります。自動修正を試みますか？"
+
+  - name: Type Check
+    command: cargo check --verbose --color never 2>&1
+
+  - name: Lint (Clippy)
+    command: cargo clippy --color never -- -D warnings 2>&1
+
+  - name: Unit Test
+    command: cargo test --verbose --color never 2>&1

@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER,
     WS_CHILD, WS_VISIBLE,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 pub struct ListView {
     handle: HWND,
@@ -453,7 +453,17 @@ impl ListView {
             );
 
             // テーマ（ダークモード等）の適用
-            theme.apply_theme_to_listview(self.handle);
+            let mode = theme.get_current_mode();
+            let sub_class = match mode {
+                crate::presentation::theme::ThemeMode::Dark => w!("DarkMode_Explorer"),
+                _ => w!("Explorer"),
+            };
+
+            let _ = windows::Win32::UI::Controls::SetWindowTheme(
+                self.handle,
+                sub_class,
+                PCWSTR::null(),
+            );
         }
     }
 }

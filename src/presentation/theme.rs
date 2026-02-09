@@ -117,19 +117,6 @@ impl Theme {
         }
     }
 
-    /// 外観モードを適用する (Explorer style)
-    pub fn apply_theme_to_listview(&self, hwnd: HWND) {
-        let mode = self.get_current_mode();
-        let sub_factory = match mode {
-            ThemeMode::Dark => w!("DarkMode_Explorer"),
-            _ => w!("Explorer"),
-        };
-
-        unsafe {
-            let _ = windows::Win32::UI::Controls::SetWindowTheme(hwnd, sub_factory, PCWSTR::null());
-        }
-    }
-
     pub fn apply_dark_mode_to_window(&self, hwnd: HWND) {
         let mode = self.get_current_mode();
         if mode == ThemeMode::Dark {

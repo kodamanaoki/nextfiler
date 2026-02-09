@@ -243,7 +243,17 @@ impl TreeView {
             );
 
             // テーマ（ダークモード等）の適用
-            theme.apply_theme_to_listview(self.handle);
+            let mode = theme.get_current_mode();
+            let sub_class = match mode {
+                crate::presentation::theme::ThemeMode::Dark => w!("DarkMode_Explorer"),
+                _ => w!("Explorer"),
+            };
+
+            let _ = windows::Win32::UI::Controls::SetWindowTheme(
+                self.handle,
+                sub_class,
+                windows::core::PCWSTR::null(),
+            );
         }
     }
 }
