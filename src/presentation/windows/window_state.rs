@@ -3,8 +3,16 @@
 //! このモジュールはメインウィンドウの状態管理を担当します。
 
 mod file_operation_handlers;
+mod file_ops_crud;
+mod file_ops_execute;
+mod file_ops_properties;
+mod file_ops_transfer;
+mod initialization;
+mod layout_config;
 mod search_controller;
 mod state;
+mod tree_view_management;
+mod ui_management;
 
 pub use state::FocusedPane;
 pub use state::WindowState;

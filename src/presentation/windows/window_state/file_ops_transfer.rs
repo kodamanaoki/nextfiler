@@ -1,0 +1,169 @@
+use super::WindowState;
+use std::path::PathBuf;
+use windows::Win32::Foundation::HWND;
+
+impl WindowState {
+    pub fn handle_copy_move_path(&mut self, path: PathBuf, is_move: bool, window: HWND) {
+        self.handle_batch_copy_move_generic(vec![path], is_move, window);
+    }
+
+    pub fn handle_batch_copy_move(&mut self, active_idx: usize, is_move: bool, window: HWND) {
+        let paths = self.panes[active_idx].get_selected_paths();
+        self.handle_batch_copy_move_generic(paths, is_move, window);
+    }
+
+    pub fn handle_batch_copy_move_generic(
+        &mut self,
+        paths: Vec<PathBuf>,
+        is_move: bool,
+        window: HWND,
+    ) {
+        if !paths.is_empty() {
+            let active_idx = self.active_pane_index;
+            let pane_count = self.panes.len();
+            if pane_count > 1 {
+                // Dual Pane: Direct Copy/Move
+                let dest_idx = (active_idx + 1) % pane_count;
+                let dest_path_buf = self.panes[dest_idx].get_current_path().to_path_buf();
+
+                self.handle_copy_move_paths(paths, dest_path_buf, is_move);
+            } else {
+                // Single Pane: Dialog
+                let title = if !is_move {
+                    crate::fl!("op-copy-title")
+                } else {
+                    crate::fl!("op-move-title")
+                };
+                let current_path_str = self.panes[active_idx]
+                    .get_current_path()
+                    .to_string_lossy()
+                    .to_string();
+
+                let dialog =
+                    crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+                        window,
+                        self.history_manager.clone(),
+                    );
+                if let Some(dest_str) =
+                    dialog.show(&title, &current_path_str, self.ui_font.unwrap_or_default())
+                {
+                    // Add to history
+                    self.history_manager.add_history(dest_str.clone());
+                    if let Some(ab) = &self.address_bar {
+                        ab.add_history(&dest_str);
+                    }
+
+                    let dest_path = PathBuf::from(dest_str);
+                    self.handle_copy_move_paths(paths, dest_path, is_move);
+                }
+            }
+            self.restore_focus();
+        }
+    }
+
+    pub fn handle_copy_move_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        dest_path: PathBuf,
+        is_move: bool,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+
+        if self.file_service.is_some() {
+            self.processing_tasks_count += 1;
+            self.update_status_bar();
+            if let Some(fs) = &self.file_service {
+                if !is_move {
+                    fs.request_copy_items(paths, dest_path);
+                } else {
+                    fs.request_move_items(paths, dest_path);
+                }
+            }
+        }
+    }
+
+    pub fn handle_compress(&mut self, active_idx: usize, window: HWND) {
+        let paths = self.panes[active_idx].get_selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+
+        // Determine default zip name
+        let default_name = if paths.len() == 1 {
+            let stem = paths[0].file_stem().unwrap_or_default().to_string_lossy();
+            format!("{}.zip", stem)
+        } else {
+            // Use the name of the parent folder or just "Archive.zip"
+            // For now, let's use the first item's name + .zip or "Archive.zip"
+            if let Some(first) = paths.first() {
+                let stem = first.file_stem().unwrap_or_default().to_string_lossy();
+                format!("{}.zip", stem)
+            } else {
+                "Archive.zip".to_string()
+            }
+        };
+
+        let current_path = self.panes[active_idx].get_current_path();
+        let default_dest = current_path.join(&default_name);
+
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            window,
+            self.history_manager.clone(),
+        );
+        // title: "Compress" (TODO: i18n)
+        let title = "Compress";
+
+        if let Some(dest_str) = dialog.show(
+            title,
+            &default_dest.to_string_lossy(),
+            self.ui_font.unwrap_or_default(),
+        ) {
+            let dest_path = PathBuf::from(dest_str);
+            if self.file_service.is_some() {
+                self.processing_tasks_count += 1;
+                self.update_status_bar();
+                if let Some(fs) = &self.file_service {
+                    fs.request_compress_items(paths, dest_path);
+                }
+            }
+        }
+        self.restore_active_pane_focus();
+    }
+
+    pub fn handle_extract(&mut self, active_idx: usize, window: HWND) {
+        let paths = self.panes[active_idx].get_selected_paths();
+        if let Some(src_path) = paths.first() {
+            let current_path = self.panes[active_idx].get_current_path();
+
+            // Suggest extracting to a folder with the same name as the zip
+            let stem = src_path.file_stem().unwrap_or_default().to_string_lossy();
+            let default_dest = current_path.join(&stem);
+
+            let dialog =
+                crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+                    window,
+                    self.history_manager.clone(),
+                );
+            let title = "Extract"; // TODO: i18n
+
+            if let Some(dest_str) = dialog.show(
+                title,
+                &default_dest.to_string_lossy(),
+                self.ui_font.unwrap_or_default(),
+            ) {
+                let dest_path = PathBuf::from(dest_str);
+
+                if self.file_service.is_some() {
+                    self.processing_tasks_count += 1;
+                    self.update_status_bar();
+                    if let Some(fs) = &self.file_service {
+                        fs.request_extract_items(src_path.clone(), dest_path);
+                    }
+                }
+            }
+        }
+        self.restore_active_pane_focus();
+    }
+}
