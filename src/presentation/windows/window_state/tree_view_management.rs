@@ -12,16 +12,14 @@ impl WindowState {
     }
 
     pub fn sync_tree_with_current_path(&mut self) {
-        if !self.show_tree_view {
-            return;
-        }
-
         let current_path = self.panes[self.active_pane_index]
             .navigator
             .get_current_path()
             .to_path_buf();
 
-        if let Some(tv) = &self.tree_view {
+        if self.tree_view.is_some() {
+            self.ignore_tree_selection_change = true;
+
             // ルートから順に展開していく
             let mut components = Vec::new();
             let mut p = current_path.as_path();
@@ -33,18 +31,107 @@ impl WindowState {
             components.reverse();
 
             for path in components {
-                if let Some(h_item) = self.find_tree_item_by_path(path) {
-                    // TreeView の expand はダミーを消して中身を埋める処理が必要
-                    // MainWindowActions::handle_wm_notify で TVN_ITEMEXPANDINGW は処理しているが
-                    // プログラムからの展開（TVM_EXPAND）では TVN_ITEMEXPANDING は送られないことがある（TVE_EXPANDフラグに依存）
-                    // 確実に展開させるため、TVM_EXPAND を送る
+                let h_item = if let Some(h) = self.find_tree_item_by_path(path) {
+                    h
+                } else {
+                    // 親ノードを展開して子を追加
+                    if let Some(parent) = path.parent() {
+                        if let Some(h_parent) = self.find_tree_item_by_path(parent) {
+                            self.populate_tree_children(h_parent, parent);
+                        }
+                    }
+                    // リトライ
+                    match self.find_tree_item_by_path(path) {
+                        Some(h) => h,
+                        None => continue,
+                    }
+                };
+                if let Some(tv) = &self.tree_view {
                     tv.expand(h_item);
                 }
             }
 
             // 最後に選択
             if let Some(h_item) = self.find_tree_item_by_path(&current_path) {
-                tv.select_item(h_item);
+                if let Some(tv) = &self.tree_view {
+                    tv.select_item(h_item);
+                }
+            }
+
+            self.ignore_tree_selection_change = false;
+        }
+    }
+
+    /// 指定されたツリー項目の子要素を読み込んで挿入する
+    pub fn populate_tree_children(&mut self, h_item: isize, path: &Path) {
+        if let Some(tv) = &self.tree_view {
+            let tv_hwnd = tv.get_handle();
+            unsafe {
+                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                use windows::Win32::UI::Controls::{
+                    HTREEITEM, TVGN_CHILD, TVIF_TEXT, TVITEMW, TVM_DELETEITEM, TVM_GETITEMW,
+                    TVM_GETNEXTITEM,
+                };
+                use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+                let h_child = SendMessageW(
+                    tv_hwnd,
+                    TVM_GETNEXTITEM,
+                    Some(WPARAM(TVGN_CHILD as usize)),
+                    Some(LPARAM(h_item)),
+                );
+
+                if h_child.0 != 0 {
+                    // ダミー子アイテムかチェック
+                    let mut buffer = [0u16; 256];
+                    let mut item = TVITEMW {
+                        mask: TVIF_TEXT,
+                        hItem: HTREEITEM(h_child.0),
+                        pszText: windows::core::PWSTR(buffer.as_mut_ptr()),
+                        cchTextMax: 256,
+                        ..Default::default()
+                    };
+
+                    SendMessageW(
+                        tv_hwnd,
+                        TVM_GETITEMW,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(&mut item as *mut _ as isize)),
+                    );
+
+                    let text = String::from_utf16_lossy(&buffer);
+                    let trimmed = text.trim_matches(char::from(0));
+
+                    if trimmed.is_empty() {
+                        // ダミーなので削除して中身を埋める
+                        SendMessageW(
+                            tv_hwnd,
+                            TVM_DELETEITEM,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(h_child.0)),
+                        );
+
+                        if let Ok(items) = self.file_system.list_directory(path) {
+                            let mut dirs: Vec<_> =
+                                items.into_iter().filter(|i| i.file_type.is_dir()).collect();
+                            dirs.sort_by(|a, b| a.name.cmp(&b.name));
+
+                            for dir in dirs {
+                                if dir.name == "." || dir.name == ".." {
+                                    continue;
+                                }
+                                let icon_index =
+                                    crate::presentation::icon_helper::get_file_icon_index(
+                                        &dir.path,
+                                    );
+                                let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
+                                self.tree_item_map.insert(h_new, dir.path.clone());
+                                // 子アイテムにダミーを追加
+                                tv.insert_item("", Some(h_new), 0, -1);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
