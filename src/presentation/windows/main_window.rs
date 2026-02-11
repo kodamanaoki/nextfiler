@@ -317,8 +317,6 @@ impl MainWindow {
                 // Update config object locally for legacy compatibility or rely on save_config
                 // calling save_config() is cleaner as it encapsulates the logic
                 state.save_config(Some(window));
-            } else {
-                log::warn!("Config repository or window handle missing during destroy.");
             }
 
             // Cleanup theme
@@ -327,8 +325,6 @@ impl MainWindow {
             // Drop WindowState
             let _ = unsafe { Box::from_raw(state_ptr) };
             unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, 0) };
-        } else {
-            log::warn!("state_ptr is null in handle_wm_destroy.");
         }
         unsafe { PostQuitMessage(0) };
         LRESULT(0)

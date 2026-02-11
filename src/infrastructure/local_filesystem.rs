@@ -200,7 +200,14 @@ impl FileSystem for LocalFileSystem {
 
             let folder_name = w!("New Folder");
             file_op.NewItem(&psi, FILE_ATTRIBUTE_DIRECTORY.0, folder_name, None, None)?;
-            file_op.PerformOperations()?;
+            let op_res = file_op.PerformOperations();
+            if let Err(e) = op_res {
+                let code = e.code().0 as u32;
+                if code == 0x80270000 || code == 0x800704C7 {
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
         }
         Ok(())
     }
@@ -244,7 +251,14 @@ impl FileSystem for LocalFileSystem {
                 SHCreateItemFromParsingName(PCWSTR(path_wide.as_ptr()), None)?;
 
             file_op.RenameItem(&shell_item, PCWSTR(new_name_wide.as_ptr()), None)?;
-            file_op.PerformOperations()?;
+            let op_res = file_op.PerformOperations();
+            if let Err(e) = op_res {
+                let code = e.code().0 as u32;
+                if code == 0x80270000 || code == 0x800704C7 {
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
         }
         Ok(())
     }
@@ -283,7 +297,14 @@ impl FileSystem for LocalFileSystem {
             }
         }
         unsafe {
-            file_op.PerformOperations()?;
+            let op_res = file_op.PerformOperations();
+            if let Err(e) = op_res {
+                let code = e.code().0 as u32;
+                if code == 0x80270000 || code == 0x800704C7 {
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
         }
         Ok(())
     }
@@ -308,7 +329,6 @@ impl FileSystem for LocalFileSystem {
 
             // Ensure destination directory exists
             if !dest.exists() {
-                log::info!("copy_items: Creating destination directory: {:?}", dest);
                 if let Err(e) = std::fs::create_dir_all(dest) {
                     log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
                     return Err(Box::new(e));
@@ -339,6 +359,10 @@ impl FileSystem for LocalFileSystem {
             // PerformOperations
             let op_result = file_op.PerformOperations();
             if let Err(e) = op_result {
+                let code = e.code().0 as u32;
+                if code == 0x80270000 || code == 0x800704C7 {
+                    return Ok(());
+                }
                 // Avoid using e.message() or ? which might trigger the panic
                 return Err(format!("File operation failed with HRESULT: {:?}", e.code()).into());
             }
@@ -366,7 +390,6 @@ impl FileSystem for LocalFileSystem {
 
             // Ensure destination directory exists
             if !dest.exists() {
-                log::info!("move_items: Creating destination directory: {:?}", dest);
                 if let Err(e) = std::fs::create_dir_all(dest) {
                     log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
                     return Err(Box::new(e));
@@ -390,7 +413,14 @@ impl FileSystem for LocalFileSystem {
                     let _ = file_op.MoveItem(&src_item, &dst_item, None, None);
                 }
             }
-            file_op.PerformOperations()?;
+            let op_res = file_op.PerformOperations();
+            if let Err(e) = op_res {
+                let code = e.code().0 as u32;
+                if code == 0x80270000 || code == 0x800704C7 {
+                    return Ok(());
+                }
+                return Err(e.into());
+            }
         }
         Ok(())
     }
@@ -437,7 +467,14 @@ impl FileSystem for LocalFileSystem {
                     PCWSTR(new_name_wide.as_ptr()),
                     None,
                 );
-                file_op.PerformOperations()?;
+                let op_res = file_op.PerformOperations();
+                if let Err(e) = op_res {
+                    let code = e.code().0 as u32;
+                    if code == 0x80270000 || code == 0x800704C7 {
+                        return Ok(());
+                    }
+                    return Err(e.into());
+                }
             } else {
                 return Err("Source has no parent".into());
             }
