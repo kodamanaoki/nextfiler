@@ -50,9 +50,9 @@ impl WindowState {
             window,
             self.history_manager.clone(),
         );
-        let title = "Run"; // TODO: i18n
+        let title = crate::fl!("op-run-title");
         // Use empty string as default
-        if let Some(command) = dialog.show(title, "", self.ui_font.unwrap_or_default()) {
+        if let Some(command) = dialog.show(&title, "", self.ui_font.unwrap_or_default()) {
             if !command.is_empty() {
                 use windows::Win32::UI::Shell::ShellExecuteW;
                 use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;

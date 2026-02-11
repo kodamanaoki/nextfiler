@@ -47,3 +47,7 @@ toolbar-move = 移動
 toolbar-delete = 削除
 toolbar-rename = 名前変更
 toolbar-mkdir = 新規フォルダ
+
+op-run-title = 実行
+op-compress-title = 圧縮
+op-extract-title = 展開

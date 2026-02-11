@@ -112,11 +112,10 @@ impl WindowState {
             window,
             self.history_manager.clone(),
         );
-        // title: "Compress" (TODO: i18n)
-        let title = "Compress";
+        let title = crate::fl!("op-compress-title");
 
         if let Some(dest_str) = dialog.show(
-            title,
+            &title,
             &default_dest.to_string_lossy(),
             self.ui_font.unwrap_or_default(),
         ) {
@@ -146,10 +145,10 @@ impl WindowState {
                     window,
                     self.history_manager.clone(),
                 );
-            let title = "Extract"; // TODO: i18n
+            let title = crate::fl!("op-extract-title");
 
             if let Some(dest_str) = dialog.show(
-                title,
+                &title,
                 &default_dest.to_string_lossy(),
                 self.ui_font.unwrap_or_default(),
             ) {
