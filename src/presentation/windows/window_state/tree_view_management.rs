@@ -83,12 +83,13 @@ impl WindowState {
 
                 if h_child.0 != 0 {
                     // ダミー子アイテムかチェック
-                    let mut buffer = [0u16; 256];
+                    use crate::presentation::constants::layout::MAX_PATH_BUFFER_SIZE;
+                    let mut buffer = [0u16; MAX_PATH_BUFFER_SIZE];
                     let mut item = TVITEMW {
                         mask: TVIF_TEXT,
                         hItem: HTREEITEM(h_child.0),
                         pszText: windows::core::PWSTR(buffer.as_mut_ptr()),
-                        cchTextMax: 256,
+                        cchTextMax: MAX_PATH_BUFFER_SIZE as i32,
                         ..Default::default()
                     };
 

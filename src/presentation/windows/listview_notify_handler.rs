@@ -1,7 +1,7 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
+use crate::presentation::constants::id;
 use crate::presentation::keyboard::constants::KEY_R;
-use crate::presentation::windows::main_window_initializer::{ID_LISTVIEW, ID_LISTVIEW_2};
 use crate::presentation::windows::window_state::WindowState;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -51,7 +51,7 @@ pub unsafe fn handle(
     } else if code == NM_DBLCLK || code == NM_RETURN {
         let nmhdr = lparam.0 as *const NMHDR;
         let id_from = unsafe { (*nmhdr).idFrom } as i32;
-        if id_from == ID_LISTVIEW || id_from == ID_LISTVIEW_2 {
+        if id_from == id::LIST_VIEW || id_from == id::LIST_VIEW_2 {
             let active_idx = state.active_pane_index;
             let mut target_select_name = Some("".to_string()); // Default to reset to top
 
@@ -123,9 +123,9 @@ pub unsafe fn handle(
 
         if !item_activate.is_null() {
             let id_from = unsafe { (*nmhdr).idFrom } as i32;
-            if id_from == ID_LISTVIEW {
+            if id_from == id::LIST_VIEW {
                 new_pane_index = Some(0);
-            } else if id_from == ID_LISTVIEW_2 {
+            } else if id_from == id::LIST_VIEW_2 {
                 new_pane_index = Some(1);
             }
 

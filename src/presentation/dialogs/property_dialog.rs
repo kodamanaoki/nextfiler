@@ -174,6 +174,7 @@ impl PropertyDialog {
                 set_check(state.chk_archive, FILE_ATTRIBUTE_ARCHIVE.0);
 
                 // OK Button
+                use crate::presentation::constants::id;
                 let _btn_ok = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
@@ -187,7 +188,7 @@ impl PropertyDialog {
                     30,
                     Some(window),
                     #[allow(unknown_lints, clippy::manual_dangling_ptr)]
-                    Some(HMENU(1_isize as *mut _)),
+                    Some(HMENU(id::ID_OK as isize as *mut _)),
                     instance,
                     None,
                 )
@@ -208,7 +209,7 @@ impl PropertyDialog {
                     30,
                     Some(window),
                     #[allow(unknown_lints, clippy::manual_dangling_ptr)]
-                    Some(HMENU(2_isize as *mut _)),
+                    Some(HMENU(id::ID_CANCEL as isize as *mut _)),
                     instance,
                     None,
                 )
@@ -216,7 +217,7 @@ impl PropertyDialog {
 
                 DialogHelper::apply_font_to_controls(
                     window,
-                    &[1, 2, 101, 102, 103, 104],
+                    &[id::ID_OK, id::ID_CANCEL, 101, 102, 103, 104],
                     state.h_font,
                 );
 
@@ -236,8 +237,9 @@ impl PropertyDialog {
 
             match message {
                 WM_COMMAND => {
-                    let id = (wparam.0 as u32) & 0xFFFF;
-                    if id == 1 {
+                    let id = (wparam.0 & 0xFFFF) as i32;
+                    use crate::presentation::constants::id;
+                    if id == id::ID_OK {
                         // OK
                         let mut result_attr = (*state_ptr).borrow().initial_attributes;
 
@@ -274,7 +276,7 @@ impl PropertyDialog {
                             let _ = SetFocus(Some(p));
                         }
                         let _ = DestroyWindow(window);
-                    } else if id == 2 {
+                    } else if id == id::ID_CANCEL {
                         // Cancel
                         let parent = windows::Win32::UI::WindowsAndMessaging::GetParent(window);
                         if let Ok(p) = parent {

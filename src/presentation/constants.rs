@@ -1,0 +1,50 @@
+pub mod layout {
+    pub const TOP_MARGIN: i32 = 2;
+    pub const SIDE_MARGIN: i32 = 2;
+    pub const ADDRESS_BAR_HEIGHT: i32 = 30;
+    pub const BRIDGE_MARGIN: i32 = 6;
+    pub const TOOLBAR_HEIGHT: i32 = 32;
+    pub const BOTTOM_MARGIN: i32 = 6;
+    pub const STATUS_BAR_HEIGHT: i32 = 30;
+    pub const SPLITTER_HIT_TEST_TOLERANCE: i32 = 5;
+
+    pub const MIN_WINDOW_WIDTH: i32 = 640;
+    pub const MIN_WINDOW_HEIGHT: i32 = 480;
+
+    // Tree View
+    pub const MAX_PATH_BUFFER_SIZE: usize = windows::Win32::Foundation::MAX_PATH as usize;
+}
+
+pub mod id {
+    // Main Window Controls
+    pub const ADDRESS_BAR: i32 = 1;
+    pub const DRIVE_BAR: i32 = 2;
+    pub const STATUS_BAR: i32 = 3;
+    pub const TREE_VIEW: i32 = 4;
+    pub const LIST_VIEW: i32 = 5;
+    pub const LIST_VIEW_2: i32 = 6;
+
+    // Dialog Controls (Common)
+    pub const ID_OK: i32 = 1;
+    pub const ID_CANCEL: i32 = 2;
+
+    // Property Dialog Specific
+    pub const PROP_READONLY: isize = 101;
+    pub const PROP_HIDDEN: isize = 102;
+    pub const PROP_SYSTEM: isize = 103;
+    pub const PROP_ARCHIVE: isize = 104;
+}
+
+pub mod msg {
+    // Message ID Offsets from WM_APP
+    pub const WM_APP_OFFSET_KEY_EVENT: u32 = 1;
+    pub const WM_APP_OFFSET_SYNC_TREE: u32 = 2;
+    pub const WM_APP_OFFSET_FILE_OP_COMPLETE: u32 = 3;
+}
+
+pub mod time {
+    use std::time::Duration;
+
+    pub const SEARCH_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
+    pub const SEARCH_RESET_TIMEOUT: Duration = Duration::from_secs(3);
+}

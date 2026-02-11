@@ -1,3 +1,4 @@
+use crate::presentation::constants::layout;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -8,12 +9,12 @@ pub struct MainWindowLayout;
 impl MainWindowLayout {
     pub unsafe fn layout(_window: HWND, state: &mut WindowState, width: i32, height: i32) {
         // --- Header Layout Parameters (2px consistency) ---
-        let top_margin = 2;
-        let side_margin = 2;
-        let ab_box_height = 30;
-        let bridge_margin = 6;
-        let tb_box_height = 32;
-        let bottom_margin = 6;
+        let top_margin = layout::TOP_MARGIN;
+        let side_margin = layout::SIDE_MARGIN;
+        let ab_box_height = layout::ADDRESS_BAR_HEIGHT;
+        let bridge_margin = layout::BRIDGE_MARGIN;
+        let tb_box_height = layout::TOOLBAR_HEIGHT;
+        let bottom_margin = layout::BOTTOM_MARGIN;
 
         let total_header_height =
             top_margin + ab_box_height + bridge_margin + tb_box_height + bottom_margin; // 59px
@@ -36,7 +37,7 @@ impl MainWindowLayout {
             tb.resize(side_margin, tb_y, width - side_margin * 2, tb_box_height);
         }
 
-        let sb_height = 30;
+        let sb_height = layout::STATUS_BAR_HEIGHT;
         let tree_width = if state.show_tree_view {
             (width as f32 * state.tree_splitter_pos) as i32
         } else {
@@ -49,7 +50,7 @@ impl MainWindowLayout {
         }
 
         // Content Area (ListView/TreeView)
-        let gap = 2;
+        let gap = layout::SIDE_MARGIN;
         let list_y = total_header_height; // 58
         let list_height = if height > total_header_height + sb_height {
             height - total_header_height - sb_height
@@ -110,7 +111,7 @@ impl MainWindowLayout {
             let _ = GetClientRect(window, &mut rect);
         }
         let width = rect.right - rect.left;
-        let gap = 2;
+        let gap = layout::SIDE_MARGIN;
 
         let tree_width = if state.show_tree_view {
             (width as f32 * state.tree_splitter_pos) as i32
@@ -125,7 +126,7 @@ impl MainWindowLayout {
         };
 
         // Check Tree Splitter
-        if state.show_tree_view && (x - tree_width).abs() < 5 {
+        if state.show_tree_view && (x - tree_width).abs() < layout::SPLITTER_HIT_TEST_TOLERANCE {
             state.is_dragging_tree_splitter = true;
             unsafe {
                 SetCapture(window);
@@ -138,7 +139,7 @@ impl MainWindowLayout {
             let split_x_rel = (state.splitter_pos * content_width as f32) as i32;
             let split_x_abs = content_x + split_x_rel;
 
-            if (x - split_x_abs).abs() < 5 {
+            if (x - split_x_abs).abs() < layout::SPLITTER_HIT_TEST_TOLERANCE {
                 state.is_dragging_splitter = true;
                 unsafe {
                     SetCapture(window);
@@ -175,7 +176,7 @@ impl MainWindowLayout {
             let _ = GetClientRect(window, &mut rect);
         }
         let width = rect.right - rect.left;
-        let gap = 2;
+        let gap = layout::SIDE_MARGIN;
 
         let tree_width = if state.show_tree_view {
             (width as f32 * state.tree_splitter_pos) as i32
@@ -197,8 +198,10 @@ impl MainWindowLayout {
         let split_x_abs = content_x + split_x_rel;
 
         // Cursor change logic
-        let near_tree_split = state.show_tree_view && (x - tree_width).abs() < 5;
-        let near_pane_split = count == 2 && (x - split_x_abs).abs() < 5;
+        let near_tree_split =
+            state.show_tree_view && (x - tree_width).abs() < layout::SPLITTER_HIT_TEST_TOLERANCE;
+        let near_pane_split =
+            count == 2 && (x - split_x_abs).abs() < layout::SPLITTER_HIT_TEST_TOLERANCE;
 
         if state.is_dragging_splitter
             || state.is_dragging_tree_splitter

@@ -16,9 +16,9 @@ impl WindowState {
     /// 検索文字列に文字を追加 (タイムアウト時は検索終了)
     #[allow(dead_code)]
     pub fn append_search_char(&mut self, c: char) {
-        use std::time::Duration;
+        use crate::presentation::constants::time;
         let now = Instant::now();
-        if now.duration_since(self.search_last_input) > Duration::from_secs(1) {
+        if now.duration_since(self.search_last_input) > time::SEARCH_INPUT_TIMEOUT {
             // タイムアウト: 検索終了
             self.end_search();
             return;
@@ -36,10 +36,10 @@ impl WindowState {
 
     /// 検索文字列がタイムアウトしているかチェック
     pub fn check_search_timeout(&mut self) -> bool {
-        use std::time::Duration;
+        use crate::presentation::constants::time;
         if self.is_searching {
             let now = Instant::now();
-            if now.duration_since(self.search_last_input) > Duration::from_secs(3) {
+            if now.duration_since(self.search_last_input) > time::SEARCH_RESET_TIMEOUT {
                 self.end_search();
                 return true;
             }

@@ -12,14 +12,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
-// IDs used for child windows
-pub const ID_LISTVIEW: i32 = 1;
-pub const ID_ADDRESSBAR: i32 = 2;
-pub const ID_DRIVEBAR: i32 = 3;
-pub const ID_STATUSBAR: i32 = 4;
-pub const ID_LISTVIEW_2: i32 = 5;
-pub const ID_TREEVIEW: i32 = 6;
-
 pub struct MainWindowInitializer;
 
 impl MainWindowInitializer {
@@ -45,15 +37,17 @@ impl MainWindowInitializer {
         window: HWND,
         state: &mut WindowState,
     ) -> Result<(), windows::core::Error> {
+        use crate::presentation::constants::id;
+
         let _ = menu::create_menu(window);
 
         let listview =
-            crate::presentation::components::listview::ListView::new(window, ID_LISTVIEW);
+            crate::presentation::components::listview::ListView::new(window, id::LIST_VIEW);
         let address_bar =
-            crate::presentation::components::address_bar::AddressBar::new(window, ID_ADDRESSBAR);
-        let toolbar = Toolbar::new(window, ID_DRIVEBAR);
-        let status_bar = StatusBar::new(window, ID_STATUSBAR);
-        let tree_view = TreeView::new(window, ID_TREEVIEW);
+            crate::presentation::components::address_bar::AddressBar::new(window, id::ADDRESS_BAR);
+        let toolbar = Toolbar::new(window, id::DRIVE_BAR);
+        let status_bar = StatusBar::new(window, id::STATUS_BAR);
+        let tree_view = TreeView::new(window, id::TREE_VIEW);
         let file_service = FileService::new(window, state.file_system.clone());
 
         if let Ok(lv) = listview {
@@ -64,7 +58,7 @@ impl MainWindowInitializer {
         // If dual pane, we need to create the second listview
         if state.panes.len() == 2 {
             if let Ok(lv2) =
-                crate::presentation::components::listview::ListView::new(window, ID_LISTVIEW_2)
+                crate::presentation::components::listview::ListView::new(window, id::LIST_VIEW_2)
             {
                 lv2.set_columns();
                 state.panes[1].list_view = Some(lv2);

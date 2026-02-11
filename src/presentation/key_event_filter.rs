@@ -53,10 +53,15 @@ impl KeyEventFilter {
 
             // 各コントロールのハンドルを取得
             // GetDlgItem returns windows::core::Result<HWND>
-            let list_hwnd = GetDlgItem(Some(self.main_hwnd), 1).unwrap_or(HWND(null_mut())); // ID_LISTVIEW
-            let list_hwnd2 = GetDlgItem(Some(self.main_hwnd), 5).unwrap_or(HWND(null_mut())); // ID_LISTVIEW_2
-            let address_bar_hwnd = GetDlgItem(Some(self.main_hwnd), 2).unwrap_or(HWND(null_mut())); // ID_ADDRESSBAR
-            let tree_hwnd = GetDlgItem(Some(self.main_hwnd), 6).unwrap_or(HWND(null_mut())); // ID_TREEVIEW
+            use crate::presentation::constants::id;
+            let list_hwnd =
+                GetDlgItem(Some(self.main_hwnd), id::LIST_VIEW).unwrap_or(HWND(null_mut()));
+            let list_hwnd2 =
+                GetDlgItem(Some(self.main_hwnd), id::LIST_VIEW_2).unwrap_or(HWND(null_mut()));
+            let address_bar_hwnd =
+                GetDlgItem(Some(self.main_hwnd), id::ADDRESS_BAR).unwrap_or(HWND(null_mut()));
+            let tree_hwnd =
+                GetDlgItem(Some(self.main_hwnd), id::TREE_VIEW).unwrap_or(HWND(null_mut()));
 
             // WindowState から is_searching, show_tree_view を取得
             let state_ptr = GetWindowLongPtrW(self.main_hwnd, GWLP_USERDATA) as *mut WindowState;

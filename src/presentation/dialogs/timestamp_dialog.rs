@@ -175,6 +175,7 @@ impl TimestampDialog {
                 );
 
                 // OK Button
+                use crate::presentation::constants::id;
                 let _btn_ok = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
@@ -188,7 +189,7 @@ impl TimestampDialog {
                     30,
                     Some(window),
                     #[allow(unknown_lints, clippy::manual_dangling_ptr)]
-                    Some(HMENU(1_isize as *mut _)),
+                    Some(HMENU(id::ID_OK as isize as *mut _)),
                     Some(GetModuleHandleW(None).unwrap().into()),
                     None,
                 )
@@ -209,13 +210,13 @@ impl TimestampDialog {
                     30,
                     Some(window),
                     #[allow(unknown_lints, clippy::manual_dangling_ptr)]
-                    Some(HMENU(2_isize as *mut _)),
+                    Some(HMENU(id::ID_CANCEL as isize as *mut _)),
                     Some(GetModuleHandleW(None).unwrap().into()),
                     None,
                 )
                 .unwrap();
 
-                DialogHelper::apply_font_to_controls(window, &[1, 2], h_font);
+                DialogHelper::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
 
                 let _ = SetFocus(Some(dtp_handle));
                 return LRESULT(0);
@@ -234,9 +235,10 @@ impl TimestampDialog {
 
             match message {
                 WM_COMMAND => {
-                    let id = (wparam.0 as u32) & 0xFFFF;
+                    let id = (wparam.0 as i32) & 0xFFFF;
 
-                    if id == 1 {
+                    use crate::presentation::constants::id;
+                    if id == id::ID_OK {
                         // OK
                         let dtp_handle = (*state_ptr).borrow().dtp_handle;
                         let mut st = SYSTEMTIME::default();
@@ -252,7 +254,7 @@ impl TimestampDialog {
                             (*state_ptr).borrow_mut().result_input = Some(result);
                         }
                         let _ = DestroyWindow(window);
-                    } else if id == 2 {
+                    } else if id == id::ID_CANCEL {
                         // Cancel
                         (*state_ptr).borrow_mut().result_input = None;
                         let _ = DestroyWindow(window);

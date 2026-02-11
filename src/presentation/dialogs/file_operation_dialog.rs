@@ -139,7 +139,13 @@ impl FileOperationDialog {
                 let parent = unsafe { GetParent(window) };
                 if let Ok(p) = parent {
                     unsafe {
-                        let _ = SendMessageW(p, WM_COMMAND, Some(WPARAM(2001)), Some(LPARAM(0)));
+                        use crate::presentation::constants::id;
+                        let _ = SendMessageW(
+                            p,
+                            WM_COMMAND,
+                            Some(WPARAM(id::ID_OK as usize)),
+                            Some(LPARAM(0)),
+                        );
                     }
                 }
                 return LRESULT(0);
@@ -314,6 +320,7 @@ impl FileOperationDialog {
 
         // OK Button
         unsafe {
+            use crate::presentation::constants::id;
             let _ = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("BUTTON"),
@@ -325,7 +332,7 @@ impl FileOperationDialog {
                 30,
                 Some(window),
                 #[allow(clippy::manual_dangling_ptr)]
-                Some(HMENU(2001_isize as *mut _)),
+                Some(HMENU(id::ID_OK as isize as *mut _)),
                 Some(instance.into()),
                 None,
             );
@@ -333,6 +340,7 @@ impl FileOperationDialog {
 
         // Cancel Button
         unsafe {
+            use crate::presentation::constants::id;
             let _ = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("BUTTON"),
@@ -346,24 +354,27 @@ impl FileOperationDialog {
                 30,
                 Some(window),
                 #[allow(clippy::manual_dangling_ptr)]
-                Some(HMENU(2002_isize as *mut _)),
+                Some(HMENU(id::ID_CANCEL as isize as *mut _)),
                 Some(instance.into()),
                 None,
             );
         }
 
-        DialogHelper::apply_font_to_controls(window, &[2001, 2002], h_font);
+        use crate::presentation::constants::id;
+        DialogHelper::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
         edit_h
     }
 
     unsafe fn on_command(window: HWND, wparam: WPARAM) -> LRESULT {
-        let id = (wparam.0 as u32) & 0xFFFF;
+        let id = (wparam.0 & 0xFFFF) as i32;
         let state_ptr = unsafe { Self::get_state_ptr(window) };
         if state_ptr.is_null() {
             return LRESULT(0);
         }
 
-        if id == 2001 {
+        use crate::presentation::constants::id;
+
+        if id == id::ID_OK {
             // OK
             let edit_handle = unsafe { (*state_ptr).borrow().edit_handle };
             unsafe {
@@ -375,7 +386,7 @@ impl FileOperationDialog {
                 (*state_ptr).borrow_mut().result_path = Some(result);
                 Self::restore_parent_and_close(window);
             }
-        } else if id == 2002 {
+        } else if id == id::ID_CANCEL {
             // Cancel
             unsafe {
                 (*state_ptr).borrow_mut().result_path = None;

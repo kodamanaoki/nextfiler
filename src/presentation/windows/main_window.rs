@@ -11,8 +11,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-pub const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
-pub const WM_APP_SYNC_TREE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
+pub const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
+    + crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT;
+pub const WM_APP_SYNC_TREE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
+    + crate::presentation::constants::msg::WM_APP_OFFSET_SYNC_TREE;
 
 pub struct MainWindow {
     pub handle: HWND,
@@ -234,8 +236,9 @@ impl MainWindow {
                     let minmax =
                         lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO;
                     if !minmax.is_null() {
-                        (*minmax).ptMinTrackSize.x = 640;
-                        (*minmax).ptMinTrackSize.y = 480;
+                        use crate::presentation::constants::layout;
+                        (*minmax).ptMinTrackSize.x = layout::MIN_WINDOW_WIDTH;
+                        (*minmax).ptMinTrackSize.y = layout::MIN_WINDOW_HEIGHT;
                     }
                     LRESULT(0)
                 }
