@@ -51,3 +51,5 @@ toolbar-mkdir = New Folder
 op-run-title = Run
 op-compress-title = Compress
 op-extract-title = Extract
+op-create-file = Create File
+op-change-attributes = Change Attributes

@@ -42,6 +42,20 @@ pub mod msg {
     pub const WM_APP_OFFSET_FILE_OP_COMPLETE: u32 = 3;
 }
 
+pub mod file_op {
+    // FileService の worker_loop が PostMessageW で送る操作種別
+    pub const CREATE_DIR: usize = 1;
+    pub const CREATE_FILE: usize = 2;
+    pub const RENAME: usize = 4;
+    pub const CHANGE_ATTRIBUTES: usize = 5;
+    pub const DELETE_ITEMS: usize = 6;
+    pub const COPY_ITEMS: usize = 7;
+    pub const MOVE_ITEMS: usize = 8;
+    pub const DUPLICATE_ITEM: usize = 9;
+    pub const COMPRESS_ITEMS: usize = 10;
+    pub const EXTRACT_ITEMS: usize = 11;
+}
+
 pub mod time {
     use std::time::Duration;
 

@@ -1,19 +1,34 @@
 use super::WindowState;
+use crate::presentation::constants::file_op;
 use std::path::PathBuf;
+use windows::Win32::Foundation::HWND;
 
 impl WindowState {
-    pub fn handle_file_op_complete(&mut self, _op_type: usize) {
+    /// ファイル操作完了時のハンドラ
+    ///
+    /// - `window`: メインウィンドウのハンドル
+    /// - `op_type`: 操作種別（`file_op::*` 定数）
+    /// - `error_ptr`: エラー情報（0 = 成功、非0 = Box<String> のポインタ）
+    pub fn handle_file_op_complete(&mut self, window: HWND, op_type: usize, error_ptr: isize) {
         if self.processing_tasks_count > 0 {
             self.processing_tasks_count -= 1;
         }
         self.update_status_bar();
-        // Refresh all panes and sync tree to show changes
+
+        // エラー発生時はメッセージボックスで通知
+        if error_ptr != 0 {
+            let error_msg = unsafe { *Box::from_raw(error_ptr as *mut String) };
+            let op_name = Self::get_op_name(op_type);
+            Self::show_error_message_box(window, &op_name, &error_msg);
+        }
+
+        // 全ペインをリフレッシュしてツリーと同期
         let _ = self.refresh_all_panes();
 
-        // Suppress auto-navigation during refresh
+        // リフレッシュ中の自動ナビゲーションを抑止
         self.ignore_tree_selection_change = true;
 
-        // Update TreeView content (Active path and its parent)
+        // ツリービューの内容を更新（アクティブなパスとその親）
         if let Some(pane) = self.panes.get(self.active_pane_index) {
             let path = pane.get_current_path().to_path_buf();
             self.refresh_tree_path(&path);
@@ -24,10 +39,10 @@ impl WindowState {
 
         self.ignore_tree_selection_change = false;
 
-        // Sync Logic
-        // Check if there is a pending tree selection (e.g. from rename)
+        // 同期ロジック
+        // リネーム後のツリー選択パスがあるか確認
         if let Some(pending_path) = self.pending_tree_selection_path.take() {
-            // Expand parent first to ensure node exists
+            // ノードが存在することを保証するため、まず親を展開
             if let Some(parent) = pending_path.parent() {
                 self.refresh_tree_path(parent);
             }
@@ -45,10 +60,10 @@ impl WindowState {
             };
 
             if self.file_system.exists(&current_pane_path) {
-                // Path exists (Copy/Properties), restore selection
+                // パスが存在する場合（コピー/属性変更など）、選択を復元
                 self.sync_tree_with_current_path();
             } else {
-                // Path gone (Delete), sync pane to whatever Tree selected (Parent)
+                // パスが消えた場合（削除など）、ツリーの選択に合わせてペインを同期
                 if let Some(tree_path) = self.get_tree_selected_path() {
                     if let Some(pane) = self.panes.get_mut(self.active_pane_index) {
                         use crate::domain::virtual_path::VirtualPath;
@@ -64,7 +79,42 @@ impl WindowState {
             }
         }
 
-        // Restore focus
+        // フォーカスを復元
         self.restore_focus();
+    }
+
+    /// 操作種別から操作名を取得
+    fn get_op_name(op_type: usize) -> String {
+        match op_type {
+            file_op::CREATE_DIR => crate::fl!("toolbar-mkdir"),
+            file_op::CREATE_FILE => crate::fl!("op-create-file"),
+            file_op::RENAME => crate::fl!("toolbar-rename"),
+            file_op::CHANGE_ATTRIBUTES => crate::fl!("op-change-attributes"),
+            file_op::DELETE_ITEMS => crate::fl!("toolbar-delete"),
+            file_op::COPY_ITEMS => crate::fl!("toolbar-copy"),
+            file_op::MOVE_ITEMS => crate::fl!("toolbar-move"),
+            file_op::DUPLICATE_ITEM => crate::fl!("op-duplicate-title"),
+            file_op::COMPRESS_ITEMS => crate::fl!("op-compress-title"),
+            file_op::EXTRACT_ITEMS => crate::fl!("op-extract-title"),
+            _ => format!("操作({})", op_type),
+        }
+    }
+
+    /// エラーメッセージをメッセージボックスで表示
+    fn show_error_message_box(window: HWND, op_name: &str, error_msg: &str) {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+
+        let title = format!("{} - エラー", op_name);
+        let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let msg_wide: Vec<u16> = error_msg.encode_utf16().chain(std::iter::once(0)).collect();
+
+        unsafe {
+            let _ = MessageBoxW(
+                Some(window),
+                windows::core::PCWSTR(msg_wide.as_ptr()),
+                windows::core::PCWSTR(title_wide.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
     }
 }

@@ -274,7 +274,7 @@ impl MainWindow {
                 crate::application::file_service::WM_APP_FILE_OP_COMPLETE => {
                     if !state_ptr.is_null() {
                         let state = &mut *state_ptr;
-                        state.handle_file_op_complete(wparam.0);
+                        state.handle_file_op_complete(hwnd, wparam.0, lparam.0);
                     }
                     LRESULT(0)
                 }

@@ -51,3 +51,5 @@ toolbar-mkdir = 新規フォルダ
 op-run-title = 実行
 op-compress-title = 圧縮
 op-extract-title = 展開
+op-create-file = ファイル作成
+op-change-attributes = 属性変更

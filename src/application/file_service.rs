@@ -1,4 +1,5 @@
 use crate::domain::FileSystem;
+use crate::presentation::constants::file_op;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -116,20 +117,19 @@ impl FileService {
         fs: Arc<dyn FileSystem>,
     ) {
         unsafe {
-            // Must initialize COM for STA (Single Threaded Apartment) for Shell API (used by LocalFileSystem)
+            // Shell API (LocalFileSystem) のために COM を STA で初期化
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
 
         while let Ok(req) = receiver.recv() {
-            let op_type = match req {
-                FileOperationRequest::CreateDir(parent_path) => {
-                    if let Err(e) = fs.create_dir(&parent_path, Some(hwnd_val)) {
-                        log::error!("CreateDir failed: {:?}", e);
-                    }
-                    1 // Create Dir
-                }
+            // 各操作を実行し、操作種別と結果を取得
+            let (op_type, result): (usize, Result<(), Box<dyn std::error::Error>>) = match req {
+                FileOperationRequest::CreateDir(parent_path) => (
+                    file_op::CREATE_DIR,
+                    fs.create_dir(&parent_path, Some(hwnd_val)),
+                ),
                 FileOperationRequest::CreateFile(parent_path) => {
-                    // Logic to find unique name
+                    // 一意なファイル名を生成
                     let mut base_name = "New File".to_string();
                     let mut counter = 2;
                     let mut target_path = parent_path.join(&base_name);
@@ -140,68 +140,61 @@ impl FileService {
                         counter += 1;
                     }
 
-                    if let Err(e) = fs.create_file(&parent_path, &base_name) {
-                        log::error!("CreateFile failed: {:?}", e);
-                    }
-                    2 // Create File
+                    let result = fs.create_file(&parent_path, &base_name).map(|_| ());
+                    (file_op::CREATE_FILE, result)
                 }
-                FileOperationRequest::Rename(target, new_name) => {
-                    if let Err(e) = fs.rename(&target, &new_name, Some(hwnd_val)) {
-                        log::error!("Rename failed: {:?}", e);
-                    }
-                    4 // Rename
-                }
-                FileOperationRequest::ChangeAttributes(target, attributes) => {
-                    if let Err(e) = fs.set_attributes(&target, attributes) {
-                        log::error!("ChangeAttributes failed: {:?}", e);
-                    }
-                    5 // Attributes
-                }
-                FileOperationRequest::DeleteItems(paths) => {
-                    if let Err(e) = fs.delete_items(&paths, Some(hwnd_val)) {
-                        log::error!("DeleteItems failed: {:?}", e);
-                    }
-                    6 // Batch Delete
-                }
-                FileOperationRequest::CopyItems(srcs, dst) => {
-                    if let Err(e) = fs.copy_items(&srcs, &dst, Some(hwnd_val)) {
-                        log::error!("CopyItems failed: {:?}", e);
-                    }
-                    7 // Batch Copy
-                }
-                FileOperationRequest::MoveItems(srcs, dst) => {
-                    if let Err(e) = fs.move_items(&srcs, &dst, Some(hwnd_val)) {
-                        log::error!("MoveItems failed: {:?}", e);
-                    }
-                    8 // Batch Move
-                }
-                FileOperationRequest::DuplicateItem(source, new_name) => {
-                    if let Err(e) = fs.duplicate_item(&source, &new_name, Some(hwnd_val)) {
-                        log::error!("DuplicateItem failed: {:?}", e);
-                    }
-                    9 // Duplicate
-                }
-                FileOperationRequest::CompressItems(srcs, dst) => {
-                    if let Err(e) = fs.compress_items(&srcs, &dst, Some(hwnd_val)) {
-                        log::error!("CompressItems failed: {:?}", e);
-                    }
-                    10 // Compress
-                }
-                FileOperationRequest::ExtractItems(src, dst) => {
-                    if let Err(e) = fs.extract_items(&src, &dst, Some(hwnd_val)) {
-                        log::error!("ExtractItems failed: {:?}", e);
-                    }
-                    11 // Extract
+                FileOperationRequest::Rename(target, new_name) => (
+                    file_op::RENAME,
+                    fs.rename(&target, &new_name, Some(hwnd_val)),
+                ),
+                FileOperationRequest::ChangeAttributes(target, attributes) => (
+                    file_op::CHANGE_ATTRIBUTES,
+                    fs.set_attributes(&target, attributes),
+                ),
+                FileOperationRequest::DeleteItems(paths) => (
+                    file_op::DELETE_ITEMS,
+                    fs.delete_items(&paths, Some(hwnd_val)),
+                ),
+                FileOperationRequest::CopyItems(srcs, dst) => (
+                    file_op::COPY_ITEMS,
+                    fs.copy_items(&srcs, &dst, Some(hwnd_val)),
+                ),
+                FileOperationRequest::MoveItems(srcs, dst) => (
+                    file_op::MOVE_ITEMS,
+                    fs.move_items(&srcs, &dst, Some(hwnd_val)),
+                ),
+                FileOperationRequest::DuplicateItem(source, new_name) => (
+                    file_op::DUPLICATE_ITEM,
+                    fs.duplicate_item(&source, &new_name, Some(hwnd_val)),
+                ),
+                FileOperationRequest::CompressItems(srcs, dst) => (
+                    file_op::COMPRESS_ITEMS,
+                    fs.compress_items(&srcs, &dst, Some(hwnd_val)),
+                ),
+                FileOperationRequest::ExtractItems(src, dst) => (
+                    file_op::EXTRACT_ITEMS,
+                    fs.extract_items(&src, &dst, Some(hwnd_val)),
+                ),
+            };
+
+            // LPARAM にエラー情報を格納
+            // 成功: 0, エラー: Box<String> のポインタ（受信側で Box::from_raw で復元）
+            let lparam_val = match result {
+                Ok(()) => 0isize,
+                Err(e) => {
+                    log::error!("ファイル操作失敗 (op_type={}): {:?}", op_type, e);
+                    let error_msg = Box::new(format!("{}", e));
+                    Box::into_raw(error_msg) as isize
                 }
             };
 
-            // Notify main window of completion
+            // メインウィンドウに完了を通知
             unsafe {
                 let _ = PostMessageW(
                     Some(HWND(hwnd_val as *mut _)),
                     WM_APP_FILE_OP_COMPLETE,
                     windows::Win32::Foundation::WPARAM(op_type),
-                    windows::Win32::Foundation::LPARAM(0),
+                    windows::Win32::Foundation::LPARAM(lparam_val),
                 );
             }
         }
