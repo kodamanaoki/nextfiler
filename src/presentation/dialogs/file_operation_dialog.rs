@@ -139,7 +139,7 @@ impl FileOperationDialog {
                 let parent = unsafe { GetParent(window) };
                 if let Ok(p) = parent {
                     unsafe {
-                        let _ = SendMessageW(p, WM_COMMAND, Some(WPARAM(1)), Some(LPARAM(0)));
+                        let _ = SendMessageW(p, WM_COMMAND, Some(WPARAM(2001)), Some(LPARAM(0)));
                     }
                 }
                 return LRESULT(0);
@@ -325,7 +325,7 @@ impl FileOperationDialog {
                 30,
                 Some(window),
                 #[allow(clippy::manual_dangling_ptr)]
-                Some(HMENU(1_isize as *mut _)),
+                Some(HMENU(2001_isize as *mut _)),
                 Some(instance.into()),
                 None,
             );
@@ -346,13 +346,13 @@ impl FileOperationDialog {
                 30,
                 Some(window),
                 #[allow(clippy::manual_dangling_ptr)]
-                Some(HMENU(2_isize as *mut _)),
+                Some(HMENU(2002_isize as *mut _)),
                 Some(instance.into()),
                 None,
             );
         }
 
-        DialogHelper::apply_font_to_controls(window, &[1, 2], h_font);
+        DialogHelper::apply_font_to_controls(window, &[2001, 2002], h_font);
         edit_h
     }
 
@@ -363,7 +363,7 @@ impl FileOperationDialog {
             return LRESULT(0);
         }
 
-        if id == 1 {
+        if id == 2001 {
             // OK
             let edit_handle = unsafe { (*state_ptr).borrow().edit_handle };
             unsafe {
@@ -375,7 +375,7 @@ impl FileOperationDialog {
                 (*state_ptr).borrow_mut().result_path = Some(result);
                 Self::restore_parent_and_close(window);
             }
-        } else if id == 2 {
+        } else if id == 2002 {
             // Cancel
             unsafe {
                 (*state_ptr).borrow_mut().result_path = None;
@@ -399,7 +399,7 @@ impl FileOperationDialog {
         if let Ok(p) = parent {
             unsafe {
                 let _ = EnableWindow(p, true);
-                let _ = SetFocus(Some(p));
+                // let _ = SetFocus(Some(p));
             }
         }
         unsafe {

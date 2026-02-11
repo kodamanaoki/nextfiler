@@ -1,6 +1,6 @@
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, IsWindow, MSG,
     SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WM_SETFONT,
@@ -67,7 +67,6 @@ impl DialogHelper {
 
             // 親ウィンドウを再度有効化してフォーカスを戻す
             let _ = EnableWindow(parent, true);
-            let _ = SetFocus(Some(parent));
         }
     }
 

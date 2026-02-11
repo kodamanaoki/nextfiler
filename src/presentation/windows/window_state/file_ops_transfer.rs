@@ -71,6 +71,16 @@ impl WindowState {
             return;
         }
 
+        // Check if destination is same as source's parent
+        if let Some(first_source) = paths.first() {
+            if let Some(parent) = first_source.parent() {
+                if parent == dest_path {
+                    // Silent exit as per user requirement
+                    return;
+                }
+            }
+        }
+
         if self.file_service.is_some() {
             self.processing_tasks_count += 1;
             self.update_status_bar();

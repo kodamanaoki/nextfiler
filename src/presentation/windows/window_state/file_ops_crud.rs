@@ -77,19 +77,55 @@ impl WindowState {
     }
 
     pub fn handle_duplicate_path(&mut self, path: PathBuf, window: HWND) {
-        let current_name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut base_name = file_name.to_string();
+        let mut extension = String::new();
+
+        // Split extension
+        if let Some(stem) = path.file_stem() {
+            base_name = stem.to_string_lossy().to_string();
+            if let Some(ext) = path.extension() {
+                extension = format!(".{}", ext.to_string_lossy());
+            }
+        }
+
+        // Check if base_name already ends with ~N
+        let mut counter = 1;
+        if let Some(tilde_pos) = base_name.rfind('~') {
+            if tilde_pos + 1 < base_name.len() {
+                let suffix = &base_name[tilde_pos + 1..];
+                if let Ok(existing_num) = suffix.parse::<u32>() {
+                    // Found existing number, start incrementing from there
+                    base_name = base_name[..tilde_pos].to_string();
+                    counter = existing_num + 1;
+                }
+            }
+        }
+
+        // Find unique name: name~1.ext, name~2.ext ...
+        let parent = path.parent().unwrap_or(path.parent().unwrap());
+        let mut unique_name = format!("{}~{}{}", base_name, counter, extension);
+
+        if self.file_service.is_some() {
+            while self.file_system.exists(&parent.join(&unique_name)) {
+                counter += 1;
+                unique_name = format!("{}~{}{}", base_name, counter, extension);
+            }
+        }
 
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             window,
             self.history_manager.clone(),
         );
         let title = crate::fl!("op-duplicate-title");
-        if let Some(new_name) = dialog.show(&title, &current_name, self.ui_font.unwrap_or_default())
+        if let Some(new_name) = dialog.show(&title, &unique_name, self.ui_font.unwrap_or_default())
         {
+            // If user didn't change the name from the original file name, ignore it.
+            if new_name == file_name {
+                self.restore_focus();
+                return;
+            }
+
             if self.file_service.is_some() {
                 self.processing_tasks_count += 1;
                 self.update_status_bar();

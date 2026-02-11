@@ -44,7 +44,7 @@ impl WindowState {
                 PathBuf::new()
             };
 
-            if self.find_tree_item_by_path(&current_pane_path).is_some() {
+            if self.file_system.exists(&current_pane_path) {
                 // Path exists (Copy/Properties), restore selection
                 self.sync_tree_with_current_path();
             } else {
