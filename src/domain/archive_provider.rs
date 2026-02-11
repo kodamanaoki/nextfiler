@@ -72,3 +72,61 @@ pub trait ArchiveFileSystemFactory: Send + Sync {
     ) -> Arc<dyn FileSystem>;
     fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestProvider;
+    impl ArchiveProvider for TestProvider {
+        fn supported_extensions(&self) -> &[&str] {
+            &["zip", "7z"]
+        }
+        fn list_entries(&self, _: &Path) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>> {
+            unimplemented!()
+        }
+        fn list_directory(
+            &self,
+            _: &Path,
+            _: &Path,
+        ) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>> {
+            unimplemented!()
+        }
+        fn exists(&self, _: &Path, _: &Path) -> bool {
+            unimplemented!()
+        }
+        fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn test_supports_matching_extension() {
+        let provider = TestProvider;
+        assert!(provider.supports(Path::new("test.zip")));
+        assert!(provider.supports(Path::new("archive.7z")));
+    }
+
+    #[test]
+    fn test_supports_case_insensitive() {
+        let provider = TestProvider;
+        assert!(provider.supports(Path::new("test.ZIP")));
+        assert!(provider.supports(Path::new("archive.7Z")));
+        assert!(provider.supports(Path::new("Mixed.ZiP")));
+    }
+
+    #[test]
+    fn test_supports_non_matching_extension() {
+        let provider = TestProvider;
+        assert!(!provider.supports(Path::new("test.txt")));
+        assert!(!provider.supports(Path::new("image.png")));
+        assert!(!provider.supports(Path::new("archive.rar"))); // Not in supported list
+    }
+
+    #[test]
+    fn test_supports_no_extension() {
+        let provider = TestProvider;
+        assert!(!provider.supports(Path::new("test")));
+        assert!(!provider.supports(Path::new("/path/to/file")));
+    }
+}

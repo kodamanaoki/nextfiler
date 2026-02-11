@@ -179,3 +179,64 @@ impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
         Box::new(Self)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_mocks::MockArchiveProvider;
+
+    #[test]
+    fn test_list_directory_includes_parent_entry() {
+        let provider = Arc::new(MockArchiveProvider);
+        let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
+
+        // MockArchiveProvider returns empty entries, but ArchiveFileSystem adds ".."
+        let items = fs
+            .list_directory(Path::new("folder"))
+            .expect("Failed to list");
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "..");
+        assert_eq!(items[0].file_type, FileType::ParentDir);
+    }
+
+    #[test]
+    fn test_list_directory_at_root() {
+        let provider = Arc::new(MockArchiveProvider);
+        let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
+
+        let items = fs.list_directory(Path::new("")).expect("Failed to list");
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "..");
+        assert_eq!(items[0].path, PathBuf::from(".."));
+    }
+
+    #[test]
+    fn test_exists_delegates_to_provider() {
+        let provider = Arc::new(MockArchiveProvider);
+        let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
+
+        // MockArchiveProvider::exists always returns true
+        assert!(fs.exists(Path::new("any/path")));
+    }
+
+    #[test]
+    fn test_read_only_operations_return_error() {
+        let provider = Arc::new(MockArchiveProvider);
+        let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
+
+        assert!(fs.create_dir(Path::new("foo"), None).is_err());
+        assert!(fs.create_file(Path::new("foo"), "bar").is_err());
+        assert!(fs.rename(Path::new("foo"), "bar", None).is_err());
+        assert!(fs.delete_items(&[], None).is_err());
+    }
+
+    #[test]
+    fn test_factory_creates_archive_filesystem() {
+        let factory = ArchiveFileSystemFactoryImpl;
+        let provider = Arc::new(MockArchiveProvider);
+        let fs = factory.create(PathBuf::from("test.zip"), provider);
+        assert!(fs.list_drives().is_ok());
+    }
+}

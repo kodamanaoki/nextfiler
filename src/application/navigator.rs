@@ -180,4 +180,24 @@ mod tests {
             &VirtualPath::Physical(PathBuf::from("C:\\test"))
         );
     }
+
+    #[test]
+    fn test_navigator_list_drives() {
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let nav = Navigator::new(fs, Box::new(MockFactory), vec![], PathBuf::from("C:\\"));
+
+        let drives = nav.list_drives().expect("Failed to list drives");
+        assert_eq!(drives, vec!["C:\\"]);
+    }
+
+    #[test]
+    fn test_navigator_list_current() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
+        let nav = Navigator::new(fs, Box::new(MockFactory), vec![], PathBuf::from("C:\\test"));
+
+        let items = nav.list_current().expect("Failed to list current");
+        // MockFileSystem returns 1 dummy file "dummy.txt"
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "dummy.txt");
+    }
 }

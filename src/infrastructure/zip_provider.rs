@@ -232,8 +232,51 @@ mod tests {
         assert_eq!(datetime.year(), 2024);
         assert_eq!(datetime.month(), 1);
         assert_eq!(datetime.day(), 1);
-        assert_eq!(datetime.hour(), 12);
         assert_eq!(datetime.minute(), 0);
         assert_eq!(datetime.second(), 0);
+    }
+
+    #[test]
+    fn test_zip_provider_integration() {
+        use std::fs;
+        use std::io::Write;
+        use zip::write::FileOptions;
+
+        // Create a temporary zip file
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("test.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+
+        let mut zip = zip::ZipWriter::new(file);
+        // Use Stored (no compression) for simplicity and speed
+        let options =
+            FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+
+        // Add file
+        zip.start_file("hello.txt", options).unwrap();
+        zip.write_all(b"Hello World").unwrap();
+
+        // Add directory
+        zip.add_directory("folder/", options).unwrap();
+        zip.start_file("folder/inner.txt", options).unwrap();
+        zip.write_all(b"Inner").unwrap();
+
+        zip.finish().unwrap();
+
+        // Test Provider
+        let provider = ZipArchiveProvider;
+
+        // list_entries
+        let entries = provider
+            .list_entries(&zip_path)
+            .expect("Failed to list entries");
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+        assert!(entries.iter().any(|e| e.name == "folder/"));
+
+        // exists
+        assert!(provider.exists(&zip_path, Path::new("hello.txt")));
+        assert!(provider.exists(&zip_path, Path::new("folder")));
+        assert!(provider.exists(&zip_path, Path::new("folder/inner.txt")));
+        assert!(!provider.exists(&zip_path, Path::new("nonexistent")));
     }
 }

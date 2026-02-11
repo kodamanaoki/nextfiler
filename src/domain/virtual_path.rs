@@ -255,4 +255,78 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn test_file_name_physical() {
+        let p = VirtualPath::Physical(PathBuf::from("C:\\foo\\bar.txt"));
+        assert_eq!(p.file_name(), Some("bar.txt".to_string()));
+
+        let root = VirtualPath::Physical(PathBuf::from("C:\\"));
+        // Root usually has no file_name in Rust Path, implementation delegates to file_name()
+        assert_eq!(root.file_name(), None);
+    }
+
+    #[test]
+    fn test_file_name_archive_root() {
+        let a = VirtualPath::Archive {
+            archive_path: PathBuf::from("C:\\data.zip"),
+            internal_path: PathBuf::from(""),
+        };
+        // Should return archive file name
+        assert_eq!(a.file_name(), Some("data.zip".to_string()));
+    }
+
+    #[test]
+    fn test_file_name_archive_internal() {
+        let a = VirtualPath::Archive {
+            archive_path: PathBuf::from("C:\\data.zip"),
+            internal_path: PathBuf::from("folder\\file.txt"),
+        };
+        assert_eq!(a.file_name(), Some("file.txt".to_string()));
+    }
+
+    #[test]
+    fn test_is_in_archive() {
+        let p = VirtualPath::Physical(PathBuf::from("C:\\foo"));
+        assert!(!p.is_in_archive());
+
+        let a = VirtualPath::Archive {
+            archive_path: PathBuf::from("C:\\data.zip"),
+            internal_path: PathBuf::from(""),
+        };
+        assert!(a.is_in_archive());
+    }
+
+    #[test]
+    fn test_as_physical_path() {
+        let p_buf = PathBuf::from("C:\\foo");
+        let p = VirtualPath::Physical(p_buf.clone());
+        assert_eq!(p.as_physical_path(), Some(&p_buf));
+
+        let a = VirtualPath::Archive {
+            archive_path: PathBuf::from("C:\\data.zip"),
+            internal_path: PathBuf::from(""),
+        };
+        assert_eq!(a.as_physical_path(), None);
+    }
+
+    #[test]
+    fn test_to_path_buf_archive() {
+        let a = VirtualPath::Archive {
+            archive_path: PathBuf::from("C:\\data.zip"),
+            internal_path: PathBuf::from("inner\\file.txt"),
+        };
+        let pb = a.to_path_buf();
+        let expected = PathBuf::from("C:\\data.zip\\inner\\file.txt");
+        assert_eq!(pb, expected);
+    }
+
+    #[test]
+    fn test_to_string_lossy() {
+        let a = VirtualPath::Archive {
+            archive_path: PathBuf::from("C:\\data.zip"),
+            internal_path: PathBuf::from("inner\\file.txt"),
+        };
+        assert_eq!(a.to_string_lossy(), "C:\\data.zip\\inner\\file.txt");
+    }
 }

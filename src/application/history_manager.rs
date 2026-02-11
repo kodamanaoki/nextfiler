@@ -106,4 +106,34 @@ mod tests {
         let registered = manager.get_registered();
         assert!(registered.is_empty());
     }
+
+    #[test]
+    fn test_history_order_preserved() {
+        let manager = HistoryManager::new();
+        // Add a, then b, then c.
+        // Expect: c, b, a
+        manager.add_history("path/a".to_string());
+        manager.add_history("path/b".to_string());
+        manager.add_history("path/c".to_string());
+
+        let history = manager.get_history();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0], "path/c");
+        assert_eq!(history[1], "path/b");
+        assert_eq!(history[2], "path/a");
+    }
+
+    #[test]
+    fn test_registered_order_preserved() {
+        let manager = HistoryManager::new();
+        // Add a, then b.
+        // Expect: a, b (Insertion order)
+        manager.add_registered("path/a".to_string());
+        manager.add_registered("path/b".to_string());
+
+        let registered = manager.get_registered();
+        assert_eq!(registered.len(), 2);
+        assert_eq!(registered[0], "path/a");
+        assert_eq!(registered[1], "path/b");
+    }
 }

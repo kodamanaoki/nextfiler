@@ -70,4 +70,42 @@ mod tests {
         assert_eq!(loaded.window.height, config.window.height);
         assert_eq!(loaded.window.splitter_pos, config.window.splitter_pos);
     }
+
+    #[test]
+    fn test_theme_config_default() {
+        let config = ThemeConfig::default();
+        // Since it derives Default, string defaults to empty
+        assert_eq!(config.mode, "");
+        assert_eq!(config.font_family, None);
+        assert_eq!(config.font_size, None);
+    }
+
+    #[test]
+    fn test_app_config_with_theme() {
+        let mut config = AppConfig::default();
+        config.theme = Some(ThemeConfig {
+            mode: "dark".to_string(),
+            font_family: Some("Consolas".to_string()),
+            font_size: Some(12),
+        });
+
+        let toml_str = toml::to_string(&config).expect("Failed to serialize");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+
+        let theme = loaded.theme.expect("Theme should be present");
+        assert_eq!(theme.mode, "dark");
+        assert_eq!(theme.font_family, Some("Consolas".to_string()));
+        assert_eq!(theme.font_size, Some(12));
+    }
+
+    #[test]
+    fn test_app_config_with_language() {
+        let mut config = AppConfig::default();
+        config.language = Some("ja".to_string());
+
+        let toml_str = toml::to_string(&config).expect("Failed to serialize");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+
+        assert_eq!(loaded.language, Some("ja".to_string()));
+    }
 }

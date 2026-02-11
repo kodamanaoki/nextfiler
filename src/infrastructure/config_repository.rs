@@ -63,4 +63,28 @@ mod tests {
 
         // Cleanup is handled automatically by NamedTempFile
     }
+
+    #[test]
+    fn test_load_nonexistent_file_returns_default() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("nonexistent_config.toml");
+        let repo = ConfigRepository::new(file_path.to_str().unwrap());
+
+        let config = repo.load();
+        // Should return default
+        assert_eq!(config.window.width, 1024);
+    }
+
+    #[test]
+    fn test_load_invalid_toml_returns_default() {
+        let temp_file = tempfile::NamedTempFile::new().unwrap();
+        // Write invalid TOML
+        fs::write(temp_file.path(), "invalid_toml_content = [").unwrap();
+
+        let repo = ConfigRepository::new(temp_file.path().to_str().unwrap());
+        let config = repo.load();
+
+        // Should return default and log error (logging not checked here)
+        assert_eq!(config.window.width, 1024);
+    }
 }
