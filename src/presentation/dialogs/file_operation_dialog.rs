@@ -317,7 +317,7 @@ impl FileOperationDialog {
             let _ = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("BUTTON"),
-                w!("OK"),
+                PCWSTR(windows::core::HSTRING::from(&crate::fl!("dialog-property-ok")).as_ptr()),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                 380,
                 65,
@@ -336,7 +336,9 @@ impl FileOperationDialog {
             let _ = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("BUTTON"),
-                w!("Cancel"),
+                PCWSTR(
+                    windows::core::HSTRING::from(&crate::fl!("dialog-property-cancel")).as_ptr(),
+                ),
                 WS_CHILD | WS_VISIBLE,
                 470,
                 65,

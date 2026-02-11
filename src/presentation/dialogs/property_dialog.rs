@@ -158,12 +158,6 @@ impl PropertyDialog {
                 state.chk_archive =
                     create_checkbox(&crate::fl!("dialog-property-archive"), 110, 104);
 
-                DialogHelper::apply_font_to_controls(
-                    window,
-                    &[1, 2, 101, 102, 103, 104],
-                    state.h_font,
-                );
-
                 // Set initial state
                 let set_check = |hwnd: HWND, attr: u32| {
                     let check = if (state.initial_attributes & attr) != 0 {
@@ -219,6 +213,12 @@ impl PropertyDialog {
                     None,
                 )
                 .unwrap();
+
+                DialogHelper::apply_font_to_controls(
+                    window,
+                    &[1, 2, 101, 102, 103, 104],
+                    state.h_font,
+                );
 
                 return LRESULT(0);
             }

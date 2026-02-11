@@ -111,9 +111,11 @@ impl WindowState {
             window,
             self.history_manager.clone(),
         );
-        if let Some(new_name) =
-            dialog.show("Rename", &current_name, self.ui_font.unwrap_or_default())
-        {
+        if let Some(new_name) = dialog.show(
+            &crate::fl!("toolbar-rename"),
+            &current_name,
+            self.ui_font.unwrap_or_default(),
+        ) {
             if new_name != current_name {
                 if self.file_service.is_some() {
                     let new_path = path

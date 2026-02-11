@@ -158,7 +158,6 @@ impl TimestampDialog {
                     (h_dtp, state.initial_time, state.h_font)
                 };
 
-                DialogHelper::apply_font_to_controls(window, &[1, 2], h_font);
                 let _ = SendMessageW(
                     dtp_handle,
                     WM_SETFONT,
@@ -179,7 +178,9 @@ impl TimestampDialog {
                 let _btn_ok = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
-                    w!("OK"),
+                    PCWSTR(
+                        windows::core::HSTRING::from(&crate::fl!("dialog-property-ok")).as_ptr(),
+                    ),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                     104,
                     60,
@@ -197,7 +198,10 @@ impl TimestampDialog {
                 let _btn_cancel = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
-                    w!("Cancel"),
+                    PCWSTR(
+                        windows::core::HSTRING::from(&crate::fl!("dialog-property-cancel"))
+                            .as_ptr(),
+                    ),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP,
                     194,
                     60,
@@ -210,6 +214,8 @@ impl TimestampDialog {
                     None,
                 )
                 .unwrap();
+
+                DialogHelper::apply_font_to_controls(window, &[1, 2], h_font);
 
                 let _ = SetFocus(Some(dtp_handle));
                 return LRESULT(0);
