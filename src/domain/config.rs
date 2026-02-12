@@ -24,6 +24,8 @@ pub struct WindowConfig {
     pub is_dual_pane: bool,
     pub show_tree_view: bool,
     pub splitter_pos: Option<f32>,
+    pub left_pane_path: Option<String>,
+    pub right_pane_path: Option<String>,
 }
 
 impl Default for WindowConfig {
@@ -37,6 +39,8 @@ impl Default for WindowConfig {
             is_dual_pane: false,
             show_tree_view: true,
             splitter_pos: None,
+            left_pane_path: None,
+            right_pane_path: None,
         }
     }
 }
@@ -57,6 +61,8 @@ mod tests {
         assert!(!config.is_dual_pane);
         assert!(config.show_tree_view);
         assert_eq!(config.splitter_pos, None);
+        assert_eq!(config.left_pane_path, None);
+        assert_eq!(config.right_pane_path, None);
     }
 
     #[test]

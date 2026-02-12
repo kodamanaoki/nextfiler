@@ -36,7 +36,13 @@ impl WindowState {
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     ) -> Self {
-        let start_path = std::path::PathBuf::from("C:\\");
+        let start_path = config
+            .window
+            .left_pane_path
+            .clone()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| std::path::PathBuf::from("C:\\"));
 
         let pane = Pane::new(
             start_path.clone(),
@@ -47,7 +53,14 @@ impl WindowState {
 
         let mut panes = vec![pane];
         if config.window.is_dual_pane {
-            let start_path2 = std::path::PathBuf::from("C:\\");
+            let start_path2 = config
+                .window
+                .right_pane_path
+                .clone()
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| std::path::PathBuf::from("C:\\"));
+
             let pane2 = Pane::new(
                 start_path2,
                 fs.clone(),

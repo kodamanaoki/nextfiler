@@ -144,6 +144,19 @@ impl WindowState {
                 }
             }
 
+            // Save pane paths
+            if !self.panes.is_empty() {
+                config.window.left_pane_path =
+                    Some(self.panes[0].get_current_path().to_string_lossy());
+            }
+
+            if self.panes.len() > 1 {
+                config.window.right_pane_path =
+                    Some(self.panes[1].get_current_path().to_string_lossy());
+            } else {
+                config.window.right_pane_path = None;
+            }
+
             if let Err(e) = repo.save(&config) {
                 log::error!("Failed to save config: {:?}", e);
             }
