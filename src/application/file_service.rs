@@ -204,3 +204,6 @@ impl FileService {
         }
     }
 }
+#[cfg(test)]
+#[path = "file_service_test.rs"]
+mod tests;

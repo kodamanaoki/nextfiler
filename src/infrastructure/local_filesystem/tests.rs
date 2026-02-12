@@ -229,3 +229,89 @@ fn test_update_last_modified() {
         diff_dir
     );
 }
+
+#[test]
+fn test_duplicate_item() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let file_path = temp_path.join("original.txt");
+    File::create(&file_path).expect("Failed to create file");
+
+    let fs = LocalFileSystem::new();
+    let new_name = "duplicate.txt";
+
+    fs.duplicate_item(&file_path, new_name, None)
+        .expect("Failed to duplicate item");
+
+    assert!(file_path.exists()); // Original should exist
+    assert!(temp_path.join(new_name).exists()); // Duplicate should exist
+}
+
+#[test]
+fn test_compress_items() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    // Create source files
+    let src1 = temp_path.join("file1.txt");
+    let src2 = temp_path.join("file2.txt");
+    {
+        use std::io::Write;
+        let mut f1 = File::create(&src1).unwrap();
+        f1.write_all(b"Hello").unwrap();
+        let mut f2 = File::create(&src2).unwrap();
+        f2.write_all(b"World").unwrap();
+    }
+
+    let zip_path = temp_path.join("archive.zip");
+    let fs = LocalFileSystem::new();
+
+    fs.compress_items(&[src1.clone(), src2.clone()], &zip_path, None)
+        .expect("Failed to compress items");
+
+    assert!(zip_path.exists());
+
+    // Verify zip content using zip crate
+    let file = File::open(&zip_path).unwrap();
+    let mut archive = zip::ZipArchive::new(file).unwrap();
+    assert_eq!(archive.len(), 2);
+    assert!(archive.by_name("file1.txt").is_ok());
+    assert!(archive.by_name("file2.txt").is_ok());
+}
+
+#[test]
+fn test_extract_items() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    // Create a zip file
+    let zip_path = temp_path.join("test.zip");
+    {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let file = File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+        zip.start_file("hello.txt", options).unwrap();
+        zip.write_all(b"Hello World").unwrap();
+        zip.finish().unwrap();
+    }
+
+    let extract_dir = temp_path.join("extracted");
+    std::fs::create_dir(&extract_dir).unwrap();
+
+    let fs = LocalFileSystem::new();
+    fs.extract_items(&zip_path, &extract_dir, None)
+        .expect("Failed to extract items");
+
+    let extracted_file = extract_dir.join("hello.txt");
+    assert!(extracted_file.exists());
+
+    let content = std::fs::read_to_string(extracted_file).unwrap();
+    assert_eq!(content, "Hello World");
+}
