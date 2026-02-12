@@ -4,7 +4,28 @@ NextFiler は **クリーンアーキテクチャ** を採用し、Win32 API 依
 
 ---
 
-## 1. レイヤー構成
+## 1. コーディング規約 (Coding Conventions)
+
+本プロジェクトでは以下の規約を厳格に適用します。
+
+### 1.1 モジュール構成
+*   **`mod.rs` の禁止**: 古いスタイルの `module/mod.rs` は使用せず、`module.rs` と `module/` ディレクトリのペアを使用する。
+*   **ディレクトリ構造**: `src/` 以下は Clean Architecture に従い、機能ごとに整理する。
+
+### 1.2 言語
+*   **完全日本語化**:
+    *   コード内のコメント、ドキュメント
+    *   Git のコミットメッセージ
+    *   ユーザーへの対話
+    *   これらはすべて**日本語**で行うこと。
+
+### 1.3 技術スタック
+*   **UIフレームワーク**: 外部のUIフレームワーク（Tauri, Iced等）は使用しない。
+*   **Win32 API**: `windows` クレートを使用し、Win32 API を直接呼び出して実装する。
+
+---
+
+## 2. レイヤー構成
 
 ```mermaid
 graph TB
@@ -42,6 +63,45 @@ graph TB
     Presentation --> Infrastructure
 ```
 
+### ディレクトリ構造詳細
+
+```text
+src/
+├── application/           # アプリケーション層
+│   ├── file_service.rs    # ファイル操作サービス
+│   ├── history_manager.rs # 履歴管理
+│   └── navigator.rs       # ナビゲーションロジック
+├── domain/                # ドメイン層
+│   ├── archive_provider.rs
+│   ├── config.rs
+│   ├── file_system.rs
+│   └── virtual_path.rs
+├── infrastructure/        # インフラストラクチャ層
+│   ├── local_filesystem/  # ローカルFS実装詳細
+│   ├── archive_filesystem.rs
+│   ├── config_repository.rs
+│   ├── filetime_utils.rs
+│   ├── i18n.rs
+│   ├── local_filesystem.rs
+│   └── zip_provider.rs
+├── presentation/          # プレゼンテーション層
+│   ├── components/        # UIコンポーネント (ListView, TreeView等)
+│   ├── dialogs/           # ダイアログ (FileOp, Property等)
+│   ├── keyboard/          # キーボード入力処理
+│   ├── windows/           # ウィンドウ管理
+│   ├── command_handler.rs # コマンドディスパッチ
+│   ├── constants.rs       # 定数定義
+│   ├── icon_helper.rs     # アイコン取得
+│   ├── image_loader.rs    # 画像読み込み
+│   ├── key_event_filter.rs
+│   └── theme.rs
+├── main.rs                # エントリーポイント
+├── application.rs         # アプリケーション層モジュール定義
+├── domain.rs              # ドメイン層モジュール定義
+├── infrastructure.rs      # インフラ層モジュール定義
+└── presentation.rs        # プレゼンテーション層モジュール定義
+```
+
 ---
 
 ## 2. 各層の責務
@@ -50,12 +110,12 @@ graph TB
 
 **純粋な Rust コードで構成されるビジネスロジック層。外部依存を持たない。**
 
-| モジュール | 責務 |
-|-----------|------|
-| `file_system.rs` | `FileSystem` トレイト、`FileItem`、`FileType` などのコアデータ型を定義 |
-| `virtual_path.rs` | 物理パスとアーカイブ内パスを統一的に扱う `VirtualPath` 型 |
-| `archive_provider.rs` | アーカイブ操作のための `ArchiveProvider` トレイト |
-| `config.rs` | 設定データのドメインモデル (`WindowConfig` 等) |
+| モジュール            | 責務                                                                   |
+| --------------------- | ---------------------------------------------------------------------- |
+| `file_system.rs`      | `FileSystem` トレイト、`FileItem`、`FileType` などのコアデータ型を定義 |
+| `virtual_path.rs`     | 物理パスとアーカイブ内パスを統一的に扱う `VirtualPath` 型              |
+| `archive_provider.rs` | アーカイブ操作のための `ArchiveProvider` トレイト                      |
+| `config.rs`           | 設定データのドメインモデル (`WindowConfig` 等)                         |
 
 ---
 
@@ -63,11 +123,11 @@ graph TB
 
 **ユースケースを実装するアプリケーションサービス層。Domain 層に依存。**
 
-| モジュール | 責務 |
-|-----------|------|
-| `navigator.rs` | ディレクトリ移動、親・子フォルダへのナビゲーションロジック |
-| `file_service.rs` | ファイル操作（コピー、移動、削除等）のオーケストレーション |
-| `history_manager.rs` | 履歴（前へ/次へ）の管理 |
+| モジュール           | 責務                                                       |
+| -------------------- | ---------------------------------------------------------- |
+| `navigator.rs`       | ディレクトリ移動、親・子フォルダへのナビゲーションロジック |
+| `file_service.rs`    | ファイル操作（コピー、移動、削除等）のオーケストレーション |
+| `history_manager.rs` | 履歴（前へ/次へ）の管理                                    |
 
 ---
 
@@ -75,13 +135,13 @@ graph TB
 
 **外部システム（ファイルシステム、設定ファイル等）との接続を担う。Domain 層のトレイトを実装。**
 
-| モジュール | 責務 |
-|-----------|------|
-| `local_filesystem.rs` | `FileSystem` トレイトの Windows ローカルファイルシステム実装 |
-| `archive_filesystem.rs` | `FileSystem` トレイトのアーカイブファイルシステム実装 |
-| `zip_provider.rs` | `ArchiveProvider` トレイトの ZIP 形式実装 |
-| `config_repository.rs` | `config.toml` からの設定読み書き |
-| `i18n.rs` | 国際化（多言語対応）の初期化と管理 |
+| モジュール              | 責務                                                         |
+| ----------------------- | ------------------------------------------------------------ |
+| `local_filesystem.rs`   | `FileSystem` トレイトの Windows ローカルファイルシステム実装 |
+| `archive_filesystem.rs` | `FileSystem` トレイトのアーカイブファイルシステム実装        |
+| `zip_provider.rs`       | `ArchiveProvider` トレイトの ZIP 形式実装                    |
+| `config_repository.rs`  | `config.toml` からの設定読み書き                             |
+| `i18n.rs`               | 国際化（多言語対応）の初期化と管理                           |
 
 ---
 
@@ -90,51 +150,51 @@ graph TB
 **Win32 API を使用した UI 層。ユーザー操作を受け取り、Application 層を呼び出す。**
 
 #### windows/
-| モジュール | 責務 |
-|-----------|------|
-| `main_window.rs` | メインウィンドウのメッセージループとイベントハンドリング |
-| `main_window_initializer.rs` | ウィンドウとコンポーネントの初期化 |
-| `main_window_layout.rs` | ウィンドウサイズ変更時のレイアウト計算 |
-| `main_window_actions.rs` | ファイル操作・ナビゲーションなどのアクション実行 |
-| `window_state.rs` | ウィンドウの状態管理（フォーカス、選択、テーマ等） |
+| モジュール                   | 責務                                                     |
+| ---------------------------- | -------------------------------------------------------- |
+| `main_window.rs`             | メインウィンドウのメッセージループとイベントハンドリング |
+| `main_window_initializer.rs` | ウィンドウとコンポーネントの初期化                       |
+| `main_window_layout.rs`      | ウィンドウサイズ変更時のレイアウト計算                   |
+| `main_window_actions.rs`     | ファイル操作・ナビゲーションなどのアクション実行         |
+| `window_state.rs`            | ウィンドウの状態管理（フォーカス、選択、テーマ等）       |
 
 #### components/
-| モジュール | 責務 |
-|-----------|------|
-| `listview.rs` | ファイル一覧のリストビュー |
-| `treeview.rs` | フォルダツリービュー |
-| `address_bar.rs` | アドレス入力バー |
-| `drive_bar.rs` | ドライブ選択ドロップダウン |
-| `toolbar.rs` | コマンドボタンツールバー |
-| `menu.rs` | メニューバー |
-| `status_bar.rs` | ステータスバー |
-| `pane.rs` | ペイン管理 |
+| モジュール       | 責務                       |
+| ---------------- | -------------------------- |
+| `listview.rs`    | ファイル一覧のリストビュー |
+| `treeview.rs`    | フォルダツリービュー       |
+| `address_bar.rs` | アドレス入力バー           |
+| `drive_bar.rs`   | ドライブ選択ドロップダウン |
+| `toolbar.rs`     | コマンドボタンツールバー   |
+| `menu.rs`        | メニューバー               |
+| `status_bar.rs`  | ステータスバー             |
+| `pane.rs`        | ペイン管理                 |
 
 #### dialogs/
-| モジュール | 責務 |
-|-----------|------|
-| `dialog_helper.rs` | ダイアログ共通処理（センタリング、フォント適用等） |
-| `file_operation_dialog.rs` | コピー/移動/削除時のパス入力ダイアログ |
-| `property_dialog.rs` | ファイルプロパティ表示ダイアログ |
-| `timestamp_dialog.rs` | タイムスタンプ変更ダイアログ |
+| モジュール                 | 責務                                               |
+| -------------------------- | -------------------------------------------------- |
+| `dialog_helper.rs`         | ダイアログ共通処理（センタリング、フォント適用等） |
+| `file_operation_dialog.rs` | コピー/移動/削除時のパス入力ダイアログ             |
+| `property_dialog.rs`       | ファイルプロパティ表示ダイアログ                   |
+| `timestamp_dialog.rs`      | タイムスタンプ変更ダイアログ                       |
 
 #### keyboard/
-| モジュール | 責務 |
-|-----------|------|
-| `constants.rs` | キーコード定数 |
+| モジュール      | 責務                     |
+| --------------- | ------------------------ |
+| `constants.rs`  | キーコード定数           |
 | `navigation.rs` | ナビゲーション系キー処理 |
-| `file_ops.rs` | ファイル操作系キー処理 |
-| `search.rs` | インクリメンタルサーチ |
-| `view_mode.rs` | 表示モード切替 |
+| `file_ops.rs`   | ファイル操作系キー処理   |
+| `search.rs`     | インクリメンタルサーチ   |
+| `view_mode.rs`  | 表示モード切替           |
 
 #### その他
-| モジュール | 責務 |
-|-----------|------|
-| `command_handler.rs` | キーボードコマンドのディスパッチ |
-| `key_event_filter.rs` | キーイベントのフィルタリング |
-| `theme.rs` | テーマ管理（ダークモード等） |
-| `icon_helper.rs` | ファイルアイコン取得 |
-| `image_loader.rs` | SVG/画像のロードと描画 |
+| モジュール            | 責務                             |
+| --------------------- | -------------------------------- |
+| `command_handler.rs`  | キーボードコマンドのディスパッチ |
+| `key_event_filter.rs` | キーイベントのフィルタリング     |
+| `theme.rs`            | テーマ管理（ダークモード等）     |
+| `icon_helper.rs`      | ファイルアイコン取得             |
+| `image_loader.rs`     | SVG/画像のロードと描画           |
 
 ---
 
@@ -208,12 +268,12 @@ sequenceDiagram
 
 ## 5. テスト戦略
 
-| 層 | テスト種別 | 備考 |
-|----|-----------|------|
-| Domain | ユニットテスト | `cargo test` で実行、モック不要 |
-| Application | ユニットテスト | `MockFileSystem` を使用 |
-| Infrastructure | 統合テスト | `tempfile` クレートを使用した実ファイル操作テスト |
-| Presentation | 手動テスト | Win32 API 依存のため自動化困難 |
+| 層             | テスト種別     | 備考                                              |
+| -------------- | -------------- | ------------------------------------------------- |
+| Domain         | ユニットテスト | `cargo test` で実行、モック不要                   |
+| Application    | ユニットテスト | `MockFileSystem` を使用                           |
+| Infrastructure | 統合テスト     | `tempfile` クレートを使用した実ファイル操作テスト |
+| Presentation   | 手動テスト     | Win32 API 依存のため自動化困難                    |
 
 ---
 
@@ -222,3 +282,10 @@ sequenceDiagram
 - [仕様書](specifications.md) - 機能要件と非機能要件
 - [TODOリスト](todo.md) - 未実装機能一覧
 - [キーバインド](key_bindings.md) - キーボードショートカット一覧
+
+---
+
+## 7. 現状 (Current Status)
+
+*   **TODO/FIXME**: コードベース内に残存する `TODO`, `FIXME` コメントはありません（0件）。
+*   **モジュール構成**: 全てのモジュールは `mod.rs` を使用しない新しいスタイルに移行済みです。
