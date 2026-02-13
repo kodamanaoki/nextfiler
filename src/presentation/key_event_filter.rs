@@ -53,33 +53,39 @@ impl KeyEventFilter {
                 }
             }
 
-            // 各コントロールのハンドルを取得
-            // GetDlgItem returns windows::core::Result<HWND>
+            // WindowState から状態とリストビューハンドルを取得
+            let state_ptr = GetWindowLongPtrW(self.main_hwnd, GWLP_USERDATA) as *mut WindowState;
+            let mut active_list_views = Vec::new();
+            let mut is_searching = false;
+            let mut show_tree_view = false;
+
+            if !state_ptr.is_null() {
+                let state = &*state_ptr;
+                is_searching = state.is_searching;
+                show_tree_view = state.show_tree_view;
+
+                for pane in &state.panes {
+                    if let Some(lv) = &pane.active_tab().list_view {
+                        active_list_views.push(lv.get_handle());
+                    }
+                }
+            }
+
+            // その他コントロールのハンドルを取得
             use crate::presentation::constants::id;
-            let list_hwnd =
-                GetDlgItem(Some(self.main_hwnd), id::LIST_VIEW).unwrap_or(HWND(null_mut()));
-            let list_hwnd2 =
-                GetDlgItem(Some(self.main_hwnd), id::LIST_VIEW_2).unwrap_or(HWND(null_mut()));
             let address_bar_hwnd =
                 GetDlgItem(Some(self.main_hwnd), id::ADDRESS_BAR).unwrap_or(HWND(null_mut()));
             let tree_hwnd =
                 GetDlgItem(Some(self.main_hwnd), id::TREE_VIEW).unwrap_or(HWND(null_mut()));
 
-            // WindowState から is_searching, show_tree_view を取得
-            let state_ptr = GetWindowLongPtrW(self.main_hwnd, GWLP_USERDATA) as *mut WindowState;
-            let (is_searching, show_tree_view) = if !state_ptr.is_null() {
-                ((*state_ptr).is_searching, (*state_ptr).show_tree_view)
-            } else {
-                (false, false)
-            };
+            // Ctrl キーの状態確認
+            let ctrl_pressed = GetKeyState(VK_CONTROL.0 as i32) < 0;
 
-            // フォーカス状態を確認 (再取得は不要だがコンテキスト維持のため)
-            let focus_hwnd = GetFocus();
+            // フォーカス状態の親を確認
             let focus_parent = GetParent(focus_hwnd).unwrap_or_default();
 
-            // '1', '2', '3' キーの処理（リストビューにフォーカスがある場合）
             if vkey == 0x31 || vkey == 0x32 || vkey == 0x33 {
-                let is_list_focus = focus_hwnd == list_hwnd || focus_hwnd == list_hwnd2;
+                let is_list_focus = active_list_views.iter().any(|&h| h == focus_hwnd);
                 if is_list_focus {
                     SendMessageW(
                         self.main_hwnd,
@@ -103,9 +109,6 @@ impl KeyEventFilter {
                 return true;
             }
 
-            // Ctrl キーの状態確認
-            let ctrl_pressed = GetKeyState(VK_CONTROL.0 as i32) < 0;
-
             // タブ操作ショートカット (Ctrl + Insert, Ctrl + F4, Ctrl + PageUp, Ctrl + PageDown)
             if ctrl_pressed
                 && (vkey == VK_INSERT.0
@@ -122,7 +125,7 @@ impl KeyEventFilter {
                 return true;
             }
 
-            let is_list_focus = message.hwnd == list_hwnd || message.hwnd == list_hwnd2;
+            let is_list_focus = active_list_views.iter().any(|&h| h == message.hwnd);
             let is_ab_focus = message.hwnd == address_bar_hwnd
                 || focus_hwnd == address_bar_hwnd
                 || focus_parent == address_bar_hwnd;

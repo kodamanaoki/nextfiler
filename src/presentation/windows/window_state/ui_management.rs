@@ -162,6 +162,9 @@ impl WindowState {
                     lv.set_selected_item(index_to_select);
                     lv.ensure_visible(index_to_select);
                 }
+
+                // Update tab text to reflect current folder name
+                pane.update_active_tab_text();
             }
         }
 

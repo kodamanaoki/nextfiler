@@ -39,7 +39,79 @@ impl TabControl {
                 None,
             )?;
 
+            // Subclassing to catch WM_MBUTTONUP and forward to parent
+            use windows::Win32::UI::WindowsAndMessaging::{GWLP_WNDPROC, SetWindowLongPtrW};
+            let old_proc = SetWindowLongPtrW(
+                handle,
+                GWLP_WNDPROC,
+                (Self::tab_subclass_proc as *const () as usize) as isize,
+            );
+            // Store old proc in USERDATA (simplest way for this pattern)
+            use windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA;
+            SetWindowLongPtrW(handle, GWLP_USERDATA, old_proc);
+
             Ok(Self { handle })
+        }
+    }
+
+    unsafe extern "system" fn tab_subclass_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT {
+        use windows::Win32::Foundation::LRESULT;
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CallWindowProcW, GWLP_USERDATA, GetParent, GetWindowLongPtrW, WM_MBUTTONUP,
+        };
+
+        if message == WM_MBUTTONUP {
+            let parent = unsafe { GetParent(window).unwrap_or(HWND(std::ptr::null_mut())) };
+            if !parent.is_invalid() {
+                // Convert coordinates from TabControl to MainWindow
+                let mut pt = POINT {
+                    x: (lparam.0 & 0xFFFF) as i32,
+                    y: ((lparam.0 >> 16) & 0xFFFF) as i32,
+                };
+                unsafe {
+                    let _ = ClientToScreen(window, &mut pt);
+                    let _ = ScreenToClient(parent, &mut pt);
+                }
+
+                let new_lparam = LPARAM(((pt.y << 16) | (pt.x & 0xFFFF)) as isize);
+                unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                        parent,
+                        WM_MBUTTONUP,
+                        Some(wparam),
+                        Some(new_lparam),
+                    );
+                }
+            }
+        }
+
+        let old_proc = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) };
+        if old_proc != 0 {
+            unsafe {
+                CallWindowProcW(
+                    Some(std::mem::transmute::<
+                        isize,
+                        unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                    >(old_proc)),
+                    window,
+                    message,
+                    wparam,
+                    lparam,
+                )
+            }
+        } else {
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+                    window, message, wparam, lparam,
+                )
+            }
         }
     }
 

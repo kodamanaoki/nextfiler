@@ -56,6 +56,9 @@ pub unsafe fn handle(
                     // Refresh UI
                     state.update_ui_state();
 
+                    // Restore focus to the list view in the active tab
+                    state.restore_active_pane_focus();
+
                     // Trigger layout and font apply
                     unsafe {
                         let mut rect = windows::Win32::Foundation::RECT::default();

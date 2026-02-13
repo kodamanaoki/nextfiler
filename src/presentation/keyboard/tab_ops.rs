@@ -50,6 +50,12 @@ pub unsafe fn handle(
             pane.active_tab_mut().list_view = Some(lv);
             if let Some(lv) = &pane.active_tab().list_view {
                 lv.set_visible(true);
+                // Set focus to the new list view
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(
+                        lv.get_handle(),
+                    ));
+                }
             }
         }
 
@@ -89,6 +95,8 @@ pub unsafe fn handle(
             }
             let _ = state.refresh_pane(pane_idx, None);
             state.update_ui_state();
+            // Restore focus to the list view in the newly active tab
+            state.restore_active_pane_focus();
             trigger_layout(window, state);
         }
         return Some(LRESULT(0));
@@ -120,6 +128,12 @@ pub unsafe fn handle(
 
             if let Some(lv) = &pane.active_tab().list_view {
                 lv.set_visible(true);
+                // Restore focus to the new active list view
+                unsafe {
+                    let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(
+                        lv.get_handle(),
+                    ));
+                }
             }
 
             let _ = state.refresh_pane(pane_idx, None);

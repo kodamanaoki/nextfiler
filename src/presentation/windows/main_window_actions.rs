@@ -260,6 +260,8 @@ impl MainWindowActions {
                             state.active_pane_index = idx; // Switch focus to this pane
                             let _ = state.refresh_pane(idx, None);
                             state.update_ui_state();
+                            // Restore focus to the list view in the newly active tab
+                            state.restore_active_pane_focus();
 
                             let mut rect = windows::Win32::Foundation::RECT::default();
                             unsafe {
