@@ -51,7 +51,7 @@ impl MainWindowLayout {
 
         // Content Area (ListView/TreeView)
         let gap = layout::SIDE_MARGIN;
-        let list_y = total_header_height; // 58
+        let list_y = total_header_height;
         let list_height = if height > total_header_height + sb_height {
             height - total_header_height - sb_height
         } else {
@@ -66,7 +66,11 @@ impl MainWindowLayout {
         }
 
         // List View Content Area
-        let content_x = tree_width + gap;
+        let content_x = if state.show_tree_view {
+            tree_width + gap
+        } else {
+            0
+        };
         let content_width = if width > content_x {
             width - content_x
         } else {
@@ -74,26 +78,59 @@ impl MainWindowLayout {
         };
 
         let pane_count = state.panes.len();
+        let tab_height = layout::TAB_CONTROL_HEIGHT;
+
         if pane_count == 1 {
-            if let Some(lv) = &state.panes[0].list_view {
-                lv.resize(content_x, list_y, content_width, list_height);
+            let pane = &mut state.panes[0];
+            if let Some(tc) = &pane.tab_control {
+                tc.resize(content_x, list_y, content_width, tab_height);
+            }
+            if let Some(lv) = &pane.active_tab().list_view {
+                lv.resize(
+                    content_x,
+                    list_y + tab_height,
+                    content_width,
+                    list_height - tab_height,
+                );
             }
         } else if pane_count == 2 {
             let split_x_rel = (state.splitter_pos * content_width as f32) as i32;
             let split_x_abs = content_x + split_x_rel;
 
             // Left Pane (Pane 0)
-            if let Some(lv) = &state.panes[0].list_view {
-                lv.resize(content_x, list_y, split_x_rel - gap, list_height);
+            {
+                let pane = &mut state.panes[0];
+                if let Some(tc) = &pane.tab_control {
+                    tc.resize(content_x, list_y, split_x_rel - gap, tab_height);
+                }
+                if let Some(lv) = &pane.active_tab().list_view {
+                    lv.resize(
+                        content_x,
+                        list_y + tab_height,
+                        split_x_rel - gap,
+                        list_height - tab_height,
+                    );
+                }
             }
             // Right Pane (Pane 1)
-            if let Some(lv) = &state.panes[1].list_view {
-                lv.resize(
-                    split_x_abs + gap,
-                    list_y,
-                    content_width - split_x_rel - gap,
-                    list_height,
-                );
+            {
+                let pane = &mut state.panes[1];
+                if let Some(tc) = &pane.tab_control {
+                    tc.resize(
+                        split_x_abs + gap,
+                        list_y,
+                        content_width - split_x_rel - gap,
+                        tab_height,
+                    );
+                }
+                if let Some(lv) = &pane.active_tab().list_view {
+                    lv.resize(
+                        split_x_abs + gap,
+                        list_y + tab_height,
+                        content_width - split_x_rel - gap,
+                        list_height - tab_height,
+                    );
+                }
             }
         }
     }

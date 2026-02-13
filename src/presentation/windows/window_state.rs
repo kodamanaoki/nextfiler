@@ -11,6 +11,7 @@ mod initialization;
 mod layout_config;
 mod search_controller;
 mod state;
+pub mod tab;
 mod tree_view_management;
 mod ui_management;
 

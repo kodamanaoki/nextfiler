@@ -68,6 +68,7 @@ impl WindowState {
                     if let Some(pane) = self.panes.get_mut(self.active_pane_index) {
                         use crate::domain::virtual_path::VirtualPath;
                         if pane
+                            .active_tab_mut()
                             .navigator
                             .set_path(VirtualPath::from_physical(tree_path))
                             .is_ok()

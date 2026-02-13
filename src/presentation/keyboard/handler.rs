@@ -36,6 +36,11 @@ impl KeyboardHandler {
             return res;
         }
 
+        // Tab Operations (Ctrl+T, Ctrl+W)
+        if let Some(res) = unsafe { super::tab_ops::handle(state, window, vkey, ctrl_pressed) } {
+            return res;
+        }
+
         // 検索中ならコマンドキー押下で検索終了
         if state.is_searching && is_command_key(vkey) {
             state.end_search();

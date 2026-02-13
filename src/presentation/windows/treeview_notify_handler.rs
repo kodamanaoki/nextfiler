@@ -24,6 +24,7 @@ pub unsafe fn handle(
                 let active_idx = state.active_pane_index;
                 // TreeViewからの選択は物理パスとみなして遷移
                 if state.panes[active_idx]
+                    .active_tab_mut()
                     .navigator
                     .set_path(VirtualPath::from_physical(path))
                     .is_ok()

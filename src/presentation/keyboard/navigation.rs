@@ -33,6 +33,7 @@ impl KeyboardHandler {
                 let active_idx = state.active_pane_index;
                 let virtual_path = crate::domain::virtual_path::VirtualPath::from_physical(path);
                 if state.panes[active_idx]
+                    .active_tab_mut()
                     .navigator
                     .set_path(virtual_path)
                     .is_ok()
@@ -43,7 +44,7 @@ impl KeyboardHandler {
                     state.history_manager.add_history(path_str);
 
                     let _ = state.refresh_active_pane(None);
-                    if let Some(lv) = &state.panes[active_idx].list_view {
+                    if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
                         let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                     }
                 }
@@ -51,7 +52,7 @@ impl KeyboardHandler {
             }
         } else if vkey == VK_SPACE.0 {
             let active_idx = state.active_pane_index;
-            if let Some(lv) = &state.panes[active_idx].list_view {
+            if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
                 if let Some(index) = lv.get_focused_item_index() {
                     lv.toggle_selection(index);
 
@@ -66,7 +67,7 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         } else if vkey == VK_HOME.0 {
             let active_idx = state.active_pane_index;
-            if let Some(lv) = &state.panes[active_idx].list_view {
+            if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
                 let count = lv.get_item_count();
                 if count > 0 {
                     let any_checked = lv.has_any_checked();
@@ -77,6 +78,7 @@ impl KeyboardHandler {
         } else if vkey == KEY_L {
             let active_idx = state.active_pane_index;
             let current_path_str = state.panes[active_idx]
+                .active_tab()
                 .navigator
                 .get_current_path()
                 .to_string_lossy();
@@ -98,12 +100,13 @@ impl KeyboardHandler {
                 let path = PathBuf::from(target_path);
                 let virtual_path = crate::domain::virtual_path::VirtualPath::from_physical(path);
                 if state.panes[active_idx]
+                    .active_tab_mut()
                     .navigator
                     .set_path(virtual_path)
                     .is_ok()
                 {
                     let _ = state.refresh_active_pane(None);
-                    if let Some(lv) = &state.panes[active_idx].list_view {
+                    if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
                         let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                     }
                 }
@@ -112,19 +115,23 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         } else if vkey == KEY_BACKSLASH {
             let active_idx = state.active_pane_index;
-            let current_path = state.panes[active_idx].navigator.get_current_path();
+            let current_path = state.panes[active_idx]
+                .active_tab()
+                .navigator
+                .get_current_path();
             if let Some(p) = current_path.as_physical_path() {
                 if let Some(root_path) = p.ancestors().last() {
                     let root_buf = root_path.to_path_buf();
                     let virtual_root =
                         crate::domain::virtual_path::VirtualPath::from_physical(root_buf);
                     if state.panes[active_idx]
+                        .active_tab_mut()
                         .navigator
                         .set_path(virtual_root)
                         .is_ok()
                     {
                         let _ = state.refresh_active_pane(Some(""));
-                        if let Some(lv) = &state.panes[active_idx].list_view {
+                        if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
                             let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                         }
                     }
@@ -145,7 +152,7 @@ impl KeyboardHandler {
             // リストビューにフォーカスがあるか確認
             let mut current_pane_index = None;
             for (i, pane) in state.panes.iter().enumerate() {
-                if let Some(lv) = &pane.list_view {
+                if let Some(lv) = &pane.active_tab().list_view {
                     if focus_hwnd == lv.get_handle() {
                         current_pane_index = Some(i);
                         break;
@@ -169,7 +176,7 @@ impl KeyboardHandler {
                 if !state.panes.is_empty() {
                     state.active_pane_index = 0;
                     state.update_ui_state();
-                    if let Some(lv) = &state.panes[0].list_view {
+                    if let Some(lv) = &state.panes[0].active_tab().list_view {
                         let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                     }
                 }
@@ -180,7 +187,7 @@ impl KeyboardHandler {
                     // Go to next pane
                     state.active_pane_index = next_idx;
                     state.update_ui_state();
-                    if let Some(lv) = &state.panes[next_idx].list_view {
+                    if let Some(lv) = &state.panes[next_idx].active_tab().list_view {
                         let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                     }
                 } else {
@@ -195,7 +202,7 @@ impl KeyboardHandler {
                         // Loop to Pane 0
                         state.active_pane_index = 0;
                         state.update_ui_state();
-                        if let Some(lv) = &state.panes[0].list_view {
+                        if let Some(lv) = &state.panes[0].active_tab().list_view {
                             let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                         }
                     }

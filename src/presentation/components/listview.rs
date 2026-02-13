@@ -84,6 +84,17 @@ impl ListView {
         }
     }
 
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            let cmd = if visible {
+                windows::Win32::UI::WindowsAndMessaging::SW_SHOW
+            } else {
+                windows::Win32::UI::WindowsAndMessaging::SW_HIDE
+            };
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(self.handle, cmd);
+        }
+    }
+
     pub fn set_columns(&self) {
         unsafe {
             let columns = [
@@ -109,7 +120,7 @@ impl ListView {
                     ..Default::default()
                 };
 
-                SendMessageW(
+                let _ = SendMessageW(
                     self.handle,
                     windows::Win32::UI::Controls::LVM_INSERTCOLUMNW,
                     Some(WPARAM(index)),

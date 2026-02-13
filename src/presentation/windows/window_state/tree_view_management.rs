@@ -13,6 +13,7 @@ impl WindowState {
 
     pub fn sync_tree_with_current_path(&mut self) {
         let current_path = self.panes[self.active_pane_index]
+            .active_tab()
             .navigator
             .get_current_path()
             .to_path_buf();

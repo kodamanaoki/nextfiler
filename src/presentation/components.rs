@@ -4,5 +4,6 @@ pub mod listview;
 pub mod menu;
 pub mod pane;
 pub mod status_bar;
+pub mod tab_control;
 pub mod toolbar;
 pub mod treeview;

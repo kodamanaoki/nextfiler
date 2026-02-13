@@ -37,13 +37,13 @@ impl CommandHandler {
         } else if id_val == menu::IDM_FILE_OPEN {
             let active_idx = state.active_pane_index;
             let mut target_virtual_path = None;
-
-            if let Some(lv) = &state.panes[active_idx].list_view {
+            let active_pane = &state.panes[active_idx];
+            if let Some(lv) = &active_pane.active_tab().list_view {
                 if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
+                    if let Some(item) = active_pane.active_tab().current_items.get(index as usize) {
                         match item.file_type {
                             crate::domain::FileType::Directory => {
-                                let current = state.panes[active_idx].navigator.get_current_path();
+                                let current = active_pane.active_tab().navigator.get_current_path();
                                 target_virtual_path = Some(current.join(&item.name));
                             }
                             crate::domain::FileType::Archive => {
@@ -77,7 +77,12 @@ impl CommandHandler {
             }
 
             if let Some(path) = target_virtual_path {
-                if state.panes[active_idx].navigator.set_path(path).is_ok() {
+                if state.panes[active_idx]
+                    .active_tab_mut()
+                    .navigator
+                    .set_path(path)
+                    .is_ok()
+                {
                     let _ = state.refresh_active_pane(Some(""));
                 }
             }
@@ -142,9 +147,10 @@ impl CommandHandler {
             }
         } else if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
             let active_idx = state.active_pane_index;
-            if let Some(lv) = &state.panes[active_idx].list_view {
+            let active_pane = &state.panes[active_idx];
+            if let Some(lv) = &active_pane.active_tab().list_view {
                 if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
+                    if let Some(item) = active_pane.active_tab().current_items.get(index as usize) {
                         let current_name = item.name.clone();
                         let dialog =
                             crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
@@ -229,7 +235,12 @@ impl CommandHandler {
                             let active_idx = state.active_pane_index;
                             let vpath =
                                 crate::domain::virtual_path::VirtualPath::from_physical(path);
-                            if state.panes[active_idx].navigator.set_path(vpath).is_ok() {
+                            if state.panes[active_idx]
+                                .active_tab_mut()
+                                .navigator
+                                .set_path(vpath)
+                                .is_ok()
+                            {
                                 // Add to history
                                 state.history_manager.add_history(drive_str.clone());
                                 if let Some(ab) = &state.address_bar {
@@ -240,7 +251,7 @@ impl CommandHandler {
                                 let _ = state.refresh_active_pane(Some(""));
 
                                 // Set focus to ListView
-                                if let Some(lv) = &state.panes[active_idx].list_view {
+                                if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
                                     let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                                 }
                             }
@@ -290,10 +301,15 @@ impl CommandHandler {
                         // TODO: Support Archive navigation from address bar (parsing path string)
                         // For now assume physical
                         let vpath = crate::domain::virtual_path::VirtualPath::from_physical(path);
-                        if state.panes[active_idx].navigator.set_path(vpath).is_ok() {
+                        if state.panes[active_idx]
+                            .active_tab_mut()
+                            .navigator
+                            .set_path(vpath)
+                            .is_ok()
+                        {
                             let _ = state.refresh_active_pane(None);
                             // Set focus back to ListView?
-                            if let Some(lv) = &state.panes[active_idx].list_view {
+                            if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
                                 let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                             }
                         }

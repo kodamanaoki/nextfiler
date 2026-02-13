@@ -52,7 +52,7 @@ impl WindowState {
     pub fn find_matching_item_from(&self, start_after: Option<i32>) -> Option<i32> {
         let pane = self.panes.get(self.active_pane_index)?;
         let query_lower = self.search_query.to_lowercase();
-        let item_count = pane.current_items.len() as i32;
+        let item_count = pane.active_tab().current_items.len() as i32;
 
         if item_count == 0 {
             return None;
@@ -66,7 +66,7 @@ impl WindowState {
         // start_idxから先頭に戻って一周検索
         for offset in 0..item_count {
             let i = ((start_idx + offset) % item_count) as usize;
-            if pane.current_items[i]
+            if pane.active_tab().current_items[i]
                 .name
                 .to_lowercase()
                 .starts_with(&query_lower)

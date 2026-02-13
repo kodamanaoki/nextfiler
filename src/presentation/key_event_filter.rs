@@ -3,16 +3,18 @@
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
 use crate::presentation::keyboard::constants::{
-    KEY_1, KEY_2, KEY_3, KEY_A, KEY_B, KEY_BACKSLASH, KEY_C, KEY_D, KEY_E, KEY_I, KEY_K, KEY_L,
-    KEY_M, KEY_N, KEY_P, KEY_R, KEY_T, KEY_U, KEY_X,
+    KEY_1, KEY_2, KEY_3, KEY_A, KEY_B, KEY_BACKSLASH, KEY_C, KEY_D, KEY_E, KEY_F4, KEY_I,
+    KEY_INSERT, KEY_K, KEY_L, KEY_M, KEY_N, KEY_P, KEY_PAGEDOWN, KEY_PAGEUP, KEY_R, KEY_T, KEY_U,
+    KEY_X,
 };
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F5, VK_HOME,
-    VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetFocus, GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F4, VK_F5,
+    VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetDlgItem, GetParent, GetWindowLongPtrW, MSG, SendMessageW, WM_KEYDOWN,
@@ -89,8 +91,28 @@ impl KeyEventFilter {
                 }
             }
 
-            // Tab キーの処理
+            // Tab キーの処理 (既存の Tab 単体はペイン間移動などで使う可能性があるが、
+            // 現状は WM_APP_KEY_EVENT に飛ばしている)
             if vkey == VK_TAB.0 {
+                SendMessageW(
+                    self.main_hwnd,
+                    WM_APP_KEY_EVENT,
+                    Some(WPARAM(vkey as usize)),
+                    Some(LPARAM(0)),
+                );
+                return true;
+            }
+
+            // Ctrl キーの状態確認
+            let ctrl_pressed = GetKeyState(VK_CONTROL.0 as i32) < 0;
+
+            // タブ操作ショートカット (Ctrl + Insert, Ctrl + F4, Ctrl + PageUp, Ctrl + PageDown)
+            if ctrl_pressed
+                && (vkey == VK_INSERT.0
+                    || vkey == VK_F4.0
+                    || vkey == VK_PRIOR.0
+                    || vkey == VK_NEXT.0)
+            {
                 SendMessageW(
                     self.main_hwnd,
                     WM_APP_KEY_EVENT,
@@ -211,6 +233,8 @@ impl KeyEventFilter {
             || vkey == KEY_N // Added KEY_N
             || vkey == KEY_E
             || vkey == KEY_I
+            || vkey == KEY_P
+            || vkey == KEY_U
             || vkey == KEY_T
             || vkey == KEY_B
             || vkey == VK_DELETE.0
@@ -219,8 +243,10 @@ impl KeyEventFilter {
             || vkey == KEY_A
             || vkey == KEY_R
             || vkey == KEY_X
-            || vkey == KEY_P
-            || vkey == KEY_U
+            || vkey == KEY_INSERT
+            || vkey == KEY_F4
+            || vkey == KEY_PAGEUP
+            || vkey == KEY_PAGEDOWN
             || vkey == KEY_BACKSLASH
             || vkey == VK_ESCAPE.0
             || (ctrl_pressed && is_alpha) // Ctrl+A-Z でインクリメンタルサーチ開始

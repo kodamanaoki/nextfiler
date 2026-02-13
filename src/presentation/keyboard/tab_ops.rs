@@ -1,0 +1,146 @@
+use crate::presentation::components::listview::ListView;
+use crate::presentation::constants::id;
+use crate::presentation::windows::window_state::WindowState;
+use windows::Win32::Foundation::{HWND, LRESULT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR};
+
+pub unsafe fn handle(
+    state: &mut WindowState,
+    window: HWND,
+    vkey: u16,
+    ctrl_pressed: bool,
+) -> Option<LRESULT> {
+    if !ctrl_pressed {
+        return None;
+    }
+
+    if vkey == VK_INSERT.0 {
+        // New Tab (Ctrl+Insert)
+        let new_tab_index;
+        let listview_id;
+        let pane_idx = state.active_pane_index;
+
+        {
+            let pane = &mut state.panes[pane_idx];
+            let current_path = pane.get_current_path().to_path_buf();
+            new_tab_index = pane.add_tab(current_path);
+
+            // Hide current list view
+            if let Some(lv) = &pane.active_tab().list_view {
+                lv.set_visible(false);
+            }
+
+            pane.active_tab_index = new_tab_index;
+            listview_id = if pane_idx == 0 {
+                id::LIST_VIEW
+            } else {
+                id::LIST_VIEW_2
+            };
+        }
+
+        // Create new ListView for the new tab
+        if let Ok(lv) = ListView::new(window, listview_id) {
+            lv.set_columns();
+            // Apply theme and font if possible
+            if let Some(font) = state.ui_font {
+                lv.apply_theme(&state.theme, font);
+            }
+
+            let pane = &mut state.panes[pane_idx];
+            pane.active_tab_mut().list_view = Some(lv);
+            if let Some(lv) = &pane.active_tab().list_view {
+                lv.set_visible(true);
+            }
+        }
+
+        let _ = state.refresh_pane(pane_idx, None);
+        state.update_ui_state();
+        trigger_layout(window, state);
+        return Some(LRESULT(0));
+    }
+
+    if vkey == VK_F4.0 {
+        // Close Tab (Ctrl+F4)
+        let pane_idx = state.active_pane_index;
+        let mut old_lv_handle = None;
+        let success;
+
+        {
+            let pane = &mut state.panes[pane_idx];
+            let close_idx = pane.active_tab_index;
+
+            if let Some(lv) = &pane.tabs[close_idx].list_view {
+                old_lv_handle = Some(lv.get_handle());
+            }
+
+            success = pane.remove_tab(close_idx);
+        }
+
+        if success {
+            if let Some(hwnd) = old_lv_handle {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                }
+            }
+
+            let pane = &mut state.panes[pane_idx];
+            if let Some(lv) = &pane.active_tab().list_view {
+                lv.set_visible(true);
+            }
+            let _ = state.refresh_pane(pane_idx, None);
+            state.update_ui_state();
+            trigger_layout(window, state);
+        }
+        return Some(LRESULT(0));
+    }
+
+    if vkey == VK_PRIOR.0 || vkey == VK_NEXT.0 {
+        // Tab switching (Ctrl+PageUp / Ctrl+PageDown)
+        let pane_idx = state.active_pane_index;
+
+        let pane = &mut state.panes[pane_idx];
+        let tab_count = pane.tabs.len();
+        if tab_count > 1 {
+            // Hide current
+            if let Some(lv) = &pane.active_tab().list_view {
+                lv.set_visible(false);
+            }
+
+            if vkey == VK_PRIOR.0 {
+                // Previous (Ctrl+PageUp)
+                pane.active_tab_index = (pane.active_tab_index + tab_count - 1) % tab_count;
+            } else {
+                // Next (Ctrl+PageDown)
+                pane.active_tab_index = (pane.active_tab_index + 1) % tab_count;
+            }
+
+            if let Some(tc) = &pane.tab_control {
+                tc.set_current_sel(pane.active_tab_index);
+            }
+
+            if let Some(lv) = &pane.active_tab().list_view {
+                lv.set_visible(true);
+            }
+
+            let _ = state.refresh_pane(pane_idx, None);
+            state.update_ui_state();
+            trigger_layout(window, state);
+        }
+        return Some(LRESULT(0));
+    }
+
+    None
+}
+
+fn trigger_layout(window: HWND, state: &mut WindowState) {
+    unsafe {
+        let mut rect = windows::Win32::Foundation::RECT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
+        crate::presentation::windows::main_window_layout::MainWindowLayout::layout(
+            window,
+            state,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+        );
+    }
+}

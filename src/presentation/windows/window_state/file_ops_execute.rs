@@ -4,9 +4,13 @@ use windows::core::PCWSTR;
 
 impl WindowState {
     pub fn handle_edit_file(&self, active_idx: usize, window: HWND) {
-        if let Some(lv) = &self.panes[active_idx].list_view {
+        if let Some(lv) = &self.panes[active_idx].active_tab().list_view {
             if let Some(index) = lv.get_focused_item_index() {
-                if let Some(item) = self.panes[active_idx].current_items.get(index as usize) {
+                if let Some(item) = self.panes[active_idx]
+                    .active_tab()
+                    .current_items
+                    .get(index as usize)
+                {
                     if !item.file_type.is_dir() {
                         use windows::Win32::UI::Shell::ShellExecuteW;
                         use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;

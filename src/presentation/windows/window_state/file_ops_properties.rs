@@ -8,9 +8,10 @@ use windows::core::PCWSTR;
 
 impl WindowState {
     pub fn handle_show_file_properties(&mut self, active_idx: usize, window: HWND) {
-        let path = if let Some(lv) = &self.panes[active_idx].list_view {
+        let path = if let Some(lv) = &self.panes[active_idx].active_tab().list_view {
             if let Some(index) = lv.get_focused_item_index() {
                 self.panes[active_idx]
+                    .active_tab()
                     .current_items
                     .get(index as usize)
                     .map(|item| item.path.clone())
@@ -47,9 +48,10 @@ impl WindowState {
     }
 
     pub fn handle_show_properties(&mut self, active_idx: usize, window: HWND) {
-        let item_data = if let Some(lv) = &self.panes[active_idx].list_view {
+        let item_data = if let Some(lv) = &self.panes[active_idx].active_tab().list_view {
             if let Some(index) = lv.get_focused_item_index() {
                 self.panes[active_idx]
+                    .active_tab()
                     .current_items
                     .get(index as usize)
                     .map(|item| (item.path.clone(), item.name.clone(), item.attributes))
@@ -96,12 +98,12 @@ impl WindowState {
             let mut targets = Vec::new();
             let mut default_time = SystemTime::now();
 
-            if let Some(lv) = &pane.list_view {
+            if let Some(lv) = &pane.active_tab().list_view {
                 // Check selection first
                 let indices = lv.get_selected_item_indices();
                 if !indices.is_empty() {
                     for idx in indices {
-                        if let Some(item) = pane.current_items.get(idx as usize) {
+                        if let Some(item) = pane.active_tab().current_items.get(idx as usize) {
                             targets.push(item.path.clone());
                             // Use the first item's time as default
                             if targets.len() == 1 {
@@ -114,7 +116,7 @@ impl WindowState {
                 } else {
                     // Fallback to focused item
                     if let Some(idx) = lv.get_focused_item_index() {
-                        if let Some(item) = pane.current_items.get(idx as usize) {
+                        if let Some(item) = pane.active_tab().current_items.get(idx as usize) {
                             targets.push(item.path.clone());
                             if let Some(t) = item.last_modified {
                                 default_time = t;

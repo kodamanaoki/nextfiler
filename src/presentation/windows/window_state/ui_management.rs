@@ -52,7 +52,7 @@ impl WindowState {
                     let text = crate::fl!("status-processing", count = self.processing_tasks_count);
                     sb.set_text(&text);
                 } else {
-                    let count = pane.current_items.len();
+                    let count = pane.active_tab().current_items.len();
                     let text = crate::fl!("status-items", count = count);
                     sb.set_text(&text);
                 }
@@ -66,7 +66,8 @@ impl WindowState {
         target_name: Option<&str>,
     ) -> Result<(), windows::core::Error> {
         if let Some(pane) = self.panes.get_mut(pane_index) {
-            if let Some(lv) = &pane.list_view {
+            let tab = pane.active_tab_mut();
+            if let Some(lv) = &tab.list_view {
                 // Determine selection strategy
                 let mut pending_selection = None;
 
@@ -75,7 +76,7 @@ impl WindowState {
                     // Will look for name match later
                 }
                 // Priority 2: Temp focused index (e.g. after delete)
-                else if let Some(idx) = pane.temp_focused_index {
+                else if let Some(idx) = tab.temp_focused_index {
                     pending_selection = Some(idx);
                 }
                 // Priority 3: Current selection (e.g. reload)
@@ -87,7 +88,7 @@ impl WindowState {
                 lv.delete_all_items();
 
                 // Note: list_current() returns items from the current path
-                pane.current_items = pane
+                tab.current_items = tab
                     .navigator
                     .list_current()
                     .map_err(|_| windows::core::Error::from_win32())?;
@@ -95,7 +96,7 @@ impl WindowState {
                 let mut index_to_select = 0; // Default to first item
                 let mut target_index_found = None;
 
-                for (i, item) in pane.current_items.iter().enumerate() {
+                for (i, item) in tab.current_items.iter().enumerate() {
                     if let Some(target) = target_name {
                         if item.name == target {
                             target_index_found = Some(i as i32);
@@ -135,9 +136,9 @@ impl WindowState {
                 // Determine final selection index
                 if let Some(idx) = target_index_found {
                     index_to_select = idx;
-                } else if let Some(idx) = pane.temp_focused_index {
+                } else if let Some(idx) = tab.temp_focused_index {
                     // Restore index with bounds checking (handle deletion case)
-                    let count = pane.current_items.len() as i32;
+                    let count = tab.current_items.len() as i32;
                     if count > 0 {
                         if idx >= count {
                             index_to_select = count - 1;
@@ -145,10 +146,10 @@ impl WindowState {
                             index_to_select = idx;
                         }
                     }
-                    pane.temp_focused_index = None; // Consumed
+                    tab.temp_focused_index = None; // Consumed
                 } else if let Some(idx) = pending_selection {
                     // Restore old selection if valid
-                    if (idx as usize) < pane.current_items.len() {
+                    if (idx as usize) < tab.current_items.len() {
                         index_to_select = idx;
                     }
                 } else if target_name == Some("") {
@@ -157,7 +158,7 @@ impl WindowState {
                 }
 
                 // Apply selection
-                if !pane.current_items.is_empty() {
+                if !tab.current_items.is_empty() {
                     lv.set_selected_item(index_to_select);
                     lv.ensure_visible(index_to_select);
                 }
@@ -188,7 +189,20 @@ impl WindowState {
                 // Init ListView with ID 5
                 if let Ok(lv) = ListView::new(window, ID_LISTVIEW_2) {
                     lv.set_columns();
-                    pane.list_view = Some(lv);
+                    if let Some(font) = self.ui_font {
+                        lv.apply_theme(&self.theme, font);
+                    }
+                    pane.active_tab_mut().list_view = Some(lv);
+                }
+
+                // Initialize TabControl for Pane 1
+                if let Ok(tc2) = crate::presentation::components::tab_control::TabControl::new(
+                    window,
+                    crate::presentation::constants::id::TAB_CONTROL_2,
+                ) {
+                    tc2.apply_font(self.ui_font.unwrap_or_default());
+                    pane.tab_control = Some(tc2);
+                    pane.sync_tabs();
                 }
 
                 self.panes.push(pane);
@@ -201,7 +215,7 @@ impl WindowState {
             }
         } else if self.panes.len() > 1 {
             // Destroy ListView of 2nd pane
-            if let Some(lv) = &self.panes[1].list_view {
+            if let Some(lv) = &self.panes[1].active_tab().list_view {
                 unsafe {
                     let _ = DestroyWindow(lv.get_handle());
                 }

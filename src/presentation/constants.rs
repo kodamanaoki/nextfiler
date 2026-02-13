@@ -6,6 +6,7 @@ pub mod layout {
     pub const TOOLBAR_HEIGHT: i32 = 32;
     pub const BOTTOM_MARGIN: i32 = 6;
     pub const STATUS_BAR_HEIGHT: i32 = 30;
+    pub const TAB_CONTROL_HEIGHT: i32 = 30;
     pub const SPLITTER_HIT_TEST_TOLERANCE: i32 = 5;
 
     pub const MIN_WINDOW_WIDTH: i32 = 640;
@@ -23,6 +24,8 @@ pub mod id {
     pub const TREE_VIEW: i32 = 4;
     pub const LIST_VIEW: i32 = 5;
     pub const LIST_VIEW_2: i32 = 6;
+    pub const TAB_CONTROL_1: i32 = 7;
+    pub const TAB_CONTROL_2: i32 = 8;
 
     // Dialog Controls (Common)
     pub const ID_OK: i32 = 1;

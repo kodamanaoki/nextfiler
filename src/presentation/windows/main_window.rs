@@ -232,6 +232,17 @@ impl MainWindow {
                         hwnd, msg, wparam, lparam,
                     )
                 }
+                windows::Win32::UI::WindowsAndMessaging::WM_MBUTTONUP => {
+                    use crate::presentation::windows::main_window_actions::MainWindowActions;
+                    if !state_ptr.is_null() {
+                        let state = &mut *state_ptr;
+                        MainWindowActions::handle_wm_mbutton_up(state, hwnd, lparam)
+                    } else {
+                        windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+                            hwnd, msg, wparam, lparam,
+                        )
+                    }
+                }
                 windows::Win32::UI::WindowsAndMessaging::WM_GETMINMAXINFO => {
                     let minmax =
                         lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::MINMAXINFO;

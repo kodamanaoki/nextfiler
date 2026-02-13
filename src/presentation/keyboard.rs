@@ -7,6 +7,7 @@ pub mod file_ops;
 pub mod handler;
 pub mod navigation;
 pub mod search;
+pub mod tab_ops;
 pub mod tree_ops;
 pub mod view_mode;
 

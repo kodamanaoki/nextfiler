@@ -28,7 +28,7 @@ impl KeyboardHandler {
 
             use crate::presentation::windows::window_state::FocusedPane;
             if state.last_focused_pane != FocusedPane::TreeView {
-                if let Some(lv) = &state.panes[0].list_view {
+                if let Some(lv) = &state.panes[0].active_tab().list_view {
                     let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                 }
             }

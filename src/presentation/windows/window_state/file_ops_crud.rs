@@ -58,9 +58,10 @@ impl WindowState {
     }
 
     pub fn handle_duplicate_file(&mut self, active_idx: usize, window: HWND) {
-        let item_data = if let Some(lv) = &self.panes[active_idx].list_view {
+        let item_data = if let Some(lv) = &self.panes[active_idx].active_tab().list_view {
             if let Some(index) = lv.get_focused_item_index() {
                 self.panes[active_idx]
+                    .active_tab()
                     .current_items
                     .get(index as usize)
                     .map(|item| item.path.clone())

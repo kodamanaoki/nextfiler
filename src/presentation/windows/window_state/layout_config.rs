@@ -23,7 +23,7 @@ impl WindowState {
 
         // Panes (ListViews)
         for pane in &self.panes {
-            if let Some(lv) = &pane.list_view {
+            if let Some(lv) = &pane.active_tab().list_view {
                 lv.apply_theme(&self.theme, h_font);
             }
         }
@@ -111,7 +111,7 @@ impl WindowState {
     }
 
     pub fn restore_listview_focus(&self) {
-        if let Some(lv) = &self.panes[self.active_pane_index].list_view {
+        if let Some(lv) = &self.panes[self.active_pane_index].active_tab().list_view {
             unsafe {
                 let _ = SetFocus(Some(lv.get_handle()));
             }

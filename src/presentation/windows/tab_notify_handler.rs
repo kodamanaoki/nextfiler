@@ -1,0 +1,79 @@
+use crate::presentation::windows::window_state::WindowState;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT};
+use windows::Win32::UI::Controls::{NMHDR, TCN_SELCHANGE};
+use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+pub unsafe fn handle(
+    state: &mut WindowState,
+    window: HWND,
+    _lparam: LPARAM,
+    nmhdr: *const NMHDR,
+    code: u32,
+) -> Option<LRESULT> {
+    if code == TCN_SELCHANGE {
+        let hwnd_from = unsafe { (*nmhdr).hwndFrom };
+
+        // Identify which pane's tab control sent the notification
+        let mut pane_idx = None;
+        for (i, pane) in state.panes.iter().enumerate() {
+            if let Some(tc) = &pane.tab_control {
+                if tc.get_handle() == hwnd_from {
+                    pane_idx = Some(i);
+                    break;
+                }
+            }
+        }
+
+        if let Some(idx) = pane_idx {
+            // Get current selection from TabControl
+            let sel = unsafe {
+                SendMessageW(
+                    hwnd_from,
+                    windows::Win32::UI::Controls::TCM_GETCURSEL,
+                    None,
+                    None,
+                )
+            };
+            if sel.0 >= 0 {
+                let new_tab_index = sel.0 as usize;
+                let pane = &mut state.panes[idx];
+
+                if new_tab_index < pane.tabs.len() && new_tab_index != pane.active_tab_index {
+                    // Hide current list view
+                    if let Some(lv) = &pane.active_tab().list_view {
+                        lv.set_visible(false);
+                    }
+
+                    // Switch tab
+                    pane.active_tab_index = new_tab_index;
+                    state.active_pane_index = idx;
+
+                    // Show new list view
+                    if let Some(lv) = &pane.active_tab().list_view {
+                        lv.set_visible(true);
+                    }
+
+                    // Refresh UI
+                    state.update_ui_state();
+
+                    // Trigger layout and font apply
+                    unsafe {
+                        let mut rect = windows::Win32::Foundation::RECT::default();
+                        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(
+                            window, &mut rect,
+                        );
+                        super::main_window_layout::MainWindowLayout::layout(
+                            window,
+                            state,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                        );
+                    }
+
+                    return Some(LRESULT(0));
+                }
+            }
+        }
+    }
+    None
+}

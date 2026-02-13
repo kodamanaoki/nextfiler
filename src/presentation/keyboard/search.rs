@@ -28,9 +28,11 @@ impl KeyboardHandler {
 
                 {
                     let active_pane = &state.panes[state.active_pane_index];
-                    if let Some(lv) = &active_pane.list_view {
+                    if let Some(lv) = &active_pane.active_tab().list_view {
                         if let Some(idx) = lv.get_focused_item_index() {
-                            if let Some(item) = active_pane.current_items.get(idx as usize) {
+                            if let Some(item) =
+                                active_pane.active_tab().current_items.get(idx as usize)
+                            {
                                 if item.name.to_lowercase().starts_with(c_lower) {
                                     start_from_current = true;
                                     current_focused_index = Some(idx);
@@ -76,7 +78,7 @@ impl KeyboardHandler {
         };
 
         if let Some(index) = state.find_matching_item_from(start_from) {
-            if let Some(lv) = &state.panes[state.active_pane_index].list_view {
+            if let Some(lv) = &state.panes[state.active_pane_index].active_tab().list_view {
                 lv.clear_all_selection_and_focus();
                 lv.set_selected_item(index);
                 lv.ensure_visible(index);

@@ -38,11 +38,20 @@ pub unsafe fn handle(
             } else if vkey == VK_BACK.0 {
                 // Backspace - Go up
                 let active_idx = state.active_pane_index;
-                let current_path = state.panes[active_idx].navigator.get_current_path().clone();
+                let current_path = state.panes[active_idx]
+                    .active_tab()
+                    .navigator
+                    .get_current_path()
+                    .clone();
                 // 遷移前のフォルダ名を取得（フォーカス復帰用）
                 let target_name = current_path.file_name();
 
-                if state.panes[active_idx].navigator.go_up().is_ok() {
+                if state.panes[active_idx]
+                    .active_tab_mut()
+                    .navigator
+                    .go_up()
+                    .is_ok()
+                {
                     let _ = state.refresh_active_pane(target_name.as_deref());
                 }
             }
@@ -55,27 +64,47 @@ pub unsafe fn handle(
             let active_idx = state.active_pane_index;
             let mut target_select_name = Some("".to_string()); // Default to reset to top
 
-            if let Some(lv) = &state.panes[active_idx].list_view {
+            if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
                 if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = state.panes[active_idx].current_items.get(index as usize) {
+                    if let Some(item) = state.panes[active_idx]
+                        .active_tab()
+                        .current_items
+                        .get(index as usize)
+                    {
                         match item.file_type {
                             crate::domain::FileType::ParentDir => {
                                 // 遷移前のフォルダ名（現在のカレント）を取得
-                                let current_path =
-                                    state.panes[active_idx].navigator.get_current_path().clone();
+                                let current_path = state.panes[active_idx]
+                                    .active_tab()
+                                    .navigator
+                                    .get_current_path()
+                                    .clone();
                                 if let Some(name) = current_path.file_name() {
                                     target_select_name = Some(name);
                                 }
 
-                                if state.panes[active_idx].navigator.go_up().is_ok() {
+                                if state.panes[active_idx]
+                                    .active_tab_mut()
+                                    .navigator
+                                    .go_up()
+                                    .is_ok()
+                                {
                                     let _ =
                                         state.refresh_active_pane(target_select_name.as_deref());
                                 }
                             }
                             crate::domain::FileType::Directory => {
-                                let current = state.panes[active_idx].navigator.get_current_path();
+                                let current = state.panes[active_idx]
+                                    .active_tab()
+                                    .navigator
+                                    .get_current_path();
                                 let new_path = current.join(&item.name);
-                                if state.panes[active_idx].navigator.set_path(new_path).is_ok() {
+                                if state.panes[active_idx]
+                                    .active_tab_mut()
+                                    .navigator
+                                    .set_path(new_path)
+                                    .is_ok()
+                                {
                                     let _ = state.refresh_active_pane(Some(""));
                                 }
                             }
@@ -86,7 +115,12 @@ pub unsafe fn handle(
                                     archive_path: path,
                                     internal_path: PathBuf::from(""),
                                 };
-                                if state.panes[active_idx].navigator.set_path(new_path).is_ok() {
+                                if state.panes[active_idx]
+                                    .active_tab_mut()
+                                    .navigator
+                                    .set_path(new_path)
+                                    .is_ok()
+                                {
                                     let _ = state.refresh_active_pane(Some(""));
                                 }
                             }
@@ -135,7 +169,7 @@ pub unsafe fn handle(
                     state.active_pane_index = idx;
 
                     // Deselect all
-                    if let Some(lv) = &state.panes[idx].list_view {
+                    if let Some(lv) = &state.panes[idx].active_tab().list_view {
                         lv.select_all(false);
                     }
                     // Call update_ui_state to refresh status bar

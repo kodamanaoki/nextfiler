@@ -52,7 +52,16 @@ impl MainWindowInitializer {
 
         if let Ok(lv) = listview {
             lv.set_columns();
-            state.panes[0].list_view = Some(lv);
+            state.panes[0].active_tab_mut().list_view = Some(lv);
+        }
+
+        // Initialize TabControl for Pane 0
+        if let Ok(tc1) =
+            crate::presentation::components::tab_control::TabControl::new(window, id::TAB_CONTROL_1)
+        {
+            tc1.apply_font(state.ui_font.unwrap_or_default());
+            state.panes[0].tab_control = Some(tc1);
+            state.panes[0].sync_tabs();
         }
 
         // If dual pane, we need to create the second listview
@@ -61,7 +70,17 @@ impl MainWindowInitializer {
                 crate::presentation::components::listview::ListView::new(window, id::LIST_VIEW_2)
             {
                 lv2.set_columns();
-                state.panes[1].list_view = Some(lv2);
+                state.panes[1].active_tab_mut().list_view = Some(lv2);
+            }
+
+            // Initialize TabControl for Pane 1
+            if let Ok(tc2) = crate::presentation::components::tab_control::TabControl::new(
+                window,
+                id::TAB_CONTROL_2,
+            ) {
+                tc2.apply_font(state.ui_font.unwrap_or_default());
+                state.panes[1].tab_control = Some(tc2);
+                state.panes[1].sync_tabs();
             }
         }
         if let Ok(ab) = address_bar {
@@ -79,7 +98,7 @@ impl MainWindowInitializer {
         if let Ok(tb) = toolbar {
             // Populate drives directly
             if let Some(db) = tb.get_drive_bar() {
-                if let Ok(drives) = state.panes[0].navigator.list_drives() {
+                if let Ok(drives) = state.panes[0].active_tab().navigator.list_drives() {
                     for d in drives {
                         db.add_drive(&d);
                     }
@@ -122,7 +141,7 @@ impl MainWindowInitializer {
 
         // Set focus to ListView by default
         use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-        if let Some(lv_ref) = &state.panes[0].list_view {
+        if let Some(lv_ref) = &state.panes[0].active_tab().list_view {
             let _ = unsafe { SetFocus(Some(lv_ref.get_handle())) };
         }
 
