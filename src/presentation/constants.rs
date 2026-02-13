@@ -43,6 +43,7 @@ pub mod msg {
     pub const WM_APP_OFFSET_KEY_EVENT: u32 = 1;
     pub const WM_APP_OFFSET_SYNC_TREE: u32 = 2;
     pub const WM_APP_OFFSET_FILE_OP_COMPLETE: u32 = 3;
+    pub const WM_APP_OFFSET_CLOSE_TAB: u32 = 4;
 }
 
 pub mod file_op {

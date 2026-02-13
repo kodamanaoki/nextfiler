@@ -188,7 +188,6 @@ impl MainWindowActions {
     ) -> LRESULT {
         use windows::Win32::Graphics::Gdi::{ClientToScreen, PtInRect, ScreenToClient};
         use windows::Win32::UI::Controls::{TCHITTESTINFO, TCHT_ONITEM, TCM_HITTEST};
-        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
         let x = (lparam.0 & 0xFFFF) as i32;
         let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
@@ -236,46 +235,10 @@ impl MainWindowActions {
 
                     if res.0 >= 0 {
                         let close_tab_idx = res.0 as usize;
-                        let mut old_lv_handle = None;
-
-                        // Perform close
-                        if let Some(lv) = &pane.tabs[close_tab_idx].list_view {
-                            old_lv_handle = Some(lv.get_handle());
-                        }
-
-                        if pane.remove_tab(close_tab_idx) {
-                            if let Some(hwnd) = old_lv_handle {
-                                unsafe {
-                                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(
-                                        hwnd,
-                                    );
-                                }
-                            }
-
-                            // Ensure the active tab's list view is visible
-                            if let Some(lv) = &pane.active_tab().list_view {
-                                lv.set_visible(true);
-                            }
-
-                            state.active_pane_index = idx; // Switch focus to this pane
-                            let _ = state.refresh_pane(idx, None);
-                            state.update_ui_state();
-                            // Restore focus to the list view in the newly active tab
-                            state.restore_active_pane_focus();
-
-                            let mut rect = windows::Win32::Foundation::RECT::default();
-                            unsafe {
-                                let _ = GetClientRect(window, &mut rect);
-                                super::main_window_layout::MainWindowLayout::layout(
-                                    window,
-                                    state,
-                                    rect.right - rect.left,
-                                    rect.bottom - rect.top,
-                                );
-                            }
-                        }
+                        // Consolidate tab closing logic to WindowState::close_tab
+                        state.close_tab(window, idx, close_tab_idx);
+                        return LRESULT(0);
                     }
-                    return LRESULT(0);
                 }
             }
         }

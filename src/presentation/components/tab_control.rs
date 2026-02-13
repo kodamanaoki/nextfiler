@@ -1,8 +1,9 @@
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
-    ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TCIF_TEXT, TCITEMW,
-    TCM_DELETEITEM, TCM_INSERTITEMW, TCM_SETCURSEL, WC_TABCONTROLW,
+    DRAWITEMSTRUCT, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TCHITTESTINFO,
+    TCHT_ONITEM, TCIF_TEXT, TCITEMW, TCM_DELETEITEM, TCM_HITTEST, TCM_INSERTITEMW, TCM_SETCURSEL,
+    TCS_OWNERDRAWFIXED, WC_TABCONTROLW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER,
@@ -23,7 +24,7 @@ impl TabControl {
             };
             let _ = InitCommonControlsEx(&icce);
 
-            let style_val = WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0;
+            let style_val = WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | TCS_OWNERDRAWFIXED;
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 WC_TABCONTROLW,
@@ -61,35 +62,97 @@ impl TabControl {
         lparam: LPARAM,
     ) -> windows::Win32::Foundation::LRESULT {
         use windows::Win32::Foundation::LRESULT;
-        use windows::Win32::Foundation::POINT;
         use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
         use windows::Win32::UI::WindowsAndMessaging::{
             CallWindowProcW, GWLP_USERDATA, GetParent, GetWindowLongPtrW, WM_MBUTTONUP,
         };
 
-        if message == WM_MBUTTONUP {
-            let parent = unsafe { GetParent(window).unwrap_or(HWND(std::ptr::null_mut())) };
-            if !parent.is_invalid() {
-                // Convert coordinates from TabControl to MainWindow
-                let mut pt = POINT {
-                    x: (lparam.0 & 0xFFFF) as i32,
-                    y: ((lparam.0 >> 16) & 0xFFFF) as i32,
-                };
-                unsafe {
-                    let _ = ClientToScreen(window, &mut pt);
-                    let _ = ScreenToClient(parent, &mut pt);
-                }
+        use crate::presentation::constants::id;
+        use crate::presentation::windows::main_window::WM_APP_CLOSE_TAB;
 
-                let new_lparam = LPARAM(((pt.y << 16) | (pt.x & 0xFFFF)) as isize);
-                unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                        parent,
-                        WM_MBUTTONUP,
-                        Some(wparam),
-                        Some(new_lparam),
-                    );
+        match message {
+            WM_MBUTTONUP => {
+                let parent = unsafe { GetParent(window).unwrap_or(HWND(std::ptr::null_mut())) };
+                if !parent.is_invalid() {
+                    let mut pt = POINT {
+                        x: (lparam.0 & 0xFFFF) as i32,
+                        y: ((lparam.0 >> 16) & 0xFFFF) as i32,
+                    };
+                    unsafe {
+                        let _ = ClientToScreen(window, &mut pt);
+                        let _ = ScreenToClient(parent, &mut pt);
+                    }
+
+                    let new_lparam = LPARAM(((pt.y << 16) | (pt.x & 0xFFFF)) as isize);
+                    unsafe {
+                        SendMessageW(parent, WM_MBUTTONUP, Some(wparam), Some(new_lparam));
+                    }
                 }
             }
+            windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP => {
+                let parent = unsafe { GetParent(window).unwrap_or(HWND(std::ptr::null_mut())) };
+                if !parent.is_invalid() {
+                    let pt = POINT {
+                        x: (lparam.0 & 0xFFFF) as i32,
+                        y: ((lparam.0 >> 16) & 0xFFFF) as i32,
+                    };
+
+                    let mut hit_test = TCHITTESTINFO {
+                        pt,
+                        flags: TCHT_ONITEM,
+                    };
+
+                    let res = unsafe {
+                        SendMessageW(
+                            window,
+                            TCM_HITTEST,
+                            None,
+                            Some(LPARAM(&mut hit_test as *mut _ as isize)),
+                        )
+                    };
+                    if res.0 >= 0 {
+                        let tab_idx = res.0 as usize;
+                        let state_ptr = unsafe {
+                            GetWindowLongPtrW(
+                                parent,
+                                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
+                            )
+                                as *mut crate::presentation::windows::window_state::WindowState
+                        };
+                        if !state_ptr.is_null() {
+                            let state = unsafe { &mut *state_ptr };
+                            let ctrl_id = unsafe {
+                                windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                                    window,
+                                    windows::Win32::UI::WindowsAndMessaging::GWLP_ID,
+                                ) as i32
+                            };
+                            let pane_idx = if ctrl_id == id::TAB_CONTROL_1 { 0 } else { 1 };
+
+                            if pane_idx < state.panes.len()
+                                && tab_idx < state.panes[pane_idx].tabs.len()
+                            {
+                                let rect = state.panes[pane_idx].tabs[tab_idx].close_btn_rect;
+                                if unsafe {
+                                    windows::Win32::Graphics::Gdi::PtInRect(&rect, pt).as_bool()
+                                } {
+                                    // Close button clicked
+                                    unsafe {
+                                        SendMessageW(
+                                            parent,
+                                            WM_APP_CLOSE_TAB,
+                                            Some(WPARAM(pane_idx)),
+                                            Some(LPARAM(tab_idx as isize)),
+                                        );
+                                    }
+                                    return LRESULT(0);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
 
         let old_proc = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) };
@@ -171,6 +234,73 @@ impl TabControl {
                 Some(WPARAM(font.0 as usize)),
                 Some(LPARAM(1)),
             );
+        }
+    }
+
+    pub unsafe fn draw_item(&self, draw_item_struct: &DRAWITEMSTRUCT, text: &str, is_active: bool) {
+        use windows::Win32::Graphics::Gdi::*;
+
+        let hdc = draw_item_struct.hDC;
+        let rect = draw_item_struct.rcItem;
+
+        // Colors
+        let bg_color = if is_active {
+            COLORREF(0xFFFFFF) // White
+        } else {
+            COLORREF(0xE1E1E1) // Gray
+        };
+        let text_color = COLORREF(0x000000); // Black
+
+        unsafe {
+            let brush = CreateSolidBrush(bg_color);
+            FillRect(hdc, &rect, brush);
+            let _ = DeleteObject(brush.into());
+
+            SetTextColor(hdc, text_color);
+            SetBkMode(hdc, TRANSPARENT);
+
+            // Text margin
+            let mut text_rect = rect;
+            text_rect.left += 5;
+            text_rect.right -= 20; // Room for X
+
+            let mut text_vec: Vec<u16> = text.encode_utf16().collect();
+            let _ = DrawTextW(
+                hdc,
+                &mut text_vec,
+                &mut text_rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            // Draw X Button
+            let close_size = 12;
+            let close_rect = RECT {
+                left: rect.right - 18,
+                top: rect.top + (rect.bottom - rect.top - close_size) / 2,
+                right: rect.right - 18 + close_size,
+                bottom: rect.top + (rect.bottom - rect.top - close_size) / 2 + close_size,
+            };
+
+            // Save rect for hit test (we update it in WindowState during rendering)
+            // But we need to know WHICH tab this is. The DRAWITEMSTRUCT has itemID.
+
+            // Draw X
+            let pen = CreatePen(PS_SOLID, 1, text_color);
+            let old_pen = SelectObject(hdc, pen.into());
+
+            let margin = 3;
+            let _ = MoveToEx(hdc, close_rect.left + margin, close_rect.top + margin, None);
+            let _ = LineTo(hdc, close_rect.right - margin, close_rect.bottom - margin);
+            let _ = MoveToEx(
+                hdc,
+                close_rect.left + margin,
+                close_rect.bottom - margin,
+                None,
+            );
+            let _ = LineTo(hdc, close_rect.right - margin, close_rect.top + margin);
+
+            let _ = SelectObject(hdc, old_pen);
+            let _ = DeleteObject(pen.into());
         }
     }
 }

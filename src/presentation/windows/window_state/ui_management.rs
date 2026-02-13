@@ -230,6 +230,65 @@ impl WindowState {
         // Ensure UI update
         let _ = self.refresh_all_panes();
     }
+
+    pub fn close_tab(&mut self, window: HWND, pane_index: usize, tab_index: usize) {
+        if let Some(pane) = self.panes.get_mut(pane_index) {
+            if pane.tabs.len() > 1 {
+                // Destroy ListView of the tab being closed
+                if let Some(lv) = &pane.tabs[tab_index].list_view {
+                    unsafe {
+                        let _ = DestroyWindow(lv.get_handle());
+                    }
+                }
+
+                // Remove the tab
+                pane.remove_tab(tab_index);
+
+                // Switch focus to this pane if it wasn't active
+                self.active_pane_index = pane_index;
+
+                // Refresh UI
+                let _ = self.refresh_pane(pane_index, None);
+
+                // Ensure the active tab's list view is visible
+                if let Some(pane) = self.panes.get(pane_index) {
+                    if let Some(lv) = &pane.active_tab().list_view {
+                        lv.set_visible(true);
+                    }
+                }
+
+                self.update_ui_state();
+
+                // Layout update for new tab button positions
+                use crate::presentation::windows::main_window_layout::MainWindowLayout;
+                unsafe {
+                    let mut rect = windows::Win32::Foundation::RECT::default();
+                    let _ =
+                        windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
+                    MainWindowLayout::layout(
+                        window,
+                        self,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                    );
+                }
+
+                // Restore focus to list view
+                self.restore_active_pane_focus();
+            } else {
+                // Last tab in the pane
+                if self.panes.len() > 1 {
+                    // 2-pane mode: Close the pane
+                    self.set_dual_mode(false, window);
+                    // Focus should already be on pane 0
+                    self.restore_active_pane_focus();
+                } else {
+                    // 1-pane mode: Keep the last tab
+                    // NOP as per requirements
+                }
+            }
+        }
+    }
 }
 
 fn format_with_commas(n: u64) -> String {

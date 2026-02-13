@@ -15,6 +15,8 @@ pub const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_AP
     + crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT;
 pub const WM_APP_SYNC_TREE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
     + crate::presentation::constants::msg::WM_APP_OFFSET_SYNC_TREE;
+pub const WM_APP_CLOSE_TAB: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
+    + crate::presentation::constants::msg::WM_APP_OFFSET_CLOSE_TAB;
 
 pub struct MainWindow {
     pub handle: HWND,
@@ -166,6 +168,51 @@ impl MainWindow {
                     let _ = EndPaint(hwnd, &ps);
                     LRESULT(0)
                 }
+                windows::Win32::UI::WindowsAndMessaging::WM_DRAWITEM => {
+                    use crate::presentation::constants::id;
+                    use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
+                    let draw_item_struct = lparam.0 as *const DRAWITEMSTRUCT;
+                    if !draw_item_struct.is_null() && !state_ptr.is_null() {
+                        let ds = &*draw_item_struct;
+                        let state = &mut *state_ptr;
+
+                        let pane_idx = if ds.CtlID as i32 == id::TAB_CONTROL_1 {
+                            0
+                        } else if ds.CtlID as i32 == id::TAB_CONTROL_2 {
+                            1
+                        } else {
+                            return LRESULT(0);
+                        };
+
+                        if pane_idx < state.panes.len() {
+                            let pane = &mut state.panes[pane_idx];
+                            if let Some(tc) = &pane.tab_control {
+                                let tab_idx = ds.itemID as usize;
+                                if tab_idx < pane.tabs.len() {
+                                    let is_active = tab_idx == pane.active_tab_index;
+                                    let text = pane.tabs[tab_idx].get_name();
+
+                                    // Update close button rect for hit testing
+                                    let rect = ds.rcItem;
+                                    let close_size = 12;
+                                    let close_rect = windows::Win32::Foundation::RECT {
+                                        left: rect.right - 18,
+                                        top: rect.top + (rect.bottom - rect.top - close_size) / 2,
+                                        right: rect.right - 18 + close_size,
+                                        bottom: rect.top
+                                            + (rect.bottom - rect.top - close_size) / 2
+                                            + close_size,
+                                    };
+                                    pane.tabs[tab_idx].close_btn_rect = close_rect;
+
+                                    tc.draw_item(ds, &text, is_active);
+                                    return LRESULT(1);
+                                }
+                            }
+                        }
+                    }
+                    LRESULT(0)
+                }
                 windows::Win32::UI::WindowsAndMessaging::WM_NOTIFY => {
                     use crate::presentation::windows::main_window_actions::MainWindowActions;
                     if !state_ptr.is_null() {
@@ -286,6 +333,15 @@ impl MainWindow {
                     if !state_ptr.is_null() {
                         let state = &mut *state_ptr;
                         state.handle_file_op_complete(hwnd, wparam.0, lparam.0);
+                    }
+                    LRESULT(0)
+                }
+                WM_APP_CLOSE_TAB => {
+                    if !state_ptr.is_null() {
+                        let state = &mut *state_ptr;
+                        let pane_idx = wparam.0;
+                        let tab_idx = lparam.0 as usize;
+                        state.close_tab(hwnd, pane_idx, tab_idx);
                     }
                     LRESULT(0)
                 }

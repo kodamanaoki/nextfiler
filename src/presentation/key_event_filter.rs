@@ -85,7 +85,7 @@ impl KeyEventFilter {
             let focus_parent = GetParent(focus_hwnd).unwrap_or_default();
 
             if vkey == 0x31 || vkey == 0x32 || vkey == 0x33 {
-                let is_list_focus = active_list_views.iter().any(|&h| h == focus_hwnd);
+                let is_list_focus = active_list_views.contains(&focus_hwnd);
                 if is_list_focus {
                     SendMessageW(
                         self.main_hwnd,
@@ -125,7 +125,7 @@ impl KeyEventFilter {
                 return true;
             }
 
-            let is_list_focus = active_list_views.iter().any(|&h| h == message.hwnd);
+            let is_list_focus = active_list_views.contains(&message.hwnd);
             let is_ab_focus = message.hwnd == address_bar_hwnd
                 || focus_hwnd == address_bar_hwnd
                 || focus_parent == address_bar_hwnd;

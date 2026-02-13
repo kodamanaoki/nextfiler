@@ -6,12 +6,14 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::listview::ListView;
 use std::path::PathBuf;
 use std::sync::Arc;
+use windows::Win32::Foundation::RECT;
 
 pub struct Tab {
     pub navigator: Navigator,
     pub list_view: Option<ListView>,
     pub current_items: Vec<FileItem>,
     pub temp_focused_index: Option<i32>,
+    pub close_btn_rect: RECT,
 }
 
 impl Tab {
@@ -27,6 +29,7 @@ impl Tab {
             list_view: None,
             current_items: Vec::new(),
             temp_focused_index: None,
+            close_btn_rect: RECT::default(),
         }
     }
 
