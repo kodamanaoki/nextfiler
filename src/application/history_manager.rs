@@ -17,7 +17,7 @@ impl HistoryManager {
     }
 
     pub fn add_history(&self, path: String) {
-        let mut hist = self.history.lock().unwrap();
+        let mut hist = self.history.lock().expect("履歴のMutexがpoisonedです");
         // Remove if exists to move to top
         if let Some(pos) = hist.iter().position(|x| *x == path) {
             hist.remove(pos);
@@ -29,19 +29,25 @@ impl HistoryManager {
     }
 
     pub fn get_history(&self) -> Vec<String> {
-        let hist = self.history.lock().unwrap();
+        let hist = self.history.lock().expect("履歴のMutexがpoisonedです");
         hist.iter().cloned().collect()
     }
 
     pub fn add_registered(&self, path: String) {
-        let mut reg = self.registered.lock().unwrap();
+        let mut reg = self
+            .registered
+            .lock()
+            .expect("登録フォルダのMutexがpoisonedです");
         if !reg.contains(&path) {
             reg.push(path);
         }
     }
 
     pub fn get_registered(&self) -> Vec<String> {
-        let reg = self.registered.lock().unwrap();
+        let reg = self
+            .registered
+            .lock()
+            .expect("登録フォルダのMutexがpoisonedです");
         reg.clone()
     }
 

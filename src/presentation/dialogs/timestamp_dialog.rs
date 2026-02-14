@@ -48,11 +48,11 @@ impl TimestampDialog {
         h_font: HFONT,
     ) -> Option<SystemTime> {
         unsafe {
-            let instance = GetModuleHandleW(None).unwrap();
+            let instance = GetModuleHandleW(None).expect("GetModuleHandleWに失敗しました");
             let class_name = w!("NextFilerTimestampDialog");
 
             let wc = WNDCLASSW {
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
+                hCursor: LoadCursorW(None, IDC_ARROW).expect("LoadCursorWに失敗しました"),
                 hInstance: instance.into(),
                 lpszClassName: class_name,
                 lpfnWndProc: Some(Self::wnd_proc),
@@ -141,10 +141,14 @@ impl TimestampDialog {
                         25,
                         Some(window),
                         None,
-                        Some(GetModuleHandleW(None).unwrap().into()),
+                        Some(
+                            GetModuleHandleW(None)
+                                .expect("GetModuleHandleWに失敗しました")
+                                .into(),
+                        ),
                         None,
                     )
-                    .unwrap();
+                    .expect("DateTimePickerの作成に失敗しました");
                     state.dtp_handle = h_dtp;
 
                     // Set format: yyyy-MM-dd HH:mm:ss
@@ -190,10 +194,14 @@ impl TimestampDialog {
                     Some(window),
                     #[allow(unknown_lints, clippy::manual_dangling_ptr)]
                     Some(HMENU(id::ID_OK as isize as *mut _)),
-                    Some(GetModuleHandleW(None).unwrap().into()),
+                    Some(
+                        GetModuleHandleW(None)
+                            .expect("GetModuleHandleWに失敗しました")
+                            .into(),
+                    ),
                     None,
                 )
-                .unwrap();
+                .expect("OKボタンの作成に失敗しました");
 
                 // Cancel Button
                 let _btn_cancel = CreateWindowExW(
@@ -211,10 +219,14 @@ impl TimestampDialog {
                     Some(window),
                     #[allow(unknown_lints, clippy::manual_dangling_ptr)]
                     Some(HMENU(id::ID_CANCEL as isize as *mut _)),
-                    Some(GetModuleHandleW(None).unwrap().into()),
+                    Some(
+                        GetModuleHandleW(None)
+                            .expect("GetModuleHandleWに失敗しました")
+                            .into(),
+                    ),
                     None,
                 )
-                .unwrap();
+                .expect("Cancelボタンの作成に失敗しました");
 
                 DialogHelper::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
 

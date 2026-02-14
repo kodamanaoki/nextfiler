@@ -41,10 +41,10 @@ pub fn init(language: Option<String>) {
 #[macro_export]
 macro_rules! fl {
     ($message_id:literal) => {{
-        i18n_embed_fl::fl!($crate::infrastructure::i18n::LOADER.get().unwrap(), $message_id)
+        i18n_embed_fl::fl!($crate::infrastructure::i18n::LOADER.get().expect("I18N LOADERが未初期化です。i18n::init()を先に呼び出してください"), $message_id)
     }};
 
     ($message_id:literal, $($args:expr),*) => {{
-        i18n_embed_fl::fl!($crate::infrastructure::i18n::LOADER.get().unwrap(), $message_id, $($args),*)
+        i18n_embed_fl::fl!($crate::infrastructure::i18n::LOADER.get().expect("I18N LOADERが未初期化です。i18n::init()を先に呼び出してください"), $message_id, $($args),*)
     }};
 }

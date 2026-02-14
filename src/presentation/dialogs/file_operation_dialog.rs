@@ -49,11 +49,11 @@ impl FileOperationDialog {
 
     pub fn show(&self, title: &str, default_path: &str, h_font: HFONT) -> Option<String> {
         unsafe {
-            let instance = GetModuleHandleW(None).unwrap();
+            let instance = GetModuleHandleW(None).expect("GetModuleHandleWに失敗しました");
             let class_name = w!("FileOperationDialogClass");
 
             let wc = WNDCLASSW {
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
+                hCursor: LoadCursorW(None, IDC_ARROW).expect("LoadCursorWに失敗しました"),
                 hInstance: instance.into(),
                 lpszClassName: class_name,
                 lpfnWndProc: Some(Self::wnd_proc),
@@ -285,7 +285,8 @@ impl FileOperationDialog {
     }
 
     unsafe fn create_controls(window: HWND, h_font: HFONT) -> HWND {
-        let instance = unsafe { GetModuleHandleW(None).unwrap() };
+        let instance =
+            unsafe { GetModuleHandleW(None).expect("GetModuleHandleWに失敗しました") };
 
         // Edit Box
         let edit_h = unsafe {
@@ -306,7 +307,7 @@ impl FileOperationDialog {
                 Some(instance.into()),
                 None,
             )
-            .unwrap()
+            .expect("Editコントロールの作成に失敗しました")
         };
 
         unsafe {

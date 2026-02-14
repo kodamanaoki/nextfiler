@@ -42,11 +42,11 @@ impl PropertyDialog {
 
     pub fn show(&self, file_name: &str, attributes: u32, h_font: HFONT) -> Option<u32> {
         unsafe {
-            let instance = GetModuleHandleW(None).unwrap();
+            let instance = GetModuleHandleW(None).expect("GetModuleHandleWに失敗しました");
             let class_name = w!("NextFilerPropertyDialog");
 
             let wc = WNDCLASSW {
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap(),
+                hCursor: LoadCursorW(None, IDC_ARROW).expect("LoadCursorWに失敗しました"),
                 hInstance: instance.into(),
                 lpszClassName: class_name,
                 lpfnWndProc: Some(Self::wnd_proc),
@@ -128,7 +128,11 @@ impl PropertyDialog {
                 let mut state = (*state_ptr).borrow_mut();
                 state.window = window;
 
-                let instance = Some(GetModuleHandleW(None).unwrap().into());
+                let instance = Some(
+                    GetModuleHandleW(None)
+                        .expect("GetModuleHandleWに失敗しました")
+                        .into(),
+                );
 
                 // Checkboxes
                 let create_checkbox = |text: &str, y: i32, id: isize| -> HWND {
@@ -148,7 +152,7 @@ impl PropertyDialog {
                         instance,
                         None,
                     )
-                    .unwrap()
+                    .expect("ウィンドウコントロールの作成に失敗しました")
                 };
 
                 state.chk_readonly =
@@ -192,7 +196,7 @@ impl PropertyDialog {
                     instance,
                     None,
                 )
-                .unwrap();
+                .expect("ウィンドウコントロールの作成に失敗しました");
 
                 // Cancel Button
                 let _btn_cancel = CreateWindowExW(
@@ -213,7 +217,7 @@ impl PropertyDialog {
                     instance,
                     None,
                 )
-                .unwrap();
+                .expect("ウィンドウコントロールの作成に失敗しました");
 
                 DialogHelper::apply_font_to_controls(
                     window,

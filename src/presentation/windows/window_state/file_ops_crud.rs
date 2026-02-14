@@ -104,7 +104,7 @@ impl WindowState {
         }
 
         // Find unique name: name~1.ext, name~2.ext ...
-        let parent = path.parent().unwrap_or(path.parent().unwrap());
+        let parent = path.parent().unwrap_or(path.as_path());
         let mut unique_name = format!("{}~{}{}", base_name, counter, extension);
 
         if self.file_service.is_some() {
@@ -155,10 +155,7 @@ impl WindowState {
         ) {
             if new_name != current_name {
                 if self.file_service.is_some() {
-                    let new_path = path
-                        .parent()
-                        .unwrap_or(path.parent().unwrap())
-                        .join(&new_name);
+                    let new_path = path.parent().unwrap_or(path.as_path()).join(&new_name);
                     self.pending_tree_selection_path = Some(new_path);
 
                     self.processing_tasks_count += 1;
