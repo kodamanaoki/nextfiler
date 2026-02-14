@@ -1,8 +1,8 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_ADDSTRING, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETITEMHEIGHT,
-    CBS_DROPDOWNLIST, CreateWindowExW, HMENU, SWP_NOZORDER, SendMessageW, SetWindowPos,
-    WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
+    CB_ADDSTRING, CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_SETITEMHEIGHT, CBS_DROPDOWNLIST,
+    CreateWindowExW, HMENU, SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_STYLE, WM_SETFONT,
+    WS_CHILD, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -41,18 +41,6 @@ impl DriveBar {
     pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
             let _ = SetWindowPos(self.handle, None, x, y, width, height, SWP_NOZORDER);
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn clear(&self) {
-        unsafe {
-            SendMessageW(
-                self.handle,
-                CB_RESETCONTENT,
-                Some(WPARAM(0)),
-                Some(LPARAM(0)),
-            );
         }
     }
 

@@ -367,29 +367,6 @@ impl ListView {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn set_item_focus(&self, index: i32) {
-        unsafe {
-            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(
-                windows::Win32::UI::Controls::LVIS_FOCUSED.0,
-            );
-            let state = mask; // Set FOCUSED bit
-
-            let mut item = windows::Win32::UI::Controls::LVITEMW {
-                stateMask: mask,
-                state,
-                ..Default::default()
-            };
-
-            SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
-                Some(WPARAM(index as usize)),
-                Some(LPARAM(&mut item as *mut _ as isize)),
-            );
-        }
-    }
-
     pub fn remove_selection_and_focus(&self, index: i32) {
         unsafe {
             let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0

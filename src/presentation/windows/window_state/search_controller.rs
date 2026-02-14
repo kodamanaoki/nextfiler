@@ -13,20 +13,6 @@ impl WindowState {
         self.search_last_match_index = None;
     }
 
-    /// 検索文字列に文字を追加 (タイムアウト時は検索終了)
-    #[allow(dead_code)]
-    pub fn append_search_char(&mut self, c: char) {
-        use crate::presentation::constants::time;
-        let now = Instant::now();
-        if now.duration_since(self.search_last_input) > time::SEARCH_INPUT_TIMEOUT {
-            // タイムアウト: 検索終了
-            self.end_search();
-            return;
-        }
-        self.search_query.push(c.to_ascii_lowercase());
-        self.search_last_input = now;
-    }
-
     /// 検索モードを終了
     pub fn end_search(&mut self) {
         self.is_searching = false;
@@ -75,11 +61,5 @@ impl WindowState {
             }
         }
         None
-    }
-
-    /// 前方一致するアイテムを検索 (後方互換用)
-    #[allow(dead_code)]
-    pub fn find_matching_item(&self) -> Option<i32> {
-        self.find_matching_item_from(None)
     }
 }

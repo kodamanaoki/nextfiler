@@ -50,7 +50,6 @@ impl StatusBar {
         }
     }
 
-    #[allow(dead_code)]
     pub fn get_handle(&self) -> HWND {
         self.handle
     }

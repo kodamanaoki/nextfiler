@@ -33,7 +33,6 @@ impl HistoryManager {
         hist.iter().cloned().collect()
     }
 
-    #[allow(dead_code)]
     pub fn add_registered(&self, path: String) {
         let mut reg = self.registered.lock().unwrap();
         if !reg.contains(&path) {
