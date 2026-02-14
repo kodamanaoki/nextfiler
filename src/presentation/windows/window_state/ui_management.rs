@@ -178,11 +178,6 @@ impl WindowState {
     }
 
     pub fn set_dual_mode(&mut self, enable: bool, window: HWND) {
-        log::info!(
-            "[UI] set_dual_mode({}) called. Current child windows:",
-            enable
-        );
-
         if enable {
             if self.panes.len() < 2 {
                 let current_path = self.panes[self.active_pane_index]
@@ -201,7 +196,7 @@ impl WindowState {
                     if let Some(font) = self.ui_font {
                         lv.apply_theme(&self.theme, font);
                     }
-                    log::info!("[UI] Created ListView 2 for Pane 1: {:?}", lv.get_handle());
+
                     pane.active_tab_mut().list_view = Some(lv);
                 }
 
@@ -211,10 +206,7 @@ impl WindowState {
                     crate::presentation::constants::id::TAB_CONTROL_2,
                 ) {
                     tc2.apply_font(self.ui_font.unwrap_or_default());
-                    log::info!(
-                        "[UI] Created TabControl 2 for Pane 1: {:?}",
-                        tc2.get_handle()
-                    );
+
                     pane.tab_control = Some(tc2);
                     pane.sync_tabs();
                 }
@@ -228,7 +220,6 @@ impl WindowState {
                 self.active_pane_index = old_index;
             }
         } else if self.panes.len() > 1 {
-            log::info!("[UI] set_dual_mode(false) called.");
             // 2ペイン目を削除（RAIIにより自動的にリソース解放される）
             self.panes.truncate(1);
             self.active_pane_index = 0;

@@ -142,11 +142,6 @@ impl TabControl {
                                     if let Some(tab_idx) =
                                         tc.close_buttons.iter().position(|&h| h == button_hwnd)
                                     {
-                                        log::info!(
-                                            "[TabControl] Sending WM_APP_CLOSE_TAB: pane={}, tab={}",
-                                            pane_idx,
-                                            tab_idx
-                                        );
                                         unsafe {
                                             SendMessageW(
                                                 parent,
