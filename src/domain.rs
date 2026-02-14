@@ -29,9 +29,26 @@ mod tests {
     #[test]
     fn test_file_type_is_dir() {
         assert!(FileType::Directory.is_dir());
+        assert!(FileType::ParentDir.is_dir());
         assert!(!FileType::File.is_dir());
         assert!(!FileType::Symlink.is_dir());
+        assert!(!FileType::Archive.is_dir());
         assert!(!FileType::Unknown.is_dir());
+    }
+
+    #[test]
+    fn test_file_item_methods() {
+        let item = FileItem::new(
+            "dir".to_string(),
+            PathBuf::from("/tmp/dir"),
+            FileType::Directory,
+            1024,
+            None,
+            16, // attributes
+        );
+        assert!(item.is_dir());
+        assert_eq!(item.size, 1024);
+        assert_eq!(item.attributes, 16);
     }
 
     use crate::test_mocks::MockFileSystem;

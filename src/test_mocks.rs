@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub struct MockFileSystem {
     pub existing_paths: Vec<PathBuf>,
     pub calls: Arc<std::sync::Mutex<Vec<CallLog>>>,
+    pub should_fail: Arc<std::sync::Mutex<bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,11 +31,16 @@ impl MockFileSystem {
         Self {
             existing_paths: paths.iter().map(|p| PathBuf::from(p)).collect(),
             calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            should_fail: Arc::new(std::sync::Mutex::new(false)),
         }
     }
 
     pub fn get_calls(&self) -> Vec<CallLog> {
         self.calls.lock().unwrap().clone()
+    }
+
+    pub fn set_should_fail(&self, fail: bool) {
+        *self.should_fail.lock().unwrap() = fail;
     }
 }
 
@@ -44,6 +50,11 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::ListDirectory(path.to_path_buf()));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: list_directory".into());
+        }
+
         Ok(vec![FileItem::new(
             "dummy.txt".to_string(),
             path.join("dummy.txt"),
@@ -55,13 +66,17 @@ impl FileSystem for MockFileSystem {
     }
 
     fn exists(&self, path: &Path) -> bool {
-        // exists is called frequently, maybe we don't want to log it to avoid noise,
-        // or we do. Let's log it for now.
-        // self.calls.lock().unwrap().push(CallLog::Exists(path.to_path_buf()));
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::Exists(path.to_path_buf()));
         self.existing_paths.contains(&path.to_path_buf())
     }
 
     fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: list_drives".into());
+        }
         Ok(vec!["C:\\".to_string()])
     }
 
@@ -74,6 +89,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::SetAttributes(path.to_path_buf(), attributes));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: set_attributes".into());
+        }
         Ok(())
     }
 
@@ -82,6 +101,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::CreateDir(path.to_path_buf()));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: create_dir".into());
+        }
         Ok(())
     }
 
@@ -90,6 +113,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::CreateFile(path.to_path_buf(), name.to_string()));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: create_file".into());
+        }
         Ok(path.join(name))
     }
 
@@ -103,6 +130,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::Rename(path.to_path_buf(), new_name.to_string()));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: rename".into());
+        }
         Ok(())
     }
 
@@ -115,6 +146,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::DeleteItems(paths.to_vec()));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: delete_items".into());
+        }
         Ok(())
     }
 
@@ -128,6 +163,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::CopyItems(driver_srcs.to_vec(), dest.to_path_buf()));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: copy_items".into());
+        }
         Ok(())
     }
 
@@ -141,6 +180,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::MoveItems(driver_srcs.to_vec(), dest.to_path_buf()));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: move_items".into());
+        }
         Ok(())
     }
 
@@ -154,6 +197,10 @@ impl FileSystem for MockFileSystem {
             src.to_path_buf(),
             new_name.to_string(),
         ));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: duplicate_item".into());
+        }
         Ok(())
     }
 
@@ -166,6 +213,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::UpdateLastModified(path.to_path_buf()));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: update_last_modified".into());
+        }
         Ok(())
     }
 
@@ -179,6 +230,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::CompressItems(srcs.to_vec(), dest.to_path_buf()));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: compress_items".into());
+        }
         Ok(())
     }
 
@@ -192,6 +247,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::ExtractItems(src.to_path_buf(), dest.to_path_buf()));
+
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: extract_items".into());
+        }
         Ok(())
     }
 }

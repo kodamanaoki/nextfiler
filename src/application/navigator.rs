@@ -115,6 +115,58 @@ impl Navigator {
     pub fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         self.local_fs.list_drives()
     }
+
+    pub fn go_back(&mut self) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+        if self.history_index > 0 {
+            self.history_index -= 1;
+            let path = self.history[self.history_index].clone();
+            self.apply_path(path)
+        } else {
+            self.list_current()
+        }
+    }
+
+    pub fn go_forward(&mut self) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+        if self.history_index < self.history.len() - 1 {
+            self.history_index += 1;
+            let path = self.history[self.history_index].clone();
+            self.apply_path(path)
+        } else {
+            self.list_current()
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.history_index > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.history_index < self.history.len() - 1
+    }
+
+    fn apply_path(
+        &mut self,
+        path: VirtualPath,
+    ) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+        match &path {
+            VirtualPath::Physical(_) => {
+                self.current_fs = self.local_fs.clone();
+            }
+            VirtualPath::Archive { archive_path, .. } => {
+                let provider = self
+                    .providers
+                    .iter()
+                    .find(|p| p.supports(archive_path))
+                    .ok_or_else(|| format!("No provider found for archive: {:?}", archive_path))?;
+
+                self.current_fs = self
+                    .archive_fs_factory
+                    .create(archive_path.clone(), provider.clone());
+            }
+        }
+        self.current_path = path;
+        self.list_current()
+    }
 }
 
 #[cfg(test)]
@@ -199,5 +251,72 @@ mod tests {
         // MockFileSystem returns 1 dummy file "dummy.txt"
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "dummy.txt");
+    }
+
+    #[test]
+    fn test_navigator_history_navigation() {
+        let fs = Arc::new(MockFileSystem::new(vec![
+            "C:\\a", "C:\\b", "C:\\c", "C:\\d",
+        ]));
+        let mut nav = Navigator::new(
+            fs.clone(),
+            Box::new(MockFactory),
+            vec![],
+            PathBuf::from("C:\\a"),
+        );
+
+        nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
+            .unwrap();
+        nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\c")))
+            .unwrap();
+
+        assert_eq!(
+            nav.get_current_path().as_physical_path().unwrap(),
+            &PathBuf::from("C:\\c")
+        );
+        assert!(nav.can_go_back());
+        assert!(!nav.can_go_forward());
+
+        // Go back to B
+        nav.go_back().unwrap();
+        assert_eq!(
+            nav.get_current_path().as_physical_path().unwrap(),
+            &PathBuf::from("C:\\b")
+        );
+        assert!(nav.can_go_back());
+        assert!(nav.can_go_forward());
+
+        // Go back to A
+        nav.go_back().unwrap();
+        assert_eq!(
+            nav.get_current_path().as_physical_path().unwrap(),
+            &PathBuf::from("C:\\a")
+        );
+        assert!(!nav.can_go_back());
+        assert!(nav.can_go_forward());
+
+        // Go forward to B
+        nav.go_forward().unwrap();
+        assert_eq!(
+            nav.get_current_path().as_physical_path().unwrap(),
+            &PathBuf::from("C:\\b")
+        );
+
+        // New path from B should truncate forward history (C)
+        nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\d")))
+            .unwrap();
+        assert!(!nav.can_go_forward());
+
+        nav.go_back().unwrap();
+        assert_eq!(
+            nav.get_current_path().as_physical_path().unwrap(),
+            &PathBuf::from("C:\\b")
+        );
+        // C should be gone, next forward should be D
+        nav.go_forward().unwrap();
+        assert_eq!(
+            nav.get_current_path().as_physical_path().unwrap(),
+            &PathBuf::from("C:\\d")
+        );
     }
 }
