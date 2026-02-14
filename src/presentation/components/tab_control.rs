@@ -6,8 +6,8 @@ use windows::Win32::UI::Controls::{
     TCS_OWNERDRAWFIXED, WC_TABCONTROLW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER,
-    WS_CHILD, WS_VISIBLE,
+    CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETFONT, WM_SETFONT,
+    WS_BORDER, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -252,9 +252,19 @@ impl TabControl {
         let text_color = COLORREF(0x000000); // Black
 
         unsafe {
+            use windows::Win32::Graphics::Gdi::HGDIOBJ;
             let brush = CreateSolidBrush(bg_color);
             FillRect(hdc, &rect, brush);
             let _ = DeleteObject(brush.into());
+
+            // Select font
+            let font = SendMessageW(self.handle, WM_GETFONT, None, None);
+            let old_font = if font.0 != 0 {
+                let h_font = HGDIOBJ(font.0 as *mut _);
+                SelectObject(hdc, h_font)
+            } else {
+                HGDIOBJ(std::ptr::null_mut())
+            };
 
             SetTextColor(hdc, text_color);
             SetBkMode(hdc, TRANSPARENT);
@@ -271,6 +281,11 @@ impl TabControl {
                 &mut text_rect,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
+
+            // Restore font
+            if !old_font.0.is_null() {
+                SelectObject(hdc, old_font);
+            }
 
             // Draw X Button
             let close_size = 12;

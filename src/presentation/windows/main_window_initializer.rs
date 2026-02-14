@@ -59,7 +59,6 @@ impl MainWindowInitializer {
         if let Ok(tc1) =
             crate::presentation::components::tab_control::TabControl::new(window, id::TAB_CONTROL_1)
         {
-            tc1.apply_font(state.ui_font.unwrap_or_default());
             state.panes[0].tab_control = Some(tc1);
             state.panes[0].sync_tabs();
         }
@@ -78,7 +77,6 @@ impl MainWindowInitializer {
                 window,
                 id::TAB_CONTROL_2,
             ) {
-                tc2.apply_font(state.ui_font.unwrap_or_default());
                 state.panes[1].tab_control = Some(tc2);
                 state.panes[1].sync_tabs();
             }

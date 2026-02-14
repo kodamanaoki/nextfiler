@@ -21,10 +21,13 @@ impl WindowState {
         let h_font = self.h_font.unwrap_or_default();
         let ui_font = self.ui_font.unwrap_or_default();
 
-        // Panes (ListViews)
+        // Panes (ListViews and TabControls)
         for pane in &self.panes {
             if let Some(lv) = &pane.active_tab().list_view {
                 lv.apply_theme(&self.theme, h_font);
+            }
+            if let Some(tc) = &pane.tab_control {
+                tc.apply_font(ui_font);
             }
         }
 
