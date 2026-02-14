@@ -47,13 +47,20 @@ impl FileOperationDialog {
         }
     }
 
-    pub fn show(&self, title: &str, default_path: &str, h_font: HFONT) -> Option<String> {
+    pub fn show(
+        &self,
+        title: &str,
+        default_path: &str,
+        h_font: HFONT,
+    ) -> anyhow::Result<Option<String>> {
         unsafe {
-            let instance = GetModuleHandleW(None).expect("GetModuleHandleWに失敗しました");
+            let instance = GetModuleHandleW(None)
+                .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e))?;
             let class_name = w!("FileOperationDialogClass");
 
             let wc = WNDCLASSW {
-                hCursor: LoadCursorW(None, IDC_ARROW).expect("LoadCursorWに失敗しました"),
+                hCursor: LoadCursorW(None, IDC_ARROW)
+                    .map_err(|e| anyhow::anyhow!("LoadCursorWに失敗しました: {}", e))?,
                 hInstance: instance.into(),
                 lpszClassName: class_name,
                 lpfnWndProc: Some(Self::wnd_proc),
@@ -97,15 +104,15 @@ impl FileOperationDialog {
                 Some(instance.into()),
                 Some(state_ptr as *mut _),
             )
-            .inspect_err(|_e| {
+            .map_err(|e| {
                 let _ = Rc::from_raw(state_ptr);
-            })
-            .ok()?;
+                anyhow::anyhow!("CreateWindowExWに失敗しました: {}", e)
+            })?;
 
             DialogHelper::run_modal_loop(self.parent, handle);
 
             let state = Rc::from_raw(state_ptr);
-            state.borrow().result_path.clone()
+            Ok(state.borrow().result_path.clone())
         }
     }
 
@@ -252,11 +259,18 @@ impl FileOperationDialog {
             SetWindowLongPtrW(window, GWLP_USERDATA, state_ptr as isize);
         }
 
-        let (edit_handle, initial_input) = unsafe {
+        let (edit_handle, initial_input) = match unsafe {
             let mut state = (*state_ptr).borrow_mut();
             state.window = window;
 
-            let edit_h = Self::create_controls(window, state.h_font);
+            let edit_h_res = Self::create_controls(window, state.h_font);
+            let edit_h = match edit_h_res {
+                Ok(h) => h,
+                Err(e) => {
+                    log::error!("create_controls failed: {}", e);
+                    return LRESULT(-1);
+                }
+            };
             state.edit_handle = edit_h;
 
             // Subclass Edit Control
@@ -268,7 +282,10 @@ impl FileOperationDialog {
             );
             state.edit_old_proc = Some(old_proc);
 
-            (edit_h, state.initial_input.clone())
+            Ok::<(HWND, String), anyhow::Error>((edit_h, state.initial_input.clone()))
+        } {
+            Ok(val) => val,
+            Err(_) => return LRESULT(-1),
         };
 
         let text_wide: Vec<u16> = initial_input
@@ -284,9 +301,11 @@ impl FileOperationDialog {
         LRESULT(0)
     }
 
-    unsafe fn create_controls(window: HWND, h_font: HFONT) -> HWND {
-        let instance =
-            unsafe { GetModuleHandleW(None).expect("GetModuleHandleWに失敗しました") };
+    unsafe fn create_controls(window: HWND, h_font: HFONT) -> anyhow::Result<HWND> {
+        let instance = unsafe {
+            GetModuleHandleW(None)
+                .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e))?
+        };
 
         // Edit Box
         let edit_h = unsafe {
@@ -307,11 +326,11 @@ impl FileOperationDialog {
                 Some(instance.into()),
                 None,
             )
-            .expect("Editコントロールの作成に失敗しました")
+            .map_err(|e| anyhow::anyhow!("Editコントロールの作成に失敗しました: {}", e))?
         };
 
         unsafe {
-            SendMessageW(
+            let _ = SendMessageW(
                 edit_h,
                 WM_SETFONT,
                 Some(WPARAM(h_font.0 as usize)),
@@ -363,7 +382,7 @@ impl FileOperationDialog {
 
         use crate::presentation::constants::id;
         DialogHelper::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
-        edit_h
+        Ok(edit_h)
     }
 
     unsafe fn on_command(window: HWND, wparam: WPARAM) -> LRESULT {

@@ -40,13 +40,20 @@ impl PropertyDialog {
         Self { parent }
     }
 
-    pub fn show(&self, file_name: &str, attributes: u32, h_font: HFONT) -> Option<u32> {
+    pub fn show(
+        &self,
+        file_name: &str,
+        attributes: u32,
+        h_font: HFONT,
+    ) -> anyhow::Result<Option<u32>> {
         unsafe {
-            let instance = GetModuleHandleW(None).expect("GetModuleHandleWに失敗しました");
+            let instance = GetModuleHandleW(None)
+                .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e))?;
             let class_name = w!("NextFilerPropertyDialog");
 
             let wc = WNDCLASSW {
-                hCursor: LoadCursorW(None, IDC_ARROW).expect("LoadCursorWに失敗しました"),
+                hCursor: LoadCursorW(None, IDC_ARROW)
+                    .map_err(|e| anyhow::anyhow!("LoadCursorWに失敗しました: {}", e))?,
                 hInstance: instance.into(),
                 lpszClassName: class_name,
                 lpfnWndProc: Some(Self::wnd_proc),
@@ -94,17 +101,17 @@ impl PropertyDialog {
                 Some(instance.into()),
                 Some(state_ptr as *mut _),
             )
-            .inspect_err(|_e| {
+            .map_err(|e| {
                 let _ = Rc::from_raw(state_ptr);
-            })
-            .ok()?;
+                anyhow::anyhow!("CreateWindowExWに失敗しました: {}", e)
+            })?;
 
             // Message loop
             DialogHelper::run_modal_loop(self.parent, handle);
 
             // Re-acquire Rc to get result
             let state = Rc::from_raw(state_ptr); // This balances the into_raw
-            state.borrow().result_attributes
+            Ok(state.borrow().result_attributes)
         }
     }
 
@@ -125,17 +132,22 @@ impl PropertyDialog {
                     state_ptr as isize,
                 );
 
+                let instance_res = GetModuleHandleW(None)
+                    .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e));
+
+                let instance = match instance_res {
+                    Ok(inst) => Some(inst.into()),
+                    Err(e) => {
+                        log::error!("{}", e);
+                        return LRESULT(-1);
+                    }
+                };
+
                 let mut state = (*state_ptr).borrow_mut();
                 state.window = window;
 
-                let instance = Some(
-                    GetModuleHandleW(None)
-                        .expect("GetModuleHandleWに失敗しました")
-                        .into(),
-                );
-
                 // Checkboxes
-                let create_checkbox = |text: &str, y: i32, id: isize| -> HWND {
+                let create_checkbox = |text: &str, y: i32, id: isize| -> anyhow::Result<HWND> {
                     let text_wide: Vec<u16> =
                         text.encode_utf16().chain(std::iter::once(0)).collect();
                     CreateWindowExW(
@@ -152,15 +164,24 @@ impl PropertyDialog {
                         instance,
                         None,
                     )
-                    .expect("ウィンドウコントロールの作成に失敗しました")
+                    .map_err(|e| anyhow::anyhow!("チェックボックスの作成に失敗しました: {}", e))
                 };
 
-                state.chk_readonly =
+                let chk_readonly =
                     create_checkbox(&crate::fl!("dialog-property-readonly"), 20, 101);
-                state.chk_hidden = create_checkbox(&crate::fl!("dialog-property-hidden"), 50, 102);
-                state.chk_system = create_checkbox(&crate::fl!("dialog-property-system"), 80, 103);
-                state.chk_archive =
-                    create_checkbox(&crate::fl!("dialog-property-archive"), 110, 104);
+                let chk_hidden = create_checkbox(&crate::fl!("dialog-property-hidden"), 50, 102);
+                let chk_system = create_checkbox(&crate::fl!("dialog-property-system"), 80, 103);
+                let chk_archive = create_checkbox(&crate::fl!("dialog-property-archive"), 110, 104);
+
+                match (chk_readonly, chk_hidden, chk_system, chk_archive) {
+                    (Ok(r), Ok(h), Ok(s), Ok(a)) => {
+                        state.chk_readonly = r;
+                        state.chk_hidden = h;
+                        state.chk_system = s;
+                        state.chk_archive = a;
+                    }
+                    _ => return LRESULT(-1),
+                }
 
                 // Set initial state
                 let set_check = |hwnd: HWND, attr: u32| {
@@ -179,7 +200,7 @@ impl PropertyDialog {
 
                 // OK Button
                 use crate::presentation::constants::id;
-                let _btn_ok = CreateWindowExW(
+                let btn_ok_res = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     PCWSTR(
@@ -195,11 +216,14 @@ impl PropertyDialog {
                     Some(HMENU(id::ID_OK as isize as *mut _)),
                     instance,
                     None,
-                )
-                .expect("ウィンドウコントロールの作成に失敗しました");
+                );
+
+                if btn_ok_res.is_err() {
+                    return LRESULT(-1);
+                }
 
                 // Cancel Button
-                let _btn_cancel = CreateWindowExW(
+                let btn_cancel_res = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     PCWSTR(
@@ -216,8 +240,11 @@ impl PropertyDialog {
                     Some(HMENU(id::ID_CANCEL as isize as *mut _)),
                     instance,
                     None,
-                )
-                .expect("ウィンドウコントロールの作成に失敗しました");
+                );
+
+                if btn_cancel_res.is_err() {
+                    return LRESULT(-1);
+                }
 
                 DialogHelper::apply_font_to_controls(
                     window,

@@ -119,7 +119,12 @@ impl WindowState {
             self.history_manager.clone(),
         );
         let title = crate::fl!("op-duplicate-title");
-        if let Some(new_name) = dialog.show(&title, &unique_name, self.ui_font.unwrap_or_default())
+        if let Some(new_name) = dialog
+            .show(&title, &unique_name, self.ui_font.unwrap_or_default())
+            .unwrap_or_else(|e| {
+                log::error!("FileOperationDialog::show failed: {}", e);
+                None
+            })
         {
             // If user didn't change the name from the original file name, ignore it.
             if new_name == file_name {
@@ -148,11 +153,17 @@ impl WindowState {
             window,
             self.history_manager.clone(),
         );
-        if let Some(new_name) = dialog.show(
-            &crate::fl!("toolbar-rename"),
-            &current_name,
-            self.ui_font.unwrap_or_default(),
-        ) {
+        if let Some(new_name) = dialog
+            .show(
+                &crate::fl!("toolbar-rename"),
+                &current_name,
+                self.ui_font.unwrap_or_default(),
+            )
+            .unwrap_or_else(|e| {
+                log::error!("FileOperationDialog::show failed: {}", e);
+                None
+            })
+        {
             if new_name != current_name {
                 if self.file_service.is_some() {
                     let new_path = path.parent().unwrap_or(path.as_path()).join(&new_name);

@@ -46,13 +46,15 @@ impl TimestampDialog {
         title: &str,
         initial_timestamp: SystemTime,
         h_font: HFONT,
-    ) -> Option<SystemTime> {
+    ) -> anyhow::Result<Option<SystemTime>> {
         unsafe {
-            let instance = GetModuleHandleW(None).expect("GetModuleHandleWに失敗しました");
+            let instance = GetModuleHandleW(None)
+                .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e))?;
             let class_name = w!("NextFilerTimestampDialog");
 
             let wc = WNDCLASSW {
-                hCursor: LoadCursorW(None, IDC_ARROW).expect("LoadCursorWに失敗しました"),
+                hCursor: LoadCursorW(None, IDC_ARROW)
+                    .map_err(|e| anyhow::anyhow!("LoadCursorWに失敗しました: {}", e))?,
                 hInstance: instance.into(),
                 lpszClassName: class_name,
                 lpfnWndProc: Some(Self::wnd_proc),
@@ -94,17 +96,17 @@ impl TimestampDialog {
                 Some(instance.into()),
                 Some(state_ptr as *mut _),
             )
-            .inspect_err(|_e| {
+            .map_err(|e| {
                 let _ = Rc::from_raw(state_ptr);
-            })
-            .ok()?;
+                anyhow::anyhow!("CreateWindowExWに失敗しました: {}", e)
+            })?;
 
             // Message loop
             DialogHelper::run_modal_loop(self.parent, handle);
 
             // Re-acquire Rc to get result
             let state = Rc::from_raw(state_ptr);
-            state.borrow().result_input
+            Ok(state.borrow().result_input)
         }
     }
 
@@ -129,37 +131,51 @@ impl TimestampDialog {
                     let mut state = (*state_ptr).borrow_mut();
                     state.window = window;
 
-                    // DateTimePicker
-                    let h_dtp = CreateWindowExW(
-                        WINDOW_EX_STYLE::default(),
-                        DATETIMEPICK_CLASSW,
-                        PCWSTR::null(),
-                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(DTS_UPDOWN),
-                        30,
-                        20,
-                        244,
-                        25,
-                        Some(window),
-                        None,
-                        Some(
-                            GetModuleHandleW(None)
-                                .expect("GetModuleHandleWに失敗しました")
-                                .into(),
-                        ),
-                        None,
-                    )
-                    .expect("DateTimePickerの作成に失敗しました");
-                    state.dtp_handle = h_dtp;
+                    let res = (|| -> anyhow::Result<(HWND, SystemTime, HFONT)> {
+                        // DateTimePicker
+                        let h_dtp = CreateWindowExW(
+                            WINDOW_EX_STYLE::default(),
+                            DATETIMEPICK_CLASSW,
+                            PCWSTR::null(),
+                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(DTS_UPDOWN),
+                            30,
+                            20,
+                            244,
+                            25,
+                            Some(window),
+                            None,
+                            Some(
+                                GetModuleHandleW(None)
+                                    .map_err(|e| {
+                                        anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e)
+                                    })?
+                                    .into(),
+                            ),
+                            None,
+                        )
+                        .map_err(|e| {
+                            anyhow::anyhow!("DateTimePickerの作成に失敗しました: {}", e)
+                        })?;
+                        state.dtp_handle = h_dtp;
 
-                    // Set format: yyyy-MM-dd HH:mm:ss
-                    SendMessageW(
-                        h_dtp,
-                        DTM_SETFORMATW,
-                        Some(WPARAM(0)),
-                        Some(LPARAM(w!("yyyy-MM-dd HH:mm:ss").as_ptr() as isize)),
-                    );
+                        // Set format: yyyy-MM-dd HH:mm:ss
+                        SendMessageW(
+                            h_dtp,
+                            DTM_SETFORMATW,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(w!("yyyy-MM-dd HH:mm:ss").as_ptr() as isize)),
+                        );
 
-                    (h_dtp, state.initial_time, state.h_font)
+                        Ok((h_dtp, state.initial_time, state.h_font))
+                    })();
+
+                    match res {
+                        Ok(val) => val,
+                        Err(e) => {
+                            log::error!("{}", e);
+                            return LRESULT(-1);
+                        }
+                    }
                 };
 
                 let _ = SendMessageW(
@@ -180,7 +196,7 @@ impl TimestampDialog {
 
                 // OK Button
                 use crate::presentation::constants::id;
-                let _btn_ok = CreateWindowExW(
+                let btn_ok_res = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     PCWSTR(
@@ -194,17 +210,26 @@ impl TimestampDialog {
                     Some(window),
                     #[allow(unknown_lints, clippy::manual_dangling_ptr)]
                     Some(HMENU(id::ID_OK as isize as *mut _)),
-                    Some(
-                        GetModuleHandleW(None)
-                            .expect("GetModuleHandleWに失敗しました")
-                            .into(),
-                    ),
+                    {
+                        let inst_res = GetModuleHandleW(None)
+                            .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e));
+                        match inst_res {
+                            Ok(inst) => Some(inst.into()),
+                            Err(e) => {
+                                log::error!("{}", e);
+                                return LRESULT(-1);
+                            }
+                        }
+                    },
                     None,
-                )
-                .expect("OKボタンの作成に失敗しました");
+                );
+
+                if btn_ok_res.is_err() {
+                    return LRESULT(-1);
+                }
 
                 // Cancel Button
-                let _btn_cancel = CreateWindowExW(
+                let btn_cancel_res = CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
                     w!("BUTTON"),
                     PCWSTR(
@@ -219,14 +244,23 @@ impl TimestampDialog {
                     Some(window),
                     #[allow(unknown_lints, clippy::manual_dangling_ptr)]
                     Some(HMENU(id::ID_CANCEL as isize as *mut _)),
-                    Some(
-                        GetModuleHandleW(None)
-                            .expect("GetModuleHandleWに失敗しました")
-                            .into(),
-                    ),
+                    {
+                        let inst_res = GetModuleHandleW(None)
+                            .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e));
+                        match inst_res {
+                            Ok(inst) => Some(inst.into()),
+                            Err(e) => {
+                                log::error!("{}", e);
+                                return LRESULT(-1);
+                            }
+                        }
+                    },
                     None,
-                )
-                .expect("Cancelボタンの作成に失敗しました");
+                );
+
+                if btn_cancel_res.is_err() {
+                    return LRESULT(-1);
+                }
 
                 DialogHelper::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
 

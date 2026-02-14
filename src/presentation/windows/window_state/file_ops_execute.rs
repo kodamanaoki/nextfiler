@@ -56,7 +56,13 @@ impl WindowState {
         );
         let title = crate::fl!("op-run-title");
         // Use empty string as default
-        if let Some(command) = dialog.show(&title, "", self.ui_font.unwrap_or_default()) {
+        if let Some(command) = dialog
+            .show(&title, "", self.ui_font.unwrap_or_default())
+            .unwrap_or_else(|e| {
+                log::error!("FileOperationDialog::show failed: {}", e);
+                None
+            })
+        {
             if !command.is_empty() {
                 use windows::Win32::UI::Shell::ShellExecuteW;
                 use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;

@@ -44,8 +44,12 @@ impl WindowState {
                         window,
                         self.history_manager.clone(),
                     );
-                if let Some(dest_str) =
-                    dialog.show(&title, &current_path_str, self.ui_font.unwrap_or_default())
+                if let Some(dest_str) = dialog
+                    .show(&title, &current_path_str, self.ui_font.unwrap_or_default())
+                    .unwrap_or_else(|e| {
+                        log::error!("FileOperationDialog::show failed: {}", e);
+                        None
+                    })
                 {
                     // Add to history
                     self.history_manager.add_history(dest_str.clone());
@@ -124,11 +128,17 @@ impl WindowState {
         );
         let title = crate::fl!("op-compress-title");
 
-        if let Some(dest_str) = dialog.show(
-            &title,
-            &default_dest.to_string_lossy(),
-            self.ui_font.unwrap_or_default(),
-        ) {
+        if let Some(dest_str) = dialog
+            .show(
+                &title,
+                &default_dest.to_string_lossy(),
+                self.ui_font.unwrap_or_default(),
+            )
+            .unwrap_or_else(|e| {
+                log::error!("FileOperationDialog::show failed: {}", e);
+                None
+            })
+        {
             let dest_path = PathBuf::from(dest_str);
             if self.file_service.is_some() {
                 self.processing_tasks_count += 1;
@@ -157,11 +167,17 @@ impl WindowState {
                 );
             let title = crate::fl!("op-extract-title");
 
-            if let Some(dest_str) = dialog.show(
-                &title,
-                &default_dest.to_string_lossy(),
-                self.ui_font.unwrap_or_default(),
-            ) {
+            if let Some(dest_str) = dialog
+                .show(
+                    &title,
+                    &default_dest.to_string_lossy(),
+                    self.ui_font.unwrap_or_default(),
+                )
+                .unwrap_or_else(|e| {
+                    log::error!("FileOperationDialog::show failed: {}", e);
+                    None
+                })
+            {
                 let dest_path = PathBuf::from(dest_str);
 
                 if self.file_service.is_some() {

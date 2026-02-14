@@ -257,11 +257,17 @@ impl CommandHandler {
                                 window,
                                 state.history_manager.clone(),
                             );
-                        if let Some(new_name) = dialog.show(
-                            &crate::fl!("toolbar-rename"),
-                            &current_name,
-                            state.ui_font.unwrap_or_default(),
-                        ) {
+                        if let Some(new_name) = dialog
+                            .show(
+                                &crate::fl!("toolbar-rename"),
+                                &current_name,
+                                state.ui_font.unwrap_or_default(),
+                            )
+                            .unwrap_or_else(|e| {
+                                log::error!("FileOperationDialog::show failed: {}", e);
+                                None
+                            })
+                        {
                             if new_name != current_name {
                                 if let Some(fs) = &state.file_service {
                                     fs.request_rename(item.path.clone(), new_name);

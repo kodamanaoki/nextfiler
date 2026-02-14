@@ -87,11 +87,17 @@ impl KeyboardHandler {
                     window,
                     state.history_manager.clone(),
                 );
-            if let Some(target_path) = dialog.show(
-                "Go to Location",
-                &current_path_str,
-                state.ui_font.unwrap_or_default(),
-            ) {
+            if let Some(target_path) = dialog
+                .show(
+                    "Go to Location",
+                    &current_path_str,
+                    state.ui_font.unwrap_or_default(),
+                )
+                .unwrap_or_else(|e| {
+                    log::error!("FileOperationDialog::show failed: {}", e);
+                    None
+                })
+            {
                 state.history_manager.add_history(target_path.clone());
                 if let Some(ab) = &state.address_bar {
                     ab.add_history(&target_path);

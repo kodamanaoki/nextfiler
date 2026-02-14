@@ -75,8 +75,12 @@ impl WindowState {
         window: HWND,
     ) {
         let dialog = crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
-        if let Some(new_attributes) =
-            dialog.show(&name, attributes, self.ui_font.unwrap_or_default())
+        if let Some(new_attributes) = dialog
+            .show(&name, attributes, self.ui_font.unwrap_or_default())
+            .unwrap_or_else(|e| {
+                log::error!("PropertyDialog::show failed: {}", e);
+                None
+            })
         {
             if new_attributes != attributes {
                 if self.file_service.is_some() {
@@ -153,8 +157,12 @@ impl WindowState {
 
         let dialog = crate::presentation::dialogs::timestamp_dialog::TimestampDialog::new(window);
         let title = crate::fl!("dialog-timestamp-title");
-        if let Some(system_time) =
-            dialog.show(&title, default_time, self.ui_font.unwrap_or_default())
+        if let Some(system_time) = dialog
+            .show(&title, default_time, self.ui_font.unwrap_or_default())
+            .unwrap_or_else(|e| {
+                log::error!("TimestampDialog::show failed: {}", e);
+                None
+            })
         {
             // Apply to all targets
             for path in targets {
