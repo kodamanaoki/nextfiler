@@ -84,10 +84,11 @@ impl Pane {
         self.active_tab_mut().temp_focused_index = index;
     }
 
-    pub fn sync_tabs(&self) {
-        if let Some(tc) = &self.tab_control {
+    pub fn sync_tabs(&mut self) {
+        if let Some(tc) = &mut self.tab_control {
             for (i, tab) in self.tabs.iter().enumerate() {
                 tc.insert_tab(i, &tab.get_name());
+                tc.add_close_button(i);
             }
             tc.set_current_sel(self.active_tab_index);
         }
@@ -95,9 +96,10 @@ impl Pane {
 
     pub fn update_active_tab_text(&self) {
         if let Some(tc) = &self.tab_control {
-            tc.delete_tab(self.active_tab_index);
-            tc.insert_tab(self.active_tab_index, &self.active_tab().get_name());
+            tc.set_item_text(self.active_tab_index, &self.active_tab().get_name());
             tc.set_current_sel(self.active_tab_index);
+            // テキスト幅の変化でタブ矩形が変わる可能性があるため、ボタン位置を更新
+            tc.update_close_button_positions();
         }
     }
 
@@ -111,8 +113,9 @@ impl Pane {
         self.tabs.push(new_tab);
         let new_index = self.tabs.len() - 1;
 
-        if let Some(tc) = &self.tab_control {
+        if let Some(tc) = &mut self.tab_control {
             tc.insert_tab(new_index, &self.tabs[new_index].get_name());
+            tc.add_close_button(new_index);
         }
         new_index
     }
@@ -123,8 +126,9 @@ impl Pane {
         }
 
         self.tabs.remove(index);
-        if let Some(tc) = &self.tab_control {
+        if let Some(tc) = &mut self.tab_control {
             tc.delete_tab(index);
+            tc.remove_close_button(index);
         }
 
         if self.active_tab_index >= self.tabs.len() {

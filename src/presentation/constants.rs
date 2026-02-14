@@ -12,6 +12,10 @@ pub mod layout {
     pub const MIN_WINDOW_WIDTH: i32 = 640;
     pub const MIN_WINDOW_HEIGHT: i32 = 480;
 
+    // Tab Close Button
+    pub const TAB_CLOSE_BUTTON_SIZE: i32 = 16;
+    pub const TAB_CLOSE_BUTTON_MARGIN: i32 = 2;
+
     // Tree View
     pub const MAX_PATH_BUFFER_SIZE: usize = windows::Win32::Foundation::MAX_PATH as usize;
 }

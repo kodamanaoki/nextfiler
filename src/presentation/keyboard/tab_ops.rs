@@ -19,6 +19,17 @@ pub unsafe fn handle(
         let new_tab_index;
         let listview_id;
         let pane_idx = state.active_pane_index;
+        let has_tc = state.panes[pane_idx].tab_control.is_some();
+        let tc_handle = state.panes[pane_idx]
+            .tab_control
+            .as_ref()
+            .map(|tc| tc.get_handle());
+        log::info!(
+            "[TabOps] Ctrl+Insert: active_pane_index={}, has_tc={}, handle={:?}",
+            pane_idx,
+            has_tc,
+            tc_handle
+        );
 
         {
             let pane = &mut state.panes[pane_idx];

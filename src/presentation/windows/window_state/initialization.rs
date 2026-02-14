@@ -11,7 +11,7 @@ use std::time::Instant;
 use windows::Win32::Graphics::Gdi::DeleteObject;
 
 // Constant for the second List View ID
-const ID_LISTVIEW_2: i32 = 5;
+// Duplicate definition removed
 
 impl Drop for WindowState {
     fn drop(&mut self) {

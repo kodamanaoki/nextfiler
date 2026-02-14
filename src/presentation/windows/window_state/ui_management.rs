@@ -4,10 +4,9 @@ use crate::presentation::components::pane::Pane;
 use crate::presentation::icon_helper;
 use chrono::{DateTime, Local};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 // Constant for the second List View ID
-const ID_LISTVIEW_2: i32 = 5;
+// No local constant needed, use crate::presentation::constants::id::LIST_VIEW_2
 
 impl WindowState {
     pub fn refresh_active_pane(
@@ -179,6 +178,11 @@ impl WindowState {
     }
 
     pub fn set_dual_mode(&mut self, enable: bool, window: HWND) {
+        log::info!(
+            "[UI] set_dual_mode({}) called. Current child windows:",
+            enable
+        );
+
         if enable {
             if self.panes.len() < 2 {
                 let current_path = self.panes[self.active_pane_index]
@@ -189,12 +193,15 @@ impl WindowState {
                 let providers = self.archive_providers.clone();
                 let mut pane = Pane::new(current_path, fs, factory, providers);
 
-                // Init ListView with ID 5
-                if let Ok(lv) = ListView::new(window, ID_LISTVIEW_2) {
+                // Init ListView with ID 6 (LIST_VIEW_2)
+                if let Ok(lv) =
+                    ListView::new(window, crate::presentation::constants::id::LIST_VIEW_2)
+                {
                     lv.set_columns();
                     if let Some(font) = self.ui_font {
                         lv.apply_theme(&self.theme, font);
                     }
+                    log::info!("[UI] Created ListView 2 for Pane 1: {:?}", lv.get_handle());
                     pane.active_tab_mut().list_view = Some(lv);
                 }
 
@@ -204,6 +211,10 @@ impl WindowState {
                     crate::presentation::constants::id::TAB_CONTROL_2,
                 ) {
                     tc2.apply_font(self.ui_font.unwrap_or_default());
+                    log::info!(
+                        "[UI] Created TabControl 2 for Pane 1: {:?}",
+                        tc2.get_handle()
+                    );
                     pane.tab_control = Some(tc2);
                     pane.sync_tabs();
                 }
@@ -217,12 +228,8 @@ impl WindowState {
                 self.active_pane_index = old_index;
             }
         } else if self.panes.len() > 1 {
-            // Destroy ListView of 2nd pane
-            if let Some(lv) = &self.panes[1].active_tab().list_view {
-                unsafe {
-                    let _ = DestroyWindow(lv.get_handle());
-                }
-            }
+            log::info!("[UI] set_dual_mode(false) called.");
+            // 2ペイン目を削除（RAIIにより自動的にリソース解放される）
             self.panes.truncate(1);
             self.active_pane_index = 0;
         }
@@ -234,14 +241,7 @@ impl WindowState {
     pub fn close_tab(&mut self, window: HWND, pane_index: usize, tab_index: usize) {
         if let Some(pane) = self.panes.get_mut(pane_index) {
             if pane.tabs.len() > 1 {
-                // Destroy ListView of the tab being closed
-                if let Some(lv) = &pane.tabs[tab_index].list_view {
-                    unsafe {
-                        let _ = DestroyWindow(lv.get_handle());
-                    }
-                }
-
-                // Remove the tab
+                // RAIIによりTabがドロップされる際にListViewも自動破棄される
                 pane.remove_tab(tab_index);
 
                 // Switch focus to this pane if it wasn't active
@@ -280,11 +280,34 @@ impl WindowState {
                 if self.panes.len() > 1 {
                     // 2-pane mode: Close the pane
                     self.set_dual_mode(false, window);
+
+                    // レイアウトを強制更新（view_mode.rs のパターンに合わせる）
+                    use windows::Win32::Foundation::{RECT, TRUE};
+                    use windows::Win32::Graphics::Gdi::InvalidateRect;
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        GetClientRect, SendMessageW, WM_SIZE,
+                    };
+                    let mut rect = RECT::default();
+                    unsafe {
+                        let _ = GetClientRect(window, &mut rect);
+                        let _ = SendMessageW(
+                            window,
+                            WM_SIZE,
+                            Some(windows::Win32::Foundation::WPARAM(0)),
+                            Some(windows::Win32::Foundation::LPARAM(
+                                (((rect.bottom - rect.top) as isize) << 16)
+                                    | ((rect.right - rect.left) as isize),
+                            )),
+                        );
+                        let _ = InvalidateRect(Some(window), None, TRUE.into());
+                    }
+
                     // Focus should already be on pane 0
                     self.restore_active_pane_focus();
                 } else {
                     // 1-pane mode: Keep the last tab
-                    // NOP as per requirements
+                    // NOP as per requirements, but restore focus to list view
+                    self.restore_active_pane_focus();
                 }
             }
         }

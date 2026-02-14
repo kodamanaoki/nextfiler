@@ -1,6 +1,6 @@
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT};
-use windows::Win32::UI::Controls::{NMHDR, TCN_SELCHANGE};
+use windows::Win32::UI::Controls::{NM_CLICK, NMHDR, TCN_SELCHANGE};
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
 pub unsafe fn handle(
@@ -75,6 +75,38 @@ pub unsafe fn handle(
 
                     return Some(LRESULT(0));
                 }
+            }
+        }
+    } else if code == NM_CLICK {
+        let hwnd_from = unsafe { (*nmhdr).hwndFrom };
+
+        // どのペインのタブコントロールが通知を送ったか特定
+        let mut pane_idx = None;
+        for (i, pane) in state.panes.iter().enumerate() {
+            if let Some(tc) = &pane.tab_control {
+                let tc_handle = tc.get_handle();
+                if tc_handle == hwnd_from {
+                    pane_idx = Some(i);
+                    break;
+                } else {
+                    log::debug!(
+                        "[TabNotify] Handle mismatch for pane {}: notify={:?}, current={:?}",
+                        i,
+                        hwnd_from,
+                        tc_handle
+                    );
+                }
+            }
+        }
+
+        if let Some(idx) = pane_idx {
+            if state.active_pane_index != idx {
+                // アクティブペインを更新
+                log::info!("[TabNotify] Switching active pane to {}", idx);
+                state.active_pane_index = idx;
+                state.update_ui_state();
+                state.restore_active_pane_focus();
+                return Some(LRESULT(0));
             }
         }
     }

@@ -8,8 +8,8 @@ use windows::Win32::UI::Controls::{
     LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVSIL_SMALL, WC_LISTVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER,
-    WS_CHILD, WS_VISIBLE,
+    CreateWindowExW, DestroyWindow, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
+    WS_BORDER, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -475,6 +475,16 @@ impl ListView {
                 sub_class,
                 PCWSTR::null(),
             );
+        }
+    }
+}
+
+impl Drop for ListView {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.0.is_null() {
+                let _ = DestroyWindow(self.handle);
+            }
         }
     }
 }
