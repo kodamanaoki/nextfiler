@@ -26,15 +26,35 @@ impl CommandHandler {
         let id = (wparam.0 as u32) & 0xFFFF;
         let code = ((wparam.0 >> 16) as u32) & 0xFFFF;
 
-        // AddressBar ID (2)
-        const ID_ADDRESSBAR: u32 = 2;
+        if let Some(res) = Self::handle_navigation(window, state, id) {
+            return res;
+        }
 
+        if let Some(res) = Self::handle_view_settings(window, state, id) {
+            return res;
+        }
+
+        if let Some(res) = Self::handle_file_ops(window, state, id) {
+            return res;
+        }
+
+        if let Some(res) = Self::handle_control_events(window, state, id, code) {
+            return res;
+        }
+
+        LRESULT(0)
+    }
+
+    fn handle_navigation(window: HWND, state: &mut WindowState, id: u32) -> Option<LRESULT> {
         let id_val = id as usize;
         if id_val == menu::IDM_FILE_EXIT {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
             }
-        } else if id_val == menu::IDM_FILE_OPEN {
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_FILE_OPEN {
             let active_idx = state.active_pane_index;
             let mut target_virtual_path = None;
             let active_pane = &state.panes[active_idx];
@@ -86,9 +106,21 @@ impl CommandHandler {
                     let _ = state.refresh_active_pane(Some(""));
                 }
             }
-        } else if id_val == menu::IDM_VIEW_REFRESH {
+            return Some(LRESULT(0));
+        }
+
+        None
+    }
+
+    fn handle_view_settings(window: HWND, state: &mut WindowState, id: u32) -> Option<LRESULT> {
+        let id_val = id as usize;
+
+        if id_val == menu::IDM_VIEW_REFRESH {
             let _ = state.refresh_active_pane(None);
-        } else if id_val == menu::IDM_VIEW_TREE {
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_VIEW_TREE {
             state.show_tree_view = !state.show_tree_view;
             use crate::presentation::windows::main_window_layout::MainWindowLayout;
             unsafe {
@@ -104,12 +136,65 @@ impl CommandHandler {
             if state.show_tree_view {
                 state.sync_tree_with_current_path();
             } else {
-                // ツリー非表示時は、フォーカス履歴を強制的にListViewとする
                 state.last_focused_pane =
                     crate::presentation::windows::window_state::FocusedPane::ListView;
                 state.restore_active_pane_focus();
             }
-        } else if id_val == menu::IDM_DIR_NEW || id_val == toolbar::ID_BTN_MKDIR as usize {
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_SETTINGS_THEME_SYSTEM
+            || id_val == menu::IDM_SETTINGS_THEME_LIGHT
+            || id_val == menu::IDM_SETTINGS_THEME_DARK
+        {
+            let mode = if id_val == menu::IDM_SETTINGS_THEME_SYSTEM {
+                "system"
+            } else if id_val == menu::IDM_SETTINGS_THEME_LIGHT {
+                "light"
+            } else {
+                "dark"
+            };
+
+            state.theme =
+                crate::presentation::theme::Theme::new(&Some(crate::domain::config::ThemeConfig {
+                    mode: mode.to_string(),
+                    font_family: state.theme.font_family.clone(),
+                    font_size: state.theme.font_size,
+                }));
+
+            state.apply_theme_all(window);
+
+            if let Some(repo) = &state.config_repository {
+                let mut config = repo.load();
+                config.theme = Some(crate::domain::config::ThemeConfig {
+                    mode: mode.to_string(),
+                    font_family: state.theme.font_family.clone(),
+                    font_size: state.theme.font_size,
+                });
+                let _ = repo.save(&config);
+            }
+            return Some(LRESULT(0));
+        }
+
+        if id_val == toolbar::ID_BTN_UP as usize {
+            unsafe {
+                SendMessageW(
+                    window,
+                    WM_APP_KEY_EVENT,
+                    Some(WPARAM(VK_BACK.0 as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            return Some(LRESULT(0));
+        }
+
+        None
+    }
+
+    fn handle_file_ops(window: HWND, state: &mut WindowState, id: u32) -> Option<LRESULT> {
+        let id_val = id as usize;
+
+        if id_val == menu::IDM_DIR_NEW || id_val == toolbar::ID_BTN_MKDIR as usize {
             unsafe {
                 SendMessageW(
                     window,
@@ -118,7 +203,10 @@ impl CommandHandler {
                     Some(LPARAM(0)),
                 );
             }
-        } else if id_val == menu::IDM_EDIT_COPY || id_val == toolbar::ID_BTN_COPY as usize {
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_EDIT_COPY || id_val == toolbar::ID_BTN_COPY as usize {
             unsafe {
                 SendMessageW(
                     window,
@@ -127,7 +215,13 @@ impl CommandHandler {
                     Some(LPARAM(0)),
                 );
             }
-        } else if id_val == menu::IDM_EDIT_MOVE || id_val == toolbar::ID_BTN_MOVE as usize {
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_EDIT_MOVE
+            || id_val == toolbar::ID_BTN_MOVE as usize
+            || id_val == menu::IDM_EDIT_CUT
+        {
             unsafe {
                 SendMessageW(
                     window,
@@ -136,7 +230,10 @@ impl CommandHandler {
                     Some(LPARAM(0)),
                 );
             }
-        } else if id_val == menu::IDM_EDIT_DELETE || id_val == toolbar::ID_BTN_DELETE as usize {
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_EDIT_DELETE || id_val == toolbar::ID_BTN_DELETE as usize {
             unsafe {
                 SendMessageW(
                     window,
@@ -145,7 +242,10 @@ impl CommandHandler {
                     Some(LPARAM(0)),
                 );
             }
-        } else if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
             let active_idx = state.active_pane_index;
             let active_pane = &state.panes[active_idx];
             if let Some(lv) = &active_pane.active_tab().list_view {
@@ -172,65 +272,31 @@ impl CommandHandler {
                 }
             }
             state.restore_active_pane_focus();
-        } else if id_val == menu::IDM_FILE_PROPERTIES {
-            state.handle_show_properties(state.active_pane_index, window);
-        } else if id_val == menu::IDM_EDIT_CUT {
-            unsafe {
-                SendMessageW(
-                    window,
-                    WM_APP_KEY_EVENT,
-                    Some(WPARAM(KEY_M as usize)),
-                    Some(LPARAM(0)),
-                );
-            }
-        } else if id_val == menu::IDM_SETTINGS_THEME_SYSTEM
-            || id_val == menu::IDM_SETTINGS_THEME_LIGHT
-            || id_val == menu::IDM_SETTINGS_THEME_DARK
-        {
-            let mode = if id_val == menu::IDM_SETTINGS_THEME_SYSTEM {
-                "system"
-            } else if id_val == menu::IDM_SETTINGS_THEME_LIGHT {
-                "light"
-            } else {
-                "dark"
-            };
-
-            state.theme =
-                crate::presentation::theme::Theme::new(&Some(crate::domain::config::ThemeConfig {
-                    mode: mode.to_string(),
-                    font_family: state.theme.font_family.clone(),
-                    font_size: state.theme.font_size,
-                }));
-
-            state.apply_theme_all(window);
-
-            // Save config
-            if let Some(repo) = &state.config_repository {
-                let mut config = repo.load();
-                config.theme = Some(crate::domain::config::ThemeConfig {
-                    mode: mode.to_string(),
-                    font_family: state.theme.font_family.clone(),
-                    font_size: state.theme.font_size,
-                });
-                let _ = repo.save(&config);
-            }
-        } else if id_val == toolbar::ID_BTN_UP as usize {
-            unsafe {
-                SendMessageW(
-                    window,
-                    WM_APP_KEY_EVENT,
-                    Some(WPARAM(VK_BACK.0 as usize)),
-                    Some(LPARAM(0)),
-                );
-            }
+            return Some(LRESULT(0));
         }
+
+        if id_val == menu::IDM_FILE_PROPERTIES {
+            state.handle_show_properties(state.active_pane_index, window);
+            return Some(LRESULT(0));
+        }
+
+        None
+    }
+
+    fn handle_control_events(
+        _window: HWND,
+        state: &mut WindowState,
+        id: u32,
+        code: u32,
+    ) -> Option<LRESULT> {
+        // AddressBar ID (2)
+        const ID_ADDRESSBAR: u32 = 2;
 
         if id == ID_DRIVEBAR {
             if code == CBN_SELCHANGE {
                 if let Some(tb) = &state.toolbar {
                     if let Some(db) = tb.get_drive_bar() {
                         if let Some(drive_str) = db.get_selected_drive() {
-                            // Navigate to selected drive
                             let path = PathBuf::from(&drive_str);
                             let active_idx = state.active_pane_index;
                             let vpath =
@@ -241,16 +307,11 @@ impl CommandHandler {
                                 .set_path(vpath)
                                 .is_ok()
                             {
-                                // Add to history
                                 state.history_manager.add_history(drive_str.clone());
                                 if let Some(ab) = &state.address_bar {
                                     ab.add_history(&drive_str);
                                 }
-
-                                // Pass Some("") to force reset selection to index 0
                                 let _ = state.refresh_active_pane(Some(""));
-
-                                // Set focus to ListView
                                 if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
                                     let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                                 }
@@ -259,9 +320,11 @@ impl CommandHandler {
                     }
                 }
             }
-        } else if id == ID_ADDRESSBAR && code == CBN_SELCHANGE {
+            return Some(LRESULT(0));
+        }
+
+        if id == ID_ADDRESSBAR && code == CBN_SELCHANGE {
             if let Some(ab) = &state.address_bar {
-                // We need to extract the selected item text using CB_GETLBTEXT
                 let index = unsafe {
                     SendMessageW(
                         ab.get_handle(),
@@ -294,12 +357,8 @@ impl CommandHandler {
                             );
                         }
                         let path_str = String::from_utf16_lossy(&buffer[..len as usize]);
-
-                        // Navigate
                         let path = PathBuf::from(&path_str);
                         let active_idx = state.active_pane_index;
-                        // TODO: Support Archive navigation from address bar (parsing path string)
-                        // For now assume physical
                         let vpath = crate::domain::virtual_path::VirtualPath::from_physical(path);
                         if state.panes[active_idx]
                             .active_tab_mut()
@@ -308,7 +367,6 @@ impl CommandHandler {
                             .is_ok()
                         {
                             let _ = state.refresh_active_pane(None);
-                            // Set focus back to ListView?
                             if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
                                 let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                             }
@@ -316,7 +374,9 @@ impl CommandHandler {
                     }
                 }
             }
+            return Some(LRESULT(0));
         }
-        LRESULT(0)
+
+        None
     }
 }
