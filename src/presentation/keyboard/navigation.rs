@@ -91,6 +91,7 @@ impl KeyboardHandler {
                 .show(
                     "Go to Location",
                     &current_path_str,
+                    state.history_manager.get_history(),
                     state.ui_font.unwrap_or_default(),
                 )
                 .unwrap_or_else(|e| {

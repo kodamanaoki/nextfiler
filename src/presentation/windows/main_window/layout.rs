@@ -1,0 +1,46 @@
+use crate::presentation::constants::layout;
+use crate::presentation::windows::main_window_layout::MainWindowLayout;
+use crate::presentation::windows::window_state::WindowState;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, COLOR_WINDOW, EndPaint, FillRect, HBRUSH, PAINTSTRUCT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{MINMAXINFO, WM_GETMINMAXINFO, WM_PAINT, WM_SIZE};
+
+pub unsafe fn handle(
+    hwnd: HWND,
+    msg: u32,
+    _wparam: WPARAM,
+    lparam: LPARAM,
+    state_ptr: *mut WindowState,
+) -> Option<LRESULT> {
+    match msg {
+        WM_SIZE => {
+            if !state_ptr.is_null() {
+                let width = (lparam.0 & 0xFFFF) as i32;
+                let height = ((lparam.0 >> 16) & 0xFFFF) as i32;
+                unsafe { MainWindowLayout::layout(hwnd, &mut *state_ptr, width, height) };
+            }
+            Some(LRESULT(0))
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            let brush = HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _);
+            let _ = unsafe { FillRect(hdc, &ps.rcPaint, brush) };
+            let _ = unsafe { EndPaint(hwnd, &ps) };
+            Some(LRESULT(0))
+        }
+        WM_GETMINMAXINFO => {
+            let minmax = lparam.0 as *mut MINMAXINFO;
+            if !minmax.is_null() {
+                unsafe {
+                    (*minmax).ptMinTrackSize.x = layout::MIN_WINDOW_WIDTH;
+                    (*minmax).ptMinTrackSize.y = layout::MIN_WINDOW_HEIGHT;
+                }
+            }
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
+}

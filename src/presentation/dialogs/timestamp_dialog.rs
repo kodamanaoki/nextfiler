@@ -5,15 +5,12 @@ use std::time::SystemTime;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{
-    DTM_GETSYSTEMTIME, DTM_SETFORMATW, DTM_SETSYSTEMTIME, GDT_VALID,
-};
+use windows::Win32::UI::Controls::{DTM_GETSYSTEMTIME, DTM_SETFORMATW, GDT_VALID};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, HMENU, IDC_ARROW,
-    LoadCursorW, RegisterClassW, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CREATE, WM_DESTROY, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
+    WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -27,7 +24,7 @@ const DTS_UPDOWN: u32 = 1;
 struct DialogState {
     window: HWND,
     dtp_handle: HWND,
-    result_input: Option<SystemTime>,
+    result_time: Option<SystemTime>,
     initial_time: SystemTime,
     h_font: HFONT,
 }
@@ -43,71 +40,47 @@ impl TimestampDialog {
 
     pub fn show(
         &self,
-        title: &str,
-        initial_timestamp: SystemTime,
+        _file_name: &str,
+        time: SystemTime,
         h_font: HFONT,
     ) -> anyhow::Result<Option<SystemTime>> {
-        unsafe {
-            let instance = GetModuleHandleW(None)
-                .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e))?;
-            let class_name = w!("NextFilerTimestampDialog");
+        let class_name = w!("NextFilerTimestampDialog");
+        let title_str = crate::fl!("dialog-timestamp-title");
 
-            let wc = WNDCLASSW {
-                hCursor: LoadCursorW(None, IDC_ARROW)
-                    .map_err(|e| anyhow::anyhow!("LoadCursorWに失敗しました: {}", e))?,
-                hInstance: instance.into(),
-                lpszClassName: class_name,
-                lpfnWndProc: Some(Self::wnd_proc),
-                hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
-                    (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as *mut core::ffi::c_void,
-                ),
-                ..Default::default()
-            };
+        let state = Rc::new(RefCell::new(DialogState {
+            window: HWND(std::ptr::null_mut()),
+            dtp_handle: HWND(std::ptr::null_mut()),
+            initial_time: time,
+            result_time: None,
+            h_font,
+        }));
 
-            RegisterClassW(&wc);
+        // Raw pointer to pass to CreateWindow
+        let state_ptr = Rc::into_raw(state.clone());
 
-            let (width, height) = (320, 160);
-            let (x, y) = DialogHelper::center_in_parent(self.parent, width, height);
-
-            let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-
-            // Create state
-            let state = Rc::new(RefCell::new(DialogState {
-                window: HWND(std::ptr::null_mut()),
-                dtp_handle: HWND(std::ptr::null_mut()),
-                result_input: None,
-                initial_time: initial_timestamp,
-                h_font,
-            }));
-            // Raw pointer to pass to CreateWindow
-            let state_ptr = Rc::into_raw(state.clone());
-
-            let handle = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
+        let handle = DialogHelper::register_and_create_window(
+            crate::presentation::dialogs::dialog_helper::WindowCreateParams {
+                parent: self.parent,
                 class_name,
-                PCWSTR(title_wide.as_ptr()),
-                WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
-                x,
-                y,
-                width,
-                height,
-                Some(self.parent),
-                None,
-                Some(instance.into()),
-                Some(state_ptr as *mut _),
-            )
-            .map_err(|e| {
-                let _ = Rc::from_raw(state_ptr);
-                anyhow::anyhow!("CreateWindowExWに失敗しました: {}", e)
-            })?;
+                title: &title_str,
+                width: 320,
+                height: 150,
+                style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
+                ex_style: WINDOW_EX_STYLE::default(),
+                wnd_proc: Self::wnd_proc,
+                state_ptr: state_ptr as *mut _,
+            },
+        )
+        .inspect_err(|_| unsafe {
+            let _ = Rc::from_raw(state_ptr);
+        })?;
 
-            // Message loop
-            DialogHelper::run_modal_loop(self.parent, handle);
+        // Message loop
+        DialogHelper::run_modal_loop(self.parent, handle);
 
-            // Re-acquire Rc to get result
-            let state = Rc::from_raw(state_ptr);
-            Ok(state.borrow().result_input)
-        }
+        // Re-acquire Rc to get result
+        let state = unsafe { Rc::from_raw(state_ptr) };
+        Ok(state.borrow().result_time)
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -117,67 +90,87 @@ impl TimestampDialog {
         lparam: LPARAM,
     ) -> LRESULT {
         if message == WM_CREATE {
+            let state_ptr =
+                DialogHelper::store_state_ptr(window, lparam) as *const RefCell<DialogState>;
+            if state_ptr.is_null() {
+                return LRESULT(-1);
+            }
+
+            let instance = match unsafe { GetModuleHandleW(None) } {
+                Ok(inst) => Some(inst.into()),
+                Err(e) => {
+                    log::error!("GetModuleHandleWに失敗しました: {}", e);
+                    return LRESULT(-1);
+                }
+            };
+
+            let mut state = unsafe { (*state_ptr).borrow_mut() };
+            state.window = window;
+            let h_font = state.h_font;
+
+            // DateTimePicker
+            let dtp_res = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("SysDateTimePick32"), // Changed from DATETIMEPICK_CLASSW
+                    PCWSTR::null(),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x1), // DTS_SHORTDATEFORMAT = 0x1
+                    20,                                        // Changed from 30
+                    20,
+                    264, // Changed from 244
+                    25,
+                    Some(window),
+                    Some(HMENU(101 as *mut _)), // Changed from None
+                    instance,
+                    None,
+                )
+            };
+
+            let dtp_handle = match dtp_res {
+                Ok(h) => h,
+                Err(e) => {
+                    log::error!("DateTimePickerの作成に失敗しました: {}", e);
+                    return LRESULT(-1);
+                }
+            };
+            state.dtp_handle = dtp_handle;
+
+            // Set format
+            let format = w!("yyyy-MM-dd HH:mm:ss"); // Reverted format string
             unsafe {
-                let create_struct =
-                    lparam.0 as *mut windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
-                let state_ptr = (*create_struct).lpCreateParams as *const RefCell<DialogState>;
-                windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                    window,
-                    windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-                    state_ptr as isize,
+                let _ = SendMessageW(
+                    dtp_handle,
+                    DTM_SETFORMATW,
+                    Some(WPARAM(0)), // Reverted WPARAM to Some(WPARAM(0))
+                    Some(LPARAM(format.as_ptr() as isize)),
                 );
+            }
 
-                let (dtp_handle, initial_time, h_font) = {
-                    let mut state = (*state_ptr).borrow_mut();
-                    state.window = window;
+            // Set initial time
+            let st = system_time_to_win32_system_time(state.initial_time);
+            unsafe {
+                let _ = SendMessageW(
+                    dtp_handle,
+                    0x1002, // DTM_SETSYSTEMTIME = 0x1002, Changed from DTM_SETSYSTEMTIME
+                    Some(WPARAM(0)), // GDT_VALID = 0, Changed from GDT_VALID.0 as usize
+                    Some(LPARAM(&st as *const _ as isize)),
+                );
+            }
 
-                    let res = (|| -> anyhow::Result<(HWND, SystemTime, HFONT)> {
-                        // DateTimePicker
-                        let h_dtp = CreateWindowExW(
-                            WINDOW_EX_STYLE::default(),
-                            DATETIMEPICK_CLASSW,
-                            PCWSTR::null(),
-                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(DTS_UPDOWN),
-                            30,
-                            20,
-                            244,
-                            25,
-                            Some(window),
-                            None,
-                            Some(
-                                GetModuleHandleW(None)
-                                    .map_err(|e| {
-                                        anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e)
-                                    })?
-                                    .into(),
-                            ),
-                            None,
-                        )
-                        .map_err(|e| {
-                            anyhow::anyhow!("DateTimePickerの作成に失敗しました: {}", e)
-                        })?;
-                        state.dtp_handle = h_dtp;
+            // OK/Cancel Buttons
+            if let Err(e) = DialogHelper::create_ok_cancel_buttons(
+                window, 104, // OK X
+                60,  // OK Y
+                194, // Cancel X
+                60,  // Cancel Y
+                h_font,
+            ) {
+                log::error!("{}", e);
+                return LRESULT(-1);
+            }
 
-                        // Set format: yyyy-MM-dd HH:mm:ss
-                        SendMessageW(
-                            h_dtp,
-                            DTM_SETFORMATW,
-                            Some(WPARAM(0)),
-                            Some(LPARAM(w!("yyyy-MM-dd HH:mm:ss").as_ptr() as isize)),
-                        );
-
-                        Ok((h_dtp, state.initial_time, state.h_font))
-                    })();
-
-                    match res {
-                        Ok(val) => val,
-                        Err(e) => {
-                            log::error!("{}", e);
-                            return LRESULT(-1);
-                        }
-                    }
-                };
-
+            // Set font for DTP
+            unsafe {
                 let _ = SendMessageW(
                     dtp_handle,
                     WM_SETFONT,
@@ -185,140 +178,65 @@ impl TimestampDialog {
                     Some(LPARAM(1)),
                 );
 
-                // Set initial time
-                let st = system_time_to_st(initial_time);
-                SendMessageW(
-                    dtp_handle,
-                    DTM_SETSYSTEMTIME,
-                    Some(WPARAM(GDT_VALID.0 as usize)),
-                    Some(LPARAM(&st as *const _ as isize)),
-                );
-
-                // OK Button
-                use crate::presentation::constants::id;
-                let btn_ok_res = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("BUTTON"),
-                    PCWSTR(
-                        windows::core::HSTRING::from(&crate::fl!("dialog-property-ok")).as_ptr(),
-                    ),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                    104,
-                    60,
-                    80,
-                    30,
-                    Some(window),
-                    #[allow(unknown_lints, clippy::manual_dangling_ptr)]
-                    Some(HMENU(id::ID_OK as isize as *mut _)),
-                    {
-                        let inst_res = GetModuleHandleW(None)
-                            .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e));
-                        match inst_res {
-                            Ok(inst) => Some(inst.into()),
-                            Err(e) => {
-                                log::error!("{}", e);
-                                return LRESULT(-1);
-                            }
-                        }
-                    },
-                    None,
-                );
-
-                if btn_ok_res.is_err() {
-                    return LRESULT(-1);
-                }
-
-                // Cancel Button
-                let btn_cancel_res = CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("BUTTON"),
-                    PCWSTR(
-                        windows::core::HSTRING::from(&crate::fl!("dialog-property-cancel"))
-                            .as_ptr(),
-                    ),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                    194,
-                    60,
-                    80,
-                    30,
-                    Some(window),
-                    #[allow(unknown_lints, clippy::manual_dangling_ptr)]
-                    Some(HMENU(id::ID_CANCEL as isize as *mut _)),
-                    {
-                        let inst_res = GetModuleHandleW(None)
-                            .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e));
-                        match inst_res {
-                            Ok(inst) => Some(inst.into()),
-                            Err(e) => {
-                                log::error!("{}", e);
-                                return LRESULT(-1);
-                            }
-                        }
-                    },
-                    None,
-                );
-
-                if btn_cancel_res.is_err() {
-                    return LRESULT(-1);
-                }
-
-                DialogHelper::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
-
                 let _ = SetFocus(Some(dtp_handle));
-                return LRESULT(0);
+            }
+            return LRESULT(0);
+        }
+
+        let state_ptr = DialogHelper::get_state_ptr::<DialogState>(window);
+        if state_ptr.is_null() {
+            unsafe {
+                return DefWindowProcW(window, message, wparam, lparam);
             }
         }
 
-        unsafe {
-            let state_ptr = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
-                window,
-                windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA,
-            ) as *const RefCell<DialogState>;
-
-            if state_ptr.is_null() {
-                return DefWindowProcW(window, message, wparam, lparam);
-            }
-
-            match message {
-                WM_COMMAND => {
-                    let id = (wparam.0 as i32) & 0xFFFF;
-
-                    use crate::presentation::constants::id;
-                    if id == id::ID_OK {
-                        // OK
-                        let dtp_handle = (*state_ptr).borrow().dtp_handle;
-                        let mut st = SYSTEMTIME::default();
-                        if SendMessageW(
-                            dtp_handle,
+        match message {
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as i32;
+                use crate::presentation::constants::id as const_id;
+                if id == const_id::ID_OK {
+                    // OK
+                    let mut st = SYSTEMTIME::default();
+                    let state = unsafe { (*state_ptr).borrow() };
+                    let res = unsafe {
+                        SendMessageW(
+                            state.dtp_handle,
                             DTM_GETSYSTEMTIME,
-                            Some(WPARAM(0)),
+                            Some(WPARAM(0)), // Reverted WPARAM to Some(WPARAM(0))
                             Some(LPARAM(&mut st as *mut _ as isize)),
                         )
-                        .0 == GDT_VALID.0 as isize
-                        {
-                            let result = st_to_system_time(st);
-                            (*state_ptr).borrow_mut().result_input = Some(result);
+                    };
+
+                    if res.0 == GDT_VALID.0 as isize {
+                        // Reverted GDT_VALID to GDT_VALID.0 as isize
+                        let sys_time = win32_system_time_to_system_time(st);
+                        // Drop borrow to allow mutation
+                        drop(state);
+                        unsafe {
+                            (*state_ptr).borrow_mut().result_time = Some(sys_time);
                         }
-                        let _ = DestroyWindow(window);
-                    } else if id == id::ID_CANCEL {
-                        // Cancel
-                        (*state_ptr).borrow_mut().result_input = None;
-                        let _ = DestroyWindow(window);
+                        DialogHelper::restore_parent_and_close(window);
                     }
-                    LRESULT(0)
+                } else if id == const_id::ID_CANCEL {
+                    // Cancel
+                    unsafe {
+                        (*state_ptr).borrow_mut().result_time = None;
+                    }
+                    DialogHelper::restore_parent_and_close(window);
                 }
-                WM_CLOSE => {
-                    let _ = DestroyWindow(window);
-                    LRESULT(0)
-                }
-                WM_DESTROY => LRESULT(0),
-                _ => DefWindowProcW(window, message, wparam, lparam),
+                LRESULT(0)
             }
+            WM_CLOSE => {
+                DialogHelper::restore_parent_and_close(window);
+                LRESULT(0)
+            }
+            WM_DESTROY => LRESULT(0),
+            _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
         }
     }
 }
 
-fn system_time_to_st(st: SystemTime) -> SYSTEMTIME {
+fn system_time_to_win32_system_time(st: SystemTime) -> SYSTEMTIME {
     let dt = chrono::DateTime::<Local>::from(st);
     SYSTEMTIME {
         wYear: dt.year() as u16,
@@ -332,7 +250,7 @@ fn system_time_to_st(st: SystemTime) -> SYSTEMTIME {
     }
 }
 
-fn st_to_system_time(st: SYSTEMTIME) -> SystemTime {
+fn win32_system_time_to_system_time(st: SYSTEMTIME) -> SystemTime {
     let dt = Local
         .with_ymd_and_hms(
             st.wYear as i32,

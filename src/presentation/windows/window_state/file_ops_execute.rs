@@ -57,7 +57,12 @@ impl WindowState {
         let title = crate::fl!("op-run-title");
         // Use empty string as default
         if let Some(command) = dialog
-            .show(&title, "", self.ui_font.unwrap_or_default())
+            .show(
+                &title,
+                "",
+                self.history_manager.get_history(),
+                self.ui_font.unwrap_or_default(),
+            )
             .unwrap_or_else(|e| {
                 log::error!("FileOperationDialog::show failed: {}", e);
                 None

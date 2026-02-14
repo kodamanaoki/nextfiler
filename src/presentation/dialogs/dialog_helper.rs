@@ -1,12 +1,26 @@
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, IsWindow, MSG,
     SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WM_SETFONT,
+    WS_CHILD, WS_VISIBLE,
 };
+use windows::core::{PCWSTR, w};
 
 pub struct DialogHelper;
+
+pub struct WindowCreateParams<'a> {
+    pub parent: HWND,
+    pub class_name: PCWSTR,
+    pub title: &'a str,
+    pub width: i32,
+    pub height: i32,
+    pub style: WINDOW_STYLE,
+    pub ex_style: WINDOW_EX_STYLE,
+    pub wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    pub state_ptr: *mut core::ffi::c_void,
+}
 
 impl DialogHelper {
     /// 親ウィンドウの中央に配置するための座標を計算する
@@ -41,6 +55,155 @@ impl DialogHelper {
             let _ = AdjustWindowRectEx(&mut rect, style, false, ex_style);
         }
         (rect.right - rect.left, rect.bottom - rect.top)
+    }
+
+    /// ダイアログウィンドウを登録して作成する
+    pub fn register_and_create_window(params: WindowCreateParams) -> anyhow::Result<HWND> {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, IDC_ARROW, LoadCursorW, RegisterClassW, WNDCLASSW,
+        };
+
+        unsafe {
+            let instance = GetModuleHandleW(None)
+                .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e))?;
+
+            let wc = WNDCLASSW {
+                hCursor: LoadCursorW(None, IDC_ARROW)
+                    .map_err(|e| anyhow::anyhow!("LoadCursorWに失敗しました: {}", e))?,
+                hInstance: instance.into(),
+                lpszClassName: params.class_name,
+                lpfnWndProc: Some(params.wnd_proc),
+                hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
+                    (windows::Win32::Graphics::Gdi::COLOR_WINDOW.0 + 1) as *mut core::ffi::c_void,
+                ),
+                ..Default::default()
+            };
+
+            RegisterClassW(&wc);
+
+            let (real_width, real_height) = Self::calculate_window_size(
+                params.width,
+                params.height,
+                params.style,
+                params.ex_style,
+            );
+            let (x, y) = Self::center_in_parent(params.parent, real_width, real_height);
+
+            let title_wide: Vec<u16> = params
+                .title
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+
+            CreateWindowExW(
+                params.ex_style,
+                params.class_name,
+                PCWSTR(title_wide.as_ptr()),
+                params.style,
+                x,
+                y,
+                real_width,
+                real_height,
+                Some(params.parent),
+                None,
+                Some(instance.into()),
+                Some(params.state_ptr),
+            )
+            .map_err(|e| anyhow::anyhow!("CreateWindowExWに失敗しました: {}", e))
+        }
+    }
+
+    /// 親ウィンドウの状態を復帰させてダイアログを閉じる
+    pub fn restore_parent_and_close(window: HWND) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+        use windows::Win32::UI::WindowsAndMessaging::GetParent;
+
+        unsafe {
+            let parent = GetParent(window);
+            if let Ok(p) = parent {
+                let _ = EnableWindow(p, true);
+                let _ = SetFocus(Some(p));
+            }
+            let _ = DestroyWindow(window);
+        }
+    }
+
+    /// OK/Cancelボタンを作成する
+    pub fn create_ok_cancel_buttons(
+        window: HWND,
+        ok_x: i32,
+        ok_y: i32,
+        cancel_x: i32,
+        cancel_y: i32,
+        h_font: HFONT,
+    ) -> anyhow::Result<()> {
+        use crate::presentation::constants::id;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{BS_DEFPUSHBUTTON, CreateWindowExW, HMENU};
+
+        unsafe {
+            let instance = GetModuleHandleW(None)
+                .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e))?;
+
+            // OK Button
+            let _ = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(windows::core::HSTRING::from(&crate::fl!("dialog-property-ok")).as_ptr()),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+                ok_x,
+                ok_y,
+                80,
+                30,
+                Some(window),
+                Some(HMENU(id::ID_OK as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| anyhow::anyhow!("OKボタンの作成に失敗しました: {}", e))?;
+
+            // Cancel Button
+            let _ = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(
+                    windows::core::HSTRING::from(&crate::fl!("dialog-property-cancel")).as_ptr(),
+                ),
+                WS_CHILD | WS_VISIBLE,
+                cancel_x,
+                cancel_y,
+                80,
+                30,
+                Some(window),
+                Some(HMENU(id::ID_CANCEL as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| anyhow::anyhow!("Cancelボタンの作成に失敗しました: {}", e))?;
+
+            Self::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
+        }
+        Ok(())
+    }
+
+    /// WM_CREATE時に状態ポインタを保存する
+    pub fn store_state_ptr(window: HWND, lparam: LPARAM) -> *const core::ffi::c_void {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CREATESTRUCTW, GWLP_USERDATA, SetWindowLongPtrW,
+        };
+        unsafe {
+            let create_struct = lparam.0 as *mut CREATESTRUCTW;
+            let state_ptr = (*create_struct).lpCreateParams;
+            SetWindowLongPtrW(window, GWLP_USERDATA, state_ptr as isize);
+            state_ptr
+        }
+    }
+
+    /// ウィンドウから状態ポインタを取得する
+    pub fn get_state_ptr<T>(window: HWND) -> *const std::cell::RefCell<T> {
+        use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetWindowLongPtrW};
+        unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *const std::cell::RefCell<T> }
     }
 
     /// モーダルメッセージループを実行する

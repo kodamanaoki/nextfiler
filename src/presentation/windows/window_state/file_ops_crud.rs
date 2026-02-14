@@ -120,7 +120,12 @@ impl WindowState {
         );
         let title = crate::fl!("op-duplicate-title");
         if let Some(new_name) = dialog
-            .show(&title, &unique_name, self.ui_font.unwrap_or_default())
+            .show(
+                &title,
+                &unique_name,
+                self.history_manager.get_history(),
+                self.ui_font.unwrap_or_default(),
+            )
             .unwrap_or_else(|e| {
                 log::error!("FileOperationDialog::show failed: {}", e);
                 None
@@ -157,6 +162,7 @@ impl WindowState {
             .show(
                 &crate::fl!("toolbar-rename"),
                 &current_name,
+                self.history_manager.get_history(),
                 self.ui_font.unwrap_or_default(),
             )
             .unwrap_or_else(|e| {

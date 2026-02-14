@@ -45,7 +45,12 @@ impl WindowState {
                         self.history_manager.clone(),
                     );
                 if let Some(dest_str) = dialog
-                    .show(&title, &current_path_str, self.ui_font.unwrap_or_default())
+                    .show(
+                        &title,
+                        &current_path_str,
+                        self.history_manager.get_history(),
+                        self.ui_font.unwrap_or_default(),
+                    )
                     .unwrap_or_else(|e| {
                         log::error!("FileOperationDialog::show failed: {}", e);
                         None
@@ -132,6 +137,7 @@ impl WindowState {
             .show(
                 &title,
                 &default_dest.to_string_lossy(),
+                self.history_manager.get_history(),
                 self.ui_font.unwrap_or_default(),
             )
             .unwrap_or_else(|e| {
@@ -171,6 +177,7 @@ impl WindowState {
                 .show(
                     &title,
                     &default_dest.to_string_lossy(),
+                    self.history_manager.get_history(),
                     self.ui_font.unwrap_or_default(),
                 )
                 .unwrap_or_else(|e| {
