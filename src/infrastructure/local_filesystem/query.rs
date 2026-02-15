@@ -15,6 +15,12 @@ use super::transfer;
 
 pub struct LocalFileSystem;
 
+impl Default for LocalFileSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LocalFileSystem {
     pub fn new() -> Self {
         LocalFileSystem
@@ -81,14 +87,12 @@ impl FileSystem for LocalFileSystem {
 
                     let file_type = if is_directory {
                         FileType::Directory
+                    } else if name.to_lowercase().ends_with(".zip") {
+                        FileType::Archive
+                    } else if is_reparse_point {
+                        FileType::Symlink
                     } else {
-                        if name.to_lowercase().ends_with(".zip") {
-                            FileType::Archive
-                        } else if is_reparse_point {
-                            FileType::Symlink
-                        } else {
-                            FileType::File
-                        }
+                        FileType::File
                     };
 
                     let size =
@@ -228,5 +232,53 @@ impl FileSystem for LocalFileSystem {
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         archive::extract_items(src, dest, owner)
+    }
+
+    fn get_item(&self, path: &Path) -> Result<FileItem, Box<dyn std::error::Error>> {
+        let path_str = path.to_string_lossy().to_string();
+        let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut find_data = WIN32_FIND_DATAW::default();
+
+        unsafe {
+            let handle = FindFirstFileW(PCWSTR(path_wide.as_ptr()), &mut find_data)?;
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(format!("Path not found: {}", path.display()).into());
+            }
+            let _ = FindClose(handle);
+
+            let len = find_data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(find_data.cFileName.len());
+            let name = String::from_utf16_lossy(&find_data.cFileName[0..len]);
+
+            let is_directory = (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let is_reparse_point = (find_data.dwFileAttributes
+                & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0)
+                != 0;
+
+            let file_type = if is_directory {
+                FileType::Directory
+            } else if name.to_lowercase().ends_with(".zip") {
+                FileType::Archive
+            } else if is_reparse_point {
+                FileType::Symlink
+            } else {
+                FileType::File
+            };
+
+            let size = ((find_data.nFileSizeHigh as u64) << 32) | (find_data.nFileSizeLow as u64);
+            let last_modified = filetime_to_system_time(find_data.ftLastWriteTime);
+
+            Ok(FileItem::new(
+                name,
+                path.to_path_buf(),
+                file_type,
+                size,
+                last_modified,
+                find_data.dwFileAttributes,
+            ))
+        }
     }
 }

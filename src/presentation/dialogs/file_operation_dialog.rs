@@ -22,7 +22,6 @@ use std::sync::Arc;
 
 pub struct FileOperationDialog {
     parent: HWND,
-    history_manager: Arc<HistoryManager>,
 }
 
 struct DialogState {
@@ -38,11 +37,8 @@ struct DialogState {
 }
 
 impl FileOperationDialog {
-    pub fn new(parent: HWND, history_manager: Arc<HistoryManager>) -> Self {
-        Self {
-            parent,
-            history_manager,
-        }
+    pub fn new(parent: HWND, _history_manager: Arc<HistoryManager>) -> Self {
+        Self { parent }
     }
 
     pub fn show(

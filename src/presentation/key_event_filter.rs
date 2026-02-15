@@ -33,6 +33,9 @@ impl KeyEventFilter {
 
     /// WM_KEYDOWN メッセージを処理
     /// 戻り値: true = メッセージを消費 (continue)、false = 通常処理 (Dispatch)
+    /// # Safety
+    ///
+    /// This function is unsafe because it handles Win32 messages and performs raw pointer operations.
     pub unsafe fn process_keydown(&self, message: &MSG) -> bool {
         if message.message != WM_KEYDOWN {
             return false;

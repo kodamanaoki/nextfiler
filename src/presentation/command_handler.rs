@@ -16,6 +16,9 @@ const ID_DRIVEBAR: u32 = 3;
 pub struct CommandHandler;
 
 impl CommandHandler {
+    /// # Safety
+    ///
+    /// This function is unsafe because it handles Win32 messages which may involve raw pointers.
     pub unsafe fn handle(
         window: HWND,
         state: &mut WindowState,
@@ -58,53 +61,50 @@ impl CommandHandler {
             let active_idx = state.active_pane_index;
             let mut target_virtual_path = None;
             let active_pane = &state.panes[active_idx];
-            if let Some(lv) = &active_pane.active_tab().list_view {
-                if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = active_pane.active_tab().current_items.get(index as usize) {
-                        match item.file_type {
-                            crate::domain::FileType::Directory => {
-                                let current = active_pane.active_tab().navigator.get_current_path();
-                                target_virtual_path = Some(current.join(&item.name));
-                            }
-                            crate::domain::FileType::Archive => {
-                                let path = item.path.clone();
-                                target_virtual_path =
-                                    Some(crate::domain::virtual_path::VirtualPath::Archive {
-                                        archive_path: path,
-                                        internal_path: std::path::PathBuf::from(""),
-                                    });
-                            }
-                            _ => {
-                                use windows::Win32::UI::Shell::ShellExecuteW;
-                                let path_hstring = windows::core::HSTRING::from(
-                                    &item.path.to_string_lossy().to_string(),
-                                );
-                                let operation = w!("open");
-                                unsafe {
-                                    let _ = ShellExecuteW(
-                                        Some(window),
-                                        operation,
-                                        PCWSTR(path_hstring.as_ptr()),
-                                        PCWSTR::null(),
-                                        PCWSTR::null(),
-                                        SW_SHOW,
-                                    );
-                                }
-                            }
+            if let Some(lv) = &active_pane.active_tab().list_view
+                && let Some(index) = lv.get_focused_item_index()
+                && let Some(item) = active_pane.active_tab().current_items.get(index as usize)
+            {
+                match item.file_type {
+                    crate::domain::FileType::Directory => {
+                        let current = active_pane.active_tab().navigator.get_current_path();
+                        target_virtual_path = Some(current.join(&item.name));
+                    }
+                    crate::domain::FileType::Archive => {
+                        let path = item.path.clone();
+                        target_virtual_path =
+                            Some(crate::domain::virtual_path::VirtualPath::Archive {
+                                archive_path: path,
+                                internal_path: std::path::PathBuf::from(""),
+                            });
+                    }
+                    _ => {
+                        use windows::Win32::UI::Shell::ShellExecuteW;
+                        let path_hstring =
+                            windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
+                        let operation = w!("open");
+                        unsafe {
+                            let _ = ShellExecuteW(
+                                Some(window),
+                                operation,
+                                PCWSTR(path_hstring.as_ptr()),
+                                PCWSTR::null(),
+                                PCWSTR::null(),
+                                SW_SHOW,
+                            );
                         }
                     }
                 }
             }
 
-            if let Some(path) = target_virtual_path {
-                if state.panes[active_idx]
+            if let Some(path) = target_virtual_path
+                && state.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(path)
                     .is_ok()
-                {
-                    let _ = state.refresh_active_pane(Some(""));
-                }
+            {
+                let _ = state.refresh_active_pane(Some(""));
             }
             return Some(LRESULT(0));
         }
@@ -248,34 +248,31 @@ impl CommandHandler {
         if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
             let active_idx = state.active_pane_index;
             let active_pane = &state.panes[active_idx];
-            if let Some(lv) = &active_pane.active_tab().list_view {
-                if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = active_pane.active_tab().current_items.get(index as usize) {
-                        let current_name = item.name.clone();
-                        let dialog =
-                            crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
-                                window,
-                                state.history_manager.clone(),
-                            );
-                        if let Some(new_name) = dialog
-                            .show(
-                                &crate::fl!("toolbar-rename"),
-                                &current_name,
-                                state.history_manager.get_history(),
-                                state.ui_font.unwrap_or_default(),
-                            )
-                            .unwrap_or_else(|e| {
-                                log::error!("FileOperationDialog::show failed: {}", e);
-                                None
-                            })
-                        {
-                            if new_name != current_name {
-                                if let Some(fs) = &state.file_service {
-                                    fs.request_rename(item.path.clone(), new_name);
-                                }
-                            }
-                        }
-                    }
+            if let Some(lv) = &active_pane.active_tab().list_view
+                && let Some(index) = lv.get_focused_item_index()
+                && let Some(item) = active_pane.active_tab().current_items.get(index as usize)
+            {
+                let current_name = item.name.clone();
+                let dialog =
+                    crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+                        window,
+                        state.history_manager.clone(),
+                    );
+                if let Some(new_name) = dialog
+                    .show(
+                        &crate::fl!("toolbar-rename"),
+                        &current_name,
+                        state.history_manager.get_history(),
+                        state.ui_font.unwrap_or_default(),
+                    )
+                    .unwrap_or_else(|e| {
+                        log::error!("FileOperationDialog::show failed: {}", e);
+                        None
+                    })
+                    && new_name != current_name
+                    && let Some(fs) = &state.file_service
+                {
+                    fs.request_rename(item.path.clone(), new_name);
                 }
             }
             state.restore_active_pane_focus();
@@ -300,30 +297,27 @@ impl CommandHandler {
         const ID_ADDRESSBAR: u32 = 2;
 
         if id == ID_DRIVEBAR {
-            if code == CBN_SELCHANGE {
-                if let Some(tb) = &state.toolbar {
-                    if let Some(db) = tb.get_drive_bar() {
-                        if let Some(drive_str) = db.get_selected_drive() {
-                            let path = PathBuf::from(&drive_str);
-                            let active_idx = state.active_pane_index;
-                            let vpath =
-                                crate::domain::virtual_path::VirtualPath::from_physical(path);
-                            if state.panes[active_idx]
-                                .active_tab_mut()
-                                .navigator
-                                .set_path(vpath)
-                                .is_ok()
-                            {
-                                state.history_manager.add_history(drive_str.clone());
-                                if let Some(ab) = &state.address_bar {
-                                    ab.add_history(&drive_str);
-                                }
-                                let _ = state.refresh_active_pane(Some(""));
-                                if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
-                                    let _ = unsafe { SetFocus(Some(lv.get_handle())) };
-                                }
-                            }
-                        }
+            if code == CBN_SELCHANGE
+                && let Some(tb) = &state.toolbar
+                && let Some(db) = tb.get_drive_bar()
+                && let Some(drive_str) = db.get_selected_drive()
+            {
+                let path = PathBuf::from(&drive_str);
+                let active_idx = state.active_pane_index;
+                let vpath = crate::domain::virtual_path::VirtualPath::from_physical(path);
+                if state.panes[active_idx]
+                    .active_tab_mut()
+                    .navigator
+                    .set_path(vpath)
+                    .is_ok()
+                {
+                    state.history_manager.add_history(drive_str.clone());
+                    if let Some(ab) = &state.address_bar {
+                        ab.add_history(&drive_str);
+                    }
+                    let _ = state.refresh_active_pane(Some(""));
+                    if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
+                        let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                     }
                 }
             }
@@ -398,7 +392,6 @@ mod tests {
 
     struct TestSetup {
         state: WindowState,
-        fs: Arc<MockFileSystem>,
     }
 
     impl TestSetup {
@@ -415,7 +408,7 @@ mod tests {
 
             let state = WindowState::new(&config, fs.clone(), history_manager, factory, providers);
 
-            Self { state, fs }
+            Self { state }
         }
     }
 

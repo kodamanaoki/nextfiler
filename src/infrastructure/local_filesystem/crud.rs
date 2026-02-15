@@ -10,7 +10,7 @@ use windows::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_RENAMEONCOLLISION, FileOperation, IFileOperation,
     IShellItem, SHCreateItemFromParsingName,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
 pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), Box<dyn std::error::Error>> {
     let path_str = path.to_string_lossy().to_string();
@@ -30,13 +30,23 @@ pub fn set_attributes(path: &Path, attributes: u32) -> Result<(), Box<dyn std::e
     }
 }
 
-pub fn create_dir(
-    parent_path: &Path,
-    owner: Option<isize>,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
+
+    // IFileOperation を使用して「指定された名前」で作成する場合、
+    // 親ディレクトリの IShellItem と、作成したい名前を指定する必要がある。
+    let parent = path.parent().ok_or("Invalid path: no parent")?;
+    let folder_name = path
+        .file_name()
+        .ok_or("Invalid path: no file name")?
+        .to_string_lossy();
+    let folder_name_wide: Vec<u16> = folder_name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
     let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL)? };
 
     unsafe {
@@ -45,18 +55,23 @@ pub fn create_dir(
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
 
-        let name_wide: Vec<u16> = parent_path
+        let parent_wide: Vec<u16> = parent
             .to_string_lossy()
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        let psi: IShellItem = SHCreateItemFromParsingName(
-            PCWSTR(name_wide.as_ptr()),
+        let psi_parent: IShellItem = SHCreateItemFromParsingName(
+            PCWSTR(parent_wide.as_ptr()),
             None::<&windows::Win32::System::Com::IBindCtx>,
         )?;
 
-        let folder_name = w!("New Folder");
-        file_op.NewItem(&psi, FILE_ATTRIBUTE_DIRECTORY.0, folder_name, None, None)?;
+        file_op.NewItem(
+            &psi_parent,
+            FILE_ATTRIBUTE_DIRECTORY.0,
+            PCWSTR(folder_name_wide.as_ptr()),
+            None,
+            None,
+        )?;
         let op_res = file_op.PerformOperations();
         if let Err(e) = op_res {
             let code = e.code().0 as u32;

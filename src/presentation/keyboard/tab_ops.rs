@@ -4,6 +4,9 @@ use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR};
 
+/// # Safety
+///
+/// This function is unsafe because it performs Win32 window operations for tab management.
 pub unsafe fn handle(
     state: &mut WindowState,
     window: HWND,
@@ -48,12 +51,12 @@ pub unsafe fn handle(
 
             let pane = &mut state.panes[pane_idx];
             pane.active_tab_mut().list_view = Some(lv);
-            if let Some(lv) = &pane.active_tab().list_view {
-                lv.set_visible(true);
+            if let Some(lv_ref) = &pane.active_tab().list_view {
+                lv_ref.set_visible(true);
                 // Set focus to the new list view
                 unsafe {
                     let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(
-                        lv.get_handle(),
+                        lv_ref.get_handle(),
                     ));
                 }
             }

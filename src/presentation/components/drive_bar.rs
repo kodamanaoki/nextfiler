@@ -89,31 +89,30 @@ impl DriveBar {
     pub fn select_drive_from_path(&self, path: &str) {
         // Simple logic: extract "X:" from path and find it in combobox
         let path = std::path::Path::new(path);
-        if let Some(std::path::Component::Prefix(prefix_component)) = path.components().next() {
-            if let std::path::Prefix::Disk(disk_byte) = prefix_component.kind() {
-                let drive_letter = (disk_byte as char).to_ascii_uppercase();
-                let drive_str = format!("{}:", drive_letter);
+        if let Some(std::path::Component::Prefix(prefix_component)) = path.components().next()
+            && let std::path::Prefix::Disk(disk_byte) = prefix_component.kind()
+        {
+            let drive_letter = (disk_byte as char).to_ascii_uppercase();
+            let drive_str = format!("{}:", drive_letter);
 
-                unsafe {
-                    // Find string
-                    let wide: Vec<u16> =
-                        drive_str.encode_utf16().chain(std::iter::once(0)).collect();
-                    let index = SendMessageW(
+            unsafe {
+                // Find string
+                let wide: Vec<u16> = drive_str.encode_utf16().chain(std::iter::once(0)).collect();
+                let index = SendMessageW(
+                    self.handle,
+                    windows::Win32::UI::WindowsAndMessaging::CB_FINDSTRING,
+                    Some(WPARAM(usize::MAX)),
+                    Some(LPARAM(wide.as_ptr() as isize)),
+                )
+                .0;
+
+                if index >= 0 {
+                    SendMessageW(
                         self.handle,
-                        windows::Win32::UI::WindowsAndMessaging::CB_FINDSTRING,
-                        Some(WPARAM(usize::MAX)),
-                        Some(LPARAM(wide.as_ptr() as isize)),
-                    )
-                    .0;
-
-                    if index >= 0 {
-                        SendMessageW(
-                            self.handle,
-                            windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL,
-                            Some(WPARAM(index as usize)),
-                            Some(LPARAM(0)),
-                        );
-                    }
+                        windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL,
+                        Some(WPARAM(index as usize)),
+                        Some(LPARAM(0)),
+                    );
                 }
             }
         }

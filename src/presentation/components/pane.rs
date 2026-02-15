@@ -56,18 +56,17 @@ impl Pane {
         if let Some(lv) = &tab.list_view {
             let count = lv.get_item_count();
             for i in 0..count {
-                if lv.is_selected(i) {
-                    if let Some(item) = tab.current_items.get(i as usize) {
-                        paths.push(item.path.clone());
-                    }
+                if lv.is_selected(i)
+                    && let Some(item) = tab.current_items.get(i as usize)
+                {
+                    paths.push(item.path.clone());
                 }
             }
-            if paths.is_empty() {
-                if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = tab.current_items.get(index as usize) {
-                        paths.push(item.path.clone());
-                    }
-                }
+            if paths.is_empty()
+                && let Some(index) = lv.get_focused_item_index()
+                && let Some(item) = tab.current_items.get(index as usize)
+            {
+                paths.push(item.path.clone());
             }
         }
         paths

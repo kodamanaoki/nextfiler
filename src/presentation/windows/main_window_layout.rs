@@ -7,6 +7,9 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IDC_SIZEWE, LoadCur
 pub struct MainWindowLayout;
 
 impl MainWindowLayout {
+    /// # Safety
+    ///
+    /// This function is unsafe because it performs Win32 layout operations on a window handle.
     pub unsafe fn layout(_window: HWND, state: &mut WindowState, width: i32, height: i32) {
         // --- Header Layout Parameters (2px consistency) ---
         let top_margin = layout::TOP_MARGIN;
@@ -135,6 +138,9 @@ impl MainWindowLayout {
         }
     }
 
+    /// # Safety
+    ///
+    /// This function is unsafe because it handles Win32 mouse button capture and raw pointer operations.
     pub unsafe fn handle_lbutton_down(
         window: HWND,
         state: &mut WindowState,
@@ -190,6 +196,9 @@ impl MainWindowLayout {
         false
     }
 
+    /// # Safety
+    ///
+    /// This function is unsafe because it releases Win32 mouse capture.
     pub unsafe fn handle_lbutton_up(_window: HWND, state: &mut WindowState) {
         let mut released = false;
         if state.is_dragging_splitter {
@@ -208,6 +217,9 @@ impl MainWindowLayout {
         }
     }
 
+    /// # Safety
+    ///
+    /// This function is unsafe because it handles Win32 mouse movement and coordinate transformations.
     pub unsafe fn handle_mouse_move(window: HWND, state: &mut WindowState, x: i32, _y: i32) {
         let count = state.panes.len();
 

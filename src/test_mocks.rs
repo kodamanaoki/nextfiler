@@ -254,6 +254,23 @@ impl FileSystem for MockFileSystem {
         }
         Ok(())
     }
+
+    fn get_item(&self, path: &Path) -> Result<FileItem, Box<dyn std::error::Error>> {
+        if *self.should_fail.lock().unwrap() {
+            return Err("Mock error: get_item".into());
+        }
+
+        Ok(FileItem::new(
+            path.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "mock".to_string()),
+            path.to_path_buf(),
+            FileType::File,
+            0,
+            None,
+            0,
+        ))
+    }
 }
 
 pub struct MockArchiveProvider;

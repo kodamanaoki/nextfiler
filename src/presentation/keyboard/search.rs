@@ -28,17 +28,13 @@ impl KeyboardHandler {
 
                 {
                     let active_pane = &state.panes[state.active_pane_index];
-                    if let Some(lv) = &active_pane.active_tab().list_view {
-                        if let Some(idx) = lv.get_focused_item_index() {
-                            if let Some(item) =
-                                active_pane.active_tab().current_items.get(idx as usize)
-                            {
-                                if item.name.to_lowercase().starts_with(c_lower) {
-                                    start_from_current = true;
-                                    current_focused_index = Some(idx);
-                                }
-                            }
-                        }
+                    if let Some(lv) = &active_pane.active_tab().list_view
+                        && let Some(idx) = lv.get_focused_item_index()
+                        && let Some(item) = active_pane.active_tab().current_items.get(idx as usize)
+                        && item.name.to_lowercase().starts_with(c_lower)
+                    {
+                        start_from_current = true;
+                        current_focused_index = Some(idx);
                     }
                 }
 

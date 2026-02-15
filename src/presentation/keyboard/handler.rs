@@ -12,6 +12,9 @@ pub struct KeyboardHandler;
 
 impl KeyboardHandler {
     /// アプリケーションキーイベントを処理する
+    /// # Safety
+    ///
+    /// This function is unsafe because it calls Win32 API to handle key events.
     pub unsafe fn handle_app_key_event(
         state: &mut WindowState,
         window: HWND,

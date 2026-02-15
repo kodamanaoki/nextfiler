@@ -7,6 +7,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION,
 };
 
+/// # Safety
+///
+/// This function is unsafe because it handles Win32 messages and performs raw pointer operations.
 pub unsafe fn handle(
     hwnd: HWND,
     msg: u32,
@@ -31,12 +34,11 @@ pub unsafe fn handle(
             Some(LRESULT(0))
         }
         WM_CREATE => {
-            if !state_ptr.is_null() {
-                if let Err(e) = unsafe { MainWindowInitializer::initialize(hwnd, &mut *state_ptr) }
-                {
-                    log::error!("Initialization failed: {:?}", e);
-                    return Some(LRESULT(-1));
-                }
+            if !state_ptr.is_null()
+                && let Err(e) = unsafe { MainWindowInitializer::initialize(hwnd, &mut *state_ptr) }
+            {
+                log::error!("Initialization failed: {:?}", e);
+                return Some(LRESULT(-1));
             }
             Some(LRESULT(0))
         }
@@ -58,6 +60,9 @@ pub unsafe fn handle(
     }
 }
 
+/// # Safety
+///
+/// This function is unsafe because it dereferences the window state pointer and cleans up raw pointers.
 unsafe fn handle_wm_destroy(window: HWND, state_ptr: *mut WindowState) {
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };

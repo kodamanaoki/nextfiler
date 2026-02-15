@@ -156,4 +156,7 @@ pub trait FileSystem: Send + Sync {
         dest: &Path,
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>>;
+
+    /// Get a single file item by path
+    fn get_item(&self, path: &Path) -> Result<FileItem, Box<dyn std::error::Error>>;
 }

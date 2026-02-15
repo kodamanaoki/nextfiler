@@ -15,6 +15,9 @@ use windows::core::w;
 pub struct MainWindowInitializer;
 
 impl MainWindowInitializer {
+    /// # Safety
+    ///
+    /// This function is unsafe because it registers a window class with Win32 API and handles raw pointer operations.
     pub unsafe fn register_window_class(
         instance: HMODULE,
         wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
@@ -33,6 +36,9 @@ impl MainWindowInitializer {
         Ok(())
     }
 
+    /// # Safety
+    ///
+    /// This function is unsafe because it calls Win32 API to initialize the window and its controls.
     pub unsafe fn initialize(
         window: HWND,
         state: &mut WindowState,

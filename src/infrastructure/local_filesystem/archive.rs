@@ -41,15 +41,13 @@ pub fn compress_items(
                     zip.add_directory(&name, options)?;
                 }
             }
-        } else {
-            if let Some(name) = src.file_name() {
-                let name_str = name.to_string_lossy();
-                zip.start_file(name_str, options)?;
-                let mut f = File::open(src)?;
-                let mut buffer = Vec::new();
-                f.read_to_end(&mut buffer)?;
-                zip.write_all(&buffer)?;
-            }
+        } else if let Some(name) = src.file_name() {
+            let name_str = name.to_string_lossy();
+            zip.start_file(name_str, options)?;
+            let mut f = File::open(src)?;
+            let mut buffer = Vec::new();
+            f.read_to_end(&mut buffer)?;
+            zip.write_all(&buffer)?;
         }
     }
     zip.finish()?;
@@ -74,10 +72,10 @@ pub fn extract_items(
         if file.name().ends_with('/') {
             std::fs::create_dir_all(&outpath)?;
         } else {
-            if let Some(p) = outpath.parent() {
-                if !p.exists() {
-                    std::fs::create_dir_all(p)?;
-                }
+            if let Some(p) = outpath.parent()
+                && !p.exists()
+            {
+                std::fs::create_dir_all(p)?;
             }
             let mut outfile = std::fs::File::create(&outpath)?;
             std::io::copy(&mut file, &mut outfile)?;

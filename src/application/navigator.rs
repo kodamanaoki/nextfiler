@@ -57,10 +57,9 @@ impl Navigator {
                     archive_path: current_arch,
                     ..
                 } = &self.current_path
+                    && current_arch == archive_path
                 {
-                    if current_arch == archive_path {
-                        need_create_fs = false;
-                    }
+                    need_create_fs = false;
                 }
 
                 if need_create_fs {

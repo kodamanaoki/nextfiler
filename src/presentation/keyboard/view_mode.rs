@@ -27,10 +27,10 @@ impl KeyboardHandler {
             }
 
             use crate::presentation::windows::window_state::FocusedPane;
-            if state.last_focused_pane != FocusedPane::TreeView {
-                if let Some(lv) = &state.panes[0].active_tab().list_view {
-                    let _ = unsafe { SetFocus(Some(lv.get_handle())) };
-                }
+            if state.last_focused_pane != FocusedPane::TreeView
+                && let Some(lv) = &state.panes[0].active_tab().list_view
+            {
+                let _ = unsafe { SetFocus(Some(lv.get_handle())) };
             }
             return Some(LRESULT(0));
         } else if vkey == KEY_2 {

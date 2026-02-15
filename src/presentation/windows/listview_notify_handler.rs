@@ -13,6 +13,9 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNORMAL, SendMessageW, WM_COMMAND};
 use windows::core::PCWSTR;
 
+/// # Safety
+///
+/// This function is unsafe because it handles Win32 notifications and raw pointer operations.
 pub unsafe fn handle(
     state: &mut WindowState,
     window: HWND,
@@ -64,84 +67,80 @@ pub unsafe fn handle(
             let active_idx = state.active_pane_index;
             let mut target_select_name = Some("".to_string()); // Default to reset to top
 
-            if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
-                if let Some(index) = lv.get_focused_item_index() {
-                    if let Some(item) = state.panes[active_idx]
-                        .active_tab()
-                        .current_items
-                        .get(index as usize)
-                    {
-                        match item.file_type {
-                            crate::domain::FileType::ParentDir => {
-                                // 遷移前のフォルダ名（現在のカレント）を取得
-                                let current_path = state.panes[active_idx]
-                                    .active_tab()
-                                    .navigator
-                                    .get_current_path()
-                                    .clone();
-                                if let Some(name) = current_path.file_name() {
-                                    target_select_name = Some(name);
-                                }
+            if let Some(lv) = &state.panes[active_idx].active_tab().list_view
+                && let Some(index) = lv.get_focused_item_index()
+                && let Some(item) = state.panes[active_idx]
+                    .active_tab()
+                    .current_items
+                    .get(index as usize)
+            {
+                match item.file_type {
+                    crate::domain::FileType::ParentDir => {
+                        // 遷移前のフォルダ名（現在のカレント）を取得
+                        let current_path = state.panes[active_idx]
+                            .active_tab()
+                            .navigator
+                            .get_current_path()
+                            .clone();
+                        if let Some(name) = current_path.file_name() {
+                            target_select_name = Some(name);
+                        }
 
-                                if state.panes[active_idx]
-                                    .active_tab_mut()
-                                    .navigator
-                                    .go_up()
-                                    .is_ok()
-                                {
-                                    let _ =
-                                        state.refresh_active_pane(target_select_name.as_deref());
-                                }
-                            }
-                            crate::domain::FileType::Directory => {
-                                let current = state.panes[active_idx]
-                                    .active_tab()
-                                    .navigator
-                                    .get_current_path();
-                                let new_path = current.join(&item.name);
-                                if state.panes[active_idx]
-                                    .active_tab_mut()
-                                    .navigator
-                                    .set_path(new_path)
-                                    .is_ok()
-                                {
-                                    let _ = state.refresh_active_pane(Some(""));
-                                }
-                            }
-                            crate::domain::FileType::Archive => {
-                                // アーカイブに入る（現在は物理パスからの遷移のみ想定）
-                                let path = item.path.clone();
-                                let new_path = VirtualPath::Archive {
-                                    archive_path: path,
-                                    internal_path: PathBuf::from(""),
-                                };
-                                if state.panes[active_idx]
-                                    .active_tab_mut()
-                                    .navigator
-                                    .set_path(new_path)
-                                    .is_ok()
-                                {
-                                    let _ = state.refresh_active_pane(Some(""));
-                                }
-                            }
-                            _ => {
-                                // Handle file execution
-                                let path_hstring = windows::core::HSTRING::from(
-                                    &item.path.to_string_lossy().to_string(),
-                                );
-                                let operation = windows::core::w!("open");
+                        if state.panes[active_idx]
+                            .active_tab_mut()
+                            .navigator
+                            .go_up()
+                            .is_ok()
+                        {
+                            let _ = state.refresh_active_pane(target_select_name.as_deref());
+                        }
+                    }
+                    crate::domain::FileType::Directory => {
+                        let current = state.panes[active_idx]
+                            .active_tab()
+                            .navigator
+                            .get_current_path();
+                        let new_path = current.join(&item.name);
+                        if state.panes[active_idx]
+                            .active_tab_mut()
+                            .navigator
+                            .set_path(new_path)
+                            .is_ok()
+                        {
+                            let _ = state.refresh_active_pane(Some(""));
+                        }
+                    }
+                    crate::domain::FileType::Archive => {
+                        // アーカイブに入る（現在は物理パスからの遷移のみ想定）
+                        let path = item.path.clone();
+                        let new_path = VirtualPath::Archive {
+                            archive_path: path,
+                            internal_path: PathBuf::from(""),
+                        };
+                        if state.panes[active_idx]
+                            .active_tab_mut()
+                            .navigator
+                            .set_path(new_path)
+                            .is_ok()
+                        {
+                            let _ = state.refresh_active_pane(Some(""));
+                        }
+                    }
+                    _ => {
+                        // Handle file execution
+                        let path_hstring =
+                            windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
+                        let operation = windows::core::w!("open");
 
-                                unsafe {
-                                    let _ = ShellExecuteW(
-                                        Some(window),
-                                        operation,
-                                        PCWSTR(path_hstring.as_ptr()),
-                                        PCWSTR::null(),
-                                        PCWSTR::null(),
-                                        SW_SHOWNORMAL,
-                                    );
-                                }
-                            }
+                        unsafe {
+                            let _ = ShellExecuteW(
+                                Some(window),
+                                operation,
+                                PCWSTR(path_hstring.as_ptr()),
+                                PCWSTR::null(),
+                                PCWSTR::null(),
+                                SW_SHOWNORMAL,
+                            );
                         }
                     }
                 }

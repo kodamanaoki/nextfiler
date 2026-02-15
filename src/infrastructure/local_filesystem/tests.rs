@@ -81,13 +81,11 @@ fn test_create_dir() {
     let temp_path = temp_dir.path();
     let fs = LocalFileSystem::new();
 
-    // New Folder creation usually creates "New Folder"
-    fs.create_dir(temp_path, None)
+    // パスを明示的に指定して作成
+    let new_folder_path = temp_path.join("Custom Folder");
+    fs.create_dir(&new_folder_path, None)
         .expect("Failed to create directory");
 
-    // IFileOperation is async or might take time, but here it waits.
-    // However, "New Folder" might collide if running multiple times, but here it's fresh temp dir.
-    let new_folder_path = temp_path.join("New Folder");
     assert!(new_folder_path.exists());
 }
 

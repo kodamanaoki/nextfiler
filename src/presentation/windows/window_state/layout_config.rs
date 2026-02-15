@@ -65,11 +65,11 @@ impl WindowState {
     pub fn save_focus(&mut self) {
         unsafe {
             let focus_hwnd = GetFocus();
-            if let Some(tv) = &self.tree_view {
-                if focus_hwnd == tv.get_handle() {
-                    self.last_focused_pane = FocusedPane::TreeView;
-                    return;
-                }
+            if let Some(tv) = &self.tree_view
+                && focus_hwnd == tv.get_handle()
+            {
+                self.last_focused_pane = FocusedPane::TreeView;
+                return;
             }
             // デフォルトはListViewとする
             self.last_focused_pane = FocusedPane::ListView;
@@ -82,11 +82,11 @@ impl WindowState {
             let focus_hwnd = GetFocus();
 
             // TreeViewにフォーカスがある、またはTreeView自体がフォーカスされていた場合は維持
-            if let Some(tv) = &self.tree_view {
-                if focus_hwnd == tv.get_handle() {
-                    let _ = SetFocus(Some(tv.get_handle()));
-                    return;
-                }
+            if let Some(tv) = &self.tree_view
+                && focus_hwnd == tv.get_handle()
+            {
+                let _ = SetFocus(Some(tv.get_handle()));
+                return;
             }
 
             // それ以外はListViewに戻す

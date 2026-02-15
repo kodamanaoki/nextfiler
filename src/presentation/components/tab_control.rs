@@ -14,8 +14,6 @@ use windows::core::w;
 
 pub struct TabControl {
     handle: HWND,
-    parent: HWND,
-    control_id: i32,
     close_buttons: Vec<HWND>,
 }
 
@@ -59,8 +57,6 @@ impl TabControl {
 
             let tc = Self {
                 handle,
-                parent,
-                control_id: id,
                 close_buttons: Vec::new(),
             };
 
@@ -136,22 +132,22 @@ impl TabControl {
                             use crate::presentation::constants::id;
                             let pane_idx = if ctrl_id == id::TAB_CONTROL_1 { 0 } else { 1 };
 
-                            if pane_idx < state.panes.len() {
-                                if let Some(tc) = &state.panes[pane_idx].tab_control {
-                                    // ボタンハンドルからタブインデックスを検索
-                                    if let Some(tab_idx) =
-                                        tc.close_buttons.iter().position(|&h| h == button_hwnd)
-                                    {
-                                        unsafe {
-                                            SendMessageW(
-                                                parent,
-                                                WM_APP_CLOSE_TAB,
-                                                Some(WPARAM(pane_idx)),
-                                                Some(LPARAM(tab_idx as isize)),
-                                            );
-                                        }
-                                        return LRESULT(0);
+                            if pane_idx < state.panes.len()
+                                && let Some(tc) = &state.panes[pane_idx].tab_control
+                            {
+                                // ボタンハンドルからタブインデックスを検索
+                                if let Some(tab_idx) =
+                                    tc.close_buttons.iter().position(|&h| h == button_hwnd)
+                                {
+                                    unsafe {
+                                        SendMessageW(
+                                            parent,
+                                            WM_APP_CLOSE_TAB,
+                                            Some(WPARAM(pane_idx)),
+                                            Some(LPARAM(tab_idx as isize)),
+                                        );
                                     }
+                                    return LRESULT(0);
                                 }
                             }
                         }

@@ -47,10 +47,10 @@ impl WindowState {
                 self.refresh_tree_path(parent);
             }
 
-            if let Some(h_item) = self.find_tree_item_by_path(&pending_path) {
-                if let Some(tv) = &self.tree_view {
-                    tv.select_item(h_item);
-                }
+            if let Some(h_item) = self.find_tree_item_by_path(&pending_path)
+                && let Some(tv) = &self.tree_view
+            {
+                tv.select_item(h_item);
             }
         } else {
             let current_pane_path = if let Some(pane) = self.panes.get(self.active_pane_index) {
@@ -64,17 +64,17 @@ impl WindowState {
                 self.sync_tree_with_current_path();
             } else {
                 // パスが消えた場合（削除など）、ツリーの選択に合わせてペインを同期
-                if let Some(tree_path) = self.get_tree_selected_path() {
-                    if let Some(pane) = self.panes.get_mut(self.active_pane_index) {
-                        use crate::domain::virtual_path::VirtualPath;
-                        if pane
-                            .active_tab_mut()
-                            .navigator
-                            .set_path(VirtualPath::from_physical(tree_path))
-                            .is_ok()
-                        {
-                            let _ = self.refresh_active_pane(None);
-                        }
+                if let Some(tree_path) = self.get_tree_selected_path()
+                    && let Some(pane) = self.panes.get_mut(self.active_pane_index)
+                {
+                    use crate::domain::virtual_path::VirtualPath;
+                    if pane
+                        .active_tab_mut()
+                        .navigator
+                        .set_path(VirtualPath::from_physical(tree_path))
+                        .is_ok()
+                    {
+                        let _ = self.refresh_active_pane(None);
                     }
                 }
             }

@@ -162,6 +162,50 @@ impl FileSystem for ArchiveFileSystem {
     ) -> Result<(), Box<dyn std::error::Error>> {
         Err("Read-only archive".into())
     }
+
+    fn get_item(&self, path: &Path) -> Result<FileItem, Box<dyn std::error::Error>> {
+        // アーカイブ内での ".." は特殊な ParentDir として扱う必要はない（親の物理パスやアーカイブ内フォルダになる）
+        // ただし、list_directory で ".." を作っているのと整合性を取る
+        if path == Path::new("..") {
+            let _is_root = true; // 仮定：親を取得しようとしている
+            return Ok(FileItem::new(
+                "..".to_string(),
+                PathBuf::from(".."),
+                FileType::ParentDir,
+                0,
+                None,
+                0,
+            ));
+        }
+
+        let _entries = self.provider.list_directory(&self.archive_path, path)?;
+        // list_directory はディレクトリの中身を返すが、自分自身の情報は provider から直接は取りにくい場合がある。
+        // ArchiveProvider に get_entry メソッドがないため、親ディレクトリを list して自分を探すか、
+        // 簡易的に exists チェックの上で FileItem を構成する。
+        if !self.provider.exists(&self.archive_path, path) {
+            return Err(format!("Path not found in archive: {}", path.display()).into());
+        }
+
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let is_dir =
+            path.to_string_lossy().ends_with('/') || path.to_string_lossy().ends_with('\\'); // 簡易判定
+
+        Ok(FileItem::new(
+            name,
+            path.to_path_buf(),
+            if is_dir {
+                FileType::Directory
+            } else {
+                FileType::File
+            },
+            0,
+            None,
+            0,
+        ))
+    }
 }
 
 pub struct ArchiveFileSystemFactoryImpl;

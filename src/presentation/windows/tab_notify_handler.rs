@@ -3,6 +3,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT};
 use windows::Win32::UI::Controls::{NM_CLICK, NMHDR, TCN_SELCHANGE};
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
+/// # Safety
+///
+/// This function is unsafe because it handles Win32 notifications and raw pointer operations.
 pub unsafe fn handle(
     state: &mut WindowState,
     window: HWND,
@@ -16,11 +19,11 @@ pub unsafe fn handle(
         // Identify which pane's tab control sent the notification
         let mut pane_idx = None;
         for (i, pane) in state.panes.iter().enumerate() {
-            if let Some(tc) = &pane.tab_control {
-                if tc.get_handle() == hwnd_from {
-                    pane_idx = Some(i);
-                    break;
-                }
+            if let Some(tc) = &pane.tab_control
+                && tc.get_handle() == hwnd_from
+            {
+                pane_idx = Some(i);
+                break;
             }
         }
 
@@ -99,15 +102,15 @@ pub unsafe fn handle(
             }
         }
 
-        if let Some(idx) = pane_idx {
-            if state.active_pane_index != idx {
-                // アクティブペインを更新
-                log::info!("[TabNotify] Switching active pane to {}", idx);
-                state.active_pane_index = idx;
-                state.update_ui_state();
-                state.restore_active_pane_focus();
-                return Some(LRESULT(0));
-            }
+        if let Some(idx) = pane_idx
+            && state.active_pane_index != idx
+        {
+            // アクティブペインを更新
+            log::info!("[TabNotify] Switching active pane to {}", idx);
+            state.active_pane_index = idx;
+            state.update_ui_state();
+            state.restore_active_pane_focus();
+            return Some(LRESULT(0));
         }
     }
     None

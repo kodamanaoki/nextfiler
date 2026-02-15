@@ -6,6 +6,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CONTEXTMENU, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
 };
 
+/// # Safety
+///
+/// This function is unsafe because it handles Win32 input messages and raw pointer operations.
 pub unsafe fn handle(
     hwnd: HWND,
     msg: u32,

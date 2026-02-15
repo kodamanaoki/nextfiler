@@ -53,17 +53,16 @@ impl Toolbar {
                     Some(HMENU(id as isize as *mut _)),
                     None,
                     None,
-                ) {
-                    if let Ok(h_icon) = ImageLoader::load_svg_as_hicon(res_id as u16, 24, 24) {
-                        SendMessageW(
-                            handle,
-                            BM_SETIMAGE,
-                            Some(WPARAM(IMAGE_ICON.0 as usize)),
-                            Some(LPARAM(h_icon.0 as isize)),
-                        );
-                        icons.push(h_icon);
-                        buttons.push((handle, id));
-                    }
+                ) && let Ok(h_icon) = ImageLoader::load_svg_as_hicon(res_id as u16, 24, 24)
+                {
+                    SendMessageW(
+                        handle,
+                        BM_SETIMAGE,
+                        Some(WPARAM(IMAGE_ICON.0 as usize)),
+                        Some(LPARAM(h_icon.0 as isize)),
+                    );
+                    icons.push(h_icon);
+                    buttons.push((handle, id));
                 }
             }
         }

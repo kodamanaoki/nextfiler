@@ -5,13 +5,8 @@ use std::io::Read;
 use std::path::Path;
 use zip::read::ZipArchive;
 
+#[derive(Default)]
 pub struct ZipArchiveProvider;
-
-impl ZipArchiveProvider {
-    pub fn new() -> Self {
-        ZipArchiveProvider
-    }
-}
 
 impl ArchiveProvider for ZipArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
@@ -172,10 +167,10 @@ impl ArchiveProvider for ZipArchiveProvider {
         // 3. 暗黙的ディレクトリのチェック（サブエントリがあるか）
         // 大きなアーカイブでは遅い可能性があるが、正確性のために全走査
         for i in 0..archive.len() {
-            if let Ok(file) = archive.by_index(i) {
-                if file.name().starts_with(&dir_path) {
-                    return true;
-                }
+            if let Ok(file) = archive.by_index(i)
+                && file.name().starts_with(&dir_path)
+            {
+                return true;
             }
         }
 

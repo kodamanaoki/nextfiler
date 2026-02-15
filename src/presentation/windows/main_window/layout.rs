@@ -7,6 +7,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{MINMAXINFO, WM_GETMINMAXINFO, WM_PAINT, WM_SIZE};
 
+/// # Safety
+///
+/// This function is unsafe because it handles Win32 layout messages and performs window coordinate operations.
 pub unsafe fn handle(
     hwnd: HWND,
     msg: u32,

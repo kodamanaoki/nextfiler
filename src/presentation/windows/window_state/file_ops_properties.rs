@@ -81,16 +81,14 @@ impl WindowState {
                 log::error!("PropertyDialog::show failed: {}", e);
                 None
             })
+            && new_attributes != attributes
+            && self.file_service.is_some()
         {
-            if new_attributes != attributes {
-                if self.file_service.is_some() {
-                    self.processing_tasks_count += 1;
-                    self.update_status_bar();
+            self.processing_tasks_count += 1;
+            self.update_status_bar();
 
-                    if let Some(fs) = &self.file_service {
-                        fs.request_change_attributes(path, new_attributes);
-                    }
-                }
+            if let Some(fs) = &self.file_service {
+                fs.request_change_attributes(path, new_attributes);
             }
         }
         self.restore_focus();
@@ -110,21 +108,21 @@ impl WindowState {
                         if let Some(item) = pane.active_tab().current_items.get(idx as usize) {
                             targets.push(item.path.clone());
                             // Use the first item's time as default
-                            if targets.len() == 1 {
-                                if let Some(t) = item.last_modified {
-                                    default_time = t;
-                                }
+                            if targets.len() == 1
+                                && let Some(t) = item.last_modified
+                            {
+                                default_time = t;
                             }
                         }
                     }
                 } else {
                     // Fallback to focused item
-                    if let Some(idx) = lv.get_focused_item_index() {
-                        if let Some(item) = pane.active_tab().current_items.get(idx as usize) {
-                            targets.push(item.path.clone());
-                            if let Some(t) = item.last_modified {
-                                default_time = t;
-                            }
+                    if let Some(idx) = lv.get_focused_item_index()
+                        && let Some(item) = pane.active_tab().current_items.get(idx as usize)
+                    {
+                        targets.push(item.path.clone());
+                        if let Some(t) = item.last_modified {
+                            default_time = t;
                         }
                     }
                 }
@@ -137,10 +135,10 @@ impl WindowState {
 
     pub fn handle_update_path_timestamp(&mut self, path: PathBuf, window: HWND) {
         let mut default_time = SystemTime::now();
-        if let Ok(metadata) = std::fs::metadata(&path) {
-            if let Ok(modified) = metadata.modified() {
-                default_time = modified;
-            }
+        if let Ok(metadata) = std::fs::metadata(&path)
+            && let Ok(modified) = metadata.modified()
+        {
+            default_time = modified;
         }
         self.handle_update_paths_timestamp(vec![path], default_time, window);
     }

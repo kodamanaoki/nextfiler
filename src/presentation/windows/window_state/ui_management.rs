@@ -32,10 +32,10 @@ impl WindowState {
                 let path_str = path.to_string_lossy();
                 ab.set_path(&path_str);
                 // Synch drive bar
-                if let Some(tb) = &self.toolbar {
-                    if let Some(db) = tb.get_drive_bar() {
-                        db.select_drive_from_path(&path_str);
-                    }
+                if let Some(tb) = &self.toolbar
+                    && let Some(db) = tb.get_drive_bar()
+                {
+                    db.select_drive_from_path(&path_str);
                 }
             }
 
@@ -45,16 +45,16 @@ impl WindowState {
     }
 
     pub fn update_status_bar(&mut self) {
-        if let Some(pane) = self.panes.get(self.active_pane_index) {
-            if let Some(sb) = &self.status_bar {
-                if self.processing_tasks_count > 0 {
-                    let text = crate::fl!("status-processing", count = self.processing_tasks_count);
-                    sb.set_text(&text);
-                } else {
-                    let count = pane.active_tab().current_items.len();
-                    let text = crate::fl!("status-items", count = count);
-                    sb.set_text(&text);
-                }
+        if let Some(pane) = self.panes.get(self.active_pane_index)
+            && let Some(sb) = &self.status_bar
+        {
+            if self.processing_tasks_count > 0 {
+                let text = crate::fl!("status-processing", count = self.processing_tasks_count);
+                sb.set_text(&text);
+            } else {
+                let count = pane.active_tab().current_items.len();
+                let text = crate::fl!("status-items", count = count);
+                sb.set_text(&text);
             }
         }
     }
@@ -96,10 +96,10 @@ impl WindowState {
                 let mut target_index_found = None;
 
                 for (i, item) in tab.current_items.iter().enumerate() {
-                    if let Some(target) = target_name {
-                        if item.name == target {
-                            target_index_found = Some(i as i32);
-                        }
+                    if let Some(target) = target_name
+                        && item.name == target
+                    {
+                        target_index_found = Some(i as i32);
                     }
 
                     let size_str = if item.file_type.is_dir() {
@@ -242,10 +242,10 @@ impl WindowState {
                 let _ = self.refresh_pane(pane_index, None);
 
                 // Ensure the active tab's list view is visible
-                if let Some(pane) = self.panes.get(pane_index) {
-                    if let Some(lv) = &pane.active_tab().list_view {
-                        lv.set_visible(true);
-                    }
+                if let Some(pane) = self.panes.get(pane_index)
+                    && let Some(lv) = &pane.active_tab().list_view
+                {
+                    lv.set_visible(true);
                 }
 
                 self.update_ui_state();

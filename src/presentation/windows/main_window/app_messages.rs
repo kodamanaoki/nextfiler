@@ -6,6 +6,9 @@ use crate::presentation::windows::main_window::{
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
+/// # Safety
+///
+/// This function is unsafe because it handles Win32 application messages and raw pointer operations.
 pub unsafe fn handle(
     hwnd: HWND,
     msg: u32,

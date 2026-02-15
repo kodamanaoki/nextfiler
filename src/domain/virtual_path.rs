@@ -330,4 +330,62 @@ mod tests {
         };
         assert_eq!(a.to_string_lossy(), "C:\\data.zip\\inner\\file.txt");
     }
+
+    #[test]
+    fn test_unc_paths() {
+        let unc = VirtualPath::Physical(PathBuf::from("\\\\server\\share\\folder\\file.txt"));
+        assert_eq!(unc.display_path(), "\\\\server\\share\\folder\\file.txt");
+        assert_eq!(
+            unc.parent(),
+            Some(VirtualPath::Physical(PathBuf::from(
+                "\\\\server\\share\\folder"
+            )))
+        );
+        assert_eq!(unc.file_name(), Some("file.txt".to_string()));
+    }
+
+    #[test]
+    fn test_special_characters() {
+        let path_str = "C:\\temp\\!@#$%^&()_+-=[]{};',.~.txt";
+        let p = VirtualPath::Physical(PathBuf::from(path_str));
+        assert_eq!(p.display_path(), path_str);
+        assert_eq!(
+            p.file_name(),
+            Some("!@#$%^&()_+-=[]{};',.~.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn test_very_long_path() {
+        let mut long_str = String::from("C:\\");
+        for _ in 0..50 {
+            long_str.push_str("very_long_directory_name\\");
+        }
+        long_str.push_str("final_file.txt");
+        let p = VirtualPath::Physical(PathBuf::from(&long_str));
+        assert_eq!(p.display_path(), long_str);
+        assert_eq!(p.file_name(), Some("final_file.txt".to_string()));
+    }
+
+    #[test]
+    fn test_archive_internal_normalization() {
+        let a = VirtualPath::Archive {
+            archive_path: PathBuf::from("C:\\data.zip"),
+            internal_path: PathBuf::from("a\\b\\..\\c"),
+        };
+        // NavigatorやFileSystemクラスで正規化されるべきだが、VirtualPath自体は保持する
+        assert_eq!(a.display_path(), "C:\\data.zip\\a\\b\\..\\c");
+
+        // joinの挙動確認
+        let joined = a.parent().unwrap().join("d");
+        // internal_path: "a\\b" の親は "a"、それに "d" を結合 -> "a\\d"
+        // 実際には PathBuf の parent() は Lexical ではないため "a\\b\\.." の親は "a\\b" になる（注意が必要）
+        assert_eq!(
+            joined,
+            VirtualPath::Archive {
+                archive_path: PathBuf::from("C:\\data.zip"),
+                internal_path: PathBuf::from("a\\b\\..\\d"),
+            }
+        );
+    }
 }

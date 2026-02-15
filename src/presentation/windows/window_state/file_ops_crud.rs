@@ -92,14 +92,14 @@ impl WindowState {
 
         // Check if base_name already ends with ~N
         let mut counter = 1;
-        if let Some(tilde_pos) = base_name.rfind('~') {
-            if tilde_pos + 1 < base_name.len() {
-                let suffix = &base_name[tilde_pos + 1..];
-                if let Ok(existing_num) = suffix.parse::<u32>() {
-                    // Found existing number, start incrementing from there
-                    base_name = base_name[..tilde_pos].to_string();
-                    counter = existing_num + 1;
-                }
+        if let Some(tilde_pos) = base_name.rfind('~')
+            && tilde_pos + 1 < base_name.len()
+        {
+            let suffix = &base_name[tilde_pos + 1..];
+            if let Ok(existing_num) = suffix.parse::<u32>() {
+                // Found existing number, start incrementing from there
+                base_name = base_name[..tilde_pos].to_string();
+                counter = existing_num + 1;
             }
         }
 
@@ -169,18 +169,16 @@ impl WindowState {
                 log::error!("FileOperationDialog::show failed: {}", e);
                 None
             })
+            && new_name != current_name
+            && self.file_service.is_some()
         {
-            if new_name != current_name {
-                if self.file_service.is_some() {
-                    let new_path = path.parent().unwrap_or(path.as_path()).join(&new_name);
-                    self.pending_tree_selection_path = Some(new_path);
+            let new_path = path.parent().unwrap_or(path.as_path()).join(&new_name);
+            self.pending_tree_selection_path = Some(new_path);
 
-                    self.processing_tasks_count += 1;
-                    self.update_status_bar();
-                    if let Some(fs) = &self.file_service {
-                        fs.request_rename(path, new_name);
-                    }
-                }
+            self.processing_tasks_count += 1;
+            self.update_status_bar();
+            if let Some(fs) = &self.file_service {
+                fs.request_rename(path, new_name);
             }
         }
         self.restore_focus();

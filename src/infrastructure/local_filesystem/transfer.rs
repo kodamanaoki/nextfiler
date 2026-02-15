@@ -22,11 +22,11 @@ pub fn copy_items(
         }
         file_op.SetOperationFlags(FOF_ALLOWUNDO)?;
 
-        if !dest.exists() {
-            if let Err(e) = std::fs::create_dir_all(dest) {
-                log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
-                return Err(Box::new(e));
-            }
+        if !dest.exists()
+            && let Err(e) = std::fs::create_dir_all(dest)
+        {
+            log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
+            return Err(Box::new(e));
         }
 
         let dst_str = dest.to_string_lossy();
@@ -74,11 +74,11 @@ pub fn move_items(
         }
         file_op.SetOperationFlags(FOF_ALLOWUNDO)?;
 
-        if !dest.exists() {
-            if let Err(e) = std::fs::create_dir_all(dest) {
-                log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
-                return Err(Box::new(e));
-            }
+        if !dest.exists()
+            && let Err(e) = std::fs::create_dir_all(dest)
+        {
+            log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
+            return Err(Box::new(e));
         }
 
         let dst_str = dest.to_string_lossy();

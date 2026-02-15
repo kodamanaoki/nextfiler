@@ -13,6 +13,9 @@ use windows::core::w;
 pub struct MainWindowActions;
 
 impl MainWindowActions {
+    /// # Safety
+    ///
+    /// This function is unsafe because it handles Win32 context menu messages and raw pointer operations.
     pub unsafe fn handle_wm_context_menu(
         state: &mut WindowState,
         window: HWND,
@@ -24,11 +27,11 @@ impl MainWindowActions {
             // リストビューのペインを特定
             let mut active_pane_idx = None;
             for (i, pane) in state.panes.iter().enumerate() {
-                if let Some(lv) = &pane.active_tab().list_view {
-                    if lv.get_handle() == hwnd_target {
-                        active_pane_idx = Some(i);
-                        break;
-                    }
+                if let Some(lv) = &pane.active_tab().list_view
+                    && lv.get_handle() == hwnd_target
+                {
+                    active_pane_idx = Some(i);
+                    break;
                 }
             }
 
@@ -41,12 +44,11 @@ impl MainWindowActions {
 
                 // 選択状態を確認
                 let mut has_selection = false;
-                if let Some(lv) = &state.panes[idx].active_tab().list_view {
-                    if let Some(index) = lv.get_focused_item_index() {
-                        if index >= 0 {
-                            has_selection = true;
-                        }
-                    }
+                if let Some(lv) = &state.panes[idx].active_tab().list_view
+                    && let Some(index) = lv.get_focused_item_index()
+                    && index >= 0
+                {
+                    has_selection = true;
                 }
 
                 // ポップアップメニューを作成
@@ -151,6 +153,9 @@ impl MainWindowActions {
         LRESULT(0)
     }
 
+    /// # Safety
+    ///
+    /// This function is unsafe because it handles Win32 notifications and raw pointer operations.
     pub unsafe fn handle_wm_notify(
         state: &mut WindowState,
         window: HWND,
@@ -181,6 +186,9 @@ impl MainWindowActions {
         LRESULT(0)
     }
 
+    /// # Safety
+    ///
+    /// This function is unsafe because it handles Win32 mouse messages and raw pointer operations.
     pub unsafe fn handle_wm_mbutton_up(
         state: &mut WindowState,
         window: HWND,

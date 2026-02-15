@@ -5,6 +5,9 @@ use windows::Win32::UI::Controls::{
     NMHDR, NMTREEVIEWW, TVE_EXPAND, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
 };
 
+/// # Safety
+///
+/// This function is unsafe because it handles Win32 notifications and raw pointer operations.
 pub unsafe fn handle(
     state: &mut WindowState,
     _window: windows::Win32::Foundation::HWND,

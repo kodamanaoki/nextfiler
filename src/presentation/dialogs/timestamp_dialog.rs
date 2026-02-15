@@ -16,10 +16,6 @@ use windows::core::{PCWSTR, w};
 
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
-// DateTimePicker constants
-const DATETIMEPICK_CLASSW: PCWSTR = w!("SysDateTimePick32");
-const DTS_UPDOWN: u32 = 1;
-
 // Shared state for the dialog instance
 struct DialogState {
     window: HWND,

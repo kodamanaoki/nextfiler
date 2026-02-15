@@ -8,6 +8,12 @@ pub struct HistoryManager {
     registered: Mutex<Vec<String>>,   // Favorites (registered folders)
 }
 
+impl Default for HistoryManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HistoryManager {
     pub fn new() -> Self {
         Self {

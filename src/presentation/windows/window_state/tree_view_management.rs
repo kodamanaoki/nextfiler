@@ -36,10 +36,10 @@ impl WindowState {
                     h
                 } else {
                     // 親ノードを展開して子を追加
-                    if let Some(parent) = path.parent() {
-                        if let Some(h_parent) = self.find_tree_item_by_path(parent) {
-                            self.populate_tree_children(h_parent, parent);
-                        }
+                    if let Some(parent) = path.parent()
+                        && let Some(h_parent) = self.find_tree_item_by_path(parent)
+                    {
+                        self.populate_tree_children(h_parent, parent);
                     }
                     // リトライ
                     match self.find_tree_item_by_path(path) {
@@ -53,10 +53,10 @@ impl WindowState {
             }
 
             // 最後に選択
-            if let Some(h_item) = self.find_tree_item_by_path(&current_path) {
-                if let Some(tv) = &self.tree_view {
-                    tv.select_item(h_item);
-                }
+            if let Some(h_item) = self.find_tree_item_by_path(&current_path)
+                && let Some(tv) = &self.tree_view
+            {
+                tv.select_item(h_item);
             }
 
             self.ignore_tree_selection_change = false;
@@ -139,34 +139,33 @@ impl WindowState {
     }
 
     pub fn refresh_tree_path(&mut self, path: &Path) {
-        if let Some(h_item) = self.find_tree_item_by_path(path) {
-            if let Some(tv) = &self.tree_view {
-                tv.delete_children(h_item);
-                // Clean up map
-                self.tree_item_map
-                    .retain(|_, p| !p.starts_with(path) || p == path);
+        if let Some(h_item) = self.find_tree_item_by_path(path)
+            && let Some(tv) = &self.tree_view
+        {
+            tv.delete_children(h_item);
+            // Clean up map
+            self.tree_item_map
+                .retain(|_, p| !p.starts_with(path) || p == path);
 
-                // Repopulate
-                if let Ok(items) = self.file_system.list_directory(path) {
-                    let mut dirs: Vec<_> =
-                        items.into_iter().filter(|i| i.file_type.is_dir()).collect();
-                    dirs.sort_by(|a, b| a.name.cmp(&b.name));
+            // Repopulate
+            if let Ok(items) = self.file_system.list_directory(path) {
+                let mut dirs: Vec<_> = items.into_iter().filter(|i| i.file_type.is_dir()).collect();
+                dirs.sort_by(|a, b| a.name.cmp(&b.name));
 
-                    for dir in dirs {
-                        if dir.name == "." || dir.name == ".." {
-                            continue;
-                        }
-                        let icon_index =
-                            crate::presentation::icon_helper::get_file_icon_index(&dir.path);
-                        let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
-                        self.tree_item_map.insert(h_new, dir.path.clone());
-                        // Add dummy to child
-                        tv.insert_item("", Some(h_new), 0, -1);
+                for dir in dirs {
+                    if dir.name == "." || dir.name == ".." {
+                        continue;
                     }
+                    let icon_index =
+                        crate::presentation::icon_helper::get_file_icon_index(&dir.path);
+                    let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
+                    self.tree_item_map.insert(h_new, dir.path.clone());
+                    // Add dummy to child
+                    tv.insert_item("", Some(h_new), 0, -1);
                 }
-                // Ensure expanded
-                tv.expand(h_item);
             }
+            // Ensure expanded
+            tv.expand(h_item);
         }
     }
 
