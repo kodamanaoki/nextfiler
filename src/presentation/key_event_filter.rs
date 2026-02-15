@@ -187,7 +187,7 @@ impl KeyEventFilter {
                 return false;
             }
 
-            // 3. アドレスバーにフォーカスがある場合、Enter, Escape以外は無視（システムに任せる）
+            // 3. アドレスバーにフォーカスがある場合、Enter, Escape以外はシステムに任せる（入力を許可）
             if !state_ptr.is_null() {
                 let state = &*state_ptr;
                 if let Some(ab) = &state.ui_components.address_bar {
@@ -195,9 +195,11 @@ impl KeyEventFilter {
                     let is_ab_child = IsChild(ab_hwnd, focus_hwnd).as_bool();
                     if ab_hwnd == focus_hwnd || is_ab_child {
                         if vkey == VK_RETURN.0 || vkey == VK_ESCAPE.0 {
-                            return false; // Not consumed, dispatch further (original behavior)
+                            // Enter/Escape は後続の特殊処理（コマンド化またはデフォルト Dispatch）に任せるため、
+                            // ここではリターンせずフォールスルーさせる
+                        } else {
+                            return false; // 文字入力等は Dispatch させる
                         }
-                        return true; // Consumed, not dispatched (ignore other keys)
                     }
                 }
             }
