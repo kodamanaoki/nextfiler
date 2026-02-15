@@ -88,12 +88,14 @@ mod tests {
 
     #[test]
     fn test_app_config_with_theme() {
-        let mut config = AppConfig::default();
-        config.theme = Some(ThemeConfig {
-            mode: "dark".to_string(),
-            font_family: Some("Consolas".to_string()),
-            font_size: Some(12),
-        });
+        let config = AppConfig {
+            theme: Some(ThemeConfig {
+                mode: "dark".to_string(),
+                font_family: Some("Consolas".to_string()),
+                font_size: Some(12),
+            }),
+            ..Default::default()
+        };
 
         let toml_str = toml::to_string(&config).expect("Failed to serialize");
         let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
@@ -106,8 +108,10 @@ mod tests {
 
     #[test]
     fn test_app_config_with_language() {
-        let mut config = AppConfig::default();
-        config.language = Some("ja".to_string());
+        let config = AppConfig {
+            language: Some("ja".to_string()),
+            ..Default::default()
+        };
 
         let toml_str = toml::to_string(&config).expect("Failed to serialize");
         let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");

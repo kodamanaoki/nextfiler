@@ -66,6 +66,8 @@ impl MainWindow {
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
             let title_pcwstr = PCWSTR(title_wide.as_ptr());
 
+            log::info!("MainWindow::new: Creating window with title '{}'", title);
+
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 class_name,
@@ -88,11 +90,17 @@ impl MainWindow {
                 );
             }
 
+            log::info!(
+                "MainWindow::new: Window created successfully, handle={:?}",
+                handle
+            );
+
             Ok(Self { handle })
         }
     }
 
     pub fn run(&self) -> Result<(), windows::core::Error> {
+        log::info!("MainWindow::run: Starting message loop");
         use crate::presentation::key_event_filter::KeyEventFilter;
         let filter = KeyEventFilter::new(self.handle);
         unsafe {

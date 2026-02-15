@@ -29,7 +29,7 @@ pub enum CallLog {
 impl MockFileSystem {
     pub fn new(paths: Vec<&str>) -> Self {
         Self {
-            existing_paths: paths.iter().map(|p| PathBuf::from(p)).collect(),
+            existing_paths: paths.iter().map(PathBuf::from).collect(),
             calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             should_fail: Arc::new(std::sync::Mutex::new(false)),
         }

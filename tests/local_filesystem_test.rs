@@ -55,7 +55,7 @@ fn test_local_fs_basic_ops() {
     assert!(!item.file_type.is_dir());
 
     // 6. 削除
-    fs.delete_items(&[file_path.clone()], None)
+    fs.delete_items(std::slice::from_ref(&file_path), None)
         .expect("Failed to delete file");
     assert!(!file_path.exists());
     uninit_com();
@@ -80,7 +80,7 @@ fn test_local_fs_rename_and_move() {
     // Move
     let sub = root_path.join("sub");
     fs::create_dir(&sub).unwrap();
-    fs.move_items(&[dest.clone()], &sub, None)
+    fs.move_items(std::slice::from_ref(&dest), &sub, None)
         .expect("Failed to move");
     assert!(!dest.exists());
     assert!(sub.join("dest.txt").exists());
@@ -100,7 +100,7 @@ fn test_local_fs_copy() {
     let dest_dir = root_path.join("backup");
     fs::create_dir(&dest_dir).unwrap();
 
-    fs.copy_items(&[src.clone()], &dest_dir, None)
+    fs.copy_items(std::slice::from_ref(&src), &dest_dir, None)
         .expect("Failed to copy");
     assert!(src.exists());
     assert!(dest_dir.join("original.txt").exists());

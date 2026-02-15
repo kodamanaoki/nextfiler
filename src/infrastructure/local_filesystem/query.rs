@@ -181,7 +181,21 @@ impl FileSystem for LocalFileSystem {
         new_name: &str,
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        crud::rename(target, new_name, owner)
+        log::info!(
+            "LocalFileSystem::rename: target={:?}, new_name={}",
+            target,
+            new_name
+        );
+        match crud::rename(target, new_name, owner) {
+            Ok(_) => {
+                log::info!("LocalFileSystem::rename: Success");
+                Ok(())
+            }
+            Err(e) => {
+                log::error!("LocalFileSystem::rename: Failed - {}", e);
+                Err(e)
+            }
+        }
     }
 
     fn delete_items(
@@ -189,7 +203,17 @@ impl FileSystem for LocalFileSystem {
         paths: &[PathBuf],
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        crud::delete_items(paths, owner)
+        log::info!("LocalFileSystem::delete_items: paths={:?}", paths);
+        match crud::delete_items(paths, owner) {
+            Ok(_) => {
+                log::info!("LocalFileSystem::delete_items: Success");
+                Ok(())
+            }
+            Err(e) => {
+                log::error!("LocalFileSystem::delete_items: Failed - {}", e);
+                Err(e)
+            }
+        }
     }
 
     fn copy_items(
@@ -198,7 +222,21 @@ impl FileSystem for LocalFileSystem {
         dest: &Path,
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        transfer::copy_items(srcs, dest, owner)
+        log::info!(
+            "LocalFileSystem::copy_items: srcs={:?}, dest={:?}",
+            srcs,
+            dest
+        );
+        match transfer::copy_items(srcs, dest, owner) {
+            Ok(_) => {
+                log::info!("LocalFileSystem::copy_items: Success");
+                Ok(())
+            }
+            Err(e) => {
+                log::error!("LocalFileSystem::copy_items: Failed - {}", e);
+                Err(e)
+            }
+        }
     }
 
     fn move_items(
@@ -207,7 +245,21 @@ impl FileSystem for LocalFileSystem {
         dest: &Path,
         owner: Option<isize>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        transfer::move_items(srcs, dest, owner)
+        log::info!(
+            "LocalFileSystem::move_items: srcs={:?}, dest={:?}",
+            srcs,
+            dest
+        );
+        match transfer::move_items(srcs, dest, owner) {
+            Ok(_) => {
+                log::info!("LocalFileSystem::move_items: Success");
+                Ok(())
+            }
+            Err(e) => {
+                log::error!("LocalFileSystem::move_items: Failed - {}", e);
+                Err(e)
+            }
+        }
     }
 
     fn duplicate_item(

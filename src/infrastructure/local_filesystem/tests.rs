@@ -135,7 +135,7 @@ fn test_copy_items() {
     std::fs::create_dir(&dest_dir).expect("Failed to create dest dir");
 
     let fs = LocalFileSystem::new();
-    fs.copy_items(&[file_path.clone()], &dest_dir, None)
+    fs.copy_items(std::slice::from_ref(&file_path), &dest_dir, None)
         .expect("Failed to copy items");
 
     assert!(file_path.exists()); // Original should still exist
@@ -156,7 +156,7 @@ fn test_move_items() {
     std::fs::create_dir(&dest_dir).expect("Failed to create dest dir");
 
     let fs = LocalFileSystem::new();
-    fs.move_items(&[file_path.clone()], &dest_dir, None)
+    fs.move_items(std::slice::from_ref(&file_path), &dest_dir, None)
         .expect("Failed to move items");
 
     assert!(!file_path.exists()); // Original should be gone
@@ -172,7 +172,7 @@ fn test_delete_items() {
     File::create(&file_path).expect("Failed to create file");
 
     let fs = LocalFileSystem::new();
-    fs.delete_items(&[file_path.clone()], None)
+    fs.delete_items(std::slice::from_ref(&file_path), None)
         .expect("Failed to delete items");
 
     // Wait a bit for async operation? IFileOperation PerformOperations is synchronous usually.

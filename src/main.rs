@@ -8,11 +8,10 @@ use nextfiler::infrastructure::zip_provider::ZipArchiveProvider;
 use nextfiler::presentation::windows::main_window::MainWindow;
 use std::sync::Arc;
 
+mod logging;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,i18n_embed=warn"),
-    )
-    .init();
+    logging::init()?;
     let exe_path = std::env::current_exe().unwrap_or_default();
     let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
     let config_path = exe_dir.join("config.toml");
