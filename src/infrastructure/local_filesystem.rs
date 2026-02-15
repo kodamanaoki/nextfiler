@@ -1,10 +1,222 @@
+use crate::domain::file_system::{FileItem, FileSystem};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
 pub mod archive;
 pub mod crud;
 pub mod query;
 pub mod transfer;
 
-pub use query::LocalFileSystem;
-
 #[cfg(test)]
 #[path = "local_filesystem/tests.rs"]
 mod tests;
+
+pub struct LocalFileSystem;
+
+impl Default for LocalFileSystem {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LocalFileSystem {
+    pub fn new() -> Self {
+        LocalFileSystem
+    }
+}
+
+impl FileSystem for LocalFileSystem {
+    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+        query::list_directory(path)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        query::exists(path)
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        query::list_drives()
+    }
+
+    fn set_attributes(
+        &self,
+        path: &Path,
+        attributes: u32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        crud::set_attributes(path, attributes)
+    }
+
+    fn create_dir(
+        &self,
+        parent_path: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        crud::create_dir(parent_path, owner)
+    }
+
+    fn create_file(
+        &self,
+        parent_path: &Path,
+        base_name: &str,
+    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        crud::create_file(parent_path, base_name)
+    }
+
+    fn rename(
+        &self,
+        target: &Path,
+        new_name: &str,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        rename_with_logging(target, new_name, owner)
+    }
+
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        delete_items_with_logging(paths, owner)
+    }
+
+    fn copy_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        copy_items_with_logging(srcs, dest, owner)
+    }
+
+    fn move_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        move_items_with_logging(srcs, dest, owner)
+    }
+
+    fn duplicate_item(
+        &self,
+        src: &Path,
+        new_name: &str,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        transfer::duplicate_item(src, new_name, owner)
+    }
+
+    fn update_last_modified(
+        &self,
+        path: &Path,
+        time: SystemTime,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        crud::update_last_modified(path, time)
+    }
+
+    fn compress_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        archive::compress_items(srcs, dest, owner)
+    }
+
+    fn extract_items(
+        &self,
+        src: &Path,
+        dest: &Path,
+        owner: Option<isize>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        archive::extract_items(src, dest, owner)
+    }
+
+    fn get_item(&self, path: &Path) -> Result<FileItem, Box<dyn std::error::Error>> {
+        query::get_item(path)
+    }
+}
+
+// ロギングを伴うラッパー関数
+fn rename_with_logging(
+    target: &Path,
+    new_name: &str,
+    owner: Option<isize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    log::info!(
+        "LocalFileSystem::rename: target={:?}, new_name={}",
+        target,
+        new_name
+    );
+    match crud::rename(target, new_name, owner) {
+        Ok(_) => {
+            log::info!("LocalFileSystem::rename: Success");
+            Ok(())
+        }
+        Err(e) => {
+            log::error!("LocalFileSystem::rename: Failed - {}", e);
+            Err(e)
+        }
+    }
+}
+
+fn delete_items_with_logging(
+    paths: &[PathBuf],
+    owner: Option<isize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    log::info!("LocalFileSystem::delete_items: paths={:?}", paths);
+    match crud::delete_items(paths, owner) {
+        Ok(_) => {
+            log::info!("LocalFileSystem::delete_items: Success");
+            Ok(())
+        }
+        Err(e) => {
+            log::error!("LocalFileSystem::delete_items: Failed - {}", e);
+            Err(e)
+        }
+    }
+}
+
+fn copy_items_with_logging(
+    srcs: &[PathBuf],
+    dest: &Path,
+    owner: Option<isize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    log::info!(
+        "LocalFileSystem::copy_items: srcs={:?}, dest={:?}",
+        srcs,
+        dest
+    );
+    match transfer::copy_items(srcs, dest, owner) {
+        Ok(_) => {
+            log::info!("LocalFileSystem::copy_items: Success");
+            Ok(())
+        }
+        Err(e) => {
+            log::error!("LocalFileSystem::copy_items: Failed - {}", e);
+            Err(e)
+        }
+    }
+}
+
+fn move_items_with_logging(
+    srcs: &[PathBuf],
+    dest: &Path,
+    owner: Option<isize>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    log::info!(
+        "LocalFileSystem::move_items: srcs={:?}, dest={:?}",
+        srcs,
+        dest
+    );
+    match transfer::move_items(srcs, dest, owner) {
+        Ok(_) => {
+            log::info!("LocalFileSystem::move_items: Success");
+            Ok(())
+        }
+        Err(e) => {
+            log::error!("LocalFileSystem::move_items: Failed - {}", e);
+            Err(e)
+        }
+    }
+}
