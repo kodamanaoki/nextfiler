@@ -3,6 +3,7 @@
 use super::*;
 use crate::domain::file_system::{FileSystem, FileType};
 use std::fs::File;
+use std::path::Path;
 use std::time::SystemTime;
 use tempfile::TempDir;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
@@ -314,4 +315,18 @@ fn test_extract_items() {
 
     let content = std::fs::read_to_string(extracted_file).unwrap();
     assert_eq!(content, "Hello World");
+}
+
+#[test]
+fn test_get_item_non_existent() {
+    let fs = LocalFileSystem::new();
+    let res = fs.get_item(Path::new("Z:\\non_existent_path_lkjasdf_123456789"));
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_list_directory_non_existent() {
+    let fs = LocalFileSystem::new();
+    let res = fs.list_directory(Path::new("Z:\\non_existent_path_lkjasdf_123456789"));
+    assert!(res.is_err());
 }

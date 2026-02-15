@@ -183,7 +183,7 @@ pub fn update_last_modified(
         FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SetFileTime,
     };
 
-    let ft = system_time_to_filetime(time);
+    let ft = system_time_to_filetime(time)?;
     let path_str = path.to_string_lossy();
     let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
 

@@ -158,10 +158,9 @@ impl KeyEventFilter {
                         Some(message.wParam),
                         Some(message.lParam),
                     );
+                    // コマンドとしてハンドルした場合は元のメッセージを消費する
+                    return true;
                 }
-
-                // メッセージを消費してデフォルト動作を抑制
-                return true;
             }
 
             // ツリービューにフォーカスがある場合のキー処理

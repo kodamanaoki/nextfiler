@@ -173,6 +173,13 @@ impl MainWindowActions {
             {
                 return result;
             }
+
+            // Check ListView
+            if let Some(result) = unsafe {
+                super::listview_notify_handler::handle(state, window, lparam, nmhdr, code)
+            } {
+                return result;
+            }
         }
         LRESULT(0)
     }

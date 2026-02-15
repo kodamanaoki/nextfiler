@@ -3,14 +3,31 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::FILETIME;
 
+#[derive(Debug)]
+pub enum FileTimeError {
+    BeforeEpoch,
+}
+
+impl std::fmt::Display for FileTimeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FileTimeError::BeforeEpoch => write!(f, "SystemTime is before UNIX_EPOCH"),
+        }
+    }
+}
+
+impl std::error::Error for FileTimeError {}
+
 /// SystemTime を Windows FILETIME に変換する
-pub fn system_time_to_filetime(time: SystemTime) -> FILETIME {
-    let duration = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+pub fn system_time_to_filetime(time: SystemTime) -> Result<FILETIME, FileTimeError> {
+    let duration = time
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| FileTimeError::BeforeEpoch)?;
     let intervals = duration.as_nanos() as u64 / 100 + 116444736000000000;
-    FILETIME {
+    Ok(FILETIME {
         dwLowDateTime: (intervals & 0xFFFFFFFF) as u32,
         dwHighDateTime: (intervals >> 32) as u32,
-    }
+    })
 }
 
 /// Windows FILETIME を SystemTime に変換する
@@ -31,7 +48,7 @@ mod tests {
     #[test]
     fn test_system_time_to_filetime_epoch() {
         let epoch = UNIX_EPOCH;
-        let ft = system_time_to_filetime(epoch);
+        let ft = system_time_to_filetime(epoch).unwrap();
         // UNIX Epoch (1970-01-01) is 116444736000000000 in Windows File Time (100ns intervals since 1601-01-01)
         let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
         assert_eq!(ticks, 116444736000000000);
@@ -41,7 +58,7 @@ mod tests {
     fn test_system_time_to_filetime_known_date() {
         // 1 second after epoch
         let time = UNIX_EPOCH + Duration::from_secs(1);
-        let ft = system_time_to_filetime(time);
+        let ft = system_time_to_filetime(time).unwrap();
         let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
         // 116444736000000000 + 10,000,000 (1 second in 100ns units)
         assert_eq!(ticks, 116444736000000000 + 10_000_000);
@@ -59,7 +76,7 @@ mod tests {
     #[test]
     fn test_filetime_to_system_time_roundtrip() {
         let now = SystemTime::now();
-        let ft = system_time_to_filetime(now);
+        let ft = system_time_to_filetime(now).expect("Failed to convert now to FILETIME");
         let recovered = filetime_to_system_time(ft).expect("Failed to recover time");
 
         // FILETIME resolution is 100ns. SystemTime might be more precise.

@@ -55,19 +55,30 @@ impl FileSystem for LocalFileSystem {
         unsafe {
             let handle = match FindFirstFileW(PCWSTR(pattern_wide.as_ptr()), &mut find_data) {
                 Ok(h) => h,
-                Err(_) => {
+                Err(e) => {
+                    let err_code = e.code().0 as u32;
+                    // 2: ERROR_FILE_NOT_FOUND, 3: ERROR_PATH_NOT_FOUND
+                    if err_code == 2 || err_code == 3 {
+                        if !path.exists() {
+                            return Err(format!("Path not found: {}", path.display()).into());
+                        }
+                        return Ok(items);
+                    }
+                    // その他のエラー（アクセス拒否など）はエラーとして返す
+                    return Err(Box::new(e));
+                }
+            };
+
+            if handle == INVALID_HANDLE_VALUE {
+                let e = windows::core::Error::from_win32();
+                let err_code = e.code().0 as u32;
+                if err_code == 2 || err_code == 3 {
                     if !path.exists() {
                         return Err(format!("Path not found: {}", path.display()).into());
                     }
                     return Ok(items);
                 }
-            };
-
-            if handle == INVALID_HANDLE_VALUE {
-                if !path.exists() {
-                    return Err(format!("Path not found: {}", path.display()).into());
-                }
-                return Ok(items);
+                return Err(Box::new(e));
             }
 
             loop {
