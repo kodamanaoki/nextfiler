@@ -70,7 +70,8 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::Exists(path.to_path_buf()));
-        self.existing_paths.contains(&path.to_path_buf())
+        let p = path.to_path_buf();
+        self.existing_paths.contains(&p) || p.as_os_str().is_empty() || p == Path::new(".")
     }
 
     fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {

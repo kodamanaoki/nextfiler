@@ -174,7 +174,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    use crate::test_mocks::{MockFactory, MockFileSystem};
+    use crate::test_mocks::{MockArchiveProvider, MockFactory, MockFileSystem};
 
     #[test]
     fn test_navigator_new() {
@@ -317,6 +317,132 @@ mod tests {
         assert_eq!(
             nav.get_current_path().as_physical_path().unwrap(),
             &PathBuf::from("C:\\d")
+        );
+    }
+
+    // --- 追加のエッジケーステスト ---
+
+    #[test]
+    fn test_enter_archive_transitions() {
+        // 準備: 物理パスとアーカイブパス。MockArchiveProviderは常にexists=true。
+        // アーカイブ内に入った後のNavigatorのcurrent_fsはMockFactoryによって作られた新しいMockFileSystemになる。
+        // MockFactoryの実装を確認すると、new(vec![])で空のMockFileSystemを作る。
+        // そのため、internal_pathに対するexistsチェックを通すために、内部フォルダも既存パスに含める必要があるが、
+        // MockFactoryの実装を変えずに対応するため、ここではVirtualPath::Archiveのinternal_pathが空のケースをテストする。
+
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\test", "C:\\test\\data.zip"]));
+        let provider = Arc::new(MockArchiveProvider);
+        let mut nav = Navigator::new(
+            fs.clone(),
+            Box::new(MockFactory),
+            vec![provider],
+            PathBuf::from("C:\\test"),
+        );
+
+        // 1. アーカイブ内に移動 (ルート)
+        let archive_path = VirtualPath::Archive {
+            archive_path: PathBuf::from("C:\\test\\data.zip"),
+            internal_path: PathBuf::from(""), // ルートはMockFileSystemのexistsでも恐らく通る（または空文字列の扱い次第）
+        };
+        // MockFileSystem::exists("") が false を返す可能性があるため、
+        // アーカイブ遷移のテストでは MockFactory が生成する FS の挙動に依存する。
+        // 確実に成功させるため、MockArchiveProviderと同様に常にtrueを返すFSをFactoryで持たせる必要があるかもしれないが、
+        // ここでは実装の不備（Archive Rootへの移動）を優先して確認する。
+
+        // 実際には set_path 内で archive_path.clone() が行われる際に、
+        // VirtualPath::Archive { archive_path: "C:\\test\\data.zip", internal_path: "" }
+        // に対する exists("") が呼ばれる。
+
+        let result = nav.set_path(archive_path.clone());
+        // もし失敗したなら、exists("") か provider.supports が原因。
+        assert!(result.is_ok());
+        assert_eq!(nav.get_current_path(), &archive_path);
+
+        // 2. アーカイブから物理親ディレクトリに戻る (go_up)
+        // C:\test\data.zip (Archive Root) -> C:\test (Physical)
+        let result = nav.go_up();
+        assert!(result.is_ok());
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("C:\\test"))
+        );
+    }
+
+    #[test]
+    fn test_history_navigation_edge_cases() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
+        let mut nav = Navigator::new(fs, Box::new(MockFactory), vec![], PathBuf::from("C:\\a"));
+
+        // 初期状態で戻る/進む
+        assert!(!nav.can_go_back());
+        assert!(!nav.can_go_forward());
+
+        let result = nav.go_back();
+        assert!(result.is_ok());
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("C:\\a"))
+        );
+
+        let result = nav.go_forward();
+        assert!(result.is_ok());
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("C:\\a"))
+        );
+    }
+
+    #[test]
+    fn test_set_path_nonexistent_archive_internal() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\data.zip"]));
+        // MockArchiveProviderは常にtrueを返すが、Navigator内の論理を確認するため
+        // Navigatorの実装では self.current_fs.exists(internal_path) を呼ぶ。
+        // アーカイブに入ると current_fs は MockFactory によって作られた新しい MockFileSystem になる。
+        // この新しい MockFileSystem は初期化時に paths が空なので、exists(internal_path) は false を返すはず。
+
+        let mut nav = Navigator::new(
+            fs,
+            Box::new(MockFactory),
+            vec![Arc::new(MockArchiveProvider)],
+            PathBuf::from("C:\\test"),
+        );
+
+        let archive_path = VirtualPath::Archive {
+            archive_path: PathBuf::from("C:\\test\\data.zip"),
+            internal_path: PathBuf::from("nonexistent_folder"),
+        };
+
+        let result = nav.set_path(archive_path);
+        assert!(result.is_err());
+        // パスが変更されていないことを確認
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("C:\\test"))
+        );
+    }
+
+    #[test]
+    fn test_enter_archive_no_provider() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\data.unknown"]));
+        let mut nav = Navigator::new(
+            fs,
+            Box::new(MockFactory),
+            vec![Arc::new(MockArchiveProvider)], // これは .zip しかサポートしない
+            PathBuf::from("C:\\test"),
+        );
+
+        let archive_path = VirtualPath::Archive {
+            archive_path: PathBuf::from("C:\\test\\data.unknown"),
+            internal_path: PathBuf::from(""),
+        };
+
+        let result = nav.set_path(archive_path);
+        assert!(result.is_err());
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("No provider found")
         );
     }
 }

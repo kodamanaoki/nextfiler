@@ -60,7 +60,8 @@ impl VirtualPath {
                 archive_path,
                 internal_path,
             } => {
-                if internal_path.as_os_str().is_empty() {
+                let internal_str = internal_path.to_string_lossy();
+                if internal_str.is_empty() || internal_str == "." {
                     // ルート（圧縮ファイル自体）の親は、圧縮ファイルのあるディレクトリ（物理パス）
                     archive_path
                         .parent()
