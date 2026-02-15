@@ -6,26 +6,26 @@ impl WindowState {
 
     /// 検索モードを開始し、最初の文字を設定
     pub fn start_search(&mut self, c: char) {
-        self.is_searching = true;
-        self.search_query.clear();
-        self.search_query.push(c.to_ascii_lowercase());
-        self.search_last_input = Instant::now();
-        self.search_last_match_index = None;
+        self.search_state.is_searching = true;
+        self.search_state.query.clear();
+        self.search_state.query.push(c);
+        self.search_state.last_input = Instant::now();
+        self.search_state.last_match_index = None;
     }
 
     /// 検索モードを終了
     pub fn end_search(&mut self) {
-        self.is_searching = false;
-        self.search_query.clear();
-        self.search_last_match_index = None;
+        self.search_state.is_searching = false;
+        self.search_state.query.clear();
+        self.search_state.last_match_index = None;
     }
 
     /// 検索文字列がタイムアウトしているかチェック
     pub fn check_search_timeout(&mut self) -> bool {
         use crate::presentation::constants::time;
-        if self.is_searching {
+        if self.search_state.is_searching {
             let now = Instant::now();
-            if now.duration_since(self.search_last_input) > time::SEARCH_RESET_TIMEOUT {
+            if now.duration_since(self.search_state.last_input) > time::SEARCH_RESET_TIMEOUT {
                 self.end_search();
                 return true;
             }
@@ -36,8 +36,11 @@ impl WindowState {
     /// アクティブペインで前方一致するアイテムのインデックスを返す
     /// start_after: このインデックスの次から検索を開始 (Noneなら先頭から)
     pub fn find_matching_item_from(&self, start_after: Option<i32>) -> Option<i32> {
-        let pane = self.panes.get(self.active_pane_index)?;
-        let query_lower = self.search_query.to_lowercase();
+        let pane = self
+            .pane_manager
+            .panes
+            .get(self.pane_manager.active_pane_index)?;
+        let query_lower = self.search_state.query.to_lowercase();
         let item_count = pane.active_tab().current_items.len() as i32;
 
         if item_count == 0 {

@@ -8,7 +8,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::{
     LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_SHIFT,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNORMAL, SendMessageW, WM_COMMAND};
 use windows::core::PCWSTR;
@@ -40,8 +42,8 @@ pub unsafe fn handle(
                 }
             } else if vkey == VK_BACK.0 {
                 // Backspace - Go up
-                let active_idx = state.active_pane_index;
-                let current_path = state.panes[active_idx]
+                let active_idx = state.pane_manager.active_pane_index;
+                let current_path = state.pane_manager.panes[active_idx]
                     .active_tab()
                     .navigator
                     .get_current_path()
@@ -49,7 +51,7 @@ pub unsafe fn handle(
                 // 遷移前のフォルダ名を取得（フォーカス復帰用）
                 let target_name = current_path.file_name();
 
-                if state.panes[active_idx]
+                if state.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .go_up()
@@ -64,12 +66,12 @@ pub unsafe fn handle(
         let nmhdr = lparam.0 as *const NMHDR;
         let id_from = unsafe { (*nmhdr).idFrom } as i32;
         if id_from == id::LIST_VIEW || id_from == id::LIST_VIEW_2 {
-            let active_idx = state.active_pane_index;
+            let active_idx = state.pane_manager.active_pane_index;
             let mut target_select_name = Some("".to_string()); // Default to reset to top
 
-            if let Some(lv) = &state.panes[active_idx].active_tab().list_view
+            if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view
                 && let Some(index) = lv.get_focused_item_index()
-                && let Some(item) = state.panes[active_idx]
+                && let Some(item) = state.pane_manager.panes[active_idx]
                     .active_tab()
                     .current_items
                     .get(index as usize)
@@ -77,7 +79,7 @@ pub unsafe fn handle(
                 match item.file_type {
                     crate::domain::FileType::ParentDir => {
                         // 遷移前のフォルダ名（現在のカレント）を取得
-                        let current_path = state.panes[active_idx]
+                        let current_path = state.pane_manager.panes[active_idx]
                             .active_tab()
                             .navigator
                             .get_current_path()
@@ -86,7 +88,7 @@ pub unsafe fn handle(
                             target_select_name = Some(name);
                         }
 
-                        if state.panes[active_idx]
+                        if state.pane_manager.panes[active_idx]
                             .active_tab_mut()
                             .navigator
                             .go_up()
@@ -96,12 +98,12 @@ pub unsafe fn handle(
                         }
                     }
                     crate::domain::FileType::Directory => {
-                        let current = state.panes[active_idx]
+                        let current = state.pane_manager.panes[active_idx]
                             .active_tab()
                             .navigator
                             .get_current_path();
                         let new_path = current.join(&item.name);
-                        if state.panes[active_idx]
+                        if state.pane_manager.panes[active_idx]
                             .active_tab_mut()
                             .navigator
                             .set_path(new_path)
@@ -117,7 +119,7 @@ pub unsafe fn handle(
                             archive_path: path,
                             internal_path: PathBuf::from(""),
                         };
-                        if state.panes[active_idx]
+                        if state.pane_manager.panes[active_idx]
                             .active_tab_mut()
                             .navigator
                             .set_path(new_path)
@@ -165,10 +167,9 @@ pub unsafe fn handle(
             if unsafe { (*item_activate).iItem } == -1 {
                 // Clicked on whitespace
                 if let Some(idx) = new_pane_index {
-                    state.active_pane_index = idx;
-
-                    // Deselect all
-                    if let Some(lv) = &state.panes[idx].active_tab().list_view {
+                    state.pane_manager.active_pane_index = idx;
+                    if let Some(lv) = &state.pane_manager.panes[idx].active_tab().list_view {
+                        let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                         lv.select_all(false);
                     }
                     // Call update_ui_state to refresh status bar
@@ -176,7 +177,7 @@ pub unsafe fn handle(
                 }
                 suppress_default = true;
             } else if let Some(idx) = new_pane_index {
-                state.active_pane_index = idx;
+                state.pane_manager.active_pane_index = idx;
 
                 // Check if modifiers are pressed
                 let _ctrl_pressed = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };

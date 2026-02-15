@@ -15,5 +15,13 @@ pub mod tab;
 mod tree_view_management;
 mod ui_management;
 
+// 新しいコンポーネントモジュール
+pub mod layout_state;
+pub mod pane_manager;
+pub mod search_state;
+pub mod theme_state;
+pub mod tree_view_state;
+pub mod ui_components;
+
 pub use state::FocusedPane;
 pub use state::WindowState;

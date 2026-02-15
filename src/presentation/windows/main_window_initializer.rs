@@ -58,24 +58,24 @@ impl MainWindowInitializer {
 
         if let Ok(lv) = listview {
             lv.set_columns();
-            state.panes[0].active_tab_mut().list_view = Some(lv);
+            state.pane_manager.panes[0].active_tab_mut().list_view = Some(lv);
         }
 
         // Initialize TabControl for Pane 0
         if let Ok(tc1) =
             crate::presentation::components::tab_control::TabControl::new(window, id::TAB_CONTROL_1)
         {
-            state.panes[0].tab_control = Some(tc1);
-            state.panes[0].sync_tabs();
+            state.pane_manager.panes[0].tab_control = Some(tc1);
+            state.pane_manager.panes[0].sync_tabs();
         }
 
         // If dual pane, we need to create the second listview
-        if state.panes.len() == 2 {
+        if state.pane_manager.panes.len() == 2 {
             if let Ok(lv2) =
                 crate::presentation::components::listview::ListView::new(window, id::LIST_VIEW_2)
             {
                 lv2.set_columns();
-                state.panes[1].active_tab_mut().list_view = Some(lv2);
+                state.pane_manager.panes[1].active_tab_mut().list_view = Some(lv2);
             }
 
             // Initialize TabControl for Pane 1
@@ -83,8 +83,8 @@ impl MainWindowInitializer {
                 window,
                 id::TAB_CONTROL_2,
             ) {
-                state.panes[1].tab_control = Some(tc2);
-                state.panes[1].sync_tabs();
+                state.pane_manager.panes[1].tab_control = Some(tc2);
+                state.pane_manager.panes[1].sync_tabs();
             }
         }
         if let Ok(ab) = address_bar {
@@ -97,12 +97,16 @@ impl MainWindowInitializer {
             for r in registered {
                 ab.add_history(&r);
             }
-            state.address_bar = Some(ab);
+            state.ui_components.address_bar = Some(ab);
         }
         if let Ok(tb) = toolbar {
             // Populate drives directly
             if let Some(db) = tb.get_drive_bar() {
-                if let Ok(drives) = state.panes[0].active_tab().navigator.list_drives() {
+                if let Ok(drives) = state.pane_manager.panes[0]
+                    .active_tab()
+                    .navigator
+                    .list_drives()
+                {
                     for d in drives {
                         db.add_drive(&d);
                     }
@@ -117,10 +121,10 @@ impl MainWindowInitializer {
                     );
                 }
             }
-            state.toolbar = Some(tb);
+            state.ui_components.toolbar = Some(tb);
         }
         if let Ok(sb) = status_bar {
-            state.status_bar = Some(sb);
+            state.ui_components.status_bar = Some(sb);
         }
 
         if let Ok(tv) = tree_view {
@@ -130,12 +134,15 @@ impl MainWindowInitializer {
                     let path = std::path::Path::new(&drive);
                     let icon_index = crate::presentation::icon_helper::get_file_icon_index(path);
                     let h_item = tv.insert_item(&drive, None, 0, icon_index);
-                    state.tree_item_map.insert(h_item, path.to_path_buf());
+                    state
+                        .tree_view_state
+                        .item_map
+                        .insert(h_item, path.to_path_buf());
                     // Add dummy item to show expand button
                     tv.insert_item("", Some(h_item), 0, -1);
                 }
             }
-            state.tree_view = Some(tv);
+            state.tree_view_state.view = Some(tv);
         }
 
         state.file_service = Some(file_service);
@@ -145,7 +152,7 @@ impl MainWindowInitializer {
 
         // Set focus to ListView by default
         use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-        if let Some(lv_ref) = &state.panes[0].active_tab().list_view {
+        if let Some(lv_ref) = &state.pane_manager.panes[0].active_tab().list_view {
             let _ = unsafe { SetFocus(Some(lv_ref.get_handle())) };
         }
 

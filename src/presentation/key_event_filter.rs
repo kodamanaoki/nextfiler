@@ -61,10 +61,10 @@ impl KeyEventFilter {
 
             if !state_ptr.is_null() {
                 let state = &*state_ptr;
-                is_searching = state.is_searching;
-                show_tree_view = state.show_tree_view;
+                is_searching = state.search_state.is_searching;
+                show_tree_view = state.layout_state.show_tree_view;
 
-                for pane in &state.panes {
+                for pane in &state.pane_manager.panes {
                     if let Some(lv) = &pane.active_tab().list_view {
                         active_list_views.push(lv.get_handle());
                     }
@@ -134,6 +134,14 @@ impl KeyEventFilter {
 
             // リストビューにフォーカスがある場合のキー処理
             if is_list_focus {
+                // 2. 検索中なら全てのキーイベントをキャプチャ（コマンドキー以外）
+                if !state_ptr.is_null() {
+                    let state = &*state_ptr;
+                    if state.search_state.is_searching && !super::keyboard::is_command_key(vkey) {
+                        return true; // Consumed, not dispatched
+                    }
+                }
+
                 // ナビゲーションキーとシステムキーは通常処理を許可
                 if self.is_navigation_key(vkey) {
                     return false;
@@ -180,7 +188,22 @@ impl KeyEventFilter {
                 return false;
             }
 
-            // アドレスバーで Enter キーの処理
+            // 3. アドレスバーにフォーカスがある場合、Enter, Escape以外は無視（システムに任せる）
+            if !state_ptr.is_null() {
+                let state = &*state_ptr;
+                if let Some(ab) = &state.ui_components.address_bar {
+                    let ab_hwnd = ab.get_handle();
+                    let is_ab_child = IsChild(ab_hwnd, focus_hwnd).as_bool();
+                    if ab_hwnd == focus_hwnd || is_ab_child {
+                        if vkey == VK_RETURN.0 || vkey == VK_ESCAPE.0 {
+                            return false; // Not consumed, dispatch further (original behavior)
+                        }
+                        return true; // Consumed, not dispatched (ignore other keys)
+                    }
+                }
+            }
+
+            // アドレスバーで Enter キーの処理 (Original logic, now partially superseded by above)
             if vkey == VK_RETURN.0 {
                 let is_ab_child = IsChild(address_bar_hwnd, focus_hwnd).as_bool();
                 if is_ab_focus || is_ab_child {

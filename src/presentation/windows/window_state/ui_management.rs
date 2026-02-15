@@ -13,26 +13,26 @@ impl WindowState {
         &mut self,
         target_name: Option<&str>,
     ) -> Result<(), windows::core::Error> {
-        self.refresh_pane(self.active_pane_index, target_name)
+        self.refresh_pane(self.pane_manager.active_pane_index, target_name)
     }
 
     pub fn refresh_all_panes(&mut self) -> Result<(), windows::core::Error> {
-        for i in 0..self.panes.len() {
+        for i in 0..self.pane_manager.panes.len() {
             self.refresh_pane(i, None)?;
         }
         Ok(())
     }
 
     pub fn update_ui_state(&mut self) {
-        let pane_index = self.active_pane_index;
-        if let Some(pane) = self.panes.get(pane_index) {
+        let pane_index = self.pane_manager.active_pane_index;
+        if let Some(pane) = self.pane_manager.panes.get(pane_index) {
             // Update Address Bar
-            if let Some(ab) = &self.address_bar {
+            if let Some(ab) = &self.ui_components.address_bar {
                 let path = pane.get_current_path();
                 let path_str = path.to_string_lossy();
                 ab.set_path(&path_str);
                 // Synch drive bar
-                if let Some(tb) = &self.toolbar
+                if let Some(tb) = &self.ui_components.toolbar
                     && let Some(db) = tb.get_drive_bar()
                 {
                     db.select_drive_from_path(&path_str);
@@ -45,8 +45,11 @@ impl WindowState {
     }
 
     pub fn update_status_bar(&mut self) {
-        if let Some(pane) = self.panes.get(self.active_pane_index)
-            && let Some(sb) = &self.status_bar
+        if let Some(pane) = self
+            .pane_manager
+            .panes
+            .get(self.pane_manager.active_pane_index)
+            && let Some(sb) = &self.ui_components.status_bar
         {
             if self.processing_tasks_count > 0 {
                 let text = crate::fl!("status-processing", count = self.processing_tasks_count);
@@ -64,7 +67,7 @@ impl WindowState {
         pane_index: usize,
         target_name: Option<&str>,
     ) -> Result<(), windows::core::Error> {
-        if let Some(pane) = self.panes.get_mut(pane_index) {
+        if let Some(pane) = self.pane_manager.panes.get_mut(pane_index) {
             let tab = pane.active_tab_mut();
             if let Some(lv) = &tab.list_view {
                 // Determine selection strategy
@@ -168,7 +171,7 @@ impl WindowState {
         }
 
         // After refreshing pane, if it's the active one, update chrome
-        if pane_index == self.active_pane_index {
+        if pane_index == self.pane_manager.active_pane_index {
             self.update_ui_state();
             // Ensure status bar reflects processing state
             self.update_status_bar();
@@ -179,8 +182,8 @@ impl WindowState {
 
     pub fn set_dual_mode(&mut self, enable: bool, window: HWND) {
         if enable {
-            if self.panes.len() < 2 {
-                let current_path = self.panes[self.active_pane_index]
+            if self.pane_manager.panes.len() < 2 {
+                let current_path = self.pane_manager.panes[self.pane_manager.active_pane_index]
                     .get_current_path()
                     .to_path_buf();
                 let fs = self.file_system.clone();
@@ -193,8 +196,8 @@ impl WindowState {
                     ListView::new(window, crate::presentation::constants::id::LIST_VIEW_2)
                 {
                     lv.set_columns();
-                    if let Some(font) = self.ui_font {
-                        lv.apply_theme(&self.theme, font);
+                    if let Some(font) = self.theme_state.ui_font {
+                        lv.apply_theme(&self.theme_state.theme, font);
                     }
 
                     pane.active_tab_mut().list_view = Some(lv);
@@ -205,24 +208,24 @@ impl WindowState {
                     window,
                     crate::presentation::constants::id::TAB_CONTROL_2,
                 ) {
-                    tc2.apply_font(self.ui_font.unwrap_or_default());
+                    tc2.apply_font(self.theme_state.ui_font.unwrap_or_default());
 
                     pane.tab_control = Some(tc2);
                     pane.sync_tabs();
                 }
 
-                self.panes.push(pane);
+                self.pane_manager.panes.push(pane);
 
                 // Populate the new pane
-                let old_index = self.active_pane_index;
-                self.active_pane_index = 1;
+                let old_index = self.pane_manager.active_pane_index;
+                self.pane_manager.active_pane_index = 1;
                 let _ = self.refresh_active_pane(None);
-                self.active_pane_index = old_index;
+                self.pane_manager.active_pane_index = old_index;
             }
-        } else if self.panes.len() > 1 {
+        } else if self.pane_manager.panes.len() > 1 {
             // 2ペイン目を削除（RAIIにより自動的にリソース解放される）
-            self.panes.truncate(1);
-            self.active_pane_index = 0;
+            self.pane_manager.panes.truncate(1);
+            self.pane_manager.active_pane_index = 0;
         }
 
         // Ensure UI update
@@ -230,19 +233,19 @@ impl WindowState {
     }
 
     pub fn close_tab(&mut self, window: HWND, pane_index: usize, tab_index: usize) {
-        if let Some(pane) = self.panes.get_mut(pane_index) {
+        if let Some(pane) = self.pane_manager.panes.get_mut(pane_index) {
             if pane.tabs.len() > 1 {
                 // RAIIによりTabがドロップされる際にListViewも自動破棄される
                 pane.remove_tab(tab_index);
 
                 // Switch focus to this pane if it wasn't active
-                self.active_pane_index = pane_index;
+                self.pane_manager.active_pane_index = pane_index;
 
                 // Refresh UI
                 let _ = self.refresh_pane(pane_index, None);
 
                 // Ensure the active tab's list view is visible
-                if let Some(pane) = self.panes.get(pane_index)
+                if let Some(pane) = self.pane_manager.panes.get(pane_index)
                     && let Some(lv) = &pane.active_tab().list_view
                 {
                     lv.set_visible(true);
@@ -268,7 +271,7 @@ impl WindowState {
                 self.restore_active_pane_focus();
             } else {
                 // Last tab in the pane
-                if self.panes.len() > 1 {
+                if self.pane_manager.panes.len() > 1 {
                     // 2-pane mode: Close the pane
                     self.set_dual_mode(false, window);
 

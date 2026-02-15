@@ -9,7 +9,7 @@ impl WindowState {
             self.update_status_bar();
 
             if let Some(fs) = &self.file_service {
-                let current_path = self.panes[active_idx].get_current_path();
+                let current_path = self.pane_manager.panes[active_idx].get_current_path();
                 fs.request_create_dir(current_path.to_path_buf());
             }
         }
@@ -21,18 +21,18 @@ impl WindowState {
             self.update_status_bar();
 
             if let Some(fs) = &self.file_service {
-                let current_path = self.panes[active_idx].get_current_path();
+                let current_path = self.pane_manager.panes[active_idx].get_current_path();
                 fs.request_create_file(current_path.to_path_buf());
             }
         }
     }
 
     pub fn handle_batch_delete(&mut self, active_idx: usize) {
-        let focused_index_to_save = self.panes[active_idx].get_focused_index();
-        let paths_to_delete = self.panes[active_idx].get_selected_paths();
+        let focused_index_to_save = self.pane_manager.panes[active_idx].get_focused_index();
+        let paths_to_delete = self.pane_manager.panes[active_idx].get_selected_paths();
 
         if let Some(index) = focused_index_to_save {
-            self.panes[active_idx].set_temp_focused_index(Some(index));
+            self.pane_manager.panes[active_idx].set_temp_focused_index(Some(index));
         }
 
         self.handle_delete_paths(paths_to_delete);
@@ -58,19 +58,20 @@ impl WindowState {
     }
 
     pub fn handle_duplicate_file(&mut self, active_idx: usize, window: HWND) {
-        let item_data = if let Some(lv) = &self.panes[active_idx].active_tab().list_view {
-            if let Some(index) = lv.get_focused_item_index() {
-                self.panes[active_idx]
-                    .active_tab()
-                    .current_items
-                    .get(index as usize)
-                    .map(|item| item.path.clone())
+        let item_data =
+            if let Some(lv) = &self.pane_manager.panes[active_idx].active_tab().list_view {
+                if let Some(index) = lv.get_focused_item_index() {
+                    self.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .current_items
+                        .get(index as usize)
+                        .map(|item| item.path.clone())
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
         if let Some(path) = item_data {
             self.handle_duplicate_path(path, window);
@@ -124,7 +125,7 @@ impl WindowState {
                 &title,
                 &unique_name,
                 self.history_manager.get_history(),
-                self.ui_font.unwrap_or_default(),
+                self.theme_state.ui_font.unwrap_or_default(),
             )
             .unwrap_or_else(|e| {
                 log::error!("FileOperationDialog::show failed: {}", e);
@@ -163,7 +164,7 @@ impl WindowState {
                 &crate::fl!("toolbar-rename"),
                 &current_name,
                 self.history_manager.get_history(),
-                self.ui_font.unwrap_or_default(),
+                self.theme_state.ui_font.unwrap_or_default(),
             )
             .unwrap_or_else(|e| {
                 log::error!("FileOperationDialog::show failed: {}", e);
@@ -173,7 +174,7 @@ impl WindowState {
             && self.file_service.is_some()
         {
             let new_path = path.parent().unwrap_or(path.as_path()).join(&new_name);
-            self.pending_tree_selection_path = Some(new_path);
+            self.tree_view_state.pending_selection_path = Some(new_path);
 
             self.processing_tasks_count += 1;
             self.update_status_bar();

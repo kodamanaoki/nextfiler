@@ -4,9 +4,9 @@ use windows::core::PCWSTR;
 
 impl WindowState {
     pub fn handle_edit_file(&self, active_idx: usize, window: HWND) {
-        if let Some(lv) = &self.panes[active_idx].active_tab().list_view
+        if let Some(lv) = &self.pane_manager.panes[active_idx].active_tab().list_view
             && let Some(index) = lv.get_focused_item_index()
-            && let Some(item) = self.panes[active_idx]
+            && let Some(item) = self.pane_manager.panes[active_idx]
                 .active_tab()
                 .current_items
                 .get(index as usize)
@@ -58,7 +58,7 @@ impl WindowState {
                 &title,
                 "",
                 self.history_manager.get_history(),
-                self.ui_font.unwrap_or_default(),
+                self.theme_state.ui_font.unwrap_or_default(),
             )
             .unwrap_or_else(|e| {
                 log::error!("FileOperationDialog::show failed: {}", e);

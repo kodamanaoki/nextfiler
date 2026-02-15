@@ -18,7 +18,7 @@ pub unsafe fn handle(
 
         // Identify which pane's tab control sent the notification
         let mut pane_idx = None;
-        for (i, pane) in state.panes.iter().enumerate() {
+        for (i, pane) in state.pane_manager.panes.iter().enumerate() {
             if let Some(tc) = &pane.tab_control
                 && tc.get_handle() == hwnd_from
             {
@@ -39,7 +39,7 @@ pub unsafe fn handle(
             };
             if sel.0 >= 0 {
                 let new_tab_index = sel.0 as usize;
-                let pane = &mut state.panes[idx];
+                let pane = &mut state.pane_manager.panes[idx];
 
                 if new_tab_index < pane.tabs.len() && new_tab_index != pane.active_tab_index {
                     // Hide current list view
@@ -49,7 +49,7 @@ pub unsafe fn handle(
 
                     // Switch tab
                     pane.active_tab_index = new_tab_index;
-                    state.active_pane_index = idx;
+                    state.pane_manager.active_pane_index = idx;
 
                     // Show new list view
                     if let Some(lv) = &pane.active_tab().list_view {
@@ -85,7 +85,7 @@ pub unsafe fn handle(
 
         // どのペインのタブコントロールが通知を送ったか特定
         let mut pane_idx = None;
-        for (i, pane) in state.panes.iter().enumerate() {
+        for (i, pane) in state.pane_manager.panes.iter().enumerate() {
             if let Some(tc) = &pane.tab_control {
                 let tc_handle = tc.get_handle();
                 if tc_handle == hwnd_from {
@@ -103,11 +103,11 @@ pub unsafe fn handle(
         }
 
         if let Some(idx) = pane_idx
-            && state.active_pane_index != idx
+            && state.pane_manager.active_pane_index != idx
         {
             // アクティブペインを更新
             log::info!("[TabNotify] Switching active pane to {}", idx);
-            state.active_pane_index = idx;
+            state.pane_manager.active_pane_index = idx;
             state.update_ui_state();
             state.restore_active_pane_focus();
             return Some(LRESULT(0));

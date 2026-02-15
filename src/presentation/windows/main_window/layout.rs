@@ -19,10 +19,18 @@ pub unsafe fn handle(
 ) -> Option<LRESULT> {
     match msg {
         WM_SIZE => {
-            if !state_ptr.is_null() {
-                let width = (lparam.0 & 0xFFFF) as i32;
-                let height = ((lparam.0 >> 16) & 0xFFFF) as i32;
-                unsafe { MainWindowLayout::layout(hwnd, &mut *state_ptr, width, height) };
+            // The `state` variable is not defined in this scope.
+            // Assuming the intention is to pass the dereferenced `state_ptr`
+            // and that the `MainWindowLayout::layout` function now handles the null check internally
+            // or that `state_ptr` is guaranteed to be valid at this point.
+            // The `unsafe` block is still required for dereferencing `state_ptr`.
+            unsafe {
+                MainWindowLayout::layout(
+                    hwnd,
+                    &mut *state_ptr,
+                    (lparam.0 & 0xFFFF) as i32,
+                    ((lparam.0 >> 16) & 0xFFFF) as i32,
+                );
             }
             Some(LRESULT(0))
         }

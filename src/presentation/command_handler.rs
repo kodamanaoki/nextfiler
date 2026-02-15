@@ -58,9 +58,9 @@ impl CommandHandler {
         }
 
         if id_val == menu::IDM_FILE_OPEN {
-            let active_idx = state.active_pane_index;
+            let active_idx = state.pane_manager.active_pane_index;
             let mut target_virtual_path = None;
-            let active_pane = &state.panes[active_idx];
+            let active_pane = &state.pane_manager.panes[active_idx];
             if let Some(lv) = &active_pane.active_tab().list_view
                 && let Some(index) = lv.get_focused_item_index()
                 && let Some(item) = active_pane.active_tab().current_items.get(index as usize)
@@ -98,7 +98,7 @@ impl CommandHandler {
             }
 
             if let Some(path) = target_virtual_path
-                && state.panes[active_idx]
+                && state.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(path)
@@ -121,7 +121,7 @@ impl CommandHandler {
         }
 
         if id_val == menu::IDM_VIEW_TREE {
-            state.show_tree_view = !state.show_tree_view;
+            state.layout_state.show_tree_view = !state.layout_state.show_tree_view;
             use crate::presentation::windows::main_window_layout::MainWindowLayout;
             unsafe {
                 let mut rect = windows::Win32::Foundation::RECT::default();
@@ -133,10 +133,10 @@ impl CommandHandler {
                     rect.bottom - rect.top,
                 );
             }
-            if state.show_tree_view {
+            if state.layout_state.show_tree_view {
                 state.sync_tree_with_current_path();
             } else {
-                state.last_focused_pane =
+                state.layout_state.last_focused_pane =
                     crate::presentation::windows::window_state::FocusedPane::ListView;
                 state.restore_active_pane_focus();
             }
@@ -155,11 +155,11 @@ impl CommandHandler {
                 "dark"
             };
 
-            state.theme =
+            state.theme_state.theme =
                 crate::presentation::theme::Theme::new(&Some(crate::domain::config::ThemeConfig {
                     mode: mode.to_string(),
-                    font_family: state.theme.font_family.clone(),
-                    font_size: state.theme.font_size,
+                    font_family: state.theme_state.theme.font_family.clone(),
+                    font_size: state.theme_state.theme.font_size,
                 }));
 
             state.apply_theme_all(window);
@@ -168,8 +168,8 @@ impl CommandHandler {
                 let mut config = repo.load();
                 config.theme = Some(crate::domain::config::ThemeConfig {
                     mode: mode.to_string(),
-                    font_family: state.theme.font_family.clone(),
-                    font_size: state.theme.font_size,
+                    font_family: state.theme_state.theme.font_family.clone(),
+                    font_size: state.theme_state.theme.font_size,
                 });
                 let _ = repo.save(&config);
             }
@@ -246,8 +246,8 @@ impl CommandHandler {
         }
 
         if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
-            let active_idx = state.active_pane_index;
-            let active_pane = &state.panes[active_idx];
+            let active_idx = state.pane_manager.active_pane_index;
+            let active_pane = &state.pane_manager.panes[active_idx];
             if let Some(lv) = &active_pane.active_tab().list_view
                 && let Some(index) = lv.get_focused_item_index()
                 && let Some(item) = active_pane.active_tab().current_items.get(index as usize)
@@ -263,7 +263,7 @@ impl CommandHandler {
                         &crate::fl!("toolbar-rename"),
                         &current_name,
                         state.history_manager.get_history(),
-                        state.ui_font.unwrap_or_default(),
+                        state.theme_state.ui_font.unwrap_or_default(),
                     )
                     .unwrap_or_else(|e| {
                         log::error!("FileOperationDialog::show failed: {}", e);
@@ -280,7 +280,7 @@ impl CommandHandler {
         }
 
         if id_val == menu::IDM_FILE_PROPERTIES {
-            state.handle_show_properties(state.active_pane_index, window);
+            state.handle_show_properties(state.pane_manager.active_pane_index, window);
             return Some(LRESULT(0));
         }
 
@@ -298,25 +298,25 @@ impl CommandHandler {
 
         if id == ID_DRIVEBAR {
             if code == CBN_SELCHANGE
-                && let Some(tb) = &state.toolbar
+                && let Some(tb) = &state.ui_components.toolbar
                 && let Some(db) = tb.get_drive_bar()
                 && let Some(drive_str) = db.get_selected_drive()
             {
                 let path = PathBuf::from(&drive_str);
-                let active_idx = state.active_pane_index;
+                let active_idx = state.pane_manager.active_pane_index;
                 let vpath = crate::domain::virtual_path::VirtualPath::from_physical(path);
-                if state.panes[active_idx]
+                if state.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(vpath)
                     .is_ok()
                 {
                     state.history_manager.add_history(drive_str.clone());
-                    if let Some(ab) = &state.address_bar {
+                    if let Some(ab) = &state.ui_components.address_bar {
                         ab.add_history(&drive_str);
                     }
                     let _ = state.refresh_active_pane(Some(""));
-                    if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
+                    if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view {
                         let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                     }
                 }
@@ -325,7 +325,7 @@ impl CommandHandler {
         }
 
         if id == ID_ADDRESSBAR && code == CBN_SELCHANGE {
-            if let Some(ab) = &state.address_bar {
+            if let Some(ab) = &state.ui_components.address_bar {
                 let index = unsafe {
                     SendMessageW(
                         ab.get_handle(),
@@ -359,16 +359,18 @@ impl CommandHandler {
                         }
                         let path_str = String::from_utf16_lossy(&buffer[..len as usize]);
                         let path = PathBuf::from(&path_str);
-                        let active_idx = state.active_pane_index;
+                        let active_idx = state.pane_manager.active_pane_index;
                         let vpath = crate::domain::virtual_path::VirtualPath::from_physical(path);
-                        if state.panes[active_idx]
+                        if state.pane_manager.panes[active_idx]
                             .active_tab_mut()
                             .navigator
                             .set_path(vpath)
                             .is_ok()
                         {
                             let _ = state.refresh_active_pane(None);
-                            if let Some(lv) = &state.panes[active_idx].active_tab().list_view {
+                            if let Some(lv) =
+                                &state.pane_manager.panes[active_idx].active_tab().list_view
+                            {
                                 let _ = unsafe { SetFocus(Some(lv.get_handle())) };
                             }
                         }
@@ -425,7 +427,7 @@ mod tests {
         );
         assert!(res.is_some());
         assert_eq!(
-            setup.state.theme.mode,
+            setup.state.theme_state.theme.mode,
             crate::presentation::theme::ThemeMode::Light
         );
 
@@ -437,7 +439,7 @@ mod tests {
         );
         assert!(res.is_some());
         assert_eq!(
-            setup.state.theme.mode,
+            setup.state.theme_state.theme.mode,
             crate::presentation::theme::ThemeMode::Dark
         );
     }
@@ -447,7 +449,7 @@ mod tests {
         let mut setup = TestSetup::new();
         let window = HWND(std::ptr::null_mut());
 
-        let initial_tree_view = setup.state.show_tree_view;
+        let initial_tree_view = setup.state.layout_state.show_tree_view;
 
         let res = CommandHandler::handle_view_settings(
             window,
@@ -455,7 +457,7 @@ mod tests {
             menu::IDM_VIEW_TREE as u32,
         );
         assert!(res.is_some());
-        assert_ne!(setup.state.show_tree_view, initial_tree_view);
+        assert_ne!(setup.state.layout_state.show_tree_view, initial_tree_view);
 
         // Toggle back
         let res = CommandHandler::handle_view_settings(
@@ -464,7 +466,7 @@ mod tests {
             menu::IDM_VIEW_TREE as u32,
         );
         assert!(res.is_some());
-        assert_eq!(setup.state.show_tree_view, initial_tree_view);
+        assert_eq!(setup.state.layout_state.show_tree_view, initial_tree_view);
     }
 
     #[test]

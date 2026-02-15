@@ -8,9 +8,9 @@ use windows::core::PCWSTR;
 
 impl WindowState {
     pub fn handle_show_file_properties(&mut self, active_idx: usize, window: HWND) {
-        let path = if let Some(lv) = &self.panes[active_idx].active_tab().list_view {
+        let path = if let Some(lv) = &self.pane_manager.panes[active_idx].active_tab().list_view {
             if let Some(index) = lv.get_focused_item_index() {
-                self.panes[active_idx]
+                self.pane_manager.panes[active_idx]
                     .active_tab()
                     .current_items
                     .get(index as usize)
@@ -48,19 +48,20 @@ impl WindowState {
     }
 
     pub fn handle_show_properties(&mut self, active_idx: usize, window: HWND) {
-        let item_data = if let Some(lv) = &self.panes[active_idx].active_tab().list_view {
-            if let Some(index) = lv.get_focused_item_index() {
-                self.panes[active_idx]
-                    .active_tab()
-                    .current_items
-                    .get(index as usize)
-                    .map(|item| (item.path.clone(), item.name.clone(), item.attributes))
+        let item_data =
+            if let Some(lv) = &self.pane_manager.panes[active_idx].active_tab().list_view {
+                if let Some(index) = lv.get_focused_item_index() {
+                    self.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .current_items
+                        .get(index as usize)
+                        .map(|item| (item.path.clone(), item.name.clone(), item.attributes))
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
+            };
 
         if let Some((path, name, attributes)) = item_data {
             self.handle_show_path_attributes(path, name, attributes, window);
@@ -76,7 +77,11 @@ impl WindowState {
     ) {
         let dialog = crate::presentation::dialogs::property_dialog::PropertyDialog::new(window);
         if let Some(new_attributes) = dialog
-            .show(&name, attributes, self.ui_font.unwrap_or_default())
+            .show(
+                &name,
+                attributes,
+                self.theme_state.ui_font.unwrap_or_default(),
+            )
             .unwrap_or_else(|e| {
                 log::error!("PropertyDialog::show failed: {}", e);
                 None
@@ -96,7 +101,7 @@ impl WindowState {
 
     pub fn handle_update_timestamp(&mut self, active_idx: usize, window: HWND) {
         let (targets, default_time) = {
-            let pane = &self.panes[active_idx];
+            let pane = &self.pane_manager.panes[active_idx];
             let mut targets = Vec::new();
             let mut default_time = SystemTime::now();
 
@@ -156,7 +161,11 @@ impl WindowState {
         let dialog = crate::presentation::dialogs::timestamp_dialog::TimestampDialog::new(window);
         let title = crate::fl!("dialog-timestamp-title");
         if let Some(system_time) = dialog
-            .show(&title, default_time, self.ui_font.unwrap_or_default())
+            .show(
+                &title,
+                default_time,
+                self.theme_state.ui_font.unwrap_or_default(),
+            )
             .unwrap_or_else(|e| {
                 log::error!("TimestampDialog::show failed: {}", e);
                 None

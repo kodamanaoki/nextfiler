@@ -1,7 +1,6 @@
 use crate::presentation::components::menu;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::UI::Controls::NMHDR;
 
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MENU_ITEM_FLAGS, MF_GRAYED,
@@ -26,7 +25,7 @@ impl MainWindowActions {
 
             // リストビューのペインを特定
             let mut active_pane_idx = None;
-            for (i, pane) in state.panes.iter().enumerate() {
+            for (i, pane) in state.pane_manager.panes.iter().enumerate() {
                 if let Some(lv) = &pane.active_tab().list_view
                     && lv.get_handle() == hwnd_target
                 {
@@ -36,7 +35,7 @@ impl MainWindowActions {
             }
 
             if let Some(idx) = active_pane_idx {
-                state.active_pane_index = idx;
+                state.pane_manager.active_pane_index = idx;
                 state.update_ui_state();
 
                 let mut point = POINT::default();
@@ -44,7 +43,7 @@ impl MainWindowActions {
 
                 // 選択状態を確認
                 let mut has_selection = false;
-                if let Some(lv) = &state.panes[idx].active_tab().list_view
+                if let Some(lv) = &state.pane_manager.panes[idx].active_tab().list_view
                     && let Some(index) = lv.get_focused_item_index()
                     && index >= 0
                 {
@@ -161,26 +160,18 @@ impl MainWindowActions {
         window: HWND,
         lparam: LPARAM,
     ) -> LRESULT {
-        let nmhdr = lparam.0 as *const NMHDR;
-        if !nmhdr.is_null() {
-            let code = unsafe { (*nmhdr).code };
+        if lparam.0 != 0 {
+            let nmhdr = unsafe { &*(lparam.0 as *const windows::Win32::UI::Controls::NMHDR) };
+            let code = nmhdr.code;
 
-            unsafe {
-                if let Some(result) =
-                    super::listview_notify_handler::handle(state, window, lparam, nmhdr, code)
-                {
-                    return result;
-                }
-                if let Some(result) =
+            // Check TreeView
+            if let Some(tv) = &state.tree_view_state.view
+                && nmhdr.hwndFrom == tv.get_handle()
+                && let Some(result) = unsafe {
                     super::treeview_notify_handler::handle(state, window, lparam, nmhdr, code)
-                {
-                    return result;
                 }
-                if let Some(result) =
-                    super::tab_notify_handler::handle(state, window, lparam, nmhdr, code)
-                {
-                    return result;
-                }
+            {
+                return result;
             }
         }
         LRESULT(0)
@@ -203,7 +194,7 @@ impl MainWindowActions {
 
         // lparam is relative to the window that received the message (MainWindow)
         // We need to check if it's over a TabControl
-        for (idx, pane) in state.panes.iter_mut().enumerate() {
+        for (idx, pane) in state.pane_manager.panes.iter_mut().enumerate() {
             if let Some(tc) = &pane.tab_control {
                 let tc_hwnd = tc.get_handle();
                 let mut tc_rect = windows::Win32::Foundation::RECT::default();

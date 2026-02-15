@@ -8,23 +8,23 @@ use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFONT};
 impl WindowState {
     /// 全コントロールに現在のテーマとフォントを適用する
     pub fn apply_theme_all(&mut self, _window: HWND) {
-        self.h_font = self.theme.create_font().ok();
+        self.theme_state.h_font = self.theme_state.theme.create_font().ok();
 
         // UIフォントの更新 (システムメニューフォント)
-        if let Some(old_ui_font) = self.ui_font {
+        if let Some(old_ui_font) = self.theme_state.ui_font {
             unsafe {
                 let _ = DeleteObject(old_ui_font.into());
             }
         }
-        self.ui_font = self.theme.create_system_menu_font().ok();
+        self.theme_state.ui_font = self.theme_state.theme.create_system_menu_font().ok();
 
-        let h_font = self.h_font.unwrap_or_default();
-        let ui_font = self.ui_font.unwrap_or_default();
+        let h_font = self.theme_state.h_font.unwrap_or_default();
+        let ui_font = self.theme_state.ui_font.unwrap_or_default();
 
         // Panes (ListViews and TabControls)
-        for pane in &self.panes {
+        for pane in &self.pane_manager.panes {
             if let Some(lv) = &pane.active_tab().list_view {
-                lv.apply_theme(&self.theme, h_font);
+                lv.apply_theme(&self.theme_state.theme, h_font);
             }
             if let Some(tc) = &pane.tab_control {
                 tc.apply_font(ui_font);
@@ -32,14 +32,14 @@ impl WindowState {
         }
 
         // TreeView
-        if let Some(tv) = &self.tree_view {
-            tv.apply_theme(&self.theme, h_font);
+        if let Some(tv) = &self.tree_view_state.view {
+            tv.apply_theme(&self.theme_state.theme, h_font);
         }
 
         // StatusBar
-        if let Some(sb) = &self.status_bar {
+        if let Some(sb) = &self.ui_components.status_bar {
             let hwnd = sb.get_handle();
-            self.theme.apply_dark_mode_to_window(hwnd);
+            self.theme_state.theme.apply_dark_mode_to_window(hwnd);
             unsafe {
                 let _ = SendMessageW(
                     hwnd,
@@ -51,12 +51,12 @@ impl WindowState {
         }
 
         // Address Bar
-        if let Some(ab) = &self.address_bar {
+        if let Some(ab) = &self.ui_components.address_bar {
             ab.set_font(ui_font);
         }
 
         // Toolbar (includes DriveBar)
-        if let Some(tb) = &self.toolbar {
+        if let Some(tb) = &self.ui_components.toolbar {
             tb.set_font(ui_font);
         }
     }
@@ -65,14 +65,14 @@ impl WindowState {
     pub fn save_focus(&mut self) {
         unsafe {
             let focus_hwnd = GetFocus();
-            if let Some(tv) = &self.tree_view
+            if let Some(tv) = &self.tree_view_state.view
                 && focus_hwnd == tv.get_handle()
             {
-                self.last_focused_pane = FocusedPane::TreeView;
+                self.layout_state.last_focused_pane = FocusedPane::TreeView;
                 return;
             }
             // デフォルトはListViewとする
-            self.last_focused_pane = FocusedPane::ListView;
+            self.layout_state.last_focused_pane = FocusedPane::ListView;
         }
     }
 
@@ -82,7 +82,7 @@ impl WindowState {
             let focus_hwnd = GetFocus();
 
             // TreeViewにフォーカスがある、またはTreeView自体がフォーカスされていた場合は維持
-            if let Some(tv) = &self.tree_view
+            if let Some(tv) = &self.tree_view_state.view
                 && focus_hwnd == tv.get_handle()
             {
                 let _ = SetFocus(Some(tv.get_handle()));
@@ -96,9 +96,9 @@ impl WindowState {
 
     /// 保存されたフォーカス状態に基づいてフォーカスを戻す
     pub fn restore_active_pane_focus(&self) {
-        match self.last_focused_pane {
+        match self.layout_state.last_focused_pane {
             FocusedPane::TreeView => {
-                if let Some(tv) = &self.tree_view {
+                if let Some(tv) = &self.tree_view_state.view {
                     unsafe {
                         let _ = SetFocus(Some(tv.get_handle()));
                     }
@@ -114,7 +114,10 @@ impl WindowState {
     }
 
     pub fn restore_listview_focus(&self) {
-        if let Some(lv) = &self.panes[self.active_pane_index].active_tab().list_view {
+        if let Some(lv) = &self.pane_manager.panes[self.pane_manager.active_pane_index]
+            .active_tab()
+            .list_view
+        {
             unsafe {
                 let _ = SetFocus(Some(lv.get_handle()));
             }
@@ -124,9 +127,12 @@ impl WindowState {
     pub fn save_config(&self, window_handle: Option<HWND>) {
         if let Some(repo) = &self.config_repository {
             let mut config = repo.load();
-            config.window.is_dual_pane = self.panes.len() > 1;
-            config.window.show_tree_view = self.show_tree_view;
-            config.window.splitter_pos = Some(self.splitter_pos);
+
+            let _x = config.window.x;
+            let _y = config.window.y;
+            let _width = config.window.width;
+            let _height = config.window.height;
+            let _is_maximized = config.window.is_maximized;
 
             if let Some(hwnd) = window_handle {
                 use windows::Win32::UI::WindowsAndMessaging::{
@@ -147,15 +153,29 @@ impl WindowState {
                 }
             }
 
+            config.window.is_dual_pane = self.pane_manager.panes.len() > 1;
+            config.window.show_tree_view = self.layout_state.show_tree_view;
+            config.window.splitter_pos = Some(self.layout_state.pane_splitter_pos);
+
             // Save pane paths
-            if !self.panes.is_empty() {
-                config.window.left_pane_path =
-                    Some(self.panes[0].get_current_path().to_string_lossy());
+            if !self.pane_manager.panes.is_empty() {
+                config.window.left_pane_path = Some(
+                    self.pane_manager.panes[0]
+                        .active_tab()
+                        .navigator
+                        .get_current_path()
+                        .to_string_lossy(),
+                );
             }
 
-            if self.panes.len() > 1 {
-                config.window.right_pane_path =
-                    Some(self.panes[1].get_current_path().to_string_lossy());
+            if self.pane_manager.panes.len() > 1 {
+                config.window.right_pane_path = Some(
+                    self.pane_manager.panes[1]
+                        .active_tab()
+                        .navigator
+                        .get_current_path()
+                        .to_string_lossy(),
+                );
             } else {
                 config.window.right_pane_path = None;
             }

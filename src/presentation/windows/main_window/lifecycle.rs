@@ -82,7 +82,7 @@ unsafe fn handle_wm_destroy(window: HWND, state_ptr: *mut WindowState) {
                     placement.rcNormalPosition.bottom - placement.rcNormalPosition.top;
                 config.window.is_maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32;
             }
-            config.window.splitter_pos = Some(state.splitter_pos);
+            config.window.splitter_pos = Some(state.layout_state.pane_splitter_pos);
             state.save_config(Some(window));
         }
 

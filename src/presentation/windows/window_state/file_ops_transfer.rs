@@ -8,7 +8,7 @@ impl WindowState {
     }
 
     pub fn handle_batch_copy_move(&mut self, active_idx: usize, is_move: bool, window: HWND) {
-        let paths = self.panes[active_idx].get_selected_paths();
+        let paths = self.pane_manager.panes[active_idx].get_selected_paths();
         self.handle_batch_copy_move_generic(paths, is_move, window);
     }
 
@@ -19,12 +19,14 @@ impl WindowState {
         window: HWND,
     ) {
         if !paths.is_empty() {
-            let active_idx = self.active_pane_index;
-            let pane_count = self.panes.len();
+            let active_idx = self.pane_manager.active_pane_index;
+            let pane_count = self.pane_manager.panes.len();
             if pane_count > 1 {
                 // Dual Pane: Direct Copy/Move
                 let dest_idx = (active_idx + 1) % pane_count;
-                let dest_path_buf = self.panes[dest_idx].get_current_path().to_path_buf();
+                let dest_path_buf = self.pane_manager.panes[dest_idx]
+                    .get_current_path()
+                    .to_path_buf();
 
                 self.handle_copy_move_paths(paths, dest_path_buf, is_move);
             } else {
@@ -34,7 +36,7 @@ impl WindowState {
                 } else {
                     crate::fl!("op-move-title")
                 };
-                let current_path_str = self.panes[active_idx]
+                let current_path_str = self.pane_manager.panes[active_idx]
                     .get_current_path()
                     .to_string_lossy()
                     .to_string();
@@ -49,7 +51,7 @@ impl WindowState {
                         &title,
                         &current_path_str,
                         self.history_manager.get_history(),
-                        self.ui_font.unwrap_or_default(),
+                        self.theme_state.ui_font.unwrap_or_default(),
                     )
                     .unwrap_or_else(|e| {
                         log::error!("FileOperationDialog::show failed: {}", e);
@@ -58,7 +60,7 @@ impl WindowState {
                 {
                     // Add to history
                     self.history_manager.add_history(dest_str.clone());
-                    if let Some(ab) = &self.address_bar {
+                    if let Some(ab) = &self.ui_components.address_bar {
                         ab.add_history(&dest_str);
                     }
 
@@ -103,7 +105,7 @@ impl WindowState {
     }
 
     pub fn handle_compress(&mut self, active_idx: usize, window: HWND) {
-        let paths = self.panes[active_idx].get_selected_paths();
+        let paths = self.pane_manager.panes[active_idx].get_selected_paths();
         if paths.is_empty() {
             return;
         }
@@ -123,7 +125,7 @@ impl WindowState {
             }
         };
 
-        let current_path = self.panes[active_idx].get_current_path();
+        let current_path = self.pane_manager.panes[active_idx].get_current_path();
         let default_dest = current_path.join(&default_name);
 
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
@@ -137,7 +139,7 @@ impl WindowState {
                 &title,
                 &default_dest.to_string_lossy(),
                 self.history_manager.get_history(),
-                self.ui_font.unwrap_or_default(),
+                self.theme_state.ui_font.unwrap_or_default(),
             )
             .unwrap_or_else(|e| {
                 log::error!("FileOperationDialog::show failed: {}", e);
@@ -157,9 +159,9 @@ impl WindowState {
     }
 
     pub fn handle_extract(&mut self, active_idx: usize, window: HWND) {
-        let paths = self.panes[active_idx].get_selected_paths();
+        let paths = self.pane_manager.panes[active_idx].get_selected_paths();
         if let Some(src_path) = paths.first() {
-            let current_path = self.panes[active_idx].get_current_path();
+            let current_path = self.pane_manager.panes[active_idx].get_current_path();
 
             // Suggest extracting to a folder with the same name as the zip
             let stem = src_path.file_stem().unwrap_or_default().to_string_lossy();
@@ -177,7 +179,7 @@ impl WindowState {
                     &title,
                     &default_dest.to_string_lossy(),
                     self.history_manager.get_history(),
-                    self.ui_font.unwrap_or_default(),
+                    self.theme_state.ui_font.unwrap_or_default(),
                 )
                 .unwrap_or_else(|e| {
                     log::error!("FileOperationDialog::show failed: {}", e);

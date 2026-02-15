@@ -26,10 +26,14 @@ impl WindowState {
         let _ = self.refresh_all_panes();
 
         // リフレッシュ中の自動ナビゲーションを抑止
-        self.ignore_tree_selection_change = true;
+        self.tree_view_state.ignore_selection_change = true;
 
         // ツリービューの内容を更新（アクティブなパスとその親）
-        if let Some(pane) = self.panes.get(self.active_pane_index) {
+        if let Some(pane) = self
+            .pane_manager
+            .panes
+            .get(self.pane_manager.active_pane_index)
+        {
             let path = pane.get_current_path().to_path_buf();
             self.refresh_tree_path(&path);
             if let Some(parent) = path.parent() {
@@ -37,23 +41,27 @@ impl WindowState {
             }
         }
 
-        self.ignore_tree_selection_change = false;
+        self.tree_view_state.ignore_selection_change = false;
 
         // 同期ロジック
         // リネーム後のツリー選択パスがあるか確認
-        if let Some(pending_path) = self.pending_tree_selection_path.take() {
+        if let Some(pending_path) = self.tree_view_state.pending_selection_path.take() {
             // ノードが存在することを保証するため、まず親を展開
             if let Some(parent) = pending_path.parent() {
                 self.refresh_tree_path(parent);
             }
 
             if let Some(h_item) = self.find_tree_item_by_path(&pending_path)
-                && let Some(tv) = &self.tree_view
+                && let Some(tv) = &self.tree_view_state.view
             {
                 tv.select_item(h_item);
             }
         } else {
-            let current_pane_path = if let Some(pane) = self.panes.get(self.active_pane_index) {
+            let current_pane_path = if let Some(pane) = self
+                .pane_manager
+                .panes
+                .get(self.pane_manager.active_pane_index)
+            {
                 pane.get_current_path().to_path_buf()
             } else {
                 PathBuf::new()
@@ -65,7 +73,10 @@ impl WindowState {
             } else {
                 // パスが消えた場合（削除など）、ツリーの選択に合わせてペインを同期
                 if let Some(tree_path) = self.get_tree_selected_path()
-                    && let Some(pane) = self.panes.get_mut(self.active_pane_index)
+                    && let Some(pane) = self
+                        .pane_manager
+                        .panes
+                        .get_mut(self.pane_manager.active_pane_index)
                 {
                     use crate::domain::virtual_path::VirtualPath;
                     if pane
