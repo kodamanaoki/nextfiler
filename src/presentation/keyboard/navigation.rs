@@ -7,7 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, SetFocus, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetParent, IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
+    GetParent, IDYES, IsChild, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
 };
 use windows::core::w;
 
@@ -18,12 +18,13 @@ impl KeyboardHandler {
 
             if let Some(ab) = &state.address_bar {
                 let ab_hwnd = ab.get_handle();
-                let (focus_hwnd, focus_parent) = unsafe {
+                let (focus_hwnd, _focus_parent) = unsafe {
                     let f = GetFocus();
                     (f, GetParent(f).unwrap_or_default())
                 };
+                let is_ab_child = unsafe { IsChild(ab_hwnd, focus_hwnd).as_bool() };
 
-                if ab_hwnd == focus_hwnd || focus_parent == ab_hwnd {
+                if ab_hwnd == focus_hwnd || is_ab_child {
                     path_to_navigate = Some(ab.get_path());
                 }
             }

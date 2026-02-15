@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWLP_USERDATA, GetDlgItem, GetParent, GetWindowLongPtrW, MSG, SendMessageW, WM_KEYDOWN,
+    GWLP_USERDATA, GetDlgItem, GetParent, GetWindowLongPtrW, IsChild, MSG, SendMessageW, WM_KEYDOWN,
 };
 
 /// メッセージループ内でキーイベントをフィルタリングする構造体
@@ -47,13 +47,10 @@ impl KeyEventFilter {
             // フォーカス状態を確認
             let focus_hwnd = GetFocus();
 
-            // メインウィンドウまたはその直接の子（リストビュー等）以外にフォーカスがある場合は
+            // メインウィンドウまたはその子ウィンドウ以外にフォーカスがある場合は
             // 他のダイアログやコントロールへの入力とみなし、フィルタリングをスキップする
-            if focus_hwnd != self.main_hwnd {
-                let focus_parent = GetParent(focus_hwnd).unwrap_or_default();
-                if focus_parent != self.main_hwnd {
-                    return false;
-                }
+            if focus_hwnd != self.main_hwnd && !IsChild(self.main_hwnd, focus_hwnd).as_bool() {
+                return false;
             }
 
             // WindowState から状態とリストビューハンドルを取得
@@ -184,14 +181,17 @@ impl KeyEventFilter {
             }
 
             // アドレスバーで Enter キーの処理
-            if vkey == VK_RETURN.0 && is_ab_focus {
-                SendMessageW(
-                    self.main_hwnd,
-                    WM_APP_KEY_EVENT,
-                    Some(message.wParam),
-                    Some(message.lParam),
-                );
-                return true;
+            if vkey == VK_RETURN.0 {
+                let is_ab_child = IsChild(address_bar_hwnd, focus_hwnd).as_bool();
+                if is_ab_focus || is_ab_child {
+                    SendMessageW(
+                        self.main_hwnd,
+                        WM_APP_KEY_EVENT,
+                        Some(message.wParam),
+                        Some(message.lParam),
+                    );
+                    return true;
+                }
             }
 
             false

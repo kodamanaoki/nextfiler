@@ -107,7 +107,6 @@ impl TabControl {
                 let notification_code = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if notification_code == BN_CLICKED {
                     let button_hwnd = HWND(lparam.0 as *mut _);
-                    log::debug!("[TabControl] Button clicked in subclass: {:?}", button_hwnd);
                     let parent = unsafe { GetParent(window).unwrap_or(HWND(std::ptr::null_mut())) };
 
                     if !parent.is_invalid() {
@@ -330,11 +329,6 @@ impl TabControl {
 
             match button_hwnd {
                 Ok(hwnd) => {
-                    log::debug!(
-                        "[TabControl] 閉じるボタン作成成功: tab_index={}, hwnd={:?}",
-                        tab_index,
-                        hwnd
-                    );
                     // ボタンリストに追加（インデックス位置に挿入）
                     if tab_index < self.close_buttons.len() {
                         self.close_buttons.insert(tab_index, hwnd);
