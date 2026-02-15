@@ -387,3 +387,159 @@ impl CommandHandler {
         None
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::config::AppConfig;
+    use crate::presentation::windows::window_state::WindowState;
+    use crate::test_mocks::{MockFactory, MockFileSystem};
+    use std::sync::Arc;
+
+    struct TestSetup {
+        state: WindowState,
+        fs: Arc<MockFileSystem>,
+    }
+
+    impl TestSetup {
+        fn new() -> Self {
+            let fs = Arc::new(MockFileSystem::new(vec![
+                "C:\\test_dir",
+                "C:\\test_file.txt",
+            ]));
+            let config = AppConfig::default();
+            let history_manager =
+                Arc::new(crate::application::history_manager::HistoryManager::new());
+            let factory = Box::new(MockFactory);
+            let providers = vec![];
+
+            let state = WindowState::new(&config, fs.clone(), history_manager, factory, providers);
+
+            Self { state, fs }
+        }
+    }
+
+    #[test]
+    fn test_handle_view_settings_theme() {
+        let mut setup = TestSetup::new();
+        let window = HWND(std::ptr::null_mut());
+
+        // Test Theme Switch to Light
+        let res = CommandHandler::handle_view_settings(
+            window,
+            &mut setup.state,
+            menu::IDM_SETTINGS_THEME_LIGHT as u32,
+        );
+        assert!(res.is_some());
+        assert_eq!(
+            setup.state.theme.mode,
+            crate::presentation::theme::ThemeMode::Light
+        );
+
+        // Test Theme Switch to Dark
+        let res = CommandHandler::handle_view_settings(
+            window,
+            &mut setup.state,
+            menu::IDM_SETTINGS_THEME_DARK as u32,
+        );
+        assert!(res.is_some());
+        assert_eq!(
+            setup.state.theme.mode,
+            crate::presentation::theme::ThemeMode::Dark
+        );
+    }
+
+    #[test]
+    fn test_handle_view_settings_tree_toggle() {
+        let mut setup = TestSetup::new();
+        let window = HWND(std::ptr::null_mut());
+
+        let initial_tree_view = setup.state.show_tree_view;
+
+        let res = CommandHandler::handle_view_settings(
+            window,
+            &mut setup.state,
+            menu::IDM_VIEW_TREE as u32,
+        );
+        assert!(res.is_some());
+        assert_ne!(setup.state.show_tree_view, initial_tree_view);
+
+        // Toggle back
+        let res = CommandHandler::handle_view_settings(
+            window,
+            &mut setup.state,
+            menu::IDM_VIEW_TREE as u32,
+        );
+        assert!(res.is_some());
+        assert_eq!(setup.state.show_tree_view, initial_tree_view);
+    }
+
+    #[test]
+    fn test_handle_navigation_exit() {
+        let mut setup = TestSetup::new();
+        let window = HWND(std::ptr::null_mut());
+        let res =
+            CommandHandler::handle_navigation(window, &mut setup.state, menu::IDM_FILE_EXIT as u32);
+        assert!(res.is_some());
+        assert_eq!(res.unwrap(), LRESULT(0));
+    }
+
+    #[test]
+    fn test_handle_view_settings_refresh() {
+        let mut setup = TestSetup::new();
+        let window = HWND(std::ptr::null_mut());
+
+        let res = CommandHandler::handle_view_settings(
+            window,
+            &mut setup.state,
+            menu::IDM_VIEW_REFRESH as u32,
+        );
+        assert!(res.is_some());
+        assert_eq!(res.unwrap(), LRESULT(0));
+    }
+
+    #[test]
+    fn test_handle_navigation_open_directory_basic() {
+        let mut setup = TestSetup::new();
+        let window = HWND(std::ptr::null_mut());
+
+        // HWND(null)の場合、ListViewのアイテム取得に失敗するため、
+        // 処理自体は中断、或者は何も起きずにLRESULT(0)を返すことを確認
+        let res =
+            CommandHandler::handle_navigation(window, &mut setup.state, menu::IDM_FILE_OPEN as u32);
+        assert!(res.is_some());
+        assert_eq!(res.unwrap(), LRESULT(0));
+    }
+
+    #[test]
+    fn test_handle_control_events_drive_bar() {
+        let mut setup = TestSetup::new();
+        let window = HWND(std::ptr::null_mut());
+
+        // ID_DRIVEBAR (3) with CBN_SELCHANGE
+        let res = CommandHandler::handle_control_events(
+            window,
+            &mut setup.state,
+            3,
+            windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE,
+        );
+        assert!(res.is_some());
+        assert_eq!(res.unwrap(), LRESULT(0));
+    }
+
+    #[test]
+    fn test_handle_control_events_address_bar() {
+        let mut setup = TestSetup::new();
+        let window = HWND(std::ptr::null_mut());
+
+        // ID_ADDRESSBAR (2) with CBN_SELCHANGE
+        let res = CommandHandler::handle_control_events(
+            window,
+            &mut setup.state,
+            2,
+            windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE,
+        );
+        assert!(res.is_some());
+        assert_eq!(res.unwrap(), LRESULT(0));
+    }
+}
