@@ -84,6 +84,11 @@ impl WindowState {
             )
             .unwrap_or_else(|e| {
                 log::error!("PropertyDialog::show failed: {}", e);
+                crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
+                    window,
+                    "属性変更エラー",
+                    &format!("ダイアログの表示に失敗しました: {}", e),
+                );
                 None
             })
             && new_attributes != attributes
@@ -168,6 +173,11 @@ impl WindowState {
             )
             .unwrap_or_else(|e| {
                 log::error!("TimestampDialog::show failed: {}", e);
+                crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
+                    window,
+                    &title,
+                    &format!("ダイアログの表示に失敗しました: {}", e),
+                );
                 None
             })
         {

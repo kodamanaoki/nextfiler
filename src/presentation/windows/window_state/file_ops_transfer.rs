@@ -55,6 +55,11 @@ impl WindowState {
                     )
                     .unwrap_or_else(|e| {
                         log::error!("FileOperationDialog::show failed: {}", e);
+                        crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
+                            window,
+                            &title,
+                            &format!("ダイアログの表示に失敗しました: {}", e),
+                        );
                         None
                     })
                 {
@@ -143,6 +148,11 @@ impl WindowState {
             )
             .unwrap_or_else(|e| {
                 log::error!("FileOperationDialog::show failed: {}", e);
+                crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
+                    window,
+                    &title,
+                    &format!("ダイアログの表示に失敗しました: {}", e),
+                );
                 None
             })
         {
@@ -183,6 +193,11 @@ impl WindowState {
                 )
                 .unwrap_or_else(|e| {
                     log::error!("FileOperationDialog::show failed: {}", e);
+                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
+                        window,
+                        &title,
+                        &format!("ダイアログの表示に失敗しました: {}", e),
+                    );
                     None
                 })
             {

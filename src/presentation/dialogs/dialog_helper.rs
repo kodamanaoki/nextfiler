@@ -251,4 +251,20 @@ impl DialogHelper {
             }
         }
     }
+    /// エラーメッセージボックスを表示する
+    pub fn show_error_message(parent: HWND, title: &str, message: &str) {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+
+        let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let msg_wide: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+
+        unsafe {
+            let _ = MessageBoxW(
+                Some(parent),
+                windows::core::PCWSTR(msg_wide.as_ptr()),
+                windows::core::PCWSTR(title_wide.as_ptr()),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
 }

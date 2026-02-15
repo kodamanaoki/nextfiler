@@ -19,7 +19,10 @@ impl WindowState {
         if error_ptr != 0 {
             let error_msg = unsafe { *Box::from_raw(error_ptr as *mut String) };
             let op_name = Self::get_op_name(op_type);
-            Self::show_error_message_box(window, &op_name, &error_msg);
+            let title = format!("{} - エラー", op_name);
+            crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
+                window, &title, &error_msg,
+            );
         }
 
         // 全ペインをリフレッシュしてツリーと同期
@@ -109,24 +112,6 @@ impl WindowState {
             file_op::COMPRESS_ITEMS => crate::fl!("op-compress-title"),
             file_op::EXTRACT_ITEMS => crate::fl!("op-extract-title"),
             _ => format!("操作({})", op_type),
-        }
-    }
-
-    /// エラーメッセージをメッセージボックスで表示
-    fn show_error_message_box(window: HWND, op_name: &str, error_msg: &str) {
-        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
-
-        let title = format!("{} - エラー", op_name);
-        let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let msg_wide: Vec<u16> = error_msg.encode_utf16().chain(std::iter::once(0)).collect();
-
-        unsafe {
-            let _ = MessageBoxW(
-                Some(window),
-                windows::core::PCWSTR(msg_wide.as_ptr()),
-                windows::core::PCWSTR(title_wide.as_ptr()),
-                MB_OK | MB_ICONERROR,
-            );
         }
     }
 }
