@@ -98,6 +98,7 @@ impl WindowState {
 
         if self.file_service.is_some() {
             self.processing_tasks_count += 1;
+            // Copy/MoveはShell APIを使用するため詳細進捗が取れない場合がある
             self.update_status_bar();
             if let Some(fs) = &self.file_service {
                 if !is_move {

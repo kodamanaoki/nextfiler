@@ -114,4 +114,27 @@ impl WindowState {
             _ => format!("操作({})", op_type),
         }
     }
+
+    /// ファイル操作進捗ハンドラ
+    pub fn handle_file_op_progress(&mut self, _window: HWND, info_ptr: isize) {
+        if info_ptr == 0 {
+            return;
+        }
+
+        let _info =
+            unsafe { Box::from_raw(info_ptr as *mut crate::domain::file_system::ProgressInfo) };
+
+        // Save progress information to state
+        // let msg = format!(
+        //     "進捗: {} / {} ({})",
+        //     info.processed_items, info.total_items, info.current_item_name
+        // );
+        // log::info!("[handle_file_op_progress] Recv msg: '{}'", msg);
+        // self.progress_message = Some(msg);
+
+        // info is dropped here
+
+        // Update status bar
+        // self.update_status_bar();
+    }
 }

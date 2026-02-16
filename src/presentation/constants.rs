@@ -48,6 +48,7 @@ pub mod msg {
     pub const WM_APP_OFFSET_SYNC_TREE: u32 = 2;
     pub const WM_APP_OFFSET_FILE_OP_COMPLETE: u32 = 3;
     pub const WM_APP_OFFSET_CLOSE_TAB: u32 = 4;
+    pub const WM_APP_OFFSET_FILE_OP_PROGRESS: u32 = 5;
 }
 
 pub mod file_op {

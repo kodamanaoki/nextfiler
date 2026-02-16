@@ -133,6 +133,8 @@ pub fn rename(
 pub fn delete_items(
     paths: &[PathBuf],
     owner: Option<isize>,
+    _progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))

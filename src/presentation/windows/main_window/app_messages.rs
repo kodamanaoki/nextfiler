@@ -36,6 +36,14 @@ pub unsafe fn handle(
             }
             return Some(LRESULT(0));
         }
+        crate::application::file_service::WM_APP_FILE_OP_PROGRESS => {
+            if !state_ptr.is_null() {
+                unsafe {
+                    (*state_ptr).handle_file_op_progress(hwnd, lparam.0);
+                }
+            }
+            return Some(LRESULT(0));
+        }
         _ => {}
     }
 

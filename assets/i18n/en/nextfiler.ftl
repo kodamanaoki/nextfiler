@@ -21,6 +21,7 @@ menu-help = Help(&H)
 menu-help-about = About(&A)
 
 status-processing = Processing... ({$count})
+status-preparing = Preparing...
 status-items = {$count} items
 file-type-dir = File folder
 file-type-file = {$ext} File

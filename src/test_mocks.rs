@@ -142,6 +142,8 @@ impl FileSystem for MockFileSystem {
         &self,
         paths: &[PathBuf],
         _: Option<isize>,
+        _progress: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.calls
             .lock()
@@ -159,6 +161,8 @@ impl FileSystem for MockFileSystem {
         driver_srcs: &[PathBuf],
         dest: &Path,
         _: Option<isize>,
+        _progress: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.calls
             .lock()
@@ -176,6 +180,8 @@ impl FileSystem for MockFileSystem {
         driver_srcs: &[PathBuf],
         dest: &Path,
         _: Option<isize>,
+        _progress: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.calls
             .lock()
@@ -226,6 +232,8 @@ impl FileSystem for MockFileSystem {
         srcs: &[PathBuf],
         dest: &Path,
         _: Option<isize>,
+        _progress: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.calls
             .lock()
@@ -243,6 +251,8 @@ impl FileSystem for MockFileSystem {
         src: &Path,
         dest: &Path,
         _: Option<isize>,
+        _progress: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.calls
             .lock()

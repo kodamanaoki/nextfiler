@@ -10,6 +10,8 @@ pub fn copy_items(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
+    _progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
@@ -62,6 +64,8 @@ pub fn move_items(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
+    _progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))

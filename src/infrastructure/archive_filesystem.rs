@@ -106,6 +106,10 @@ impl FileSystem for ArchiveFileSystem {
         &self,
         _paths: &[PathBuf],
         _owner: Option<isize>,
+        _progress_callback: Option<
+            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+        >,
+        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         Err("Read-only archive".into())
     }
@@ -115,6 +119,10 @@ impl FileSystem for ArchiveFileSystem {
         _srcs: &[PathBuf],
         _dest: &Path,
         _owner: Option<isize>,
+        _progress_callback: Option<
+            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+        >,
+        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         Err("Read-only archive (copy not implemented yet)".into())
     }
@@ -124,6 +132,10 @@ impl FileSystem for ArchiveFileSystem {
         _srcs: &[PathBuf],
         _dest: &Path,
         _owner: Option<isize>,
+        _progress_callback: Option<
+            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+        >,
+        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         Err("Read-only archive".into())
     }
@@ -150,6 +162,10 @@ impl FileSystem for ArchiveFileSystem {
         _srcs: &[PathBuf],
         _dest: &Path,
         _owner: Option<isize>,
+        _progress_callback: Option<
+            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+        >,
+        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         Err("Read-only archive".into())
     }
@@ -159,6 +175,10 @@ impl FileSystem for ArchiveFileSystem {
         _src: &Path,
         _dest: &Path,
         _owner: Option<isize>,
+        _progress_callback: Option<
+            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+        >,
+        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         Err("Read-only archive".into())
     }
@@ -273,7 +293,7 @@ mod tests {
         assert!(fs.create_dir(Path::new("foo"), None).is_err());
         assert!(fs.create_file(Path::new("foo"), "bar").is_err());
         assert!(fs.rename(Path::new("foo"), "bar", None).is_err());
-        assert!(fs.delete_items(&[], None).is_err());
+        assert!(fs.delete_items(&[], None, None, None).is_err());
     }
 
     #[test]

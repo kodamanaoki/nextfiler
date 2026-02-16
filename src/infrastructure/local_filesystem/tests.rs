@@ -135,8 +135,14 @@ fn test_copy_items() {
     std::fs::create_dir(&dest_dir).expect("Failed to create dest dir");
 
     let fs = LocalFileSystem::new();
-    fs.copy_items(std::slice::from_ref(&file_path), &dest_dir, None)
-        .expect("Failed to copy items");
+    fs.copy_items(
+        std::slice::from_ref(&file_path),
+        &dest_dir,
+        None,
+        None,
+        None,
+    )
+    .expect("Failed to copy items");
 
     assert!(file_path.exists()); // Original should still exist
     assert!(dest_dir.join("test_copy.txt").exists());
@@ -156,8 +162,14 @@ fn test_move_items() {
     std::fs::create_dir(&dest_dir).expect("Failed to create dest dir");
 
     let fs = LocalFileSystem::new();
-    fs.move_items(std::slice::from_ref(&file_path), &dest_dir, None)
-        .expect("Failed to move items");
+    fs.move_items(
+        std::slice::from_ref(&file_path),
+        &dest_dir,
+        None,
+        None,
+        None,
+    )
+    .expect("Failed to move items");
 
     assert!(!file_path.exists()); // Original should be gone
     assert!(dest_dir.join("test_move.txt").exists());
@@ -172,7 +184,7 @@ fn test_delete_items() {
     File::create(&file_path).expect("Failed to create file");
 
     let fs = LocalFileSystem::new();
-    fs.delete_items(std::slice::from_ref(&file_path), None)
+    fs.delete_items(std::slice::from_ref(&file_path), None, None, None)
         .expect("Failed to delete items");
 
     // Wait a bit for async operation? IFileOperation PerformOperations is synchronous usually.
@@ -269,7 +281,7 @@ fn test_compress_items() {
     let zip_path = temp_path.join("archive.zip");
     let fs = LocalFileSystem::new();
 
-    fs.compress_items(&[src1.clone(), src2.clone()], &zip_path, None)
+    fs.compress_items(&[src1.clone(), src2.clone()], &zip_path, None, None, None)
         .expect("Failed to compress items");
 
     assert!(zip_path.exists());
@@ -307,7 +319,7 @@ fn test_extract_items() {
     std::fs::create_dir(&extract_dir).unwrap();
 
     let fs = LocalFileSystem::new();
-    fs.extract_items(&zip_path, &extract_dir, None)
+    fs.extract_items(&zip_path, &extract_dir, None, None, None)
         .expect("Failed to extract items");
 
     let extracted_file = extract_dir.join("hello.txt");

@@ -21,6 +21,7 @@ menu-help = ヘルプ(&H)
 menu-help-about = バージョン情報(&A)
 
 status-processing = 処理中... ({$count})
+status-preparing = 準備中...
 status-items = {$count} 項目
 file-type-dir = ファイルフォルダー
 file-type-file = {$ext} ファイル

@@ -75,8 +75,12 @@ impl FileSystem for LocalFileSystem {
         &self,
         paths: &[PathBuf],
         owner: Option<isize>,
+        progress_callback: Option<
+            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+        >,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        delete_items_with_logging(paths, owner)
+        delete_items_with_logging(paths, owner, progress_callback, cancellation_token)
     }
 
     fn copy_items(
@@ -84,8 +88,12 @@ impl FileSystem for LocalFileSystem {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
+        progress_callback: Option<
+            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+        >,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        copy_items_with_logging(srcs, dest, owner)
+        copy_items_with_logging(srcs, dest, owner, progress_callback, cancellation_token)
     }
 
     fn move_items(
@@ -93,8 +101,12 @@ impl FileSystem for LocalFileSystem {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
+        progress_callback: Option<
+            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+        >,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        move_items_with_logging(srcs, dest, owner)
+        move_items_with_logging(srcs, dest, owner, progress_callback, cancellation_token)
     }
 
     fn duplicate_item(
@@ -119,8 +131,12 @@ impl FileSystem for LocalFileSystem {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
+        progress_callback: Option<
+            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+        >,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        archive::compress_items(srcs, dest, owner)
+        archive::compress_items(srcs, dest, owner, progress_callback, cancellation_token)
     }
 
     fn extract_items(
@@ -128,8 +144,12 @@ impl FileSystem for LocalFileSystem {
         src: &Path,
         dest: &Path,
         owner: Option<isize>,
+        progress_callback: Option<
+            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+        >,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        archive::extract_items(src, dest, owner)
+        archive::extract_items(src, dest, owner, progress_callback, cancellation_token)
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, Box<dyn std::error::Error>> {
@@ -163,9 +183,11 @@ fn rename_with_logging(
 fn delete_items_with_logging(
     paths: &[PathBuf],
     owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     log::info!("LocalFileSystem::delete_items: paths={:?}", paths);
-    match crud::delete_items(paths, owner) {
+    match crud::delete_items(paths, owner, progress_callback, cancellation_token) {
         Ok(_) => {
             log::info!("LocalFileSystem::delete_items: Success");
             Ok(())
@@ -181,13 +203,15 @@ fn copy_items_with_logging(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     log::info!(
         "LocalFileSystem::copy_items: srcs={:?}, dest={:?}",
         srcs,
         dest
     );
-    match transfer::copy_items(srcs, dest, owner) {
+    match transfer::copy_items(srcs, dest, owner, progress_callback, cancellation_token) {
         Ok(_) => {
             log::info!("LocalFileSystem::copy_items: Success");
             Ok(())
@@ -203,13 +227,15 @@ fn move_items_with_logging(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     log::info!(
         "LocalFileSystem::move_items: srcs={:?}, dest={:?}",
         srcs,
         dest
     );
-    match transfer::move_items(srcs, dest, owner) {
+    match transfer::move_items(srcs, dest, owner, progress_callback, cancellation_token) {
         Ok(_) => {
             log::info!("LocalFileSystem::move_items: Success");
             Ok(())

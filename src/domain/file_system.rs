@@ -18,6 +18,15 @@ impl FileType {
 }
 
 #[derive(Debug, Clone)]
+pub struct ProgressInfo {
+    pub total_items: usize,
+    pub processed_items: usize,
+    pub total_bytes: u64,
+    pub processed_bytes: u64,
+    pub current_item_name: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct FileItem {
     pub name: String,
     pub path: PathBuf,
@@ -106,6 +115,8 @@ pub trait FileSystem: Send + Sync {
         &self,
         paths: &[PathBuf],
         owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>>;
 
     /// batch copy
@@ -114,6 +125,8 @@ pub trait FileSystem: Send + Sync {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>>;
 
     /// batch move
@@ -122,6 +135,8 @@ pub trait FileSystem: Send + Sync {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>>;
 
     /// duplicate item
@@ -147,6 +162,8 @@ pub trait FileSystem: Send + Sync {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>>;
 
     /// Extract an archive to a destination
@@ -155,6 +172,8 @@ pub trait FileSystem: Send + Sync {
         src: &Path,
         dest: &Path,
         owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), Box<dyn std::error::Error>>;
 
     /// Get a single file item by path
