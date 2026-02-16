@@ -4,15 +4,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, SetFocus, VK_DOWN, VK_RETURN, VK_UP,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, CREATESTRUCTW, CallWindowProcW, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, GWLP_USERDATA, GWLP_WNDPROC, GetParent, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, SendMessageW, SetWindowLongPtrW, SetWindowTextW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_KEYDOWN, WM_SETFONT, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    CREATESTRUCTW, CallWindowProcW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowLongPtrW,
+    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
+    WM_KEYDOWN, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP,
+    WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -71,8 +69,8 @@ impl FileOperationDialog {
                 parent: self.parent,
                 class_name,
                 title,
-                width: 500,
-                height: 120,
+                width: 580,
+                height: 115,
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
                 wnd_proc: Self::wnd_proc,
@@ -223,7 +221,7 @@ impl FileOperationDialog {
             SetWindowLongPtrW(window, GWLP_USERDATA, state_ptr as isize);
         }
 
-        let (edit_handle, initial_input) = unsafe {
+        let (edit_handle, initial_input): (HWND, String) = unsafe {
             let mut state = (*state_ptr).borrow_mut();
             state.window = window;
 
@@ -284,7 +282,6 @@ impl FileOperationDialog {
                 w!(""),
                 WS_CHILD
                     | WS_VISIBLE
-                    | WS_BORDER
                     | WINDOW_STYLE(windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32),
                 30,
                 20,
@@ -307,47 +304,8 @@ impl FileOperationDialog {
             );
         }
 
-        // OK Button
-        unsafe {
-            use crate::presentation::constants::id;
-            let _ = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(windows::core::HSTRING::from(&crate::fl!("dialog-property-ok")).as_ptr()),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                380,
-                65,
-                80,
-                30,
-                Some(window),
-                #[allow(clippy::manual_dangling_ptr)]
-                Some(HMENU(id::ID_OK as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            );
-        }
-
-        // Cancel Button
-        unsafe {
-            use crate::presentation::constants::id;
-            let _ = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(
-                    windows::core::HSTRING::from(&crate::fl!("dialog-property-cancel")).as_ptr(),
-                ),
-                WS_CHILD | WS_VISIBLE,
-                470,
-                65,
-                80,
-                30,
-                Some(window),
-                #[allow(clippy::manual_dangling_ptr)]
-                Some(HMENU(id::ID_CANCEL as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            );
-        }
+        // OK Button (Created in on_create via DialogHelper)
+        // Cancel Button (Created in on_create via DialogHelper)
 
         use crate::presentation::constants::id;
         DialogHelper::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
@@ -373,37 +331,20 @@ impl FileOperationDialog {
                 let result = String::from_utf16_lossy(&buffer[..len as usize]);
 
                 (*state_ptr).borrow_mut().result_path = Some(result);
-                Self::restore_parent_and_close(window);
+                DialogHelper::restore_parent_and_close(window);
             }
         } else if id == id::ID_CANCEL {
             // Cancel
             unsafe {
                 (*state_ptr).borrow_mut().result_path = None;
             }
-            unsafe {
-                Self::restore_parent_and_close(window);
-            }
+            DialogHelper::restore_parent_and_close(window);
         }
         LRESULT(0)
     }
 
     unsafe fn on_close(window: HWND) -> LRESULT {
-        unsafe {
-            Self::restore_parent_and_close(window);
-        }
+        DialogHelper::restore_parent_and_close(window);
         LRESULT(0)
-    }
-
-    unsafe fn restore_parent_and_close(window: HWND) {
-        let parent = unsafe { GetParent(window) };
-        if let Ok(p) = parent {
-            unsafe {
-                let _ = EnableWindow(p, true);
-                // let _ = SetFocus(Some(p));
-            }
-        }
-        unsafe {
-            let _ = DestroyWindow(window);
-        }
     }
 }

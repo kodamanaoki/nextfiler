@@ -59,8 +59,8 @@ impl TimestampDialog {
                 parent: self.parent,
                 class_name,
                 title: &title_str,
-                width: 320,
-                height: 150,
+                width: 294,
+                height: 110,
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
                 wnd_proc: Self::wnd_proc,
@@ -113,7 +113,7 @@ impl TimestampDialog {
                     WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x1), // DTS_SHORTDATEFORMAT = 0x1
                     20,                                        // Changed from 30
                     20,
-                    264, // Changed from 244
+                    254, // Changed from 264 to align with buttons
                     25,
                     Some(window),
                     Some(HMENU(101 as *mut _)), // Changed from None
