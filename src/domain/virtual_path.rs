@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 /// 仮想パスを表す列挙型
 /// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う
@@ -166,6 +166,37 @@ impl VirtualPath {
     pub fn to_string_lossy(&self) -> String {
         self.display_path()
     }
+
+    /// パスを正規化して新しいインスタンスを返す
+    /// - `.` (カレントディレクトリ) の削除
+    /// - `..` (親ディレクトリ) の解決
+    pub fn normalize(&self) -> Self {
+        match self {
+            Self::Physical(p) => Self::Physical(normalize_path_buf(p)),
+            Self::Archive {
+                archive_path,
+                internal_path,
+            } => Self::Archive {
+                archive_path: normalize_path_buf(archive_path),
+                internal_path: normalize_path_buf(internal_path),
+            },
+        }
+    }
+}
+
+/// PathBuf を正規化するヘルパー関数
+pub fn normalize_path_buf(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component),
+        }
+    }
+    normalized
 }
 
 #[cfg(test)]
@@ -373,19 +404,66 @@ mod tests {
             archive_path: PathBuf::from("C:\\data.zip"),
             internal_path: PathBuf::from("a\\b\\..\\c"),
         };
-        // NavigatorやFileSystemクラスで正規化されるべきだが、VirtualPath自体は保持する
-        assert_eq!(a.display_path(), "C:\\data.zip\\a\\b\\..\\c");
+        // Normalize 実行
+        let normalized = a.normalize();
+        assert_eq!(normalized.display_path(), "C:\\data.zip\\a\\c");
 
         // joinの挙動確認
-        let joined = a.parent().unwrap().join("d");
+        let joined = a.parent().unwrap().join("d").normalize();
+
         // internal_path: "a\\b" の親は "a"、それに "d" を結合 -> "a\\d"
         // 実際には PathBuf の parent() は Lexical ではないため "a\\b\\.." の親は "a\\b" になる（注意が必要）
         assert_eq!(
             joined,
             VirtualPath::Archive {
                 archive_path: PathBuf::from("C:\\data.zip"),
-                internal_path: PathBuf::from("a\\b\\..\\d"),
+                internal_path: PathBuf::from("a\\d"),
             }
         );
+    }
+
+    #[test]
+    fn test_normalization_physical() {
+        // ".." や "." を含む物理パスの正規化テスト
+        let p = VirtualPath::Physical(PathBuf::from("C:\\foo\\bar\\..\\baz"));
+        let normalized = p.normalize();
+        assert_eq!(normalized.display_path(), "C:\\foo\\baz");
+
+        let p2 = VirtualPath::Physical(PathBuf::from("C:\\foo\\.\\bar"));
+        let normalized2 = p2.normalize();
+        assert_eq!(normalized2.display_path(), "C:\\foo\\bar");
+    }
+
+    #[test]
+    fn test_normalization_archive() {
+        // アーカイブ内パスの正規化
+        let a = VirtualPath::Archive {
+            archive_path: PathBuf::from("C:\\data.zip"),
+            internal_path: PathBuf::from("foo/bar/../baz"),
+        };
+
+        // 正規化を実行
+        let normalized = a.normalize();
+
+        // Windows環境では \ に統一されることを期待
+        let display = normalized.display_path();
+        assert_eq!(display, "C:\\data.zip\\foo\\baz");
+    }
+
+    #[test]
+    fn test_mixed_separators() {
+        // セパレータの混在
+        let p = VirtualPath::Physical(PathBuf::from("C:\\foo/bar\\baz"));
+        let normalized = p.normalize();
+        // 正規化によりセパレータが統一されることを期待
+        assert_eq!(normalized.display_path(), "C:\\foo\\bar\\baz");
+    }
+
+    #[test]
+    fn test_extended_unc_path() {
+        // \\?\ プレフィックス
+        let path_str = "\\\\?\\C:\\Very\\Long\\Path\\...";
+        let p = VirtualPath::Physical(PathBuf::from(path_str));
+        assert_eq!(p.display_path(), path_str);
     }
 }

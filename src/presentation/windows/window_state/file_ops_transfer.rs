@@ -69,7 +69,13 @@ impl WindowState {
                         ab.add_history(&dest_str);
                     }
 
-                    let dest_path = PathBuf::from(dest_str);
+                    let raw_path = PathBuf::from(dest_str);
+                    let dest_path = if raw_path.is_relative() {
+                        let current = self.pane_manager.panes[active_idx].get_current_path();
+                        crate::domain::virtual_path::normalize_path_buf(&current.to_path_buf().join(raw_path))
+                    } else {
+                        crate::domain::virtual_path::normalize_path_buf(&raw_path)
+                    };
                     self.handle_copy_move_paths(paths, dest_path, is_move);
                 }
             }
@@ -98,7 +104,7 @@ impl WindowState {
 
         if self.file_service.is_some() {
             self.processing_tasks_count += 1;
-            // Copy/MoveはShell APIを使用するため詳細進捗が取れない場合がある
+            // Copy/MoveのShellAPIは詳細進捗が取れない場合がある
             self.update_status_bar();
             if let Some(fs) = &self.file_service {
                 if !is_move {
@@ -157,7 +163,16 @@ impl WindowState {
                 None
             })
         {
-            let dest_path = PathBuf::from(dest_str);
+            let raw_path = PathBuf::from(dest_str);
+            let dest_path = if raw_path.is_relative() {
+                let current = self.pane_manager.panes[active_idx].get_current_path();
+                crate::domain::virtual_path::normalize_path_buf(
+                    &current.to_path_buf().join(raw_path),
+                )
+            } else {
+                crate::domain::virtual_path::normalize_path_buf(&raw_path)
+            };
+
             if self.file_service.is_some() {
                 self.processing_tasks_count += 1;
                 self.update_status_bar();
@@ -202,7 +217,15 @@ impl WindowState {
                     None
                 })
             {
-                let dest_path = PathBuf::from(dest_str);
+                let raw_path = PathBuf::from(dest_str);
+                let dest_path = if raw_path.is_relative() {
+                    let current = self.pane_manager.panes[active_idx].get_current_path();
+                    crate::domain::virtual_path::normalize_path_buf(
+                        &current.to_path_buf().join(raw_path),
+                    )
+                } else {
+                    crate::domain::virtual_path::normalize_path_buf(&raw_path)
+                };
 
                 if self.file_service.is_some() {
                     self.processing_tasks_count += 1;

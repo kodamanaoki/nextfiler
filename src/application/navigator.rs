@@ -41,6 +41,7 @@ impl Navigator {
         &mut self,
         path: VirtualPath,
     ) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+        let path = path.normalize();
         match &path {
             VirtualPath::Physical(p) => {
                 if !self.local_fs.exists(p) {
@@ -442,6 +443,22 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("No provider found")
+        );
+    }
+    #[test]
+    fn test_navigator_normalization() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\test", "C:\\test\\subdir"]));
+        let mut nav = Navigator::new(fs, Box::new(MockFactory), vec![], PathBuf::from("C:\\test"));
+
+        // Use a path with ".."
+        let p = VirtualPath::Physical(PathBuf::from("C:\\test\\subdir\\.."));
+        let result = nav.set_path(p);
+        assert!(result.is_ok());
+
+        // The current path should be normalized to "C:\test"
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("C:\\test"))
         );
     }
 }

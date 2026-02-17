@@ -106,7 +106,16 @@ impl KeyboardHandler {
                 }
 
                 let path = PathBuf::from(target_path);
-                let virtual_path = crate::domain::virtual_path::VirtualPath::from_physical(path);
+                let virtual_path = if path.is_relative() {
+                    state.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .navigator
+                        .get_current_path()
+                        .join(&path.to_string_lossy())
+                } else {
+                    crate::domain::virtual_path::VirtualPath::from_physical(path)
+                };
+
                 if state.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator

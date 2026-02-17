@@ -173,7 +173,9 @@ impl WindowState {
             && new_name != current_name
             && self.file_service.is_some()
         {
-            let new_path = path.parent().unwrap_or(path.as_path()).join(&new_name);
+            let new_path = crate::domain::virtual_path::normalize_path_buf(
+                &path.parent().unwrap_or(path.as_path()).join(&new_name),
+            );
             self.tree_view_state.pending_selection_path = Some(new_path);
 
             self.processing_tasks_count += 1;
