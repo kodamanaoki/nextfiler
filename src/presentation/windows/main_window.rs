@@ -11,8 +11,8 @@ use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW,
-    RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_NOTIFY, WS_CLIPCHILDREN,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_NOTIFY, WM_TIMER,
+    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -151,6 +151,17 @@ impl MainWindow {
                             hwnd, msg, wparam, lparam,
                         )
                     }
+                }
+                WM_TIMER => {
+                    if !state_ptr.is_null() {
+                        let timer_id = wparam.0;
+                        if timer_id == crate::presentation::constants::timer::SEARCH_TIMER_ID {
+                            let state = &mut *state_ptr;
+                            state.end_search(hwnd);
+                            state.update_ui_state();
+                        }
+                    }
+                    LRESULT(0)
                 }
                 WM_COMMAND => {
                     use crate::presentation::command_handler::CommandHandler;

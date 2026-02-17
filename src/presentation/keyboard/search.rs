@@ -5,15 +5,18 @@ use windows::Win32::Foundation::LRESULT;
 impl KeyboardHandler {
     pub fn handle_search(
         state: &mut WindowState,
+        window: windows::Win32::Foundation::HWND,
         vkey: u16,
         ctrl_pressed: bool,
     ) -> Option<LRESULT> {
+        // A-Z 以外は検索対象外 -> None -> handler.rs で検索終了処理へ
         if !(0x41..=0x5A).contains(&vkey) {
             return None;
         }
 
         let c = (vkey as u8) as char;
 
+        // Ctrlキー押下時: 常に検索入力として処理（新規開始または追加）
         if ctrl_pressed {
             let c_lower = c.to_ascii_lowercase();
             if state.search_state.is_searching
@@ -22,6 +25,17 @@ impl KeyboardHandler {
             {
                 state.search_state.last_input = std::time::Instant::now();
                 Self::perform_search_and_jump(state, true);
+                // タイマーリセットのために再設定
+                use crate::presentation::constants::{time, timer};
+                use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+                unsafe {
+                    let _ = SetTimer(
+                        Some(window),
+                        timer::SEARCH_TIMER_ID,
+                        time::SEARCH_RESET_TIMEOUT.as_millis() as u32,
+                        None,
+                    );
+                }
             } else {
                 let mut start_from_current = false;
                 let mut current_focused_index = None;
@@ -39,7 +53,7 @@ impl KeyboardHandler {
                     }
                 }
 
-                state.start_search(c);
+                state.start_search(window, c);
 
                 if start_from_current {
                     state.search_state.last_match_index = current_focused_index;
@@ -51,17 +65,10 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         }
 
-        // コマンドキーでない場合のみ検索処理を続行
-        if !super::is_command_key(vkey) {
-            let timed_out = state.check_search_timeout();
-            if timed_out {
-                state.update_ui_state();
-            }
-
-            if state.search_state.is_searching {
-                Self::handle_search_input(state, c);
-                return Some(LRESULT(0));
-            }
+        // Ctrlなし: 検索中なら文字追加として処理
+        if state.search_state.is_searching {
+            Self::handle_search_input(state, window, c);
+            return Some(LRESULT(0));
         }
 
         None
@@ -91,9 +98,25 @@ impl KeyboardHandler {
         }
     }
 
-    pub fn handle_search_input(state: &mut WindowState, c: char) {
+    pub fn handle_search_input(
+        state: &mut WindowState,
+        window: windows::Win32::Foundation::HWND,
+        c: char,
+    ) {
         let c_lower = c.to_ascii_lowercase();
         let current_query = state.search_state.query.clone();
+
+        // タイマーリセット
+        use crate::presentation::constants::{time, timer};
+        use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+        unsafe {
+            let _ = SetTimer(
+                Some(window),
+                timer::SEARCH_TIMER_ID,
+                time::SEARCH_RESET_TIMEOUT.as_millis() as u32,
+                None,
+            );
+        }
 
         if current_query.len() == 1 && current_query.starts_with(c_lower) {
             state.search_state.last_input = std::time::Instant::now();

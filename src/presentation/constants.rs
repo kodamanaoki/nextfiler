@@ -71,3 +71,7 @@ pub mod time {
     pub const SEARCH_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
     pub const SEARCH_RESET_TIMEOUT: Duration = Duration::from_secs(3);
 }
+
+pub mod timer {
+    pub const SEARCH_TIMER_ID: usize = 1;
+}

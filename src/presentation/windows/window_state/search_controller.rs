@@ -5,32 +5,38 @@ impl WindowState {
     // ========== インクリメンタルサーチ ==========
 
     /// 検索モードを開始し、最初の文字を設定
-    pub fn start_search(&mut self, c: char) {
+    pub fn start_search(&mut self, window: windows::Win32::Foundation::HWND, c: char) {
+        use crate::presentation::constants::{time, timer};
+        use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+
         self.search_state.is_searching = true;
         self.search_state.query.clear();
         self.search_state.query.push(c);
         self.search_state.last_input = Instant::now();
         self.search_state.last_match_index = None;
+
+        unsafe {
+            let _ = SetTimer(
+                Some(window),
+                timer::SEARCH_TIMER_ID,
+                time::SEARCH_RESET_TIMEOUT.as_millis() as u32,
+                None,
+            );
+        }
     }
 
     /// 検索モードを終了
-    pub fn end_search(&mut self) {
+    pub fn end_search(&mut self, window: windows::Win32::Foundation::HWND) {
+        use crate::presentation::constants::timer;
+        use windows::Win32::UI::WindowsAndMessaging::KillTimer;
+
         self.search_state.is_searching = false;
         self.search_state.query.clear();
         self.search_state.last_match_index = None;
-    }
 
-    /// 検索文字列がタイムアウトしているかチェック
-    pub fn check_search_timeout(&mut self) -> bool {
-        use crate::presentation::constants::time;
-        if self.search_state.is_searching {
-            let now = Instant::now();
-            if now.duration_since(self.search_state.last_input) > time::SEARCH_RESET_TIMEOUT {
-                self.end_search();
-                return true;
-            }
+        unsafe {
+            let _ = KillTimer(Some(window), timer::SEARCH_TIMER_ID);
         }
-        false
     }
 
     /// アクティブペインで前方一致するアイテムのインデックスを返す

@@ -135,12 +135,15 @@ impl KeyEventFilter {
             // リストビューにフォーカスがある場合のキー処理
             if is_list_focus {
                 // 2. 検索中なら全てのキーイベントをキャプチャ（コマンドキー以外）
+                // -> 修正: 検索中でも全てのキーをハンドラに通す (handler.rs で制御する)
+                /*
                 if !state_ptr.is_null() {
                     let state = &*state_ptr;
                     if state.search_state.is_searching && !super::keyboard::is_command_key(vkey) {
                         return true; // Consumed, not dispatched
                     }
                 }
+                */
 
                 // ナビゲーションキーとシステムキーは通常処理を許可
                 if self.is_navigation_key(vkey) {

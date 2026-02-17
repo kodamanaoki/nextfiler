@@ -35,9 +35,14 @@ impl KeyboardHandler {
             .map(|tv| focus_hwnd == tv.get_handle())
             .unwrap_or(false);
 
-        // 1. 検索処理 (A-Z)
-        if let Some(res) = Self::handle_search(state, vkey, ctrl_pressed) {
+        if let Some(res) = Self::handle_search(state, window, vkey, ctrl_pressed) {
             return res;
+        } else {
+            // 検索キー以外が入力された場合、検索中であればキャンセルする
+            if state.search_state.is_searching {
+                state.end_search(window);
+                state.update_ui_state();
+            }
         }
 
         // Tab Operations (Ctrl+T, Ctrl+W)
@@ -47,7 +52,7 @@ impl KeyboardHandler {
 
         // 検索中ならコマンドキー押下で検索終了
         if state.search_state.is_searching && is_command_key(vkey) {
-            state.end_search();
+            state.end_search(window);
             state.update_ui_state();
         }
 
