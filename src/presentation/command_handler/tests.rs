@@ -22,8 +22,16 @@ impl TestSetup {
         let history_manager = Arc::new(crate::application::history_manager::HistoryManager::new());
         let factory = Box::new(MockFactory);
         let providers = vec![];
+        let notifier = Arc::new(crate::test_mocks::CapturingFileOperationNotifier::new());
 
-        let state = WindowState::new(&config, fs.clone(), history_manager, factory, providers);
+        let state = WindowState::new(
+            &config,
+            fs.clone(),
+            history_manager,
+            factory,
+            providers,
+            notifier,
+        );
 
         Self { state }
     }

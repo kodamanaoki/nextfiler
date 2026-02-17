@@ -54,7 +54,10 @@ impl MainWindowInitializer {
         let toolbar = Toolbar::new(window, id::DRIVE_BAR);
         let status_bar = StatusBar::new(window, id::STATUS_BAR);
         let tree_view = TreeView::new(window, id::TREE_VIEW);
-        let file_service = FileService::new(window, state.file_system.clone());
+        let file_service = FileService::new(
+            state.file_operation_notifier.clone(),
+            state.file_system.clone(),
+        );
 
         if let Ok(lv) = listview {
             lv.set_columns();

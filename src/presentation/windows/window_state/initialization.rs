@@ -38,6 +38,7 @@ impl WindowState {
         history_manager: Arc<HistoryManager>,
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
+        notifier: Arc<dyn crate::application::file_service::FileOperationNotifier>,
     ) -> Self {
         let start_path = config
             .window
@@ -102,6 +103,7 @@ impl WindowState {
             history_manager,
             config_repository,
             file_system,
+            file_operation_notifier: notifier,
             archive_factory,
             archive_providers,
             processing_tasks_count: 0,

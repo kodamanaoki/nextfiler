@@ -54,12 +54,21 @@ impl MainWindow {
             RegisterClassW(&wnd_class);
 
             let config = config_repository.load();
+
+            // Create FileService using FileOperationWindowsNotifier with dummy handle
+            let notifier = Arc::new(
+                crate::application::file_service::FileOperationWindowsNotifier::new(HWND(
+                    std::ptr::null_mut(),
+                )),
+            );
+
             let mut state = Box::new(WindowState::new(
                 &config,
                 fs,
                 history_manager,
                 factory,
                 providers,
+                notifier.clone(), // Pass notifier to WindowState::new (which calls FileService::new)
             ));
             state.config_repository = Some(config_repository);
 
@@ -82,6 +91,8 @@ impl MainWindow {
                 Some(instance.into()),
                 Some(Box::into_raw(state) as *mut _),
             )?;
+
+            notifier.set_hwnd(handle);
 
             if config.window.is_maximized {
                 let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(

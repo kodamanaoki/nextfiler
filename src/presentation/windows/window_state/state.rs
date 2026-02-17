@@ -4,7 +4,7 @@ use super::search_state::SearchState;
 use super::theme_state::ThemeState;
 use super::tree_view_state::TreeViewState;
 use super::ui_components::UIComponents;
-use crate::application::file_service::FileService;
+use crate::application::file_service::{FileOperationNotifier, FileService};
 use crate::application::history_manager::HistoryManager;
 use crate::domain::FileSystem;
 use crate::infrastructure::config_repository::ConfigRepository;
@@ -28,6 +28,7 @@ pub struct WindowState {
     pub history_manager: Arc<HistoryManager>,
     pub config_repository: Option<ConfigRepository>,
     pub file_system: Arc<dyn FileSystem>,
+    pub file_operation_notifier: Arc<dyn FileOperationNotifier>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
 

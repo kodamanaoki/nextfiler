@@ -1,16 +1,13 @@
 use super::*;
-use crate::test_mocks::{CallLog, MockFileSystem};
+use crate::test_mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
 use std::sync::Arc;
 use std::time::Duration;
-use windows::Win32::Foundation::HWND;
-
-// HWND mock is just a number
-const MOCK_HWND: HWND = HWND(1234 as *mut _);
 
 #[test]
 fn test_request_create_dir() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let service = FileService::new(MOCK_HWND, fs.clone());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     let target_path = PathBuf::from("C:\\test\\new_dir");
     service.request_create_dir(target_path.clone());
@@ -24,12 +21,22 @@ fn test_request_create_dir() {
         CallLog::CreateDir(p) => assert_eq!(p, &target_path),
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::CREATE_DIR
+    );
+    assert!(completions[0].1.is_ok());
 }
 
 #[test]
 fn test_request_create_file() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let service = FileService::new(MOCK_HWND, fs.clone());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     let parent_path = PathBuf::from("C:\\test");
     service.request_create_file(parent_path.clone());
@@ -40,15 +47,8 @@ fn test_request_create_file() {
     // CreateDir check exists loop, then create_file
     // MockFileSystem::exists always returns false or based on init.
     // Init empty -> exists return false.
-    // Logic:
-    // base_name = "New File"
-    // while fs.exists(...) { ... } -> false immediately
-    // fs.create_file(...)
 
     // We expect at least one create_file call.
-    // note: exists call might be logged if we uncommented logging in MockFileSystem
-
-    // Find CreateFile call
     let create_call = calls
         .iter()
         .find(|c| matches!(c, CallLog::CreateFile(_, _)));
@@ -66,7 +66,8 @@ fn test_request_create_file() {
 #[test]
 fn test_request_delete_items() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let service = FileService::new(MOCK_HWND, fs.clone());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     let targets = vec![
         PathBuf::from("C:\\test\\file1.txt"),
@@ -87,7 +88,8 @@ fn test_request_delete_items() {
 #[test]
 fn test_request_copy_items() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let service = FileService::new(MOCK_HWND, fs.clone());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
     let dst = PathBuf::from("C:\\dst");
@@ -109,7 +111,8 @@ fn test_request_copy_items() {
 #[test]
 fn test_request_move_items() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let service = FileService::new(MOCK_HWND, fs.clone());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
     let dst = PathBuf::from("C:\\dst");
@@ -131,7 +134,8 @@ fn test_request_move_items() {
 #[test]
 fn test_request_rename() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let service = FileService::new(MOCK_HWND, fs.clone());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     let target = PathBuf::from("C:\\test\\old.txt");
     let new_name = "new.txt".to_string();
@@ -153,7 +157,8 @@ fn test_request_rename() {
 #[test]
 fn test_request_change_attributes() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let service = FileService::new(MOCK_HWND, fs.clone());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     let target = PathBuf::from("C:\\test\\file.txt");
     let attrs = 123;
@@ -175,7 +180,8 @@ fn test_request_change_attributes() {
 #[test]
 fn test_request_duplicate_item() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let service = FileService::new(MOCK_HWND, fs.clone());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     let source = PathBuf::from("C:\\test\\source.txt");
     let new_name = "copy.txt".to_string();
@@ -197,7 +203,8 @@ fn test_request_duplicate_item() {
 #[test]
 fn test_request_compress_items() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let service = FileService::new(MOCK_HWND, fs.clone());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
     let dst = PathBuf::from("C:\\dst\\archive.zip");
@@ -219,7 +226,8 @@ fn test_request_compress_items() {
 #[test]
 fn test_request_extract_items() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let service = FileService::new(MOCK_HWND, fs.clone());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     let src = PathBuf::from("C:\\src\\archive.zip");
     let dst = PathBuf::from("C:\\dst");
@@ -242,7 +250,8 @@ fn test_request_extract_items() {
 fn test_request_create_file_with_existing_name() {
     // Already has "New File", so it should create "New File (2)"
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\New File"]));
-    let service = FileService::new(MOCK_HWND, fs.clone());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     let parent_path = PathBuf::from("C:\\test");
     service.request_create_file(parent_path.clone());
@@ -271,7 +280,8 @@ fn test_request_create_file_with_existing_name() {
 #[test]
 fn test_request_empty_lists_no_call() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
-    let service = FileService::new(MOCK_HWND, fs.clone());
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     service.request_delete_items(vec![]);
     service.request_copy_items(vec![], PathBuf::from("C:\\dst"));
@@ -293,11 +303,8 @@ fn test_request_empty_lists_no_call() {
 fn test_file_service_error_handling() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     fs.set_should_fail(true);
-    let service = FileService::new(MOCK_HWND, fs.clone());
-
-    // We can't easily check the PostMessage result here without a real message loop,
-    // but we can verify that the call was made to the FS and it failed (log check would be nice but difficult in unit test).
-    // For now, verify that should_fail actually worked.
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
 
     let target_path = PathBuf::from("C:\\test\\fail");
     service.request_create_dir(target_path.clone());
@@ -306,5 +313,89 @@ fn test_file_service_error_handling() {
 
     let calls = fs.get_calls();
     assert_eq!(calls.len(), 1);
-    // The worker_loop should have logged an error, which is verified visually in logs usually.
+
+    // Check notification for error
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+    assert_eq!(
+        completions[0].1.as_ref().unwrap_err(),
+        "Mock error: create_dir"
+    );
+}
+
+#[test]
+fn test_disk_full_error() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
+
+    let target_path = PathBuf::from("C:\\test\\full_disk");
+    fs.set_error(target_path.clone(), "Disk is full".to_string());
+
+    service.request_create_dir(target_path);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+    assert_eq!(completions[0].1.as_ref().unwrap_err(), "Disk is full");
+}
+
+#[test]
+fn test_permission_denied_error() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
+
+    let target_path = PathBuf::from("C:\\test\\protected");
+    fs.set_error(target_path.clone(), "Permission denied".to_string());
+
+    service.request_delete_items(vec![target_path]);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+    assert_eq!(completions[0].1.as_ref().unwrap_err(), "Permission denied");
+}
+
+#[test]
+fn test_path_too_long_error() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
+
+    let long_path = PathBuf::from("C:\\test\\".to_string() + &"a".repeat(300));
+    fs.set_error(long_path.clone(), "Path too long".to_string());
+
+    service.request_create_dir(long_path);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+    assert_eq!(completions[0].1.as_ref().unwrap_err(), "Path too long");
+}
+
+#[test]
+fn test_locked_file_error() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
+
+    let locked_file = PathBuf::from("C:\\test\\locked.txt");
+    fs.set_error(locked_file.clone(), "File is locked".to_string());
+
+    service.request_delete_items(vec![locked_file]);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+    assert_eq!(completions[0].1.as_ref().unwrap_err(), "File is locked");
 }

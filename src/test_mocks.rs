@@ -1,12 +1,15 @@
+use crate::application::file_service::FileOperationNotifier;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveFileSystemFactory, ArchiveProvider};
-use crate::domain::{FileItem, FileSystem, FileType};
+use crate::domain::{FileItem, FileSystem, FileType, ProgressInfo};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub struct MockFileSystem {
     pub existing_paths: Vec<PathBuf>,
     pub calls: Arc<std::sync::Mutex<Vec<CallLog>>>,
     pub should_fail: Arc<std::sync::Mutex<bool>>,
+    pub errors: Arc<std::sync::Mutex<HashMap<PathBuf, String>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -32,6 +35,7 @@ impl MockFileSystem {
             existing_paths: paths.iter().map(PathBuf::from).collect(),
             calls: Arc::new(std::sync::Mutex::new(Vec::new())),
             should_fail: Arc::new(std::sync::Mutex::new(false)),
+            errors: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -42,6 +46,10 @@ impl MockFileSystem {
     pub fn set_should_fail(&self, fail: bool) {
         *self.should_fail.lock().unwrap() = fail;
     }
+
+    pub fn set_error(&self, path: PathBuf, error: String) {
+        self.errors.lock().unwrap().insert(path, error);
+    }
 }
 
 impl FileSystem for MockFileSystem {
@@ -50,6 +58,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::ListDirectory(path.to_path_buf()));
+
+        if let Some(err) = self.errors.lock().unwrap().get(path) {
+            return Err(err.clone().into());
+        }
 
         if *self.should_fail.lock().unwrap() {
             return Err("Mock error: list_directory".into());
@@ -103,6 +115,10 @@ impl FileSystem for MockFileSystem {
             .unwrap()
             .push(CallLog::CreateDir(path.to_path_buf()));
 
+        if let Some(err) = self.errors.lock().unwrap().get(path) {
+            return Err(err.clone().into());
+        }
+
         if *self.should_fail.lock().unwrap() {
             return Err("Mock error: create_dir".into());
         }
@@ -115,10 +131,19 @@ impl FileSystem for MockFileSystem {
             .unwrap()
             .push(CallLog::CreateFile(path.to_path_buf(), name.to_string()));
 
+        let target_path = path.join(name);
+        if let Some(err) = self.errors.lock().unwrap().get(&target_path) {
+            return Err(err.clone().into());
+        }
+        // Also check parent path failure? Maybe.
+        if let Some(err) = self.errors.lock().unwrap().get(path) {
+            return Err(err.clone().into());
+        }
+
         if *self.should_fail.lock().unwrap() {
             return Err("Mock error: create_file".into());
         }
-        Ok(path.join(name))
+        Ok(target_path)
     }
 
     fn rename(
@@ -131,6 +156,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::Rename(path.to_path_buf(), new_name.to_string()));
+
+        if let Some(err) = self.errors.lock().unwrap().get(path) {
+            return Err(err.clone().into());
+        }
 
         if *self.should_fail.lock().unwrap() {
             return Err("Mock error: rename".into());
@@ -149,6 +178,13 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::DeleteItems(paths.to_vec()));
+
+        let errors = self.errors.lock().unwrap();
+        for path in paths {
+            if let Some(err) = errors.get(path) {
+                return Err(err.clone().into());
+            }
+        }
 
         if *self.should_fail.lock().unwrap() {
             return Err("Mock error: delete_items".into());
@@ -169,6 +205,18 @@ impl FileSystem for MockFileSystem {
             .unwrap()
             .push(CallLog::CopyItems(driver_srcs.to_vec(), dest.to_path_buf()));
 
+        {
+            let errors = self.errors.lock().unwrap();
+            if let Some(err) = errors.get(dest) {
+                return Err(err.clone().into());
+            }
+            for src in driver_srcs {
+                if let Some(err) = errors.get(src) {
+                    return Err(err.clone().into());
+                }
+            }
+        }
+
         if *self.should_fail.lock().unwrap() {
             return Err("Mock error: copy_items".into());
         }
@@ -188,6 +236,18 @@ impl FileSystem for MockFileSystem {
             .unwrap()
             .push(CallLog::MoveItems(driver_srcs.to_vec(), dest.to_path_buf()));
 
+        {
+            let errors = self.errors.lock().unwrap();
+            if let Some(err) = errors.get(dest) {
+                return Err(err.clone().into());
+            }
+            for src in driver_srcs {
+                if let Some(err) = errors.get(src) {
+                    return Err(err.clone().into());
+                }
+            }
+        }
+
         if *self.should_fail.lock().unwrap() {
             return Err("Mock error: move_items".into());
         }
@@ -205,6 +265,10 @@ impl FileSystem for MockFileSystem {
             new_name.to_string(),
         ));
 
+        if let Some(err) = self.errors.lock().unwrap().get(src) {
+            return Err(err.clone().into());
+        }
+
         if *self.should_fail.lock().unwrap() {
             return Err("Mock error: duplicate_item".into());
         }
@@ -220,6 +284,10 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::UpdateLastModified(path.to_path_buf()));
+
+        if let Some(err) = self.errors.lock().unwrap().get(path) {
+            return Err(err.clone().into());
+        }
 
         if *self.should_fail.lock().unwrap() {
             return Err("Mock error: update_last_modified".into());
@@ -240,6 +308,18 @@ impl FileSystem for MockFileSystem {
             .unwrap()
             .push(CallLog::CompressItems(srcs.to_vec(), dest.to_path_buf()));
 
+        {
+            let errors = self.errors.lock().unwrap();
+            if let Some(err) = errors.get(dest) {
+                return Err(err.clone().into());
+            }
+            for src in srcs {
+                if let Some(err) = errors.get(src) {
+                    return Err(err.clone().into());
+                }
+            }
+        }
+
         if *self.should_fail.lock().unwrap() {
             return Err("Mock error: compress_items".into());
         }
@@ -258,6 +338,16 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::ExtractItems(src.to_path_buf(), dest.to_path_buf()));
+
+        {
+            let errors = self.errors.lock().unwrap();
+            if let Some(err) = errors.get(src) {
+                return Err(err.clone().into());
+            }
+            if let Some(err) = errors.get(dest) {
+                return Err(err.clone().into());
+            }
+        }
 
         if *self.should_fail.lock().unwrap() {
             return Err("Mock error: extract_items".into());
@@ -316,5 +406,45 @@ impl ArchiveFileSystemFactory for MockFactory {
 
     fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory> {
         Box::new(MockFactory)
+    }
+}
+
+pub type CompletionLog = (usize, Result<(), String>);
+
+pub struct CapturingFileOperationNotifier {
+    pub progress: Arc<Mutex<Vec<ProgressInfo>>>,
+    pub completions: Arc<Mutex<Vec<CompletionLog>>>,
+}
+
+impl Default for CapturingFileOperationNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CapturingFileOperationNotifier {
+    pub fn new() -> Self {
+        Self {
+            progress: Arc::new(Mutex::new(Vec::new())),
+            completions: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+unsafe impl Send for CapturingFileOperationNotifier {}
+unsafe impl Sync for CapturingFileOperationNotifier {}
+
+impl FileOperationNotifier for CapturingFileOperationNotifier {
+    fn notify_progress(&self, info: ProgressInfo) {
+        self.progress.lock().unwrap().push(info);
+    }
+
+    fn notify_complete(
+        &self,
+        op_type: usize,
+        result: Result<(), Box<dyn std::error::Error + Send + Sync>>,
+    ) {
+        let res = result.map_err(|e| e.to_string());
+        self.completions.lock().unwrap().push((op_type, res));
     }
 }
