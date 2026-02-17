@@ -4,7 +4,7 @@
 ## ✅ 完了済み (Completed)
 
 ## 🧪 テスト拡充 (Testing)
-- [ ] **FileServiceのエラー伝播**: ディスクフルや権限エラーなどの詳細なエラーハンドリング検証 (#2)
+
 - [ ] **UIコンポーネントの抽象化**: Windows API (SendMessage等) に依存するロジックの更なるテスト自動化 (#2)
 - [ ] **ArchiveFileSystem**: テストモジュールの新規作成 (#2)
 - [ ] **Domain/VirtualPath**: 特殊文字、UNCパス、超長パス、相対パス正規化などの境界値テスト (#7)
