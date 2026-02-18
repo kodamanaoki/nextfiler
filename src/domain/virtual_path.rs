@@ -466,4 +466,40 @@ mod tests {
         let p = VirtualPath::Physical(PathBuf::from(path_str));
         assert_eq!(p.display_path(), path_str);
     }
+
+    #[test]
+    fn test_complex_relative_paths() {
+        // 複雑な相対パス解決
+        let p = VirtualPath::Physical(PathBuf::from("C:\\a\\b\\..\\..\\c"));
+        let normalized = p.normalize();
+        assert_eq!(normalized.display_path(), "C:\\c");
+
+        // ルートを超えて遡ろうとするケース (C:\..\a -> C:\a となるべきかはPathBufの仕様依存だが、通常はルートで止まるかそのまま残る)
+        // RustのPathBuf::pushで ".." を処理する場合、ルートを超えるとそのまま ".." が残ることがあるが、
+        // 今回の normalize_path_buf 実装では pop() を使っているので、ルートで止まる挙動になるはず。
+        let p2 = VirtualPath::Physical(PathBuf::from("C:\\..\\a"));
+        let normalized2 = p2.normalize();
+        // C:\ から pop しても C:\ のまま等の挙動を確認
+        // WindowsのPathBufの挙動: PathBuf::from("C:\\").pop() は false (親がない)
+        // C:\.. -> C:\ となることを期待
+        assert_eq!(normalized2.display_path(), "C:\\a");
+    }
+
+    #[test]
+    fn test_boundary_conditions() {
+        // 空パスの物理パス
+        let p_empty = VirtualPath::Physical(PathBuf::from(""));
+        let normalized = p_empty.normalize();
+        assert_eq!(normalized.display_path(), "");
+
+        // ドライブレターのみ
+        let p_drive = VirtualPath::Physical(PathBuf::from("C:"));
+        let normalized_drive = p_drive.normalize();
+        assert_eq!(normalized_drive.display_path(), "C:");
+
+        // カレントディレクトリのみ
+        let p_dot = VirtualPath::Physical(PathBuf::from("."));
+        let normalized_dot = p_dot.normalize();
+        assert_eq!(normalized_dot.display_path(), "");
+    }
 }
