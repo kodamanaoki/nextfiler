@@ -2,19 +2,14 @@
 // メッセージループ内でキーイベントをフィルタリングし、
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
-use crate::presentation::keyboard::constants::{
-    KEY_1, KEY_2, KEY_3, KEY_A, KEY_B, KEY_BACKSLASH, KEY_C, KEY_D, KEY_E, KEY_F4, KEY_I,
-    KEY_INSERT, KEY_K, KEY_L, KEY_M, KEY_N, KEY_P, KEY_PAGEDOWN, KEY_PAGEUP, KEY_R, KEY_T, KEY_U,
-    KEY_X,
-};
+// KEY constants are no longer needed here as logic is moved to key_mapping
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F4, VK_F5,
-    VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_TAB, VK_UP,
+    GetFocus, GetKeyState, VK_CONTROL, VK_ESCAPE, VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetDlgItem, GetParent, GetWindowLongPtrW, IsChild, MSG, SendMessageW,
@@ -272,24 +267,12 @@ impl KeyEventFilter {
 
     /// ナビゲーションキーかどうかを判定
     fn is_navigation_key(&self, vkey: u16) -> bool {
-        vkey == VK_UP.0
-            || vkey == VK_DOWN.0
-            || vkey == VK_LEFT.0
-            || vkey == VK_RIGHT.0
-            || vkey == VK_PRIOR.0
-            || vkey == VK_NEXT.0
-            || vkey == VK_SHIFT.0
-            || vkey == VK_CONTROL.0
-            || vkey == VK_MENU.0
-            || vkey == VK_TAB.0
-            || vkey == VK_F5.0
-            || vkey == VK_RETURN.0
-            || vkey == VK_BACK.0
+        crate::presentation::keyboard::key_mapping::is_navigation_key(vkey)
     }
 
     /// ツリービューの基本操作キー
     fn is_tree_navigation_key(&self, vkey: u16) -> bool {
-        vkey == VK_UP.0 || vkey == VK_DOWN.0 || vkey == VK_LEFT.0 || vkey == VK_RIGHT.0
+        crate::presentation::keyboard::key_mapping::is_tree_navigation_key(vkey)
     }
 
     /// コマンドとして処理すべきキーかどうかを判定
@@ -300,35 +283,12 @@ impl KeyEventFilter {
         is_alpha: bool,
         is_searching: bool,
     ) -> bool {
-        vkey == VK_SPACE.0
-            || vkey == KEY_1
-            || vkey == KEY_2
-            || vkey == KEY_3
-            || vkey == VK_HOME.0
-            || vkey == KEY_K
-            || vkey == KEY_C
-            || vkey == KEY_M
-            || vkey == KEY_N // Added KEY_N
-            || vkey == KEY_E
-            || vkey == KEY_I
-            || vkey == KEY_P
-            || vkey == KEY_U
-            || vkey == KEY_T
-            || vkey == KEY_B
-            || vkey == VK_DELETE.0
-            || vkey == KEY_D
-            || vkey == KEY_L
-            || vkey == KEY_A
-            || vkey == KEY_R
-            || vkey == KEY_X
-            || vkey == KEY_INSERT
-            || vkey == KEY_F4
-            || vkey == KEY_PAGEUP
-            || vkey == KEY_PAGEDOWN
-            || vkey == KEY_BACKSLASH
-            || vkey == VK_ESCAPE.0
-            || (ctrl_pressed && is_alpha) // Ctrl+A-Z でインクリメンタルサーチ開始
-            || (is_searching && is_alpha) // 検索モード中の A-Z
+        crate::presentation::keyboard::key_mapping::should_handle_in_list_view(
+            vkey,
+            ctrl_pressed,
+            is_alpha,
+            is_searching,
+        )
     }
 }
 
@@ -337,6 +297,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN; // Imported for tests
 
     struct MockKeyboardStateProvider {
         focus: RefCell<HWND>,

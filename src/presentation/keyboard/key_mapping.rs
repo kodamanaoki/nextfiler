@@ -1,0 +1,128 @@
+use super::constants::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+
+/// ナビゲーションキーかどうかを判定
+pub fn is_navigation_key(vkey: u16) -> bool {
+    vkey == VK_UP.0
+        || vkey == VK_DOWN.0
+        || vkey == VK_LEFT.0
+        || vkey == VK_RIGHT.0
+        || vkey == VK_PRIOR.0
+        || vkey == VK_NEXT.0
+        || vkey == VK_SHIFT.0
+        || vkey == VK_CONTROL.0
+        || vkey == VK_MENU.0
+        || vkey == VK_TAB.0
+        || vkey == VK_F5.0
+        || vkey == VK_RETURN.0
+        || vkey == VK_BACK.0
+}
+
+/// ツリービューの基本操作キー
+pub fn is_tree_navigation_key(vkey: u16) -> bool {
+    vkey == VK_UP.0 || vkey == VK_DOWN.0 || vkey == VK_LEFT.0 || vkey == VK_RIGHT.0
+}
+
+/// リストビューでコマンドとして処理すべきキーかどうかを判定
+pub fn should_handle_in_list_view(
+    vkey: u16,
+    ctrl_pressed: bool,
+    is_alpha: bool,
+    is_searching: bool,
+) -> bool {
+    // 常にコマンドとして扱うキー
+    if vkey == VK_SPACE.0
+        || vkey == KEY_1
+        || vkey == KEY_2
+        || vkey == KEY_3
+        || vkey == VK_HOME.0
+        || vkey == KEY_K
+        || vkey == KEY_C
+        || vkey == KEY_M
+        || vkey == KEY_N
+        || vkey == KEY_E
+        || vkey == KEY_I
+        || vkey == KEY_P
+        || vkey == KEY_U
+        || vkey == KEY_T
+        || vkey == KEY_B
+        || vkey == VK_DELETE.0
+        || vkey == KEY_D
+        || vkey == KEY_L
+        || vkey == KEY_A
+        || vkey == KEY_R
+        || vkey == KEY_X
+        || vkey == KEY_INSERT
+        || vkey == KEY_F4
+        || vkey == KEY_PAGEUP
+        || vkey == KEY_PAGEDOWN
+        || vkey == KEY_BACKSLASH
+        || vkey == VK_ESCAPE.0
+    {
+        return true;
+    }
+
+    // Ctrl+A-Z でインクリメンタルサーチ開始
+    if ctrl_pressed && is_alpha {
+        return true;
+    }
+
+    // 検索モード中の A-Z
+    if is_searching && is_alpha {
+        return true;
+    }
+
+    false
+}
+
+/// ツリービューでコマンドとして処理すべきキーかどうかを判定
+pub fn should_handle_in_tree_view(
+    vkey: u16,
+    ctrl_pressed: bool,
+    is_alpha: bool,
+    is_searching: bool,
+) -> bool {
+    // リストビューと同じロジックを使用
+    should_handle_in_list_view(vkey, ctrl_pressed, is_alpha, is_searching)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_navigation_key() {
+        assert!(is_navigation_key(VK_UP.0));
+        assert!(is_navigation_key(VK_DOWN.0));
+        assert!(is_navigation_key(VK_RETURN.0));
+        assert!(!is_navigation_key(KEY_A));
+    }
+
+    #[test]
+    fn test_is_tree_navigation_key() {
+        assert!(is_tree_navigation_key(VK_UP.0));
+        assert!(is_tree_navigation_key(VK_LEFT.0));
+        assert!(!is_tree_navigation_key(VK_RETURN.0));
+    }
+
+    #[test]
+    fn test_should_handle_in_list_view() {
+        // Space key
+        assert!(should_handle_in_list_view(VK_SPACE.0, false, false, false));
+
+        // Command key (e.g. 'K' for MakeDir)
+        assert!(should_handle_in_list_view(KEY_K, false, true, false));
+
+        // Ctrl + Alpha (Start search)
+        assert!(should_handle_in_list_view(KEY_F, true, true, false));
+
+        // Search mode
+        assert!(should_handle_in_list_view(KEY_F, false, true, true));
+
+        // Normal alpha input (not command, not search mode)
+        assert!(!should_handle_in_list_view(KEY_F, false, true, false));
+    }
+}

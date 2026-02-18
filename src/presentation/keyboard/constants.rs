@@ -22,3 +22,4 @@ pub const KEY_X: u16 = 0x58;
 pub const KEY_P: u16 = 0x50;
 pub const KEY_U: u16 = 0x55;
 pub const KEY_BACKSLASH: u16 = 0xDC;
+pub const KEY_F: u16 = 0x46;
