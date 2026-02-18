@@ -17,7 +17,6 @@
 
 ## 📚 ドキュメント (Documentation)
 - [ ] **README.mdの作成**: プロジェクトの概要、主な機能、動作環境、ビルド手順の記述
-- [ ] **CONTRIBUTING.mdの作成**: 開発ルール（完全日本語化、承認フロー等）、コーディング規約の明文化
 - [ ] **architecture.mdの更新**: 最新のモジュール構成（Command Handler, WindowState分割など）や依存関係、アーキテクチャ図を反映 (#5)
 
 ## 🚀 機能追加 (Features)
