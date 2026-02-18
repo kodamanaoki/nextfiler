@@ -50,7 +50,7 @@ pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::
         };
 
         if handle == INVALID_HANDLE_VALUE {
-            let e = windows::core::Error::from_win32();
+            let e = windows::core::Error::from_thread();
             let err_code = e.code().0 as u32;
             if err_code == 2 || err_code == 3 {
                 if !path.exists() {

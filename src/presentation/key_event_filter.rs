@@ -386,6 +386,7 @@ mod tests {
                 .insert((hwnd.0 as isize, index), value);
         }
 
+        #[allow(dead_code)]
         fn get_sent_messages(&self) -> Vec<(HWND, u32, WPARAM, LPARAM)> {
             self.sent_messages.borrow().clone()
         }
@@ -434,8 +435,8 @@ mod tests {
 
     #[test]
     fn test_navigation_keys_pass_through() {
-        let main_hwnd = HWND(1 as *mut _);
-        let list_view_hwnd = HWND(2 as *mut _);
+        let main_hwnd = HWND(std::ptr::null_mut::<std::ffi::c_void>().wrapping_add(1));
+        let list_view_hwnd = HWND(std::ptr::null_mut::<std::ffi::c_void>().wrapping_add(2));
 
         let provider = Box::new(MockKeyboardStateProvider::new());
         provider.set_focus(list_view_hwnd);
@@ -458,8 +459,8 @@ mod tests {
 
     #[test]
     fn test_list_view_command_should_be_consumed() {
-        let main_hwnd = HWND(1 as *mut _);
-        let list_view_hwnd = HWND(2 as *mut _);
+        let main_hwnd = HWND(std::ptr::null_mut::<std::ffi::c_void>().wrapping_add(1));
+        let list_view_hwnd = HWND(std::ptr::null_mut::<std::ffi::c_void>().wrapping_add(2));
 
         // モックを作成し、生のポインタを保持しておく（filterを作った後もアクセスしたい）
         // Box でラップすると move されるので、Rc<RefCell<Mock...>> にするか、

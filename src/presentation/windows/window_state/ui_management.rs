@@ -93,7 +93,7 @@ impl WindowState {
                 tab.current_items = tab
                     .navigator
                     .list_current()
-                    .map_err(|_| windows::core::Error::from_win32())?;
+                    .map_err(|_| windows::core::Error::from_thread())?;
 
                 let mut index_to_select = 0; // Default to first item
                 let mut target_index_found = None;
