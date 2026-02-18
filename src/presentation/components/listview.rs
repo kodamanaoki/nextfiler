@@ -70,7 +70,33 @@ impl ListView {
         self.handle
     }
 
-    pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
+    fn set_subitem(&self, item_index: i32, subitem_index: i32, text: &str) {
+        unsafe {
+            let mut text_vec: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut item = windows::Win32::UI::Controls::LVITEMW {
+                mask: windows::Win32::UI::Controls::LVIF_TEXT,
+                iItem: item_index,
+                iSubItem: subitem_index,
+                pszText: windows::core::PWSTR(text_vec.as_mut_ptr()),
+                cchTextMax: text_vec.len() as i32,
+                ..Default::default()
+            };
+            let _ = SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_SETITEMW,
+                Some(WPARAM(0)),
+                Some(LPARAM(&mut item as *mut _ as isize)),
+            );
+        }
+    }
+}
+
+impl super::specs::ListViewOperation for ListView {
+    fn get_handle(&self) -> HWND {
+        self.handle
+    }
+
+    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                 self.handle,
@@ -84,7 +110,7 @@ impl ListView {
         }
     }
 
-    pub fn set_visible(&self, visible: bool) {
+    fn set_visible(&self, visible: bool) {
         unsafe {
             let cmd = if visible {
                 windows::Win32::UI::WindowsAndMessaging::SW_SHOW
@@ -95,7 +121,7 @@ impl ListView {
         }
     }
 
-    pub fn set_columns(&self) {
+    fn set_columns(&self) {
         unsafe {
             let columns = [
                 ("Name", 200, windows::Win32::UI::Controls::LVCFMT_LEFT),
@@ -130,7 +156,7 @@ impl ListView {
         }
     }
 
-    pub fn add_item(
+    fn add_item(
         &self,
         index: i32,
         name: &str,
@@ -165,7 +191,7 @@ impl ListView {
         }
     }
 
-    pub fn delete_all_items(&self) {
+    fn delete_all_items(&self) {
         unsafe {
             SendMessageW(
                 self.handle,
@@ -176,27 +202,7 @@ impl ListView {
         }
     }
 
-    fn set_subitem(&self, item_index: i32, subitem_index: i32, text: &str) {
-        unsafe {
-            let mut text_vec: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut item = windows::Win32::UI::Controls::LVITEMW {
-                mask: windows::Win32::UI::Controls::LVIF_TEXT,
-                iItem: item_index,
-                iSubItem: subitem_index,
-                pszText: windows::core::PWSTR(text_vec.as_mut_ptr()),
-                cchTextMax: text_vec.len() as i32,
-                ..Default::default()
-            };
-            SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_SETITEMTEXTW,
-                Some(WPARAM(item_index as usize)),
-                Some(LPARAM(&mut item as *mut _ as isize)),
-            );
-        }
-    }
-
-    pub fn get_selected_item_index(&self) -> Option<i32> {
+    fn get_selected_item_index(&self) -> Option<i32> {
         unsafe {
             let idx = SendMessageW(
                 self.handle,
@@ -212,7 +218,7 @@ impl ListView {
         }
     }
 
-    pub fn get_selected_item_indices(&self) -> Vec<i32> {
+    fn get_selected_item_indices(&self) -> Vec<i32> {
         let mut indices = Vec::new();
         unsafe {
             let mut idx = -1;
@@ -233,7 +239,7 @@ impl ListView {
         indices
     }
 
-    pub fn get_focused_item_index(&self) -> Option<i32> {
+    fn get_focused_item_index(&self) -> Option<i32> {
         unsafe {
             let idx = SendMessageW(
                 self.handle,
@@ -249,7 +255,7 @@ impl ListView {
         }
     }
 
-    pub fn ensure_visible(&self, index: i32) {
+    fn ensure_visible(&self, index: i32) {
         unsafe {
             SendMessageW(
                 self.handle,
@@ -260,7 +266,7 @@ impl ListView {
         }
     }
 
-    pub fn set_selected_item(&self, index: i32) {
+    fn set_selected_item(&self, index: i32) {
         unsafe {
             let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0
                 | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
@@ -281,7 +287,7 @@ impl ListView {
         }
     }
 
-    pub fn get_item_count(&self) -> i32 {
+    fn get_item_count(&self) -> i32 {
         unsafe {
             SendMessageW(
                 self.handle,
@@ -293,7 +299,7 @@ impl ListView {
         }
     }
 
-    pub fn is_selected(&self, index: i32) -> bool {
+    fn is_selected(&self, index: i32) -> bool {
         unsafe {
             // Get state image index
             let state = SendMessageW(
@@ -313,7 +319,7 @@ impl ListView {
         }
     }
 
-    pub fn toggle_selection(&self, index: i32) {
+    fn toggle_selection(&self, index: i32) {
         unsafe {
             // Get current state to determine what to set
             let is_sel = self.is_selected(index);
@@ -341,7 +347,7 @@ impl ListView {
         }
     }
 
-    pub fn select_all(&self, select: bool) {
+    fn select_all(&self, select: bool) {
         unsafe {
             // 2 = Checked, 1 = Unchecked
             let new_image_index = if select { 2 } else { 1 };
@@ -367,7 +373,7 @@ impl ListView {
         }
     }
 
-    pub fn remove_selection_and_focus(&self, index: i32) {
+    fn remove_selection_and_focus(&self, index: i32) {
         unsafe {
             let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0
                 | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
@@ -395,7 +401,7 @@ impl ListView {
         }
     }
 
-    pub fn has_any_checked(&self) -> bool {
+    fn has_any_checked(&self) -> bool {
         let count = self.get_item_count();
         for i in 0..count {
             if self.is_selected(i) {
@@ -406,7 +412,7 @@ impl ListView {
     }
 
     /// 全アイテムの選択とフォーカスを解除
-    pub fn clear_all_selection_and_focus(&self) {
+    fn clear_all_selection_and_focus(&self) {
         unsafe {
             let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0
                 | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
@@ -430,7 +436,7 @@ impl ListView {
     }
 
     /// テーマとフォントを適用する
-    pub fn apply_theme(&self, theme: &Theme, font: HFONT) {
+    fn apply_theme(&self, theme: &Theme, font: HFONT) {
         unsafe {
             // フォントの適用
             SendMessageW(

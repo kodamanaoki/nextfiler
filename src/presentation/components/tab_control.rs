@@ -1,3 +1,4 @@
+use crate::presentation::components::specs::TabControlOperation;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
@@ -6,9 +7,8 @@ use windows::Win32::UI::Controls::{
     WC_TABCONTROLW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_FLAT, BS_OWNERDRAW, CreateWindowExW, DestroyWindow, HMENU, SWP_NOACTIVATE, SendMessageW,
-    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DRAWITEM, WM_SETFONT, WS_BORDER, WS_CHILD,
-    WS_VISIBLE,
+    CreateWindowExW, DestroyWindow, HMENU, SWP_NOACTIVATE, SendMessageW, SetWindowPos,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_DRAWITEM, WM_SETFONT, WS_BORDER, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -136,7 +136,7 @@ impl TabControl {
                             {
                                 // ボタンハンドルからタブインデックスを検索
                                 if let Some(tab_idx) =
-                                    tc.close_buttons.iter().position(|&h| h == button_hwnd)
+                                    tc.get_tab_index_from_close_button(button_hwnd)
                                 {
                                     unsafe {
                                         SendMessageW(
@@ -218,8 +218,14 @@ impl TabControl {
     pub fn get_handle(&self) -> HWND {
         self.handle
     }
+}
 
-    pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
+impl super::specs::TabControlOperation for TabControl {
+    fn get_handle(&self) -> HWND {
+        self.handle
+    }
+
+    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                 self.handle,
@@ -235,7 +241,7 @@ impl TabControl {
         }
     }
 
-    pub fn insert_tab(&self, index: usize, text: &str) {
+    fn insert_tab(&self, index: usize, text: &str) {
         unsafe {
             let mut text_vec: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let item = TCITEMW {
@@ -253,13 +259,13 @@ impl TabControl {
         }
     }
 
-    pub fn delete_tab(&self, index: usize) {
+    fn delete_tab(&self, index: usize) {
         unsafe {
             SendMessageW(self.handle, TCM_DELETEITEM, Some(WPARAM(index)), None);
         }
     }
 
-    pub fn set_item_text(&self, index: usize, text: &str) {
+    fn set_item_text(&self, index: usize, text: &str) {
         unsafe {
             let mut text_vec: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let item = TCITEMW {
@@ -277,7 +283,20 @@ impl TabControl {
         }
     }
 
-    pub fn set_current_sel(&self, index: usize) {
+    fn get_current_sel(&self) -> Option<usize> {
+        unsafe {
+            let idx = SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::TCM_GETCURSEL,
+                None,
+                None,
+            )
+            .0;
+            if idx >= 0 { Some(idx as usize) } else { None }
+        }
+    }
+
+    fn set_current_sel(&self, index: usize) {
         unsafe {
             SendMessageW(self.handle, TCM_SETCURSEL, Some(WPARAM(index)), None);
             // 選択変更後にボタン位置を更新（アクティブタブの矩形が変わるため）
@@ -285,7 +304,7 @@ impl TabControl {
         }
     }
 
-    pub fn apply_font(&self, font: HFONT) {
+    fn apply_font(&self, font: HFONT) {
         unsafe {
             SendMessageW(
                 self.handle,
@@ -296,7 +315,7 @@ impl TabControl {
         }
     }
 
-    pub fn set_padding(&self, horizontal: i32, vertical: i32) {
+    fn set_padding(&self, horizontal: i32, vertical: i32) {
         unsafe {
             SendMessageW(
                 self.handle,
@@ -307,48 +326,8 @@ impl TabControl {
         }
     }
 
-    /// 閉じるボタンを作成
-    fn create_close_button(&mut self, tab_index: usize) {
-        unsafe {
-            use crate::presentation::constants::layout;
-
-            let button_hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                w!(""),
-                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | (BS_FLAT as u32) | (BS_OWNERDRAW as u32)),
-                0,
-                0,
-                layout::TAB_CLOSE_BUTTON_SIZE,
-                layout::TAB_CLOSE_BUTTON_SIZE,
-                Some(self.handle), // タブコントロールの子ウィンドウとして作成
-                Some(HMENU((1000 + tab_index) as isize as *mut _)),
-                None,
-                None,
-            );
-
-            match button_hwnd {
-                Ok(hwnd) => {
-                    // ボタンリストに追加（インデックス位置に挿入）
-                    if tab_index < self.close_buttons.len() {
-                        self.close_buttons.insert(tab_index, hwnd);
-                    } else {
-                        self.close_buttons.push(hwnd);
-                    }
-                }
-                Err(e) => {
-                    log::error!(
-                        "[TabControl] 閉じるボタン作成失敗: tab_index={}, error={:?}",
-                        tab_index,
-                        e
-                    );
-                }
-            }
-        }
-    }
-
     /// 閉じるボタンを破棄
-    pub fn remove_close_button(&mut self, tab_index: usize) {
+    fn remove_close_button(&mut self, tab_index: usize) {
         if tab_index < self.close_buttons.len() {
             let button_hwnd = self.close_buttons.remove(tab_index);
             unsafe {
@@ -358,7 +337,7 @@ impl TabControl {
     }
 
     /// 全閉じるボタンの位置を更新
-    pub fn update_close_button_positions(&self) {
+    fn update_close_button_positions(&self) {
         unsafe {
             use crate::presentation::constants::layout;
 
@@ -407,9 +386,49 @@ impl TabControl {
     }
 
     /// タブ追加時に閉じるボタンも追加
-    pub fn add_close_button(&mut self, tab_index: usize) {
+    fn add_close_button(&mut self, tab_index: usize) {
         self.create_close_button(tab_index);
         self.update_close_button_positions();
+    }
+
+    fn get_tab_index_from_close_button(&self, button_handle: HWND) -> Option<usize> {
+        self.close_buttons.iter().position(|&h| h == button_handle)
+    }
+}
+
+impl TabControl {
+    fn create_close_button(&mut self, tab_index: usize) {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                BS_FLAT, BS_OWNERDRAW, CreateWindowExW, WS_CHILD, WS_VISIBLE,
+            };
+
+            let h_instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap();
+            let button_handle = CreateWindowExW(
+                windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                w!(""),
+                windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                    WS_CHILD.0 | WS_VISIBLE.0 | (BS_OWNERDRAW as u32) | (BS_FLAT as u32),
+                ),
+                0,
+                0,
+                16,
+                16,
+                Some(self.handle),
+                None, // Menu handle
+                Some(h_instance.into()),
+                None,
+            );
+
+            if let Ok(hwnd) = button_handle {
+                if tab_index < self.close_buttons.len() {
+                    self.close_buttons.insert(tab_index, hwnd);
+                } else {
+                    self.close_buttons.push(hwnd);
+                }
+            }
+        }
     }
 }
 

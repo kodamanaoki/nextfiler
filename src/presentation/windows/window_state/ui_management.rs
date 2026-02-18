@@ -1,6 +1,7 @@
 use super::WindowState;
 use crate::presentation::components::listview::ListView;
 use crate::presentation::components::pane::Pane;
+use crate::presentation::components::specs::{ListViewOperation, TabControlOperation};
 use crate::presentation::icon_helper;
 use chrono::{DateTime, Local};
 use windows::Win32::Foundation::HWND;
@@ -195,12 +196,13 @@ impl WindowState {
                 if let Ok(lv) =
                     ListView::new(window, crate::presentation::constants::id::LIST_VIEW_2)
                 {
-                    lv.set_columns();
+                    let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
+                    boxed_lv.set_columns();
                     if let Some(font) = self.theme_state.ui_font {
-                        lv.apply_theme(&self.theme_state.theme, font);
+                        boxed_lv.apply_theme(&self.theme_state.theme, font);
                     }
 
-                    pane.active_tab_mut().list_view = Some(lv);
+                    pane.active_tab_mut().list_view = Some(boxed_lv);
                 }
 
                 // Initialize TabControl for Pane 1
@@ -208,9 +210,10 @@ impl WindowState {
                     window,
                     crate::presentation::constants::id::TAB_CONTROL_2,
                 ) {
-                    tc2.apply_font(self.theme_state.ui_font.unwrap_or_default());
+                    let boxed_tc: Box<dyn TabControlOperation> = Box::new(tc2);
+                    boxed_tc.apply_font(self.theme_state.ui_font.unwrap_or_default());
 
-                    pane.tab_control = Some(tc2);
+                    pane.tab_control = Some(boxed_tc);
                     pane.sync_tabs();
                 }
 

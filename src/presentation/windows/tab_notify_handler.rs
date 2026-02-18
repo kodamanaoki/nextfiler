@@ -1,7 +1,6 @@
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT};
 use windows::Win32::UI::Controls::{NM_CLICK, NMHDR, TCN_SELCHANGE};
-use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
 /// # Safety
 ///
@@ -29,55 +28,52 @@ pub unsafe fn handle(
 
         if let Some(idx) = pane_idx {
             // Get current selection from TabControl
-            let sel = unsafe {
-                SendMessageW(
-                    hwnd_from,
-                    windows::Win32::UI::Controls::TCM_GETCURSEL,
-                    None,
-                    None,
-                )
-            };
-            if sel.0 >= 0 {
-                let new_tab_index = sel.0 as usize;
-                let pane = &mut state.pane_manager.panes[idx];
+            let pane = &mut state.pane_manager.panes[idx];
+            let active_tab_index = pane.active_tab_index;
 
-                if new_tab_index < pane.tabs.len() && new_tab_index != pane.active_tab_index {
-                    // Hide current list view
-                    if let Some(lv) = &pane.active_tab().list_view {
-                        lv.set_visible(false);
-                    }
+            // TCM_GETCURSEL 相当の処理をトレイト経由で行う
+            // ここでは tab_notify_handler が unsafe 関数であり、かつ TabControlOperation は spec で定義されている
+            // pane.tab_control は Option<Box<dyn TabControlOperation>>
 
-                    // Switch tab
-                    pane.active_tab_index = new_tab_index;
-                    state.pane_manager.active_pane_index = idx;
-
-                    // Show new list view
-                    if let Some(lv) = &pane.active_tab().list_view {
-                        lv.set_visible(true);
-                    }
-
-                    // Refresh UI
-                    state.update_ui_state();
-
-                    // Restore focus to the list view in the active tab
-                    state.restore_active_pane_focus();
-
-                    // Trigger layout and font apply
-                    unsafe {
-                        let mut rect = windows::Win32::Foundation::RECT::default();
-                        let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(
-                            window, &mut rect,
-                        );
-                        super::main_window_layout::MainWindowLayout::layout(
-                            window,
-                            state,
-                            rect.right - rect.left,
-                            rect.bottom - rect.top,
-                        );
-                    }
-
-                    return Some(LRESULT(0));
+            if let Some(tc) = &pane.tab_control
+                && let Some(new_tab_index) = tc.get_current_sel()
+                && new_tab_index < pane.tabs.len()
+                && new_tab_index != active_tab_index
+            {
+                // Hide current list view
+                if let Some(lv) = &pane.active_tab().list_view {
+                    lv.set_visible(false);
                 }
+
+                // Switch tab
+                pane.active_tab_index = new_tab_index;
+                state.pane_manager.active_pane_index = idx;
+
+                // Show new list view
+                if let Some(lv) = &pane.active_tab().list_view {
+                    lv.set_visible(true);
+                }
+
+                // Refresh UI
+                state.update_ui_state();
+
+                // Restore focus to the list view in the active tab
+                state.restore_active_pane_focus();
+
+                // Trigger layout and font apply
+                unsafe {
+                    let mut rect = windows::Win32::Foundation::RECT::default();
+                    let _ =
+                        windows::Win32::UI::WindowsAndMessaging::GetClientRect(window, &mut rect);
+                    super::main_window_layout::MainWindowLayout::layout(
+                        window,
+                        state,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                    );
+                }
+
+                return Some(LRESULT(0));
             }
         }
     } else if code == NM_CLICK {

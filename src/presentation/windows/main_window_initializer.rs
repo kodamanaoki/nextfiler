@@ -1,5 +1,6 @@
 use crate::application::file_service::FileService;
 use crate::presentation::components::menu;
+use crate::presentation::components::specs::ListViewOperation;
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::components::treeview::TreeView;
@@ -60,15 +61,16 @@ impl MainWindowInitializer {
         );
 
         if let Ok(lv) = listview {
-            lv.set_columns();
-            state.pane_manager.panes[0].active_tab_mut().list_view = Some(lv);
+            let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
+            boxed_lv.set_columns();
+            state.pane_manager.panes[0].active_tab_mut().list_view = Some(boxed_lv);
         }
 
         // Initialize TabControl for Pane 0
         if let Ok(tc1) =
             crate::presentation::components::tab_control::TabControl::new(window, id::TAB_CONTROL_1)
         {
-            state.pane_manager.panes[0].tab_control = Some(tc1);
+            state.pane_manager.panes[0].tab_control = Some(Box::new(tc1));
             state.pane_manager.panes[0].sync_tabs();
         }
 
@@ -77,8 +79,9 @@ impl MainWindowInitializer {
             if let Ok(lv2) =
                 crate::presentation::components::listview::ListView::new(window, id::LIST_VIEW_2)
             {
-                lv2.set_columns();
-                state.pane_manager.panes[1].active_tab_mut().list_view = Some(lv2);
+                let boxed_lv2: Box<dyn ListViewOperation> = Box::new(lv2);
+                boxed_lv2.set_columns();
+                state.pane_manager.panes[1].active_tab_mut().list_view = Some(boxed_lv2);
             }
 
             // Initialize TabControl for Pane 1
@@ -86,7 +89,7 @@ impl MainWindowInitializer {
                 window,
                 id::TAB_CONTROL_2,
             ) {
-                state.pane_manager.panes[1].tab_control = Some(tc2);
+                state.pane_manager.panes[1].tab_control = Some(Box::new(tc2));
                 state.pane_manager.panes[1].sync_tabs();
             }
         }

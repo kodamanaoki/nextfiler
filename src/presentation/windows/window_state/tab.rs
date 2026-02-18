@@ -3,13 +3,13 @@ use crate::domain::FileItem;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::listview::ListView;
+use crate::presentation::components::specs::ListViewOperation;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct Tab {
     pub navigator: Navigator,
-    pub list_view: Option<ListView>,
+    pub list_view: Option<Box<dyn ListViewOperation>>,
     pub current_items: Vec<FileItem>,
     pub temp_focused_index: Option<i32>,
 }

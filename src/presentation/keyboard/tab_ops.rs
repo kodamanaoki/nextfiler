@@ -1,4 +1,5 @@
 use crate::presentation::components::listview::ListView;
+use crate::presentation::components::specs::ListViewOperation;
 use crate::presentation::constants::id;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LRESULT};
@@ -43,14 +44,15 @@ pub unsafe fn handle(
 
         // Create new ListView for the new tab
         if let Ok(lv) = ListView::new(window, listview_id) {
-            lv.set_columns();
+            let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
+            boxed_lv.set_columns();
             // Apply theme and font if possible
             if let Some(font) = state.theme_state.ui_font {
-                lv.apply_theme(&state.theme_state.theme, font);
+                boxed_lv.apply_theme(&state.theme_state.theme, font);
             }
 
             let pane = &mut state.pane_manager.panes[pane_idx];
-            pane.active_tab_mut().list_view = Some(lv);
+            pane.active_tab_mut().list_view = Some(boxed_lv);
             if let Some(lv_ref) = &pane.active_tab().list_view {
                 lv_ref.set_visible(true);
                 // Set focus to the new list view

@@ -3,6 +3,7 @@ pub mod drive_bar;
 pub mod listview;
 pub mod menu;
 pub mod pane;
+pub mod specs;
 pub mod status_bar;
 pub mod tab_control;
 pub mod toolbar;
