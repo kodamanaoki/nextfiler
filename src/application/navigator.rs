@@ -37,6 +37,20 @@ impl Navigator {
         &self.current_path
     }
 
+    pub fn get_history(&self) -> (&[VirtualPath], usize) {
+        (&self.history, self.history_index)
+    }
+
+    pub fn restore_history(&mut self, history: Vec<VirtualPath>, index: usize) {
+        if !history.is_empty() && index < history.len() {
+            self.history = history;
+            self.history_index = index;
+            self.current_path = self.history[self.history_index].clone();
+            // We should ensure current_fs is updated to match current_path
+            let _ = self.apply_path(self.current_path.clone());
+        }
+    }
+
     pub fn set_path(
         &mut self,
         path: VirtualPath,
@@ -460,5 +474,26 @@ mod tests {
             nav.get_current_path(),
             &VirtualPath::Physical(PathBuf::from("C:\\test"))
         );
+    }
+
+    #[test]
+    fn test_navigator_restore_history() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
+        let mut nav = Navigator::new(fs, Box::new(MockFactory), vec![], PathBuf::from("C:\\a"));
+
+        let history = vec![
+            VirtualPath::from_physical(PathBuf::from("C:\\a")),
+            VirtualPath::from_physical(PathBuf::from("C:\\b")),
+        ];
+        nav.restore_history(history, 1);
+
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("C:\\b"))
+        );
+        let (hist, idx) = nav.get_history();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(idx, 1);
+        assert!(nav.can_go_back());
     }
 }

@@ -35,3 +35,5 @@ pub struct WindowState {
     // File Operation Status
     pub processing_tasks_count: usize,
 }
+
+impl WindowState {}

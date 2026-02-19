@@ -8,8 +8,10 @@ use super::ui_components::UIComponents;
 use crate::application::history_manager::HistoryManager;
 use crate::domain::FileSystem;
 use crate::domain::config::AppConfig;
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::theme::Theme;
+use std::path::PathBuf;
 use std::sync::Arc;
 use windows::Win32::Graphics::Gdi::DeleteObject;
 
@@ -56,6 +58,24 @@ impl WindowState {
         );
 
         let mut pane_manager = PaneManager::new(pane);
+
+        // Restore history if available
+        if let Some(history_config) = &config.history {
+            if !history_config.history.is_empty() {
+                let mut v_history = Vec::new();
+                for path_str in &history_config.history {
+                    // Currently only supports physical paths for history restoration
+                    v_history.push(VirtualPath::from_physical(PathBuf::from(path_str)));
+                }
+
+                if !pane_manager.panes.is_empty() {
+                    let tab = pane_manager.panes[0].active_tab_mut();
+                    tab.navigator
+                        .restore_history(v_history, history_config.current_index);
+                }
+            }
+        }
+
         if config.window.is_dual_pane {
             let start_path2 = config
                 .window

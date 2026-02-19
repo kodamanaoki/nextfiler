@@ -157,6 +157,23 @@ impl WindowState {
             config.window.show_tree_view = self.layout_state.show_tree_view;
             config.window.splitter_pos = Some(self.layout_state.pane_splitter_pos);
 
+            config.window.splitter_pos = Some(self.layout_state.pane_splitter_pos);
+
+            // Save navigation history from active pane
+            if !self.pane_manager.panes.is_empty() {
+                // Determine active pane and tab
+                let pane_index = self.pane_manager.active_pane_index;
+                if pane_index < self.pane_manager.panes.len() {
+                    let pane = &self.pane_manager.panes[pane_index];
+                    let tab = pane.active_tab();
+                    let (history, index) = tab.navigator.get_history();
+                    let history_strings: Vec<String> =
+                        history.iter().map(|p| p.display_path()).collect();
+                    self.history_manager
+                        .save_navigation_history(history_strings, index);
+                }
+            }
+
             // Save pane paths
             if !self.pane_manager.panes.is_empty() {
                 config.window.left_pane_path = Some(

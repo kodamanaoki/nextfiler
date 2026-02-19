@@ -6,8 +6,9 @@ use crate::domain::config::HistoryConfig;
 const MAX_HISTORY: usize = 10;
 
 pub struct HistoryManager {
-    history: Mutex<VecDeque<String>>, // Past entries
-    registered: Mutex<Vec<String>>,   // Favorites (registered folders)
+    input_history: Mutex<VecDeque<String>>, // Past entries for input (e.g. dialogs)
+    navigation_history: Mutex<(Vec<String>, usize)>, // Navigation stack for main window
+    registered: Mutex<Vec<String>>,         // Favorites (registered folders)
 }
 
 impl Default for HistoryManager {
@@ -19,13 +20,17 @@ impl Default for HistoryManager {
 impl HistoryManager {
     pub fn new() -> Self {
         Self {
-            history: Mutex::new(VecDeque::new()),
+            input_history: Mutex::new(VecDeque::new()),
+            navigation_history: Mutex::new((Vec::new(), 0)),
             registered: Mutex::new(Vec::new()),
         }
     }
 
     pub fn add_history(&self, path: String) {
-        let mut hist = self.history.lock().expect("履歴のMutexがpoisonedです");
+        let mut hist = self
+            .input_history
+            .lock()
+            .expect("履歴のMutexがpoisonedです");
         // Remove if exists to move to top
         if let Some(pos) = hist.iter().position(|x| *x == path) {
             hist.remove(pos);
@@ -37,7 +42,10 @@ impl HistoryManager {
     }
 
     pub fn get_history(&self) -> Vec<String> {
-        let hist = self.history.lock().expect("履歴のMutexがpoisonedです");
+        let hist = self
+            .input_history
+            .lock()
+            .expect("履歴のMutexがpoisonedです");
         hist.iter().cloned().collect()
     }
 
@@ -59,30 +67,58 @@ impl HistoryManager {
         reg.clone()
     }
 
+    pub fn save_navigation_history(&self, history: Vec<String>, current_index: usize) {
+        let mut nav_hist = self
+            .navigation_history
+            .lock()
+            .expect("ナビゲーション履歴のMutexがpoisonedです");
+        *nav_hist = (history, current_index);
+    }
+
+    pub fn get_navigation_history(&self) -> (Vec<String>, usize) {
+        let nav_hist = self
+            .navigation_history
+            .lock()
+            .expect("ナビゲーション履歴のMutexがpoisonedです");
+        nav_hist.clone()
+    }
+
     // For dialog navigation
     // We might need an iterator-like state, but usually the UI handles the index.
     // The manager just provides the data.
 
     pub fn load_state(&self, config: &HistoryConfig) {
-        let mut hist = self.history.lock().expect("Poisoned lock");
-        hist.clear();
-        for item in &config.history {
-            hist.push_back(item.clone());
+        {
+            let mut hist = self.input_history.lock().expect("Poisoned lock");
+            hist.clear();
+            for item in &config.input_history {
+                hist.push_back(item.clone());
+            }
+        } // release lock
+
+        {
+            let mut nav_hist = self.navigation_history.lock().expect("Poisoned lock");
+            *nav_hist = (config.history.clone(), config.current_index);
         }
 
-        let mut reg = self.registered.lock().expect("Poisoned lock");
-        reg.clear();
-        for item in &config.registered {
-            reg.push(item.clone());
+        {
+            let mut reg = self.registered.lock().expect("Poisoned lock");
+            reg.clear();
+            for item in &config.registered {
+                reg.push(item.clone());
+            }
         }
     }
 
     pub fn to_config(&self) -> HistoryConfig {
-        let hist = self.history.lock().expect("Poisoned lock");
+        let input_hist = self.input_history.lock().expect("Poisoned lock");
+        let nav_hist = self.navigation_history.lock().expect("Poisoned lock");
         let reg = self.registered.lock().expect("Poisoned lock");
 
         HistoryConfig {
-            history: hist.iter().cloned().collect(),
+            history: nav_hist.0.clone(),
+            current_index: nav_hist.1,
+            input_history: input_hist.iter().cloned().collect(),
             registered: reg.clone(),
         }
     }
@@ -177,7 +213,9 @@ mod tests {
     fn test_load_and_export_state() {
         let manager = HistoryManager::new();
         let config = HistoryConfig {
-            history: vec!["path/1".to_string(), "path/2".to_string()],
+            input_history: vec!["path/1".to_string(), "path/2".to_string()],
+            history: vec!["nav/1".to_string()],
+            current_index: 0,
             registered: vec!["reg/1".to_string()],
         };
 
@@ -193,7 +231,9 @@ mod tests {
         assert_eq!(registered[0], "reg/1");
 
         let exported = manager.to_config();
-        assert_eq!(exported.history.len(), 2);
+        assert_eq!(exported.input_history.len(), 2);
+        assert_eq!(exported.history.len(), 1);
+        assert_eq!(exported.history[0], "nav/1");
         assert_eq!(exported.registered.len(), 1);
     }
 }
