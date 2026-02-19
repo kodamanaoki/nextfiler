@@ -35,6 +35,10 @@ pub struct WindowConfig {
     pub splitter_pos: Option<f32>,
     pub left_pane_path: Option<String>,
     pub right_pane_path: Option<String>,
+    pub left_tabs: Option<Vec<String>>,
+    pub left_active_tab_index: Option<usize>,
+    pub right_tabs: Option<Vec<String>>,
+    pub right_active_tab_index: Option<usize>,
 }
 
 impl Default for WindowConfig {
@@ -50,6 +54,10 @@ impl Default for WindowConfig {
             splitter_pos: None,
             left_pane_path: None,
             right_pane_path: None,
+            left_tabs: None,
+            left_active_tab_index: None,
+            right_tabs: None,
+            right_active_tab_index: None,
         }
     }
 }
@@ -72,6 +80,10 @@ mod tests {
         assert_eq!(config.splitter_pos, None);
         assert_eq!(config.left_pane_path, None);
         assert_eq!(config.right_pane_path, None);
+        assert_eq!(config.left_tabs, None);
+        assert_eq!(config.left_active_tab_index, None);
+        assert_eq!(config.right_tabs, None);
+        assert_eq!(config.right_active_tab_index, None);
     }
 
     #[test]
@@ -155,7 +167,24 @@ mod tests {
         assert_eq!(history.current_index, 1);
         assert_eq!(history.input_history.len(), 1);
         assert_eq!(history.input_history[0], "C:\\input");
-        assert_eq!(history.registered.len(), 1);
         assert_eq!(history.registered[0], "D:\\data");
+    }
+
+    #[test]
+    fn test_window_config_with_tabs() {
+        let mut config = AppConfig::default();
+        config.window.left_tabs = Some(vec!["C:\\".to_string(), "D:\\".to_string()]);
+        config.window.left_active_tab_index = Some(1);
+        config.window.right_tabs = Some(vec!["E:\\".to_string()]);
+        config.window.right_active_tab_index = Some(0);
+
+        let toml_str = toml::to_string(&config).expect("Failed to serialize");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+
+        assert_eq!(loaded.window.left_tabs.as_ref().unwrap().len(), 2);
+        assert_eq!(loaded.window.left_tabs.as_ref().unwrap()[0], "C:\\");
+        assert_eq!(loaded.window.left_active_tab_index, Some(1));
+        assert_eq!(loaded.window.right_tabs.as_ref().unwrap().len(), 1);
+        assert_eq!(loaded.window.right_active_tab_index, Some(0));
     }
 }

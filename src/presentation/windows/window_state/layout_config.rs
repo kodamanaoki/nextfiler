@@ -176,6 +176,7 @@ impl WindowState {
 
             // Save pane paths
             if !self.pane_manager.panes.is_empty() {
+                // Left Pane (Index 0)
                 config.window.left_pane_path = Some(
                     self.pane_manager.panes[0]
                         .active_tab()
@@ -183,9 +184,13 @@ impl WindowState {
                         .get_current_path()
                         .to_string_lossy(),
                 );
+                config.window.left_tabs = Some(self.pane_manager.panes[0].get_tab_paths());
+                config.window.left_active_tab_index =
+                    Some(self.pane_manager.panes[0].active_tab_index);
             }
 
             if self.pane_manager.panes.len() > 1 {
+                // Right Pane (Index 1)
                 config.window.right_pane_path = Some(
                     self.pane_manager.panes[1]
                         .active_tab()
@@ -193,8 +198,13 @@ impl WindowState {
                         .get_current_path()
                         .to_string_lossy(),
                 );
+                config.window.right_tabs = Some(self.pane_manager.panes[1].get_tab_paths());
+                config.window.right_active_tab_index =
+                    Some(self.pane_manager.panes[1].active_tab_index);
             } else {
                 config.window.right_pane_path = None;
+                config.window.right_tabs = None;
+                config.window.right_active_tab_index = None;
             }
 
             // Save history

@@ -139,6 +139,13 @@ impl Pane {
         }
         true
     }
+
+    pub fn get_tab_paths(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .map(|t| t.navigator.get_current_path().to_string_lossy().to_string())
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -271,6 +278,18 @@ mod tests {
         let paths = pane.get_selected_paths();
 
         assert_eq!(paths.len(), 1);
+        assert_eq!(paths.len(), 1);
         assert_eq!(paths[0], PathBuf::from("C:\\item2"));
+    }
+
+    #[test]
+    fn test_get_tab_paths() {
+        let mut pane = create_dummy_pane();
+        pane.add_tab(PathBuf::from("D:\\"));
+
+        let paths = pane.get_tab_paths();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0], "C:\\");
+        assert_eq!(paths[1], "D:\\");
     }
 }

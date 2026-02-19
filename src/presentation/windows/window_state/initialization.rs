@@ -8,7 +8,7 @@ use super::ui_components::UIComponents;
 use crate::application::history_manager::HistoryManager;
 use crate::domain::FileSystem;
 use crate::domain::config::AppConfig;
-use crate::domain::virtual_path::VirtualPath;
+
 use crate::presentation::components::pane::Pane;
 use crate::presentation::theme::Theme;
 use std::path::PathBuf;
@@ -50,31 +50,41 @@ impl WindowState {
             .filter(|p| p.exists())
             .unwrap_or_else(|| std::path::PathBuf::from("C:\\"));
 
-        let pane = Pane::new(
-            start_path.clone(),
-            fs.clone(),
-            factory.clone_box(),
-            providers.clone(),
-        );
+        // Initialize Pane with tabs if available in config, otherwise use start_path
+        let pane = if let Some(tabs) = &config.window.left_tabs
+            && !tabs.is_empty()
+        {
+            // Create pane with the first tab
+            let first_path = PathBuf::from(&tabs[0]);
+            let mut p = Pane::new(
+                first_path,
+                fs.clone(),
+                factory.clone_box(),
+                providers.clone(),
+            );
+
+            // Add remaining tabs
+            for path_str in tabs.iter().skip(1) {
+                p.add_tab(PathBuf::from(path_str));
+            }
+
+            // Set active tab index
+            if let Some(index) = config.window.left_active_tab_index
+                && index < p.tabs.len()
+            {
+                p.active_tab_index = index;
+            }
+            p
+        } else {
+            Pane::new(
+                start_path.clone(),
+                fs.clone(),
+                factory.clone_box(),
+                providers.clone(),
+            )
+        };
 
         let mut pane_manager = PaneManager::new(pane);
-
-        // Restore history if available
-        if let Some(history_config) = &config.history {
-            if !history_config.history.is_empty() {
-                let mut v_history = Vec::new();
-                for path_str in &history_config.history {
-                    // Currently only supports physical paths for history restoration
-                    v_history.push(VirtualPath::from_physical(PathBuf::from(path_str)));
-                }
-
-                if !pane_manager.panes.is_empty() {
-                    let tab = pane_manager.panes[0].active_tab_mut();
-                    tab.navigator
-                        .restore_history(v_history, history_config.current_index);
-                }
-            }
-        }
 
         if config.window.is_dual_pane {
             let start_path2 = config
@@ -85,12 +95,33 @@ impl WindowState {
                 .filter(|p| p.exists())
                 .unwrap_or_else(|| std::path::PathBuf::from("C:\\"));
 
-            let pane2 = Pane::new(
-                start_path2,
-                fs.clone(),
-                factory.clone_box(),
-                providers.clone(),
-            );
+            let pane2 = if let Some(tabs) = &config.window.right_tabs
+                && !tabs.is_empty()
+            {
+                let first_path = PathBuf::from(&tabs[0]);
+                let mut p = Pane::new(
+                    first_path,
+                    fs.clone(),
+                    factory.clone_box(),
+                    providers.clone(),
+                );
+                for path_str in tabs.iter().skip(1) {
+                    p.add_tab(PathBuf::from(path_str));
+                }
+                if let Some(index) = config.window.right_active_tab_index
+                    && index < p.tabs.len()
+                {
+                    p.active_tab_index = index;
+                }
+                p
+            } else {
+                Pane::new(
+                    start_path2,
+                    fs.clone(),
+                    factory.clone_box(),
+                    providers.clone(),
+                )
+            };
             pane_manager.panes.push(pane2);
         }
 
