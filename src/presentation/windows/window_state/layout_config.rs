@@ -180,6 +180,9 @@ impl WindowState {
                 config.window.right_pane_path = None;
             }
 
+            // Save history
+            config.history = Some(self.history_manager.to_config());
+
             if let Err(e) = repo.save(&config) {
                 log::error!("Failed to save config: {:?}", e);
             }

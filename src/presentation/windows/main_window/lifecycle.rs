@@ -2,9 +2,9 @@ use crate::presentation::windows::main_window_initializer::MainWindowInitializer
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, GWLP_USERDATA, GetWindowPlacement, PostQuitMessage, SW_SHOWMAXIMIZED,
-    SetWindowLongPtrW, WA_ACTIVE, WA_CLICKACTIVE, WINDOWPLACEMENT, WM_ACTIVATE, WM_CLOSE,
-    WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION,
+    CREATESTRUCTW, GWLP_USERDATA, PostQuitMessage, SetWindowLongPtrW, WA_ACTIVE, WA_CLICKACTIVE,
+    WM_ACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_NCCREATE, WM_NCDESTROY,
+    WM_QUERYENDSESSION,
 };
 
 /// # Safety
@@ -67,22 +67,7 @@ unsafe fn handle_wm_destroy(window: HWND, state_ptr: *mut WindowState) {
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };
 
-        if let Some(config_repo) = &state.config_repository {
-            let mut config = config_repo.load();
-            let mut placement = WINDOWPLACEMENT {
-                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                ..Default::default()
-            };
-            if unsafe { GetWindowPlacement(window, &mut placement).is_ok() } {
-                config.window.x = placement.rcNormalPosition.left;
-                config.window.y = placement.rcNormalPosition.top;
-                config.window.width =
-                    placement.rcNormalPosition.right - placement.rcNormalPosition.left;
-                config.window.height =
-                    placement.rcNormalPosition.bottom - placement.rcNormalPosition.top;
-                config.window.is_maximized = placement.showCmd == SW_SHOWMAXIMIZED.0 as u32;
-            }
-            config.window.splitter_pos = Some(state.layout_state.pane_splitter_pos);
+        if let Some(_config_repo) = &state.config_repository {
             state.save_config(Some(window));
         }
 

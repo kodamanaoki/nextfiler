@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-const MAX_HISTORY: usize = 20;
+use crate::domain::config::HistoryConfig;
+
+const MAX_HISTORY: usize = 10;
 
 pub struct HistoryManager {
     history: Mutex<VecDeque<String>>, // Past entries
@@ -60,6 +62,30 @@ impl HistoryManager {
     // For dialog navigation
     // We might need an iterator-like state, but usually the UI handles the index.
     // The manager just provides the data.
+
+    pub fn load_state(&self, config: &HistoryConfig) {
+        let mut hist = self.history.lock().expect("Poisoned lock");
+        hist.clear();
+        for item in &config.history {
+            hist.push_back(item.clone());
+        }
+
+        let mut reg = self.registered.lock().expect("Poisoned lock");
+        reg.clear();
+        for item in &config.registered {
+            reg.push(item.clone());
+        }
+    }
+
+    pub fn to_config(&self) -> HistoryConfig {
+        let hist = self.history.lock().expect("Poisoned lock");
+        let reg = self.registered.lock().expect("Poisoned lock");
+
+        HistoryConfig {
+            history: hist.iter().cloned().collect(),
+            registered: reg.clone(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -146,5 +172,28 @@ mod tests {
         assert_eq!(registered.len(), 2);
         assert_eq!(registered[0], "path/a");
         assert_eq!(registered[1], "path/b");
+    }
+    #[test]
+    fn test_load_and_export_state() {
+        let manager = HistoryManager::new();
+        let config = HistoryConfig {
+            history: vec!["path/1".to_string(), "path/2".to_string()],
+            registered: vec!["reg/1".to_string()],
+        };
+
+        manager.load_state(&config);
+
+        let history = manager.get_history();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0], "path/1");
+        assert_eq!(history[1], "path/2");
+
+        let registered = manager.get_registered();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0], "reg/1");
+
+        let exported = manager.to_config();
+        assert_eq!(exported.history.len(), 2);
+        assert_eq!(exported.registered.len(), 1);
     }
 }

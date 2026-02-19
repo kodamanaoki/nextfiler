@@ -55,6 +55,11 @@ impl MainWindow {
 
             let config = config_repository.load();
 
+            // Load history state
+            if let Some(history_config) = &config.history {
+                history_manager.load_state(history_config);
+            }
+
             // Create FileService using FileOperationWindowsNotifier with dummy handle
             let notifier = Arc::new(
                 crate::application::file_service::FileOperationWindowsNotifier::new(HWND(

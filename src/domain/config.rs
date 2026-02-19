@@ -5,6 +5,13 @@ pub struct AppConfig {
     pub window: WindowConfig,
     pub language: Option<String>,
     pub theme: Option<ThemeConfig>,
+    pub history: Option<HistoryConfig>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct HistoryConfig {
+    pub history: Vec<String>,
+    pub registered: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -117,5 +124,31 @@ mod tests {
         let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
 
         assert_eq!(loaded.language, Some("ja".to_string()));
+    }
+
+    #[test]
+    fn test_history_config_default() {
+        let config = HistoryConfig::default();
+        assert!(config.history.is_empty());
+        assert!(config.registered.is_empty());
+    }
+
+    #[test]
+    fn test_app_config_with_history() {
+        let mut config = AppConfig::default();
+        let history_config = HistoryConfig {
+            history: vec!["C:\\test1".to_string(), "C:\\test2".to_string()],
+            registered: vec!["D:\\data".to_string()],
+        };
+        config.history = Some(history_config);
+
+        let toml_str = toml::to_string(&config).expect("Failed to serialize");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+
+        let history = loaded.history.expect("History should be present");
+        assert_eq!(history.history.len(), 2);
+        assert_eq!(history.history[0], "C:\\test1");
+        assert_eq!(history.registered.len(), 1);
+        assert_eq!(history.registered[0], "D:\\data");
     }
 }
