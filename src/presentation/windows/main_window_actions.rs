@@ -174,6 +174,13 @@ impl MainWindowActions {
                 return result;
             }
 
+            // Check TabControl
+            if let Some(result) =
+                unsafe { super::tab_notify_handler::handle(state, window, lparam, nmhdr, code) }
+            {
+                return result;
+            }
+
             // Check ListView
             if let Some(result) = unsafe {
                 super::listview_notify_handler::handle(state, window, lparam, nmhdr, code)

@@ -27,35 +27,40 @@ pub unsafe fn handle(
         }
 
         if let Some(idx) = pane_idx {
-            // Get current selection from TabControl
-            let pane = &mut state.pane_manager.panes[idx];
-            let active_tab_index = pane.active_tab_index;
-
-            // TCM_GETCURSEL 相当の処理をトレイト経由で行う
-            // ここでは tab_notify_handler が unsafe 関数であり、かつ TabControlOperation は spec で定義されている
-            // pane.tab_control は Option<Box<dyn TabControlOperation>>
-
-            if let Some(tc) = &pane.tab_control
-                && let Some(new_tab_index) = tc.get_current_sel()
-                && new_tab_index < pane.tabs.len()
-                && new_tab_index != active_tab_index
+            let mut switched = false;
+            // Handle pane updates in a separate scope to end the mutable borrow of state
             {
-                // Hide current list view
-                if let Some(lv) = &pane.active_tab().list_view {
-                    lv.set_visible(false);
-                }
+                let pane = &mut state.pane_manager.panes[idx];
+                let active_tab_index = pane.active_tab_index;
 
-                // Switch tab
-                pane.active_tab_index = new_tab_index;
+                if let Some(tc) = &pane.tab_control
+                    && let Some(new_tab_index) = tc.get_current_sel()
+                    && new_tab_index < pane.tabs.len()
+                    && new_tab_index != active_tab_index
+                {
+                    // Hide current list view
+                    if let Some(lv) = &pane.active_tab().list_view {
+                        lv.set_visible(false);
+                    }
+
+                    // Switch tab
+                    pane.active_tab_index = new_tab_index;
+                    switched = true;
+
+                    // Show new list view
+                    if let Some(lv) = &pane.active_tab().list_view {
+                        lv.set_visible(true);
+                    }
+                }
+            }
+
+            if switched {
                 state.pane_manager.active_pane_index = idx;
 
-                // Show new list view
-                if let Some(lv) = &pane.active_tab().list_view {
-                    lv.set_visible(true);
+                // Refresh pane to populate items in the new ListView
+                if let Err(e) = state.refresh_pane(idx, None) {
+                    log::error!("Failed to refresh pane {}: {}", idx, e);
                 }
-
-                // Refresh UI
-                state.update_ui_state();
 
                 // Restore focus to the list view in the active tab
                 state.restore_active_pane_focus();
@@ -87,13 +92,6 @@ pub unsafe fn handle(
                 if tc_handle == hwnd_from {
                     pane_idx = Some(i);
                     break;
-                } else {
-                    log::debug!(
-                        "[TabNotify] Handle mismatch for pane {}: notify={:?}, current={:?}",
-                        i,
-                        hwnd_from,
-                        tc_handle
-                    );
                 }
             }
         }
@@ -102,7 +100,6 @@ pub unsafe fn handle(
             && state.pane_manager.active_pane_index != idx
         {
             // アクティブペインを更新
-            log::info!("[TabNotify] Switching active pane to {}", idx);
             state.pane_manager.active_pane_index = idx;
             state.update_ui_state();
             state.restore_active_pane_focus();

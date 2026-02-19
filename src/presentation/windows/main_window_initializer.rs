@@ -48,8 +48,6 @@ impl MainWindowInitializer {
 
         let _ = menu::create_menu(window);
 
-        let listview =
-            crate::presentation::components::listview::ListView::new(window, id::LIST_VIEW);
         let address_bar =
             crate::presentation::components::address_bar::AddressBar::new(window, id::ADDRESS_BAR);
         let toolbar = Toolbar::new(window, id::DRIVE_BAR);
@@ -60,39 +58,6 @@ impl MainWindowInitializer {
             state.file_system.clone(),
         );
 
-        if let Ok(lv) = listview {
-            let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
-            boxed_lv.set_columns();
-            state.pane_manager.panes[0].active_tab_mut().list_view = Some(boxed_lv);
-        }
-
-        // Initialize TabControl for Pane 0
-        if let Ok(tc1) =
-            crate::presentation::components::tab_control::TabControl::new(window, id::TAB_CONTROL_1)
-        {
-            state.pane_manager.panes[0].tab_control = Some(Box::new(tc1));
-            state.pane_manager.panes[0].sync_tabs();
-        }
-
-        // If dual pane, we need to create the second listview
-        if state.pane_manager.panes.len() == 2 {
-            if let Ok(lv2) =
-                crate::presentation::components::listview::ListView::new(window, id::LIST_VIEW_2)
-            {
-                let boxed_lv2: Box<dyn ListViewOperation> = Box::new(lv2);
-                boxed_lv2.set_columns();
-                state.pane_manager.panes[1].active_tab_mut().list_view = Some(boxed_lv2);
-            }
-
-            // Initialize TabControl for Pane 1
-            if let Ok(tc2) = crate::presentation::components::tab_control::TabControl::new(
-                window,
-                id::TAB_CONTROL_2,
-            ) {
-                state.pane_manager.panes[1].tab_control = Some(Box::new(tc2));
-                state.pane_manager.panes[1].sync_tabs();
-            }
-        }
         if let Ok(ab) = address_bar {
             // Populate history from history manager
             let history = state.history_manager.get_history();
@@ -104,6 +69,43 @@ impl MainWindowInitializer {
                 ab.add_history(&r);
             }
             state.ui_components.address_bar = Some(ab);
+        }
+
+        // Initialize Panes (ListViews and TabControls)
+        for (pane_idx, pane) in state.pane_manager.panes.iter_mut().enumerate() {
+            let lv_id = if pane_idx == 0 {
+                id::LIST_VIEW
+            } else {
+                id::LIST_VIEW_2
+            };
+            let tc_id = if pane_idx == 0 {
+                id::TAB_CONTROL_1
+            } else {
+                id::TAB_CONTROL_2
+            };
+
+            // Create ListView for each tab
+            for (tab_idx, tab) in pane.tabs.iter_mut().enumerate() {
+                if let Ok(lv) =
+                    crate::presentation::components::listview::ListView::new(window, lv_id)
+                {
+                    let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
+                    boxed_lv.set_columns();
+                    // Set visibility: only active tab is visible
+                    let is_active = tab_idx == pane.active_tab_index;
+                    boxed_lv.set_visible(is_active);
+
+                    tab.list_view = Some(boxed_lv);
+                }
+            }
+
+            // Initialize TabControl
+            if let Ok(tc) =
+                crate::presentation::components::tab_control::TabControl::new(window, tc_id)
+            {
+                pane.tab_control = Some(Box::new(tc));
+                pane.sync_tabs();
+            }
         }
         if let Ok(tb) = toolbar {
             // Populate drives directly
