@@ -27,9 +27,15 @@ impl ControlEventHandler {
                     .set_path(vpath)
                     .is_ok()
                 {
-                    state.history_manager.add_history(drive_str.clone());
+                    let normalized_path = state.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .navigator
+                        .get_current_path()
+                        .display_path();
+
+                    state.history_manager.add_history(normalized_path.clone());
                     if let Some(ab) = &state.ui_components.address_bar {
-                        ab.add_history(&drive_str);
+                        ab.add_history(&normalized_path);
                     }
                     let _ = state.refresh_active_pane(Some(""));
                     if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view {

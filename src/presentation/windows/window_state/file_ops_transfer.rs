@@ -64,19 +64,24 @@ impl WindowState {
                         None
                     })
                 {
-                    // Add to history
-                    self.history_manager.add_history(dest_str.clone());
-                    if let Some(ab) = &self.ui_components.address_bar {
-                        ab.add_history(&dest_str);
-                    }
-
                     let raw_path = PathBuf::from(dest_str);
                     let dest_path = if raw_path.is_relative() {
                         let current = self.pane_manager.panes[active_idx].get_current_path();
-                        crate::domain::virtual_path::normalize_path_buf(&current.to_path_buf().join(raw_path))
+                        crate::domain::virtual_path::normalize_path_buf(
+                            &current.to_path_buf().join(raw_path),
+                        )
                     } else {
                         crate::domain::virtual_path::normalize_path_buf(&raw_path)
                     };
+
+                    let dest_path_str = dest_path.to_string_lossy().to_string();
+
+                    // Add normalized path to history
+                    self.history_manager.add_history(dest_path_str.clone());
+                    if let Some(ab) = &self.ui_components.address_bar {
+                        ab.add_history(&dest_path_str);
+                    }
+
                     self.handle_copy_move_paths(paths, dest_path, is_move);
                 }
             }

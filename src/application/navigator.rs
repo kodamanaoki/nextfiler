@@ -2,7 +2,7 @@ use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider}
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 use std::sync::Arc;
 
 pub struct Navigator {
@@ -53,7 +53,22 @@ impl Navigator {
     }
 
     pub fn set_path(&mut self, path: VirtualPath) -> Result<Vec<FileItem>, AppError> {
-        let path = path.normalize();
+        let mut path = path.normalize();
+
+        // ルート相対パス（例: `\`）の解決
+        if let VirtualPath::Physical(p) = &path
+            && p.is_relative()
+            && (p.starts_with("\\") || p.starts_with("/"))
+            && let VirtualPath::Physical(current_p) = &self.current_path
+            && let Some(Component::Prefix(prefix)) = current_p.components().next()
+        {
+            // 現在のパスからドライブレターを取得して結合する
+            let drive = prefix.as_os_str();
+            let mut resolved = PathBuf::from(drive);
+            resolved.push(p);
+            path = VirtualPath::Physical(resolved).normalize();
+        }
+
         match &path {
             VirtualPath::Physical(p) => {
                 if !self.local_fs.exists(p) {
@@ -480,6 +495,23 @@ mod tests {
         assert_eq!(
             nav.get_current_path(),
             &VirtualPath::Physical(PathBuf::from("C:\\test"))
+        );
+    }
+
+    #[test]
+    fn test_navigator_root_relative_resolution() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\test"]));
+        let mut nav = Navigator::new(fs, Box::new(MockFactory), vec![], PathBuf::from("C:\\test"));
+
+        // Navigate using root-relative path "\"
+        let p = VirtualPath::Physical(PathBuf::from("\\"));
+        let result = nav.set_path(p);
+        assert!(result.is_ok());
+
+        // Should be resolved to "C:\"
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("C:\\"))
         );
     }
 
