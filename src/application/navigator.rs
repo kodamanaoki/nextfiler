@@ -58,8 +58,8 @@ impl Navigator {
             VirtualPath::Physical(p) => {
                 if !self.local_fs.exists(p) {
                     return Err(AppError::PathNotFound(format!(
-                        "Path does not exist: {:?}",
-                        p
+                        "Path does not exist: {}",
+                        p.display()
                     )));
                 }
                 self.current_fs = self.local_fs.clone();
@@ -85,8 +85,8 @@ impl Navigator {
                         .find(|p| p.supports(archive_path))
                         .ok_or_else(|| {
                             AppError::ArchiveError(format!(
-                                "No provider found for archive: {:?}",
-                                archive_path
+                                "No provider found for archive: {}",
+                                archive_path.display()
                             ))
                         })?;
 
@@ -97,8 +97,8 @@ impl Navigator {
 
                 if !self.current_fs.exists(internal_path) {
                     return Err(AppError::PathNotFound(format!(
-                        "Path does not exist in archive: {:?}",
-                        internal_path
+                        "Path does not exist in archive: {}",
+                        internal_path.display()
                     )));
                 }
             }
@@ -175,8 +175,8 @@ impl Navigator {
                     .find(|p| p.supports(archive_path))
                     .ok_or_else(|| {
                         AppError::ArchiveError(format!(
-                            "No provider found for archive: {:?}",
-                            archive_path
+                            "No provider found for archive: {}",
+                            archive_path.display()
                         ))
                     })?;
 
