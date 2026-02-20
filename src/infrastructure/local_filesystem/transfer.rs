@@ -1,4 +1,5 @@
 use crate::domain::error::AppError;
+use crate::infrastructure::local_filesystem::validation;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
@@ -125,6 +126,7 @@ pub fn move_items(
 }
 
 pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
+    validation::validate_file_name(new_name)?;
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));

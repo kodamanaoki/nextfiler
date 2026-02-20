@@ -7,6 +7,7 @@ pub mod archive;
 pub mod crud;
 pub mod query;
 pub mod transfer;
+pub mod validation;
 
 #[cfg(test)]
 #[path = "local_filesystem/tests.rs"]

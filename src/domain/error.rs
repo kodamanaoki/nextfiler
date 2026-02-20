@@ -18,6 +18,9 @@ pub enum AppError {
     #[error("Invalid path: {0}")]
     InvalidPath(String),
 
+    #[error("Invalid file name: {0}")]
+    InvalidFileName(String),
+
     #[error("Operation cancelled")]
     OperationCancelled,
 
@@ -40,6 +43,7 @@ impl AppError {
             AppError::PathNotFound(_) => "error-path-not-found",
             AppError::AlreadyExists(_) => "error-already-exists",
             AppError::InvalidPath(_) => "error-invalid-path",
+            AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::OperationCancelled => "error-operation-cancelled",
             AppError::ArchiveError(_) => "error-archive-error",
             AppError::ConfigError(_) => "error-config-error",

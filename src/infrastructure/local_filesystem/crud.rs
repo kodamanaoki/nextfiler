@@ -1,5 +1,6 @@
 use crate::domain::error::AppError;
 use crate::infrastructure::filetime_utils::system_time_to_filetime;
+use crate::infrastructure::local_filesystem::validation;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -40,6 +41,9 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<(), AppError> {
         .file_name()
         .ok_or_else(|| AppError::InvalidPath("Invalid path: no file name".to_string()))?
         .to_string_lossy();
+
+    validation::validate_file_name(&folder_name)?;
+
     let folder_name_wide: Vec<u16> = folder_name
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -90,12 +94,14 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<(), AppError> {
 }
 
 pub fn create_file(parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+    validation::validate_file_name(base_name)?;
     let target_path = parent_path.join(base_name);
     std::fs::File::create(&target_path).map_err(AppError::Io)?;
     Ok(target_path)
 }
 
 pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
+    validation::validate_file_name(new_name)?;
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
