@@ -30,6 +30,11 @@ pub fn copy_items(
             .SetOperationFlags(FOF_ALLOWUNDO)
             .map_err(|e| AppError::Io(e.into()))?;
 
+        // 宛先ディレクトリのバリデーション
+        if let Some(name) = dest.file_name() {
+            validation::validate_file_name(&name.to_string_lossy())?;
+        }
+
         if !dest.exists()
             && let Err(e) = std::fs::create_dir_all(dest)
         {
@@ -88,6 +93,11 @@ pub fn move_items(
         file_op
             .SetOperationFlags(FOF_ALLOWUNDO)
             .map_err(|e| AppError::Io(e.into()))?;
+
+        // 宛先ディレクトリのバリデーション
+        if let Some(name) = dest.file_name() {
+            validation::validate_file_name(&name.to_string_lossy())?;
+        }
 
         if !dest.exists()
             && let Err(e) = std::fs::create_dir_all(dest)

@@ -35,22 +35,20 @@ pub fn validate_file_name(name: &str) -> Result<(), AppError> {
     }
 
     // 5. システム予約名のチェック (CON, PRN, AUX, NUL, COM1-9, LPT1-9)
-    // 拡張子を除いたベース名で比較する
-    let base_name = if let Some(dot_pos) = name.find('.') {
-        &name[..dot_pos]
-    } else {
-        name
-    };
-
+    // 名前が予約名そのもの、または「予約名 + .拡張子」である場合に弾く
     let reserved_names = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
     ];
 
-    if reserved_names
-        .iter()
-        .any(|&r| base_name.eq_ignore_ascii_case(r))
-    {
+    // ファイル名（またはディレクトリ名）から、最初のドットより前を取得
+    let stem = if let Some(dot_pos) = name.find('.') {
+        name[..dot_pos].trim_end()
+    } else {
+        name.trim_end()
+    };
+
+    if reserved_names.iter().any(|&r| stem.eq_ignore_ascii_case(r)) {
         return Err(AppError::InvalidFileName(format!(
             "File name is a reserved system name: {}",
             name
@@ -112,5 +110,12 @@ mod tests {
 
         // 予約名を含むが予約名そのものではない場合はOK
         assert!(validate_file_name("CONTACT").is_ok());
+
+        // 拡張子付きや末尾スペース付きの予約名
+        assert!(validate_file_name("CON.txt").is_err());
+        assert!(validate_file_name("con.bak").is_err());
+        assert!(validate_file_name("CON ").is_err());
+        assert!(validate_file_name("CON.").is_err());
+        assert!(validate_file_name("AUX .txt").is_err());
     }
 }

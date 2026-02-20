@@ -5,7 +5,6 @@
 ## 🧪 テスト拡充 (Testing)
 - [ ] **UIコンポーネントの抽象化**: Windows API (SendMessage等) に依存するロジックの更なるテスト自動化 (#2)
 - [ ] **ArchiveFileSystem**: テストモジュールの新規作成 (#2)
-- [x] **Domain/FileName**: 禁止文字（`\/:*?"<>|`）のバリデーション検証
 
 ## 🔧 リファクタリング (Refactoring)
 - [ ] **コンテキストメニュー構築ロジックの分離**: `main_window_actions.rs` 内のメニュー構築ロジックを `MenuBuilder` 等に分離し、動的な変更を容易にする

@@ -1,6 +1,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
+use crate::infrastructure::local_filesystem::validation;
 use std::path::Path;
 use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows::Win32::Storage::FileSystem::{
@@ -10,6 +11,13 @@ use windows::Win32::Storage::FileSystem::{
 use windows::core::PCWSTR;
 
 pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
+    // パスの各コンポーネントを検証
+    for component in path.components() {
+        if let std::path::Component::Normal(name) = component {
+            validation::validate_file_name(&name.to_string_lossy())?;
+        }
+    }
+
     let mut items = Vec::new();
 
     if let Some(parent) = path.parent() {
@@ -112,6 +120,15 @@ pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
 }
 
 pub fn exists(path: &Path) -> bool {
+    // 予約名などが含まれるパスの場合は、存在しないものとして扱う（あるいはバリデーションエラーにするべきだが、
+    // シグネチャが bool なので false を返すのが安全）
+    for component in path.components() {
+        if let std::path::Component::Normal(name) = component {
+            if validation::validate_file_name(&name.to_string_lossy()).is_err() {
+                return false;
+            }
+        }
+    }
     path.exists()
 }
 
@@ -132,6 +149,11 @@ pub fn list_drives() -> Result<Vec<String>, AppError> {
 }
 
 pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
+    for component in path.components() {
+        if let std::path::Component::Normal(name) = component {
+            validation::validate_file_name(&name.to_string_lossy())?;
+        }
+    }
     let path_str = path.to_string_lossy().to_string();
     let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
     let mut find_data = WIN32_FIND_DATAW::default();
