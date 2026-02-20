@@ -72,12 +72,26 @@ impl TreeView {
             Ok(Self { handle })
         }
     }
+}
 
-    pub fn get_handle(&self) -> HWND {
+impl crate::presentation::components::specs::TreeViewOperation for TreeView {
+    fn get_handle(&self) -> HWND {
         self.handle
     }
 
-    pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
+    fn set_focus(&self) {
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.handle));
+        }
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, true);
+        }
+    }
+
+    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                 self.handle,
@@ -91,7 +105,7 @@ impl TreeView {
         }
     }
 
-    pub fn set_visible(&self, visible: bool) {
+    fn set_visible(&self, visible: bool) {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
                 self.handle,
@@ -104,7 +118,7 @@ impl TreeView {
         }
     }
 
-    pub fn insert_item(
+    fn insert_item(
         &self,
         text: &str,
         parent: Option<isize>,
@@ -145,8 +159,7 @@ impl TreeView {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn delete_all_items(&self) {
+    fn delete_all_items(&self) {
         unsafe {
             SendMessageW(
                 self.handle,
@@ -164,7 +177,7 @@ impl TreeView {
         }
     }
 
-    pub fn delete_children(&self, h_item: isize) {
+    fn delete_children(&self, h_item: isize) {
         unsafe {
             // 子要素があるか確認
             let mut h_child = SendMessageW(
@@ -195,8 +208,7 @@ impl TreeView {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn expand(&self, h_item: isize) {
+    fn expand(&self, h_item: isize) {
         unsafe {
             SendMessageW(
                 self.handle,
@@ -207,8 +219,7 @@ impl TreeView {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn get_selected_item(&self) -> isize {
+    fn get_selected_item(&self) -> isize {
         unsafe {
             let h_item = SendMessageW(
                 self.handle,
@@ -220,7 +231,54 @@ impl TreeView {
         }
     }
 
-    pub fn select_item(&self, h_item: isize) {
+    fn get_child(&self, h_item: isize) -> isize {
+        unsafe {
+            let h_child = SendMessageW(
+                self.handle,
+                TVM_GETNEXTITEM,
+                Some(WPARAM(TVGN_CHILD as usize)),
+                Some(LPARAM(h_item)),
+            );
+            h_child.0 as isize
+        }
+    }
+
+    fn get_item_text(&self, h_item: isize) -> String {
+        use crate::presentation::constants::layout::MAX_PATH_BUFFER_SIZE;
+        let mut buffer = [0u16; MAX_PATH_BUFFER_SIZE];
+        let mut item = TVITEMW {
+            mask: TVIF_TEXT,
+            hItem: windows::Win32::UI::Controls::HTREEITEM(h_item),
+            pszText: windows::core::PWSTR(buffer.as_mut_ptr()),
+            cchTextMax: MAX_PATH_BUFFER_SIZE as i32,
+            ..Default::default()
+        };
+
+        unsafe {
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::TVM_GETITEMW,
+                Some(WPARAM(0)),
+                Some(LPARAM(&mut item as *mut _ as isize)),
+            );
+        }
+
+        let text = String::from_utf16_lossy(&buffer);
+        text.trim_matches(char::from(0)).to_string()
+    }
+
+    fn delete_item(&self, h_item: isize) {
+        unsafe {
+            SendMessageW(
+                self.handle,
+                TVM_DELETEITEM,
+                Some(WPARAM(0)),
+                Some(LPARAM(h_item)),
+            );
+        }
+    }
+
+    fn select_item(&self, h_item: isize) {
         unsafe {
             SendMessageW(
                 self.handle,
@@ -231,8 +289,7 @@ impl TreeView {
         }
     }
 
-    /// テーマとフォントを適用する
-    pub fn apply_theme(&self, theme: &Theme, font: HFONT) {
+    fn apply_theme(&self, theme: &Theme, font: HFONT) {
         unsafe {
             // フォントの適用
             SendMessageW(

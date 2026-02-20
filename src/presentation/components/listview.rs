@@ -96,6 +96,18 @@ impl super::specs::ListViewOperation for ListView {
         self.handle
     }
 
+    fn set_focus(&self) {
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.handle));
+        }
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, true);
+        }
+    }
+
     fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(

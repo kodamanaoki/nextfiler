@@ -225,11 +225,23 @@ impl super::specs::TabControlOperation for TabControl {
         self.handle
     }
 
+    fn set_focus(&self) {
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.handle));
+        }
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, true);
+        }
+    }
+
     fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                 self.handle,
-                None,
+                Some(windows::Win32::Foundation::HWND(std::ptr::null_mut())),
                 x,
                 y,
                 width,
@@ -393,6 +405,27 @@ impl super::specs::TabControlOperation for TabControl {
 
     fn get_tab_index_from_close_button(&self, button_handle: HWND) -> Option<usize> {
         self.close_buttons.iter().position(|&h| h == button_handle)
+    }
+
+    fn hit_test(&self, pt: POINT) -> Option<usize> {
+        unsafe {
+            use windows::Win32::UI::Controls::{TCHITTESTINFO, TCHT_ONITEM, TCM_HITTEST};
+            let mut hit_test = TCHITTESTINFO {
+                pt,
+                flags: TCHT_ONITEM,
+            };
+            let res = SendMessageW(
+                self.handle,
+                TCM_HITTEST,
+                None,
+                Some(LPARAM(&mut hit_test as *mut _ as isize)),
+            );
+            if res.0 >= 0 {
+                Some(res.0 as usize)
+            } else {
+                None
+            }
+        }
     }
 }
 

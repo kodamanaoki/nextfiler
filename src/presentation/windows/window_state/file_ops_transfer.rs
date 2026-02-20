@@ -1,4 +1,5 @@
 use super::WindowState;
+use crate::presentation::components::specs::AddressBarOperation;
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 

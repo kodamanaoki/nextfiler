@@ -3,6 +3,7 @@
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
 // KEY constants are no longer needed here as logic is moved to key_mapping
+use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;

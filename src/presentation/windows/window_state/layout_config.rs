@@ -1,4 +1,5 @@
 use super::WindowState;
+use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
 use crate::presentation::windows::window_state::FocusedPane;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
@@ -52,7 +53,7 @@ impl WindowState {
 
         // Address Bar
         if let Some(ab) = &self.ui_components.address_bar {
-            ab.set_font(ui_font);
+            ab.apply_font(ui_font);
         }
 
         // Toolbar (includes DriveBar)

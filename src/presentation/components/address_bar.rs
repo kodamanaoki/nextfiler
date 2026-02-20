@@ -33,19 +33,33 @@ impl AddressBar {
             Ok(Self { handle })
         }
     }
+}
 
-    pub fn get_handle(&self) -> HWND {
+impl crate::presentation::components::specs::AddressBarOperation for AddressBar {
+    fn get_handle(&self) -> HWND {
         self.handle
     }
 
-    pub fn set_path(&self, path: &str) {
+    fn set_focus(&self) {
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.handle));
+        }
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, true);
+        }
+    }
+
+    fn set_path(&self, path: &str) {
         unsafe {
             let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             let _ = SetWindowTextW(self.handle, PCWSTR(path_wide.as_ptr()));
         }
     }
 
-    pub fn get_path(&self) -> String {
+    fn get_path(&self) -> String {
         unsafe {
             let len = GetWindowTextLengthW(self.handle);
             if len == 0 {
@@ -58,11 +72,44 @@ impl AddressBar {
         }
     }
 
-    pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
+    fn get_selected_history(&self) -> Option<String> {
+        let index = unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::CB_GETCURSEL;
+            SendMessageW(self.handle, CB_GETCURSEL, None, None)
+        };
+        if index.0 < 0 {
+            return None;
+        }
+        let len = unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::CB_GETLBTEXTLEN;
+            SendMessageW(
+                self.handle,
+                CB_GETLBTEXTLEN,
+                Some(WPARAM(index.0 as usize)),
+                None,
+            )
+        };
+        if len.0 < 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; len.0 as usize + 1];
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::CB_GETLBTEXT;
+            SendMessageW(
+                self.handle,
+                CB_GETLBTEXT,
+                Some(WPARAM(index.0 as usize)),
+                Some(LPARAM(buffer.as_mut_ptr() as isize)),
+            );
+            Some(String::from_utf16_lossy(&buffer[..len.0 as usize]))
+        }
+    }
+
+    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                 self.handle,
-                None,
+                Some(windows::Win32::Foundation::HWND(std::ptr::null_mut())),
                 x,
                 y,
                 width,
@@ -72,7 +119,7 @@ impl AddressBar {
         }
     }
 
-    pub fn add_history(&self, path: &str) {
+    fn add_history(&self, path: &str) {
         unsafe {
             let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
             SendMessageW(
@@ -84,13 +131,7 @@ impl AddressBar {
         }
     }
 
-    pub fn set_focus(&self) {
-        unsafe {
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.handle));
-        }
-    }
-
-    pub fn select_all(&self) {
+    fn select_all(&self) {
         unsafe {
             SendMessageW(
                 self.handle,
@@ -101,12 +142,12 @@ impl AddressBar {
         }
     }
 
-    pub fn set_font(&self, h_font: windows::Win32::Graphics::Gdi::HFONT) {
+    fn apply_font(&self, font: windows::Win32::Graphics::Gdi::HFONT) {
         unsafe {
             SendMessageW(
                 self.handle,
                 WM_SETFONT,
-                Some(WPARAM(h_font.0 as usize)),
+                Some(WPARAM(font.0 as usize)),
                 Some(LPARAM(1)),
             );
         }

@@ -33,18 +33,40 @@ impl DriveBar {
             Ok(Self { handle })
         }
     }
+}
 
-    pub fn get_handle(&self) -> HWND {
+impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
+    fn get_handle(&self) -> HWND {
         self.handle
     }
 
-    pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
+    fn set_focus(&self) {
         unsafe {
-            let _ = SetWindowPos(self.handle, None, x, y, width, height, SWP_NOZORDER);
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.handle));
         }
     }
 
-    pub fn add_drive(&self, drive: &str) {
+    fn invalidate(&self) {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, true);
+        }
+    }
+
+    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.handle,
+                Some(windows::Win32::Foundation::HWND(std::ptr::null_mut())),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER,
+            );
+        }
+    }
+
+    fn add_drive(&self, drive: &str) {
         unsafe {
             let wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
             SendMessageW(
@@ -56,7 +78,7 @@ impl DriveBar {
         }
     }
 
-    pub fn get_selected_drive(&self) -> Option<String> {
+    fn get_selected_drive(&self) -> Option<String> {
         unsafe {
             let index = SendMessageW(self.handle, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
             if index < 0 {
@@ -86,7 +108,7 @@ impl DriveBar {
         }
     }
 
-    pub fn select_drive_from_path(&self, path: &str) {
+    fn select_drive_from_path(&self, path: &str) {
         // Simple logic: extract "X:" from path and find it in combobox
         let path = std::path::Path::new(path);
         if let Some(std::path::Component::Prefix(prefix_component)) = path.components().next()
@@ -118,7 +140,7 @@ impl DriveBar {
         }
     }
 
-    pub fn set_item_height(&self, index: i32, height: i32) {
+    fn set_item_height(&self, index: i32, height: i32) {
         unsafe {
             SendMessageW(
                 self.handle,
@@ -129,12 +151,12 @@ impl DriveBar {
         }
     }
 
-    pub fn set_font(&self, h_font: windows::Win32::Graphics::Gdi::HFONT) {
+    fn apply_font(&self, font: windows::Win32::Graphics::Gdi::HFONT) {
         unsafe {
             SendMessageW(
                 self.handle,
                 WM_SETFONT,
-                Some(WPARAM(h_font.0 as usize)),
+                Some(WPARAM(font.0 as usize)),
                 Some(LPARAM(1)),
             );
         }

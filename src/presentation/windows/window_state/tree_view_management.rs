@@ -1,4 +1,5 @@
 use super::WindowState;
+use crate::presentation::components::specs::TreeViewOperation;
 use std::path::{Path, PathBuf};
 
 impl WindowState {
@@ -66,73 +67,33 @@ impl WindowState {
     /// 指定されたツリー項目の子要素を読み込んで挿入する
     pub fn populate_tree_children(&mut self, h_item: isize, path: &Path) {
         if let Some(tv) = &self.tree_view_state.view {
-            let tv_hwnd = tv.get_handle();
-            unsafe {
-                use windows::Win32::Foundation::{LPARAM, WPARAM};
-                use windows::Win32::UI::Controls::{
-                    HTREEITEM, TVGN_CHILD, TVIF_TEXT, TVITEMW, TVM_DELETEITEM, TVM_GETITEMW,
-                    TVM_GETNEXTITEM,
-                };
-                use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+            let h_child = tv.get_child(h_item);
 
-                let h_child = SendMessageW(
-                    tv_hwnd,
-                    TVM_GETNEXTITEM,
-                    Some(WPARAM(TVGN_CHILD as usize)),
-                    Some(LPARAM(h_item)),
-                );
+            if h_child != 0 {
+                // ダミー子アイテムかチェック
+                let trimmed = tv.get_item_text(h_child);
 
-                if h_child.0 != 0 {
-                    // ダミー子アイテムかチェック
-                    use crate::presentation::constants::layout::MAX_PATH_BUFFER_SIZE;
-                    let mut buffer = [0u16; MAX_PATH_BUFFER_SIZE];
-                    let mut item = TVITEMW {
-                        mask: TVIF_TEXT,
-                        hItem: HTREEITEM(h_child.0),
-                        pszText: windows::core::PWSTR(buffer.as_mut_ptr()),
-                        cchTextMax: MAX_PATH_BUFFER_SIZE as i32,
-                        ..Default::default()
-                    };
+                if trimmed.is_empty() {
+                    // ダミーなので削除して中身を埋める
+                    tv.delete_item(h_child);
 
-                    SendMessageW(
-                        tv_hwnd,
-                        TVM_GETITEMW,
-                        Some(WPARAM(0)),
-                        Some(LPARAM(&mut item as *mut _ as isize)),
-                    );
+                    if let Ok(items) = self.file_system.list_directory(path) {
+                        let mut dirs: Vec<_> =
+                            items.into_iter().filter(|i| i.file_type.is_dir()).collect();
+                        dirs.sort_by(|a, b| a.name.cmp(&b.name));
 
-                    let text = String::from_utf16_lossy(&buffer);
-                    let trimmed = text.trim_matches(char::from(0));
-
-                    if trimmed.is_empty() {
-                        // ダミーなので削除して中身を埋める
-                        SendMessageW(
-                            tv_hwnd,
-                            TVM_DELETEITEM,
-                            Some(WPARAM(0)),
-                            Some(LPARAM(h_child.0)),
-                        );
-
-                        if let Ok(items) = self.file_system.list_directory(path) {
-                            let mut dirs: Vec<_> =
-                                items.into_iter().filter(|i| i.file_type.is_dir()).collect();
-                            dirs.sort_by(|a, b| a.name.cmp(&b.name));
-
-                            for dir in dirs {
-                                if dir.name == "." || dir.name == ".." {
-                                    continue;
-                                }
-                                let icon_index =
-                                    crate::presentation::icon_helper::get_file_icon_index(
-                                        &dir.path,
-                                    );
-                                let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
-                                self.tree_view_state
-                                    .item_map
-                                    .insert(h_new, dir.path.clone());
-                                // 子アイテムにダミーを追加
-                                tv.insert_item("", Some(h_new), 0, -1);
+                        for dir in dirs {
+                            if dir.name == "." || dir.name == ".." {
+                                continue;
                             }
+                            let icon_index =
+                                crate::presentation::icon_helper::get_file_icon_index(&dir.path);
+                            let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
+                            self.tree_view_state
+                                .item_map
+                                .insert(h_new, dir.path.clone());
+                            // 子アイテムにダミーを追加
+                            tv.insert_item("", Some(h_new), 0, -1);
                         }
                     }
                 }

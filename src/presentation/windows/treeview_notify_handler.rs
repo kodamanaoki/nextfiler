@@ -1,4 +1,5 @@
 use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::components::specs::TreeViewOperation;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{LPARAM, LRESULT};
 use windows::Win32::UI::Controls::{
@@ -57,10 +58,7 @@ pub unsafe fn handle(
     } else if code == TVN_ITEMEXPANDEDW {
         // 描画崩れを防ぐために強制再描画を行う
         if let Some(tv) = &state.tree_view_state.view {
-            unsafe {
-                use windows::Win32::Graphics::Gdi::InvalidateRect;
-                let _ = InvalidateRect(Some(tv.get_handle()), None, true);
-            }
+            tv.invalidate();
         }
         return Some(LRESULT(0));
     }

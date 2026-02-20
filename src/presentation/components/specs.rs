@@ -1,10 +1,12 @@
 use crate::presentation::theme::Theme;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
 
 /// ListView操作の抽象インターフェース
 pub trait ListViewOperation {
     fn get_handle(&self) -> HWND;
+    fn set_focus(&self);
+    fn invalidate(&self);
     fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     fn set_visible(&self, visible: bool);
     fn set_columns(&self);
@@ -36,6 +38,8 @@ pub trait ListViewOperation {
 /// TabControl操作の抽象インターフェース
 pub trait TabControlOperation {
     fn get_handle(&self) -> HWND;
+    fn set_focus(&self);
+    fn invalidate(&self);
     fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     fn insert_tab(&self, index: usize, text: &str);
     fn delete_tab(&self, index: usize);
@@ -48,4 +52,57 @@ pub trait TabControlOperation {
     fn update_close_button_positions(&self);
     fn add_close_button(&mut self, tab_index: usize);
     fn get_tab_index_from_close_button(&self, button_handle: HWND) -> Option<usize>;
+    fn hit_test(&self, pt: POINT) -> Option<usize>;
+}
+
+/// TreeView操作の抽象インターフェース
+pub trait TreeViewOperation {
+    fn get_handle(&self) -> HWND;
+    fn set_focus(&self);
+    fn invalidate(&self);
+    fn resize(&self, x: i32, y: i32, width: i32, height: i32);
+    fn set_visible(&self, visible: bool);
+    fn insert_item(
+        &self,
+        text: &str,
+        parent: Option<isize>,
+        param: isize,
+        icon_index: i32,
+    ) -> isize;
+    fn delete_all_items(&self);
+    fn delete_item(&self, h_item: isize);
+    fn delete_children(&self, h_item: isize);
+    fn expand(&self, h_item: isize);
+    fn get_selected_item(&self) -> isize;
+    fn get_child(&self, h_item: isize) -> isize;
+    fn get_item_text(&self, h_item: isize) -> String;
+    fn select_item(&self, h_item: isize);
+    fn apply_theme(&self, theme: &Theme, font: HFONT);
+}
+
+/// AddressBar操作の抽象インターフェース
+pub trait AddressBarOperation {
+    fn get_handle(&self) -> HWND;
+    fn set_focus(&self);
+    fn invalidate(&self);
+    fn set_path(&self, path: &str);
+    fn get_path(&self) -> String;
+    fn get_selected_history(&self) -> Option<String>;
+    fn resize(&self, x: i32, y: i32, width: i32, height: i32);
+    fn add_history(&self, path: &str);
+    fn select_all(&self);
+    fn apply_font(&self, font: HFONT);
+}
+
+/// DriveBar操作の抽象インターフェース
+pub trait DriveBarOperation {
+    fn get_handle(&self) -> HWND;
+    fn set_focus(&self);
+    fn invalidate(&self);
+    fn resize(&self, x: i32, y: i32, width: i32, height: i32);
+    fn add_drive(&self, drive: &str);
+    fn get_selected_drive(&self) -> Option<String>;
+    fn select_drive_from_path(&self, path: &str);
+    fn set_item_height(&self, index: i32, height: i32);
+    fn apply_font(&self, font: HFONT);
 }

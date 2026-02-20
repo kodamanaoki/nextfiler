@@ -1,6 +1,8 @@
 use crate::application::file_service::FileService;
 use crate::presentation::components::menu;
-use crate::presentation::components::specs::ListViewOperation;
+use crate::presentation::components::specs::{
+    AddressBarOperation, DriveBarOperation, ListViewOperation, TreeViewOperation,
+};
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::components::treeview::TreeView;

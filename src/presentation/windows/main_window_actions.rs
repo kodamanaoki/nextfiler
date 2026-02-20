@@ -1,4 +1,5 @@
 use crate::presentation::components::menu;
+use crate::presentation::components::specs::TreeViewOperation;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
@@ -200,7 +201,6 @@ impl MainWindowActions {
         lparam: LPARAM,
     ) -> LRESULT {
         use windows::Win32::Graphics::Gdi::{ClientToScreen, PtInRect, ScreenToClient};
-        use windows::Win32::UI::Controls::{TCHITTESTINFO, TCHT_ONITEM, TCM_HITTEST};
 
         let x = (lparam.0 & 0xFFFF) as i32;
         let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
@@ -232,22 +232,7 @@ impl MainWindowActions {
                         let _ = ScreenToClient(tc_hwnd, &mut tc_client_pt);
                     }
 
-                    let mut hit_test = TCHITTESTINFO {
-                        pt: tc_client_pt,
-                        flags: TCHT_ONITEM, // We want to close if it's ON the item
-                    };
-
-                    let res = unsafe {
-                        SendMessageW(
-                            tc_hwnd,
-                            TCM_HITTEST,
-                            None,
-                            Some(LPARAM(&mut hit_test as *mut _ as isize)),
-                        )
-                    };
-
-                    if res.0 >= 0 {
-                        let close_tab_idx = res.0 as usize;
+                    if let Some(close_tab_idx) = tc.hit_test(tc_client_pt) {
                         // Consolidate tab closing logic to WindowState::close_tab
                         state.close_tab(window, idx, close_tab_idx);
                         return LRESULT(0);

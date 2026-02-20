@@ -426,7 +426,10 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
     }
 }
 
-use crate::presentation::components::specs::{ListViewOperation, TabControlOperation};
+use crate::presentation::components::specs::{
+    AddressBarOperation, DriveBarOperation, ListViewOperation, TabControlOperation,
+    TreeViewOperation,
+};
 use crate::presentation::theme::Theme;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -458,6 +461,14 @@ impl Default for MockListView {
 impl ListViewOperation for MockListView {
     fn get_handle(&self) -> HWND {
         HWND(std::ptr::null_mut())
+    }
+
+    fn set_focus(&self) {
+        self.calls.lock().unwrap().push("set_focus".to_string());
+    }
+
+    fn invalidate(&self) {
+        self.calls.lock().unwrap().push("invalidate".to_string());
     }
     fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         self.calls
@@ -608,6 +619,15 @@ impl TabControlOperation for MockTabControl {
     fn get_handle(&self) -> HWND {
         HWND(std::ptr::null_mut())
     }
+
+    fn set_focus(&self) {
+        self.calls.lock().unwrap().push("set_focus".to_string());
+    }
+
+    fn invalidate(&self) {
+        self.calls.lock().unwrap().push("invalidate".to_string());
+    }
+
     fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         self.calls
             .lock()
@@ -688,5 +708,149 @@ impl TabControlOperation for MockTabControl {
             .unwrap()
             .push("get_tab_index_from_close_button".to_string());
         None
+    }
+    fn hit_test(&self, _pt: windows::Win32::Foundation::POINT) -> Option<usize> {
+        self.calls.lock().unwrap().push("hit_test".to_string());
+        None
+    }
+}
+
+pub struct MockTreeView {
+    pub calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl MockTreeView {
+    pub fn new() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl TreeViewOperation for MockTreeView {
+    fn get_handle(&self) -> HWND {
+        HWND(std::ptr::null_mut())
+    }
+    fn set_focus(&self) {
+        self.calls.lock().unwrap().push("set_focus".to_string());
+    }
+    fn invalidate(&self) {
+        self.calls.lock().unwrap().push("invalidate".to_string());
+    }
+    fn resize(&self, _: i32, _: i32, _: i32, _: i32) {}
+    fn set_visible(&self, _: bool) {}
+    fn insert_item(&self, _: &str, _: Option<isize>, _: isize, _: i32) -> isize {
+        0
+    }
+    fn delete_all_items(&self) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("delete_all_items".to_string());
+    }
+    fn delete_item(&self, _: isize) {}
+    fn delete_children(&self, _: isize) {}
+    fn expand(&self, _: isize) {}
+    fn get_selected_item(&self) -> isize {
+        0
+    }
+    fn get_child(&self, _: isize) -> isize {
+        0
+    }
+    fn get_item_text(&self, _: isize) -> String {
+        String::new()
+    }
+    fn select_item(&self, _: isize) {}
+    fn apply_theme(&self, _: &Theme, _: HFONT) {}
+}
+
+impl Default for MockTreeView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct MockAddressBar {
+    pub calls: Arc<Mutex<Vec<String>>>,
+    pub path: Arc<Mutex<String>>,
+}
+
+impl MockAddressBar {
+    pub fn new() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            path: Arc::new(Mutex::new(String::new())),
+        }
+    }
+}
+
+impl AddressBarOperation for MockAddressBar {
+    fn get_handle(&self) -> HWND {
+        HWND(std::ptr::null_mut())
+    }
+    fn set_focus(&self) {
+        self.calls.lock().unwrap().push("set_focus".to_string());
+    }
+    fn resize(&self, _: i32, _: i32, _: i32, _: i32) {}
+    fn get_path(&self) -> String {
+        self.path.lock().unwrap().clone()
+    }
+    fn set_path(&self, path: &str) {
+        *self.path.lock().unwrap() = path.to_string();
+    }
+    fn invalidate(&self) {
+        self.calls.lock().unwrap().push("invalidate".to_string());
+    }
+    fn get_selected_history(&self) -> Option<String> {
+        None
+    }
+    fn add_history(&self, _: &str) {}
+    fn select_all(&self) {
+        self.calls.lock().unwrap().push("select_all".to_string());
+    }
+    fn apply_font(&self, _: HFONT) {}
+}
+
+impl Default for MockAddressBar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct MockDriveBar {
+    pub calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl MockDriveBar {
+    pub fn new() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl DriveBarOperation for MockDriveBar {
+    fn get_handle(&self) -> HWND {
+        HWND(std::ptr::null_mut())
+    }
+    fn set_focus(&self) {
+        self.calls.lock().unwrap().push("set_focus".to_string());
+    }
+    fn invalidate(&self) {
+        self.calls.lock().unwrap().push("invalidate".to_string());
+    }
+    fn resize(&self, _: i32, _: i32, _: i32, _: i32) {}
+    fn add_drive(&self, _: &str) {}
+    fn get_selected_drive(&self) -> Option<String> {
+        None
+    }
+    fn select_drive_from_path(&self, _: &str) {}
+    fn set_item_height(&self, _: i32, _: i32) {}
+    fn apply_font(&self, _: HFONT) {}
+}
+
+impl Default for MockDriveBar {
+    fn default() -> Self {
+        Self::new()
     }
 }

@@ -1,4 +1,5 @@
 use crate::presentation::components::drive_bar::DriveBar;
+use crate::presentation::components::specs::DriveBarOperation;
 use crate::presentation::image_loader::ImageLoader;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -114,7 +115,7 @@ impl Toolbar {
 
     pub fn set_font(&self, h_font: windows::Win32::Graphics::Gdi::HFONT) {
         if let Some(db) = &self.drive_bar {
-            db.set_font(h_font);
+            db.apply_font(h_font);
         }
     }
 }
