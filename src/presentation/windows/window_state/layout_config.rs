@@ -3,7 +3,7 @@ use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperat
 use crate::presentation::windows::window_state::FocusedPane;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFONT};
 
 impl WindowState {
@@ -79,20 +79,18 @@ impl WindowState {
 
     /// 現在フォーカスがあるコントロールを考慮してフォーカスを戻す
     pub fn restore_focus(&self) {
-        unsafe {
-            let focus_hwnd = GetFocus();
+        let focus_hwnd = unsafe { GetFocus() };
 
-            // TreeViewにフォーカスがある、またはTreeView自体がフォーカスされていた場合は維持
-            if let Some(tv) = &self.tree_view_state.view
-                && focus_hwnd == tv.get_handle()
-            {
-                let _ = SetFocus(Some(tv.get_handle()));
-                return;
-            }
-
-            // それ以外はListViewに戻す
-            self.restore_active_pane_focus();
+        // TreeViewにフォーカスがある、またはTreeView自体がフォーカスされていた場合は維持
+        if let Some(tv) = &self.tree_view_state.view
+            && focus_hwnd == tv.get_handle()
+        {
+            tv.set_focus();
+            return;
         }
+
+        // それ以外はListViewに戻す
+        self.restore_active_pane_focus();
     }
 
     /// 保存されたフォーカス状態に基づいてフォーカスを戻す
@@ -100,9 +98,7 @@ impl WindowState {
         match self.layout_state.last_focused_pane {
             FocusedPane::TreeView => {
                 if let Some(tv) = &self.tree_view_state.view {
-                    unsafe {
-                        let _ = SetFocus(Some(tv.get_handle()));
-                    }
+                    tv.set_focus();
                 } else {
                     // TreeViewがない場合はListViewに戻す
                     self.restore_listview_focus();
@@ -119,9 +115,7 @@ impl WindowState {
             .active_tab()
             .list_view
         {
-            unsafe {
-                let _ = SetFocus(Some(lv.get_handle()));
-            }
+            lv.set_focus();
         }
     }
 

@@ -161,9 +161,8 @@ impl MainWindowInitializer {
         let _ = state.refresh_all_panes();
 
         // Set focus to ListView by default
-        use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
         if let Some(lv_ref) = &state.pane_manager.panes[0].active_tab().list_view {
-            let _ = unsafe { SetFocus(Some(lv_ref.get_handle())) };
+            lv_ref.set_focus();
         }
 
         // Post sync message to expand tree after initialization

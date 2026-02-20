@@ -106,3 +106,19 @@ pub trait DriveBarOperation {
     fn set_item_height(&self, index: i32, height: i32);
     fn apply_font(&self, font: HFONT);
 }
+
+/// StatusBar操作の抽象インターフェース
+pub trait StatusBarOperation {
+    fn get_handle(&self) -> HWND;
+    fn set_text(&self, text: &str);
+    fn resize(&self, width: i32, height: i32, y: i32);
+    fn apply_font(&self, font: HFONT);
+}
+
+/// Toolbar操作の抽象インターフェース
+pub trait ToolbarOperation {
+    fn get_buttons(&self) -> &[(HWND, i32)];
+    fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation>;
+    fn resize(&mut self, x: i32, y: i32, width: i32, height: i32);
+    fn set_font(&self, font: HFONT);
+}

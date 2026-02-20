@@ -41,23 +41,21 @@ impl ControlEventHandler {
         }
 
         if id == ID_ADDRESSBAR && code == CBN_SELCHANGE {
-            if let Some(ab) = &state.ui_components.address_bar {
-                if let Some(history) = ab.get_selected_history() {
-                    let path = PathBuf::from(&history);
-                    let active_idx = state.pane_manager.active_pane_index;
-                    let vpath = crate::domain::virtual_path::VirtualPath::from_physical(path);
-                    if state.pane_manager.panes[active_idx]
-                        .active_tab_mut()
-                        .navigator
-                        .set_path(vpath)
-                        .is_ok()
-                    {
-                        let _ = state.refresh_active_pane(None);
-                        if let Some(lv) =
-                            &state.pane_manager.panes[active_idx].active_tab().list_view
-                        {
-                            lv.set_focus();
-                        }
+            if let Some(ab) = &state.ui_components.address_bar
+                && let Some(history) = ab.get_selected_history()
+            {
+                let path = PathBuf::from(&history);
+                let active_idx = state.pane_manager.active_pane_index;
+                let vpath = crate::domain::virtual_path::VirtualPath::from_physical(path);
+                if state.pane_manager.panes[active_idx]
+                    .active_tab_mut()
+                    .navigator
+                    .set_path(vpath)
+                    .is_ok()
+                {
+                    let _ = state.refresh_active_pane(None);
+                    if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view {
+                        lv.set_focus();
                     }
                 }
             }

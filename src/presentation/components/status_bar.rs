@@ -54,3 +54,28 @@ impl StatusBar {
         self.handle
     }
 }
+
+impl super::specs::StatusBarOperation for StatusBar {
+    fn get_handle(&self) -> HWND {
+        self.handle
+    }
+
+    fn set_text(&self, text: &str) {
+        self.set_text(text);
+    }
+
+    fn resize(&self, width: i32, height: i32, y: i32) {
+        self.resize(width, height, y);
+    }
+
+    fn apply_font(&self, font: windows::Win32::Graphics::Gdi::HFONT) {
+        unsafe {
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::WindowsAndMessaging::WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(windows::Win32::Foundation::LPARAM(1)),
+            );
+        }
+    }
+}

@@ -8,9 +8,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::{
     LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_SHIFT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNORMAL, SendMessageW, WM_COMMAND};
 use windows::core::PCWSTR;
@@ -169,7 +167,7 @@ pub unsafe fn handle(
                 if let Some(idx) = new_pane_index {
                     state.pane_manager.active_pane_index = idx;
                     if let Some(lv) = &state.pane_manager.panes[idx].active_tab().list_view {
-                        let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                        lv.set_focus();
                         lv.select_all(false);
                     }
                     // Call update_ui_state to refresh status bar

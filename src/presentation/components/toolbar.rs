@@ -120,6 +120,26 @@ impl Toolbar {
     }
 }
 
+impl super::specs::ToolbarOperation for Toolbar {
+    fn get_buttons(&self) -> &[(HWND, i32)] {
+        &self.buttons
+    }
+
+    fn get_drive_bar(&self) -> Option<&dyn super::specs::DriveBarOperation> {
+        self.drive_bar
+            .as_ref()
+            .map(|db| db as &dyn super::specs::DriveBarOperation)
+    }
+
+    fn resize(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        self.resize(x, y, width, height);
+    }
+
+    fn set_font(&self, font: windows::Win32::Graphics::Gdi::HFONT) {
+        self.set_font(font);
+    }
+}
+
 impl Drop for Toolbar {
     fn drop(&mut self) {
         for h_icon in &self.icons {

@@ -854,3 +854,89 @@ impl Default for MockDriveBar {
         Self::new()
     }
 }
+
+pub struct MockStatusBar {
+    pub calls: Arc<Mutex<Vec<String>>>,
+    pub text: Arc<Mutex<String>>,
+}
+
+impl MockStatusBar {
+    pub fn new() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            text: Arc::new(Mutex::new(String::new())),
+        }
+    }
+}
+
+impl crate::presentation::components::specs::StatusBarOperation for MockStatusBar {
+    fn get_handle(&self) -> HWND {
+        HWND(std::ptr::null_mut())
+    }
+    fn set_text(&self, text: &str) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_text({})", text));
+        *self.text.lock().unwrap() = text.to_string();
+    }
+    fn resize(&self, width: i32, height: i32, y: i32) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("resize({}, {}, {})", width, height, y));
+    }
+    fn apply_font(&self, _: HFONT) {
+        self.calls.lock().unwrap().push("apply_font".to_string());
+    }
+}
+
+impl Default for MockStatusBar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct MockToolbar {
+    pub calls: Arc<Mutex<Vec<String>>>,
+    pub buttons: Vec<(HWND, i32)>,
+    pub drive_bar: Option<Arc<MockDriveBar>>,
+}
+
+impl MockToolbar {
+    pub fn new() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            buttons: Vec::new(),
+            drive_bar: None,
+        }
+    }
+}
+
+impl crate::presentation::components::specs::ToolbarOperation for MockToolbar {
+    fn get_buttons(&self) -> &[(HWND, i32)] {
+        &self.buttons
+    }
+    fn get_drive_bar(
+        &self,
+    ) -> Option<&dyn crate::presentation::components::specs::DriveBarOperation> {
+        self.drive_bar
+            .as_ref()
+            .map(|db| &**db as &dyn crate::presentation::components::specs::DriveBarOperation)
+    }
+    fn resize(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("resize({}, {}, {}, {})", x, y, width, height));
+    }
+    fn set_font(&self, _: HFONT) {
+        self.calls.lock().unwrap().push("set_font".to_string());
+    }
+}
+
+impl Default for MockToolbar {
+    fn default() -> Self {
+        Self::new()
+    }
+}

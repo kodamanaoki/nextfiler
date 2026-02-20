@@ -5,7 +5,7 @@ use crate::presentation::windows::window_state::WindowState;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, SetFocus, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
+    GetFocus, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetParent, IDYES, IsChild, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
@@ -49,7 +49,7 @@ impl KeyboardHandler {
                         if let Some(lv) =
                             &state.pane_manager.panes[active_idx].active_tab().list_view
                         {
-                            let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                            lv.set_focus();
                         }
                     }
                     Err(e) => {
@@ -137,7 +137,7 @@ impl KeyboardHandler {
                         if let Some(lv) =
                             &state.pane_manager.panes[active_idx].active_tab().list_view
                         {
-                            let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                            lv.set_focus();
                         }
                     }
                     Err(e) => {
@@ -173,7 +173,7 @@ impl KeyboardHandler {
                         if let Some(lv) =
                             &state.pane_manager.panes[active_idx].active_tab().list_view
                         {
-                            let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                            lv.set_focus();
                         }
                     }
                     Err(e) => {
@@ -187,8 +187,6 @@ impl KeyboardHandler {
             }
             return Some(LRESULT(0));
         } else if vkey == VK_TAB.0 {
-            use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-
             // フォーカス位置の判定
             let focus_hwnd = unsafe { GetFocus() };
             let mut is_tree_focused = state
@@ -226,7 +224,7 @@ impl KeyboardHandler {
                     state.pane_manager.active_pane_index = 0;
                     state.update_ui_state();
                     if let Some(lv) = &state.pane_manager.panes[0].active_tab().list_view {
-                        let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                        lv.set_focus();
                     }
                 }
             } else if let Some(idx) = current_pane_index {
@@ -237,13 +235,13 @@ impl KeyboardHandler {
                     state.pane_manager.active_pane_index = next_idx;
                     state.update_ui_state();
                     if let Some(lv) = &state.pane_manager.panes[next_idx].active_tab().list_view {
-                        let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                        lv.set_focus();
                     }
                 } else {
                     // End of panes -> TreeView (if shown) or loop to Pane 0
                     if state.layout_state.show_tree_view && state.tree_view_state.view.is_some() {
                         if let Some(tv) = &state.tree_view_state.view {
-                            let _ = unsafe { SetFocus(Some(tv.get_handle())) };
+                            tv.set_focus();
                             // TreeViewに移動したことをStateに記録しても良いが、
                             // active_pane_index はPaneのコンテキストなので変更しない、または維持する
                         }
@@ -252,7 +250,7 @@ impl KeyboardHandler {
                         state.pane_manager.active_pane_index = 0;
                         state.update_ui_state();
                         if let Some(lv) = &state.pane_manager.panes[0].active_tab().list_view {
-                            let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                            lv.set_focus();
                         }
                     }
                 }
