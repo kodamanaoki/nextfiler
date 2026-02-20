@@ -122,12 +122,16 @@ pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
 pub fn exists(path: &Path) -> bool {
     // 予約名などが含まれるパスの場合は、存在しないものとして扱う（あるいはバリデーションエラーにするべきだが、
     // シグネチャが bool なので false を返すのが安全）
-    for component in path.components() {
+    let has_invalid_component = path.components().any(|component| {
         if let std::path::Component::Normal(name) = component {
-            if validation::validate_file_name(&name.to_string_lossy()).is_err() {
-                return false;
-            }
+            validation::validate_file_name(&name.to_string_lossy()).is_err()
+        } else {
+            false
         }
+    });
+
+    if has_invalid_component {
+        return false;
     }
     path.exists()
 }

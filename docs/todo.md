@@ -12,7 +12,6 @@
 - [ ] **ダイアログ表示の抽象化**: `DialogService` トレイト等を導入し、ダイアログの実装を抽象化することでテスト容易性を向上
 
 ## 📚 ドキュメント (Documentation)
-- [ ] **architecture.mdの更新**: 最新のモジュール構成（Command Handler, WindowState分割など）や依存関係、アーキテクチャ図を反映 (#5)
 
 ## 🚀 機能追加 (Features)
 

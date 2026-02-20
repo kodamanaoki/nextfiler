@@ -47,6 +47,7 @@ graph TB
         VirtualPath["virtual_path.rs"]
         ArchiveProvider["archive_provider.rs"]
         Config["config.rs"]
+        AppError["error.rs"]
     end
 
     subgraph Infrastructure["Infrastructure層 (外部依存)"]
@@ -67,39 +68,117 @@ graph TB
 
 ```text
 src/
-├── application/           # アプリケーション層
-│   ├── file_service.rs    # ファイル操作サービス
-│   ├── history_manager.rs # 履歴管理
-│   └── navigator.rs       # ナビゲーションロジック
-├── domain/                # ドメイン層
-│   ├── archive_provider.rs
-│   ├── config.rs
-│   ├── file_system.rs
-│   └── virtual_path.rs
-├── infrastructure/        # インフラストラクチャ層
-│   ├── local_filesystem/  # ローカルFS実装詳細
-│   ├── archive_filesystem.rs
-│   ├── config_repository.rs
-│   ├── filetime_utils.rs
-│   ├── i18n.rs
-│   ├── local_filesystem.rs
-│   └── zip_provider.rs
-├── presentation/          # プレゼンテーション層
-│   ├── components/        # UIコンポーネント (ListView, TreeView等)
-│   ├── dialogs/           # ダイアログ (FileOp, Property等)
-│   ├── keyboard/          # キーボード入力処理
-│   ├── windows/           # ウィンドウ管理
-│   ├── command_handler.rs # コマンドディスパッチ
-│   ├── constants.rs       # 定数定義
-│   ├── icon_helper.rs     # アイコン取得
-│   ├── image_loader.rs    # 画像読み込み
-│   ├── key_event_filter.rs
-│   └── theme.rs
-├── main.rs                # エントリーポイント
-├── application.rs         # アプリケーション層モジュール定義
-├── domain.rs              # ドメイン層モジュール定義
-├── infrastructure.rs      # インフラ層モジュール定義
-└── presentation.rs        # プレゼンテーション層モジュール定義
+├── application/                # アプリケーション層
+│   ├── file_service.rs         # ファイル操作サービス
+│   ├── file_service_test.rs    # file_service のテスト
+│   ├── history_manager.rs      # 履歴管理
+│   └── navigator.rs            # ナビゲーションロジック
+├── domain/                     # ドメイン層
+│   ├── archive_provider.rs     # アーカイブ操作トレイト
+│   ├── config.rs               # 設定データモデル
+│   ├── error.rs                # AppError 統一エラー型
+│   ├── file_system.rs          # FileSystem トレイト・コアデータ型
+│   └── virtual_path.rs         # 物理/アーカイブ統一パス型
+├── infrastructure/             # インフラストラクチャ層
+│   ├── local_filesystem/       # ローカルFS 実装詳細
+│   │   ├── archive.rs          # アーカイブ関連操作
+│   │   ├── crud.rs             # 作成・リネーム・削除
+│   │   ├── query.rs            # ディレクトリ一覧取得
+│   │   ├── tests.rs            # ローカルFS テスト
+│   │   ├── transfer.rs         # コピー・移動
+│   │   └── validation.rs       # ファイル名バリデーション
+│   ├── archive_filesystem.rs   # アーカイブFS 実装
+│   ├── config_repository.rs    # config.toml 読み書き
+│   ├── filetime_utils.rs       # ファイル日時ユーティリティ
+│   ├── i18n.rs                 # 国際化（多言語対応）
+│   ├── local_filesystem.rs     # LocalFileSystem 本体
+│   └── zip_provider.rs         # ZIP 形式実装
+├── presentation/               # プレゼンテーション層
+│   ├── command_handler/        # コマンドディスパッチ
+│   │   ├── control.rs          # アプリ制御系コマンド
+│   │   ├── file_ops.rs         # ファイル操作系コマンド
+│   │   ├── navigation.rs       # ナビゲーション系コマンド
+│   │   ├── tests.rs            # コマンドハンドラ テスト
+│   │   └── view.rs             # 表示系コマンド
+│   ├── components/             # UIコンポーネント
+│   │   ├── address_bar.rs      # アドレス入力バー
+│   │   ├── drive_bar.rs        # ドライブ選択ドロップダウン
+│   │   ├── listview.rs         # ファイル一覧リストビュー
+│   │   ├── menu.rs             # メニューバー
+│   │   ├── pane.rs             # ペイン管理
+│   │   ├── pane_test.rs        # ペインのテスト
+│   │   ├── specs.rs            # DPI 対応サイズ定数
+│   │   ├── status_bar.rs       # ステータスバー
+│   │   ├── tab_control.rs      # タブコントロール
+│   │   ├── toolbar.rs          # コマンドボタンツールバー
+│   │   └── treeview.rs         # フォルダツリービュー
+│   ├── dialogs/                # ダイアログ
+│   │   ├── dialog_helper.rs    # ダイアログ共通処理
+│   │   ├── file_operation_dialog.rs  # コピー/移動/削除パス入力
+│   │   ├── property_dialog.rs  # ファイルプロパティ表示
+│   │   └── timestamp_dialog.rs # タイムスタンプ変更
+│   ├── keyboard/               # キーボード入力処理
+│   │   ├── constants.rs        # キーコード定数
+│   │   ├── file_ops.rs         # ファイル操作系キー
+│   │   ├── handler.rs          # キーイベントハンドラ
+│   │   ├── key_mapping.rs      # キーコード→定数マッピング
+│   │   ├── navigation.rs       # ナビゲーション系キー
+│   │   ├── search.rs           # インクリメンタルサーチ
+│   │   ├── tab_ops.rs          # タブ操作系キー
+│   │   ├── tree_ops.rs         # ツリービュー操作系キー
+│   │   └── view_mode.rs        # 表示モード切替
+│   ├── windows/                # ウィンドウ管理
+│   │   ├── main_window/        # メインウィンドウ サブモジュール
+│   │   │   ├── app_messages.rs # アプリ固有メッセージ処理
+│   │   │   ├── input.rs        # 入力イベント処理
+│   │   │   ├── layout.rs       # レイアウト処理
+│   │   │   └── lifecycle.rs    # 初期化・終了処理
+│   │   ├── window_state/       # ウィンドウ状態 サブモジュール
+│   │   │   ├── file_operation_handlers.rs  # ファイル操作ハンドラ
+│   │   │   ├── file_ops_crud.rs    # CRUD 操作状態
+│   │   │   ├── file_ops_execute.rs # 操作実行状態
+│   │   │   ├── file_ops_properties.rs # プロパティ操作状態
+│   │   │   ├── file_ops_transfer.rs   # 転送操作状態
+│   │   │   ├── initialization.rs      # 初期化処理
+│   │   │   ├── layout_config.rs       # レイアウト設定
+│   │   │   ├── layout_state.rs        # レイアウト状態
+│   │   │   ├── pane_manager.rs        # ペイン管理
+│   │   │   ├── search_controller.rs   # 検索コントローラ
+│   │   │   ├── search_state.rs        # 検索状態
+│   │   │   ├── state.rs               # コア状態定義
+│   │   │   ├── tab.rs                 # タブ状態
+│   │   │   ├── theme_state.rs         # テーマ状態
+│   │   │   ├── tree_view_management.rs # ツリービュー管理
+│   │   │   ├── tree_view_state.rs     # ツリービュー状態
+│   │   │   ├── ui_components.rs       # UIコンポーネント参照
+│   │   │   └── ui_management.rs       # UI管理
+│   │   ├── listview_notify_handler.rs  # ListView 通知処理
+│   │   ├── main_window.rs             # メインウィンドウ本体
+│   │   ├── main_window_actions.rs     # アクション実行
+│   │   ├── main_window_initializer.rs # 初期化
+│   │   ├── main_window_layout.rs      # レイアウト計算
+│   │   ├── tab_notify_handler.rs      # TabControl 通知処理
+│   │   ├── treeview_notify_handler.rs # TreeView 通知処理
+│   │   └── window_state.rs           # ウィンドウ状態管理本体
+│   ├── command_handler.rs      # コマンドハンドラ本体
+│   ├── components.rs           # コンポーネント モジュール定義
+│   ├── constants.rs            # 定数定義
+│   ├── dialogs.rs              # ダイアログ モジュール定義
+│   ├── icon_helper.rs          # ファイルアイコン取得
+│   ├── image_loader.rs         # SVG/画像のロードと描画
+│   ├── key_event_filter.rs     # キーイベントフィルタリング
+│   ├── keyboard.rs             # キーボード モジュール定義
+│   ├── keyboard_handler.rs     # キーボードハンドラ統合
+│   ├── theme.rs                # テーマ管理（ダークモード等）
+│   └── windows.rs              # ウィンドウ モジュール定義
+├── main.rs                     # エントリーポイント
+├── lib.rs                      # ライブラリクレートルート
+├── logging.rs                  # ログ設定・初期化
+├── test_mocks.rs               # テスト用モック定義
+├── application.rs              # アプリケーション層モジュール定義
+├── domain.rs                   # ドメイン層モジュール定義
+├── infrastructure.rs           # インフラ層モジュール定義
+└── presentation.rs             # プレゼンテーション層モジュール定義
 ```
 
 ---
@@ -116,6 +195,7 @@ src/
 | `virtual_path.rs`     | 物理パスとアーカイブ内パスを統一的に扱う `VirtualPath` 型              |
 | `archive_provider.rs` | アーカイブ操作のための `ArchiveProvider` トレイト                      |
 | `config.rs`           | 設定データのドメインモデル (`WindowConfig` 等)                         |
+| `error.rs`            | 統一エラー型 `AppError` と i18n メッセージキーマッピング               |
 
 ---
 
@@ -127,7 +207,7 @@ src/
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `navigator.rs`       | ディレクトリ移動、親・子フォルダへのナビゲーションロジック                                                                           |
 | `file_service.rs`    | ファイル操作（コピー、移動、削除等）のオーケストレーション。専用の STA バックグラウンドスレッドで実行され、UI のフリーズを回避する。 |
-| `history_manager.rs` | 履歴（前へ/次へ）の管理                                                                                                              |
+| `history_manager.rs` | 履歴（前へ/次へ）の管理。フォルダ履歴の永続化に対応。                                                                                |
 
 ### 非同期ファイル操作アーキテクチャ
 
@@ -151,7 +231,21 @@ src/
 | `archive_filesystem.rs` | `FileSystem` トレイトのアーカイブファイルシステム実装        |
 | `zip_provider.rs`       | `ArchiveProvider` トレイトの ZIP 形式実装                    |
 | `config_repository.rs`  | `config.toml` からの設定読み書き                             |
+| `filetime_utils.rs`     | ファイル日時のフォーマット・変換ユーティリティ               |
 | `i18n.rs`               | 国際化（多言語対応）の初期化と管理                           |
+
+#### local_filesystem サブモジュール (`src/infrastructure/local_filesystem/`)
+
+`LocalFileSystem` の実装は責務ごとにサブモジュールに分割されています。
+
+| モジュール      | 責務                                         |
+| --------------- | -------------------------------------------- |
+| `query.rs`      | ディレクトリ一覧取得・ファイル情報読み取り   |
+| `crud.rs`       | ファイル/フォルダの作成・リネーム・削除      |
+| `transfer.rs`   | ファイルのコピー・移動操作                   |
+| `archive.rs`    | アーカイブ関連操作                           |
+| `validation.rs` | ファイル名バリデーション（予約語チェック等） |
+| `tests.rs`      | LocalFileSystem のユニットテスト             |
 
 ---
 
@@ -167,18 +261,53 @@ src/
 | `main_window_layout.rs`      | ウィンドウサイズ変更時のレイアウト計算                   |
 | `main_window_actions.rs`     | ファイル操作・ナビゲーションなどのアクション実行         |
 | `window_state.rs`            | ウィンドウの状態管理（フォーカス、選択、テーマ等）       |
+| `listview_notify_handler.rs` | ListView からの WM_NOTIFY 処理                           |
+| `treeview_notify_handler.rs` | TreeView からの WM_NOTIFY 処理                           |
+| `tab_notify_handler.rs`      | TabControl からの WM_NOTIFY 処理                         |
+
+##### main_window/ サブモジュール
+| モジュール        | 責務                                         |
+| ----------------- | -------------------------------------------- |
+| `app_messages.rs` | アプリケーション固有のカスタムメッセージ処理 |
+| `input.rs`        | マウス・キーボード入力イベント処理           |
+| `layout.rs`       | ウィンドウレイアウト処理                     |
+| `lifecycle.rs`    | ウィンドウの初期化・終了ライフサイクル管理   |
+
+##### window_state/ サブモジュール
+| モジュール                   | 責務                                 |
+| ---------------------------- | ------------------------------------ |
+| `state.rs`                   | コア状態（`WindowState` 構造体）定義 |
+| `initialization.rs`          | ウィンドウ状態の初期化処理           |
+| `pane_manager.rs`            | ペイン（左右パネル）管理             |
+| `tab.rs`                     | タブ状態管理                         |
+| `layout_config.rs`           | レイアウト設定                       |
+| `layout_state.rs`            | レイアウト状態管理                   |
+| `theme_state.rs`             | テーマ状態管理                       |
+| `ui_components.rs`           | UIコンポーネント参照管理             |
+| `ui_management.rs`           | UI更新・管理                         |
+| `search_controller.rs`       | インクリメンタルサーチ制御           |
+| `search_state.rs`            | 検索状態管理                         |
+| `tree_view_management.rs`    | ツリービュー管理                     |
+| `tree_view_state.rs`         | ツリービュー状態管理                 |
+| `file_operation_handlers.rs` | ファイル操作ハンドラ                 |
+| `file_ops_crud.rs`           | CRUD 操作状態管理                    |
+| `file_ops_execute.rs`        | 操作実行状態管理                     |
+| `file_ops_properties.rs`     | プロパティ操作状態管理               |
+| `file_ops_transfer.rs`       | 転送操作状態管理                     |
 
 #### components/
-| モジュール       | 責務                       |
-| ---------------- | -------------------------- |
-| `listview.rs`    | ファイル一覧のリストビュー |
-| `treeview.rs`    | フォルダツリービュー       |
-| `address_bar.rs` | アドレス入力バー           |
-| `drive_bar.rs`   | ドライブ選択ドロップダウン |
-| `toolbar.rs`     | コマンドボタンツールバー   |
-| `menu.rs`        | メニューバー               |
-| `status_bar.rs`  | ステータスバー             |
-| `pane.rs`        | ペイン管理                 |
+| モジュール       | 責務                             |
+| ---------------- | -------------------------------- |
+| `listview.rs`    | ファイル一覧のリストビュー       |
+| `treeview.rs`    | フォルダツリービュー             |
+| `address_bar.rs` | アドレス入力バー                 |
+| `drive_bar.rs`   | ドライブ選択ドロップダウン       |
+| `toolbar.rs`     | コマンドボタンツールバー         |
+| `menu.rs`        | メニューバー                     |
+| `status_bar.rs`  | ステータスバー                   |
+| `pane.rs`        | ペイン管理                       |
+| `tab_control.rs` | タブコントロール                 |
+| `specs.rs`       | DPI 対応のサイズ・レイアウト定数 |
 
 #### dialogs/
 | モジュール                 | 責務                                               |
@@ -189,22 +318,37 @@ src/
 | `timestamp_dialog.rs`      | タイムスタンプ変更ダイアログ                       |
 
 #### keyboard/
-| モジュール      | 責務                     |
-| --------------- | ------------------------ |
-| `constants.rs`  | キーコード定数           |
-| `navigation.rs` | ナビゲーション系キー処理 |
-| `file_ops.rs`   | ファイル操作系キー処理   |
-| `search.rs`     | インクリメンタルサーチ   |
-| `view_mode.rs`  | 表示モード切替           |
+| モジュール       | 責務                                       |
+| ---------------- | ------------------------------------------ |
+| `handler.rs`     | キーイベントハンドラ（エントリーポイント） |
+| `key_mapping.rs` | キーコード→定数名マッピング                |
+| `constants.rs`   | キーコード定数                             |
+| `navigation.rs`  | ナビゲーション系キー処理                   |
+| `file_ops.rs`    | ファイル操作系キー処理                     |
+| `search.rs`      | インクリメンタルサーチ                     |
+| `view_mode.rs`   | 表示モード切替                             |
+| `tab_ops.rs`     | タブ操作系キー処理                         |
+| `tree_ops.rs`    | ツリービュー操作系キー処理                 |
+
+#### command_handler/ サブモジュール
+| モジュール      | 責務                         |
+| --------------- | ---------------------------- |
+| `navigation.rs` | ナビゲーション系コマンド処理 |
+| `file_ops.rs`   | ファイル操作系コマンド処理   |
+| `view.rs`       | 表示系コマンド処理           |
+| `control.rs`    | アプリ制御系コマンド処理     |
+| `tests.rs`      | コマンドハンドラのテスト     |
 
 #### その他
-| モジュール            | 責務                             |
-| --------------------- | -------------------------------- |
-| `command_handler.rs`  | キーボードコマンドのディスパッチ |
-| `key_event_filter.rs` | キーイベントのフィルタリング     |
-| `theme.rs`            | テーマ管理（ダークモード等）     |
-| `icon_helper.rs`      | ファイルアイコン取得             |
-| `image_loader.rs`     | SVG/画像のロードと描画           |
+| モジュール            | 責務                         |
+| --------------------- | ---------------------------- |
+| `command_handler.rs`  | コマンドハンドラ本体         |
+| `key_event_filter.rs` | キーイベントのフィルタリング |
+| `keyboard_handler.rs` | キーボードハンドラ統合       |
+| `theme.rs`            | テーマ管理（ダークモード等） |
+| `icon_helper.rs`      | ファイルアイコン取得         |
+| `image_loader.rs`     | SVG/画像のロードと描画       |
+| `constants.rs`        | 定数定義                     |
 
 ---
 
@@ -284,6 +428,13 @@ sequenceDiagram
 | Application    | ユニットテスト | `MockFileSystem` を使用                           |
 | Infrastructure | 統合テスト     | `tempfile` クレートを使用した実ファイル操作テスト |
 | Presentation   | 手動テスト     | Win32 API 依存のため自動化困難                    |
+
+テスト関連ファイル:
+*   `src/test_mocks.rs` — テスト用モック定義（`MockFileSystem` 等）
+*   `src/application/file_service_test.rs` — `FileService` のユニットテスト
+*   `src/presentation/components/pane_test.rs` — `Pane` のユニットテスト
+*   `src/presentation/command_handler/tests.rs` — コマンドハンドラのテスト
+*   `src/infrastructure/local_filesystem/tests.rs` — ローカルFS の統合テスト
 
 ---
 
