@@ -845,6 +845,12 @@ impl DriveBarOperation for MockDriveBar {
         None
     }
     fn select_drive_from_path(&self, _: &str) {}
+    fn set_cur_sel(&self, index: usize) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_cur_sel({})", index));
+    }
     fn set_item_height(&self, _: i32, _: i32) {}
     fn apply_font(&self, _: HFONT) {}
 }
@@ -852,6 +858,64 @@ impl DriveBarOperation for MockDriveBar {
 impl Default for MockDriveBar {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+pub struct MockDateTimePicker {
+    pub calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl MockDateTimePicker {
+    pub fn new() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl Default for MockDateTimePicker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl crate::presentation::components::specs::DateTimePickerOperation for MockDateTimePicker {
+    fn get_handle(&self) -> HWND {
+        HWND(std::ptr::null_mut())
+    }
+    fn set_focus(&self) {
+        self.calls.lock().unwrap().push("set_focus".to_string());
+    }
+    fn invalidate(&self) {
+        self.calls.lock().unwrap().push("invalidate".to_string());
+    }
+    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("resize({}, {}, {}, {})", x, y, width, height));
+    }
+    fn set_format(&self, format: &str) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_format({})", format));
+    }
+    fn set_system_time(&self, _: windows::Win32::Foundation::SYSTEMTIME) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("set_system_time".to_string());
+    }
+    fn get_system_time(&self) -> Option<windows::Win32::Foundation::SYSTEMTIME> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("get_system_time".to_string());
+        None
+    }
+    fn apply_font(&self, _: HFONT) {
+        self.calls.lock().unwrap().push("apply_font".to_string());
     }
 }
 

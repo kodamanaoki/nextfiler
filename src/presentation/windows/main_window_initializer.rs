@@ -11,7 +11,7 @@ use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_SETCURSEL, IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassW, SendMessageW, WNDCLASSW,
+    IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassW, WNDCLASSW,
 };
 use windows::core::w;
 
@@ -122,14 +122,7 @@ impl MainWindowInitializer {
                     }
                 }
                 // Initial selection based on current path (C:\)
-                unsafe {
-                    SendMessageW(
-                        db.get_handle(),
-                        CB_SETCURSEL,
-                        Some(WPARAM(0)),
-                        Some(LPARAM(0)),
-                    );
-                }
+                db.set_cur_sel(0);
             }
             state.ui_components.toolbar = Some(tb);
         }

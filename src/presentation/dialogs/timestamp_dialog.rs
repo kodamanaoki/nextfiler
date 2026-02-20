@@ -4,22 +4,20 @@ use std::rc::Rc;
 use std::time::SystemTime;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{DTM_GETSYSTEMTIME, DTM_SETFORMATW, GDT_VALID};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
-    WS_SYSMENU, WS_VISIBLE,
+    DefWindowProcW, WINDOW_EX_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WS_BORDER,
+    WS_CAPTION, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
+use crate::presentation::components::date_time_picker::DateTimePicker;
+use crate::presentation::components::specs::DateTimePickerOperation;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 // Shared state for the dialog instance
 struct DialogState {
     window: HWND,
-    dtp_handle: HWND,
+    dtp: Option<DateTimePicker>,
     result_time: Option<SystemTime>,
     initial_time: SystemTime,
     h_font: HFONT,
@@ -45,7 +43,7 @@ impl TimestampDialog {
 
         let state = Rc::new(RefCell::new(DialogState {
             window: HWND(std::ptr::null_mut()),
-            dtp_handle: HWND(std::ptr::null_mut()),
+            dtp: None,
             initial_time: time,
             result_time: None,
             h_font,
@@ -92,66 +90,30 @@ impl TimestampDialog {
                 return LRESULT(-1);
             }
 
-            let instance = match unsafe { GetModuleHandleW(None) } {
-                Ok(inst) => Some(inst.into()),
-                Err(e) => {
-                    log::error!("GetModuleHandleWに失敗しました: {}", e);
-                    return LRESULT(-1);
-                }
-            };
-
             let mut state = unsafe { (*state_ptr).borrow_mut() };
             state.window = window;
             let h_font = state.h_font;
 
             // DateTimePicker
-            let dtp_res = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("SysDateTimePick32"), // Changed from DATETIMEPICK_CLASSW
-                    PCWSTR::null(),
-                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x1), // DTS_SHORTDATEFORMAT = 0x1
-                    20,                                        // Changed from 30
-                    20,
-                    254, // Changed from 264 to align with buttons
-                    25,
-                    Some(window),
-                    Some(HMENU(101 as *mut _)), // Changed from None
-                    instance,
-                    None,
-                )
-            };
-
-            let dtp_handle = match dtp_res {
-                Ok(h) => h,
+            let dtp = match DateTimePicker::new(
+                window, 101, // ID
+                20, 20, 254, 25,
+            ) {
+                Ok(d) => d,
                 Err(e) => {
                     log::error!("DateTimePickerの作成に失敗しました: {}", e);
                     return LRESULT(-1);
                 }
             };
-            state.dtp_handle = dtp_handle;
 
             // Set format
-            let format = w!("yyyy-MM-dd HH:mm:ss"); // Reverted format string
-            unsafe {
-                let _ = SendMessageW(
-                    dtp_handle,
-                    DTM_SETFORMATW,
-                    Some(WPARAM(0)), // Reverted WPARAM to Some(WPARAM(0))
-                    Some(LPARAM(format.as_ptr() as isize)),
-                );
-            }
+            dtp.set_format("yyyy-MM-dd HH:mm:ss");
 
             // Set initial time
             let st = system_time_to_win32_system_time(state.initial_time);
-            unsafe {
-                let _ = SendMessageW(
-                    dtp_handle,
-                    0x1002, // DTM_SETSYSTEMTIME = 0x1002, Changed from DTM_SETSYSTEMTIME
-                    Some(WPARAM(0)), // GDT_VALID = 0, Changed from GDT_VALID.0 as usize
-                    Some(LPARAM(&st as *const _ as isize)),
-                );
-            }
+            dtp.set_system_time(st);
+
+            state.dtp = Some(dtp);
 
             // OK/Cancel Buttons
             if let Err(e) = DialogHelper::create_ok_cancel_buttons(
@@ -166,15 +128,9 @@ impl TimestampDialog {
             }
 
             // Set font for DTP
-            unsafe {
-                let _ = SendMessageW(
-                    dtp_handle,
-                    WM_SETFONT,
-                    Some(WPARAM(h_font.0 as usize)),
-                    Some(LPARAM(1)),
-                );
-
-                let _ = SetFocus(Some(dtp_handle));
+            if let Some(dtp) = &state.dtp {
+                dtp.apply_font(h_font);
+                dtp.set_focus();
             }
             return LRESULT(0);
         }
@@ -192,19 +148,8 @@ impl TimestampDialog {
                 use crate::presentation::constants::id as const_id;
                 if id == const_id::ID_OK {
                     // OK
-                    let mut st = SYSTEMTIME::default();
                     let state = unsafe { (*state_ptr).borrow() };
-                    let res = unsafe {
-                        SendMessageW(
-                            state.dtp_handle,
-                            DTM_GETSYSTEMTIME,
-                            Some(WPARAM(0)), // Reverted WPARAM to Some(WPARAM(0))
-                            Some(LPARAM(&mut st as *mut _ as isize)),
-                        )
-                    };
-
-                    if res.0 == GDT_VALID.0 as isize {
-                        // Reverted GDT_VALID to GDT_VALID.0 as isize
+                    if let Some(st) = state.dtp.as_ref().and_then(|dtp| dtp.get_system_time()) {
                         let sys_time = win32_system_time_to_system_time(st);
                         // Drop borrow to allow mutation
                         drop(state);

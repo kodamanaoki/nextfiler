@@ -129,14 +129,20 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
                 .0;
 
                 if index >= 0 {
-                    SendMessageW(
-                        self.handle,
-                        windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL,
-                        Some(WPARAM(index as usize)),
-                        Some(LPARAM(0)),
-                    );
+                    self.set_cur_sel(index as usize);
                 }
             }
+        }
+    }
+
+    fn set_cur_sel(&self, index: usize) {
+        unsafe {
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::WindowsAndMessaging::CB_SETCURSEL,
+                Some(WPARAM(index)),
+                Some(LPARAM(0)),
+            );
         }
     }
 

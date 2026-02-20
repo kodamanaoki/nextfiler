@@ -3,7 +3,6 @@
 ## ✅ 完了済み (Completed)
 
 ## 🧪 テスト拡充 (Testing)
-- [ ] **UIコンポーネントの抽象化**: Windows API (SendMessage等) に依存するロジックの更なるテスト自動化 (#2)
 - [ ] **ArchiveFileSystem**: テストモジュールの新規作成 (#2)
 
 ## 🔧 リファクタリング (Refactoring)

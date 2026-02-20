@@ -94,6 +94,18 @@ pub trait AddressBarOperation {
     fn apply_font(&self, font: HFONT);
 }
 
+/// DateTimePicker操作の抽象インターフェース
+pub trait DateTimePickerOperation {
+    fn get_handle(&self) -> HWND;
+    fn set_focus(&self);
+    fn invalidate(&self);
+    fn resize(&self, x: i32, y: i32, width: i32, height: i32);
+    fn set_format(&self, format: &str);
+    fn set_system_time(&self, st: windows::Win32::Foundation::SYSTEMTIME);
+    fn get_system_time(&self) -> Option<windows::Win32::Foundation::SYSTEMTIME>;
+    fn apply_font(&self, font: HFONT);
+}
+
 /// DriveBar操作の抽象インターフェース
 pub trait DriveBarOperation {
     fn get_handle(&self) -> HWND;
@@ -103,6 +115,7 @@ pub trait DriveBarOperation {
     fn add_drive(&self, drive: &str);
     fn get_selected_drive(&self) -> Option<String>;
     fn select_drive_from_path(&self, path: &str);
+    fn set_cur_sel(&self, index: usize);
     fn set_item_height(&self, index: i32, height: i32);
     fn apply_font(&self, font: HFONT);
 }
