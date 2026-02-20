@@ -33,20 +33,30 @@ impl KeyboardHandler {
                 let path = PathBuf::from(&path_str);
                 let active_idx = state.pane_manager.active_pane_index;
                 let virtual_path = crate::domain::virtual_path::VirtualPath::from_physical(path);
-                if state.pane_manager.panes[active_idx]
+                match state.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(virtual_path)
-                    .is_ok()
                 {
-                    if let Some(ab) = &state.ui_components.address_bar {
-                        ab.add_history(&path_str);
-                    }
-                    state.history_manager.add_history(path_str);
+                    Ok(_) => {
+                        if let Some(ab) = &state.ui_components.address_bar {
+                            ab.add_history(&path_str);
+                        }
+                        state.history_manager.add_history(path_str);
 
-                    let _ = state.refresh_active_pane(None);
-                    if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view {
-                        let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                        let _ = state.refresh_active_pane(None);
+                        if let Some(lv) =
+                            &state.pane_manager.panes[active_idx].active_tab().list_view
+                        {
+                            let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                        }
+                    }
+                    Err(e) => {
+                        crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
+                            window,
+                            &crate::fl!("error-path-not-found-title"),
+                            &format!("{}", e),
+                        );
                     }
                 }
                 return Some(LRESULT(0));
@@ -105,26 +115,36 @@ impl KeyboardHandler {
                     ab.add_history(&target_path);
                 }
 
-                let path = PathBuf::from(target_path);
-                let virtual_path = if path.is_relative() {
+                let path_buf = PathBuf::from(&target_path);
+                let virtual_path = if path_buf.is_relative() {
                     state.pane_manager.panes[active_idx]
                         .active_tab()
                         .navigator
                         .get_current_path()
-                        .join(&path.to_string_lossy())
+                        .join(&path_buf.to_string_lossy())
                 } else {
-                    crate::domain::virtual_path::VirtualPath::from_physical(path)
+                    crate::domain::virtual_path::VirtualPath::from_physical(path_buf)
                 };
 
-                if state.pane_manager.panes[active_idx]
+                match state.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(virtual_path)
-                    .is_ok()
                 {
-                    let _ = state.refresh_active_pane(None);
-                    if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view {
-                        let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                    Ok(_) => {
+                        let _ = state.refresh_active_pane(None);
+                        if let Some(lv) =
+                            &state.pane_manager.panes[active_idx].active_tab().list_view
+                        {
+                            let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                        }
+                    }
+                    Err(e) => {
+                        crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
+                            window,
+                            &crate::fl!("error-path-not-found-title"),
+                            &format!("{}", e),
+                        );
                     }
                 }
             }
@@ -142,15 +162,25 @@ impl KeyboardHandler {
                 let root_buf = root_path.to_path_buf();
                 let virtual_root =
                     crate::domain::virtual_path::VirtualPath::from_physical(root_buf);
-                if state.pane_manager.panes[active_idx]
+                match state.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(virtual_root)
-                    .is_ok()
                 {
-                    let _ = state.refresh_active_pane(Some(""));
-                    if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view {
-                        let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                    Ok(_) => {
+                        let _ = state.refresh_active_pane(Some(""));
+                        if let Some(lv) =
+                            &state.pane_manager.panes[active_idx].active_tab().list_view
+                        {
+                            let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                        }
+                    }
+                    Err(e) => {
+                        crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
+                            window,
+                            &crate::fl!("error-path-not-found-title"),
+                            &format!("{}", e),
+                        );
                     }
                 }
             }

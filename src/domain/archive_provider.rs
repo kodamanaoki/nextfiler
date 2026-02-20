@@ -1,4 +1,5 @@
 use crate::domain::FileSystem;
+use crate::domain::error::AppError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -38,10 +39,7 @@ pub trait ArchiveProvider: Send + Sync {
     }
 
     /// アーカイブ内の全エントリを列挙
-    fn list_entries(
-        &self,
-        archive_path: &Path,
-    ) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>>;
+    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError>;
 
     /// 指定パス配下のエントリを列挙（ディレクトリ内容取得）
     /// internal_path: アーカイブ内の相対パス（ルートの場合は空文字列）
@@ -49,18 +47,14 @@ pub trait ArchiveProvider: Send + Sync {
         &self,
         archive_path: &Path,
         internal_path: &Path,
-    ) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>>;
+    ) -> Result<Vec<ArchiveEntry>, AppError>;
 
     /// エントリが存在するか確認
     fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool;
 
     /// エントリの内容を読み取る（将来の閲覧機能用）
     #[allow(dead_code)]
-    fn read_entry(
-        &self,
-        archive_path: &Path,
-        entry_path: &Path,
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>>;
+    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError>;
 }
 
 /// ArchiveFileSystemを生成するファクトリ
@@ -82,20 +76,16 @@ mod tests {
         fn supported_extensions(&self) -> &[&str] {
             &["zip", "7z"]
         }
-        fn list_entries(&self, _: &Path) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>> {
+        fn list_entries(&self, _: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
             unimplemented!()
         }
-        fn list_directory(
-            &self,
-            _: &Path,
-            _: &Path,
-        ) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>> {
+        fn list_directory(&self, _: &Path, _: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
             unimplemented!()
         }
         fn exists(&self, _: &Path, _: &Path) -> bool {
             unimplemented!()
         }
-        fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
             unimplemented!()
         }
     }

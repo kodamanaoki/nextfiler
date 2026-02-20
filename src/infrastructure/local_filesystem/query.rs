@@ -1,3 +1,4 @@
+use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use std::path::Path;
@@ -8,7 +9,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
-pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
     let mut items = Vec::new();
 
     if let Some(parent) = path.parent() {
@@ -40,12 +41,12 @@ pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::
                 // 2: ERROR_FILE_NOT_FOUND, 3: ERROR_PATH_NOT_FOUND
                 if err_code == 2 || err_code == 3 {
                     if !path.exists() {
-                        return Err(format!("Path not found: {}", path.display()).into());
+                        return Err(AppError::PathNotFound(path.display().to_string()));
                     }
                     return Ok(items);
                 }
                 // その他のエラー（アクセス拒否など）はエラーとして返す
-                return Err(Box::new(e));
+                return Err(AppError::Io(e.into()));
             }
         };
 
@@ -54,11 +55,11 @@ pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::
             let err_code = e.code().0 as u32;
             if err_code == 2 || err_code == 3 {
                 if !path.exists() {
-                    return Err(format!("Path not found: {}", path.display()).into());
+                    return Err(AppError::PathNotFound(path.display().to_string()));
                 }
                 return Ok(items);
             }
-            return Err(Box::new(e));
+            return Err(AppError::Io(e.into()));
         }
 
         loop {
@@ -114,7 +115,7 @@ pub fn exists(path: &Path) -> bool {
     path.exists()
 }
 
-pub fn list_drives() -> Result<Vec<String>, Box<dyn std::error::Error>> {
+pub fn list_drives() -> Result<Vec<String>, AppError> {
     let mut drives = Vec::new();
     unsafe {
         let bitmask = GetLogicalDrives();
@@ -130,15 +131,16 @@ pub fn list_drives() -> Result<Vec<String>, Box<dyn std::error::Error>> {
     Ok(drives)
 }
 
-pub fn get_item(path: &Path) -> Result<FileItem, Box<dyn std::error::Error>> {
+pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
     let path_str = path.to_string_lossy().to_string();
     let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
     let mut find_data = WIN32_FIND_DATAW::default();
 
     unsafe {
-        let handle = FindFirstFileW(PCWSTR(path_wide.as_ptr()), &mut find_data)?;
+        let handle = FindFirstFileW(PCWSTR(path_wide.as_ptr()), &mut find_data)
+            .map_err(|e| AppError::Io(e.into()))?;
         if handle == INVALID_HANDLE_VALUE {
-            return Err(format!("Path not found: {}", path.display()).into());
+            return Err(AppError::PathNotFound(path.display().to_string()));
         }
         let _ = FindClose(handle);
 

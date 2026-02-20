@@ -1,5 +1,6 @@
 use crate::application::file_service::FileOperationNotifier;
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::error::AppError;
 use crate::domain::{FileItem, FileSystem, FileType, ProgressInfo};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -53,18 +54,18 @@ impl MockFileSystem {
 }
 
 impl FileSystem for MockFileSystem {
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
         self.calls
             .lock()
             .unwrap()
             .push(CallLog::ListDirectory(path.to_path_buf()));
 
         if let Some(err) = self.errors.lock().unwrap().get(path) {
-            return Err(err.clone().into());
+            return Err(AppError::Unknown(err.clone()));
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: list_directory".into());
+            return Err(AppError::Unknown("Mock error: list_directory".to_string()));
         }
 
         Ok(vec![FileItem::new(
@@ -86,46 +87,42 @@ impl FileSystem for MockFileSystem {
         self.existing_paths.contains(&p) || p.as_os_str().is_empty() || p == Path::new(".")
     }
 
-    fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: list_drives".into());
+            return Err(AppError::Unknown("Mock error: list_drives".to_string()));
         }
         Ok(vec!["C:\\".to_string()])
     }
 
-    fn set_attributes(
-        &self,
-        path: &Path,
-        attributes: u32,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         self.calls
             .lock()
             .unwrap()
             .push(CallLog::SetAttributes(path.to_path_buf(), attributes));
 
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: set_attributes".into());
+            return Err(AppError::Unknown("Mock error: set_attributes".to_string()));
         }
         Ok(())
     }
 
-    fn create_dir(&self, path: &Path, _: Option<isize>) -> Result<(), Box<dyn std::error::Error>> {
+    fn create_dir(&self, path: &Path, _: Option<isize>) -> Result<(), AppError> {
         self.calls
             .lock()
             .unwrap()
             .push(CallLog::CreateDir(path.to_path_buf()));
 
         if let Some(err) = self.errors.lock().unwrap().get(path) {
-            return Err(err.clone().into());
+            return Err(AppError::Unknown(err.clone()));
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: create_dir".into());
+            return Err(AppError::Unknown("Mock error: create_dir".to_string()));
         }
         Ok(())
     }
 
-    fn create_file(&self, path: &Path, name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    fn create_file(&self, path: &Path, name: &str) -> Result<PathBuf, AppError> {
         self.calls
             .lock()
             .unwrap()
@@ -133,36 +130,31 @@ impl FileSystem for MockFileSystem {
 
         let target_path = path.join(name);
         if let Some(err) = self.errors.lock().unwrap().get(&target_path) {
-            return Err(err.clone().into());
+            return Err(AppError::Unknown(err.clone()));
         }
         // Also check parent path failure? Maybe.
         if let Some(err) = self.errors.lock().unwrap().get(path) {
-            return Err(err.clone().into());
+            return Err(AppError::Unknown(err.clone()));
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: create_file".into());
+            return Err(AppError::Unknown("Mock error: create_file".to_string()));
         }
         Ok(target_path)
     }
 
-    fn rename(
-        &self,
-        path: &Path,
-        new_name: &str,
-        _: Option<isize>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn rename(&self, path: &Path, new_name: &str, _: Option<isize>) -> Result<(), AppError> {
         self.calls
             .lock()
             .unwrap()
             .push(CallLog::Rename(path.to_path_buf(), new_name.to_string()));
 
         if let Some(err) = self.errors.lock().unwrap().get(path) {
-            return Err(err.clone().into());
+            return Err(AppError::Unknown(err.clone()));
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: rename".into());
+            return Err(AppError::Unknown("Mock error: rename".to_string()));
         }
         Ok(())
     }
@@ -173,7 +165,7 @@ impl FileSystem for MockFileSystem {
         _: Option<isize>,
         _progress: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), AppError> {
         self.calls
             .lock()
             .unwrap()
@@ -182,12 +174,12 @@ impl FileSystem for MockFileSystem {
         let errors = self.errors.lock().unwrap();
         for path in paths {
             if let Some(err) = errors.get(path) {
-                return Err(err.clone().into());
+                return Err(AppError::Unknown(err.clone()));
             }
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: delete_items".into());
+            return Err(AppError::Unknown("Mock error: delete_items".to_string()));
         }
         Ok(())
     }
@@ -199,7 +191,7 @@ impl FileSystem for MockFileSystem {
         _: Option<isize>,
         _progress: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), AppError> {
         self.calls
             .lock()
             .unwrap()
@@ -208,17 +200,17 @@ impl FileSystem for MockFileSystem {
         {
             let errors = self.errors.lock().unwrap();
             if let Some(err) = errors.get(dest) {
-                return Err(err.clone().into());
+                return Err(AppError::Unknown(err.clone()));
             }
             for src in driver_srcs {
                 if let Some(err) = errors.get(src) {
-                    return Err(err.clone().into());
+                    return Err(AppError::Unknown(err.clone()));
                 }
             }
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: copy_items".into());
+            return Err(AppError::Unknown("Mock error: copy_items".to_string()));
         }
         Ok(())
     }
@@ -230,7 +222,7 @@ impl FileSystem for MockFileSystem {
         _: Option<isize>,
         _progress: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), AppError> {
         self.calls
             .lock()
             .unwrap()
@@ -239,58 +231,51 @@ impl FileSystem for MockFileSystem {
         {
             let errors = self.errors.lock().unwrap();
             if let Some(err) = errors.get(dest) {
-                return Err(err.clone().into());
+                return Err(AppError::Unknown(err.clone()));
             }
             for src in driver_srcs {
                 if let Some(err) = errors.get(src) {
-                    return Err(err.clone().into());
+                    return Err(AppError::Unknown(err.clone()));
                 }
             }
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: move_items".into());
+            return Err(AppError::Unknown("Mock error: move_items".to_string()));
         }
         Ok(())
     }
 
-    fn duplicate_item(
-        &self,
-        src: &Path,
-        new_name: &str,
-        _: Option<isize>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn duplicate_item(&self, src: &Path, new_name: &str, _: Option<isize>) -> Result<(), AppError> {
         self.calls.lock().unwrap().push(CallLog::DuplicateItem(
             src.to_path_buf(),
             new_name.to_string(),
         ));
 
         if let Some(err) = self.errors.lock().unwrap().get(src) {
-            return Err(err.clone().into());
+            return Err(AppError::Unknown(err.clone()));
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: duplicate_item".into());
+            return Err(AppError::Unknown("Mock error: duplicate_item".to_string()));
         }
         Ok(())
     }
 
-    fn update_last_modified(
-        &self,
-        path: &Path,
-        _: std::time::SystemTime,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    fn update_last_modified(&self, path: &Path, _: std::time::SystemTime) -> Result<(), AppError> {
         self.calls
             .lock()
             .unwrap()
             .push(CallLog::UpdateLastModified(path.to_path_buf()));
 
         if let Some(err) = self.errors.lock().unwrap().get(path) {
-            return Err(err.clone().into());
+            return Err(AppError::Unknown(err.clone()));
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: update_last_modified".into());
+            return Err(AppError::Unknown(
+                "Mock error: update_last_modified".to_string(),
+            ));
         }
         Ok(())
     }
@@ -302,7 +287,7 @@ impl FileSystem for MockFileSystem {
         _: Option<isize>,
         _progress: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), AppError> {
         self.calls
             .lock()
             .unwrap()
@@ -311,17 +296,17 @@ impl FileSystem for MockFileSystem {
         {
             let errors = self.errors.lock().unwrap();
             if let Some(err) = errors.get(dest) {
-                return Err(err.clone().into());
+                return Err(AppError::Unknown(err.clone()));
             }
             for src in srcs {
                 if let Some(err) = errors.get(src) {
-                    return Err(err.clone().into());
+                    return Err(AppError::Unknown(err.clone()));
                 }
             }
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: compress_items".into());
+            return Err(AppError::Unknown("Mock error: compress_items".to_string()));
         }
         Ok(())
     }
@@ -333,7 +318,7 @@ impl FileSystem for MockFileSystem {
         _: Option<isize>,
         _progress: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
+    ) -> Result<(), AppError> {
         self.calls
             .lock()
             .unwrap()
@@ -342,22 +327,22 @@ impl FileSystem for MockFileSystem {
         {
             let errors = self.errors.lock().unwrap();
             if let Some(err) = errors.get(src) {
-                return Err(err.clone().into());
+                return Err(AppError::Unknown(err.clone()));
             }
             if let Some(err) = errors.get(dest) {
-                return Err(err.clone().into());
+                return Err(AppError::Unknown(err.clone()));
             }
         }
 
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: extract_items".into());
+            return Err(AppError::Unknown("Mock error: extract_items".to_string()));
         }
         Ok(())
     }
 
-    fn get_item(&self, path: &Path) -> Result<FileItem, Box<dyn std::error::Error>> {
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         if *self.should_fail.lock().unwrap() {
-            return Err("Mock error: get_item".into());
+            return Err(AppError::Unknown("Mock error: get_item".to_string()));
         }
 
         Ok(FileItem::new(
@@ -379,20 +364,16 @@ impl ArchiveProvider for MockArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &["zip"]
     }
-    fn list_entries(&self, _: &Path) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>> {
+    fn list_entries(&self, _: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
         Ok(vec![])
     }
-    fn list_directory(
-        &self,
-        _: &Path,
-        _: &Path,
-    ) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>> {
+    fn list_directory(&self, _: &Path, _: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
         Ok(vec![])
     }
     fn exists(&self, _: &Path, _: &Path) -> bool {
         true
     }
-    fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
         Ok(vec![])
     }
 }
@@ -439,11 +420,7 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
         self.progress.lock().unwrap().push(info);
     }
 
-    fn notify_complete(
-        &self,
-        op_type: usize,
-        result: Result<(), Box<dyn std::error::Error + Send + Sync>>,
-    ) {
+    fn notify_complete(&self, op_type: usize, result: Result<(), AppError>) {
         let res = result.map_err(|e| e.to_string());
         self.completions.lock().unwrap().push((op_type, res));
     }

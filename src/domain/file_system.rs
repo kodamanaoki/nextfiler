@@ -1,3 +1,4 @@
+use super::error::AppError;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -65,7 +66,7 @@ impl FileItem {
 /// Abstract interactions with the file system
 pub trait FileSystem: Send + Sync {
     /// List items in the directory
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>>;
+    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError>;
 
     /// Check if path exists
     fn exists(&self, path: &Path) -> bool;
@@ -76,39 +77,22 @@ pub trait FileSystem: Send + Sync {
     }
 
     /// List available drives
-    fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>>;
+    fn list_drives(&self) -> Result<Vec<String>, AppError>;
 
     /// Set file attributes
-    fn set_attributes(
-        &self,
-        path: &Path,
-        attributes: u32,
-    ) -> Result<(), Box<dyn std::error::Error>>;
+    fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError>;
 
     // ========== Write Operations ==========
 
     /// Create a new directory
-    fn create_dir(
-        &self,
-        parent_path: &Path,
-        owner: Option<isize>,
-    ) -> Result<(), Box<dyn std::error::Error>>;
+    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<(), AppError>;
 
     /// Create a new file
     /// Returns the path of the created file
-    fn create_file(
-        &self,
-        parent_path: &Path,
-        base_name: &str,
-    ) -> Result<PathBuf, Box<dyn std::error::Error>>;
+    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError>;
 
     /// Rename an item
-    fn rename(
-        &self,
-        target: &Path,
-        new_name: &str,
-        owner: Option<isize>,
-    ) -> Result<(), Box<dyn std::error::Error>>;
+    fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError>;
 
     /// batch delete
     fn delete_items(
@@ -117,7 +101,7 @@ pub trait FileSystem: Send + Sync {
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>>;
+    ) -> Result<(), AppError>;
 
     /// batch copy
     fn copy_items(
@@ -127,7 +111,7 @@ pub trait FileSystem: Send + Sync {
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>>;
+    ) -> Result<(), AppError>;
 
     /// batch move
     fn move_items(
@@ -137,7 +121,7 @@ pub trait FileSystem: Send + Sync {
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>>;
+    ) -> Result<(), AppError>;
 
     /// duplicate item
     fn duplicate_item(
@@ -145,14 +129,10 @@ pub trait FileSystem: Send + Sync {
         src: &Path,
         new_name: &str,
         owner: Option<isize>,
-    ) -> Result<(), Box<dyn std::error::Error>>;
+    ) -> Result<(), AppError>;
 
     /// Update the last modified time of a file or directory
-    fn update_last_modified(
-        &self,
-        path: &Path,
-        time: SystemTime,
-    ) -> Result<(), Box<dyn std::error::Error>>;
+    fn update_last_modified(&self, path: &Path, time: SystemTime) -> Result<(), AppError>;
 
     // ========== Compression / Decompression ==========
 
@@ -164,7 +144,7 @@ pub trait FileSystem: Send + Sync {
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>>;
+    ) -> Result<(), AppError>;
 
     /// Extract an archive to a destination
     fn extract_items(
@@ -174,8 +154,8 @@ pub trait FileSystem: Send + Sync {
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>>;
+    ) -> Result<(), AppError>;
 
     /// Get a single file item by path
-    fn get_item(&self, path: &Path) -> Result<FileItem, Box<dyn std::error::Error>>;
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError>;
 }

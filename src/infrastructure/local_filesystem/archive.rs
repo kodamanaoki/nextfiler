@@ -1,3 +1,4 @@
+use crate::domain::error::AppError;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -9,8 +10,8 @@ pub fn compress_items(
     _owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let file = File::create(dest)?;
+) -> Result<(), AppError> {
+    let file = File::create(dest).map_err(AppError::Io)?;
     let mut zip = zip::ZipWriter::new(file);
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
@@ -36,7 +37,7 @@ pub fn compress_items(
         if let Some(token) = cancellation_token
             && token.load(std::sync::atomic::Ordering::Relaxed)
         {
-            return Err("Operation cancelled".into());
+            return Err(AppError::OperationCancelled);
         }
 
         if !src.exists() {
@@ -50,24 +51,26 @@ pub fn compress_items(
                 if let Some(token) = cancellation_token
                     && token.load(std::sync::atomic::Ordering::Relaxed)
                 {
-                    return Err("Operation cancelled".into());
+                    return Err(AppError::OperationCancelled);
                 }
 
-                let entry = entry?;
+                let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string()))?;
                 let path = entry.path();
 
                 let root_parent = src.parent().unwrap_or(src);
                 let name = path
-                    .strip_prefix(root_parent)?
+                    .strip_prefix(root_parent)
+                    .map_err(|e| AppError::ArchiveError(e.to_string()))?
                     .to_string_lossy()
                     .replace('\\', "/");
 
                 if path.is_file() {
-                    zip.start_file(&name, options)?;
-                    let mut f = File::open(path)?;
+                    zip.start_file(&name, options)
+                        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+                    let mut f = File::open(path).map_err(AppError::Io)?;
                     let mut buffer = Vec::new();
-                    f.read_to_end(&mut buffer)?;
-                    zip.write_all(&buffer)?;
+                    f.read_to_end(&mut buffer).map_err(AppError::Io)?;
+                    zip.write_all(&buffer).map_err(AppError::Io)?;
 
                     processed += 1;
                     if let Some(cb) = progress_callback {
@@ -80,7 +83,8 @@ pub fn compress_items(
                         });
                     }
                 } else if !name.is_empty() {
-                    zip.add_directory(&name, options)?;
+                    zip.add_directory(&name, options)
+                        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
                 }
             }
         } else if let Some(name) = src.file_name() {
@@ -88,15 +92,16 @@ pub fn compress_items(
             if let Some(token) = cancellation_token
                 && token.load(std::sync::atomic::Ordering::Relaxed)
             {
-                return Err("Operation cancelled".into());
+                return Err(AppError::OperationCancelled);
             }
 
             let name_str = name.to_string_lossy();
-            zip.start_file(&name_str, options)?;
-            let mut f = File::open(src)?;
+            zip.start_file(&name_str, options)
+                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            let mut f = File::open(src).map_err(AppError::Io)?;
             let mut buffer = Vec::new();
-            f.read_to_end(&mut buffer)?;
-            zip.write_all(&buffer)?;
+            f.read_to_end(&mut buffer).map_err(AppError::Io)?;
+            zip.write_all(&buffer).map_err(AppError::Io)?;
 
             processed += 1;
             if let Some(cb) = progress_callback {
@@ -110,7 +115,8 @@ pub fn compress_items(
             }
         }
     }
-    zip.finish()?;
+    zip.finish()
+        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
     Ok(())
 }
 
@@ -120,9 +126,10 @@ pub fn extract_items(
     _owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let file = std::fs::File::open(src)?;
-    let mut archive = zip::ZipArchive::new(file)?;
+) -> Result<(), AppError> {
+    let file = std::fs::File::open(src).map_err(AppError::Io)?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
     let total_files = archive.len();
 
     for i in 0..total_files {
@@ -130,10 +137,12 @@ pub fn extract_items(
         if let Some(token) = cancellation_token
             && token.load(std::sync::atomic::Ordering::Relaxed)
         {
-            return Err("Operation cancelled".into());
+            return Err(AppError::OperationCancelled);
         }
 
-        let mut file = archive.by_index(i)?;
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
         let name = file.name().to_string();
 
         if let Some(cb) = progress_callback {
@@ -152,15 +161,15 @@ pub fn extract_items(
         };
 
         if file.name().ends_with('/') {
-            std::fs::create_dir_all(&outpath)?;
+            std::fs::create_dir_all(&outpath).map_err(AppError::Io)?;
         } else {
             if let Some(p) = outpath.parent()
                 && !p.exists()
             {
-                std::fs::create_dir_all(p)?;
+                std::fs::create_dir_all(p).map_err(AppError::Io)?;
             }
-            let mut outfile = std::fs::File::create(&outpath)?;
-            std::io::copy(&mut file, &mut outfile)?;
+            let mut outfile = std::fs::File::create(&outpath).map_err(AppError::Io)?;
+            std::io::copy(&mut file, &mut outfile).map_err(AppError::Io)?;
         }
     }
     Ok(())

@@ -1,4 +1,5 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::error::AppError;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
@@ -13,16 +14,16 @@ impl ArchiveProvider for ZipArchiveProvider {
         &["zip"]
     }
 
-    fn list_entries(
-        &self,
-        archive_path: &Path,
-    ) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>> {
-        let file = File::open(archive_path)?;
-        let mut archive = ZipArchive::new(file)?;
+    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+        let file = File::open(archive_path).map_err(AppError::Io)?;
+        let mut archive =
+            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
         let mut entries = Vec::new();
 
         for i in 0..archive.len() {
-            let file = archive.by_index(i)?;
+            let file = archive
+                .by_index(i)
+                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
             let name = file.name().to_string();
             let is_dir = file.is_dir();
             let size = file.size();
@@ -45,9 +46,10 @@ impl ArchiveProvider for ZipArchiveProvider {
         &self,
         archive_path: &Path,
         internal_path: &Path,
-    ) -> Result<Vec<ArchiveEntry>, Box<dyn std::error::Error>> {
-        let file = File::open(archive_path)?;
-        let mut archive = ZipArchive::new(file)?;
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
+        let file = File::open(archive_path).map_err(AppError::Io)?;
+        let mut archive =
+            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
         let mut entries = Vec::new();
 
         let target_dir = internal_path.to_string_lossy().replace('\\', "/");
@@ -62,7 +64,9 @@ impl ArchiveProvider for ZipArchiveProvider {
         let mut found_names = HashSet::new();
 
         for i in 0..archive.len() {
-            let file = archive.by_index(i)?;
+            let file = archive
+                .by_index(i)
+                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
             let name = file.name();
 
             // Mac __MACOSX ignore
@@ -177,19 +181,18 @@ impl ArchiveProvider for ZipArchiveProvider {
         false
     }
 
-    fn read_entry(
-        &self,
-        archive_path: &Path,
-        entry_path: &Path,
-    ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let file = File::open(archive_path)?;
-        let mut archive = ZipArchive::new(file)?;
+    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
+        let file = File::open(archive_path).map_err(AppError::Io)?;
+        let mut archive =
+            ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
 
         let path_str = entry_path.to_string_lossy().replace('\\', "/");
-        let mut file = archive.by_name(&path_str)?;
+        let mut file = archive
+            .by_name(&path_str)
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
 
         let mut buffer = Vec::new();
-        file.read_to_end(&mut buffer)?;
+        file.read_to_end(&mut buffer).map_err(AppError::Io)?;
 
         Ok(buffer)
     }

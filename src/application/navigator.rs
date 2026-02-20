@@ -1,4 +1,5 @@
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
 use std::path::PathBuf;
@@ -51,15 +52,15 @@ impl Navigator {
         }
     }
 
-    pub fn set_path(
-        &mut self,
-        path: VirtualPath,
-    ) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+    pub fn set_path(&mut self, path: VirtualPath) -> Result<Vec<FileItem>, AppError> {
         let path = path.normalize();
         match &path {
             VirtualPath::Physical(p) => {
                 if !self.local_fs.exists(p) {
-                    return Err(format!("Path does not exist: {:?}", p).into());
+                    return Err(AppError::PathNotFound(format!(
+                        "Path does not exist: {:?}",
+                        p
+                    )));
                 }
                 self.current_fs = self.local_fs.clone();
             }
@@ -83,7 +84,10 @@ impl Navigator {
                         .iter()
                         .find(|p| p.supports(archive_path))
                         .ok_or_else(|| {
-                            format!("No provider found for archive: {:?}", archive_path)
+                            AppError::ArchiveError(format!(
+                                "No provider found for archive: {:?}",
+                                archive_path
+                            ))
                         })?;
 
                     self.current_fs = self
@@ -92,9 +96,10 @@ impl Navigator {
                 }
 
                 if !self.current_fs.exists(internal_path) {
-                    return Err(
-                        format!("Path does not exist in archive: {:?}", internal_path).into(),
-                    );
+                    return Err(AppError::PathNotFound(format!(
+                        "Path does not exist in archive: {:?}",
+                        internal_path
+                    )));
                 }
             }
         }
@@ -109,7 +114,7 @@ impl Navigator {
         self.list_current()
     }
 
-    pub fn list_current(&self) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+    pub fn list_current(&self) -> Result<Vec<FileItem>, AppError> {
         match &self.current_path {
             VirtualPath::Physical(p) => self.current_fs.list_directory(p),
             VirtualPath::Archive { internal_path, .. } => {
@@ -118,7 +123,7 @@ impl Navigator {
         }
     }
 
-    pub fn go_up(&mut self) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+    pub fn go_up(&mut self) -> Result<Vec<FileItem>, AppError> {
         if let Some(parent) = self.current_path.parent() {
             self.set_path(parent)
         } else {
@@ -126,11 +131,11 @@ impl Navigator {
         }
     }
 
-    pub fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    pub fn list_drives(&self) -> Result<Vec<String>, AppError> {
         self.local_fs.list_drives()
     }
 
-    pub fn go_back(&mut self) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+    pub fn go_back(&mut self) -> Result<Vec<FileItem>, AppError> {
         if self.history_index > 0 {
             self.history_index -= 1;
             let path = self.history[self.history_index].clone();
@@ -140,7 +145,7 @@ impl Navigator {
         }
     }
 
-    pub fn go_forward(&mut self) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+    pub fn go_forward(&mut self) -> Result<Vec<FileItem>, AppError> {
         if self.history_index < self.history.len() - 1 {
             self.history_index += 1;
             let path = self.history[self.history_index].clone();
@@ -158,10 +163,7 @@ impl Navigator {
         self.history_index < self.history.len() - 1
     }
 
-    fn apply_path(
-        &mut self,
-        path: VirtualPath,
-    ) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+    fn apply_path(&mut self, path: VirtualPath) -> Result<Vec<FileItem>, AppError> {
         match &path {
             VirtualPath::Physical(_) => {
                 self.current_fs = self.local_fs.clone();
@@ -171,7 +173,12 @@ impl Navigator {
                     .providers
                     .iter()
                     .find(|p| p.supports(archive_path))
-                    .ok_or_else(|| format!("No provider found for archive: {:?}", archive_path))?;
+                    .ok_or_else(|| {
+                        AppError::ArchiveError(format!(
+                            "No provider found for archive: {:?}",
+                            archive_path
+                        ))
+                    })?;
 
                 self.current_fs = self
                     .archive_fs_factory

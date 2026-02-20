@@ -3,14 +3,14 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 
 impl WindowState {
-    pub fn handle_create_dir(&mut self, active_idx: usize) {
+    pub fn handle_create_dir(&mut self, active_idx: usize, window: HWND) {
         if self.file_service.is_some() {
             self.processing_tasks_count += 1;
             self.update_status_bar();
 
             if let Some(fs) = &self.file_service {
                 let current_path = self.pane_manager.panes[active_idx].get_current_path();
-                fs.request_create_dir(current_path.to_path_buf());
+                fs.request_create_dir(current_path.to_path_buf(), Some(window));
             }
         }
     }
@@ -27,7 +27,7 @@ impl WindowState {
         }
     }
 
-    pub fn handle_batch_delete(&mut self, active_idx: usize) {
+    pub fn handle_batch_delete(&mut self, active_idx: usize, window: HWND) {
         let focused_index_to_save = self.pane_manager.panes[active_idx].get_focused_index();
         let paths_to_delete = self.pane_manager.panes[active_idx].get_selected_paths();
 
@@ -35,14 +35,14 @@ impl WindowState {
             self.pane_manager.panes[active_idx].set_temp_focused_index(Some(index));
         }
 
-        self.handle_delete_paths(paths_to_delete);
+        self.handle_delete_paths(paths_to_delete, window);
     }
 
-    pub fn handle_delete_path(&mut self, path: PathBuf) {
-        self.handle_delete_paths(vec![path]);
+    pub fn handle_delete_path(&mut self, path: PathBuf, window: HWND) {
+        self.handle_delete_paths(vec![path], window);
     }
 
-    pub fn handle_delete_paths(&mut self, paths: Vec<PathBuf>) {
+    pub fn handle_delete_paths(&mut self, paths: Vec<PathBuf>, window: HWND) {
         if paths.is_empty() {
             return;
         }
@@ -52,7 +52,7 @@ impl WindowState {
             self.update_status_bar();
 
             if let Some(fs) = &self.file_service {
-                fs.request_delete_items(paths);
+                fs.request_delete_items(paths, Some(window));
             }
         }
     }
@@ -142,7 +142,7 @@ impl WindowState {
                 self.processing_tasks_count += 1;
                 self.update_status_bar();
                 if let Some(fs) = &self.file_service {
-                    fs.request_duplicate_item(path, new_name);
+                    fs.request_duplicate_item(path, new_name, Some(window));
                 }
             }
         }
@@ -181,7 +181,7 @@ impl WindowState {
             self.processing_tasks_count += 1;
             self.update_status_bar();
             if let Some(fs) = &self.file_service {
-                fs.request_rename(path, new_name);
+                fs.request_rename(path, new_name, Some(window));
             }
         }
         self.restore_focus();

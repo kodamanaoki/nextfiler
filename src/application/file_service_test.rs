@@ -10,7 +10,7 @@ fn test_request_create_dir() {
     let service = FileService::new(notifier.clone(), fs.clone());
 
     let target_path = PathBuf::from("C:\\test\\new_dir");
-    service.request_create_dir(target_path.clone());
+    service.request_create_dir(target_path.clone(), None);
 
     // Wait for worker thread
     thread::sleep(Duration::from_millis(100));
@@ -73,7 +73,7 @@ fn test_request_delete_items() {
         PathBuf::from("C:\\test\\file1.txt"),
         PathBuf::from("C:\\test\\file2.txt"),
     ];
-    service.request_delete_items(targets.clone());
+    service.request_delete_items(targets.clone(), None);
 
     thread::sleep(Duration::from_millis(100));
 
@@ -93,7 +93,7 @@ fn test_request_copy_items() {
 
     let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
     let dst = PathBuf::from("C:\\dst");
-    service.request_copy_items(srcs.clone(), dst.clone());
+    service.request_copy_items(srcs.clone(), dst.clone(), None);
 
     thread::sleep(Duration::from_millis(100));
 
@@ -116,7 +116,7 @@ fn test_request_move_items() {
 
     let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
     let dst = PathBuf::from("C:\\dst");
-    service.request_move_items(srcs.clone(), dst.clone());
+    service.request_move_items(srcs.clone(), dst.clone(), None);
 
     thread::sleep(Duration::from_millis(100));
 
@@ -139,7 +139,7 @@ fn test_request_rename() {
 
     let target = PathBuf::from("C:\\test\\old.txt");
     let new_name = "new.txt".to_string();
-    service.request_rename(target.clone(), new_name.clone());
+    service.request_rename(target.clone(), new_name.clone(), None);
 
     thread::sleep(Duration::from_millis(100));
 
@@ -185,7 +185,7 @@ fn test_request_duplicate_item() {
 
     let source = PathBuf::from("C:\\test\\source.txt");
     let new_name = "copy.txt".to_string();
-    service.request_duplicate_item(source.clone(), new_name.clone());
+    service.request_duplicate_item(source.clone(), new_name.clone(), None);
 
     thread::sleep(Duration::from_millis(100));
 
@@ -283,9 +283,9 @@ fn test_request_empty_lists_no_call() {
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = FileService::new(notifier.clone(), fs.clone());
 
-    service.request_delete_items(vec![]);
-    service.request_copy_items(vec![], PathBuf::from("C:\\dst"));
-    service.request_move_items(vec![], PathBuf::from("C:\\dst"));
+    service.request_delete_items(vec![], None);
+    service.request_copy_items(vec![], PathBuf::from("C:\\dst"), None);
+    service.request_move_items(vec![], PathBuf::from("C:\\dst"), None);
     service.request_compress_items(vec![], PathBuf::from("C:\\test.zip"));
 
     thread::sleep(Duration::from_millis(100));
@@ -307,7 +307,7 @@ fn test_file_service_error_handling() {
     let service = FileService::new(notifier.clone(), fs.clone());
 
     let target_path = PathBuf::from("C:\\test\\fail");
-    service.request_create_dir(target_path.clone());
+    service.request_create_dir(target_path.clone(), None);
 
     thread::sleep(Duration::from_millis(100));
 
@@ -320,7 +320,7 @@ fn test_file_service_error_handling() {
     assert!(completions[0].1.is_err());
     assert_eq!(
         completions[0].1.as_ref().unwrap_err(),
-        "Mock error: create_dir"
+        "Unknown error: Mock error: create_dir"
     );
 }
 
@@ -333,14 +333,17 @@ fn test_disk_full_error() {
     let target_path = PathBuf::from("C:\\test\\full_disk");
     fs.set_error(target_path.clone(), "Disk is full".to_string());
 
-    service.request_create_dir(target_path);
+    service.request_create_dir(target_path, None);
 
     thread::sleep(Duration::from_millis(100));
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
     assert!(completions[0].1.is_err());
-    assert_eq!(completions[0].1.as_ref().unwrap_err(), "Disk is full");
+    assert_eq!(
+        completions[0].1.as_ref().unwrap_err(),
+        "Unknown error: Disk is full"
+    );
 }
 
 #[test]
@@ -352,14 +355,17 @@ fn test_permission_denied_error() {
     let target_path = PathBuf::from("C:\\test\\protected");
     fs.set_error(target_path.clone(), "Permission denied".to_string());
 
-    service.request_delete_items(vec![target_path]);
+    service.request_delete_items(vec![target_path], None);
 
     thread::sleep(Duration::from_millis(100));
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
     assert!(completions[0].1.is_err());
-    assert_eq!(completions[0].1.as_ref().unwrap_err(), "Permission denied");
+    assert_eq!(
+        completions[0].1.as_ref().unwrap_err(),
+        "Unknown error: Permission denied"
+    );
 }
 
 #[test]
@@ -371,14 +377,17 @@ fn test_path_too_long_error() {
     let long_path = PathBuf::from("C:\\test\\".to_string() + &"a".repeat(300));
     fs.set_error(long_path.clone(), "Path too long".to_string());
 
-    service.request_create_dir(long_path);
+    service.request_create_dir(long_path, None);
 
     thread::sleep(Duration::from_millis(100));
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
     assert!(completions[0].1.is_err());
-    assert_eq!(completions[0].1.as_ref().unwrap_err(), "Path too long");
+    assert_eq!(
+        completions[0].1.as_ref().unwrap_err(),
+        "Unknown error: Path too long"
+    );
 }
 
 #[test]
@@ -390,12 +399,15 @@ fn test_locked_file_error() {
     let locked_file = PathBuf::from("C:\\test\\locked.txt");
     fs.set_error(locked_file.clone(), "File is locked".to_string());
 
-    service.request_delete_items(vec![locked_file]);
+    service.request_delete_items(vec![locked_file], None);
 
     thread::sleep(Duration::from_millis(100));
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
     assert!(completions[0].1.is_err());
-    assert_eq!(completions[0].1.as_ref().unwrap_err(), "File is locked");
+    assert_eq!(
+        completions[0].1.as_ref().unwrap_err(),
+        "Unknown error: File is locked"
+    );
 }

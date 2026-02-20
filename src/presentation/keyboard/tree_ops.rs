@@ -14,7 +14,7 @@ impl KeyboardHandler {
         } else if vkey == KEY_T {
             state.handle_update_path_timestamp(path, window);
         } else if vkey == VK_DELETE.0 || vkey == KEY_D {
-            state.handle_delete_path(path);
+            state.handle_delete_path(path, window);
         } else if vkey == KEY_R {
             state.handle_rename_path(path, window);
         } else if vkey == KEY_A {

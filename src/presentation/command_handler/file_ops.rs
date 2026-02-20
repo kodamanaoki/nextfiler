@@ -91,7 +91,7 @@ impl FileOpsHandler {
                     && new_name != current_name
                     && let Some(fs) = &state.file_service
                 {
-                    fs.request_rename(item.path.clone(), new_name);
+                    fs.request_rename(item.path.clone(), new_name, Some(window));
                 }
             }
             state.restore_active_pane_focus();

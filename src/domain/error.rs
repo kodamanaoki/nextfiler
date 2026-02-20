@@ -1,0 +1,49 @@
+use std::io;
+use thiserror::Error;
+
+#[derive(Error, Debug)]
+pub enum AppError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+
+    #[error("Permission denied: {0}")]
+    PermissionDenied(String),
+
+    #[error("Path not found: {0}")]
+    PathNotFound(String),
+
+    #[error("File already exists: {0}")]
+    AlreadyExists(String),
+
+    #[error("Invalid path: {0}")]
+    InvalidPath(String),
+
+    #[error("Operation cancelled")]
+    OperationCancelled,
+
+    #[error("Archive error: {0}")]
+    ArchiveError(String),
+
+    #[error("Configuration error: {0}")]
+    ConfigError(String),
+
+    #[error("Unknown error: {0}")]
+    Unknown(String),
+}
+
+impl AppError {
+    /// i18n メッセージキーを返します。
+    pub fn message_key(&self) -> &'static str {
+        match self {
+            AppError::Io(_) => "error-io",
+            AppError::PermissionDenied(_) => "error-permission-denied",
+            AppError::PathNotFound(_) => "error-path-not-found",
+            AppError::AlreadyExists(_) => "error-already-exists",
+            AppError::InvalidPath(_) => "error-invalid-path",
+            AppError::OperationCancelled => "error-operation-cancelled",
+            AppError::ArchiveError(_) => "error-archive-error",
+            AppError::ConfigError(_) => "error-config-error",
+            AppError::Unknown(_) => "error-unknown",
+        }
+    }
+}

@@ -1,4 +1,5 @@
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::error::AppError;
 use crate::domain::{FileItem, FileSystem, FileType};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +20,7 @@ impl ArchiveFileSystem {
 }
 
 impl FileSystem for ArchiveFileSystem {
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, Box<dyn std::error::Error>> {
+    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
         let entries = self.provider.list_directory(&self.archive_path, path)?;
 
         let mut items = Vec::new();
@@ -65,32 +66,20 @@ impl FileSystem for ArchiveFileSystem {
         self.provider.exists(&self.archive_path, path)
     }
 
-    fn list_drives(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(Vec::new())
     }
 
-    fn set_attributes(
-        &self,
-        _path: &Path,
-        _attributes: u32,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        Err("Read-only archive".into())
+    fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
+        Err(AppError::ArchiveError("Read-only archive".to_string()))
     }
 
-    fn create_dir(
-        &self,
-        _parent_path: &Path,
-        _owner: Option<isize>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        Err("Read-only archive".into())
+    fn create_dir(&self, _parent_path: &Path, _owner: Option<isize>) -> Result<(), AppError> {
+        Err(AppError::ArchiveError("Read-only archive".to_string()))
     }
 
-    fn create_file(
-        &self,
-        _parent_path: &Path,
-        _base_name: &str,
-    ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        Err("Read-only archive".into())
+    fn create_file(&self, _parent_path: &Path, _base_name: &str) -> Result<PathBuf, AppError> {
+        Err(AppError::ArchiveError("Read-only archive".to_string()))
     }
 
     fn rename(
@@ -98,8 +87,8 @@ impl FileSystem for ArchiveFileSystem {
         _target: &Path,
         _new_name: &str,
         _owner: Option<isize>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        Err("Read-only archive".into())
+    ) -> Result<(), AppError> {
+        Err(AppError::ArchiveError("Read-only archive".to_string()))
     }
 
     fn delete_items(
@@ -110,8 +99,8 @@ impl FileSystem for ArchiveFileSystem {
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
         >,
         _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        Err("Read-only archive".into())
+    ) -> Result<(), AppError> {
+        Err(AppError::ArchiveError("Read-only archive".to_string()))
     }
 
     fn copy_items(
@@ -123,8 +112,10 @@ impl FileSystem for ArchiveFileSystem {
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
         >,
         _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        Err("Read-only archive (copy not implemented yet)".into())
+    ) -> Result<(), AppError> {
+        Err(AppError::ArchiveError(
+            "Read-only archive (copy not implemented yet)".to_string(),
+        ))
     }
 
     fn move_items(
@@ -136,8 +127,8 @@ impl FileSystem for ArchiveFileSystem {
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
         >,
         _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        Err("Read-only archive".into())
+    ) -> Result<(), AppError> {
+        Err(AppError::ArchiveError("Read-only archive".to_string()))
     }
 
     fn duplicate_item(
@@ -145,16 +136,12 @@ impl FileSystem for ArchiveFileSystem {
         _src: &Path,
         _new_name: &str,
         _owner: Option<isize>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        Err("Read-only archive".into())
+    ) -> Result<(), AppError> {
+        Err(AppError::ArchiveError("Read-only archive".to_string()))
     }
 
-    fn update_last_modified(
-        &self,
-        _path: &Path,
-        _time: SystemTime,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        Err("Read-only archive".into())
+    fn update_last_modified(&self, _path: &Path, _time: SystemTime) -> Result<(), AppError> {
+        Err(AppError::ArchiveError("Read-only archive".to_string()))
     }
 
     fn compress_items(
@@ -166,8 +153,8 @@ impl FileSystem for ArchiveFileSystem {
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
         >,
         _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        Err("Read-only archive".into())
+    ) -> Result<(), AppError> {
+        Err(AppError::ArchiveError("Read-only archive".to_string()))
     }
 
     fn extract_items(
@@ -179,11 +166,11 @@ impl FileSystem for ArchiveFileSystem {
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
         >,
         _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        Err("Read-only archive".into())
+    ) -> Result<(), AppError> {
+        Err(AppError::ArchiveError("Read-only archive".to_string()))
     }
 
-    fn get_item(&self, path: &Path) -> Result<FileItem, Box<dyn std::error::Error>> {
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         // アーカイブ内での ".." は特殊な ParentDir として扱う必要はない（親の物理パスやアーカイブ内フォルダになる）
         // ただし、list_directory で ".." を作っているのと整合性を取る
         if path == Path::new("..") {
@@ -203,7 +190,10 @@ impl FileSystem for ArchiveFileSystem {
         // ArchiveProvider に get_entry メソッドがないため、親ディレクトリを list して自分を探すか、
         // 簡易的に exists チェックの上で FileItem を構成する。
         if !self.provider.exists(&self.archive_path, path) {
-            return Err(format!("Path not found in archive: {}", path.display()).into());
+            return Err(AppError::ArchiveError(format!(
+                "Path not found in archive: {}",
+                path.display()
+            )));
         }
 
         let name = path

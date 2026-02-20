@@ -56,14 +56,23 @@ impl NavigationHandler {
                 }
             }
 
-            if let Some(path) = target_virtual_path
-                && state.pane_manager.panes[active_idx]
+            if let Some(path) = target_virtual_path {
+                match state.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(path)
-                    .is_ok()
-            {
-                let _ = state.refresh_active_pane(Some(""));
+                {
+                    Ok(_) => {
+                        let _ = state.refresh_active_pane(Some(""));
+                    }
+                    Err(e) => {
+                        crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
+                            window,
+                            &crate::fl!("error-path-not-found-title"),
+                            &format!("{}", e),
+                        );
+                    }
+                }
             }
             return Some(LRESULT(0));
         }

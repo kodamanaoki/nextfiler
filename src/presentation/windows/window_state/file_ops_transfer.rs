@@ -108,9 +108,9 @@ impl WindowState {
             self.update_status_bar();
             if let Some(fs) = &self.file_service {
                 if !is_move {
-                    fs.request_copy_items(paths, dest_path);
+                    fs.request_copy_items(paths, dest_path, None);
                 } else {
-                    fs.request_move_items(paths, dest_path);
+                    fs.request_move_items(paths, dest_path, None);
                 }
             }
         }

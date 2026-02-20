@@ -9,7 +9,7 @@ use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COMMAND};
 impl KeyboardHandler {
     pub fn handle_file_ops(state: &mut WindowState, window: HWND, vkey: u16) -> Option<LRESULT> {
         if vkey == KEY_K {
-            state.handle_create_dir(state.pane_manager.active_pane_index);
+            state.handle_create_dir(state.pane_manager.active_pane_index, window);
         } else if vkey == KEY_N {
             state.handle_create_file(state.pane_manager.active_pane_index);
         } else if vkey == KEY_E {
@@ -27,7 +27,7 @@ impl KeyboardHandler {
         } else if vkey == KEY_T {
             state.handle_update_timestamp(state.pane_manager.active_pane_index, window);
         } else if vkey == VK_DELETE.0 || vkey == KEY_D {
-            state.handle_batch_delete(state.pane_manager.active_pane_index);
+            state.handle_batch_delete(state.pane_manager.active_pane_index, window);
         } else if vkey == KEY_C {
             state.handle_batch_copy_move(state.pane_manager.active_pane_index, false, window);
         } else if vkey == KEY_M {

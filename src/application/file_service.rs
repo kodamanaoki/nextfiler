@@ -1,4 +1,5 @@
 use crate::domain::FileSystem;
+use crate::domain::error::AppError;
 use crate::presentation::constants::file_op;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::path::PathBuf;
@@ -10,17 +11,16 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub enum FileOperationRequest {
-    CreateDir(PathBuf),
-    CreateFile(PathBuf),
-    Rename(PathBuf, String),        // Target, NewName
-    ChangeAttributes(PathBuf, u32), // Target, Attributes
-    // Batch operations
-    DeleteItems(Vec<PathBuf>),
-    CopyItems(Vec<PathBuf>, PathBuf),     // Sources, DestFolder
-    MoveItems(Vec<PathBuf>, PathBuf),     // Sources, DestFolder
-    DuplicateItem(PathBuf, String),       // Source, NewName
-    CompressItems(Vec<PathBuf>, PathBuf), // Sources, DestZip
-    ExtractItems(PathBuf, PathBuf),       // SourceZip, DestFolder
+    CreateDir(PathBuf, Option<isize>),
+    CreateFile(PathBuf), // CreateFile は std::fs を使うため HWND 不要
+    Rename(PathBuf, String, Option<isize>),
+    ChangeAttributes(PathBuf, u32),
+    DeleteItems(Vec<PathBuf>, Option<isize>),
+    CopyItems(Vec<PathBuf>, PathBuf, Option<isize>),
+    MoveItems(Vec<PathBuf>, PathBuf, Option<isize>),
+    DuplicateItem(PathBuf, String, Option<isize>),
+    CompressItems(Vec<PathBuf>, PathBuf), // Zip処理は HWND 不要
+    ExtractItems(PathBuf, PathBuf),       // Zip処理は HWND 不要
 }
 
 // Custom message to notify main window
@@ -31,11 +31,7 @@ pub const WM_APP_FILE_OP_PROGRESS: u32 =
 
 pub trait FileOperationNotifier: Send + Sync {
     fn notify_progress(&self, info: crate::domain::file_system::ProgressInfo);
-    fn notify_complete(
-        &self,
-        op_type: usize,
-        result: Result<(), Box<dyn std::error::Error + Send + Sync>>,
-    );
+    fn notify_complete(&self, op_type: usize, result: Result<(), AppError>);
 }
 
 pub struct FileOperationWindowsNotifier {
@@ -74,17 +70,18 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
         }
     }
 
-    fn notify_complete(
-        &self,
-        op_type: usize,
-        result: Result<(), Box<dyn std::error::Error + Send + Sync>>,
-    ) {
+    fn notify_complete(&self, op_type: usize, result: Result<(), AppError>) {
         let lparam_val = match &result {
             Ok(()) => 0isize,
             Err(e) => {
-                log::error!("File operation failed (op_type={}): {:?}", op_type, e);
-                let error_msg = Box::new(format!("{}", e));
-                Box::into_raw(error_msg) as isize
+                if matches!(e, AppError::OperationCancelled) {
+                    log::info!("File operation cancelled (op_type={})", op_type);
+                    0isize
+                } else {
+                    log::error!("File operation failed (op_type={}): {:?}", op_type, e);
+                    let error_msg = Box::new(format!("{}", e));
+                    Box::into_raw(error_msg) as isize
+                }
             }
         };
 
@@ -134,10 +131,11 @@ impl FileService {
         }
     }
 
-    pub fn request_create_dir(&self, parent_path: PathBuf) {
-        let _ = self
-            .sender
-            .send(FileOperationRequest::CreateDir(parent_path));
+    pub fn request_create_dir(&self, parent_path: PathBuf, hwnd: Option<HWND>) {
+        let _ = self.sender.send(FileOperationRequest::CreateDir(
+            parent_path,
+            hwnd.map(|h| h.0 as isize),
+        ));
     }
 
     pub fn request_create_file(&self, parent_path: PathBuf) {
@@ -146,10 +144,12 @@ impl FileService {
             .send(FileOperationRequest::CreateFile(parent_path));
     }
 
-    pub fn request_rename(&self, target: PathBuf, new_name: String) {
-        let _ = self
-            .sender
-            .send(FileOperationRequest::Rename(target, new_name));
+    pub fn request_rename(&self, target: PathBuf, new_name: String, hwnd: Option<HWND>) {
+        let _ = self.sender.send(FileOperationRequest::Rename(
+            target,
+            new_name,
+            hwnd.map(|h| h.0 as isize),
+        ));
     }
 
     pub fn request_change_attributes(&self, target: PathBuf, attributes: u32) {
@@ -158,31 +158,44 @@ impl FileService {
             .send(FileOperationRequest::ChangeAttributes(target, attributes));
     }
 
-    pub fn request_delete_items(&self, paths: Vec<PathBuf>) {
+    pub fn request_delete_items(&self, paths: Vec<PathBuf>, hwnd: Option<HWND>) {
         if paths.is_empty() {
             return;
         }
-        let _ = self.sender.send(FileOperationRequest::DeleteItems(paths));
+        let _ = self.sender.send(FileOperationRequest::DeleteItems(
+            paths,
+            hwnd.map(|h| h.0 as isize),
+        ));
     }
 
-    pub fn request_copy_items(&self, srcs: Vec<PathBuf>, dst: PathBuf) {
+    pub fn request_copy_items(&self, srcs: Vec<PathBuf>, dst: PathBuf, hwnd: Option<HWND>) {
         if srcs.is_empty() {
             return;
         }
-        let _ = self.sender.send(FileOperationRequest::CopyItems(srcs, dst));
+        let _ = self.sender.send(FileOperationRequest::CopyItems(
+            srcs,
+            dst,
+            hwnd.map(|h| h.0 as isize),
+        ));
     }
 
-    pub fn request_move_items(&self, srcs: Vec<PathBuf>, dst: PathBuf) {
+    pub fn request_move_items(&self, srcs: Vec<PathBuf>, dst: PathBuf, hwnd: Option<HWND>) {
         if srcs.is_empty() {
             return;
         }
-        let _ = self.sender.send(FileOperationRequest::MoveItems(srcs, dst));
+        let _ = self.sender.send(FileOperationRequest::MoveItems(
+            srcs,
+            dst,
+            hwnd.map(|h| h.0 as isize),
+        ));
     }
 
-    pub fn request_duplicate_item(&self, source: PathBuf, new_name: String) {
-        let _ = self
-            .sender
-            .send(FileOperationRequest::DuplicateItem(source, new_name));
+    pub fn request_duplicate_item(&self, source: PathBuf, new_name: String, hwnd: Option<HWND>) {
+        let _ = self.sender.send(FileOperationRequest::DuplicateItem(
+            source,
+            new_name,
+            hwnd.map(|h| h.0 as isize),
+        ));
     }
 
     pub fn request_compress_items(&self, srcs: Vec<PathBuf>, dst: PathBuf) {
@@ -229,20 +242,8 @@ impl FileService {
             let token_ref = Some(&*token);
 
             let (op_type, result) = match request {
-                FileOperationRequest::CreateDir(path) => {
-                    // CreateDir の第2引数 notify_hwnd は廃止または無視されるべきだが
-                    // FileSystem trait 側も修正が必要？
-                    // 現状の FileSystem trait のシグネチャは Option<isize> を受け取る。
-                    // 互換性のために None またはダミーを渡す必要がある。
-                    // Refactoring plan does not mention changing FileSystem trait yet,
-                    // but FileService was passing hwnd_val.
-                    // Ideally we pass None here if the FS implementation uses the callback instead of PostMessage internally.
-                    // However, `LocalFileSystem` might be using it?
-                    // Let's check `LocalFileSystem` usage later. For now, pass None as we are moving away from direct HWND usage.
-                    (
-                        file_op::CREATE_DIR,
-                        fs.create_dir(&path, None).map_err(|e| e.to_string().into()),
-                    )
+                FileOperationRequest::CreateDir(path, hwnd) => {
+                    (file_op::CREATE_DIR, fs.create_dir(&path, hwnd))
                 }
                 FileOperationRequest::CreateFile(parent_path) => {
                     // 一意なファイル名を生成
@@ -256,51 +257,39 @@ impl FileService {
                         counter += 1;
                     }
 
-                    let result = fs
-                        .create_file(&parent_path, &base_name)
-                        .map(|_| ())
-                        .map_err(|e| e.to_string().into());
+                    let result = fs.create_file(&parent_path, &base_name).map(|_| ());
                     (file_op::CREATE_FILE, result)
                 }
-                FileOperationRequest::Rename(target, new_name) => (
-                    file_op::RENAME,
-                    fs.rename(&target, &new_name, None)
-                        .map_err(|e| e.to_string().into()),
-                ),
+                FileOperationRequest::Rename(target, new_name, hwnd) => {
+                    (file_op::RENAME, fs.rename(&target, &new_name, hwnd))
+                }
                 FileOperationRequest::ChangeAttributes(target, attributes) => (
                     file_op::CHANGE_ATTRIBUTES,
-                    fs.set_attributes(&target, attributes)
-                        .map_err(|e| e.to_string().into()),
+                    fs.set_attributes(&target, attributes),
                 ),
-                FileOperationRequest::DeleteItems(paths) => (
+                FileOperationRequest::DeleteItems(paths, hwnd) => (
                     file_op::DELETE_ITEMS,
-                    fs.delete_items(&paths, None, Some(cb_ref), token_ref)
-                        .map_err(|e| e.to_string().into()),
+                    fs.delete_items(&paths, hwnd, Some(cb_ref), token_ref),
                 ),
-                FileOperationRequest::CopyItems(srcs, dest) => (
+                FileOperationRequest::CopyItems(srcs, dest, hwnd) => (
                     file_op::COPY_ITEMS,
-                    fs.copy_items(&srcs, &dest, None, Some(cb_ref), token_ref)
-                        .map_err(|e| e.to_string().into()),
+                    fs.copy_items(&srcs, &dest, hwnd, Some(cb_ref), token_ref),
                 ),
-                FileOperationRequest::MoveItems(srcs, dest) => (
+                FileOperationRequest::MoveItems(srcs, dest, hwnd) => (
                     file_op::MOVE_ITEMS,
-                    fs.move_items(&srcs, &dest, None, Some(cb_ref), token_ref)
-                        .map_err(|e| e.to_string().into()),
+                    fs.move_items(&srcs, &dest, hwnd, Some(cb_ref), token_ref),
                 ),
-                FileOperationRequest::DuplicateItem(source, new_name) => (
+                FileOperationRequest::DuplicateItem(source, new_name, hwnd) => (
                     file_op::DUPLICATE_ITEM,
-                    fs.duplicate_item(&source, &new_name, None)
-                        .map_err(|e| e.to_string().into()),
+                    fs.duplicate_item(&source, &new_name, hwnd),
                 ),
                 FileOperationRequest::CompressItems(srcs, dest) => (
                     file_op::COMPRESS_ITEMS,
-                    fs.compress_items(&srcs, &dest, None, Some(cb_ref), token_ref)
-                        .map_err(|e| e.to_string().into()),
+                    fs.compress_items(&srcs, &dest, None, Some(cb_ref), token_ref),
                 ),
                 FileOperationRequest::ExtractItems(src, dest) => (
                     file_op::EXTRACT_ITEMS,
-                    fs.extract_items(&src, &dest, None, Some(cb_ref), token_ref)
-                        .map_err(|e| e.to_string().into()),
+                    fs.extract_items(&src, &dest, None, Some(cb_ref), token_ref),
                 ),
             };
 
