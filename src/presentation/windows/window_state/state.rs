@@ -34,6 +34,10 @@ pub struct WindowState {
 
     // File Operation Status
     pub processing_tasks_count: usize,
+
+    /// アドレスバーにフォーカスが移る直前にフォーカスがあったウィンドウのハンドル。
+    /// Tabキーでの復帰に使用する。
+    pub last_focused_hwnd: Option<windows::Win32::Foundation::HWND>,
 }
 
 impl WindowState {}

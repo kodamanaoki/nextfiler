@@ -4,7 +4,7 @@ use crate::presentation::windows::window_state::FocusedPane;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
-use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFONT};
+use windows::Win32::UI::WindowsAndMessaging::{IsChild, SendMessageW, WM_SETFONT};
 
 impl WindowState {
     /// 全コントロールに現在のテーマとフォントを適用する
@@ -66,14 +66,38 @@ impl WindowState {
     pub fn save_focus(&mut self) {
         unsafe {
             let focus_hwnd = GetFocus();
+
+            // アドレスバー（およびその子コントロール）にフォーカスがある場合は保存をスキップする
+            if let Some(ab) = &self.ui_components.address_bar {
+                let ab_hwnd = ab.get_handle();
+                if focus_hwnd == ab_hwnd || IsChild(ab_hwnd, focus_hwnd).as_bool() {
+                    return;
+                }
+            }
+
             if let Some(tv) = &self.tree_view_state.view
                 && focus_hwnd == tv.get_handle()
             {
                 self.layout_state.last_focused_pane = FocusedPane::TreeView;
+                self.last_focused_hwnd = Some(focus_hwnd);
                 return;
             }
-            // デフォルトはListViewとする
-            self.layout_state.last_focused_pane = FocusedPane::ListView;
+
+            // リストビューにフォーカスがあるか確認
+            let mut is_list_view = false;
+            for pane in &self.pane_manager.panes {
+                if let Some(lv) = &pane.active_tab().list_view
+                    && focus_hwnd == lv.get_handle()
+                {
+                    is_list_view = true;
+                    break;
+                }
+            }
+
+            if is_list_view {
+                self.layout_state.last_focused_pane = FocusedPane::ListView;
+                self.last_focused_hwnd = Some(focus_hwnd);
+            }
         }
     }
 

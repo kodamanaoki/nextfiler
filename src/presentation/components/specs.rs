@@ -92,6 +92,7 @@ pub trait AddressBarOperation {
     fn add_history(&self, path: &str);
     fn select_all(&self);
     fn apply_font(&self, font: HFONT);
+    fn delete_word_backwards(&self);
 }
 
 /// DateTimePicker操作の抽象インターフェース

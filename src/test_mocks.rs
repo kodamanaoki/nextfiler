@@ -809,6 +809,12 @@ impl AddressBarOperation for MockAddressBar {
         self.calls.lock().unwrap().push("select_all".to_string());
     }
     fn apply_font(&self, _: HFONT) {}
+    fn delete_word_backwards(&self) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("delete_word_backwards".to_string());
+    }
 }
 
 impl Default for MockAddressBar {

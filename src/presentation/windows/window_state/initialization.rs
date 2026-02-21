@@ -158,6 +158,7 @@ impl WindowState {
             archive_factory,
             archive_providers,
             processing_tasks_count: 0,
+            last_focused_hwnd: None,
         }
     }
 }

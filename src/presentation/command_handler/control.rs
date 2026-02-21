@@ -2,7 +2,7 @@ use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperat
 use crate::presentation::windows::window_state::WindowState;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LRESULT};
-use windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE;
+use windows::Win32::UI::WindowsAndMessaging::{CBN_SELCHANGE, CBN_SETFOCUS};
 
 pub struct ControlEventHandler;
 
@@ -46,26 +46,35 @@ impl ControlEventHandler {
             return Some(LRESULT(0));
         }
 
-        if id == ID_ADDRESSBAR && code == CBN_SELCHANGE {
-            if let Some(ab) = &state.ui_components.address_bar
-                && let Some(history) = ab.get_selected_history()
-            {
-                let path = PathBuf::from(&history);
-                let active_idx = state.pane_manager.active_pane_index;
-                let vpath = crate::domain::virtual_path::VirtualPath::from_physical(path);
-                if state.pane_manager.panes[active_idx]
-                    .active_tab_mut()
-                    .navigator
-                    .set_path(vpath)
-                    .is_ok()
+        if id == ID_ADDRESSBAR {
+            if code == CBN_SETFOCUS {
+                state.save_focus();
+                return Some(LRESULT(0));
+            }
+
+            if code == CBN_SELCHANGE {
+                if let Some(ab) = &state.ui_components.address_bar
+                    && let Some(history) = ab.get_selected_history()
                 {
-                    let _ = state.refresh_active_pane(None);
-                    if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view {
-                        lv.set_focus();
+                    let path = PathBuf::from(&history);
+                    let active_idx = state.pane_manager.active_pane_index;
+                    let vpath = crate::domain::virtual_path::VirtualPath::from_physical(path);
+                    if state.pane_manager.panes[active_idx]
+                        .active_tab_mut()
+                        .navigator
+                        .set_path(vpath)
+                        .is_ok()
+                    {
+                        let _ = state.refresh_active_pane(None);
+                        if let Some(lv) =
+                            &state.pane_manager.panes[active_idx].active_tab().list_view
+                        {
+                            lv.set_focus();
+                        }
                     }
                 }
+                return Some(LRESULT(0));
             }
-            return Some(LRESULT(0));
         }
 
         None

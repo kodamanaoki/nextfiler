@@ -152,4 +152,54 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
             );
         }
     }
+
+    fn delete_word_backwards(&self) {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::WM_USER;
+            const EM_GETSEL: u32 = WM_USER;
+            const EM_SETSEL: u32 = WM_USER + 1;
+
+            let mut start = 0u32;
+            let mut end = 0u32;
+            SendMessageW(
+                self.handle,
+                EM_GETSEL,
+                Some(WPARAM(&mut start as *mut _ as usize)),
+                Some(LPARAM(&mut end as *mut _ as *mut isize as isize)),
+            );
+
+            let text = self.get_path();
+            let text_u16: Vec<u16> = text.encode_utf16().collect();
+            let pos = end as usize;
+
+            if pos == 0 || pos > text_u16.len() {
+                return;
+            }
+
+            let mut new_pos = pos;
+            while new_pos > 0 && is_word_boundary_char(text_u16[new_pos - 1]) {
+                new_pos -= 1;
+            }
+            while new_pos > 0 && !is_word_boundary_char(text_u16[new_pos - 1]) {
+                new_pos -= 1;
+            }
+
+            let mut final_text_u16 = text_u16[..new_pos].to_vec();
+            final_text_u16.extend_from_slice(&text_u16[pos..]);
+            final_text_u16.push(0);
+
+            let _ = SetWindowTextW(self.handle, PCWSTR(final_text_u16.as_ptr()));
+            SendMessageW(
+                self.handle,
+                EM_SETSEL,
+                Some(WPARAM(new_pos)),
+                Some(LPARAM(new_pos as isize)),
+            );
+        }
+    }
+}
+
+fn is_word_boundary_char(c: u16) -> bool {
+    let ch = char::from_u32(c as u32).unwrap_or(' ');
+    ch == '\\' || ch == '/' || ch == ' ' || ch == '\t' || ch == ':'
 }

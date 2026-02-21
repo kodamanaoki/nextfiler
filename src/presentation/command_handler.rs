@@ -21,7 +21,6 @@ impl CommandHandler {
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> LRESULT {
-        state.save_focus();
         let id = (wparam.0 as u32) & 0xFFFF;
         let code = ((wparam.0 >> 16) as u32) & 0xFFFF;
 

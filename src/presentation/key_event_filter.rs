@@ -231,35 +231,46 @@ impl KeyEventFilter {
                 return false;
             }
 
-            // 3. アドレスバーにフォーカスがある場合、Enter, Escape以外はシステムに任せる（入力を許可）
+            // 3. アドレスバーにフォーカスがある場合、Enter, Escape, Tab 以外は原則システムに任せる
             if !state_ptr.is_null() {
                 let state = &*state_ptr;
                 if let Some(ab) = &state.ui_components.address_bar {
                     let ab_hwnd = ab.get_handle();
                     let is_ab_child = self.provider.is_child(ab_hwnd, focus_hwnd);
                     if ab_hwnd == focus_hwnd || is_ab_child {
-                        if vkey == VK_RETURN.0 || vkey == VK_ESCAPE.0 {
-                            // Enter/Escape は後続の特殊処理（コマンド化またはデフォルト Dispatch）に任せるため、
-                            // ここではリターンせずフォールスルーさせる
+                        // 特殊処理が必要なキー
+                        if vkey == VK_RETURN.0 || vkey == VK_ESCAPE.0 || vkey == VK_TAB.0 {
+                            // フォールスルーさせて後続の WM_APP_KEY_EVENT 送信に任せる
+                        } else if ctrl_pressed
+                            && vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK.0
+                        {
+                            // Ctrl + Backspace (単語削除): 特殊処理のためフォールスルー
+                        } else if ctrl_pressed {
+                            // その他の Ctrl 組み合わせはエディットコントロールの標準挙動を優先
+                            return false;
                         } else {
-                            return false; // 文字入力等は Dispatch させる
+                            return false; // 通常の文字入力等は Dispatch させる
                         }
                     }
                 }
             }
 
-            // アドレスバーで Enter キーの処理
-            if vkey == VK_RETURN.0 {
-                let is_ab_child = self.provider.is_child(address_bar_hwnd, focus_hwnd);
-                if is_ab_focus || is_ab_child {
-                    SendMessageW(
-                        self.main_hwnd,
-                        WM_APP_KEY_EVENT,
-                        Some(message.wParam),
-                        Some(message.lParam),
-                    );
-                    return true;
-                }
+            // アドレスバーでの特殊キー処理
+            let is_ab_child = self.provider.is_child(address_bar_hwnd, focus_hwnd);
+            if (is_ab_focus || is_ab_child)
+                && (vkey == VK_RETURN.0
+                    || vkey == VK_ESCAPE.0
+                    || vkey == VK_TAB.0
+                    || (ctrl_pressed
+                        && vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK.0))
+            {
+                SendMessageW(
+                    self.main_hwnd,
+                    WM_APP_KEY_EVENT,
+                    Some(message.wParam),
+                    Some(message.lParam),
+                );
+                return true;
             }
 
             false

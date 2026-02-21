@@ -22,7 +22,6 @@ impl KeyboardHandler {
         wparam: WPARAM,
         _lparam: LPARAM,
     ) -> LRESULT {
-        state.save_focus();
         let vkey = wparam.0 as u16;
         let ctrl_pressed = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
 

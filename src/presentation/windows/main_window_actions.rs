@@ -165,6 +165,11 @@ impl MainWindowActions {
             let nmhdr = unsafe { &*(lparam.0 as *const windows::Win32::UI::Controls::NMHDR) };
             let code = nmhdr.code;
 
+            // フォーカス獲得時に状態を保存する（中央集権的な保存ポイント）
+            if code == windows::Win32::UI::Controls::NM_SETFOCUS {
+                state.save_focus();
+            }
+
             // Check TreeView
             if let Some(tv) = &state.tree_view_state.view
                 && nmhdr.hwndFrom == tv.get_handle()
