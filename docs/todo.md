@@ -3,11 +3,9 @@
 ## ✅ 完了済み (Completed)
 
 ## 🧪 テスト拡充 (Testing)
-- [ ] **ArchiveFileSystem**: テストモジュールの新規作成 (#2)
 
 ## 🔧 リファクタリング (Refactoring)
 - [ ] **コンテキストメニュー構築ロジックの分離**: `main_window_actions.rs` 内のメニュー構築ロジックを `MenuBuilder` 等に分離し、動的な変更を容易にする
-- [ ] **ダイアログ表示の抽象化**: `DialogService` トレイト等を導入し、ダイアログの実装を抽象化することでテスト容易性を向上
 
 ## 📚 ドキュメント (Documentation)
 
