@@ -21,15 +21,23 @@ impl MainWindowActions {
         unsafe {
             let hwnd_target = HWND(wparam.0 as *mut _);
 
-            // リストビューのペインを特定
+            // リストビューのペインを特定 (親を遡って検索)
             let mut active_pane_idx = None;
-            for (i, pane) in state.pane_manager.panes.iter().enumerate() {
-                if let Some(lv) = &pane.active_tab().list_view
-                    && lv.get_handle() == hwnd_target
-                {
-                    active_pane_idx = Some(i);
+            let mut current_hwnd = hwnd_target;
+            while !current_hwnd.0.is_null() {
+                for (i, pane) in state.pane_manager.panes.iter().enumerate() {
+                    if let Some(lv) = &pane.active_tab().list_view
+                        && lv.get_handle() == current_hwnd
+                    {
+                        active_pane_idx = Some(i);
+                        break;
+                    }
+                }
+                if active_pane_idx.is_some() {
                     break;
                 }
+                current_hwnd = windows::Win32::UI::WindowsAndMessaging::GetParent(current_hwnd)
+                    .unwrap_or(HWND(std::ptr::null_mut()));
             }
 
             if let Some(idx) = active_pane_idx {

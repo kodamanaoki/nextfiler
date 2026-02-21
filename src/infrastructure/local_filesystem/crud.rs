@@ -89,6 +89,7 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<(), AppError> {
                 None,
             )
             .map_err(|e| AppError::Io(e.into()))?;
+
         let op_res = file_op.PerformOperations();
         if let Err(e) = op_res {
             let code = e.code().0 as u32;

@@ -138,57 +138,51 @@ impl MainWindow {
 
             // 1. Lifecycle messages
             if let Some(res) = lifecycle::handle(hwnd, msg, wparam, lparam, state_ptr) {
-                return res;
-            }
-
-            // 2. Input/Action messages
-            if let Some(res) = input::handle(hwnd, msg, wparam, lparam, state_ptr) {
-                return res;
-            }
-
-            // 3. Layout/Paint messages
-            if let Some(res) = layout::handle(hwnd, msg, wparam, lparam, state_ptr) {
-                return res;
-            }
-
-            // 4. App specified messages
-            if let Some(res) = app_messages::handle(hwnd, msg, wparam, lparam, state_ptr) {
-                return res;
-            }
-
-            // 5. Special common messages
-            match msg {
-                WM_NOTIFY => {
-                    use crate::presentation::windows::main_window_actions::MainWindowActions;
-                    if !state_ptr.is_null() {
-                        MainWindowActions::handle_wm_notify(&mut *state_ptr, hwnd, lparam)
-                    } else {
-                        windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
-                            hwnd, msg, wparam, lparam,
-                        )
-                    }
-                }
-                WM_TIMER => {
-                    if !state_ptr.is_null() {
-                        let timer_id = wparam.0;
-                        if timer_id == crate::presentation::constants::timer::SEARCH_TIMER_ID {
-                            let state = &mut *state_ptr;
-                            state.end_search(hwnd);
-                            state.update_ui_state();
+                res
+            } else if let Some(res) = input::handle(hwnd, msg, wparam, lparam, state_ptr) {
+                // 2. Input/Action messages
+                res
+            } else if let Some(res) = layout::handle(hwnd, msg, wparam, lparam, state_ptr) {
+                // 3. Layout/Paint messages
+                res
+            } else if let Some(res) = app_messages::handle(hwnd, msg, wparam, lparam, state_ptr) {
+                // 4. App specified messages
+                res
+            } else {
+                // 5. Special common messages
+                match msg {
+                    WM_NOTIFY => {
+                        use crate::presentation::windows::main_window_actions::MainWindowActions;
+                        if !state_ptr.is_null() {
+                            MainWindowActions::handle_wm_notify(&mut *state_ptr, hwnd, lparam)
+                        } else {
+                            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+                                hwnd, msg, wparam, lparam,
+                            )
                         }
                     }
-                    LRESULT(0)
-                }
-                WM_COMMAND => {
-                    use crate::presentation::command_handler::CommandHandler;
-                    if !state_ptr.is_null() {
-                        CommandHandler::handle(hwnd, &mut *state_ptr, wparam, lparam);
+                    WM_TIMER => {
+                        if !state_ptr.is_null() {
+                            let timer_id = wparam.0;
+                            if timer_id == crate::presentation::constants::timer::SEARCH_TIMER_ID {
+                                let state = &mut *state_ptr;
+                                state.end_search(hwnd);
+                                state.update_ui_state();
+                            }
+                        }
+                        LRESULT(0)
                     }
-                    LRESULT(0)
+                    WM_COMMAND => {
+                        use crate::presentation::command_handler::CommandHandler;
+                        if !state_ptr.is_null() {
+                            CommandHandler::handle(hwnd, &mut *state_ptr, wparam, lparam);
+                        }
+                        LRESULT(0)
+                    }
+                    _ => windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+                        hwnd, msg, wparam, lparam,
+                    ),
                 }
-                _ => windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
-                    hwnd, msg, wparam, lparam,
-                ),
             }
         }
     }

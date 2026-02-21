@@ -77,7 +77,7 @@ impl FileOperationDialog {
                 state_ptr: state_ptr as *mut _,
             },
         )
-        .inspect_err(|_| unsafe {
+        .inspect_err(|_e| unsafe {
             let _ = Rc::from_raw(state_ptr);
         })?;
 
@@ -86,7 +86,8 @@ impl FileOperationDialog {
 
         // Re-acquire Rc to get result
         let state = unsafe { Rc::from_raw(state_ptr) };
-        Ok(state.borrow().result_path.clone())
+        let res = state.borrow().result_path.clone();
+        Ok(res)
     }
 
     unsafe fn get_state_ptr(window: HWND) -> *const RefCell<DialogState> {
@@ -125,8 +126,8 @@ impl FileOperationDialog {
             }
 
             if vk == VK_UP.0 || vk == VK_DOWN.0 {
-                let (should_save_temp, edit_handle) = unsafe {
-                    let state = (*state_ptr).borrow();
+                let (should_save_temp, edit_handle) = {
+                    let state = unsafe { (*state_ptr).borrow() };
                     (
                         vk == VK_DOWN.0 && state.history_index == -1,
                         state.edit_handle,
@@ -221,41 +222,49 @@ impl FileOperationDialog {
             SetWindowLongPtrW(window, GWLP_USERDATA, state_ptr as isize);
         }
 
-        let (edit_handle, initial_input): (HWND, String) = unsafe {
+        let (h_font, initial_input) = unsafe {
+            let state = (*state_ptr).borrow();
+            (state.h_font, state.initial_input.clone())
+        };
+
+        let edit_h_res = unsafe { Self::create_controls(window, h_font) };
+        let edit_h = match edit_h_res {
+            Ok(h) => h,
+            Err(e) => {
+                log::error!("create_controls failed: {}", e);
+                return LRESULT(-1);
+            }
+        };
+
+        unsafe {
             let mut state = (*state_ptr).borrow_mut();
             state.window = window;
-
-            let edit_h_res = Self::create_controls(window, state.h_font);
-            let edit_h = match edit_h_res {
-                Ok(h) => h,
-                Err(e) => {
-                    log::error!("create_controls failed: {}", e);
-                    return LRESULT(-1);
-                }
-            };
             state.edit_handle = edit_h;
+        }
 
-            // Subclass Edit control
-            let old_proc = SetWindowLongPtrW(
+        // Subclass Edit control
+        let old_proc = unsafe {
+            SetWindowLongPtrW(
                 edit_h,
                 GWLP_WNDPROC,
                 Self::edit_subclass_proc as *const () as usize as isize,
-            );
-            state.edit_old_proc = Some(old_proc);
-            SetWindowLongPtrW(edit_h, GWLP_USERDATA, window.0 as isize);
-
-            // OK/Cancel Buttons
-            if let Err(e) =
-                DialogHelper::create_ok_cancel_buttons(window, 380, 65, 470, 65, state.h_font)
-            {
-                log::error!("create_ok_cancel_buttons failed: {}", e);
-                return LRESULT(-1);
-            }
-
-            (edit_h, state.initial_input.clone())
+            )
         };
+        unsafe {
+            (*state_ptr).borrow_mut().edit_old_proc = Some(old_proc);
+            SetWindowLongPtrW(edit_h, GWLP_USERDATA, window.0 as isize);
+        }
 
-        let text_wide: Vec<u16> = initial_input
+        // OK/Cancel Buttons
+        if let Err(e) = DialogHelper::create_ok_cancel_buttons(window, 380, 65, 470, 65, h_font) {
+            log::error!("create_ok_cancel_buttons failed: {}", e);
+            return LRESULT(-1);
+        }
+
+        let initial_input_final = initial_input;
+        let edit_handle = edit_h;
+
+        let text_wide: Vec<u16> = initial_input_final
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
