@@ -207,10 +207,16 @@ impl FileProgressDialog {
             .unwrap_or_default();
 
             // ボタン (ID_CANCEL = 2)
+            let cancel_text = crate::fl!("dialog-property-cancel");
+            let cancel_text_wide: Vec<u16> = cancel_text
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+
             let cancel_button_h = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("BUTTON"),
-                w!("Cancel"),
+                PCWSTR(cancel_text_wide.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0), // BS_PUSHBUTTON
                 150,
                 80,
@@ -257,7 +263,12 @@ impl FileProgressDialog {
                         WPARAM(0),
                         LPARAM(0),
                     );
-                    let _ = SetWindowTextW(state.item_text, w!("Cancelling..."));
+                    let cancelling_text = crate::fl!("progress-dialog-cancelling");
+                    let cancelling_text_wide: Vec<u16> = cancelling_text
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let _ = SetWindowTextW(state.item_text, PCWSTR(cancelling_text_wide.as_ptr()));
                 }
             }
             LRESULT(0)

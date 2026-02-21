@@ -137,8 +137,8 @@ impl WindowState {
         if self.progress_dialog.is_none() {
             let mut dialog =
                 crate::presentation::dialogs::file_progress_dialog::FileProgressDialog::new(window);
-            let title = "File Operation";
-            let _ = dialog.show(title, self.theme_state.h_font.unwrap_or_default());
+            let title = crate::fl!("progress-dialog-title-default");
+            let _ = dialog.show(&title, self.theme_state.h_font.unwrap_or_default());
             self.progress_dialog = Some(dialog);
         }
 

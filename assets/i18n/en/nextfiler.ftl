@@ -76,3 +76,6 @@ error-unknown = Unknown error: {$message}
 # Dialogs
 confirmation-title = Confirmation
 exit-confirmation-message = Are you sure you want to exit?
+
+progress-dialog-title-default = File Operation
+progress-dialog-cancelling = Cancelling...

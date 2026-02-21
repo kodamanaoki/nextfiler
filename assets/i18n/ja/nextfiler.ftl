@@ -76,3 +76,6 @@ error-unknown = 不明なエラーが発生しました: {$message}
 # Dialogs
 confirmation-title = 確認
 exit-confirmation-message = 終了しますか？
+
+progress-dialog-title-default = ファイル操作
+progress-dialog-cancelling = キャンセル処理中...
