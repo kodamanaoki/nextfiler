@@ -131,9 +131,9 @@ impl FileService {
         }
     }
 
-    pub fn request_create_dir(&self, parent_path: PathBuf, hwnd: Option<HWND>) {
+    pub fn request_create_dir(&self, target_path: PathBuf, hwnd: Option<HWND>) {
         let _ = self.sender.send(FileOperationRequest::CreateDir(
-            parent_path,
+            target_path,
             hwnd.map(|h| h.0 as isize),
         ));
     }

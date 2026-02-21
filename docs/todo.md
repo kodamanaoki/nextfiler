@@ -1,8 +1,8 @@
 # Nextfiler TODO List
 
-## ✅ 完了済み (Completed)
-
 ## 🧪 テスト拡充 (Testing)
+
+## 🔧 リファクタリング (Refactoring)
 
 ## 📚 ドキュメント (Documentation)
 

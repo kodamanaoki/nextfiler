@@ -4,15 +4,42 @@ use windows::Win32::Foundation::HWND;
 
 impl WindowState {
     pub fn handle_create_dir(&mut self, active_idx: usize, window: HWND) {
-        if self.file_service.is_some() {
-            self.processing_tasks_count += 1;
-            self.update_status_bar();
+        let current_path = self.pane_manager.panes[active_idx]
+            .get_current_path()
+            .to_path_buf();
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            window,
+            self.history_manager.clone(),
+        );
+        let title = crate::fl!("toolbar-mkdir");
+        if let Some(new_name) = dialog
+            .show(
+                &title,
+                "",
+                self.history_manager.get_history(),
+                self.theme_state.ui_font.unwrap_or_default(),
+            )
+            .unwrap_or_else(|e| {
+                log::error!("FileOperationDialog::show failed: {}", e);
+                None
+            })
+        {
+            if new_name.is_empty() {
+                self.restore_focus();
+                return;
+            }
 
-            if let Some(fs) = &self.file_service {
-                let current_path = self.pane_manager.panes[active_idx].get_current_path();
-                fs.request_create_dir(current_path.to_path_buf(), Some(window));
+            if self.file_service.is_some() {
+                self.processing_tasks_count += 1;
+                self.update_status_bar();
+
+                if let Some(fs) = &self.file_service {
+                    let new_path = current_path.join(&new_name);
+                    fs.request_create_dir(new_path, Some(window));
+                }
             }
         }
+        self.restore_focus();
     }
 
     pub fn handle_create_file(&mut self, active_idx: usize) {
