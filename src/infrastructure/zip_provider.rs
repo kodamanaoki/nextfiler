@@ -276,5 +276,30 @@ mod tests {
         assert!(provider.exists(&zip_path, Path::new("folder")));
         assert!(provider.exists(&zip_path, Path::new("folder/inner.txt")));
         assert!(!provider.exists(&zip_path, Path::new("nonexistent")));
+
+        // list_directory
+        let root_dir_entries = provider
+            .list_directory(&zip_path, Path::new(""))
+            .expect("Failed to list root directory");
+        assert!(root_dir_entries.iter().any(|e| e.name == "hello.txt"));
+        assert!(root_dir_entries.iter().any(|e| e.name == "folder"));
+        assert_eq!(root_dir_entries.len(), 2);
+
+        let sub_dir_entries = provider
+            .list_directory(&zip_path, Path::new("folder"))
+            .expect("Failed to list sub directory");
+        assert!(sub_dir_entries.iter().any(|e| e.name == "inner.txt"));
+        assert_eq!(sub_dir_entries.len(), 1);
+
+        // read_entry
+        let content = provider
+            .read_entry(&zip_path, Path::new("hello.txt"))
+            .expect("Failed to read entry");
+        assert_eq!(content, b"Hello World");
+
+        let inner_content = provider
+            .read_entry(&zip_path, Path::new("folder/inner.txt"))
+            .expect("Failed to read inner entry");
+        assert_eq!(inner_content, b"Inner");
     }
 }

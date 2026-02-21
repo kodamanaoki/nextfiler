@@ -4,11 +4,8 @@ use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, MENU_ITEM_FLAGS, MF_GRAYED,
-    MF_SEPARATOR, MF_STRING, SendMessageW, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TPM_TOPALIGN, TRACK_POPUP_MENU_FLAGS, TrackPopupMenu, WM_COMMAND,
+    DestroyMenu, GetCursorPos, SendMessageW, WM_COMMAND,
 };
-use windows::core::w;
 
 pub struct MainWindowActions;
 
@@ -52,100 +49,45 @@ impl MainWindowActions {
                 }
 
                 // ポップアップメニューを作成
-                if let Ok(h_menu) = CreatePopupMenu() {
-                    if has_selection {
+                use crate::presentation::components::menu_builder::MenuBuilder;
+                if let Ok(builder) = MenuBuilder::new_popup() {
+                    let builder = if has_selection {
                         // 選択あり: ファイル操作メニュー
-                        let _ = AppendMenuW(
-                            h_menu,
-                            MENU_ITEM_FLAGS(MF_STRING.0),
-                            menu::IDM_FILE_OPEN,
-                            w!("開く(&O)"),
-                        );
-                        let _ = AppendMenuW(h_menu, MENU_ITEM_FLAGS(MF_SEPARATOR.0), 0, None);
-                        let _ = AppendMenuW(
-                            h_menu,
-                            MENU_ITEM_FLAGS(MF_STRING.0),
-                            menu::IDM_EDIT_COPY,
-                            w!("コピー(&C)"),
-                        );
-                        let _ = AppendMenuW(
-                            h_menu,
-                            MENU_ITEM_FLAGS(MF_STRING.0),
-                            menu::IDM_EDIT_CUT,
-                            w!("移動(&M)"),
-                        );
-                        let _ = AppendMenuW(h_menu, MENU_ITEM_FLAGS(MF_SEPARATOR.0), 0, None);
-                        let _ = AppendMenuW(
-                            h_menu,
-                            MENU_ITEM_FLAGS(MF_STRING.0),
-                            menu::IDM_EDIT_DELETE,
-                            w!("削除(&D)"),
-                        );
-                        let _ = AppendMenuW(
-                            h_menu,
-                            MENU_ITEM_FLAGS(MF_STRING.0),
-                            menu::IDM_EDIT_RENAME,
-                            w!("名前変更(&R)"),
-                        );
-                        let _ = AppendMenuW(h_menu, MENU_ITEM_FLAGS(MF_SEPARATOR.0), 0, None);
-                        let _ = AppendMenuW(
-                            h_menu,
-                            MENU_ITEM_FLAGS(MF_STRING.0),
-                            menu::IDM_FILE_PROPERTIES,
-                            w!("属性の変更(&A)"),
-                        );
+                        builder
+                            .add_item(menu::IDM_FILE_OPEN, &crate::fl!("menu-file-open"))
+                            .add_separator()
+                            .add_item(menu::IDM_EDIT_COPY, &crate::fl!("menu-edit-copy"))
+                            .add_item(menu::IDM_EDIT_CUT, &crate::fl!("menu-edit-move"))
+                            .add_separator()
+                            .add_item(menu::IDM_EDIT_DELETE, &crate::fl!("menu-edit-delete"))
+                            .add_item(menu::IDM_EDIT_RENAME, &crate::fl!("menu-edit-rename"))
+                            .add_separator()
+                            .add_item(
+                                menu::IDM_FILE_PROPERTIES,
+                                &crate::fl!("menu-file-properties"),
+                            )
                     } else {
                         // 選択なし: 新規作成・更新メニュー
-                        let _ = AppendMenuW(
-                            h_menu,
-                            MENU_ITEM_FLAGS(MF_STRING.0),
-                            menu::IDM_DIR_NEW,
-                            w!("新規作成(&N)"),
-                        );
-                        let _ = AppendMenuW(h_menu, MENU_ITEM_FLAGS(MF_SEPARATOR.0), 0, None);
-                        let _ = AppendMenuW(
-                            h_menu,
-                            MENU_ITEM_FLAGS(MF_STRING.0),
-                            menu::IDM_VIEW_REFRESH,
-                            w!("最新の情報に更新(&E)"),
-                        );
-                        let _ = AppendMenuW(h_menu, MENU_ITEM_FLAGS(MF_SEPARATOR.0), 0, None);
-                        let _ = AppendMenuW(
-                            h_menu,
-                            MENU_ITEM_FLAGS(MF_STRING.0 | MF_GRAYED.0),
-                            0,
-                            w!("属性の変更(&A)"),
-                        );
-                    }
+                        builder
+                            .add_item(menu::IDM_DIR_NEW, &crate::fl!("menu-dir-new"))
+                            .add_separator()
+                            .add_item(
+                                menu::IDM_VIEW_REFRESH,
+                                &crate::fl!("menu-view-refresh-context"),
+                            )
+                            .add_separator()
+                            .add_disabled_item(0, &crate::fl!("menu-file-properties"))
+                    };
 
-                    // メニューを表示
-                    let cmd = TrackPopupMenu(
-                        h_menu,
-                        TRACK_POPUP_MENU_FLAGS(
-                            (TPM_LEFTALIGN
-                                | TPM_TOPALIGN
-                                | TPM_RETURNCMD
-                                | TPM_NONOTIFY
-                                | TPM_RIGHTBUTTON)
-                                .0,
-                        ),
-                        point.x,
-                        point.y,
-                        Some(0),
-                        hwnd_target,
-                        None,
-                    );
+                    // メニューを表示してコマンドを実行
+                    if let Ok(cmd) = builder.show_popup(hwnd_target, point.x, point.y) {
+                        let _ = DestroyMenu(builder.build());
 
-                    let _ = DestroyMenu(h_menu);
-
-                    // コマンドを実行
-                    if cmd.0 != 0 {
-                        SendMessageW(
-                            window,
-                            WM_COMMAND,
-                            Some(WPARAM(cmd.0 as usize)),
-                            Some(LPARAM(0)),
-                        );
+                        if cmd != 0 {
+                            SendMessageW(window, WM_COMMAND, Some(WPARAM(cmd)), Some(LPARAM(0)));
+                        }
+                    } else {
+                        let _ = DestroyMenu(builder.build());
                     }
                 }
             }

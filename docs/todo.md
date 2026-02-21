@@ -4,9 +4,6 @@
 
 ## 🧪 テスト拡充 (Testing)
 
-## 🔧 リファクタリング (Refactoring)
-- [ ] **コンテキストメニュー構築ロジックの分離**: `main_window_actions.rs` 内のメニュー構築ロジックを `MenuBuilder` 等に分離し、動的な変更を容易にする
-
 ## 📚 ドキュメント (Documentation)
 
 ## 🚀 機能追加 (Features)

@@ -174,3 +174,67 @@ pub fn extract_items(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_compress_and_extract_items() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src_dir = temp_dir.path().join("src");
+        let dest_dir = temp_dir.path().join("dest");
+        let zip_path = temp_dir.path().join("test.zip");
+
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("file1.txt"), b"Content 1").unwrap();
+
+        let sub_dir = src_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(sub_dir.join("file2.txt"), b"Content 2").unwrap();
+
+        // Test compress
+        compress_items(&[src_dir.clone()], &zip_path, None, None, None)
+            .expect("Failed to compress");
+        assert!(zip_path.exists());
+
+        // Test extract
+        fs::create_dir_all(&dest_dir).unwrap();
+        extract_items(&zip_path, &dest_dir, None, None, None).expect("Failed to extract");
+
+        // Verify extracted content
+        // Note: compress_items uses the full name including "src" because of how we passed it
+        let extracted_file1 = dest_dir.join("src").join("file1.txt");
+        let extracted_file2 = dest_dir.join("src").join("sub").join("file2.txt");
+
+        assert_eq!(fs::read_to_string(extracted_file1).unwrap(), "Content 1");
+        assert_eq!(fs::read_to_string(extracted_file2).unwrap(), "Content 2");
+    }
+
+    #[test]
+    fn test_compress_single_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("test.txt");
+        let zip_path = temp_dir.path().join("single.zip");
+        let dest_dir = temp_dir.path().join("dest_single");
+
+        fs::write(&file_path, b"Single File Content").unwrap();
+
+        // Test compress
+        compress_items(&[file_path.clone()], &zip_path, None, None, None)
+            .expect("Failed to compress single file");
+        assert!(zip_path.exists());
+
+        // Test extract
+        fs::create_dir_all(&dest_dir).unwrap();
+        extract_items(&zip_path, &dest_dir, None, None, None)
+            .expect("Failed to extract single file");
+
+        let extracted_file = dest_dir.join("test.txt");
+        assert_eq!(
+            fs::read_to_string(extracted_file).unwrap(),
+            "Single File Content"
+        );
+    }
+}

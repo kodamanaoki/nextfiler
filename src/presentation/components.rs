@@ -3,6 +3,7 @@ pub mod date_time_picker;
 pub mod drive_bar;
 pub mod listview;
 pub mod menu;
+pub mod menu_builder;
 pub mod pane;
 pub mod specs;
 pub mod status_bar;
