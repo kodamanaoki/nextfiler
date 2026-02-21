@@ -157,6 +157,7 @@ impl WindowState {
             file_operation_notifier: notifier,
             archive_factory,
             archive_providers,
+            dialog_service: Arc::new(crate::presentation::dialogs::service::WindowsDialogService),
             processing_tasks_count: 0,
             last_focused_hwnd: None,
         }

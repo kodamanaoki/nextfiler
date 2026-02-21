@@ -8,6 +8,7 @@ use crate::application::file_service::{FileOperationNotifier, FileService};
 use crate::application::history_manager::HistoryManager;
 use crate::domain::FileSystem;
 use crate::infrastructure::config_repository::ConfigRepository;
+use crate::presentation::dialogs::service::DialogService;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub struct WindowState {
     pub file_operation_notifier: Arc<dyn FileOperationNotifier>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
+    pub dialog_service: Arc<dyn DialogService>,
 
     // File Operation Status
     pub processing_tasks_count: usize,

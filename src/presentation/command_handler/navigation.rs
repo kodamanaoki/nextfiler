@@ -66,8 +66,8 @@ impl NavigationHandler {
                         let _ = state.refresh_active_pane(Some(""));
                     }
                     Err(e) => {
-                        crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
-                            window,
+                        state.dialog_service.show_error_message(
+                            Some(window),
                             &crate::fl!("error-path-not-found-title"),
                             &format!("{}", e),
                         );

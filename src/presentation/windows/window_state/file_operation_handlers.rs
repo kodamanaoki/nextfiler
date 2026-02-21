@@ -21,9 +21,8 @@ impl WindowState {
             let error_msg = unsafe { *Box::from_raw(error_ptr as *mut String) };
             let op_name = Self::get_op_name(op_type);
             let title = format!("{} - エラー", op_name);
-            crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
-                window, &title, &error_msg,
-            );
+            self.dialog_service
+                .show_error_message(Some(window), &title, &error_msg);
         }
 
         // 全ペインをリフレッシュしてツリーと同期

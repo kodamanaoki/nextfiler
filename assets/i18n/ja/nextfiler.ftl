@@ -69,3 +69,7 @@ error-operation-cancelled = 操作がキャンセルされました
 error-archive-error = アーカイブエラーが発生しました: {$message}
 error-config-error = 設定エラーが発生しました: {$message}
 error-unknown = 不明なエラーが発生しました: {$message}
+
+# Dialogs
+confirmation-title = 確認
+exit-confirmation-message = 終了しますか？

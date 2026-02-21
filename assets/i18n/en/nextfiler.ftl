@@ -69,3 +69,7 @@ error-operation-cancelled = Operation cancelled
 error-archive-error = Archive error: {$message}
 error-config-error = Configuration error: {$message}
 error-unknown = Unknown error: {$message}
+
+# Dialogs
+confirmation-title = Confirmation
+exit-confirmation-message = Are you sure you want to exit?

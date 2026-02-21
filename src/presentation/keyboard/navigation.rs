@@ -7,10 +7,7 @@ use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetParent, IDYES, IsChild, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
-};
-use windows::core::w;
+use windows::Win32::UI::WindowsAndMessaging::{GetParent, IsChild};
 
 impl KeyboardHandler {
     pub fn handle_navigation(state: &mut WindowState, window: HWND, vkey: u16) -> Option<LRESULT> {
@@ -59,8 +56,8 @@ impl KeyboardHandler {
                         }
                     }
                     Err(e) => {
-                        crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
-                            window,
+                        state.dialog_service.show_error_message(
+                            Some(window),
                             &crate::fl!("error-path-not-found-title"),
                             &format!("{}", e),
                         );
@@ -158,8 +155,8 @@ impl KeyboardHandler {
                         }
                     }
                     Err(e) => {
-                        crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
-                            window,
+                        state.dialog_service.show_error_message(
+                            Some(window),
                             &crate::fl!("error-path-not-found-title"),
                             &format!("{}", e),
                         );
@@ -194,8 +191,8 @@ impl KeyboardHandler {
                         }
                     }
                     Err(e) => {
-                        crate::presentation::dialogs::dialog_helper::DialogHelper::show_error_message(
-                            window,
+                        state.dialog_service.show_error_message(
+                            Some(window),
                             &crate::fl!("error-path-not-found-title"),
                             &format!("{}", e),
                         );
@@ -307,11 +304,11 @@ impl KeyboardHandler {
 
             if is_ab_focus {
                 // アドレスバーからの Escape は終了確認
-                let text = w!("終了しますか？");
-                let title = w!("確認");
-                let result =
-                    unsafe { MessageBoxW(Some(window), text, title, MB_YESNO | MB_ICONQUESTION) };
-                if result == IDYES {
+                if state.dialog_service.show_confirm_dialog(
+                    Some(window),
+                    &crate::fl!("confirmation-title"),
+                    &crate::fl!("exit-confirmation-message"),
+                ) {
                     unsafe {
                         let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
                     }
@@ -324,11 +321,11 @@ impl KeyboardHandler {
                 return Some(LRESULT(0));
             }
 
-            let text = w!("終了しますか？");
-            let title = w!("確認");
-            let result =
-                unsafe { MessageBoxW(Some(window), text, title, MB_YESNO | MB_ICONQUESTION) };
-            if result == IDYES {
+            if state.dialog_service.show_confirm_dialog(
+                Some(window),
+                &crate::fl!("confirmation-title"),
+                &crate::fl!("exit-confirmation-message"),
+            ) {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
                 }
