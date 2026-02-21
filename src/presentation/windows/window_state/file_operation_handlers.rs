@@ -5,12 +5,22 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 
 impl WindowState {
+    pub fn handle_file_op_cancel(&mut self, _window: HWND) {
+        if let Some(fs) = &self.file_service {
+            fs.cancel_current_operation();
+        }
+    }
+
     /// ファイル操作完了時のハンドラ
     ///
     /// - `window`: メインウィンドウのハンドル
     /// - `op_type`: 操作種別（`file_op::*` 定数）
     /// - `error_ptr`: エラー情報（0 = 成功、非0 = Box<String> のポインタ）
     pub fn handle_file_op_complete(&mut self, window: HWND, op_type: usize, error_ptr: isize) {
+        if let Some(mut dialog) = self.progress_dialog.take() {
+            dialog.close();
+        }
+
         if self.processing_tasks_count > 0 {
             self.processing_tasks_count -= 1;
         }
@@ -116,25 +126,28 @@ impl WindowState {
     }
 
     /// ファイル操作進捗ハンドラ
-    pub fn handle_file_op_progress(&mut self, _window: HWND, info_ptr: isize) {
+    pub fn handle_file_op_progress(&mut self, window: HWND, info_ptr: isize) {
         if info_ptr == 0 {
             return;
         }
 
-        let _info =
+        let info =
             unsafe { Box::from_raw(info_ptr as *mut crate::domain::file_system::ProgressInfo) };
 
-        // Save progress information to state
-        // let msg = format!(
-        //     "進捗: {} / {} ({})",
-        //     info.processed_items, info.total_items, info.current_item_name
-        // );
-        // log::info!("[handle_file_op_progress] Recv msg: '{}'", msg);
-        // self.progress_message = Some(msg);
+        if self.progress_dialog.is_none() {
+            let mut dialog =
+                crate::presentation::dialogs::file_progress_dialog::FileProgressDialog::new(window);
+            let title = "File Operation";
+            let _ = dialog.show(title, self.theme_state.h_font.unwrap_or_default());
+            self.progress_dialog = Some(dialog);
+        }
 
-        // info is dropped here
-
-        // Update status bar
-        // self.update_status_bar();
+        if let Some(dialog) = &self.progress_dialog {
+            dialog.set_progress(
+                info.total_items,
+                info.processed_items,
+                &info.current_item_name,
+            );
+        }
     }
 }

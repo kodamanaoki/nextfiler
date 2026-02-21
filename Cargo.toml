@@ -20,6 +20,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Imaging",
 ] }
+windows-core = "0.62.2"
 resvg = "0.47.0"
 tiny-skia = "0.12.0"
 tokio = { version = "1.49.0", features = ["full"] }

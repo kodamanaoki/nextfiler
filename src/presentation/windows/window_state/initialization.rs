@@ -159,6 +159,7 @@ impl WindowState {
             archive_providers,
             dialog_service: Arc::new(crate::presentation::dialogs::service::WindowsDialogService),
             processing_tasks_count: 0,
+            progress_dialog: None,
             last_focused_hwnd: None,
         }
     }

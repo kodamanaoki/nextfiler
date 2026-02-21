@@ -1,10 +1,12 @@
 use crate::domain::error::AppError;
+use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
 use crate::infrastructure::local_filesystem::validation;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
+    FOF_ALLOWUNDO, FOF_SILENT, FileOperation, IFileOperation, IFileOperationProgressSink,
+    IShellItem, SHCreateItemFromParsingName,
 };
 use windows::core::PCWSTR;
 
@@ -12,8 +14,8 @@ pub fn copy_items(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
-    _progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
-    _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
     let srcs: Vec<PathBuf> = srcs
         .iter()
@@ -32,8 +34,16 @@ pub fn copy_items(
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
         file_op
-            .SetOperationFlags(FOF_ALLOWUNDO)
+            .SetOperationFlags(FOF_ALLOWUNDO | FOF_SILENT)
             .map_err(|e| AppError::Io(e.into()))?;
+
+        let cancel_ptr = cancellation_token.map(|t| t as *const _);
+        let cb_ptr = progress_callback.map(|cb| {
+            let p: *const (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) = cb;
+            std::mem::transmute(p)
+        });
+        let sink: IFileOperationProgressSink = ProgressSink::new(cancel_ptr, cb_ptr).into();
+        let cookie = file_op.Advise(&sink).unwrap_or(0);
 
         // 宛先ディレクトリのバリデーション
         if let Some(name) = dest.file_name() {
@@ -66,6 +76,9 @@ pub fn copy_items(
         }
 
         let op_result = file_op.PerformOperations();
+        if cookie != 0 {
+            let _ = file_op.Unadvise(cookie);
+        }
         if let Err(e) = op_result {
             let code = e.code().0 as u32;
             if code == 0x80270000 || code == 0x800704C7 {
@@ -81,8 +94,8 @@ pub fn move_items(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
-    _progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
-    _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
     let srcs: Vec<PathBuf> = srcs
         .iter()
@@ -101,8 +114,16 @@ pub fn move_items(
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
         file_op
-            .SetOperationFlags(FOF_ALLOWUNDO)
+            .SetOperationFlags(FOF_ALLOWUNDO | FOF_SILENT)
             .map_err(|e| AppError::Io(e.into()))?;
+
+        let cancel_ptr = cancellation_token.map(|t| t as *const _);
+        let cb_ptr = progress_callback.map(|cb| {
+            let p: *const (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) = cb;
+            std::mem::transmute(p)
+        });
+        let sink: IFileOperationProgressSink = ProgressSink::new(cancel_ptr, cb_ptr).into();
+        let cookie = file_op.Advise(&sink).unwrap_or(0);
 
         // 宛先ディレクトリのバリデーション
         if let Some(name) = dest.file_name() {
@@ -134,6 +155,9 @@ pub fn move_items(
             }
         }
         let op_res = file_op.PerformOperations();
+        if cookie != 0 {
+            let _ = file_op.Unadvise(cookie);
+        }
         if let Err(e) = op_res {
             let code = e.code().0 as u32;
             if code == 0x80270000 || code == 0x800704C7 {

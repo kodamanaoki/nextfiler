@@ -1,3 +1,4 @@
+use crate::application::file_service::WM_APP_FILE_OP_CANCEL;
 use crate::application::file_service::WM_APP_FILE_OP_COMPLETE;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
@@ -40,6 +41,14 @@ pub unsafe fn handle(
             if !state_ptr.is_null() {
                 unsafe {
                     (*state_ptr).handle_file_op_progress(hwnd, lparam.0);
+                }
+            }
+            return Some(LRESULT(0));
+        }
+        WM_APP_FILE_OP_CANCEL => {
+            if !state_ptr.is_null() {
+                unsafe {
+                    (*state_ptr).handle_file_op_cancel(hwnd);
                 }
             }
             return Some(LRESULT(0));

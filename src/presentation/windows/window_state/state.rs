@@ -8,6 +8,7 @@ use crate::application::file_service::{FileOperationNotifier, FileService};
 use crate::application::history_manager::HistoryManager;
 use crate::domain::FileSystem;
 use crate::infrastructure::config_repository::ConfigRepository;
+use crate::presentation::dialogs::file_progress_dialog::FileProgressDialog;
 use crate::presentation::dialogs::service::DialogService;
 use std::sync::Arc;
 
@@ -36,6 +37,7 @@ pub struct WindowState {
 
     // File Operation Status
     pub processing_tasks_count: usize,
+    pub progress_dialog: Option<FileProgressDialog>,
 
     /// アドレスバーにフォーカスが移る直前にフォーカスがあったウィンドウのハンドル。
     /// Tabキーでの復帰に使用する。

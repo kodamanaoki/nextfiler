@@ -1,5 +1,6 @@
 use crate::domain::error::AppError;
 use crate::infrastructure::filetime_utils::system_time_to_filetime;
+use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
 use crate::infrastructure::local_filesystem::validation;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_RENAMEONCOLLISION, FileOperation, IFileOperation,
-    IShellItem, SHCreateItemFromParsingName,
+    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_RENAMEONCOLLISION, FOF_SILENT, FileOperation,
+    IFileOperation, IFileOperationProgressSink, IShellItem, SHCreateItemFromParsingName,
 };
 use windows::core::PCWSTR;
 
@@ -152,8 +153,8 @@ pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(),
 pub fn delete_items(
     paths: &[PathBuf],
     owner: Option<isize>,
-    _progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
-    _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
     let paths: Vec<PathBuf> = paths
         .iter()
@@ -166,14 +167,22 @@ pub fn delete_items(
         CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| AppError::Io(e.into()))?
     };
 
-    unsafe {
+    let cookie = unsafe {
         if !owner_hwnd.0.is_null() {
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
         file_op
-            .SetOperationFlags(FOF_ALLOWUNDO)
+            .SetOperationFlags(FOF_ALLOWUNDO | FOF_SILENT)
             .map_err(|e| AppError::Io(e.into()))?;
-    }
+
+        let cancel_ptr = cancellation_token.map(|t| t as *const _);
+        let cb_ptr = progress_callback.map(|cb| {
+            let p: *const (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) = cb;
+            std::mem::transmute(p)
+        });
+        let sink: IFileOperationProgressSink = ProgressSink::new(cancel_ptr, cb_ptr).into();
+        file_op.Advise(&sink).unwrap_or(0)
+    };
 
     for path in paths {
         let path_str = path.to_string_lossy();
@@ -191,6 +200,9 @@ pub fn delete_items(
     }
     unsafe {
         let op_res = file_op.PerformOperations();
+        if cookie != 0 {
+            let _ = file_op.Unadvise(cookie);
+        }
         if let Err(e) = op_res {
             let code = e.code().0 as u32;
             if code == 0x80270000 || code == 0x800704C7 {

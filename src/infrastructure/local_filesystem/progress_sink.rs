@@ -1,0 +1,256 @@
+use crate::domain::file_system::ProgressInfo;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::{
+    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, SIGDN_FILESYSPATH,
+};
+use windows::core::{HRESULT, PCWSTR, Ref, Result, implement};
+
+struct SinkState {
+    total_items: usize,
+    processed_items: usize,
+    current_item_name: String,
+}
+
+#[implement(IFileOperationProgressSink)]
+pub struct ProgressSink {
+    cancellation_token: Option<*const AtomicBool>,
+    progress_callback: Option<*const (dyn Fn(ProgressInfo) + Send + Sync)>,
+    state: RefCell<SinkState>,
+}
+
+impl ProgressSink {
+    pub fn new(
+        cancellation_token: Option<*const AtomicBool>,
+        progress_callback: Option<*const (dyn Fn(ProgressInfo) + Send + Sync)>,
+    ) -> Self {
+        Self {
+            cancellation_token,
+            progress_callback,
+            state: RefCell::new(SinkState {
+                total_items: 0,
+                processed_items: 0,
+                current_item_name: String::new(),
+            }),
+        }
+    }
+
+    fn check_cancel(&self) -> Result<()> {
+        if let Some(token_ptr) = self.cancellation_token {
+            let token = unsafe { &*token_ptr };
+            if token.load(Ordering::Relaxed) {
+                // ERROR_CANCELLED (0x800704C7)
+                return Err(windows::core::Error::from(HRESULT(0x800704C7u32 as i32)));
+            }
+        }
+        Ok(())
+    }
+
+    fn notify_progress(&self, info: ProgressInfo) {
+        let (total, processed, name) = {
+            let mut state = self.state.borrow_mut();
+            if info.total_items > 0 {
+                state.total_items = info.total_items;
+            }
+            if info.processed_items > 0 || (info.total_items > 0 && info.processed_items == 0) {
+                state.processed_items = info.processed_items;
+            }
+            if !info.current_item_name.is_empty() {
+                state.current_item_name = info.current_item_name;
+            }
+            (
+                state.total_items,
+                state.processed_items,
+                state.current_item_name.clone(),
+            )
+        };
+
+        log::debug!(
+            "ProgressSink::notify_progress: total={}, processed={}, name='{}'",
+            total,
+            processed,
+            name
+        );
+        if let Some(cb_ptr) = self.progress_callback {
+            let cb = unsafe { &*cb_ptr };
+            cb(ProgressInfo {
+                total_items: total,
+                processed_items: processed,
+                total_bytes: 0,
+                processed_bytes: 0,
+                current_item_name: name,
+            });
+        }
+    }
+
+    // アイテム名を取得するヘルパー
+    fn get_item_name(item: windows::core::Result<&IShellItem>) -> String {
+        if let Ok(item) = item
+            && let Ok(name_pwstr) = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+        {
+            let name = unsafe { name_pwstr.to_string().unwrap_or_default() };
+            unsafe { CoTaskMemFree(Some(name_pwstr.as_ptr() as *const _)) };
+            return name;
+        }
+        String::new()
+    }
+}
+
+impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
+    fn StartOperations(&self) -> Result<()> {
+        self.check_cancel()
+    }
+
+    fn FinishOperations(&self, _hrresult: HRESULT) -> Result<()> {
+        Ok(())
+    }
+
+    fn PreRenameItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Ref<IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> Result<()> {
+        self.check_cancel()
+    }
+
+    fn PostRenameItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Ref<IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrrename: HRESULT,
+        _psinewlycreated: Ref<IShellItem>,
+    ) -> Result<()> {
+        self.check_cancel()
+    }
+
+    fn PreMoveItem(
+        &self,
+        _dwflags: u32,
+        psiitem: Ref<IShellItem>,
+        _psidestinationfolder: Ref<IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> Result<()> {
+        self.check_cancel()?;
+        self.notify_progress(ProgressInfo {
+            total_items: 0,
+            processed_items: 0,
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: ProgressSink::get_item_name(psiitem.ok()),
+        });
+        Ok(())
+    }
+
+    fn PostMoveItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Ref<IShellItem>,
+        _psidestinationfolder: Ref<IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrmove: HRESULT,
+        _psinewlycreated: Ref<IShellItem>,
+    ) -> Result<()> {
+        self.check_cancel()
+    }
+
+    fn PreCopyItem(
+        &self,
+        _dwflags: u32,
+        psiitem: Ref<IShellItem>,
+        _psidestinationfolder: Ref<IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> Result<()> {
+        self.check_cancel()?;
+        self.notify_progress(ProgressInfo {
+            total_items: 0,
+            processed_items: 0,
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: ProgressSink::get_item_name(psiitem.ok()),
+        });
+        Ok(())
+    }
+
+    fn PostCopyItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Ref<IShellItem>,
+        _psidestinationfolder: Ref<IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrcopy: HRESULT,
+        _psinewlycreated: Ref<IShellItem>,
+    ) -> Result<()> {
+        self.check_cancel()
+    }
+
+    fn PreDeleteItem(&self, _dwflags: u32, psiitem: Ref<IShellItem>) -> Result<()> {
+        self.check_cancel()?;
+        self.notify_progress(ProgressInfo {
+            total_items: 0,
+            processed_items: 0,
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: ProgressSink::get_item_name(psiitem.ok()),
+        });
+        Ok(())
+    }
+
+    fn PostDeleteItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Ref<IShellItem>,
+        _hrdelete: HRESULT,
+        _psinewlycreated: Ref<IShellItem>,
+    ) -> Result<()> {
+        self.check_cancel()
+    }
+
+    fn PreNewItem(
+        &self,
+        _dwflags: u32,
+        _psidestinationfolder: Ref<IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> Result<()> {
+        self.check_cancel()
+    }
+
+    fn PostNewItem(
+        &self,
+        _dwflags: u32,
+        _psidestinationfolder: Ref<IShellItem>,
+        _psznewname: &PCWSTR,
+        _psztemplatename: &PCWSTR,
+        _dwfileattributes: u32,
+        _hrnew: HRESULT,
+        _psinewitem: Ref<IShellItem>,
+    ) -> Result<()> {
+        self.check_cancel()
+    }
+
+    fn UpdateProgress(&self, iworktotal: u32, iworksofar: u32) -> Result<()> {
+        self.check_cancel()?;
+        self.notify_progress(ProgressInfo {
+            total_items: iworktotal as usize,
+            processed_items: iworksofar as usize,
+            total_bytes: 0,
+            processed_bytes: 0,
+            current_item_name: String::new(),
+        });
+        Ok(())
+    }
+
+    fn ResetTimer(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn PauseTimer(&self) -> Result<()> {
+        Ok(())
+    }
+
+    fn ResumeTimer(&self) -> Result<()> {
+        Ok(())
+    }
+}

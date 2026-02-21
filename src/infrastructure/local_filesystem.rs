@@ -5,6 +5,7 @@ use std::time::SystemTime;
 
 pub mod archive;
 pub mod crud;
+pub mod progress_sink;
 pub mod query;
 pub mod transfer;
 pub mod validation;
