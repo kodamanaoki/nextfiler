@@ -306,17 +306,7 @@ impl KeyboardHandler {
             };
 
             if is_ab_focus {
-                // アドレスバーからの Escape は「入力をキャンセル（パスをリセット）＋終了確認」
-                if let Some(ab) = &state.ui_components.address_bar {
-                    let active_idx = state.pane_manager.active_pane_index;
-                    let current_path = state.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .navigator
-                        .get_current_path()
-                        .display_path();
-                    ab.set_path(&current_path);
-                }
-
+                // アドレスバーからの Escape は終了確認
                 let text = w!("終了しますか？");
                 let title = w!("確認");
                 let result =
@@ -326,12 +316,9 @@ impl KeyboardHandler {
                         let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
                     }
                 } else {
-                    // 「いいえ」の場合、直前のビューへフォーカスを戻す
-                    if let Some(last_hwnd) = state.last_focused_hwnd {
-                        unsafe {
-                            use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-                            let _ = SetFocus(Some(last_hwnd));
-                        }
+                    // 「いいえ」の場合、アドレスバーにフォーカスを戻す
+                    if let Some(ab) = &state.ui_components.address_bar {
+                        ab.set_focus();
                     }
                 }
                 return Some(LRESULT(0));
