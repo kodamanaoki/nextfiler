@@ -66,12 +66,6 @@ impl ProgressSink {
             )
         };
 
-        log::debug!(
-            "ProgressSink::notify_progress: total={}, processed={}, name='{}'",
-            total,
-            processed,
-            name
-        );
         if let Some(cb_ptr) = self.progress_callback {
             let cb = unsafe { &*cb_ptr };
             cb(ProgressInfo {
