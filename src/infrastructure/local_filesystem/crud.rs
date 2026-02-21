@@ -34,6 +34,11 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<(), AppError> {
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
 
+    let path_str = path.to_string_lossy();
+    validation::validate_dir_path(&path_str)?;
+
+    let path = crate::domain::virtual_path::normalize_path_buf(path);
+
     let parent = path
         .parent()
         .ok_or_else(|| AppError::InvalidPath("Invalid path: no parent".to_string()))?;
@@ -42,7 +47,10 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<(), AppError> {
         .ok_or_else(|| AppError::InvalidPath("Invalid path: no file name".to_string()))?
         .to_string_lossy();
 
-    validation::validate_file_name(&folder_name)?;
+    // 中間ディレクトリを std::fs::create_dir_all で作成する
+    if !parent.exists() {
+        std::fs::create_dir_all(parent).map_err(AppError::Io)?;
+    }
 
     let folder_name_wide: Vec<u16> = folder_name
         .encode_utf16()
@@ -102,6 +110,7 @@ pub fn create_file(parent_path: &Path, base_name: &str) -> Result<PathBuf, AppEr
 
 pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
     validation::validate_file_name(new_name)?;
+    let target = crate::domain::virtual_path::normalize_path_buf(target);
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
@@ -145,6 +154,10 @@ pub fn delete_items(
     _progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
+    let paths: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| crate::domain::virtual_path::normalize_path_buf(p))
+        .collect();
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
@@ -195,6 +208,7 @@ pub fn update_last_modified(path: &Path, time: SystemTime) -> Result<(), AppErro
         FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, SetFileTime,
     };
 
+    let path = crate::domain::virtual_path::normalize_path_buf(path);
     let ft = system_time_to_filetime(time)
         .map_err(|e| AppError::Io(io::Error::new(io::ErrorKind::InvalidInput, e.to_string())))?;
     let path_str = path.to_string_lossy();

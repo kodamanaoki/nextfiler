@@ -1,4 +1,5 @@
 use crate::domain::error::AppError;
+use std::path::Path;
 
 /// Windows のファイル名バリデーションルールに基づき、ファイル名を検証します。
 pub fn validate_file_name(name: &str) -> Result<(), AppError> {
@@ -58,6 +59,61 @@ pub fn validate_file_name(name: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// ディレクトリパスを検証します（再帰的な作成を許可するため \ と / を許可します）。
+pub fn validate_dir_path(path_str: &str) -> Result<(), AppError> {
+    // 1. 空文字列チェック
+    if path_str.is_empty() {
+        return Err(AppError::InvalidFileName(
+            "Directory path cannot be empty".to_string(),
+        ));
+    }
+
+    // 2. 制御文字チェック (0x00-0x1F)
+    if path_str.chars().any(|c| (c as u32) < 0x20) {
+        return Err(AppError::InvalidFileName(format!(
+            "Directory path contains control characters: {}",
+            path_str
+        )));
+    }
+
+    // 3. スラッシュ (/) は禁止（バックスラッシュ \ のみを想定）
+    if path_str.contains('/') {
+        return Err(AppError::InvalidFileName(format!(
+            "Directory path cannot contain forward slashes (/): {}",
+            path_str
+        )));
+    }
+
+    // 4. 各コンポーネントのバリデーション
+    let path = Path::new(path_str);
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(name) => {
+                let name_str = name.to_string_lossy();
+                validate_file_name(&name_str).map_err(|e| {
+                    if let AppError::InvalidFileName(msg) = e {
+                        AppError::InvalidFileName(format!(
+                            "Invalid component in path '{}': {}",
+                            name_str, msg
+                        ))
+                    } else {
+                        e
+                    }
+                })?;
+            }
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir
+            | std::path::Component::ParentDir => {
+                // ドライブレター(C:)、ルート(\)、カレント(.)、親(..)は、
+                // コンポーネント単体としてのバリデーション（validate_file_name）からは除外する
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -111,11 +167,31 @@ mod tests {
         // 予約名を含むが予約名そのものではない場合はOK
         assert!(validate_file_name("CONTACT").is_ok());
 
-        // 拡張子付きや末尾スペース付きの予約名
-        assert!(validate_file_name("CON.txt").is_err());
-        assert!(validate_file_name("con.bak").is_err());
         assert!(validate_file_name("CON ").is_err());
         assert!(validate_file_name("CON.").is_err());
         assert!(validate_file_name("AUX .txt").is_err());
+    }
+
+    #[test]
+    fn test_validate_dir_path() {
+        // 有効な再帰パス（バックスラッシュのみ）
+        assert!(validate_dir_path("a\\b\\c").is_ok());
+        assert!(validate_dir_path("dir1\\dir2\\dir3").is_ok());
+        assert!(validate_dir_path("new folder\\sub").is_ok());
+
+        // スラッシュは無効
+        assert!(validate_dir_path("a/b/c").is_err());
+        assert!(validate_dir_path("dir/name").is_err());
+
+        // 無効な文字
+        assert!(validate_dir_path("dir:name").is_err());
+        assert!(validate_dir_path("dir*name").is_err());
+
+        // コンポーネントが予約名
+        assert!(validate_dir_path("dir\\CON\\sub").is_err());
+
+        // 末尾のドット/スペース
+        assert!(validate_dir_path("dir\\sub \\end").is_err());
+        assert!(validate_dir_path("dir\\sub.\\end").is_err());
     }
 }

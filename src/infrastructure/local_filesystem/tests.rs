@@ -91,6 +91,45 @@ fn test_create_dir() {
 }
 
 #[test]
+fn test_create_dir_recursive() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let fs = LocalFileSystem::new();
+
+    // 再帰的にパスを指定して作成
+    let new_folder_path = temp_path.join("a").join("b").join("c");
+    fs.create_dir(&new_folder_path, None)
+        .expect("Failed to create directory recursively");
+
+    assert!(new_folder_path.exists());
+    assert!(temp_path.join("a").exists());
+    assert!(temp_path.join("a").join("b").exists());
+}
+
+#[test]
+fn test_create_dir_forward_slashes() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let fs = LocalFileSystem::new();
+
+    // スラッシュを含むパスを指定して作成（バリデーションで弾かれることを期待）
+    let new_folder_path = temp_path.join("x/y/z");
+    let result = fs.create_dir(&new_folder_path, None);
+
+    assert!(result.is_err());
+    if let Err(e) = result {
+        let msg = e.to_string();
+        assert!(
+            msg.contains("forward slashes"),
+            "Error message should mention forward slashes, but was: {}",
+            msg
+        );
+    }
+}
+
+#[test]
 fn test_create_file() {
     let _com = ComGuard::new(); // create_file uses basic fs IO but keeping structure
     let temp_dir = TempDir::new().expect("Failed to create temp dir");

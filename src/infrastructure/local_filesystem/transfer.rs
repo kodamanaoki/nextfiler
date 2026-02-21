@@ -15,6 +15,11 @@ pub fn copy_items(
     _progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
+    let srcs: Vec<PathBuf> = srcs
+        .iter()
+        .map(|p| crate::domain::virtual_path::normalize_path_buf(p))
+        .collect();
+    let dest = crate::domain::virtual_path::normalize_path_buf(dest);
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
@@ -36,7 +41,7 @@ pub fn copy_items(
         }
 
         if !dest.exists()
-            && let Err(e) = std::fs::create_dir_all(dest)
+            && let Err(e) = std::fs::create_dir_all(&dest)
         {
             log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
             return Err(AppError::Io(e));
@@ -79,6 +84,11 @@ pub fn move_items(
     _progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
+    let srcs: Vec<PathBuf> = srcs
+        .iter()
+        .map(|p| crate::domain::virtual_path::normalize_path_buf(p))
+        .collect();
+    let dest = crate::domain::virtual_path::normalize_path_buf(dest);
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
@@ -100,7 +110,7 @@ pub fn move_items(
         }
 
         if !dest.exists()
-            && let Err(e) = std::fs::create_dir_all(dest)
+            && let Err(e) = std::fs::create_dir_all(&dest)
         {
             log::error!("Failed to create destination directory {:?}: {:?}", dest, e);
             return Err(AppError::Io(e));
@@ -137,6 +147,7 @@ pub fn move_items(
 
 pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
     validation::validate_file_name(new_name)?;
+    let src = crate::domain::virtual_path::normalize_path_buf(src);
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
