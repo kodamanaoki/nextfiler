@@ -156,7 +156,9 @@ impl MainWindowInitializer {
         // Set focus to ListView by default
         if let Some(lv_ref) = &state.pane_manager.panes[0].active_tab().list_view {
             lv_ref.set_focus();
-            state.save_focus();
+            state.layout_state.last_focused_pane =
+                crate::presentation::windows::window_state::FocusedPane::ListView;
+            state.last_focused_hwnd = Some(lv_ref.get_handle());
         }
 
         // Post sync message to expand tree after initialization

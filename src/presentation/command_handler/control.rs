@@ -48,7 +48,6 @@ impl ControlEventHandler {
 
         if id == ID_ADDRESSBAR {
             if code == CBN_SETFOCUS {
-                state.save_focus();
                 return Some(LRESULT(0));
             }
 

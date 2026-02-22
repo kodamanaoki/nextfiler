@@ -3,7 +3,8 @@ use crate::presentation::components::specs::TreeViewOperation;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{LPARAM, LRESULT};
 use windows::Win32::UI::Controls::{
-    NMHDR, NMTREEVIEWW, TVE_EXPAND, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW, TVN_SELCHANGEDW,
+    NM_SETFOCUS, NMHDR, NMTREEVIEWW, TVE_EXPAND, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
+    TVN_SELCHANGEDW,
 };
 
 /// # Safety
@@ -36,6 +37,15 @@ pub unsafe fn handle(
                     let _ = state.refresh_active_pane(None);
                 }
             }
+        }
+        return Some(LRESULT(0));
+    } else if code == NM_SETFOCUS {
+        let nmhdr = lparam.0 as *const NMHDR;
+        if !nmhdr.is_null() {
+            let hwnd_from = unsafe { (*nmhdr).hwndFrom };
+            state.layout_state.last_focused_pane =
+                crate::presentation::windows::window_state::FocusedPane::TreeView;
+            state.last_focused_hwnd = Some(hwnd_from);
         }
         return Some(LRESULT(0));
     } else if code == TVN_ITEMEXPANDINGW {

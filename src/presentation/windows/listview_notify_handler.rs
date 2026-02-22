@@ -6,7 +6,7 @@ use crate::presentation::windows::window_state::WindowState;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::{
-    LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
+    LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NM_SETFOCUS, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -145,6 +145,15 @@ pub unsafe fn handle(
                     }
                 }
             }
+        }
+        return Some(LRESULT(0));
+    } else if code == NM_SETFOCUS {
+        let nmhdr = lparam.0 as *const NMHDR;
+        if !nmhdr.is_null() {
+            let hwnd_from = unsafe { (*nmhdr).hwndFrom };
+            state.layout_state.last_focused_pane =
+                crate::presentation::windows::window_state::FocusedPane::ListView;
+            state.last_focused_hwnd = Some(hwnd_from);
         }
         return Some(LRESULT(0));
     } else if code == NM_CLICK {
