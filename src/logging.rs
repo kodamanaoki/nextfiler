@@ -52,7 +52,5 @@ pub fn init() -> Result<(), Box<dyn std::error::Error>> {
         WriteLogger::new(log_level, config, log_file),
     ])?;
 
-    log::info!("Logger initialized.");
-
     Ok(())
 }
