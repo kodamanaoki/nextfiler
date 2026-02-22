@@ -277,8 +277,37 @@ impl WindowState {
             } else {
                 // Last tab in the pane
                 if self.pane_manager.panes.len() > 1 {
-                    // 2-pane mode: Close the pane
-                    self.set_dual_mode(false, window);
+                    // 2-pane mode: Close the targeted pane
+                    let removed_index = pane_index;
+                    self.pane_manager.panes.remove(removed_index);
+
+                    // If we removed the first pane (left), the second pane (right) becomes pane 0.
+                    // We must update its control IDs to match the primary pane IDs.
+                    if removed_index == 0
+                        && let Some(pane) = self.pane_manager.panes.first()
+                    {
+                        unsafe {
+                            use windows::Win32::UI::WindowsAndMessaging::{
+                                GWLP_ID, SetWindowLongPtrW,
+                            };
+                            if let Some(tc) = &pane.tab_control {
+                                SetWindowLongPtrW(
+                                    tc.get_handle(),
+                                    GWLP_ID,
+                                    crate::presentation::constants::id::TAB_CONTROL_1 as isize,
+                                );
+                            }
+                            if let Some(lv) = &pane.active_tab().list_view {
+                                SetWindowLongPtrW(
+                                    lv.get_handle(),
+                                    GWLP_ID,
+                                    crate::presentation::constants::id::LIST_VIEW as isize,
+                                );
+                            }
+                        }
+                    }
+
+                    self.pane_manager.active_pane_index = 0;
 
                     // レイアウトを強制更新（view_mode.rs のパターンに合わせる）
                     use windows::Win32::Foundation::{RECT, TRUE};

@@ -1,5 +1,6 @@
 use nextfiler::application::file_service::FileService;
 use nextfiler::application::history_manager::HistoryManager;
+use nextfiler::domain::archive_provider::ArchiveFileSystemFactory;
 use nextfiler::domain::config::AppConfig;
 use nextfiler::presentation::constants::file_op;
 use nextfiler::presentation::windows::window_state::WindowState;
@@ -113,4 +114,72 @@ fn test_handle_file_op_progress_creates_dialog() {
     state.handle_file_op_progress(HWND(std::ptr::null_mut()), info_ptr);
 
     assert!(state.progress_dialog.is_some());
+}
+
+#[test]
+fn test_close_last_tab_dual_pane_left() {
+    let (mut state, fs, _) = setup_window_state();
+
+    // Manually setup dual-pane state to avoid real Win32 calls failing
+    let factory = Box::new(MockFactory);
+    let providers = vec![];
+    let pane2 = nextfiler::presentation::components::pane::Pane::new(
+        PathBuf::from("D:\\"),
+        fs.clone(),
+        factory.clone_box(),
+        providers.clone(),
+    );
+    state.pane_manager.panes.push(pane2);
+    assert_eq!(state.pane_manager.panes.len(), 2);
+    assert_eq!(
+        state.pane_manager.panes[1].tabs[0]
+            .navigator
+            .get_current_path()
+            .to_string_lossy(),
+        "D:\\"
+    );
+
+    // Close the last tab of Pane 0 (Left)
+    state.close_tab(HWND(std::ptr::null_mut()), 0, 0);
+
+    // Verify
+    assert_eq!(state.pane_manager.panes.len(), 1);
+    // The remaining pane should be the one that was at index 1 (D:\)
+    assert_eq!(
+        state.pane_manager.panes[0].tabs[0]
+            .navigator
+            .get_current_path()
+            .to_string_lossy(),
+        "D:\\"
+    );
+}
+
+#[test]
+fn test_close_last_tab_dual_pane_right() {
+    let (mut state, fs, _) = setup_window_state();
+
+    let factory = Box::new(MockFactory);
+    let providers = vec![];
+    let pane2 = nextfiler::presentation::components::pane::Pane::new(
+        PathBuf::from("D:\\"),
+        fs.clone(),
+        factory.clone_box(),
+        providers.clone(),
+    );
+    state.pane_manager.panes.push(pane2);
+    assert_eq!(state.pane_manager.panes.len(), 2);
+
+    // Close the last tab of Pane 1 (Right)
+    state.close_tab(HWND(std::ptr::null_mut()), 1, 0);
+
+    // Verify
+    assert_eq!(state.pane_manager.panes.len(), 1);
+    // The remaining pane should be the one that was at index 0 (C:\test)
+    assert_eq!(
+        state.pane_manager.panes[0].tabs[0]
+            .navigator
+            .get_current_path()
+            .to_string_lossy(),
+        "C:\\"
+    );
 }
