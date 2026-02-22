@@ -8,7 +8,7 @@ use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, KillTimer,
     PostMessageW, SW_SHOW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_SETFONT,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORSTATIC, WM_DESTROY,
     WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
@@ -141,6 +141,17 @@ impl FileProgressDialog {
                 }
                 WM_COMMAND => Self::on_command(window, wparam),
                 WM_CLOSE => DefWindowProcW(window, message, wparam, lparam),
+                WM_CTLCOLORSTATIC => {
+                    let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as _);
+                    windows::Win32::Graphics::Gdi::SetBkMode(
+                        hdc,
+                        windows::Win32::Graphics::Gdi::TRANSPARENT,
+                    );
+                    let hbrush = windows::Win32::Graphics::Gdi::GetSysColorBrush(
+                        windows::Win32::Graphics::Gdi::COLOR_WINDOW,
+                    );
+                    LRESULT(hbrush.0 as isize)
+                }
                 WM_DESTROY => {
                     let state_ptr = GetWindowLongPtrW(window, GWLP_USERDATA)
                         as *const RefCell<ProgressDialogState>;
@@ -166,15 +177,16 @@ impl FileProgressDialog {
             let instance = GetModuleHandleW(None).unwrap_or_default();
 
             // テキスト (Item Name)
+            let ss_pathellipsis = 0x00008000u32;
             let item_text_h = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("STATIC"),
                 w!(""),
-                WS_CHILD | WS_VISIBLE,
-                20,
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ss_pathellipsis),
+                30,
                 20,
                 340,
-                20,
+                30,
                 Some(window),
                 None,
                 Some(instance.into()),
@@ -182,29 +194,30 @@ impl FileProgressDialog {
             )
             .unwrap_or_default();
 
-            let _ = SendMessageW(
-                item_text_h,
-                WM_SETFONT,
-                Some(WPARAM(h_font.0 as usize)),
-                Some(LPARAM(1)),
-            );
-
-            // プログレスバー
             let progress_bar_h = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("msctls_progress32"),
                 w!(""),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(1), // PBS_SMOOTH
-                20,
-                50,
+                30,
+                65,
                 340,
                 20,
                 Some(window),
-                None,
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    102 as *mut _,
+                )),
                 Some(instance.into()),
                 None,
             )
             .unwrap_or_default();
+
+            // Item Text の ID 設定 (ShowWindow / GetDlgItem 用に後で必要になる場合に備えて)
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                item_text_h,
+                windows::Win32::UI::WindowsAndMessaging::GWLP_ID,
+                101,
+            );
 
             // ボタン (ID_CANCEL = 2)
             let cancel_text = crate::fl!("dialog-property-cancel");
@@ -218,23 +231,18 @@ impl FileProgressDialog {
                 w!("BUTTON"),
                 PCWSTR(cancel_text_wide.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0), // BS_PUSHBUTTON
-                150,
-                80,
-                80,
-                25,
+                270,
+                100,
+                100,
+                30,
                 Some(window),
-                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(2 as *mut _)),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(2 as *mut _)), // IDCANCEL
                 Some(instance.into()),
                 None,
             )
             .unwrap_or_default();
 
-            let _ = SendMessageW(
-                cancel_button_h,
-                WM_SETFONT,
-                Some(WPARAM(h_font.0 as usize)),
-                Some(LPARAM(1)),
-            );
+            DialogHelper::apply_font_to_controls(window, &[101, 102, 2], h_font);
 
             {
                 let mut state = (*state_ptr).borrow_mut();
