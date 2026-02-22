@@ -101,7 +101,14 @@ impl TimestampDialog {
             ) {
                 Ok(d) => d,
                 Err(e) => {
-                    log::error!("DateTimePickerの作成に失敗しました: {}", e);
+                    log::error!(
+                        "{}",
+                        crate::fl!(
+                            "error-failed-to-create",
+                            name = crate::fl!("label-datetime-picker"),
+                            message = e.to_string()
+                        )
+                    );
                     return LRESULT(-1);
                 }
             };

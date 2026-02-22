@@ -40,8 +40,8 @@ dialog-property-readonly = Read-only
 dialog-property-hidden = Hidden
 dialog-property-system = System
 dialog-property-archive = Archive
-dialog-property-ok = OK
-dialog-property-cancel = Cancel
+common-ok = OK
+common-cancel = Cancel
 
 dialog-timestamp-title = Change Timestamp
 
@@ -79,3 +79,24 @@ exit-confirmation-message = Are you sure you want to exit?
 
 progress-dialog-title-default = File Operation
 progress-dialog-cancelling = Cancelling...
+
+# Errors and generic labels
+error-title-with-op = {$opname} - Error
+op-unknown = Operation({$op_type})
+error-dialog-show-failed = Failed to show dialog: {$message}
+error-property-change-title = Property Change Error
+error-failed-to-create = Failed to create {$name}: {$message}
+error-get-module-handle-failed = GetModuleHandleW failed: {$message}
+error-load-cursor-failed = LoadCursorW failed: {$message}
+error-create-window-failed = CreateWindowExW failed: {$message}
+label-ok-button = OK button
+label-cancel-button = Cancel button
+label-edit-control = Edit control
+label-datetime-picker = DateTimePicker
+label-checkbox = Checkbox
+
+# List View Columns
+label-col-name = Name
+label-col-size = Size
+label-col-type = Type
+label-col-modified = Modified

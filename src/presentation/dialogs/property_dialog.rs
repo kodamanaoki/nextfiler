@@ -104,7 +104,10 @@ impl PropertyDialog {
             let instance = match unsafe { GetModuleHandleW(None) } {
                 Ok(inst) => Some(inst.into()),
                 Err(e) => {
-                    log::error!("GetModuleHandleWに失敗しました: {}", e);
+                    log::error!(
+                        "{}",
+                        crate::fl!("error-get-module-handle-failed", message = e.to_string())
+                    );
                     return LRESULT(-1);
                 }
             };
@@ -131,7 +134,13 @@ impl PropertyDialog {
                         instance,
                         None,
                     )
-                    .map_err(|e| anyhow::anyhow!("チェックボックスの作成に失敗しました: {}", e))
+                    .map_err(|e| {
+                        anyhow::anyhow!(crate::fl!(
+                            "error-failed-to-create",
+                            name = crate::fl!("label-checkbox"),
+                            message = e.to_string()
+                        ))
+                    })
                 }
             };
 

@@ -40,8 +40,8 @@ dialog-property-readonly = 読み取り専用
 dialog-property-hidden = 隠しファイル
 dialog-property-system = システム
 dialog-property-archive = アーカイブ
-dialog-property-ok = OK
-dialog-property-cancel = キャンセル
+common-ok = OK
+common-cancel = キャンセル
 
 dialog-timestamp-title = タイムスタンプ変更
 
@@ -79,3 +79,24 @@ exit-confirmation-message = 終了しますか？
 
 progress-dialog-title-default = ファイル操作
 progress-dialog-cancelling = キャンセル処理中...
+
+# Errors and generic labels
+error-title-with-op = {$opname} - エラー
+op-unknown = 操作({$op_type})
+error-dialog-show-failed = ダイアログの表示に失敗しました: {$message}
+error-property-change-title = 属性変更エラー
+error-failed-to-create = {$name}の作成に失敗しました: {$message}
+error-get-module-handle-failed = GetModuleHandleWに失敗しました: {$message}
+error-load-cursor-failed = LoadCursorWに失敗しました: {$message}
+error-create-window-failed = CreateWindowExWに失敗しました: {$message}
+label-ok-button = OKボタン
+label-cancel-button = キャンセルボタン
+label-edit-control = Editコントロール
+label-datetime-picker = DateTimePicker
+label-checkbox = チェックボックス
+
+# List View Columns
+label-col-name = 名前
+label-col-size = サイズ
+label-col-type = 種類
+label-col-modified = 更新日時

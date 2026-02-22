@@ -231,7 +231,10 @@ impl FileOperationDialog {
         let edit_h = match edit_h_res {
             Ok(h) => h,
             Err(e) => {
-                log::error!("create_controls failed: {}", e);
+                log::error!(
+                    "{}",
+                    crate::fl!("error-dialog-show-failed", message = e.to_string())
+                );
                 return LRESULT(-1);
             }
         };
@@ -279,8 +282,12 @@ impl FileOperationDialog {
 
     unsafe fn create_controls(window: HWND, h_font: HFONT) -> anyhow::Result<HWND> {
         let instance = unsafe {
-            GetModuleHandleW(None)
-                .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e))?
+            GetModuleHandleW(None).map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-get-module-handle-failed",
+                    message = e.to_string()
+                ))
+            })?
         };
 
         // Edit Box
@@ -301,7 +308,13 @@ impl FileOperationDialog {
                 Some(instance.into()),
                 None,
             )
-            .map_err(|e| anyhow::anyhow!("Editコントロールの作成に失敗しました: {}", e))?
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-failed-to-create",
+                    name = crate::fl!("label-edit-control"),
+                    message = e.to_string()
+                ))
+            })?
         };
 
         unsafe {

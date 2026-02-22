@@ -86,8 +86,8 @@ impl WindowState {
                 log::error!("PropertyDialog::show failed: {}", e);
                 self.dialog_service.show_error_message(
                     Some(window),
-                    "属性変更エラー",
-                    &format!("ダイアログの表示に失敗しました: {}", e),
+                    &crate::fl!("error-property-change-title"),
+                    &crate::fl!("error-dialog-show-failed", message = e.to_string()),
                 );
                 None
             })
@@ -176,7 +176,7 @@ impl WindowState {
                 self.dialog_service.show_error_message(
                     Some(window),
                     &title,
-                    &format!("ダイアログの表示に失敗しました: {}", e),
+                    &crate::fl!("error-dialog-show-failed", message = e.to_string()),
                 );
                 None
             })

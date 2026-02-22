@@ -65,7 +65,7 @@ impl WindowState {
                 self.dialog_service.show_error_message(
                     Some(window),
                     &title,
-                    &format!("ダイアログの表示に失敗しました: {}", e),
+                    &crate::fl!("error-dialog-show-failed", message = e.to_string()),
                 );
                 None
             })

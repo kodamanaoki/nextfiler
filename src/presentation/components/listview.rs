@@ -136,10 +136,26 @@ impl super::specs::ListViewOperation for ListView {
     fn set_columns(&self) {
         unsafe {
             let columns = [
-                ("Name", 200, windows::Win32::UI::Controls::LVCFMT_LEFT),
-                ("Size", 100, windows::Win32::UI::Controls::LVCFMT_RIGHT),
-                ("Type", 100, windows::Win32::UI::Controls::LVCFMT_LEFT),
-                ("Modified", 150, windows::Win32::UI::Controls::LVCFMT_LEFT),
+                (
+                    crate::fl!("label-col-name"),
+                    200,
+                    windows::Win32::UI::Controls::LVCFMT_LEFT,
+                ),
+                (
+                    crate::fl!("label-col-size"),
+                    100,
+                    windows::Win32::UI::Controls::LVCFMT_RIGHT,
+                ),
+                (
+                    crate::fl!("label-col-type"),
+                    100,
+                    windows::Win32::UI::Controls::LVCFMT_LEFT,
+                ),
+                (
+                    crate::fl!("label-col-modified"),
+                    150,
+                    windows::Win32::UI::Controls::LVCFMT_LEFT,
+                ),
             ];
 
             for (index, (name, width, fmt)) in columns.iter().enumerate() {

@@ -220,7 +220,7 @@ impl FileProgressDialog {
             );
 
             // ボタン (ID_CANCEL = 2)
-            let cancel_text = crate::fl!("dialog-property-cancel");
+            let cancel_text = crate::fl!("common-cancel");
             let cancel_text_wide: Vec<u16> = cancel_text
                 .encode_utf16()
                 .chain(std::iter::once(0))

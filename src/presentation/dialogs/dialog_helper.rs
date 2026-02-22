@@ -65,12 +65,20 @@ impl DialogHelper {
         };
 
         unsafe {
-            let instance = GetModuleHandleW(None)
-                .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e))?;
+            let instance = GetModuleHandleW(None).map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-get-module-handle-failed",
+                    message = e.to_string()
+                ))
+            })?;
 
             let wc = WNDCLASSW {
-                hCursor: LoadCursorW(None, IDC_ARROW)
-                    .map_err(|e| anyhow::anyhow!("LoadCursorWに失敗しました: {}", e))?,
+                hCursor: LoadCursorW(None, IDC_ARROW).map_err(|e| {
+                    anyhow::anyhow!(crate::fl!(
+                        "error-load-cursor-failed",
+                        message = e.to_string()
+                    ))
+                })?,
                 hInstance: instance.into(),
                 lpszClassName: params.class_name,
                 lpfnWndProc: Some(params.wnd_proc),
@@ -110,7 +118,12 @@ impl DialogHelper {
                 Some(instance.into()),
                 Some(params.state_ptr),
             )
-            .map_err(|e| anyhow::anyhow!("CreateWindowExWに失敗しました: {}", e))
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })
         }
     }
 
@@ -150,7 +163,7 @@ impl DialogHelper {
             let _ = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("BUTTON"),
-                PCWSTR(windows::core::HSTRING::from(&crate::fl!("dialog-property-ok")).as_ptr()),
+                PCWSTR(windows::core::HSTRING::from(&crate::fl!("common-ok")).as_ptr()),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                 ok_x,
                 ok_y,
@@ -161,15 +174,19 @@ impl DialogHelper {
                 Some(instance.into()),
                 None,
             )
-            .map_err(|e| anyhow::anyhow!("OKボタンの作成に失敗しました: {}", e))?;
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-failed-to-create",
+                    name = crate::fl!("label-ok-button"),
+                    message = e.to_string()
+                ))
+            })?;
 
             // Cancel Button
             let _ = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("BUTTON"),
-                PCWSTR(
-                    windows::core::HSTRING::from(&crate::fl!("dialog-property-cancel")).as_ptr(),
-                ),
+                PCWSTR(windows::core::HSTRING::from(&crate::fl!("common-cancel")).as_ptr()),
                 WS_CHILD | WS_VISIBLE,
                 cancel_x,
                 cancel_y,
@@ -180,7 +197,13 @@ impl DialogHelper {
                 Some(instance.into()),
                 None,
             )
-            .map_err(|e| anyhow::anyhow!("Cancelボタンの作成に失敗しました: {}", e))?;
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-failed-to-create",
+                    name = crate::fl!("label-cancel-button"),
+                    message = e.to_string()
+                ))
+            })?;
 
             Self::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
         }

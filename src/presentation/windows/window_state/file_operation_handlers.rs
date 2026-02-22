@@ -30,7 +30,7 @@ impl WindowState {
         if error_ptr != 0 {
             let error_msg = unsafe { *Box::from_raw(error_ptr as *mut String) };
             let op_name = Self::get_op_name(op_type);
-            let title = format!("{} - エラー", op_name);
+            let title = crate::fl!("error-title-with-op", opname = op_name);
             self.dialog_service
                 .show_error_message(Some(window), &title, &error_msg);
         }
@@ -121,7 +121,7 @@ impl WindowState {
             file_op::DUPLICATE_ITEM => crate::fl!("op-duplicate-title"),
             file_op::COMPRESS_ITEMS => crate::fl!("op-compress-title"),
             file_op::EXTRACT_ITEMS => crate::fl!("op-extract-title"),
-            _ => format!("操作({})", op_type),
+            _ => crate::fl!("op-unknown", op_type = op_type),
         }
     }
 
