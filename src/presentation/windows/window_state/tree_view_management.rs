@@ -1,4 +1,5 @@
 use super::WindowState;
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::TreeViewOperation;
 use std::path::{Path, PathBuf};
 
@@ -13,37 +14,61 @@ impl WindowState {
     }
 
     pub fn sync_tree_with_current_path(&mut self) {
-        let current_path = self.pane_manager.panes[self.pane_manager.active_pane_index]
+        let current_vpath = self.pane_manager.panes[self.pane_manager.active_pane_index]
             .active_tab()
             .navigator
             .get_current_path()
-            .to_path_buf();
+            .clone();
 
         if self.tree_view_state.view.is_some() {
             self.tree_view_state.ignore_selection_change = true;
 
-            // ルートから順に展開していく
-            let mut components = Vec::new();
-            let mut p = current_path.as_path();
-            while let Some(parent) = p.parent() {
-                components.push(p);
-                p = parent;
-            }
-            components.push(p); // ルート (C:\等) を追加
-            components.reverse();
+            // 展開すべきパスのリストを作成する
+            let mut paths_to_expand = Vec::new();
+            let mut temp_path = current_vpath.clone();
 
-            for path in components {
-                let h_item = if let Some(h) = self.find_tree_item_by_path(path) {
+            paths_to_expand.push(temp_path.to_path_buf());
+
+            // 親を辿る
+            while let Some(parent) = temp_path.parent() {
+                paths_to_expand.push(parent.to_path_buf());
+                temp_path = parent;
+            }
+
+            // ドライブ（物理パスのルート）の場合、「このPC」を親として追加する
+            if let VirtualPath::Physical(p) = &temp_path
+                && p.parent().is_none()
+            {
+                let pc_vpath =
+                    VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
+                paths_to_expand.push(pc_vpath.to_path_buf());
+            }
+
+            paths_to_expand.reverse();
+
+            for path in paths_to_expand {
+                let h_item = if let Some(h) = self.find_tree_item_by_path(&path) {
                     h
                 } else {
                     // 親ノードを展開して子を追加
-                    if let Some(parent) = path.parent()
-                        && let Some(h_parent) = self.find_tree_item_by_path(parent)
+                    if let Some(parent_path) = path.parent() // ここは Path::parent() なので VirtualPath でないと厳しい場合があるが、まずは PathBuf で試行
+                        && let Some(h_parent) = self.find_tree_item_by_path(parent_path)
                     {
-                        self.populate_tree_children(h_parent, parent);
+                        self.populate_tree_children(h_parent, parent_path);
                     }
+
+                    // 特別に「このPC」の子供としてドライブ（C:\等）を探すケースを考慮
+                    if let Some(h_pc) = self.find_tree_item_by_path(&PathBuf::from(
+                        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                    )) {
+                        self.populate_tree_children(
+                            h_pc,
+                            &PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
+                        );
+                    }
+
                     // リトライ
-                    match self.find_tree_item_by_path(path) {
+                    match self.find_tree_item_by_path(&path) {
                         Some(h) => h,
                         None => continue,
                     }
@@ -54,7 +79,8 @@ impl WindowState {
             }
 
             // 最後に選択
-            if let Some(h_item) = self.find_tree_item_by_path(&current_path)
+            let final_path = current_vpath.to_path_buf();
+            if let Some(h_item) = self.find_tree_item_by_path(&final_path)
                 && let Some(tv) = &self.tree_view_state.view
             {
                 tv.select_item(h_item);

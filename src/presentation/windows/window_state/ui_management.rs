@@ -1,4 +1,5 @@
 use super::WindowState;
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::listview::ListView;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::components::specs::{
@@ -32,13 +33,23 @@ impl WindowState {
             // Update Address Bar
             if let Some(ab) = &self.ui_components.address_bar {
                 let path = pane.get_current_path();
-                let path_str = path.to_string_lossy();
-                ab.set_path(&path_str);
+
+                // 表示名を取得
+                let display_name = if let VirtualPath::Shell(s) = path {
+                    self.shell_fs
+                        .get_display_name(&std::path::PathBuf::from(s))
+                        .unwrap_or_else(|| path.to_string_lossy())
+                } else {
+                    path.to_string_lossy()
+                };
+
+                ab.set_path(&display_name);
+
                 // Synch drive bar
                 if let Some(tb) = &self.ui_components.toolbar
                     && let Some(db) = tb.get_drive_bar()
                 {
-                    db.select_drive_from_path(&path_str);
+                    db.select_drive_from_path(&path.to_string_lossy());
                 }
             }
 
@@ -190,9 +201,10 @@ impl WindowState {
                     .get_current_path()
                     .to_path_buf();
                 let fs = self.file_system.clone();
+                let shell_fs = self.shell_fs.clone();
                 let factory = self.archive_factory.clone_box();
                 let providers = self.archive_providers.clone();
-                let mut pane = Pane::new(current_path, fs, factory, providers);
+                let mut pane = Pane::new(current_path, fs, shell_fs, factory, providers);
 
                 // Init ListView with ID 6 (LIST_VIEW_2)
                 if let Ok(lv) =

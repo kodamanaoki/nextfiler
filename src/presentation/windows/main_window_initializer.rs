@@ -6,13 +6,10 @@ use crate::presentation::components::specs::{
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::components::treeview::TreeView;
-use crate::presentation::windows::main_window::WM_APP_SYNC_TREE;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
-use windows::Win32::UI::WindowsAndMessaging::{
-    IDC_ARROW, LoadCursorW, PostMessageW, RegisterClassW, WNDCLASSW,
-};
+use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW, RegisterClassW, WNDCLASSW};
 use windows::core::w;
 
 pub struct MainWindowInitializer;
@@ -131,12 +128,22 @@ impl MainWindowInitializer {
         }
 
         if let Ok(tv) = tree_view {
+            // "This PC" ルートを追加
+            let pc_parsing_name = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+            let pc_path = std::path::PathBuf::from(pc_parsing_name);
+            // 通常、PCのアイコンは特別だが簡易的にフォルダアイコン等で代用
+            let icon_index = crate::presentation::icon_helper::get_file_icon_index(&pc_path);
+            let h_pc = tv.insert_item("PC", None, 0, icon_index);
+            state.tree_view_state.item_map.insert(h_pc, pc_path);
+            // ダミーを追加して展開可能にする
+            tv.insert_item("", Some(h_pc), 0, -1);
+
             // Populate drives
             if let Ok(drives) = state.file_system.list_drives() {
                 for drive in drives {
                     let path = std::path::Path::new(&drive);
                     let icon_index = crate::presentation::icon_helper::get_file_icon_index(path);
-                    let h_item = tv.insert_item(&drive, None, 0, icon_index);
+                    let h_item = tv.insert_item(&drive, Some(h_pc), 0, icon_index);
                     state
                         .tree_view_state
                         .item_map
@@ -153,17 +160,19 @@ impl MainWindowInitializer {
 
         let _ = state.refresh_all_panes();
 
+        // 初期選択のために同期をリクエスト
+        unsafe {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+            let _ = PostMessageW(Some(window), WM_APP + 2, WPARAM(0), LPARAM(0)); // WM_APP_SYNC_TREE = WM_APP + 2
+        }
+
         // Set focus to ListView by default
         if let Some(lv_ref) = &state.pane_manager.panes[0].active_tab().list_view {
             lv_ref.set_focus();
             state.layout_state.last_focused_pane =
                 crate::presentation::windows::window_state::FocusedPane::ListView;
             state.last_focused_hwnd = Some(lv_ref.get_handle());
-        }
-
-        // Post sync message to expand tree after initialization
-        unsafe {
-            let _ = PostMessageW(Some(window), WM_APP_SYNC_TREE, WPARAM(0), LPARAM(0));
         }
 
         Ok(())

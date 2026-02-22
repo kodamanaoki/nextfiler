@@ -216,6 +216,10 @@ impl FileSystem for ArchiveFileSystem {
             0,
         ))
     }
+
+    fn get_display_name(&self, path: &Path) -> Option<String> {
+        path.file_name().map(|n| n.to_string_lossy().to_string())
+    }
 }
 
 pub struct ArchiveFileSystemFactoryImpl;

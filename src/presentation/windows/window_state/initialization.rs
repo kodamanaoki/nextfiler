@@ -37,6 +37,7 @@ impl WindowState {
     pub fn new(
         config: &AppConfig,
         fs: Arc<dyn FileSystem>,
+        shell_fs: Arc<dyn FileSystem>,
         history_manager: Arc<HistoryManager>,
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
@@ -59,6 +60,7 @@ impl WindowState {
             let mut p = Pane::new(
                 first_path,
                 fs.clone(),
+                shell_fs.clone(),
                 factory.clone_box(),
                 providers.clone(),
             );
@@ -79,6 +81,7 @@ impl WindowState {
             Pane::new(
                 start_path.clone(),
                 fs.clone(),
+                shell_fs.clone(),
                 factory.clone_box(),
                 providers.clone(),
             )
@@ -102,6 +105,7 @@ impl WindowState {
                 let mut p = Pane::new(
                     first_path,
                     fs.clone(),
+                    shell_fs.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 );
@@ -118,6 +122,7 @@ impl WindowState {
                 Pane::new(
                     start_path2,
                     fs.clone(),
+                    shell_fs.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 )
@@ -154,6 +159,7 @@ impl WindowState {
             history_manager,
             config_repository,
             file_system,
+            shell_fs,
             file_operation_notifier: notifier,
             archive_factory,
             archive_providers,

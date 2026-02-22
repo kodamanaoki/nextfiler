@@ -28,9 +28,8 @@ impl KeyboardHandler {
             }
 
             if let Some(path_str) = path_to_navigate {
-                let path = PathBuf::from(&path_str);
                 let active_idx = state.pane_manager.active_pane_index;
-                let virtual_path = crate::domain::virtual_path::VirtualPath::from_physical(path);
+                let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
                 match state.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator

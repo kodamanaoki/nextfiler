@@ -13,9 +13,20 @@ pub enum VirtualPath {
         archive_path: PathBuf,
         internal_path: PathBuf,
     },
+    /// シェルネームスペース（仮想フォルダ）
+    Shell(String),
 }
 
 impl VirtualPath {
+    /// 文字列から生成（ShellのParsing nameか判断する）
+    pub fn from_string(path_str: &str) -> Self {
+        if path_str.starts_with("::{") || path_str.starts_with("shell:") {
+            Self::Shell(path_str.to_string())
+        } else {
+            Self::Physical(PathBuf::from(path_str))
+        }
+    }
+
     /// 物理パスから生成
     pub fn from_physical(path: PathBuf) -> Self {
         Self::Physical(path)
@@ -27,6 +38,11 @@ impl VirtualPath {
             archive_path,
             internal_path,
         }
+    }
+
+    /// シェルパスを生成
+    pub fn from_shell(parsing_name: String) -> Self {
+        Self::Shell(parsing_name)
     }
 
     /// 文字列化されたパスを取得（表示用）
@@ -47,15 +63,25 @@ impl VirtualPath {
                     format!("{}\\{}", archive_str, internal_str)
                 }
             }
+            Self::Shell(s) => s.clone(),
         }
     }
 
     /// 親パスを取得
     pub fn parent(&self) -> Option<Self> {
         match self {
-            Self::Physical(p) => p
-                .parent()
-                .map(|parent| Self::Physical(parent.to_path_buf())),
+            Self::Physical(p) => {
+                if let Some(parent) = p.parent() {
+                    Some(Self::Physical(parent.to_path_buf()))
+                } else if p.is_absolute() && p.components().next().is_some() {
+                    // ドライブ直下（C:\ 等）の親は「PC」
+                    Some(Self::Shell(
+                        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string(),
+                    ))
+                } else {
+                    None
+                }
+            }
             Self::Archive {
                 archive_path,
                 internal_path,
@@ -91,6 +117,18 @@ impl VirtualPath {
                     }
                 }
             }
+            Self::Shell(s) => {
+                // Shellパスの階層（バックスラッシュ区切り）がある場合に親を返す
+                if let Some(pos) = s.rfind('\\') {
+                    if pos > 0 {
+                        Some(Self::Shell(s[..pos].to_string()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -105,6 +143,11 @@ impl VirtualPath {
                 archive_path: archive_path.clone(),
                 internal_path: internal_path.join(child),
             },
+            Self::Shell(s) => {
+                // Combining strings directly is generally unsafe for Shell parsing names, unless appropriately constructed.
+                // Assuming child is a parsing name relative to the current shell item.
+                Self::Shell(format!("{}\\{}", s, child))
+            }
         }
     }
 
@@ -128,6 +171,11 @@ impl VirtualPath {
                         .map(|s| s.to_string_lossy().to_string())
                 }
             }
+            Self::Shell(s) => {
+                // 簡易的に最後のバックスラッシュ以降をファイル名（表示名）として扱う
+                // 正確にはCOMが必要
+                s.rsplit('\\').next().map(|n| n.to_string())
+            }
         }
     }
 
@@ -136,11 +184,17 @@ impl VirtualPath {
         matches!(self, Self::Archive { .. })
     }
 
+    /// Shell関連かどうか
+    pub fn is_shell(&self) -> bool {
+        matches!(self, Self::Shell(_))
+    }
+
     /// 物理パスとして取得できる場合は取得
     pub fn as_physical_path(&self) -> Option<&PathBuf> {
         match self {
             VirtualPath::Physical(p) => Some(p),
             VirtualPath::Archive { .. } => None,
+            VirtualPath::Shell(_) => None,
         }
     }
 
@@ -160,6 +214,7 @@ impl VirtualPath {
                 p.push(internal_path);
                 p
             }
+            VirtualPath::Shell(s) => PathBuf::from(s),
         }
     }
 
@@ -180,6 +235,7 @@ impl VirtualPath {
                 archive_path: normalize_path_buf(archive_path),
                 internal_path: normalize_path_buf(internal_path),
             },
+            Self::Shell(s) => Self::Shell(s.clone()),
         }
     }
 }
@@ -501,5 +557,46 @@ mod tests {
         let p_dot = VirtualPath::Physical(PathBuf::from("."));
         let normalized_dot = p_dot.normalize();
         assert_eq!(normalized_dot.display_path(), "");
+    }
+    #[test]
+    fn test_shell_path_creation_and_display() {
+        let shell_path =
+            VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
+        assert!(shell_path.is_shell());
+        assert_eq!(
+            shell_path.display_path(),
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+        );
+    }
+
+    #[test]
+    fn test_shell_path_parent() {
+        let shell_path =
+            VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
+        assert_eq!(shell_path.parent(), None);
+    }
+
+    #[test]
+    fn test_shell_path_join() {
+        let shell_path = VirtualPath::from_shell("::{20D04FE0}".to_string());
+        let joined = shell_path.join("ChildFolder");
+        assert_eq!(
+            joined,
+            VirtualPath::Shell("::{20D04FE0}\\ChildFolder".to_string())
+        );
+    }
+
+    #[test]
+    fn test_shell_path_file_name() {
+        let shell_path = VirtualPath::from_shell("::{20D04FE0}\\ChildFolder".to_string());
+        assert_eq!(shell_path.file_name(), Some("ChildFolder".to_string()));
+    }
+
+    #[test]
+    fn test_shell_path_conversion() {
+        let shell_path = VirtualPath::from_shell("::{20D04FE0}".to_string());
+        assert_eq!(shell_path.as_physical_path(), None);
+        assert_eq!(shell_path.to_path_buf(), PathBuf::from("::{20D04FE0}"));
+        assert_eq!(shell_path.normalize(), shell_path);
     }
 }

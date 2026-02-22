@@ -30,6 +30,7 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
     let mut state = WindowState::new(
         &config,
         fs.clone(),
+        fs.clone(),
         history_manager,
         factory,
         providers,
@@ -126,6 +127,7 @@ fn test_close_last_tab_dual_pane_left() {
     let pane2 = nextfiler::presentation::components::pane::Pane::new(
         PathBuf::from("D:\\"),
         fs.clone(),
+        fs.clone(),
         factory.clone_box(),
         providers.clone(),
     );
@@ -162,6 +164,7 @@ fn test_close_last_tab_dual_pane_right() {
     let providers = vec![];
     let pane2 = nextfiler::presentation::components::pane::Pane::new(
         PathBuf::from("D:\\"),
+        fs.clone(),
         fs.clone(),
         factory.clone_box(),
         providers.clone(),

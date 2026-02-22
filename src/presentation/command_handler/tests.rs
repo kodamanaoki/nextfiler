@@ -27,6 +27,7 @@ impl TestSetup {
         let state = WindowState::new(
             &config,
             fs.clone(),
+            fs.clone(), // shell_fs
             history_manager,
             factory,
             providers,

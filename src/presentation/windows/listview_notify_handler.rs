@@ -96,15 +96,24 @@ pub unsafe fn handle(
                         }
                     }
                     crate::domain::FileType::Directory => {
-                        let current = state.pane_manager.panes[active_idx]
-                            .active_tab()
-                            .navigator
-                            .get_current_path();
-                        let new_path = current.join(&item.name);
+                        let target_path = if item.path.to_string_lossy().starts_with("::{")
+                            || item.path.is_absolute()
+                        {
+                            // すでに絶対パスまたはシェルパスの場合はそれを使用
+                            VirtualPath::from_string(&item.path.to_string_lossy())
+                        } else {
+                            // 相対的な場合は結合
+                            let current = state.pane_manager.panes[active_idx]
+                                .active_tab()
+                                .navigator
+                                .get_current_path();
+                            current.join(&item.name)
+                        };
+
                         if state.pane_manager.panes[active_idx]
                             .active_tab_mut()
                             .navigator
-                            .set_path(new_path)
+                            .set_path(target_path)
                             .is_ok()
                         {
                             let _ = state.refresh_active_pane(Some(""));

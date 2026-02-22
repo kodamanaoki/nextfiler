@@ -9,6 +9,7 @@ pub enum FileType {
     Symlink,
     Archive,
     ParentDir,
+    ShellNamespace,
     Unknown,
 }
 
@@ -158,4 +159,18 @@ pub trait FileSystem: Send + Sync {
 
     /// Get a single file item by path
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError>;
+
+    /// Get display name for a path
+    fn get_display_name(&self, path: &Path) -> Option<String> {
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .or_else(|| {
+                // For root paths like C:\, return the path string itself
+                if path.is_absolute() {
+                    Some(path.to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            })
+    }
 }

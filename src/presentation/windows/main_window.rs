@@ -69,7 +69,8 @@ impl MainWindow {
 
             let mut state = Box::new(WindowState::new(
                 &config,
-                fs,
+                fs.clone(),
+                Arc::new(crate::infrastructure::shell_filesystem::ShellFileSystem::new()), // shell_fs
                 history_manager,
                 factory,
                 providers,
