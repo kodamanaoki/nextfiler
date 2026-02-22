@@ -1,11 +1,16 @@
 use crate::domain::file_system::ProgressInfo;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::UI::Shell::{
-    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, SIGDN_FILESYSPATH,
+use windows::{
+    Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{
+            IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
+            SIGDN_FILESYSPATH,
+        },
+    },
+    core::{HRESULT, PCWSTR, Ref, Result, implement},
 };
-use windows::core::{HRESULT, PCWSTR, Ref, Result, implement};
 
 struct SinkState {
     total_items: usize,
@@ -103,7 +108,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PreRenameItem(
         &self,
         _dwflags: u32,
-        _psiitem: Ref<IShellItem>,
+        _psiitem: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
     ) -> Result<()> {
         self.check_cancel()
@@ -112,10 +117,10 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostRenameItem(
         &self,
         _dwflags: u32,
-        _psiitem: Ref<IShellItem>,
+        _psiitem: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
         _hrrename: HRESULT,
-        _psinewlycreated: Ref<IShellItem>,
+        _psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
         self.check_cancel()
     }
@@ -123,8 +128,8 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PreMoveItem(
         &self,
         _dwflags: u32,
-        psiitem: Ref<IShellItem>,
-        _psidestinationfolder: Ref<IShellItem>,
+        psiitem: Ref<'_, IShellItem>,
+        _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
     ) -> Result<()> {
         self.check_cancel()?;
@@ -141,11 +146,11 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostMoveItem(
         &self,
         _dwflags: u32,
-        _psiitem: Ref<IShellItem>,
-        _psidestinationfolder: Ref<IShellItem>,
+        _psiitem: Ref<'_, IShellItem>,
+        _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
         _hrmove: HRESULT,
-        _psinewlycreated: Ref<IShellItem>,
+        _psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
         self.check_cancel()
     }
@@ -153,8 +158,8 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PreCopyItem(
         &self,
         _dwflags: u32,
-        psiitem: Ref<IShellItem>,
-        _psidestinationfolder: Ref<IShellItem>,
+        psiitem: Ref<'_, IShellItem>,
+        _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
     ) -> Result<()> {
         self.check_cancel()?;
@@ -171,16 +176,16 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostCopyItem(
         &self,
         _dwflags: u32,
-        _psiitem: Ref<IShellItem>,
-        _psidestinationfolder: Ref<IShellItem>,
+        _psiitem: Ref<'_, IShellItem>,
+        _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
         _hrcopy: HRESULT,
-        _psinewlycreated: Ref<IShellItem>,
+        _psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
         self.check_cancel()
     }
 
-    fn PreDeleteItem(&self, _dwflags: u32, psiitem: Ref<IShellItem>) -> Result<()> {
+    fn PreDeleteItem(&self, _dwflags: u32, psiitem: Ref<'_, IShellItem>) -> Result<()> {
         self.check_cancel()?;
         self.notify_progress(ProgressInfo {
             total_items: 0,
@@ -195,9 +200,9 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostDeleteItem(
         &self,
         _dwflags: u32,
-        _psiitem: Ref<IShellItem>,
+        _psiitem: Ref<'_, IShellItem>,
         _hrdelete: HRESULT,
-        _psinewlycreated: Ref<IShellItem>,
+        _psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
         self.check_cancel()
     }
@@ -205,7 +210,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PreNewItem(
         &self,
         _dwflags: u32,
-        _psidestinationfolder: Ref<IShellItem>,
+        _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
     ) -> Result<()> {
         self.check_cancel()
@@ -214,12 +219,12 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostNewItem(
         &self,
         _dwflags: u32,
-        _psidestinationfolder: Ref<IShellItem>,
+        _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
         _psztemplatename: &PCWSTR,
         _dwfileattributes: u32,
         _hrnew: HRESULT,
-        _psinewitem: Ref<IShellItem>,
+        _psinewitem: Ref<'_, IShellItem>,
     ) -> Result<()> {
         self.check_cancel()
     }
