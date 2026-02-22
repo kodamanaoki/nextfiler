@@ -23,7 +23,13 @@ impl ArchiveProvider for MockArchiveProvider {
         _archive_path: &Path,
         internal_path: &Path,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let path_str = internal_path.to_string_lossy();
+        let path_str = internal_path.to_string_lossy().replace('\\', "/");
+        let path_str = if path_str.ends_with('/') && path_str.len() > 1 {
+            path_str[..path_str.len() - 1].to_string()
+        } else {
+            path_str
+        };
+
         if path_str == "error" {
             return Err(AppError::ArchiveError("Mock error".to_string()));
         }
@@ -33,27 +39,13 @@ impl ArchiveProvider for MockArchiveProvider {
             .iter()
             .filter(|e| {
                 if path_str.is_empty() || path_str == "." || path_str == "/" {
-                    // ルート直下のエントリを探す（階層構造がない場合、またはパス区切りを含まない場合）
+                    // ルート直下のエントリを探す
                     !e.path.contains('/') && !e.path.contains('\\')
                 } else {
-                    // 簡易的な階層判定
-                    let prefix = if path_str.ends_with('/') || path_str.ends_with('\\') {
-                        path_str.to_string()
-                    } else {
-                        format!("{}/", path_str)
-                    };
-                    let prefix_alt = if path_str.ends_with('/') || path_str.ends_with('\\') {
-                        path_str.to_string()
-                    } else {
-                        format!("{}\\", path_str)
-                    };
-
-                    (e.path.starts_with(&prefix)
+                    let prefix = format!("{}/", path_str);
+                    e.path.starts_with(&prefix)
                         && !e.path[prefix.len()..].contains('/')
-                        && !e.path[prefix.len()..].contains('\\'))
-                        || (e.path.starts_with(&prefix_alt)
-                            && !e.path[prefix_alt.len()..].contains('/')
-                            && !e.path[prefix_alt.len()..].contains('\\'))
+                        && !e.path[prefix.len()..].contains('\\')
                 }
             })
             .cloned()
@@ -62,9 +54,22 @@ impl ArchiveProvider for MockArchiveProvider {
     }
 
     fn exists(&self, _archive_path: &Path, entry_path: &Path) -> bool {
-        let path_str = entry_path.to_string_lossy();
-        self.entries.iter().any(|e| e.path == path_str)
-            || path_str.is_empty()
+        let path_str = entry_path.to_string_lossy().replace('\\', "/");
+        let path_str = if path_str.ends_with('/') && path_str.len() > 1 {
+            path_str[..path_str.len() - 1].to_string()
+        } else {
+            path_str
+        };
+
+        self.entries.iter().any(|e| {
+            let e_normalized = e.path.replace('\\', "/");
+            let e_normalized = if e_normalized.ends_with('/') && e_normalized.len() > 1 {
+                &e_normalized[..e_normalized.len() - 1]
+            } else {
+                &e_normalized
+            };
+            e_normalized == path_str
+        }) || path_str.is_empty()
             || path_str == "."
             || path_str == "/"
     }
@@ -195,4 +200,74 @@ fn test_archive_fs_get_item() {
 
     // Non-existent item
     assert!(fs.get_item(Path::new("nonexistent")).is_err());
+}
+
+#[test]
+fn test_archive_fs_exists_variations() {
+    let entries = vec![
+        ArchiveEntry {
+            name: "file1.txt".to_string(),
+            path: "file1.txt".to_string(),
+            is_dir: false,
+            size: 100,
+            compressed_size: 50,
+            last_modified: None,
+        },
+        ArchiveEntry {
+            name: "dir1".to_string(),
+            path: "dir1".to_string(),
+            is_dir: true,
+            size: 0,
+            compressed_size: 0,
+            last_modified: None,
+        },
+    ];
+    let provider = Arc::new(MockArchiveProvider { entries });
+    let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
+
+    assert!(fs.exists(Path::new("file1.txt")));
+    assert!(fs.exists(Path::new("dir1")));
+    assert!(fs.exists(Path::new(".")));
+    assert!(fs.exists(Path::new("")));
+    assert!(fs.exists(Path::new("/")));
+
+    // Windows style path separators might be passed
+    assert!(fs.exists(Path::new("dir1\\")));
+    assert!(!fs.exists(Path::new("nonexistent")));
+}
+
+#[test]
+fn test_archive_fs_list_directory_with_trailing_slash() {
+    let entries = vec![
+        ArchiveEntry {
+            name: "dir1".to_string(),
+            path: "dir1".to_string(),
+            is_dir: true,
+            size: 0,
+            compressed_size: 0,
+            last_modified: None,
+        },
+        ArchiveEntry {
+            name: "file2.txt".to_string(),
+            path: "dir1/file2.txt".to_string(),
+            is_dir: false,
+            size: 200,
+            compressed_size: 100,
+            last_modified: None,
+        },
+    ];
+    let provider = Arc::new(MockArchiveProvider { entries });
+    let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
+
+    // List with trailing slash
+    let items = fs
+        .list_directory(Path::new("dir1/"))
+        .expect("Failed to list dir1/");
+    assert!(items.iter().any(|i| i.name == "file2.txt"));
+
+    // List with backslash
+    let items_bs = fs
+        .list_directory(Path::new("dir1\\"))
+        .expect("Failed to list dir1\\");
+    assert!(items_bs.iter().any(|i| i.name == "file2.txt"));
 }

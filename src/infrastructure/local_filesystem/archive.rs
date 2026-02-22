@@ -195,7 +195,7 @@ mod tests {
         fs::write(sub_dir.join("file2.txt"), b"Content 2").unwrap();
 
         // Test compress
-        compress_items(&[src_dir.clone()], &zip_path, None, None, None)
+        compress_items(std::slice::from_ref(&src_dir), &zip_path, None, None, None)
             .expect("Failed to compress");
         assert!(zip_path.exists());
 
@@ -222,8 +222,14 @@ mod tests {
         fs::write(&file_path, b"Single File Content").unwrap();
 
         // Test compress
-        compress_items(&[file_path.clone()], &zip_path, None, None, None)
-            .expect("Failed to compress single file");
+        compress_items(
+            std::slice::from_ref(&file_path),
+            &zip_path,
+            None,
+            None,
+            None,
+        )
+        .expect("Failed to compress single file");
         assert!(zip_path.exists());
 
         // Test extract
