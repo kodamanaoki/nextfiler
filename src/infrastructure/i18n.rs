@@ -11,6 +11,8 @@ struct Localizations;
 
 pub static LOADER: OnceLock<FluentLanguageLoader> = OnceLock::new();
 
+pub use crate::presentation::constants::APP_NAME;
+
 pub fn init(language: Option<String>) {
     let loader = fluent_language_loader!();
 
@@ -34,17 +36,23 @@ pub fn init(language: Option<String>) {
     // Set fallback language to English if not found
     loader.set_use_isolating(false); // Optional: disable isolation characters if causing issues
 
-    LOADER.set(loader).expect("Failed to set I18N LOADER");
+    LOADER.set(loader).expect("I18N LOADER already initialized");
 }
 
 /// Helper macro to get localized string
 #[macro_export]
 macro_rules! fl {
     ($message_id:literal) => {{
-        i18n_embed_fl::fl!($crate::infrastructure::i18n::LOADER.get().expect("I18N LOADERが未初期化です。i18n::init()を先に呼び出してください"), $message_id)
+        match $crate::infrastructure::i18n::LOADER.get() {
+            Some(loader) => i18n_embed_fl::fl!(loader, $message_id),
+            None => $message_id.to_string(),
+        }
     }};
 
     ($message_id:literal, $($args:expr),*) => {{
-        i18n_embed_fl::fl!($crate::infrastructure::i18n::LOADER.get().expect("I18N LOADERが未初期化です。i18n::init()を先に呼び出してください"), $message_id, $($args),*)
+        match $crate::infrastructure::i18n::LOADER.get() {
+            Some(loader) => i18n_embed_fl::fl!(loader, $message_id, $($args),*),
+            None => $message_id.to_string(),
+        }
     }};
 }

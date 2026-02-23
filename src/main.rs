@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Wait, MainWindow::new calls WindowState::new. I need to check MainWindow::new signature.
     // I should update MainWindow::new as well.
     let window = MainWindow::new(
-        "NextFiler",
+        infrastructure::i18n::APP_NAME,
         fs,
         history_manager,
         config_repo,

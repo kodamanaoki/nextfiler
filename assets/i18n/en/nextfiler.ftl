@@ -100,3 +100,9 @@ label-col-name = Name
 label-col-size = Size
 label-col-type = Type
 label-col-modified = Modified
+
+# New internal errors
+error-serialize-failed = Failed to serialize data.
+error-mutex-poison-history = History shared data (Mutex) is poisoned.
+error-mutex-poison-registered = Registered folder shared data (Mutex) is poisoned.
+error-mutex-poison-nav-history = Navigation history shared data (Mutex) is poisoned.

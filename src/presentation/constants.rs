@@ -1,3 +1,5 @@
+pub const APP_NAME: &str = "NextFiler";
+
 pub mod layout {
     pub const TOP_MARGIN: i32 = 2;
     pub const SIDE_MARGIN: i32 = 2;

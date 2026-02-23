@@ -90,8 +90,8 @@ mod tests {
     fn test_app_config_serialization() {
         // AppConfig がシリアライズ・デシリアライズ可能であることを確認
         let config = AppConfig::default();
-        let toml_str = toml::to_string(&config).expect("シリアライズに失敗");
-        let loaded: AppConfig = toml::from_str(&toml_str).expect("デシリアライズに失敗");
+        let toml_str = toml::to_string(&config).expect(&crate::fl!("error-serialize-failed"));
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
 
         assert_eq!(loaded.window.width, config.window.width);
         assert_eq!(loaded.window.height, config.window.height);

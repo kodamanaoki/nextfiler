@@ -131,9 +131,13 @@ impl MainWindowInitializer {
             // "This PC" ルートを追加
             let pc_parsing_name = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
             let pc_path = std::path::PathBuf::from(pc_parsing_name);
+            let display_name = state
+                .shell_fs
+                .get_display_name(&pc_path)
+                .unwrap_or_else(|| "PC".to_string());
             // 通常、PCのアイコンは特別だが簡易的にフォルダアイコン等で代用
             let icon_index = crate::presentation::icon_helper::get_file_icon_index(&pc_path);
-            let h_pc = tv.insert_item("PC", None, 0, icon_index);
+            let h_pc = tv.insert_item(&display_name, None, 0, icon_index);
             state.tree_view_state.item_map.insert(h_pc, pc_path);
             // ダミーを追加して展開可能にする
             tv.insert_item("", Some(h_pc), 0, -1);

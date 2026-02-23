@@ -156,8 +156,12 @@ impl DialogHelper {
         use windows::Win32::UI::WindowsAndMessaging::{BS_DEFPUSHBUTTON, CreateWindowExW, HMENU};
 
         unsafe {
-            let instance = GetModuleHandleW(None)
-                .map_err(|e| anyhow::anyhow!("GetModuleHandleWに失敗しました: {}", e))?;
+            let instance = GetModuleHandleW(None).map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-get-module-handle-failed",
+                    message = e.to_string()
+                ))
+            })?;
 
             // OK Button
             let _ = CreateWindowExW(

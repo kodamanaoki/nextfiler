@@ -100,3 +100,9 @@ label-col-name = 名前
 label-col-size = サイズ
 label-col-type = 種類
 label-col-modified = 更新日時
+
+# New internal errors
+error-serialize-failed = シリアライズに失敗しました。
+error-mutex-poison-history = 履歴の共有データ(Mutex)が破損しています。
+error-mutex-poison-registered = 登録フォルダの共有データ(Mutex)が破損しています。
+error-mutex-poison-nav-history = ナビゲーション履歴の共有データ(Mutex)が破損しています。

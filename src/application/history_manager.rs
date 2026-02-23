@@ -30,7 +30,7 @@ impl HistoryManager {
         let mut hist = self
             .input_history
             .lock()
-            .expect("履歴のMutexがpoisonedです");
+            .expect(&crate::fl!("error-mutex-poison-history"));
         // Remove if exists to move to top
         if let Some(pos) = hist.iter().position(|x| *x == path) {
             hist.remove(pos);
@@ -45,7 +45,7 @@ impl HistoryManager {
         let hist = self
             .input_history
             .lock()
-            .expect("履歴のMutexがpoisonedです");
+            .expect(&crate::fl!("error-mutex-poison-history"));
         hist.iter().cloned().collect()
     }
 
@@ -53,7 +53,7 @@ impl HistoryManager {
         let mut reg = self
             .registered
             .lock()
-            .expect("登録フォルダのMutexがpoisonedです");
+            .expect(&crate::fl!("error-mutex-poison-registered"));
         if !reg.contains(&path) {
             reg.push(path);
         }
@@ -63,7 +63,7 @@ impl HistoryManager {
         let reg = self
             .registered
             .lock()
-            .expect("登録フォルダのMutexがpoisonedです");
+            .expect(&crate::fl!("error-mutex-poison-registered"));
         reg.clone()
     }
 
@@ -71,7 +71,7 @@ impl HistoryManager {
         let mut nav_hist = self
             .navigation_history
             .lock()
-            .expect("ナビゲーション履歴のMutexがpoisonedです");
+            .expect(&crate::fl!("error-mutex-poison-nav-history"));
         *nav_hist = (history, current_index);
     }
 
@@ -79,7 +79,7 @@ impl HistoryManager {
         let nav_hist = self
             .navigation_history
             .lock()
-            .expect("ナビゲーション履歴のMutexがpoisonedです");
+            .expect(&crate::fl!("error-mutex-poison-nav-history"));
         nav_hist.clone()
     }
 
@@ -89,7 +89,10 @@ impl HistoryManager {
 
     pub fn load_state(&self, config: &HistoryConfig) {
         {
-            let mut hist = self.input_history.lock().expect("Poisoned lock");
+            let mut hist = self
+                .input_history
+                .lock()
+                .expect(&crate::fl!("error-mutex-poison-history"));
             hist.clear();
             for item in &config.input_history {
                 hist.push_back(item.clone());
@@ -97,12 +100,18 @@ impl HistoryManager {
         } // release lock
 
         {
-            let mut nav_hist = self.navigation_history.lock().expect("Poisoned lock");
+            let mut nav_hist = self
+                .navigation_history
+                .lock()
+                .expect(&crate::fl!("error-mutex-poison-nav-history"));
             *nav_hist = (config.history.clone(), config.current_index);
         }
 
         {
-            let mut reg = self.registered.lock().expect("Poisoned lock");
+            let mut reg = self
+                .registered
+                .lock()
+                .expect(&crate::fl!("error-mutex-poison-registered"));
             reg.clear();
             for item in &config.registered {
                 reg.push(item.clone());
@@ -111,9 +120,18 @@ impl HistoryManager {
     }
 
     pub fn to_config(&self) -> HistoryConfig {
-        let input_hist = self.input_history.lock().expect("Poisoned lock");
-        let nav_hist = self.navigation_history.lock().expect("Poisoned lock");
-        let reg = self.registered.lock().expect("Poisoned lock");
+        let input_hist = self
+            .input_history
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-history"));
+        let nav_hist = self
+            .navigation_history
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-nav-history"));
+        let reg = self
+            .registered
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"));
 
         HistoryConfig {
             history: nav_hist.0.clone(),
