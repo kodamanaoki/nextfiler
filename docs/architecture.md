@@ -6,22 +6,7 @@ NextFiler は **クリーンアーキテクチャ** を採用し、Win32 API 依
 
 ## 1. コーディング規約 (Coding Conventions)
 
-本プロジェクトでは以下の規約を厳格に適用します。
-
-### 1.1 モジュール構成
-*   **`mod.rs` の禁止**: 古いスタイルの `module/mod.rs` は使用せず、`module.rs` と `module/` ディレクトリのペアを使用する。
-*   **ディレクトリ構造**: `src/` 以下は Clean Architecture に従い、機能ごとに整理する。
-
-### 1.2 言語
-*   **完全日本語化**:
-    *   コード内のコメント、ドキュメント
-    *   Git のコミットメッセージ
-    *   ユーザーへの対話
-    *   これらはすべて**日本語**で行うこと。
-
-### 1.3 技術スタック
-*   **UIフレームワーク**: 外部のUIフレームワーク（Tauri, Iced等）は使用しない。
-*   **Win32 API**: `windows` クレートを使用し、Win32 API を直接呼び出して実装する。
+コーディング規約・Git 運用ルール・CI ワークフローについては [開発者ガイド](dev_guide.md) を参照してください。
 
 ---
 
@@ -422,27 +407,19 @@ sequenceDiagram
 
 ## 5. テスト戦略
 
-| 層             | テスト種別     | 備考                                              |
-| -------------- | -------------- | ------------------------------------------------- |
-| Domain         | ユニットテスト | `cargo test` で実行、モック不要                   |
-| Application    | ユニットテスト | `MockFileSystem` を使用                           |
-| Infrastructure | 統合テスト     | `tempfile` クレートを使用した実ファイル操作テスト |
-| Presentation   | 手動テスト     | Win32 API 依存のため自動化困難                    |
-
-テスト関連ファイル:
-*   `src/test_mocks.rs` — テスト用モック定義（`MockFileSystem` 等）
-*   `src/application/file_service_test.rs` — `FileService` のユニットテスト
-*   `src/presentation/components/pane_test.rs` — `Pane` のユニットテスト
-*   `src/presentation/command_handler/tests.rs` — コマンドハンドラのテスト
-*   `src/infrastructure/local_filesystem/tests.rs` — ローカルFS の統合テスト
+テスト方針・テスト種別・テスト関連ファイルについては [開発者ガイド](dev_guide.md) を参照してください。
 
 ---
 
 ## 6. 追加リソース
 
-- [仕様書](specifications.md) - 機能要件と非機能要件
-- [TODOリスト](todo.md) - 未実装機能一覧
+- [概要](overview.md) - プロジェクト概要・ビルド手順
+- [UI仕様](ui_spec.md) - ウィンドウ構成・レイアウト・テーマ
+- [コマンド仕様](commands.md) - 各コマンドの意味・動作仕様
 - [キーバインド](key_bindings.md) - キーボードショートカット一覧
+- [機能仕様](features.md) - ファイルシステム対応・実行モデル等
+- [開発者ガイド](dev_guide.md) - コーディング規約・テスト戦略
+- [TODO](todo.md) - 未実装機能一覧
 
 ---
 
