@@ -9,6 +9,19 @@ use windows::Win32::Foundation::HWND;
 pub struct FileOperationController;
 
 impl FileOperationController {
+    fn with_file_service<F>(state: &mut WindowState, f: F)
+    where
+        F: FnOnce(&crate::application::file_service::FileService),
+    {
+        if state.file_service.is_some() {
+            state.processing_tasks_count += 1;
+            state.update_status_bar();
+            if let Some(fs) = state.file_service.as_ref() {
+                f(fs);
+            }
+        }
+    }
+
     fn get_selected_paths(state: &WindowState) -> Vec<PathBuf> {
         match state.layout_state.last_focused_pane {
             FocusedPane::TreeView => {
@@ -130,29 +143,21 @@ impl FileOperationController {
                 None
             })
         {
-            if state.file_service.is_some() {
-                state.processing_tasks_count += 1;
-                state.update_status_bar();
-            }
-            if let Some(fs) = &state.file_service {
+            Self::with_file_service(state, |fs| {
                 let new_path = current_path.join(&new_name);
                 fs.request_create_dir(new_path, Some(window));
-            }
+            });
         }
         state.restore_focus();
     }
 
     pub fn handle_create_file(state: &mut WindowState, active_idx: usize) {
-        if state.file_service.is_some() {
-            state.processing_tasks_count += 1;
-            state.update_status_bar();
-        }
-        if let Some(fs) = &state.file_service {
-            let current_path = state.pane_manager.panes[active_idx]
-                .get_current_path()
-                .to_path_buf();
+        let current_path = state.pane_manager.panes[active_idx]
+            .get_current_path()
+            .to_path_buf();
+        Self::with_file_service(state, |fs| {
             fs.request_create_file(current_path);
-        }
+        });
     }
 
     pub fn handle_delete_path(state: &mut WindowState, path: PathBuf, window: HWND) {
@@ -185,13 +190,9 @@ impl FileOperationController {
             .dialog_service
             .show_confirm_dialog(Some(window), &title, &message)
         {
-            if state.file_service.is_some() {
-                state.processing_tasks_count += 1;
-                state.update_status_bar();
-            }
-            if let Some(fs) = &state.file_service {
+            Self::with_file_service(state, |fs| {
                 fs.request_delete_items(paths, Some(window));
-            }
+            });
         }
         state.restore_focus();
     }
@@ -225,13 +226,9 @@ impl FileOperationController {
             })
             .filter(|name| name != &current_name && !name.is_empty())
         {
-            if state.file_service.is_some() {
-                state.processing_tasks_count += 1;
-                state.update_status_bar();
-            }
-            if let Some(fs) = &state.file_service {
+            Self::with_file_service(state, |fs| {
                 fs.request_rename(path, new_name, Some(window));
-            }
+            });
         }
         state.restore_focus();
     }
@@ -281,17 +278,13 @@ impl FileOperationController {
         };
 
         if let Some(target_dir) = target_dir {
-            if state.file_service.is_some() {
-                state.processing_tasks_count += 1;
-                state.update_status_bar();
-            }
-            if let Some(fs) = &state.file_service {
+            Self::with_file_service(state, |fs| {
                 if is_move {
                     fs.request_move_items(paths, target_dir, Some(window));
                 } else {
                     fs.request_copy_items(paths, target_dir, Some(window));
                 }
-            }
+            });
         }
         state.restore_focus();
     }
@@ -366,13 +359,9 @@ impl FileOperationController {
             })
             .filter(|name| name != &file_name && !name.is_empty())
         {
-            if state.file_service.is_some() {
-                state.processing_tasks_count += 1;
-                state.update_status_bar();
-            }
-            if let Some(fs) = state.file_service.as_ref() {
+            Self::with_file_service(state, |fs| {
                 fs.request_duplicate_item(path, new_name, Some(window));
-            }
+            });
         }
         state.restore_focus();
     }
@@ -414,14 +403,10 @@ impl FileOperationController {
             })
             .filter(|name| !name.is_empty())
         {
-            if state.file_service.is_some() {
-                state.processing_tasks_count += 1;
-                state.update_status_bar();
-            }
-            if let Some(fs) = state.file_service.as_ref() {
+            Self::with_file_service(state, |fs| {
                 let archive_path = current_path.join(archive_name);
                 fs.request_compress_items(paths, archive_path);
-            }
+            });
         }
         state.restore_focus();
     }
@@ -441,13 +426,9 @@ impl FileOperationController {
             return;
         }
 
-        if state.file_service.is_some() {
-            state.processing_tasks_count += 1;
-            state.update_status_bar();
-        }
-        if let Some(fs) = &state.file_service {
+        Self::with_file_service(state, |fs| {
             fs.request_extract_items(paths[0].clone(), current_path);
-        }
+        });
         state.restore_focus();
     }
 }

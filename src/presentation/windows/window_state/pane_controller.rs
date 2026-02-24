@@ -5,6 +5,7 @@ use crate::presentation::components::specs::{
     AddressBarOperation, DriveBarOperation, ListViewOperation, TabControlOperation,
 };
 use crate::presentation::icon_helper;
+use crate::presentation::utils::format_with_commas;
 use chrono::{DateTime, Local};
 use windows::Win32::Foundation::HWND;
 
@@ -84,20 +85,17 @@ impl PaneController {
             let tab = pane.active_tab_mut();
             if let Some(lv) = &tab.list_view {
                 // Determine selection strategy
-                let mut pending_selection = None;
-
-                // Priority 1: Explicit target name (e.g. after mkdir)
-                if target_name.is_some() {
-                    // Will look for name match later
-                }
-                // Priority 2: Temp focused index (e.g. after delete)
-                else if let Some(idx) = tab.temp_focused_index {
-                    pending_selection = Some(idx);
-                }
-                // Priority 3: Current selection (e.g. reload)
-                else {
-                    pending_selection = lv.get_selected_item_index();
-                }
+                let strategy = if let Some(target) = target_name {
+                    if target.is_empty() {
+                        SelectionStrategy::Index(0) // Explicit reset
+                    } else {
+                        SelectionStrategy::Name(target.to_string())
+                    }
+                } else if let Some(idx) = tab.temp_focused_index {
+                    SelectionStrategy::TempIndex(idx)
+                } else {
+                    SelectionStrategy::Restore(lv.get_selected_item_index())
+                };
 
                 // Clear existing items
                 lv.delete_all_items();
@@ -108,16 +106,7 @@ impl PaneController {
                     .list_current()
                     .map_err(|_| windows::core::Error::from_thread())?;
 
-                let mut index_to_select = 0; // Default to first item
-                let mut target_index_found = None;
-
                 for (i, item) in tab.current_items.iter().enumerate() {
-                    if let Some(target) = target_name
-                        && item.name == target
-                    {
-                        target_index_found = Some(i as i32);
-                    }
-
                     let size_str = if item.file_type.is_dir() {
                         " <DIR>".to_string()
                     } else {
@@ -149,33 +138,16 @@ impl PaneController {
                 }
 
                 // Determine final selection index
-                if let Some(idx) = target_index_found {
-                    index_to_select = idx;
-                } else if let Some(idx) = tab.temp_focused_index {
-                    // Restore index with bounds checking (handle deletion case)
-                    let count = tab.current_items.len() as i32;
-                    if count > 0 {
-                        if idx >= count {
-                            index_to_select = count - 1;
-                        } else {
-                            index_to_select = idx;
-                        }
-                    }
-                    tab.temp_focused_index = None; // Consumed
-                } else if let Some(idx) = pending_selection {
-                    // Restore old selection if valid
-                    if (idx as usize) < tab.current_items.len() {
-                        index_to_select = idx;
-                    }
-                } else if target_name == Some("") {
-                    // Explicit request to reset to 0 (Enter key on folder)
-                    index_to_select = 0;
-                }
+                let index_to_select = strategy.determine_index(&tab.current_items);
 
                 // Apply selection
                 if !tab.current_items.is_empty() {
                     lv.set_selected_item(index_to_select);
                     lv.ensure_visible(index_to_select);
+                }
+
+                if let SelectionStrategy::TempIndex(_) = strategy {
+                    tab.temp_focused_index = None; // Correctly consumed
                 }
 
                 // Update tab text to reflect current folder name
@@ -359,12 +331,43 @@ impl PaneController {
     }
 }
 
-fn format_with_commas(n: u64) -> String {
-    let mut s = n.to_string();
-    let mut i = s.len() as isize - 3;
-    while i > 0 {
-        s.insert(i as usize, ',');
-        i -= 3;
+#[derive(Debug)]
+enum SelectionStrategy {
+    Name(String),
+    TempIndex(i32),
+    Index(i32),
+    Restore(Option<i32>),
+}
+
+impl SelectionStrategy {
+    fn determine_index(&self, items: &[crate::domain::FileItem]) -> i32 {
+        if items.is_empty() {
+            return 0;
+        }
+
+        match self {
+            SelectionStrategy::Name(name) => {
+                if let Some(idx) = items.iter().position(|item| &item.name == name) {
+                    return idx as i32;
+                }
+                0 // Default to 0 if not found
+            }
+            SelectionStrategy::TempIndex(idx) | SelectionStrategy::Index(idx) => {
+                let idx = *idx;
+                let count = items.len() as i32;
+                if idx >= count {
+                    count - 1
+                } else if idx < 0 {
+                    0
+                } else {
+                    idx
+                }
+            }
+            SelectionStrategy::Restore(Some(idx)) => {
+                let idx = *idx;
+                if (idx as usize) < items.len() { idx } else { 0 }
+            }
+            SelectionStrategy::Restore(None) => 0,
+        }
     }
-    s
 }

@@ -72,65 +72,7 @@ impl Navigator {
             path = VirtualPath::Physical(resolved).normalize();
         }
 
-        match &path {
-            VirtualPath::Physical(p) => {
-                if !self.local_fs.exists(p) {
-                    return Err(AppError::PathNotFound(format!(
-                        "Path does not exist: {}",
-                        p.display()
-                    )));
-                }
-                self.current_fs = self.local_fs.clone();
-            }
-            VirtualPath::Archive {
-                archive_path,
-                internal_path,
-            } => {
-                let mut need_create_fs = true;
-                if let VirtualPath::Archive {
-                    archive_path: current_arch,
-                    ..
-                } = &self.current_path
-                    && current_arch == archive_path
-                {
-                    need_create_fs = false;
-                }
-
-                if need_create_fs {
-                    let provider = self
-                        .providers
-                        .iter()
-                        .find(|p| p.supports(archive_path))
-                        .ok_or_else(|| {
-                            AppError::ArchiveError(format!(
-                                "No provider found for archive: {}",
-                                archive_path.display()
-                            ))
-                        })?;
-
-                    self.current_fs = self
-                        .archive_fs_factory
-                        .create(archive_path.clone(), provider.clone());
-                }
-
-                if !self.current_fs.exists(internal_path) {
-                    return Err(AppError::PathNotFound(format!(
-                        "Path does not exist in archive: {}",
-                        internal_path.display()
-                    )));
-                }
-            }
-            VirtualPath::Shell(s) => {
-                let p = PathBuf::from(s);
-                if !self.shell_fs.exists(&p) {
-                    return Err(AppError::PathNotFound(format!(
-                        "Shell path does not exist: {}",
-                        s
-                    )));
-                }
-                self.current_fs = self.shell_fs.clone();
-            }
-        }
+        self.update_current_fs(&path)?;
 
         if self.history_index < self.history.len() - 1 {
             self.history.truncate(self.history_index + 1);
@@ -207,32 +149,72 @@ impl Navigator {
     }
 
     fn apply_path(&mut self, path: VirtualPath) -> Result<Vec<FileItem>, AppError> {
-        match &path {
-            VirtualPath::Physical(_) => {
+        self.update_current_fs(&path)?;
+        self.current_path = path;
+        self.list_current()
+    }
+
+    fn update_current_fs(&mut self, path: &VirtualPath) -> Result<(), AppError> {
+        match path {
+            VirtualPath::Physical(p) => {
+                if !self.local_fs.exists(p) {
+                    return Err(AppError::PathNotFound(format!(
+                        "Path does not exist: {}",
+                        p.display()
+                    )));
+                }
                 self.current_fs = self.local_fs.clone();
             }
-            VirtualPath::Archive { archive_path, .. } => {
-                let provider = self
-                    .providers
-                    .iter()
-                    .find(|p| p.supports(archive_path))
-                    .ok_or_else(|| {
-                        AppError::ArchiveError(format!(
-                            "No provider found for archive: {}",
-                            archive_path.display()
-                        ))
-                    })?;
+            VirtualPath::Archive {
+                archive_path,
+                internal_path,
+            } => {
+                let mut need_create_fs = true;
+                if let VirtualPath::Archive {
+                    archive_path: current_arch,
+                    ..
+                } = &self.current_path
+                    && current_arch == archive_path
+                {
+                    need_create_fs = false;
+                }
 
-                self.current_fs = self
-                    .archive_fs_factory
-                    .create(archive_path.clone(), provider.clone());
+                if need_create_fs {
+                    let provider = self
+                        .providers
+                        .iter()
+                        .find(|p| p.supports(archive_path))
+                        .ok_or_else(|| {
+                            AppError::ArchiveError(format!(
+                                "No provider found for archive: {}",
+                                archive_path.display()
+                            ))
+                        })?;
+
+                    self.current_fs = self
+                        .archive_fs_factory
+                        .create(archive_path.clone(), provider.clone());
+                }
+
+                if !self.current_fs.exists(internal_path) {
+                    return Err(AppError::PathNotFound(format!(
+                        "Path does not exist in archive: {}",
+                        internal_path.display()
+                    )));
+                }
             }
-            VirtualPath::Shell(_) => {
+            VirtualPath::Shell(s) => {
+                let p = PathBuf::from(s);
+                if !self.shell_fs.exists(&p) {
+                    return Err(AppError::PathNotFound(format!(
+                        "Shell path does not exist: {}",
+                        s
+                    )));
+                }
                 self.current_fs = self.shell_fs.clone();
             }
         }
-        self.current_path = path;
-        self.list_current()
+        Ok(())
     }
 }
 

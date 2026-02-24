@@ -19,21 +19,7 @@
 - [ ] **`ZipArchiveProvider::list_directory` – `__MACOSX` エントリのフィルタリング**: macOS 作成の ZIP に含まれる `__MACOSX/` プレフィックスエントリが結果から除外されることを、実際にそのエントリを含む ZIP で検証する。(`zip_provider.rs`)
 
 ## 🔧 リファクタリング (Refactoring)
-
-### 優先度 高
-- [x] **`handle_file_op_complete` の分割**: 完了後処理（ダイアログクローズ・エラー表示・リフレッシュ・ツリー同期・フォーカス復元）が1メソッドに詰め込まれていた（~95行）。`on_error` / `sync_tree_after_op` などプライベートメソッドに分割する。(`file_operation_handlers.rs` L14-109)
-- [x] **フォーカスアイテム取得ボイラープレートの共通化**: `file_ops_properties.rs` / `file_ops_crud.rs` / `file_ops_transfer.rs` 等で `list_view → get_focused_item_index → current_items.get(...)` のパターンが多数重複。`Pane` または `WindowState` に `get_focused_item(pane_idx) -> Option<&FileItem>` ヘルパーを追加しDRY化する。
-- [ ] **`refresh_pane` の選択復元ロジック整理**: 3段階の優先度（target_name / temp_focused_index / 現在選択）で分岐する選択復元ロジックを `SelectionStrategy` 列挙体に抽出し、メソッドを分かりやすくする。(`ui_management.rs` L79-195)
-
-### 優先度 中
-- [ ] **`Navigator::set_path` と `apply_path` の重複解消**: 両者で `current_fs` を更新するマッチ式がほぼ同一（`provider` 検索 → `archive_fs_factory.create`）。`update_current_fs(path)` を共通プライベートメソッドとして抽出する。(`navigator.rs`)
-- [ ] **`KeyEventFilter::process_keydown` の分割**: 1メソッド（~195行）でフォーカス判定・修飾キー判定・各コントロール別分岐・コマンド送信まで処理している。`handle_address_bar_key()` / `handle_listview_key()` / `handle_treeview_key()` に分割し、`process_keydown` はディスパッチャに留める。
 - [ ] **`save_config` 内の `splitter_pos` 二重代入を削除**: `config.window.splitter_pos = Some(...)` が2行（L142, L154）に重複して存在する。片方を削除する。(`layout_config.rs`)
-- [ ] **シェルGUID文字列の定数化**: `"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"` が `tree_view_management.rs` 内に3箇所ハードコードされている。`constants.rs` 等に `SHELL_GUID_THIS_PC` として定数化する。
-- [ ] **`file_service.is_some()` 二重チェックパターンの解消**: `if self.file_service.is_some() { if let Some(fs) = &self.file_service { ... } }` という冗長な二重アクセスパターンを `with_file_service(|fs| { ... })` 形式のヘルパーに置き換える。(`file_ops_crud.rs` 等)
-
-### 優先度 低
-- [ ] **`format_with_commas` の移動**: 汎用フォーマットユーティリティが `ui_management.rs` 末尾に孤立。`presentation/utils.rs` 等へ移動して再利用可能にする。
 
 ## 📚 ドキュメント (Documentation)
 
@@ -72,7 +58,6 @@
 - [ ] **ピン留めタブ**: タブを固定してセッションをまたいで常に表示させる機能（ブックマークとは別概念）
 
 ### 国際化 (i18n)
-- [x] 多言語対応の完遂: ハードコード文字列の `fl!` 移行を完了。
 
 ### UI/UX改善
 - [ ] **外観**: Fluent2, Material Designなどのモダンなデザイン適用

@@ -7,4 +7,5 @@ pub mod image_loader;
 pub mod key_event_filter;
 pub mod keyboard;
 pub mod theme;
+pub mod utils;
 pub mod windows;

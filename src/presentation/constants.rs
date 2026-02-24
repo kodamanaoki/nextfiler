@@ -78,3 +78,7 @@ pub mod time {
 pub mod timer {
     pub const SEARCH_TIMER_ID: usize = 1;
 }
+
+pub mod shell {
+    pub const GUID_THIS_PC: &str = "shell:::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+}
