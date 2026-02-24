@@ -3,7 +3,10 @@ use crate::presentation::constants::layout;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IDC_SIZEWE, LoadCursorW, SetCursor};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetClientRect, IDC_SIZEWE, LoadCursorW,
+    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
+};
 
 pub struct MainWindowLayout;
 
@@ -24,20 +27,34 @@ impl MainWindowLayout {
             top_margin + ab_box_height + bridge_margin + tb_box_height + bottom_margin; // 59px
         // --------------------------------------------------
 
+        // Create a DeferWindowPos handle
+        // Estimated number of windows: 1 (AB) + 1 (TB) + 1 (SB) + 1 (TV) + 2* (TC + LV) = 3 + 1 + 4 = 8
+        let mut hdwp = unsafe { BeginDeferWindowPos(10).unwrap_or_default() };
+
         // 1. Address Bar (Row 1)
         if let Some(ab) = &state.ui_components.address_bar {
-            // Height for ComboBox includes dropdown list
-            ab.resize(
-                side_margin,
-                top_margin,
-                width - side_margin * 2,
-                ab_box_height * 10,
-            );
+            hdwp = unsafe {
+                DeferWindowPos(
+                    hdwp,
+                    ab.get_handle(),
+                    None,
+                    side_margin,
+                    top_margin,
+                    width - side_margin * 2,
+                    ab_box_height * 10,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .unwrap_or(hdwp)
+            };
         }
 
         // 2. Toolbar (Row 2)
         if let Some(tb) = &mut state.ui_components.toolbar {
-            let tb_y = top_margin + ab_box_height + bridge_margin; // 2 + 26 + 2 = 30
+            let tb_y = top_margin + ab_box_height + bridge_margin;
+            // Toolbar height is fixed, but it has subcomponents (DriveBar).
+            // For now, let's keep the subcomponents resizing via their own method,
+            // but we can at least defer the toolbar background/container if it was a window.
+            // Actually toolbar in this app seems to be just a wrapper around DriveBar etc.
             tb.resize(side_margin, tb_y, width - side_margin * 2, tb_box_height);
         }
 
@@ -50,7 +67,19 @@ impl MainWindowLayout {
 
         // 3. Status Bar
         if let Some(sb) = &state.ui_components.status_bar {
-            sb.resize(width, sb_height, height - sb_height);
+            hdwp = unsafe {
+                DeferWindowPos(
+                    hdwp,
+                    sb.get_handle(),
+                    None,
+                    0, // x is not used in sb.resize? wait.
+                    height - sb_height,
+                    width,
+                    sb_height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .unwrap_or(hdwp)
+            };
         }
 
         // Content Area (ListView/TreeView)
@@ -63,9 +92,29 @@ impl MainWindowLayout {
         };
 
         if let Some(tv) = &state.tree_view_state.view {
-            tv.set_visible(state.layout_state.show_tree_view);
+            let cmd = if state.layout_state.show_tree_view {
+                SW_SHOW
+            } else {
+                SW_HIDE
+            };
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::ShowWindow(tv.get_handle(), cmd)
+            };
+
             if state.layout_state.show_tree_view {
-                tv.resize(0, list_y, tree_width, list_height);
+                hdwp = unsafe {
+                    DeferWindowPos(
+                        hdwp,
+                        tv.get_handle(),
+                        None,
+                        0,
+                        list_y,
+                        tree_width,
+                        list_height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .unwrap_or(hdwp)
+                };
             }
         }
 
@@ -87,15 +136,34 @@ impl MainWindowLayout {
         if pane_count == 1 {
             let pane = &mut state.pane_manager.panes[0];
             if let Some(tc) = &pane.tab_control {
-                tc.resize(content_x, list_y, content_width, tab_height);
+                hdwp = unsafe {
+                    DeferWindowPos(
+                        hdwp,
+                        tc.get_handle(),
+                        None,
+                        content_x,
+                        list_y,
+                        content_width,
+                        tab_height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .unwrap_or(hdwp)
+                };
             }
             if let Some(lv) = &pane.active_tab().list_view {
-                lv.resize(
-                    content_x,
-                    list_y + tab_height,
-                    content_width,
-                    list_height - tab_height,
-                );
+                hdwp = unsafe {
+                    DeferWindowPos(
+                        hdwp,
+                        lv.get_handle(),
+                        None,
+                        content_x,
+                        list_y + tab_height,
+                        content_width,
+                        list_height - tab_height,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .unwrap_or(hdwp)
+                };
             }
         } else if pane_count == 2 {
             let split_x_rel = (state.layout_state.pane_splitter_pos * content_width as f32) as i32;
@@ -104,39 +172,77 @@ impl MainWindowLayout {
             // Left Pane (Pane 0)
             {
                 let pane = &mut state.pane_manager.panes[0];
+                let w = split_x_rel - gap;
                 if let Some(tc) = &pane.tab_control {
-                    tc.resize(content_x, list_y, split_x_rel - gap, tab_height);
+                    hdwp = unsafe {
+                        DeferWindowPos(
+                            hdwp,
+                            tc.get_handle(),
+                            None,
+                            content_x,
+                            list_y,
+                            w,
+                            tab_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                        .unwrap_or(hdwp)
+                    };
                 }
                 if let Some(lv) = &pane.active_tab().list_view {
-                    lv.resize(
-                        content_x,
-                        list_y + tab_height,
-                        split_x_rel - gap,
-                        list_height - tab_height,
-                    );
+                    hdwp = unsafe {
+                        DeferWindowPos(
+                            hdwp,
+                            lv.get_handle(),
+                            None,
+                            content_x,
+                            list_y + tab_height,
+                            w,
+                            list_height - tab_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                        .unwrap_or(hdwp)
+                    };
                 }
             }
             // Right Pane (Pane 1)
             {
                 let pane = &mut state.pane_manager.panes[1];
+                let x = split_x_abs + gap;
+                let w = content_width - split_x_rel - gap;
                 if let Some(tc) = &pane.tab_control {
-                    tc.resize(
-                        split_x_abs + gap,
-                        list_y,
-                        content_width - split_x_rel - gap,
-                        tab_height,
-                    );
+                    hdwp = unsafe {
+                        DeferWindowPos(
+                            hdwp,
+                            tc.get_handle(),
+                            None,
+                            x,
+                            list_y,
+                            w,
+                            tab_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                        .unwrap_or(hdwp)
+                    };
                 }
                 if let Some(lv) = &pane.active_tab().list_view {
-                    lv.resize(
-                        split_x_abs + gap,
-                        list_y + tab_height,
-                        content_width - split_x_rel - gap,
-                        list_height - tab_height,
-                    );
+                    hdwp = unsafe {
+                        DeferWindowPos(
+                            hdwp,
+                            lv.get_handle(),
+                            None,
+                            x,
+                            list_y + tab_height,
+                            w,
+                            list_height - tab_height,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                        .unwrap_or(hdwp)
+                    };
                 }
             }
         }
+
+        let _ = unsafe { EndDeferWindowPos(hdwp) };
     }
 
     /// # Safety

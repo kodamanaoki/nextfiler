@@ -27,8 +27,12 @@ impl ListView {
             };
             let _ = InitCommonControlsEx(&icce);
 
-            let style_val =
-                WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS;
+            let style_val = WS_CHILD.0
+                | WS_VISIBLE.0
+                | WS_BORDER.0
+                | LVS_REPORT
+                | LVS_SHOWSELALWAYS
+                | windows::Win32::UI::WindowsAndMessaging::WS_CLIPSIBLINGS.0;
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(), // フラットな見た目のためWS_EX_CLIENTEDGEを削除
                 WC_LISTVIEWW,

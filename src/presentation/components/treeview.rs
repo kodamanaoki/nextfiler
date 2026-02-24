@@ -35,7 +35,8 @@ impl TreeView {
                 | WS_BORDER.0
                 | TVS_HASBUTTONS
                 | TVS_LINESATROOT
-                | TVS_SHOWSELALWAYS;
+                | TVS_SHOWSELALWAYS
+                | windows::Win32::UI::WindowsAndMessaging::WS_CLIPSIBLINGS.0;
 
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(), // フラットな見た目のためWS_EX_CLIENTEDGEを削除
