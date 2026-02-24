@@ -35,10 +35,9 @@ impl FileOperationController {
 
         if error_ptr != 0 {
             let error_msg = unsafe {
-                let s = std::ffi::CStr::from_ptr(error_ptr as *const i8)
+                std::ffi::CStr::from_ptr(error_ptr as *const i8)
                     .to_string_lossy()
-                    .into_owned();
-                s
+                    .into_owned()
             };
 
             let op_name = {
@@ -214,15 +213,14 @@ impl FileOperationController {
                 log::error!("FileOperationDialog::show failed: {}", e);
                 None
             })
+            .filter(|name| name != &current_name && !name.is_empty())
         {
-            if new_name != current_name && !new_name.is_empty() {
-                if state.file_service.is_some() {
-                    state.processing_tasks_count += 1;
-                    state.update_status_bar();
-                }
-                if let Some(fs) = &state.file_service {
-                    fs.request_rename(path, new_name, Some(window));
-                }
+            if state.file_service.is_some() {
+                state.processing_tasks_count += 1;
+                state.update_status_bar();
+            }
+            if let Some(fs) = &state.file_service {
+                fs.request_rename(path, new_name, Some(window));
             }
         }
         state.restore_focus();
@@ -368,15 +366,14 @@ impl FileOperationController {
                 log::error!("FileOperationDialog::show failed: {}", e);
                 None
             })
+            .filter(|name| name != &file_name && !name.is_empty())
         {
-            if new_name != file_name && !new_name.is_empty() {
-                if state.file_service.is_some() {
-                    state.processing_tasks_count += 1;
-                    state.update_status_bar();
-                    if let Some(fs) = &state.file_service {
-                        fs.request_duplicate_item(path, new_name, Some(window));
-                    }
-                }
+            if state.file_service.is_some() {
+                state.processing_tasks_count += 1;
+                state.update_status_bar();
+            }
+            if let Some(fs) = state.file_service.as_ref() {
+                fs.request_duplicate_item(path, new_name, Some(window));
             }
         }
         state.restore_focus();
@@ -417,16 +414,15 @@ impl FileOperationController {
                 log::error!("FileOperationDialog::show failed: {}", e);
                 None
             })
+            .filter(|name| !name.is_empty())
         {
-            if !archive_name.is_empty() {
-                if state.file_service.is_some() {
-                    state.processing_tasks_count += 1;
-                    state.update_status_bar();
-                }
-                if let Some(fs) = &state.file_service {
-                    let archive_path = current_path.join(archive_name);
-                    fs.request_compress_items(paths, archive_path);
-                }
+            if state.file_service.is_some() {
+                state.processing_tasks_count += 1;
+                state.update_status_bar();
+            }
+            if let Some(fs) = state.file_service.as_ref() {
+                let archive_path = current_path.join(archive_name);
+                fs.request_compress_items(paths, archive_path);
             }
         }
         state.restore_focus();
