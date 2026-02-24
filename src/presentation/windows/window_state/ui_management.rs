@@ -41,4 +41,11 @@ impl WindowState {
     pub fn close_tab(&mut self, window: HWND, pane_index: usize, tab_index: usize) {
         PaneController::close_tab(self, window, pane_index, tab_index)
     }
+
+    pub fn get_focused_item(&self, pane_index: usize) -> Option<&crate::domain::FileItem> {
+        let pane = &self.pane_manager.panes.get(pane_index)?;
+        let lv = pane.active_tab().list_view.as_ref()?;
+        let index = lv.get_focused_item_index()?;
+        pane.active_tab().current_items.get(index as usize)
+    }
 }

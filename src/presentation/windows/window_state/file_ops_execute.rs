@@ -4,12 +4,7 @@ use windows::core::PCWSTR;
 
 impl WindowState {
     pub fn handle_edit_file(&self, active_idx: usize, window: HWND) {
-        if let Some(lv) = &self.pane_manager.panes[active_idx].active_tab().list_view
-            && let Some(index) = lv.get_focused_item_index()
-            && let Some(item) = self.pane_manager.panes[active_idx]
-                .active_tab()
-                .current_items
-                .get(index as usize)
+        if let Some(item) = self.get_focused_item(active_idx)
             && !item.file_type.is_dir()
         {
             use windows::Win32::UI::Shell::ShellExecuteW;

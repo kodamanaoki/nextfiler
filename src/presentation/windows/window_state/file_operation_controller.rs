@@ -34,39 +34,49 @@ impl FileOperationController {
         state.update_status_bar();
 
         if error_ptr != 0 {
-            let error_msg = unsafe {
-                std::ffi::CStr::from_ptr(error_ptr as *const i8)
-                    .to_string_lossy()
-                    .into_owned()
-            };
-
-            let op_name = {
-                use crate::presentation::constants::file_op as op;
-                match op_type {
-                    op::COPY_ITEMS => crate::fl!("toolbar-copy"),
-                    op::MOVE_ITEMS => crate::fl!("toolbar-move"),
-                    op::DELETE_ITEMS => crate::fl!("toolbar-delete"),
-                    op::CREATE_DIR => crate::fl!("toolbar-mkdir"),
-                    op::RENAME => crate::fl!("toolbar-rename"),
-                    op::COMPRESS_ITEMS => crate::fl!("op-compress-title"),
-                    op::EXTRACT_ITEMS => crate::fl!("op-extract-title"),
-                    _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
-                }
-            };
-
-            let title = crate::fl!("error-title-with-op", opname = op_name);
-            let msg = crate::fl!("error-io", message = error_msg);
-
-            state
-                .dialog_service
-                .show_error_message(Some(window), &title, &msg);
+            Self::handle_error(state, window, op_type, error_ptr);
         }
 
-        // 進捗ダイアログを閉じる
+        Self::close_progress_dialog(state);
+        Self::refresh_ui_after_op(state);
+    }
+
+    fn handle_error(state: &mut WindowState, window: HWND, op_type: usize, error_ptr: isize) {
+        let error_msg = unsafe {
+            std::ffi::CStr::from_ptr(error_ptr as *const i8)
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        let op_name = {
+            use crate::presentation::constants::file_op as op;
+            match op_type {
+                op::COPY_ITEMS => crate::fl!("toolbar-copy"),
+                op::MOVE_ITEMS => crate::fl!("toolbar-move"),
+                op::DELETE_ITEMS => crate::fl!("toolbar-delete"),
+                op::CREATE_DIR => crate::fl!("toolbar-mkdir"),
+                op::RENAME => crate::fl!("toolbar-rename"),
+                op::COMPRESS_ITEMS => crate::fl!("op-compress-title"),
+                op::EXTRACT_ITEMS => crate::fl!("op-extract-title"),
+                _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
+            }
+        };
+
+        let title = crate::fl!("error-title-with-op", opname = op_name);
+        let msg = crate::fl!("error-io", message = error_msg);
+
+        state
+            .dialog_service
+            .show_error_message(Some(window), &title, &msg);
+    }
+
+    fn close_progress_dialog(state: &mut WindowState) {
         if let Some(mut dialog) = state.progress_dialog.take() {
             dialog.close();
         }
+    }
 
+    fn refresh_ui_after_op(state: &mut WindowState) {
         let _ = PaneController::refresh_all_panes(state);
         TreeController::sync_tree_with_current_path(state);
         state.restore_focus();
@@ -287,21 +297,9 @@ impl FileOperationController {
     }
 
     pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize, window: HWND) {
-        let path = {
-            let pane = &state.pane_manager.panes[active_idx];
-            if let Some(lv) = &pane.active_tab().list_view {
-                if let Some(index) = lv.get_focused_item_index() {
-                    pane.active_tab()
-                        .current_items
-                        .get(index as usize)
-                        .map(|item| item.path.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
+        let path = state
+            .get_focused_item(active_idx)
+            .map(|item| item.path.clone());
 
         if let Some(path) = path {
             Self::handle_duplicate_path(state, path, window);

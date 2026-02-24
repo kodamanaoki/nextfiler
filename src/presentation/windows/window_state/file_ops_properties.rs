@@ -8,19 +8,9 @@ use windows::core::PCWSTR;
 
 impl WindowState {
     pub fn handle_show_file_properties(&mut self, active_idx: usize, window: HWND) {
-        let path = if let Some(lv) = &self.pane_manager.panes[active_idx].active_tab().list_view {
-            if let Some(index) = lv.get_focused_item_index() {
-                self.pane_manager.panes[active_idx]
-                    .active_tab()
-                    .current_items
-                    .get(index as usize)
-                    .map(|item| item.path.clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let path = self
+            .get_focused_item(active_idx)
+            .map(|item| item.path.clone());
 
         if let Some(path) = path {
             self.handle_show_path_properties(path, window);
@@ -48,20 +38,9 @@ impl WindowState {
     }
 
     pub fn handle_show_properties(&mut self, active_idx: usize, window: HWND) {
-        let item_data =
-            if let Some(lv) = &self.pane_manager.panes[active_idx].active_tab().list_view {
-                if let Some(index) = lv.get_focused_item_index() {
-                    self.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .current_items
-                        .get(index as usize)
-                        .map(|item| (item.path.clone(), item.name.clone(), item.attributes))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+        let item_data = self
+            .get_focused_item(active_idx)
+            .map(|item| (item.path.clone(), item.name.clone(), item.attributes));
 
         if let Some((path, name, attributes)) = item_data {
             self.handle_show_path_attributes(path, name, attributes, window);

@@ -21,9 +21,8 @@
 ## 🔧 リファクタリング (Refactoring)
 
 ### 優先度 高
-- [ ] **`WindowState` ゴッドオブジェクトの分解**: `WindowState` が UI管理・ファイル操作・ツリービュー同期・フォーカス管理など多様な責務を担っている。`PaneController` / `TreeController` などサブコントローラを導入し、`WindowState` を薄い協調役（Coordinator）にする。
-- [ ] **`handle_file_op_complete` の分割**: 完了後処理（ダイアログクローズ・エラー表示・リフレッシュ・ツリー同期・フォーカス復元）が1メソッドに詰め込まれている（~95行）。`on_error` / `sync_tree_after_op` などプライベートメソッドに分割する。(`file_operation_handlers.rs` L14-109)
-- [ ] **フォーカスアイテム取得ボイラープレートの共通化**: `file_ops_properties.rs` / `file_ops_crud.rs` / `file_ops_transfer.rs` 等で `list_view → get_focused_item_index → current_items.get(...)` のパターンが多数重複。`Pane` または `WindowState` に `get_focused_item(pane_idx) -> Option<&FileItem>` ヘルパーを追加しDRY化する。
+- [x] **`handle_file_op_complete` の分割**: 完了後処理（ダイアログクローズ・エラー表示・リフレッシュ・ツリー同期・フォーカス復元）が1メソッドに詰め込まれていた（~95行）。`on_error` / `sync_tree_after_op` などプライベートメソッドに分割する。(`file_operation_handlers.rs` L14-109)
+- [x] **フォーカスアイテム取得ボイラープレートの共通化**: `file_ops_properties.rs` / `file_ops_crud.rs` / `file_ops_transfer.rs` 等で `list_view → get_focused_item_index → current_items.get(...)` のパターンが多数重複。`Pane` または `WindowState` に `get_focused_item(pane_idx) -> Option<&FileItem>` ヘルパーを追加しDRY化する。
 - [ ] **`refresh_pane` の選択復元ロジック整理**: 3段階の優先度（target_name / temp_focused_index / 現在選択）で分岐する選択復元ロジックを `SelectionStrategy` 列挙体に抽出し、メソッドを分かりやすくする。(`ui_management.rs` L79-195)
 
 ### 優先度 中
@@ -73,6 +72,7 @@
 - [ ] **ピン留めタブ**: タブを固定してセッションをまたいで常に表示させる機能（ブックマークとは別概念）
 
 ### 国際化 (i18n)
+- [x] 多言語対応の完遂: ハードコード文字列の `fl!` 移行を完了。
 
 ### UI/UX改善
 - [ ] **外観**: Fluent2, Material Designなどのモダンなデザイン適用
