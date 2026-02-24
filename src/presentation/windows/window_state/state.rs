@@ -20,7 +20,9 @@ pub enum FocusedPane {
 
 pub struct WindowState {
     pub pane_manager: PaneManager,
+    pub pane_controller: super::pane_controller::PaneController,
     pub tree_view_state: TreeViewState,
+    pub tree_controller: super::tree_controller::TreeController,
     pub layout_state: LayoutState,
     pub ui_components: UIComponents,
     pub theme_state: ThemeState,

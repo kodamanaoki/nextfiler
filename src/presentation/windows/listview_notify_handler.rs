@@ -160,6 +160,15 @@ pub unsafe fn handle(
         let nmhdr = lparam.0 as *const NMHDR;
         if !nmhdr.is_null() {
             let hwnd_from = unsafe { (*nmhdr).hwndFrom };
+            let id_from = unsafe { (*nmhdr).idFrom } as i32;
+
+            // 更新 active_pane_index
+            if id_from == crate::presentation::constants::id::LIST_VIEW {
+                state.pane_manager.active_pane_index = 0;
+            } else if id_from == crate::presentation::constants::id::LIST_VIEW_2 {
+                state.pane_manager.active_pane_index = 1;
+            }
+
             state.layout_state.last_focused_pane =
                 crate::presentation::windows::window_state::FocusedPane::ListView;
             state.last_focused_hwnd = Some(hwnd_from);

@@ -14,9 +14,9 @@ impl KeyboardHandler {
         } else if vkey == KEY_T {
             state.handle_update_path_timestamp(path, window);
         } else if vkey == VK_DELETE.0 || vkey == KEY_D {
-            state.handle_delete_path(path, window);
+            state.handle_batch_delete(window);
         } else if vkey == KEY_R {
-            state.handle_rename_path(path, window);
+            state.handle_rename_path(window);
         } else if vkey == KEY_A {
             let name = path
                 .file_name()
@@ -28,11 +28,11 @@ impl KeyboardHandler {
                 .unwrap_or(0);
             state.handle_show_path_attributes(path, name, attributes, window);
         } else if vkey == KEY_C {
-            state.handle_copy_move_path(path, false, window);
+            state.handle_transfer_paths(window, false);
         } else if vkey == KEY_B {
-            state.handle_duplicate_path(path, window);
+            state.handle_duplicate_file(state.pane_manager.active_pane_index, window);
         } else if vkey == KEY_M {
-            state.handle_copy_move_path(path, true, window);
+            state.handle_transfer_paths(window, true);
         } else {
             return None;
         }

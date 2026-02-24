@@ -1,4 +1,4 @@
-use nextfiler::application::file_service::FileService;
+﻿use nextfiler::application::file_service::FileService;
 use nextfiler::application::history_manager::HistoryManager;
 use nextfiler::domain::archive_provider::ArchiveFileSystemFactory;
 use nextfiler::domain::config::AppConfig;
@@ -63,8 +63,9 @@ fn test_handle_file_op_complete_error() {
     state.processing_tasks_count = 1;
 
     // Simulate completion with error
-    let error_msg = Box::new("Something went wrong".to_string());
-    let error_ptr = Box::into_raw(error_msg) as isize;
+    let error_msg = std::ffi::CString::new("Something went wrong").unwrap();
+    let error_ptr = error_msg.as_ptr() as isize;
+    std::mem::forget(error_msg); // テスト中のみ許容されるリーク
 
     state.handle_file_op_complete(HWND(std::ptr::null_mut()), file_op::DELETE_ITEMS, error_ptr);
 
@@ -73,14 +74,20 @@ fn test_handle_file_op_complete_error() {
     // Check if error dialog was shown
     let calls = dialog_service.error_calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
-    assert!(calls[0].0.contains("削除")); // Operation name for DELETE_ITEMS
-    assert_eq!(calls[0].1, "Something went wrong");
+    let op_name = nextfiler::fl!("toolbar-delete");
+    let expected_title = nextfiler::fl!("error-title-with-op", opname = op_name);
+    assert!(calls[0].0.contains(&expected_title)); // Operation name for DELETE_ITEMS
+    let expected_msg = nextfiler::fl!("error-io", message = "Something went wrong");
+    assert_eq!(calls[0].1, expected_msg);
 }
 
 #[test]
 fn test_handle_delete_paths_triggers_service() {
-    let (mut state, fs, _) = setup_window_state();
+    let (mut state, fs, dialog_service) = setup_window_state();
     let paths = vec![PathBuf::from("C:\\test\\file1.txt")];
+
+    // Confirm dialog should be accepted
+    dialog_service.push_confirm_result(true);
 
     state.handle_delete_paths(paths.clone(), HWND(std::ptr::null_mut()));
 
@@ -119,7 +126,7 @@ fn test_handle_file_op_progress_creates_dialog() {
 
 #[test]
 fn test_close_last_tab_dual_pane_left() {
-    let (mut state, fs, _) = setup_window_state();
+    let (mut state, fs, _dialog_service) = setup_window_state();
 
     // Manually setup dual-pane state to avoid real Win32 calls failing
     let factory = Box::new(MockFactory);
@@ -158,7 +165,7 @@ fn test_close_last_tab_dual_pane_left() {
 
 #[test]
 fn test_close_last_tab_dual_pane_right() {
-    let (mut state, fs, _) = setup_window_state();
+    let (mut state, fs, _dialog_service) = setup_window_state();
 
     let factory = Box::new(MockFactory);
     let providers = vec![];

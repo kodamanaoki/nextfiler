@@ -150,7 +150,9 @@ impl WindowState {
 
         WindowState {
             pane_manager,
+            pane_controller: super::pane_controller::PaneController,
             tree_view_state,
+            tree_controller: super::tree_controller::TreeController,
             layout_state,
             ui_components,
             theme_state,
