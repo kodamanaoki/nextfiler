@@ -4,6 +4,7 @@
 
 mod file_operation_controller;
 mod file_operation_handlers;
+mod file_operation_logic;
 mod file_ops_crud;
 mod file_ops_execute;
 mod file_ops_properties;

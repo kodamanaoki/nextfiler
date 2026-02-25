@@ -4,8 +4,8 @@ use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetClientRect, IDC_SIZEWE, LoadCursorW,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetClientRect, HDWP, IDC_SIZEWE,
+    LoadCursorW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
 };
 
 pub struct MainWindowLayout;
@@ -15,7 +15,17 @@ impl MainWindowLayout {
     ///
     /// This function is unsafe because it performs Win32 layout operations on a window handle.
     pub unsafe fn layout(_window: HWND, state: &mut WindowState, width: i32, height: i32) {
-        // --- Header Layout Parameters (2px consistency) ---
+        // Create a DeferWindowPos handle
+        let mut hdwp = unsafe { BeginDeferWindowPos(10).unwrap_or_default() };
+
+        let header_height = unsafe { Self::layout_header(&mut hdwp, state, width) };
+        let sb_height = unsafe { Self::layout_status_bar(&mut hdwp, state, width, height) };
+        unsafe { Self::layout_content(&mut hdwp, state, width, height, header_height, sb_height) };
+
+        let _ = unsafe { EndDeferWindowPos(hdwp) };
+    }
+
+    unsafe fn layout_header(hdwp: &mut HDWP, state: &mut WindowState, width: i32) -> i32 {
         let top_margin = layout::TOP_MARGIN;
         let side_margin = layout::SIDE_MARGIN;
         let ab_box_height = layout::ADDRESS_BAR_HEIGHT;
@@ -24,18 +34,13 @@ impl MainWindowLayout {
         let bottom_margin = layout::BOTTOM_MARGIN;
 
         let total_header_height =
-            top_margin + ab_box_height + bridge_margin + tb_box_height + bottom_margin; // 59px
-        // --------------------------------------------------
+            top_margin + ab_box_height + bridge_margin + tb_box_height + bottom_margin;
 
-        // Create a DeferWindowPos handle
-        // Estimated number of windows: 1 (AB) + 1 (TB) + 1 (SB) + 1 (TV) + 2* (TC + LV) = 3 + 1 + 4 = 8
-        let mut hdwp = unsafe { BeginDeferWindowPos(10).unwrap_or_default() };
-
-        // 1. Address Bar (Row 1)
+        // 1. Address Bar
         if let Some(ab) = &state.ui_components.address_bar {
-            hdwp = unsafe {
+            *hdwp = unsafe {
                 DeferWindowPos(
-                    hdwp,
+                    *hdwp,
                     ab.get_handle(),
                     None,
                     side_margin,
@@ -44,49 +49,62 @@ impl MainWindowLayout {
                     ab_box_height * 10,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
-                .unwrap_or(hdwp)
+                .unwrap_or(*hdwp)
             };
         }
 
-        // 2. Toolbar (Row 2)
+        // 2. Toolbar
         if let Some(tb) = &mut state.ui_components.toolbar {
             let tb_y = top_margin + ab_box_height + bridge_margin;
-            // Toolbar height is fixed, but it has subcomponents (DriveBar).
-            // For now, let's keep the subcomponents resizing via their own method,
-            // but we can at least defer the toolbar background/container if it was a window.
-            // Actually toolbar in this app seems to be just a wrapper around DriveBar etc.
             tb.resize(side_margin, tb_y, width - side_margin * 2, tb_box_height);
         }
 
-        let sb_height = layout::STATUS_BAR_HEIGHT;
-        let tree_width = if state.layout_state.show_tree_view {
-            (width as f32 * state.layout_state.tree_splitter_pos) as i32
-        } else {
-            0
-        };
+        total_header_height
+    }
 
-        // 3. Status Bar
+    unsafe fn layout_status_bar(
+        hdwp: &mut HDWP,
+        state: &WindowState,
+        width: i32,
+        height: i32,
+    ) -> i32 {
+        let sb_height = layout::STATUS_BAR_HEIGHT;
         if let Some(sb) = &state.ui_components.status_bar {
-            hdwp = unsafe {
+            *hdwp = unsafe {
                 DeferWindowPos(
-                    hdwp,
+                    *hdwp,
                     sb.get_handle(),
                     None,
-                    0, // x is not used in sb.resize? wait.
+                    0,
                     height - sb_height,
                     width,
                     sb_height,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
-                .unwrap_or(hdwp)
+                .unwrap_or(*hdwp)
             };
         }
+        sb_height
+    }
 
-        // Content Area (ListView/TreeView)
+    unsafe fn layout_content(
+        hdwp: &mut HDWP,
+        state: &mut WindowState,
+        width: i32,
+        height: i32,
+        header_height: i32,
+        sb_height: i32,
+    ) {
         let gap = layout::SIDE_MARGIN;
-        let list_y = total_header_height;
-        let list_height = if height > total_header_height + sb_height {
-            height - total_header_height - sb_height
+        let list_y = header_height;
+        let list_height = if height > header_height + sb_height {
+            height - header_height - sb_height
+        } else {
+            0
+        };
+
+        let tree_width = if state.layout_state.show_tree_view {
+            (width as f32 * state.layout_state.tree_splitter_pos) as i32
         } else {
             0
         };
@@ -102,9 +120,9 @@ impl MainWindowLayout {
             };
 
             if state.layout_state.show_tree_view {
-                hdwp = unsafe {
+                *hdwp = unsafe {
                     DeferWindowPos(
-                        hdwp,
+                        *hdwp,
                         tv.get_handle(),
                         None,
                         0,
@@ -113,7 +131,7 @@ impl MainWindowLayout {
                         list_height,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     )
-                    .unwrap_or(hdwp)
+                    .unwrap_or(*hdwp)
                 };
             }
         }
@@ -130,15 +148,29 @@ impl MainWindowLayout {
             0
         };
 
+        unsafe {
+            Self::layout_panes(hdwp, state, content_x, content_width, list_y, list_height);
+        }
+    }
+
+    unsafe fn layout_panes(
+        hdwp: &mut HDWP,
+        state: &mut WindowState,
+        content_x: i32,
+        content_width: i32,
+        list_y: i32,
+        list_height: i32,
+    ) {
         let pane_count = state.pane_manager.panes.len();
         let tab_height = layout::TAB_CONTROL_HEIGHT;
+        let gap = layout::SIDE_MARGIN;
 
         if pane_count == 1 {
             let pane = &mut state.pane_manager.panes[0];
             if let Some(tc) = &pane.tab_control {
-                hdwp = unsafe {
+                *hdwp = unsafe {
                     DeferWindowPos(
-                        hdwp,
+                        *hdwp,
                         tc.get_handle(),
                         None,
                         content_x,
@@ -147,13 +179,13 @@ impl MainWindowLayout {
                         tab_height,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     )
-                    .unwrap_or(hdwp)
+                    .unwrap_or(*hdwp)
                 };
             }
             if let Some(lv) = &pane.active_tab().list_view {
-                hdwp = unsafe {
+                *hdwp = unsafe {
                     DeferWindowPos(
-                        hdwp,
+                        *hdwp,
                         lv.get_handle(),
                         None,
                         content_x,
@@ -162,7 +194,7 @@ impl MainWindowLayout {
                         list_height - tab_height,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     )
-                    .unwrap_or(hdwp)
+                    .unwrap_or(*hdwp)
                 };
             }
         } else if pane_count == 2 {
@@ -174,9 +206,9 @@ impl MainWindowLayout {
                 let pane = &mut state.pane_manager.panes[0];
                 let w = split_x_rel - gap;
                 if let Some(tc) = &pane.tab_control {
-                    hdwp = unsafe {
+                    *hdwp = unsafe {
                         DeferWindowPos(
-                            hdwp,
+                            *hdwp,
                             tc.get_handle(),
                             None,
                             content_x,
@@ -185,13 +217,13 @@ impl MainWindowLayout {
                             tab_height,
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         )
-                        .unwrap_or(hdwp)
+                        .unwrap_or(*hdwp)
                     };
                 }
                 if let Some(lv) = &pane.active_tab().list_view {
-                    hdwp = unsafe {
+                    *hdwp = unsafe {
                         DeferWindowPos(
-                            hdwp,
+                            *hdwp,
                             lv.get_handle(),
                             None,
                             content_x,
@@ -200,7 +232,7 @@ impl MainWindowLayout {
                             list_height - tab_height,
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         )
-                        .unwrap_or(hdwp)
+                        .unwrap_or(*hdwp)
                     };
                 }
             }
@@ -210,9 +242,9 @@ impl MainWindowLayout {
                 let x = split_x_abs + gap;
                 let w = content_width - split_x_rel - gap;
                 if let Some(tc) = &pane.tab_control {
-                    hdwp = unsafe {
+                    *hdwp = unsafe {
                         DeferWindowPos(
-                            hdwp,
+                            *hdwp,
                             tc.get_handle(),
                             None,
                             x,
@@ -221,13 +253,13 @@ impl MainWindowLayout {
                             tab_height,
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         )
-                        .unwrap_or(hdwp)
+                        .unwrap_or(*hdwp)
                     };
                 }
                 if let Some(lv) = &pane.active_tab().list_view {
-                    hdwp = unsafe {
+                    *hdwp = unsafe {
                         DeferWindowPos(
-                            hdwp,
+                            *hdwp,
                             lv.get_handle(),
                             None,
                             x,
@@ -236,13 +268,11 @@ impl MainWindowLayout {
                             list_height - tab_height,
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         )
-                        .unwrap_or(hdwp)
+                        .unwrap_or(*hdwp)
                     };
                 }
             }
         }
-
-        let _ = unsafe { EndDeferWindowPos(hdwp) };
     }
 
     /// # Safety

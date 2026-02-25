@@ -1,4 +1,5 @@
 use super::WindowState;
+use super::file_operation_logic::FileOperationLogic;
 use super::pane_controller::PaneController;
 use super::tree_controller::TreeController;
 use crate::presentation::dialogs::file_operation_dialog::FileOperationDialog;
@@ -61,19 +62,7 @@ impl FileOperationController {
                 .into_owned()
         };
 
-        let op_name = {
-            use crate::presentation::constants::file_op as op;
-            match op_type {
-                op::COPY_ITEMS => crate::fl!("toolbar-copy"),
-                op::MOVE_ITEMS => crate::fl!("toolbar-move"),
-                op::DELETE_ITEMS => crate::fl!("toolbar-delete"),
-                op::CREATE_DIR => crate::fl!("toolbar-mkdir"),
-                op::RENAME => crate::fl!("toolbar-rename"),
-                op::COMPRESS_ITEMS => crate::fl!("op-compress-title"),
-                op::EXTRACT_ITEMS => crate::fl!("op-extract-title"),
-                _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
-            }
-        };
+        let op_name = FileOperationLogic::get_operation_name(op_type);
 
         let title = crate::fl!("error-title-with-op", opname = op_name);
         let msg = crate::fl!("error-io", message = error_msg);
@@ -175,15 +164,7 @@ impl FileOperationController {
             return;
         }
 
-        let count = paths.len();
-        let message = if count == 1 {
-            format!(
-                "Delete {}?",
-                paths[0].file_name().unwrap_or_default().to_string_lossy()
-            )
-        } else {
-            format!("Delete {} items?", count)
-        };
+        let message = FileOperationLogic::get_delete_confirmation_message(&paths);
 
         let title = crate::fl!("confirmation-title");
         if state
@@ -308,32 +289,8 @@ impl FileOperationController {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            let mut base_name = file_name.clone();
-            let mut extension = String::new();
-
-            if let Some(stem) = path.file_stem() {
-                base_name = stem.to_string_lossy().to_string();
-                if let Some(ext) = path.extension() {
-                    extension = format!(".{}", ext.to_string_lossy());
-                }
-            }
-
-            let mut counter = 1;
-            if let Some(tilde_pos) = base_name.rfind('~') {
-                let suffix = &base_name[tilde_pos + 1..];
-                if let Ok(existing_num) = suffix.parse::<u32>() {
-                    base_name = base_name[..tilde_pos].to_string();
-                    counter = existing_num + 1;
-                }
-            }
-
-            let parent = path.parent().unwrap_or(&path);
-            let mut unique_name = format!("{}~{}{}", base_name, counter, extension);
-
-            while state.file_system.exists(&parent.join(&unique_name)) {
-                counter += 1;
-                unique_name = format!("{}~{}{}", base_name, counter, extension);
-            }
+            let unique_name =
+                FileOperationLogic::generate_unique_name(&path, |p| state.file_system.exists(p));
 
             let history = state.history_manager.get_history();
             let font = state.theme_state.ui_font.unwrap_or_default();

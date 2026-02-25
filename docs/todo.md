@@ -21,6 +21,21 @@
 ## 🔧 リファクタリング (Refactoring)
 - [ ] **`save_config` 内の `splitter_pos` 二重代入を削除**: `config.window.splitter_pos = Some(...)` が2行（L142, L154）に重複して存在する。片方を削除する。(`layout_config.rs`)
 
+### 優先度 高
+- [x] **`KeyEventFilter` の委譲による分割**: `KeyEventFilter` が巨大化しているため、`ListViewKeyHandler` や `TreeViewKeyHandler` などの専門的な構造体にロジックを委譲し、コーディネーターとして機能させる。(`key_event_filter.rs`)
+- [x] **`FileOperationController` のロジック抽出**: 多岐にわたるファイル操作（コピー、移動、削除、圧縮、展開）のハンドリングを専門のクラスやモジュールに分離し、コントローラーを軽量化する。(`file_operation_controller.rs`)
+- [x] **`MainWindowLayout::layout` のサブ関数化**: 巨大な `layout` 関数を `layout_address_bar` や `layout_panes` などの特定のコントロールごとのレイアウト関数に分割し、可読性を向上させる。(`main_window_layout.rs`)
+
+### 優先度 中
+- [ ] **`test_mocks.rs` のファイル分割**: 1,000行を超える単一のモックファイルを、`file_system_mock.rs` や `archive_mock.rs` などのドメインごとのファイルに分割し管理しやすくする。(`test_mocks.rs`)
+- [ ] **Win32 ダイアログのボイラープレート共通化**: `FileOperationDialog` 等のダイアログで重複している WndProc やサブクラス化、コントロール作成の定型処理を `DialogBase` トレイト等で共通化する。(`dialogs/`)
+- [ ] **エラー通知フローの統一**: 各コントローラー（`FileOperationController`, `PaneController` 等）でのエラー表示方法を、共通の `ErrorNotificationService` 等を利用した仕組みに統一する。
+
+### 優先度 低
+- [ ] **`ZipArchiveProvider` からのユーティリティ抽出**: ZIP 特有の日時変換ロジックなどを `infrastructure/zip_utils.rs` 等に抽出し、テスタビリティを高める。(`zip_provider.rs`)
+- [ ] **`WindowState` の責務分離の強化**: UI 状態の保持とビジネスロジック（アクション）の境界をより明確にする。(`state.rs`)
+- [ ] **インフラ層とドメイン層の DI 徹底**: ドメイン層がインフラ層の具象クラスに依存しないよう、依存性の注入（DI）を再点検・強化する。
+
 ## 📚 ドキュメント (Documentation)
 
 ## 🚀 機能追加 (Features)
