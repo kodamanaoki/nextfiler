@@ -85,16 +85,12 @@ impl ArchiveProvider for ZipArchiveProvider {
 
             // Extract the first component
             let (entry_name, is_dir_entry) = if let Some(idx) = relative_path.find('/') {
-                if idx == relative_path.len() - 1 {
-                    // It's a directory entry (e.g. "folder/")
-                    (&relative_path[0..idx], true)
-                } else {
-                    // It's a file in a subdirectory (e.g. "folder/file.txt") -> treat "folder" as dir
-                    (&relative_path[0..idx], true)
-                }
+                // "a/b.txt" -> "a" is a directory
+                // "a/" -> "a" is a directory
+                (&relative_path[0..idx], true)
             } else {
-                // File in current dir
-                (relative_path, false)
+                // "file.txt" in current dir
+                (relative_path, file.is_dir())
             };
 
             if entry_name.is_empty() {
@@ -108,8 +104,10 @@ impl ArchiveProvider for ZipArchiveProvider {
                     format!("{}{}", target_prefix, entry_name)
                 };
 
-                let size = if is_dir_entry { 0 } else { file.size() };
-                let compressed_size = if is_dir_entry {
+                let is_actual_dir = if is_dir_entry { true } else { file.is_dir() };
+
+                let size = if is_actual_dir { 0 } else { file.size() };
+                let compressed_size = if is_actual_dir {
                     0
                 } else {
                     file.compressed_size()
@@ -118,7 +116,7 @@ impl ArchiveProvider for ZipArchiveProvider {
                 entries.push(ArchiveEntry {
                     name: entry_name.to_string(),
                     path: full_path_in_archive,
-                    is_dir: is_dir_entry,
+                    is_dir: is_actual_dir,
                     size,
                     compressed_size,
                     last_modified: file.last_modified().and_then(zip_datetime_to_system_time),
@@ -301,5 +299,64 @@ mod tests {
             .read_entry(&zip_path, Path::new("folder/inner.txt"))
             .expect("Failed to read inner entry");
         assert_eq!(inner_content, b"Inner");
+    }
+
+    #[test]
+    fn test_zip_provider_implicit_directories() {
+        use std::fs;
+        use std::io::Write;
+        use zip::write::FileOptions;
+
+        // Create a temporary zip file WITHOUT explicit directory entries
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("implicit.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+
+        let mut zip = zip::ZipWriter::new(file);
+        let options =
+            FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+
+        // Add file with path "a/b/c.txt" without adding "a/" or "a/b/"
+        zip.start_file("a/b/c.txt", options).unwrap();
+        zip.write_all(b"content").unwrap();
+
+        zip.finish().unwrap();
+
+        // Test Provider
+        let provider = ZipArchiveProvider;
+
+        // exists
+        assert!(
+            provider.exists(&zip_path, Path::new("a")),
+            "Implicit dir 'a' should exist"
+        );
+        assert!(
+            provider.exists(&zip_path, Path::new("a/b")),
+            "Implicit dir 'a/b' should exist"
+        );
+        assert!(
+            provider.exists(&zip_path, Path::new("a/b/c.txt")),
+            "File 'a/b/c.txt' should exist"
+        );
+
+        // list_directory - root
+        let root_entries = provider.list_directory(&zip_path, Path::new("")).unwrap();
+        assert_eq!(root_entries.len(), 1);
+        assert_eq!(root_entries[0].name, "a");
+        assert!(root_entries[0].is_dir);
+
+        // list_directory - a
+        let a_entries = provider.list_directory(&zip_path, Path::new("a")).unwrap();
+        assert_eq!(a_entries.len(), 1);
+        assert_eq!(a_entries[0].name, "b");
+        assert!(a_entries[0].is_dir);
+
+        // list_directory - a/b
+        let ab_entries = provider
+            .list_directory(&zip_path, Path::new("a/b"))
+            .unwrap();
+        assert_eq!(ab_entries.len(), 1);
+        assert_eq!(ab_entries[0].name, "c.txt");
+        assert!(!ab_entries[0].is_dir);
     }
 }

@@ -24,7 +24,6 @@ impl KeyboardHandler {
     ) -> LRESULT {
         let vkey = wparam.0 as u16;
         let ctrl_pressed = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
-
         // フォーカス確認
         use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
         let focus_hwnd = unsafe { GetFocus() };

@@ -28,6 +28,7 @@ pub unsafe fn handle(
             unsafe {
                 KeyboardHandler::handle_app_key_event(state, hwnd, wparam, lparam);
             }
+            return Some(LRESULT(0));
         }
         WM_APP_FILE_OP_COMPLETE => {
             if !state_ptr.is_null() {

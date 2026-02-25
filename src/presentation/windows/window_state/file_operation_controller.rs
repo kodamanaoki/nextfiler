@@ -368,24 +368,41 @@ impl FileOperationController {
         state.restore_focus();
     }
 
-    pub fn handle_extract_paths(state: &mut WindowState, _window: HWND) {
-        let (paths, current_path) = {
+    pub fn handle_extract_paths(state: &mut WindowState, window: HWND) {
+        let (path, current_path, history, font, history_manager, title) = {
             let paths = Self::get_selected_paths(state);
+            if paths.len() != 1 {
+                state.restore_focus();
+                return;
+            }
+            let path = paths[0].clone();
             let active_index = state.pane_manager.active_pane_index;
             let current_path = state.pane_manager.panes[active_index]
                 .get_current_path()
-                .to_path_buf();
-            (paths, current_path)
+                .to_string_lossy()
+                .to_string();
+
+            let history = state.history_manager.get_history();
+            let font = state.theme_state.ui_font.unwrap_or_default();
+            let history_manager = state.history_manager.clone();
+            let title = crate::fl!("toolbar-unpack");
+            (path, current_path, history, font, history_manager, title)
         };
 
-        if paths.len() != 1 {
-            state.restore_focus();
-            return;
+        let dialog = FileOperationDialog::new(window, history_manager);
+        if let Some(dest_path_str) = dialog
+            .show(title.as_str(), &current_path, history, font)
+            .unwrap_or_else(|e| {
+                log::error!("FileOperationDialog::show failed: {}", e);
+                None::<String>
+            })
+            .filter(|p| !p.is_empty())
+        {
+            let dest_path = PathBuf::from(dest_path_str);
+            Self::with_file_service(state, |fs| {
+                fs.request_extract_items(path, dest_path);
+            });
         }
-
-        Self::with_file_service(state, |fs| {
-            fs.request_extract_items(paths[0].clone(), current_path);
-        });
         state.restore_focus();
     }
 }

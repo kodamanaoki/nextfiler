@@ -51,6 +51,7 @@ toolbar-move = Move
 toolbar-delete = Delete
 toolbar-rename = Rename
 toolbar-mkdir = New Folder
+toolbar-unpack = Extract
 
 op-run-title = Run
 op-compress-title = Compress
