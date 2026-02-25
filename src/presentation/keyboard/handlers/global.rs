@@ -1,0 +1,72 @@
+use super::{KeyHandler, KeyboardStateProvider};
+use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
+use crate::presentation::windows::window_state::WindowState;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR, VK_TAB};
+use windows::Win32::UI::WindowsAndMessaging::MSG;
+
+pub struct GlobalKeyHandler {
+    main_hwnd: HWND,
+}
+
+impl GlobalKeyHandler {
+    pub fn new(main_hwnd: HWND) -> Self {
+        Self { main_hwnd }
+    }
+}
+
+impl KeyHandler for GlobalKeyHandler {
+    fn handle(
+        &self,
+        vkey: u16,
+        ctrl_pressed: bool,
+        state: &WindowState,
+        message: &MSG,
+        provider: &dyn KeyboardStateProvider,
+    ) -> bool {
+        // Tab キーの処理
+        if vkey == VK_TAB.0 {
+            provider.send_message(
+                self.main_hwnd,
+                WM_APP_KEY_EVENT,
+                WPARAM(vkey as usize),
+                LPARAM(0),
+            );
+            return true;
+        }
+
+        // 1, 2, 3 キーによるタブ直接選択 (リストビューフォーカス時のみ)
+        if vkey == 0x31 || vkey == 0x32 || vkey == 0x33 {
+            let mut active_list_views = Vec::new();
+            for pane in &state.pane_manager.panes {
+                if let Some(lv) = &pane.active_tab().list_view {
+                    active_list_views.push(lv.get_handle());
+                }
+            }
+            if active_list_views.contains(&message.hwnd) {
+                provider.send_message(
+                    self.main_hwnd,
+                    WM_APP_KEY_EVENT,
+                    WPARAM(vkey as usize),
+                    LPARAM(0),
+                );
+                return true;
+            }
+        }
+
+        // タブ操作ショートカット (Ctrl + Insert, Ctrl + F4, Ctrl + PageUp, Ctrl + PageDown)
+        if ctrl_pressed
+            && (vkey == VK_INSERT.0 || vkey == VK_F4.0 || vkey == VK_PRIOR.0 || vkey == VK_NEXT.0)
+        {
+            provider.send_message(
+                self.main_hwnd,
+                WM_APP_KEY_EVENT,
+                WPARAM(vkey as usize),
+                LPARAM(0),
+            );
+            return true;
+        }
+
+        false
+    }
+}

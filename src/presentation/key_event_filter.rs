@@ -2,64 +2,26 @@
 // メッセージループ内でキーイベントをフィルタリングし、
 // ListView のデフォルト挙動（インクリメンタルサーチ等）を抑制する
 
-// KEY constants are no longer needed here as logic is moved to key_mapping
 use crate::presentation::components::specs::AddressBarOperation;
-use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
+use crate::presentation::keyboard::handlers::{
+    DefaultKeyboardStateProvider, KeyHandler, KeyboardStateProvider,
+    address_bar::AddressBarKeyHandler, global::GlobalKeyHandler, list_view::ListViewKeyHandler,
+    tree_view::TreeViewKeyHandler,
+};
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, VK_CONTROL, VK_ESCAPE, VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_TAB,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GWLP_USERDATA, GetDlgItem, GetParent, GetWindowLongPtrW, IsChild, MSG, SendMessageW,
-    WINDOW_LONG_PTR_INDEX, WM_KEYDOWN,
-};
-
-/// キーボード状態やフォーカス状態を提供するトレイト
-pub trait KeyboardStateProvider {
-    fn get_focus(&self) -> HWND;
-    fn get_key_state(&self, vkey: i32) -> i16;
-    fn is_child(&self, parent: HWND, child: HWND) -> bool;
-    fn get_parent(&self, hwnd: HWND) -> HWND;
-    fn get_window_long_ptr(&self, hwnd: HWND, index: i32) -> isize;
-    fn send_message(&self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT;
-}
-
-/// Windows API を使用するデフォルトの実装
-pub struct DefaultKeyboardStateProvider;
-
-impl KeyboardStateProvider for DefaultKeyboardStateProvider {
-    fn get_focus(&self) -> HWND {
-        unsafe { GetFocus() }
-    }
-
-    fn get_key_state(&self, vkey: i32) -> i16 {
-        unsafe { GetKeyState(vkey) }
-    }
-
-    fn is_child(&self, parent: HWND, child: HWND) -> bool {
-        unsafe { IsChild(parent, child).as_bool() }
-    }
-
-    fn get_parent(&self, hwnd: HWND) -> HWND {
-        unsafe { GetParent(hwnd).unwrap_or_default() }
-    }
-
-    fn get_window_long_ptr(&self, hwnd: HWND, index: i32) -> isize {
-        unsafe { GetWindowLongPtrW(hwnd, WINDOW_LONG_PTR_INDEX(index)) }
-    }
-
-    fn send_message(&self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        unsafe { SendMessageW(hwnd, msg, Some(wparam), Some(lparam)) }
-    }
-}
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
+use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetDlgItem, MSG, WM_KEYDOWN};
 
 /// メッセージループ内でキーイベントをフィルタリングする構造体
 pub struct KeyEventFilter {
     main_hwnd: HWND,
     provider: Box<dyn KeyboardStateProvider>,
+    global_handler: GlobalKeyHandler,
+    list_view_handler: ListViewKeyHandler,
+    tree_view_handler: TreeViewKeyHandler,
+    address_bar_handler: AddressBarKeyHandler,
 }
 
 impl KeyEventFilter {
@@ -68,6 +30,10 @@ impl KeyEventFilter {
         Self {
             main_hwnd,
             provider: Box::new(DefaultKeyboardStateProvider),
+            global_handler: GlobalKeyHandler::new(main_hwnd),
+            list_view_handler: ListViewKeyHandler::new(main_hwnd),
+            tree_view_handler: TreeViewKeyHandler::new(main_hwnd),
+            address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
         }
     }
 
@@ -77,6 +43,10 @@ impl KeyEventFilter {
         Self {
             main_hwnd,
             provider,
+            global_handler: GlobalKeyHandler::new(main_hwnd),
+            list_view_handler: ListViewKeyHandler::new(main_hwnd),
+            tree_view_handler: TreeViewKeyHandler::new(main_hwnd),
+            address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
         }
     }
 
@@ -90,260 +60,111 @@ impl KeyEventFilter {
             return false;
         }
 
-        unsafe {
-            let vkey = message.wParam.0 as u16;
+        let vkey = message.wParam.0 as u16;
 
-            // フォーカス状態を確認
-            let focus_hwnd = self.provider.get_focus();
+        // フォーカス状態を確認
+        let focus_hwnd = self.provider.get_focus();
 
-            // メインウィンドウまたはその子ウィンドウ以外にフォーカスがある場合は
-            // 他のダイアログやコントロールへの入力とみなし、フィルタリングをスキップする
-            if focus_hwnd != self.main_hwnd && !self.provider.is_child(self.main_hwnd, focus_hwnd) {
-                return false;
-            }
-
-            // WindowState から状態を取得
-            let state_ptr = self
-                .provider
-                .get_window_long_ptr(self.main_hwnd, GWLP_USERDATA.0)
-                as *mut WindowState;
-
-            if state_ptr.is_null() {
-                return false;
-            }
-            let state = &*state_ptr;
-
-            // その他コントロールのハンドルを取得
-            use crate::presentation::constants::id;
-            let address_bar_hwnd =
-                GetDlgItem(Some(self.main_hwnd), id::ADDRESS_BAR).unwrap_or(HWND(null_mut()));
-            let tree_hwnd =
-                GetDlgItem(Some(self.main_hwnd), id::TREE_VIEW).unwrap_or(HWND(null_mut()));
-
-            // Ctrl キーの状態確認
-            let ctrl_pressed = self.provider.get_key_state(VK_CONTROL.0 as i32) < 0;
-
-            // 1. 基本的なグローバルショートカットの処理
-            if self.handle_global_shortcuts(vkey, ctrl_pressed, focus_hwnd, state) {
-                return true;
-            }
-
-            // 2. コントロールごとの個別処理
-            let focus_parent = self.provider.get_parent(focus_hwnd);
-
-            // リストビュー判定
-            let mut active_list_views = Vec::new();
-            for pane in &state.pane_manager.panes {
-                if let Some(lv) = &pane.active_tab().list_view {
-                    active_list_views.push(lv.get_handle());
-                }
-            }
-
-            if active_list_views.contains(&message.hwnd) {
-                return self.handle_list_view_keydown(message, vkey, ctrl_pressed, state);
-            }
-
-            // ツリービュー判定
-            if (message.hwnd == tree_hwnd || focus_hwnd == tree_hwnd)
-                && state.layout_state.show_tree_view
-            {
-                return self.handle_tree_view_keydown(message, vkey, ctrl_pressed, state);
-            }
-
-            // アドレスバー判定
-            if let Some(ab) = &state.ui_components.address_bar {
-                let ab_hwnd = ab.get_handle();
-                if focus_hwnd == ab_hwnd
-                    || message.hwnd == ab_hwnd
-                    || focus_hwnd == address_bar_hwnd
-                    || focus_parent == address_bar_hwnd
-                    || self.provider.is_child(ab_hwnd, focus_hwnd)
-                    || self.provider.is_child(address_bar_hwnd, focus_hwnd)
-                {
-                    return self.handle_address_bar_keydown(message, vkey, ctrl_pressed);
-                }
-            }
-
-            false
-        }
-    }
-
-    /// グローバルなショートカット（Tab等）を処理
-    unsafe fn handle_global_shortcuts(
-        &self,
-        vkey: u16,
-        ctrl_pressed: bool,
-        focus_hwnd: HWND,
-        state: &WindowState,
-    ) -> bool {
-        // Tab キーの処理
-        if vkey == VK_TAB.0 {
-            self.provider.send_message(
-                self.main_hwnd,
-                WM_APP_KEY_EVENT,
-                WPARAM(vkey as usize),
-                LPARAM(0),
-            );
-            return true;
+        // メインウィンドウまたはその子ウィンドウ以外にフォーカスがある場合は
+        // 他のダイアログやコントロールへの入力とみなし、フィルタリングをスキップする
+        if focus_hwnd != self.main_hwnd && !self.provider.is_child(self.main_hwnd, focus_hwnd) {
+            return false;
         }
 
-        // 1, 2, 3 キーによるタブ直接選択 (リストビューフォーカス時のみ)
-        if vkey == 0x31 || vkey == 0x32 || vkey == 0x33 {
-            let mut active_list_views = Vec::new();
-            for pane in &state.pane_manager.panes {
-                if let Some(lv) = &pane.active_tab().list_view {
-                    active_list_views.push(lv.get_handle());
-                }
-            }
-            if active_list_views.contains(&focus_hwnd) {
-                self.provider.send_message(
-                    self.main_hwnd,
-                    WM_APP_KEY_EVENT,
-                    WPARAM(vkey as usize),
-                    LPARAM(0),
-                );
-                return true;
-            }
-        }
+        // WindowState から状態を取得
+        let state_ptr = self
+            .provider
+            .get_window_long_ptr(self.main_hwnd, GWLP_USERDATA.0)
+            as *mut WindowState;
 
-        // タブ操作ショートカット (Ctrl + Insert, Ctrl + F4, Ctrl + PageUp, Ctrl + PageDown)
-        if ctrl_pressed
-            && (vkey == VK_INSERT.0 || vkey == VK_F4.0 || vkey == VK_PRIOR.0 || vkey == VK_NEXT.0)
+        if state_ptr.is_null() {
+            return false;
+        }
+        let state = unsafe { &*state_ptr };
+
+        // Ctrl キーの状態確認
+        let ctrl_pressed = self.provider.get_key_state(VK_CONTROL.0 as i32) < 0;
+
+        // 1. 基本的なグローバルショートカットの処理
+        if self
+            .global_handler
+            .handle(vkey, ctrl_pressed, state, message, self.provider.as_ref())
         {
-            self.provider.send_message(
-                self.main_hwnd,
-                WM_APP_KEY_EVENT,
-                WPARAM(vkey as usize),
-                LPARAM(0),
-            );
             return true;
         }
 
-        false
-    }
+        // 2. コントロールごとの個別処理
+        use crate::presentation::constants::id;
+        let address_bar_hwnd = unsafe {
+            GetDlgItem(Some(self.main_hwnd), id::ADDRESS_BAR).unwrap_or(HWND(null_mut()))
+        };
+        let tree_hwnd =
+            unsafe { GetDlgItem(Some(self.main_hwnd), id::TREE_VIEW).unwrap_or(HWND(null_mut())) };
+        let focus_parent = self.provider.get_parent(focus_hwnd);
 
-    /// リストビューでの入力処理
-    unsafe fn handle_list_view_keydown(
-        &self,
-        message: &MSG,
-        vkey: u16,
-        ctrl_pressed: bool,
-        state: &WindowState,
-    ) -> bool {
-        // ナビゲーションキーは通常処理を許可
-        if self.is_navigation_key(vkey) {
-            return false;
+        // リストビュー判定
+        let mut active_list_views = Vec::new();
+        for pane in &state.pane_manager.panes {
+            if let Some(lv) = &pane.active_tab().list_view {
+                active_list_views.push(lv.get_handle());
+            }
         }
 
-        let is_alpha = (0x41..=0x5A).contains(&vkey);
-        if self.should_handle_as_command(
-            vkey,
-            ctrl_pressed,
-            is_alpha,
-            state.search_state.is_searching,
-        ) {
-            self.provider.send_message(
-                self.main_hwnd,
-                WM_APP_KEY_EVENT,
-                message.wParam,
-                message.lParam,
+        if active_list_views.contains(&message.hwnd) {
+            return self.list_view_handler.handle(
+                vkey,
+                ctrl_pressed,
+                state,
+                message,
+                self.provider.as_ref(),
             );
-            return true;
-        }
-        false
-    }
-
-    /// ツリービューでの入力処理
-    unsafe fn handle_tree_view_keydown(
-        &self,
-        message: &MSG,
-        vkey: u16,
-        ctrl_pressed: bool,
-        state: &WindowState,
-    ) -> bool {
-        // デフォルト挙動（展開・選択）を優先
-        if self.is_tree_navigation_key(vkey) {
-            return false;
         }
 
-        let is_alpha = (0x41..=0x5A).contains(&vkey);
-        if self.should_handle_as_command(
-            vkey,
-            ctrl_pressed,
-            is_alpha,
-            state.search_state.is_searching,
-        ) {
-            self.provider.send_message(
-                self.main_hwnd,
-                WM_APP_KEY_EVENT,
-                message.wParam,
-                message.lParam,
+        // ツリービュー判定
+        if (message.hwnd == tree_hwnd || focus_hwnd == tree_hwnd)
+            && state.layout_state.show_tree_view
+        {
+            return self.tree_view_handler.handle(
+                vkey,
+                ctrl_pressed,
+                state,
+                message,
+                self.provider.as_ref(),
             );
-            return true;
-        }
-        false
-    }
-
-    /// アドレスバーでの入力処理
-    unsafe fn handle_address_bar_keydown(
-        &self,
-        message: &MSG,
-        vkey: u16,
-        ctrl_pressed: bool,
-    ) -> bool {
-        // 特殊処理が必要なキー: Enter, Escape, Tab, Ctrl+Backspace
-        let is_special = vkey == VK_RETURN.0
-            || vkey == VK_ESCAPE.0
-            || vkey == VK_TAB.0
-            || (ctrl_pressed && vkey == windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK.0);
-
-        if is_special {
-            self.provider.send_message(
-                self.main_hwnd,
-                WM_APP_KEY_EVENT,
-                message.wParam,
-                message.lParam,
-            );
-            return true;
         }
 
-        // それ以外はエディットコントロールの標準挙動
+        // アドレスバー判定
+        if let Some(ab) = &state.ui_components.address_bar {
+            let ab_hwnd = ab.get_handle();
+            if focus_hwnd == ab_hwnd
+                || message.hwnd == ab_hwnd
+                || focus_hwnd == address_bar_hwnd
+                || focus_parent == address_bar_hwnd
+                || self.provider.is_child(ab_hwnd, focus_hwnd)
+                || self.provider.is_child(address_bar_hwnd, focus_hwnd)
+            {
+                return self.address_bar_handler.handle(
+                    vkey,
+                    ctrl_pressed,
+                    state,
+                    message,
+                    self.provider.as_ref(),
+                );
+            }
+        }
+
         false
-    }
-
-    /// ナビゲーションキーかどうかを判定
-    fn is_navigation_key(&self, vkey: u16) -> bool {
-        crate::presentation::keyboard::key_mapping::is_navigation_key(vkey)
-    }
-
-    /// ツリービューの基本操作キー
-    fn is_tree_navigation_key(&self, vkey: u16) -> bool {
-        crate::presentation::keyboard::key_mapping::is_tree_navigation_key(vkey)
-    }
-
-    /// コマンドとして処理すべきキーかどうかを判定
-    fn should_handle_as_command(
-        &self,
-        vkey: u16,
-        ctrl_pressed: bool,
-        is_alpha: bool,
-        is_searching: bool,
-    ) -> bool {
-        crate::presentation::keyboard::key_mapping::should_handle_in_list_view(
-            vkey,
-            ctrl_pressed,
-            is_alpha,
-            is_searching,
-        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::keyboard::handlers::KeyboardStateProvider;
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN; // Imported for tests
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
 
     struct MockKeyboardStateProvider {
         focus: RefCell<HWND>,
@@ -462,67 +283,5 @@ mod tests {
 
         let result = unsafe { filter.process_keydown(&msg) };
         assert!(!result);
-    }
-
-    #[test]
-    #[ignore]
-    fn test_list_view_command_should_be_consumed() {
-        let main_hwnd = HWND(std::ptr::null_mut::<std::ffi::c_void>().wrapping_add(1));
-        let list_view_hwnd = HWND(std::ptr::null_mut::<std::ffi::c_void>().wrapping_add(2));
-
-        // モックを作成し、生のポインタを保持しておく（filterを作った後もアクセスしたい）
-        // Box でラップすると move されるので、Rc<RefCell<Mock...>> にするか、
-        // 独自の参照共有構造にする必要があるが、トレイトオブジェクトは Box<dyn ...> を要求している。
-        // ここでは、Mock自体を内部で Rc 化するか、Mock が外と状態を共有できるようにする。
-        // しかし現在 MockKeyboardStateProvider は内部に RefCell を持っているが、Mock 自体は move される。
-        // 簡単なハックとして、状態を static なスレッドローカル等に逃がすか、
-        // あるいは Mock の実装を変更して共有状態を持つようにする。
-
-        // 正攻法: MockData を分離し、MockKeyboardStateProvider は MockData への Rc<RefCell> を持つ。
-        // ここでは構造変更を避けるため、テストコード内で Mock の内部状態にアクセスする仕組みが必要。
-        // しかし Box<dyn Trait> になった後は downcast しないとアクセスできない。
-
-        // 代案: KeyEventFilter のテストなので、メッセージが送信された戻り値 (true/false) だけを見るのではなく、
-        // 送信されたことを確認したい。
-        // ひとまず戻り値が true になることだけを確認する（メッセージ送信は true を返すパスでのみ行われるため）。
-
-        // ただし、「ウィンドウ状態が null」のときは active_list_views が空なので、
-        // is_list_focus が false になり、コマンド処理に入らない。
-        // コマンド処理に入らせるには、active_list_views に hwnd が入っている必要がある。
-        // そのためには WindowState を返す必要があるが、WindowState の構築は困難。
-
-        // そこで、`active_list_views` の判定部分もプロバイダに移動させるか、
-        // テスト可能なロジックにする必要がある。
-
-        // 現在の構造での限界: WindowState をモックできないため、active_list_views に値を入れることができない。
-        // したがって、is_list_focus = true のパスを通すことができない。
-
-        // 唯一テストできるのは、「フォーカスが合っていない場合」などのガード節や、
-        // WindowState に依存しないショートカットキー（Ctrl+Tabなどがあれば）。
-
-        // Ctrl+Insert, Ctrl+F4 などは WindowState 非依存の早期リターンがある。
-        // 154行目付近:
-        // if ctrl_pressed && (vkey == VK_INSERT ...)
-
-        // これをテストしよう。
-
-        let provider_concrete = MockKeyboardStateProvider::new();
-        provider_concrete.set_focus(list_view_hwnd);
-        provider_concrete.set_parent(list_view_hwnd, main_hwnd);
-        provider_concrete.set_key_state(VK_CONTROL.0 as i32, -100); // Pressed
-
-        let filter = KeyEventFilter::new_with_provider(main_hwnd, Box::new(provider_concrete));
-
-        let msg = MSG {
-            hwnd: list_view_hwnd,
-            message: WM_KEYDOWN,
-            wParam: WPARAM(VK_INSERT.0 as usize),
-            lParam: LPARAM(0),
-            time: 0,
-            pt: Default::default(),
-        };
-
-        let result = unsafe { filter.process_keydown(&msg) };
-        assert!(result); // Ctrl+Insert should be consumed and sent as app message
     }
 }

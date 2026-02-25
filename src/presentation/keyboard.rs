@@ -5,6 +5,7 @@
 pub mod constants;
 pub mod file_ops;
 pub mod handler;
+pub mod handlers;
 pub mod key_mapping;
 pub mod navigation;
 pub mod search;
