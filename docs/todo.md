@@ -23,7 +23,7 @@
 ### 優先度 高
 
 ### 優先度 中
-- [ ] **Win32 ダイアログのボイラープレート共通化**: `FileOperationDialog` 等のダイアログで重複している WndProc やサブクラス化、コントロール作成の定型処理を `DialogBase` トレイト等で共通化する。(`dialogs/`)
+- [x] **Win32 ダイアログのボイラープレート共通化**: `FileOperationDialog` 等のダイアログで重複している WndProc やサブクラス化、コントロール作成の定型処理を `DialogBase` トレイト等で共通化する。(`dialogs/`)
 - [ ] **エラー通知フローの統一**: 各コントローラー（`FileOperationController`, `PaneController` 等）でのエラー表示方法を、共通の `ErrorNotificationService` 等を利用した仕組みに統一する。
 
 ### 優先度 低
