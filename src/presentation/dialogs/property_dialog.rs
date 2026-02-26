@@ -7,13 +7,13 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CreateWindowExW, DefWindowProcW, HMENU,
-    SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CreateWindowExW, HMENU, SendMessageW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
-use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::dialog_helper::{DialogHandler, DialogHelper, dialog_wnd_proc};
 
 // Shared state for the dialog instance
 struct DialogState {
@@ -27,6 +27,129 @@ struct DialogState {
     #[allow(dead_code)]
     file_name: String,
     h_font: HFONT,
+}
+
+impl DialogHandler for DialogState {
+    fn on_create(&mut self, window: HWND) -> LRESULT {
+        let instance = match unsafe { GetModuleHandleW(None) } {
+            Ok(inst) => Some(inst.into()),
+            Err(e) => {
+                log::error!(
+                    "{}",
+                    crate::fl!("error-get-module-handle-failed", message = e.to_string())
+                );
+                return LRESULT(-1);
+            }
+        };
+
+        self.window = window;
+        let h_font = self.h_font;
+
+        // Checkboxes
+        let create_checkbox = |text: &str, y: i32, id: isize| -> anyhow::Result<HWND> {
+            let text_wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("BUTTON"),
+                    PCWSTR(text_wide.as_ptr()),
+                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                    30,
+                    y,
+                    244,
+                    25,
+                    Some(window),
+                    Some(HMENU(id as *mut _)),
+                    instance,
+                    None,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(crate::fl!(
+                        "error-failed-to-create",
+                        name = crate::fl!("label-checkbox"),
+                        message = e.to_string()
+                    ))
+                })
+            }
+        };
+
+        let chk_readonly = create_checkbox(&crate::fl!("dialog-property-readonly"), 20, 101);
+        let chk_hidden = create_checkbox(&crate::fl!("dialog-property-hidden"), 50, 102);
+        let chk_system = create_checkbox(&crate::fl!("dialog-property-system"), 80, 103);
+        let chk_archive = create_checkbox(&crate::fl!("dialog-property-archive"), 110, 104);
+
+        match (chk_readonly, chk_hidden, chk_system, chk_archive) {
+            (Ok(r), Ok(h), Ok(s), Ok(a)) => {
+                self.chk_readonly = r;
+                self.chk_hidden = h;
+                self.chk_system = s;
+                self.chk_archive = a;
+            }
+            _ => return LRESULT(-1),
+        }
+
+        // Set initial state
+        let set_check = |hwnd: HWND, attr: u32| {
+            let check = if (self.initial_attributes & attr) != 0 {
+                1
+            } else {
+                0
+            };
+            unsafe {
+                SendMessageW(hwnd, BM_SETCHECK, Some(WPARAM(check)), Some(LPARAM(0)));
+            }
+        };
+
+        set_check(self.chk_readonly, FILE_ATTRIBUTE_READONLY.0);
+        set_check(self.chk_hidden, FILE_ATTRIBUTE_HIDDEN.0);
+        set_check(self.chk_system, FILE_ATTRIBUTE_SYSTEM.0);
+        set_check(self.chk_archive, FILE_ATTRIBUTE_ARCHIVE.0);
+
+        // OK/Cancel Buttons
+        if let Err(e) = DialogHelper::create_ok_cancel_buttons(window, 104, 150, 194, 150, h_font) {
+            log::error!("{}", e);
+            return LRESULT(-1);
+        }
+
+        // Set font for checkboxes
+        DialogHelper::apply_font_to_controls(window, &[101, 102, 103, 104], h_font);
+
+        LRESULT(0)
+    }
+
+    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+        use crate::presentation::constants::id as const_id;
+        if id == const_id::ID_OK {
+            // OK
+            let mut result_attr = self.initial_attributes;
+
+            let get_check = |hwnd: HWND, attr: u32, result: &mut u32| {
+                let check = unsafe { SendMessageW(hwnd, BM_GETCHECK, None, None).0 };
+                if check != 0 {
+                    *result |= attr;
+                } else {
+                    *result &= !attr;
+                }
+            };
+
+            get_check(
+                self.chk_readonly,
+                FILE_ATTRIBUTE_READONLY.0,
+                &mut result_attr,
+            );
+            get_check(self.chk_hidden, FILE_ATTRIBUTE_HIDDEN.0, &mut result_attr);
+            get_check(self.chk_system, FILE_ATTRIBUTE_SYSTEM.0, &mut result_attr);
+            get_check(self.chk_archive, FILE_ATTRIBUTE_ARCHIVE.0, &mut result_attr);
+
+            self.result_attributes = Some(result_attr);
+            DialogHelper::restore_parent_and_close(window);
+        } else if id == const_id::ID_CANCEL {
+            // Cancel
+            self.result_attributes = None;
+            DialogHelper::restore_parent_and_close(window);
+        }
+        LRESULT(0)
+    }
 }
 
 pub struct PropertyDialog {
@@ -72,7 +195,7 @@ impl PropertyDialog {
                 height: 200,
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
-                wnd_proc: Self::wnd_proc,
+                wnd_proc: dialog_wnd_proc::<DialogState>,
                 state_ptr: state_ptr as *mut _,
             },
         )
@@ -86,169 +209,5 @@ impl PropertyDialog {
         // Re-acquire Rc to get result
         let state = unsafe { Rc::from_raw(state_ptr) };
         Ok(state.borrow().result_attributes)
-    }
-
-    unsafe extern "system" fn wnd_proc(
-        window: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if message == WM_CREATE {
-            let state_ptr =
-                DialogHelper::store_state_ptr(window, lparam) as *const RefCell<DialogState>;
-            if state_ptr.is_null() {
-                return LRESULT(-1);
-            }
-
-            let instance = match unsafe { GetModuleHandleW(None) } {
-                Ok(inst) => Some(inst.into()),
-                Err(e) => {
-                    log::error!(
-                        "{}",
-                        crate::fl!("error-get-module-handle-failed", message = e.to_string())
-                    );
-                    return LRESULT(-1);
-                }
-            };
-
-            let mut state = unsafe { (*state_ptr).borrow_mut() };
-            state.window = window;
-            let h_font = state.h_font;
-
-            // Checkboxes
-            let create_checkbox = |text: &str, y: i32, id: isize| -> anyhow::Result<HWND> {
-                let text_wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-                unsafe {
-                    CreateWindowExW(
-                        WINDOW_EX_STYLE::default(),
-                        w!("BUTTON"),
-                        PCWSTR(text_wide.as_ptr()),
-                        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                        30,
-                        y,
-                        244,
-                        25,
-                        Some(window),
-                        Some(HMENU(id as *mut _)),
-                        instance,
-                        None,
-                    )
-                    .map_err(|e| {
-                        anyhow::anyhow!(crate::fl!(
-                            "error-failed-to-create",
-                            name = crate::fl!("label-checkbox"),
-                            message = e.to_string()
-                        ))
-                    })
-                }
-            };
-
-            let chk_readonly = create_checkbox(&crate::fl!("dialog-property-readonly"), 20, 101);
-            let chk_hidden = create_checkbox(&crate::fl!("dialog-property-hidden"), 50, 102);
-            let chk_system = create_checkbox(&crate::fl!("dialog-property-system"), 80, 103);
-            let chk_archive = create_checkbox(&crate::fl!("dialog-property-archive"), 110, 104);
-
-            match (chk_readonly, chk_hidden, chk_system, chk_archive) {
-                (Ok(r), Ok(h), Ok(s), Ok(a)) => {
-                    state.chk_readonly = r;
-                    state.chk_hidden = h;
-                    state.chk_system = s;
-                    state.chk_archive = a;
-                }
-                _ => return LRESULT(-1),
-            }
-
-            // Set initial state
-            let set_check = |hwnd: HWND, attr: u32| {
-                let check = if (state.initial_attributes & attr) != 0 {
-                    1
-                } else {
-                    0
-                };
-                unsafe {
-                    SendMessageW(hwnd, BM_SETCHECK, Some(WPARAM(check)), Some(LPARAM(0)));
-                }
-            };
-
-            set_check(state.chk_readonly, FILE_ATTRIBUTE_READONLY.0);
-            set_check(state.chk_hidden, FILE_ATTRIBUTE_HIDDEN.0);
-            set_check(state.chk_system, FILE_ATTRIBUTE_SYSTEM.0);
-            set_check(state.chk_archive, FILE_ATTRIBUTE_ARCHIVE.0);
-
-            // OK/Cancel Buttons
-            if let Err(e) =
-                DialogHelper::create_ok_cancel_buttons(window, 104, 150, 194, 150, h_font)
-            {
-                log::error!("{}", e);
-                return LRESULT(-1);
-            }
-
-            // Set font for checkboxes
-            DialogHelper::apply_font_to_controls(window, &[101, 102, 103, 104], h_font);
-
-            return LRESULT(0);
-        }
-
-        let state_ptr = DialogHelper::get_state_ptr::<DialogState>(window);
-        if state_ptr.is_null() {
-            unsafe {
-                return DefWindowProcW(window, message, wparam, lparam);
-            }
-        }
-
-        match message {
-            WM_COMMAND => {
-                let id = (wparam.0 & 0xFFFF) as i32;
-                use crate::presentation::constants::id as const_id;
-                if id == const_id::ID_OK {
-                    // OK
-                    let mut result_attr = unsafe { (*state_ptr).borrow().initial_attributes };
-
-                    let get_check = |hwnd: HWND, attr: u32, result: &mut u32| {
-                        let check = unsafe { SendMessageW(hwnd, BM_GETCHECK, None, None).0 };
-                        if check != 0 {
-                            *result |= attr;
-                        } else {
-                            *result &= !attr;
-                        }
-                    };
-
-                    let state = unsafe { (*state_ptr).borrow() };
-                    get_check(
-                        state.chk_readonly,
-                        FILE_ATTRIBUTE_READONLY.0,
-                        &mut result_attr,
-                    );
-                    get_check(state.chk_hidden, FILE_ATTRIBUTE_HIDDEN.0, &mut result_attr);
-                    get_check(state.chk_system, FILE_ATTRIBUTE_SYSTEM.0, &mut result_attr);
-                    get_check(
-                        state.chk_archive,
-                        FILE_ATTRIBUTE_ARCHIVE.0,
-                        &mut result_attr,
-                    );
-
-                    // Drop borrow to allow mutation
-                    drop(state);
-                    unsafe {
-                        (*state_ptr).borrow_mut().result_attributes = Some(result_attr);
-                    }
-                    DialogHelper::restore_parent_and_close(window);
-                } else if id == const_id::ID_CANCEL {
-                    // Cancel
-                    unsafe {
-                        (*state_ptr).borrow_mut().result_attributes = None;
-                    }
-                    DialogHelper::restore_parent_and_close(window);
-                }
-                LRESULT(0)
-            }
-            WM_CLOSE => {
-                DialogHelper::restore_parent_and_close(window);
-                LRESULT(0)
-            }
-            WM_DESTROY => LRESULT(0),
-            _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
-        }
     }
 }

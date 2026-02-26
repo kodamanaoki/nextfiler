@@ -54,10 +54,6 @@ impl KeyHandler for ListViewKeyHandler {
             is_alpha,
             state.search_state.is_searching,
         ) {
-            log::debug!(
-                "ListViewKeyHandler: Sending WM_APP_KEY_EVENT for vkey=0x{:X}",
-                vkey
-            );
             provider.send_message(
                 self.main_hwnd,
                 WM_APP_KEY_EVENT,

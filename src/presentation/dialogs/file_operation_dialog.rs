@@ -1,21 +1,21 @@
-use std::cell::RefCell;
-use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CallWindowProcW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetWindowLongPtrW,
-    SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WM_KEYDOWN, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP,
-    WS_SYSMENU, WS_VISIBLE,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC, GetPropW,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetPropW,
+    SetWindowLongPtrW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN,
+    WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
+    WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::application::history_manager::HistoryManager;
-use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::dialog_helper::{DialogHandler, DialogHelper, dialog_wnd_proc};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub struct FileOperationDialog {
@@ -34,62 +34,7 @@ struct DialogState {
     h_font: HFONT,
 }
 
-impl FileOperationDialog {
-    pub fn new(parent: HWND, _history_manager: Arc<HistoryManager>) -> Self {
-        Self { parent }
-    }
-
-    pub fn show(
-        &self,
-        title: &str,
-        initial_path: &str,
-        history: Vec<String>,
-        h_font: HFONT,
-    ) -> anyhow::Result<Option<String>> {
-        let class_name = w!("NextFilerFileOperationDialog");
-
-        // Create state
-        let state = Rc::new(RefCell::new(DialogState {
-            window: HWND(std::ptr::null_mut()),
-            edit_handle: HWND(std::ptr::null_mut()),
-            edit_old_proc: None,
-            result_path: None,
-            history,
-            history_index: -1,
-            temp_input: initial_path.to_string(),
-            initial_input: initial_path.to_string(),
-            h_font,
-        }));
-
-        // Raw pointer to pass to CreateWindow
-        let state_ptr = Rc::into_raw(state.clone());
-
-        let handle = DialogHelper::register_and_create_window(
-            crate::presentation::dialogs::dialog_helper::WindowCreateParams {
-                parent: self.parent,
-                class_name,
-                title,
-                width: 580,
-                height: 115,
-                style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
-                ex_style: WINDOW_EX_STYLE::default(),
-                wnd_proc: Self::wnd_proc,
-                state_ptr: state_ptr as *mut _,
-            },
-        )
-        .inspect_err(|_e| unsafe {
-            let _ = Rc::from_raw(state_ptr);
-        })?;
-
-        // Message loop
-        DialogHelper::run_modal_loop(self.parent, handle);
-
-        // Re-acquire Rc to get result
-        let state = unsafe { Rc::from_raw(state_ptr) };
-        let res = state.borrow().result_path.clone();
-        Ok(res)
-    }
-
+impl DialogState {
     unsafe fn get_state_ptr(window: HWND) -> *const RefCell<DialogState> {
         unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *const RefCell<DialogState> }
     }
@@ -100,7 +45,8 @@ impl FileOperationDialog {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        let parent_hwnd = unsafe { HWND(GetWindowLongPtrW(window, GWLP_USERDATA) as *mut _) };
+        let parent_hwnd =
+            unsafe { HWND(GetWindowLongPtrW(window, GWLP_USERDATA) as *mut std::ffi::c_void) };
         let state_ptr = unsafe { Self::get_state_ptr(parent_hwnd) };
         if state_ptr.is_null() {
             unsafe {
@@ -108,7 +54,7 @@ impl FileOperationDialog {
             }
         }
 
-        let old_proc = unsafe { (*state_ptr).borrow().edit_old_proc.unwrap_or(0) };
+        let old_proc = unsafe { GetPropW(window, w!("old_proc")).0 as isize };
 
         if message == WM_KEYDOWN {
             let vk = wparam.0 as u16;
@@ -126,28 +72,20 @@ impl FileOperationDialog {
             }
 
             if vk == VK_UP.0 || vk == VK_DOWN.0 {
-                let (should_save_temp, edit_handle) = {
-                    let state = unsafe { (*state_ptr).borrow() };
-                    (
-                        vk == VK_DOWN.0 && state.history_index == -1,
-                        state.edit_handle,
-                    )
-                };
-
-                if should_save_temp {
-                    unsafe {
-                        let len = GetWindowTextLengthW(edit_handle);
-                        let mut buffer = vec![0u16; (len + 1) as usize];
-                        let _ = GetWindowTextW(edit_handle, &mut buffer);
-                        let temp_text = String::from_utf16_lossy(&buffer[..len as usize]);
-                        (*state_ptr).borrow_mut().temp_input = temp_text;
+                if let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() } {
+                    let edit_handle = state.edit_handle;
+                    if vk == VK_DOWN.0 && state.history_index == -1 {
+                        unsafe {
+                            let len = GetWindowTextLengthW(edit_handle);
+                            let mut buffer = vec![0u16; (len + 1) as usize];
+                            let _ = GetWindowTextW(edit_handle, &mut buffer);
+                            let temp_text = String::from_utf16_lossy(&buffer[..len as usize]);
+                            state.temp_input = temp_text;
+                        }
                     }
-                }
 
-                let text_to_set = {
-                    let mut state = unsafe { (*state_ptr).borrow_mut() };
                     let history_len = state.history.len() as isize;
-                    if vk == VK_DOWN.0 {
+                    let text_to_set = if vk == VK_DOWN.0 {
                         if state.history_index < history_len - 1 {
                             state.history_index += 1;
                             state.history.get(state.history_index as usize).cloned()
@@ -166,23 +104,23 @@ impl FileOperationDialog {
                         state.history.get(state.history_index as usize).cloned()
                     } else {
                         None
-                    }
-                };
+                    };
 
-                if let Some(text) = text_to_set {
-                    let text_wide: Vec<u16> =
-                        text.encode_utf16().chain(std::iter::once(0)).collect();
-                    unsafe {
-                        let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
-                        let _ = SendMessageW(
-                            edit_handle,
-                            EM_SETSEL,
-                            Some(WPARAM(text.encode_utf16().count())),
-                            Some(LPARAM(text.encode_utf16().count() as isize)),
-                        );
+                    if let Some(text) = text_to_set {
+                        let text_wide: Vec<u16> =
+                            text.encode_utf16().chain(std::iter::once(0)).collect();
+                        unsafe {
+                            let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
+                            let _ = SendMessageW(
+                                edit_handle,
+                                EM_SETSEL,
+                                Some(WPARAM(text.encode_utf16().count())),
+                                Some(LPARAM(text.encode_utf16().count() as isize)),
+                            );
+                        }
                     }
+                    return LRESULT(0);
                 }
-                return LRESULT(0);
             }
         }
 
@@ -198,86 +136,6 @@ impl FileOperationDialog {
                 lparam,
             )
         }
-    }
-
-    unsafe extern "system" fn wnd_proc(
-        window: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        match message {
-            WM_CREATE => unsafe { Self::on_create(window, lparam) },
-            WM_COMMAND => unsafe { Self::on_command(window, wparam) },
-            WM_CLOSE => unsafe { Self::on_close(window) },
-            WM_DESTROY => LRESULT(0),
-            _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
-        }
-    }
-
-    unsafe fn on_create(window: HWND, lparam: LPARAM) -> LRESULT {
-        let create_struct = lparam.0 as *mut CREATESTRUCTW;
-        let state_ptr = unsafe { (*create_struct).lpCreateParams as *const RefCell<DialogState> };
-        unsafe {
-            SetWindowLongPtrW(window, GWLP_USERDATA, state_ptr as isize);
-        }
-
-        let (h_font, initial_input) = unsafe {
-            let state = (*state_ptr).borrow();
-            (state.h_font, state.initial_input.clone())
-        };
-
-        let edit_h_res = unsafe { Self::create_controls(window, h_font) };
-        let edit_h = match edit_h_res {
-            Ok(h) => h,
-            Err(e) => {
-                log::error!(
-                    "{}",
-                    crate::fl!("error-dialog-show-failed", message = e.to_string())
-                );
-                return LRESULT(-1);
-            }
-        };
-
-        unsafe {
-            let mut state = (*state_ptr).borrow_mut();
-            state.window = window;
-            state.edit_handle = edit_h;
-        }
-
-        // Subclass Edit control
-        let old_proc = unsafe {
-            SetWindowLongPtrW(
-                edit_h,
-                GWLP_WNDPROC,
-                Self::edit_subclass_proc as *const () as usize as isize,
-            )
-        };
-        unsafe {
-            (*state_ptr).borrow_mut().edit_old_proc = Some(old_proc);
-            SetWindowLongPtrW(edit_h, GWLP_USERDATA, window.0 as isize);
-        }
-
-        // OK/Cancel Buttons
-        if let Err(e) = DialogHelper::create_ok_cancel_buttons(window, 380, 65, 470, 65, h_font) {
-            log::error!("create_ok_cancel_buttons failed: {}", e);
-            return LRESULT(-1);
-        }
-
-        let initial_input_final = initial_input;
-        let edit_handle = edit_h;
-
-        let text_wide: Vec<u16> = initial_input_final
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
-            let _ = SendMessageW(edit_handle, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
-            let _ = SetFocus(Some(edit_handle));
-        }
-
-        LRESULT(0)
     }
 
     unsafe fn create_controls(window: HWND, h_font: HFONT) -> anyhow::Result<HWND> {
@@ -326,47 +184,147 @@ impl FileOperationDialog {
             );
         }
 
-        // OK Button (Created in on_create via DialogHelper)
-        // Cancel Button (Created in on_create via DialogHelper)
-
         use crate::presentation::constants::id;
         DialogHelper::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
         Ok(edit_h)
     }
+}
 
-    unsafe fn on_command(window: HWND, wparam: WPARAM) -> LRESULT {
-        let id = (wparam.0 & 0xFFFF) as i32;
-        let state_ptr = unsafe { Self::get_state_ptr(window) };
-        if state_ptr.is_null() {
-            return LRESULT(0);
+impl DialogHandler for DialogState {
+    fn on_create(&mut self, window: HWND) -> LRESULT {
+        let (h_font, initial_input) = (self.h_font, self.initial_input.clone());
+
+        let edit_h_res = unsafe { Self::create_controls(window, h_font) };
+        let edit_h = match edit_h_res {
+            Ok(h) => h,
+            Err(e) => {
+                log::error!(
+                    "{}",
+                    crate::fl!("error-dialog-show-failed", message = e.to_string())
+                );
+                return LRESULT(-1);
+            }
+        };
+
+        self.window = window;
+        self.edit_handle = edit_h;
+
+        // Subclass Edit control
+        let old_proc = unsafe {
+            SetWindowLongPtrW(
+                edit_h,
+                GWLP_WNDPROC,
+                Self::edit_subclass_proc as *const () as usize as isize,
+            )
+        };
+        self.edit_old_proc = Some(old_proc);
+        unsafe {
+            let _ = SetPropW(
+                edit_h,
+                w!("old_proc"),
+                Some(windows::Win32::Foundation::HANDLE(old_proc as *mut _)),
+            );
+            SetWindowLongPtrW(edit_h, GWLP_USERDATA, window.0 as isize);
         }
 
-        use crate::presentation::constants::id;
+        // OK/Cancel Buttons
+        if let Err(e) = DialogHelper::create_ok_cancel_buttons(window, 380, 65, 470, 65, h_font) {
+            log::error!("create_ok_cancel_buttons failed: {}", e);
+            return LRESULT(-1);
+        }
 
-        if id == id::ID_OK {
+        let edit_handle = edit_h;
+
+        let text_wide: Vec<u16> = initial_input
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
+            let _ = SendMessageW(edit_handle, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            let _ = SetFocus(Some(edit_handle));
+        }
+
+        LRESULT(0)
+    }
+
+    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+        use crate::presentation::constants::id as const_id;
+
+        if id == const_id::ID_OK {
             // OK
-            let edit_handle = unsafe { (*state_ptr).borrow().edit_handle };
+            let edit_handle = self.edit_handle;
             unsafe {
                 let len = GetWindowTextLengthW(edit_handle);
                 let mut buffer = vec![0u16; (len + 1) as usize];
                 let _ = GetWindowTextW(edit_handle, &mut buffer);
                 let result = String::from_utf16_lossy(&buffer[..len as usize]);
 
-                (*state_ptr).borrow_mut().result_path = Some(result);
+                self.result_path = Some(result);
                 DialogHelper::restore_parent_and_close(window);
             }
-        } else if id == id::ID_CANCEL {
+        } else if id == const_id::ID_CANCEL {
             // Cancel
-            unsafe {
-                (*state_ptr).borrow_mut().result_path = None;
-            }
+            self.result_path = None;
             DialogHelper::restore_parent_and_close(window);
         }
         LRESULT(0)
     }
+}
 
-    unsafe fn on_close(window: HWND) -> LRESULT {
-        DialogHelper::restore_parent_and_close(window);
-        LRESULT(0)
+impl FileOperationDialog {
+    pub fn new(parent: HWND, _history_manager: Arc<HistoryManager>) -> Self {
+        Self { parent }
+    }
+
+    pub fn show(
+        &self,
+        title: &str,
+        initial_path: &str,
+        history: Vec<String>,
+        h_font: HFONT,
+    ) -> anyhow::Result<Option<String>> {
+        let class_name = w!("NextFilerFileOperationDialog");
+
+        // Create state
+        let state = Rc::new(RefCell::new(DialogState {
+            window: HWND(std::ptr::null_mut()),
+            edit_handle: HWND(std::ptr::null_mut()),
+            edit_old_proc: None,
+            result_path: None,
+            history,
+            history_index: -1,
+            temp_input: initial_path.to_string(),
+            initial_input: initial_path.to_string(),
+            h_font,
+        }));
+
+        // Raw pointer to pass to CreateWindow
+        let state_ptr = Rc::into_raw(state.clone());
+
+        let handle = DialogHelper::register_and_create_window(
+            crate::presentation::dialogs::dialog_helper::WindowCreateParams {
+                parent: self.parent,
+                class_name,
+                title,
+                width: 580,
+                height: 115,
+                style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
+                ex_style: WINDOW_EX_STYLE::default(),
+                wnd_proc: dialog_wnd_proc::<DialogState>,
+                state_ptr: state_ptr as *mut _,
+            },
+        )
+        .inspect_err(|_e| unsafe {
+            let _ = Rc::from_raw(state_ptr);
+        })?;
+
+        // Message loop
+        DialogHelper::run_modal_loop(self.parent, handle);
+
+        // Re-acquire Rc to get result
+        let state = unsafe { Rc::from_raw(state_ptr) };
+        let res = state.borrow().result_path.clone();
+        Ok(res)
     }
 }

@@ -3,7 +3,6 @@
 ## 🧪 テスト拡充 (Testing)
 
 ### 優先度 高
-- [x] **`ZipArchiveProvider` – 暗黙的ディレクトリの `exists` / `list_directory`**: `folder/` エントリを持たず `folder/file.txt` だけを含む ZIP を対象に、`exists("folder")` が `true` を返し、`list_directory("")` が `folder` を含むことを検証する。修正済み。(`zip_provider.rs`)
 - [ ] **`FileService::request_create_dir` – `parent_path` 指定あり**: `parent_path` 引数を渡した場合（再帰フォルダ作成の実際の呼び出しパターン）の動作をテストする。現状はフラットパスのみ検証。(`file_service_test.rs`)
 - [ ] **`FileService` エラー通知の操作名検証（全操作）**: `rename` / `copy` / `move` 失敗時に `notify_complete` へ渡る `op_name` 文字列が正しいか検証する。現状 `create_dir` のみ確認済み。ローカライズ破損の早期検出に直結。(`file_service_test.rs`)
 - [ ] **`VirtualPath::from_string` – シェルパス判定の境界ケース**: `"shellextension"` や `"::{"`（閉じなしブレース）など境界入力を渡したとき、正しく `Physical` / `Shell` に分岐するかテストする。アドレスバー誤判定の防止に重要。(`virtual_path.rs`)
@@ -22,12 +21,8 @@
 - [ ] **`save_config` 内の `splitter_pos` 二重代入を削除**: `config.window.splitter_pos = Some(...)` が2行（L142, L154）に重複して存在する。片方を削除する。(`layout_config.rs`)
 
 ### 優先度 高
-- [x] **`KeyEventFilter` の委譲による分割**: `KeyEventFilter` が巨大化しているため、`ListViewKeyHandler` や `TreeViewKeyHandler` などの専門的な構造体にロジックを委譲し、コーディネーターとして機能させる。(`key_event_filter.rs`)
-- [x] **`FileOperationController` のロジック抽出**: 多岐にわたるファイル操作（コピー、移動、削除、圧縮、展開）のハンドリングを専門のクラスやモジュールに分離し、コントローラーを軽量化する。(`file_operation_controller.rs`)
-- [x] **`MainWindowLayout::layout` のサブ関数化**: 巨大な `layout` 関数を `layout_address_bar` や `layout_panes` などの特定のコントロールごとのレイアウト関数に分割し、可読性を向上させる。(`main_window_layout.rs`)
 
 ### 優先度 中
-- [x] **`test_mocks.rs` のファイル分割**: 1,000行を超える単一のモックファイルを、`file_system_mock.rs` や `archive_mock.rs` などのドメインごとのファイルに分割し管理しやすくする。(`test_mocks.rs`)
 - [ ] **Win32 ダイアログのボイラープレート共通化**: `FileOperationDialog` 等のダイアログで重複している WndProc やサブクラス化、コントロール作成の定型処理を `DialogBase` トレイト等で共通化する。(`dialogs/`)
 - [ ] **エラー通知フローの統一**: 各コントローラー（`FileOperationController`, `PaneController` 等）でのエラー表示方法を、共通の `ErrorNotificationService` 等を利用した仕組みに統一する。
 
