@@ -137,8 +137,6 @@ impl WindowState {
             config.window.show_tree_view = self.layout_state.show_tree_view;
             config.window.splitter_pos = Some(self.layout_state.pane_splitter_pos);
 
-            config.window.splitter_pos = Some(self.layout_state.pane_splitter_pos);
-
             // Save navigation history from active pane
             if !self.pane_manager.panes.is_empty() {
                 // Determine active pane and tab

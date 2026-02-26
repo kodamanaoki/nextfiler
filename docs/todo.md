@@ -4,7 +4,7 @@
 
 ### 優先度 高
 - [ ] **`FileService::request_create_dir` – `parent_path` 指定あり**: `parent_path` 引数を渡した場合（再帰フォルダ作成の実際の呼び出しパターン）の動作をテストする。現状はフラットパスのみ検証。(`file_service_test.rs`)
-- [ ] **`FileService` エラー通知の操作名検証（全操作）**: `rename` / `copy` / `move` 失敗時に `notify_complete` へ渡る `op_name` 文字列が正しいか検証する。現状 `create_dir` のみ確認済み。ローカライズ破損の早期検出に直結。(`file_service_test.rs`)
+- [x] **`FileService` エラー通知の操作名検証（全操作）**: `rename` / `copy` / `move` 失敗時に `notify_complete` へ渡る `op_name` 文字列が正しいか検証する。現状 `create_dir` のみ確認済み。ローカライズ破損の早期検出に直結。(`file_service_test.rs`)
 - [ ] **`VirtualPath::from_string` – シェルパス判定の境界ケース**: `"shellextension"` や `"::{"`（閉じなしブレース）など境界入力を渡したとき、正しく `Physical` / `Shell` に分岐するかテストする。アドレスバー誤判定の防止に重要。(`virtual_path.rs`)
 - [ ] **`ArchiveFileSystem::get_item` – ファイル/ディレクトリの区別**: 末尾 `/` や `\` を持つエントリ名で `FileType::Directory`、そうでなければ `FileType::File` が返ることを実 ZIP データで検証する。(`archive_filesystem.rs`)
 
@@ -18,12 +18,11 @@
 - [ ] **`ZipArchiveProvider::list_directory` – `__MACOSX` エントリのフィルタリング**: macOS 作成の ZIP に含まれる `__MACOSX/` プレフィックスエントリが結果から除外されることを、実際にそのエントリを含む ZIP で検証する。(`zip_provider.rs`)
 
 ## 🔧 リファクタリング (Refactoring)
-- [ ] **`save_config` 内の `splitter_pos` 二重代入を削除**: `config.window.splitter_pos = Some(...)` が2行（L142, L154）に重複して存在する。片方を削除する。(`layout_config.rs`)
+- [x] **`save_config` 内の `splitter_pos` 二重代入を削除**: `config.window.splitter_pos = Some(...)` が2行（L142, L154）に重複して存在する。片方を削除する。(`layout_config.rs`)
 
 ### 優先度 高
 
 ### 優先度 中
-- [x] **Win32 ダイアログのボイラープレート共通化**: `FileOperationDialog` 等のダイアログで重複している WndProc やサブクラス化、コントロール作成の定型処理を `DialogBase` トレイト等で共通化する。(`dialogs/`)
 - [ ] **エラー通知フローの統一**: 各コントローラー（`FileOperationController`, `PaneController` 等）でのエラー表示方法を、共通の `ErrorNotificationService` 等を利用した仕組みに統一する。
 
 ### 優先度 低

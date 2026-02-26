@@ -71,56 +71,56 @@ impl DialogState {
                 return LRESULT(0);
             }
 
-            if vk == VK_UP.0 || vk == VK_DOWN.0 {
-                if let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() } {
-                    let edit_handle = state.edit_handle;
-                    if vk == VK_DOWN.0 && state.history_index == -1 {
-                        unsafe {
-                            let len = GetWindowTextLengthW(edit_handle);
-                            let mut buffer = vec![0u16; (len + 1) as usize];
-                            let _ = GetWindowTextW(edit_handle, &mut buffer);
-                            let temp_text = String::from_utf16_lossy(&buffer[..len as usize]);
-                            state.temp_input = temp_text;
-                        }
+            if (vk == VK_UP.0 || vk == VK_DOWN.0)
+                && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
+            {
+                let edit_handle = state.edit_handle;
+                if vk == VK_DOWN.0 && state.history_index == -1 {
+                    unsafe {
+                        let len = GetWindowTextLengthW(edit_handle);
+                        let mut buffer = vec![0u16; (len + 1) as usize];
+                        let _ = GetWindowTextW(edit_handle, &mut buffer);
+                        let temp_text = String::from_utf16_lossy(&buffer[..len as usize]);
+                        state.temp_input = temp_text;
                     }
+                }
 
-                    let history_len = state.history.len() as isize;
-                    let text_to_set = if vk == VK_DOWN.0 {
-                        if state.history_index < history_len - 1 {
-                            state.history_index += 1;
-                            state.history.get(state.history_index as usize).cloned()
-                        } else {
-                            None
-                        }
-                    } else if state.history_index > -1 {
-                        state.history_index -= 1;
-                        if state.history_index == -1 {
-                            Some(state.temp_input.clone())
-                        } else {
-                            state.history.get(state.history_index as usize).cloned()
-                        }
-                    } else if !state.history.is_empty() {
-                        state.history_index = history_len - 1;
+                let history_len = state.history.len() as isize;
+                let text_to_set = if vk == VK_DOWN.0 {
+                    if state.history_index < history_len - 1 {
+                        state.history_index += 1;
                         state.history.get(state.history_index as usize).cloned()
                     } else {
                         None
-                    };
-
-                    if let Some(text) = text_to_set {
-                        let text_wide: Vec<u16> =
-                            text.encode_utf16().chain(std::iter::once(0)).collect();
-                        unsafe {
-                            let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
-                            let _ = SendMessageW(
-                                edit_handle,
-                                EM_SETSEL,
-                                Some(WPARAM(text.encode_utf16().count())),
-                                Some(LPARAM(text.encode_utf16().count() as isize)),
-                            );
-                        }
                     }
-                    return LRESULT(0);
+                } else if state.history_index > -1 {
+                    state.history_index -= 1;
+                    if state.history_index == -1 {
+                        Some(state.temp_input.clone())
+                    } else {
+                        state.history.get(state.history_index as usize).cloned()
+                    }
+                } else if !state.history.is_empty() {
+                    state.history_index = history_len - 1;
+                    state.history.get(state.history_index as usize).cloned()
+                } else {
+                    None
+                };
+
+                if let Some(text) = text_to_set {
+                    let text_wide: Vec<u16> =
+                        text.encode_utf16().chain(std::iter::once(0)).collect();
+                    unsafe {
+                        let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
+                        let _ = SendMessageW(
+                            edit_handle,
+                            EM_SETSEL,
+                            Some(WPARAM(text.encode_utf16().count())),
+                            Some(LPARAM(text.encode_utf16().count() as isize)),
+                        );
+                    }
                 }
+                return LRESULT(0);
             }
         }
 

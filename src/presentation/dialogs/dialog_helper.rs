@@ -349,43 +349,43 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
     if message == WM_CREATE {
         let state_ptr =
             DialogHelper::store_state_ptr(window, lparam) as *const std::cell::RefCell<T>;
-        if let Some(state_ref) = unsafe { state_ptr.as_ref() } {
-            if let Ok(mut state) = state_ref.try_borrow_mut() {
-                return state.on_create(window);
-            }
+        if let Some(state_ref) = unsafe { state_ptr.as_ref() }
+            && let Ok(mut state) = state_ref.try_borrow_mut()
+        {
+            return state.on_create(window);
         }
         return LRESULT(-1);
     }
 
     let state_ptr =
         unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const std::cell::RefCell<T>;
-    if !state_ptr.is_null() {
-        if let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() } {
-            if let Some(res) = state.on_message(window, message, wparam, lparam) {
+    if !state_ptr.is_null()
+        && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
+    {
+        if let Some(res) = state.on_message(window, message, wparam, lparam) {
+            return res;
+        }
+
+        match message {
+            WM_COMMAND => {
+                let id = (wparam.0 & 0xFFFF) as i32;
+                return state.on_command(window, id);
+            }
+            WM_CLOSE => {
+                return state.on_close(window);
+            }
+            WM_DESTROY => {
+                let res = state.on_destroy(window);
+                let is_modal = state.is_modal();
+                drop(state);
+                if !is_modal {
+                    unsafe {
+                        let _ = Rc::from_raw(state_ptr as *mut std::cell::RefCell<T>);
+                    }
+                }
                 return res;
             }
-
-            match message {
-                WM_COMMAND => {
-                    let id = (wparam.0 & 0xFFFF) as i32;
-                    return state.on_command(window, id);
-                }
-                WM_CLOSE => {
-                    return state.on_close(window);
-                }
-                WM_DESTROY => {
-                    let res = state.on_destroy(window);
-                    let is_modal = state.is_modal();
-                    drop(state);
-                    if !is_modal {
-                        unsafe {
-                            let _ = Rc::from_raw(state_ptr as *mut std::cell::RefCell<T>);
-                        }
-                    }
-                    return res;
-                }
-                _ => {}
-            }
+            _ => {}
         }
     }
 

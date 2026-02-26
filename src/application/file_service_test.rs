@@ -61,6 +61,15 @@ fn test_request_create_file() {
         }
         _ => panic!("Should not happen"),
     }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::CREATE_FILE
+    );
+    assert!(completions[0].1.is_ok());
 }
 
 #[test]
@@ -83,6 +92,15 @@ fn test_request_delete_items() {
         CallLog::DeleteItems(p) => assert_eq!(p, &targets),
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::DELETE_ITEMS
+    );
+    assert!(completions[0].1.is_ok());
 }
 
 #[test]
@@ -106,6 +124,15 @@ fn test_request_copy_items() {
         }
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::COPY_ITEMS
+    );
+    assert!(completions[0].1.is_ok());
 }
 
 #[test]
@@ -129,6 +156,15 @@ fn test_request_move_items() {
         }
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::MOVE_ITEMS
+    );
+    assert!(completions[0].1.is_ok());
 }
 
 #[test]
@@ -152,6 +188,15 @@ fn test_request_rename() {
         }
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::RENAME
+    );
+    assert!(completions[0].1.is_ok());
 }
 
 #[test]
@@ -175,6 +220,15 @@ fn test_request_change_attributes() {
         }
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::CHANGE_ATTRIBUTES
+    );
+    assert!(completions[0].1.is_ok());
 }
 
 #[test]
@@ -198,6 +252,15 @@ fn test_request_duplicate_item() {
         }
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::DUPLICATE_ITEM
+    );
+    assert!(completions[0].1.is_ok());
 }
 
 #[test]
@@ -221,6 +284,15 @@ fn test_request_compress_items() {
         }
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::COMPRESS_ITEMS
+    );
+    assert!(completions[0].1.is_ok());
 }
 
 #[test]
@@ -244,6 +316,15 @@ fn test_request_extract_items() {
         }
         _ => panic!("Unexpected call: {:?}", calls[0]),
     }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::EXTRACT_ITEMS
+    );
+    assert!(completions[0].1.is_ok());
 }
 
 #[test]
@@ -410,4 +491,53 @@ fn test_locked_file_error() {
         completions[0].1.as_ref().unwrap_err(),
         "Unknown error: File is locked"
     );
+}
+
+#[test]
+fn test_error_notification_op_types_for_critical_ops() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_should_fail(true);
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
+
+    // Rename error
+    service.request_rename(PathBuf::from("C:\\old.txt"), "new.txt".to_string(), None);
+    thread::sleep(Duration::from_millis(100));
+
+    // Copy error
+    service.request_copy_items(
+        vec![PathBuf::from("C:\\src.txt")],
+        PathBuf::from("C:\\dst"),
+        None,
+    );
+    thread::sleep(Duration::from_millis(100));
+
+    // Move error
+    service.request_move_items(
+        vec![PathBuf::from("C:\\src.txt")],
+        PathBuf::from("C:\\dst"),
+        None,
+    );
+    thread::sleep(Duration::from_millis(100));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 3);
+
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::RENAME
+    );
+    assert!(completions[0].1.is_err());
+
+    assert_eq!(
+        completions[1].0,
+        crate::presentation::constants::file_op::COPY_ITEMS
+    );
+    assert!(completions[1].1.is_err());
+
+    assert_eq!(
+        completions[2].0,
+        crate::presentation::constants::file_op::MOVE_ITEMS
+    );
+    assert!(completions[2].1.is_err());
 }
