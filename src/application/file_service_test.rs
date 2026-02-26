@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
+use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
 use std::sync::Arc;
 use std::time::Duration;
 

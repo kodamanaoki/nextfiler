@@ -52,7 +52,7 @@ mod tests {
         assert_eq!(item.attributes, 16);
     }
 
-    use crate::test_mocks::MockFileSystem;
+    use crate::tests::mocks::MockFileSystem;
 
     #[test]
     fn test_filesystem_parent() {

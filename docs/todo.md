@@ -27,7 +27,7 @@
 - [x] **`MainWindowLayout::layout` のサブ関数化**: 巨大な `layout` 関数を `layout_address_bar` や `layout_panes` などの特定のコントロールごとのレイアウト関数に分割し、可読性を向上させる。(`main_window_layout.rs`)
 
 ### 優先度 中
-- [ ] **`test_mocks.rs` のファイル分割**: 1,000行を超える単一のモックファイルを、`file_system_mock.rs` や `archive_mock.rs` などのドメインごとのファイルに分割し管理しやすくする。(`test_mocks.rs`)
+- [x] **`test_mocks.rs` のファイル分割**: 1,000行を超える単一のモックファイルを、`file_system_mock.rs` や `archive_mock.rs` などのドメインごとのファイルに分割し管理しやすくする。(`test_mocks.rs`)
 - [ ] **Win32 ダイアログのボイラープレート共通化**: `FileOperationDialog` 等のダイアログで重複している WndProc やサブクラス化、コントロール作成の定型処理を `DialogBase` トレイト等で共通化する。(`dialogs/`)
 - [ ] **エラー通知フローの統一**: 各コントローラー（`FileOperationController`, `PaneController` 等）でのエラー表示方法を、共通の `ErrorNotificationService` 等を利用した仕組みに統一する。
 

@@ -4,7 +4,7 @@ use super::view::ViewHandler;
 use crate::domain::config::AppConfig;
 use crate::presentation::components::menu;
 use crate::presentation::windows::window_state::WindowState;
-use crate::test_mocks::{MockFactory, MockFileSystem};
+use crate::tests::mocks::{MockFactory, MockFileSystem};
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LRESULT};
 
@@ -22,7 +22,7 @@ impl TestSetup {
         let history_manager = Arc::new(crate::application::history_manager::HistoryManager::new());
         let factory = Box::new(MockFactory);
         let providers = vec![];
-        let notifier = Arc::new(crate::test_mocks::CapturingFileOperationNotifier::new());
+        let notifier = Arc::new(crate::tests::mocks::CapturingFileOperationNotifier::new());
 
         let state = WindowState::new(
             &config,

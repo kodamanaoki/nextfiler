@@ -241,7 +241,7 @@ impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_mocks::MockArchiveProvider;
+    use crate::tests::mocks::MockArchiveProvider;
 
     #[test]
     fn test_list_directory_includes_parent_entry() {

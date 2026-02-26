@@ -4,7 +4,7 @@ use nextfiler::domain::archive_provider::ArchiveFileSystemFactory;
 use nextfiler::domain::config::AppConfig;
 use nextfiler::presentation::constants::file_op;
 use nextfiler::presentation::windows::window_state::WindowState;
-use nextfiler::test_mocks::{
+use nextfiler::tests::mocks::{
     CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
 };
 use std::path::PathBuf;
@@ -101,7 +101,7 @@ fn test_handle_delete_paths_triggers_service() {
     assert!(
         calls
             .iter()
-            .any(|c| matches!(c, nextfiler::test_mocks::CallLog::DeleteItems(_)))
+            .any(|c| matches!(c, nextfiler::tests::mocks::CallLog::DeleteItems(_)))
     );
 }
 

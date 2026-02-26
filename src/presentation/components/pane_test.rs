@@ -2,9 +2,7 @@
 mod tests {
     use super::*;
     use crate::presentation::components::specs::ListViewOperation;
-    use crate::test_mocks::{
-        MockArchiveProvider, MockFactory, MockFileSystem, MockListView, MockTabControl,
-    };
+    use crate::tests::mocks::*;
     use std::sync::Arc;
 
     fn create_dummy_pane() -> Pane {

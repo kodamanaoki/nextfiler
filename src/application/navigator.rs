@@ -223,7 +223,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    use crate::test_mocks::{MockArchiveProvider, MockFactory, MockFileSystem};
+    use crate::tests::mocks::{MockArchiveProvider, MockFactory, MockFileSystem};
 
     #[test]
     fn test_navigator_new() {

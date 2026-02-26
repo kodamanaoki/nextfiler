@@ -158,9 +158,7 @@ mod tests {
     use super::*;
     use crate::domain::archive_provider::ArchiveProvider;
 
-    use crate::test_mocks::{
-        MockArchiveProvider, MockFactory, MockFileSystem, MockListView, MockTabControl,
-    };
+    use crate::tests::mocks::*;
     use std::path::PathBuf;
     use std::sync::Arc;
 
