@@ -57,10 +57,11 @@ impl WindowState {
             )
             .unwrap_or_else(|e| {
                 log::error!("FileOperationDialog::show failed: {}", e);
-                self.dialog_service.show_error_message(
+                crate::presentation::error_notification::ErrorPresenter::show_error(
+                    self.dialog_service.as_ref(),
                     Some(window),
                     &title,
-                    &crate::fl!("error-dialog-show-failed", message = e.to_string()),
+                    &crate::domain::error::AppError::Unknown(e.to_string()),
                 );
                 None
             })

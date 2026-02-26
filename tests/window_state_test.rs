@@ -62,10 +62,12 @@ fn test_handle_file_op_complete_error() {
     let (mut state, _, dialog_service) = setup_window_state();
     state.processing_tasks_count = 1;
 
-    // Simulate completion with error
-    let error_msg = std::ffi::CString::new("Something went wrong").unwrap();
-    let error_ptr = error_msg.as_ptr() as isize;
-    std::mem::forget(error_msg); // テスト中のみ許容されるリーク
+    // Simulate completion with error (AppError::Io)
+    let error = nextfiler::domain::error::AppError::Io(std::io::Error::new(
+        std::io::ErrorKind::Other,
+        "Something went wrong",
+    ));
+    let error_ptr = Box::into_raw(Box::new(error)) as isize;
 
     state.handle_file_op_complete(HWND(std::ptr::null_mut()), file_op::DELETE_ITEMS, error_ptr);
 
@@ -76,7 +78,9 @@ fn test_handle_file_op_complete_error() {
     assert_eq!(calls.len(), 1);
     let op_name = nextfiler::fl!("toolbar-delete");
     let expected_title = nextfiler::fl!("error-title-with-op", opname = op_name);
-    assert!(calls[0].0.contains(&expected_title)); // Operation name for DELETE_ITEMS
+    assert!(calls[0].0.contains(&expected_title));
+
+    // ErrorPresenter constructed message: error-io has message={$message}
     let expected_msg = nextfiler::fl!("error-io", message = "Something went wrong");
     assert_eq!(calls[0].1, expected_msg);
 }

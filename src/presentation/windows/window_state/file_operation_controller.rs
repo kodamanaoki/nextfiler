@@ -56,20 +56,16 @@ impl FileOperationController {
     }
 
     fn handle_error(state: &mut WindowState, window: HWND, op_type: usize, error_ptr: isize) {
-        let error_msg = unsafe {
-            std::ffi::CStr::from_ptr(error_ptr as *const i8)
-                .to_string_lossy()
-                .into_owned()
-        };
-
+        let error = unsafe { Box::from_raw(error_ptr as *mut crate::domain::error::AppError) };
         let op_name = FileOperationLogic::get_operation_name(op_type);
-
         let title = crate::fl!("error-title-with-op", opname = op_name);
-        let msg = crate::fl!("error-io", message = error_msg);
 
-        state
-            .dialog_service
-            .show_error_message(Some(window), &title, &msg);
+        crate::presentation::error_notification::ErrorPresenter::show_error(
+            state.dialog_service.as_ref(),
+            Some(window),
+            &title,
+            &error,
+        );
     }
 
     fn close_progress_dialog(state: &mut WindowState) {

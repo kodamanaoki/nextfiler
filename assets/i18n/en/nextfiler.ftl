@@ -73,6 +73,8 @@ error-operation-cancelled = Operation cancelled
 error-archive-error = Archive error: {$message}
 error-config-error = Configuration error: {$message}
 error-unknown = Unknown error: {$message}
+error-invalid-file-name = Invalid file name: {$name}
+error-title-default = Error
 
 # Dialogs
 confirmation-title = Confirmation

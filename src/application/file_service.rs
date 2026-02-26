@@ -88,7 +88,7 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
     }
 
     fn notify_complete(&self, op_type: usize, result: Result<(), AppError>) {
-        let lparam_val = match &result {
+        let lparam_val = match result {
             Ok(()) => 0isize,
             Err(e) => {
                 if matches!(e, AppError::OperationCancelled) {
@@ -96,8 +96,8 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
                     0isize
                 } else {
                     log::error!("File operation failed (op_type={}): {:?}", op_type, e);
-                    let error_msg = Box::new(format!("{}", e));
-                    Box::into_raw(error_msg) as isize
+                    let error_box = Box::new(e);
+                    Box::into_raw(error_box) as isize
                 }
             }
         };

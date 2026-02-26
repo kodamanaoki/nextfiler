@@ -23,7 +23,7 @@
 ### 優先度 高
 
 ### 優先度 中
-- [ ] **エラー通知フローの統一**: 各コントローラー（`FileOperationController`, `PaneController` 等）でのエラー表示方法を、共通の `ErrorNotificationService` 等を利用した仕組みに統一する。
+- [x] (2026-02-27) **エラー通知フローの統一 (AppError, DialogService)**: 各コントローラー（`FileOperationController`, `PaneController` 等）でのエラー表示方法を、共通の `ErrorNotificationService` 等を利用した仕組みに統一する。
 
 ### 優先度 低
 - [ ] **`ZipArchiveProvider` からのユーティリティ抽出**: ZIP 特有の日時変換ロジックなどを `infrastructure/zip_utils.rs` 等に抽出し、テスタビリティを高める。(`zip_provider.rs`)

@@ -73,6 +73,8 @@ error-operation-cancelled = 操作がキャンセルされました
 error-archive-error = アーカイブエラーが発生しました: {$message}
 error-config-error = 設定エラーが発生しました: {$message}
 error-unknown = 不明なエラーが発生しました: {$message}
+error-invalid-file-name = 無効なファイル名です: {$name}
+error-title-default = エラー
 
 # Dialogs
 confirmation-title = 確認
