@@ -33,6 +33,35 @@ fn test_request_create_dir() {
 }
 
 #[test]
+fn test_request_create_dir_nested() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
+
+    let target_path = PathBuf::from("C:\\test\\a\\b\\c");
+    service.request_create_dir(target_path.clone(), None);
+
+    // Wait for worker thread
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        CallLog::CreateDir(p) => assert_eq!(p, &target_path),
+        _ => panic!("Unexpected call: {:?}", calls[0]),
+    }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::CREATE_DIR
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
 fn test_request_create_file() {
     let fs = Arc::new(MockFileSystem::new(vec![]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
