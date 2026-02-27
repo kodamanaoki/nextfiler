@@ -153,6 +153,18 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
         }
     }
 
+    fn set_item_height(&self, index: i32, height: i32) {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::CB_SETITEMHEIGHT;
+            SendMessageW(
+                self.handle,
+                CB_SETITEMHEIGHT,
+                Some(WPARAM(index as usize)),
+                Some(LPARAM(height as isize)),
+            );
+        }
+    }
+
     fn delete_word_backwards(&self) {
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::WM_USER;

@@ -3,8 +3,8 @@ use crate::presentation::components::specs::DriveBarOperation;
 use crate::presentation::image_loader::ImageLoader;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_SETIMAGE, BS_ICON, BS_PUSHBUTTON, CreateWindowExW, HICON, HMENU, IMAGE_ICON, SWP_NOZORDER,
-    SendMessageW, SetWindowPos, WINDOW_STYLE, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    BM_SETIMAGE, BS_ICON, BS_PUSHBUTTON, CreateWindowExW, HICON, HMENU, IMAGE_ICON, SendMessageW,
+    WINDOW_STYLE, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -19,12 +19,12 @@ pub struct Toolbar {
     buttons: Vec<(HWND, i32)>,
     icons: Vec<HICON>,
     drive_bar: Option<DriveBar>,
+    dpi: u32,
 }
 
 impl Toolbar {
     pub fn new(parent: HWND, drive_bar_id: i32) -> Result<Self, windows::core::Error> {
         let mut buttons = Vec::new();
-        let mut icons = Vec::new();
 
         let items = [
             (101, ID_BTN_COPY),
@@ -35,9 +35,8 @@ impl Toolbar {
             (106, ID_BTN_UP),
         ];
 
-        for (res_id, id) in items {
+        for (_res_id, id) in items {
             unsafe {
-                // Constants are primitives in this version
                 if let Ok(handle) = CreateWindowExW(
                     Default::default(),
                     w!("BUTTON"),
@@ -54,15 +53,7 @@ impl Toolbar {
                     Some(HMENU(id as isize as *mut _)),
                     None,
                     None,
-                ) && let Ok(h_icon) = ImageLoader::load_svg_as_hicon(res_id as u16, 24, 24)
-                {
-                    SendMessageW(
-                        handle,
-                        BM_SETIMAGE,
-                        Some(WPARAM(IMAGE_ICON.0 as usize)),
-                        Some(LPARAM(h_icon.0 as isize)),
-                    );
-                    icons.push(h_icon);
+                ) {
                     buttons.push((handle, id));
                 }
             }
@@ -70,11 +61,57 @@ impl Toolbar {
 
         let drive_bar = DriveBar::new(parent, drive_bar_id).ok();
 
-        Ok(Self {
+        let mut slf = Self {
             buttons,
-            icons,
+            icons: Vec::new(),
             drive_bar,
-        })
+            dpi: 96,
+        };
+
+        // Initial icon load
+        let _ = slf.update_icons(96);
+
+        Ok(slf)
+    }
+
+    pub fn update_icons(&mut self, dpi: u32) -> Result<(), windows::core::Error> {
+        self.dpi = dpi;
+        // Destroy old icons
+        for h_icon in self.icons.drain(..) {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
+            }
+        }
+
+        let icon_size = (24.0 * dpi as f32 / 96.0) as u32;
+
+        let items = [
+            (101, ID_BTN_COPY),
+            (102, ID_BTN_MOVE),
+            (103, ID_BTN_DELETE),
+            (104, ID_BTN_RENAME),
+            (105, ID_BTN_MKDIR),
+            (106, ID_BTN_UP),
+        ];
+
+        for (res_id, id) in items {
+            if let Ok(h_icon) = ImageLoader::load_svg_as_hicon(res_id as u16, icon_size, icon_size)
+            {
+                if let Some((handle, _)) = self.buttons.iter().find(|(_, btn_id)| *btn_id == id) {
+                    unsafe {
+                        SendMessageW(
+                            *handle,
+                            BM_SETIMAGE,
+                            Some(WPARAM(IMAGE_ICON.0 as usize)),
+                            Some(LPARAM(h_icon.0 as isize)),
+                        );
+                    }
+                }
+                self.icons.push(h_icon);
+            }
+        }
+
+        Ok(())
     }
 
     pub fn get_drive_bar(&self) -> Option<&DriveBar> {
@@ -87,29 +124,42 @@ impl Toolbar {
             return;
         }
 
-        let gap = 4;
-        let btn_size = height.min(32);
+        let gap = (4.0 * self.dpi as f32 / 96.0) as i32;
+        // ボタンのサイズは、ツールバー領域（height）に収まる最大サイズとする
+        let actual_btn_size = height;
 
-        let drive_bar_width = 200;
+        // 【修正】個別の中央計算を廃止し、引数の y をそのまま使用（上端揃え）
+        let content_y = y;
+
+        let drive_bar_width = (200.0 * self.dpi as f32 / 96.0) as i32;
         if let Some(db) = &self.drive_bar {
-            db.resize(x, y, drive_bar_width, height * 10);
+            // ドロップダウンの高さもボタン（ツールバー全高）に合わせる
+            let db_item_height = actual_btn_size;
+            db.set_item_height(-1, db_item_height);
+
+            // 【微調整】ドロップダウンをボタン群に対して視覚的に中央揃え（擬似的）に見せるため、4px 下にオフセット
+            let db_offset_y = content_y + (4.0 * self.dpi as f32 / 96.0) as i32;
+
+            // DriveBar uses CBS_DROPDOWNLIST, so height includes dropdown.
+            let dropdown_height = (200.0 * self.dpi as f32 / 96.0) as i32;
+            db.resize(x, db_offset_y, drive_bar_width, dropdown_height);
         }
 
         let mut current_x = x + drive_bar_width + gap;
 
         for (handle, _id) in &self.buttons {
             unsafe {
-                let _ = SetWindowPos(
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
                     *handle,
                     None,
                     current_x,
-                    y,
-                    btn_size,
-                    btn_size,
-                    SWP_NOZORDER,
+                    content_y,
+                    actual_btn_size,
+                    actual_btn_size,
+                    windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
                 );
             }
-            current_x += btn_size + gap;
+            current_x += actual_btn_size + gap;
         }
     }
 
@@ -137,6 +187,10 @@ impl super::specs::ToolbarOperation for Toolbar {
 
     fn set_font(&self, font: windows::Win32::Graphics::Gdi::HFONT) {
         self.set_font(font);
+    }
+
+    fn update_icons(&mut self, dpi: u32) {
+        let _ = self.update_icons(dpi);
     }
 }
 

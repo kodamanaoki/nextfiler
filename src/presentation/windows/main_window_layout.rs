@@ -26,27 +26,37 @@ impl MainWindowLayout {
     }
 
     unsafe fn layout_header(hdwp: &mut HDWP, state: &mut WindowState, width: i32) -> i32 {
-        let top_margin = layout::TOP_MARGIN;
-        let side_margin = layout::SIDE_MARGIN;
-        let ab_box_height = layout::ADDRESS_BAR_HEIGHT;
-        let bridge_margin = layout::BRIDGE_MARGIN;
-        let tb_box_height = layout::TOOLBAR_HEIGHT;
-        let bottom_margin = layout::BOTTOM_MARGIN;
+        let theme = &state.theme_state.theme;
+        let top_margin = theme.scale(layout::TOP_MARGIN);
+        let side_margin = theme.scale(layout::SIDE_MARGIN);
 
-        let total_header_height =
-            top_margin + ab_box_height + bridge_margin + tb_box_height + bottom_margin;
+        // 基準となる各パーツの「実効的な高さ」を定義
+        let ab_height = theme.scale(layout::ADDRESS_BAR_HEIGHT - 6); // 枠を少し詰め、中身に寄せる
+        let tb_height = theme.scale(layout::TOOLBAR_HEIGHT - 4); // 同上の調整
+
+        let bridge_gap = theme.scale(2); // 4px -> 2px に削減
+        let bottom_gap = theme.scale(2); // layout::BOTTOM_MARGIN -> 固定 2px に削減
+
+        // 各コンポーネントのY座標を順番に確定（累積誤差を防ぐ）
+        let ab_y = top_margin;
+        let tb_y = ab_y + ab_height + bridge_gap;
+
+        let total_header_height = tb_y + tb_height + bottom_gap;
 
         // 1. Address Bar
         if let Some(ab) = &state.ui_components.address_bar {
+            let dropdown_height = theme.scale(200);
+            ab.set_item_height(-1, ab_height);
+
             *hdwp = unsafe {
                 DeferWindowPos(
                     *hdwp,
                     ab.get_handle(),
                     None,
                     side_margin,
-                    top_margin,
+                    ab_y,
                     width - side_margin * 2,
-                    ab_box_height * 10,
+                    dropdown_height,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
                 .unwrap_or(*hdwp)
@@ -55,8 +65,7 @@ impl MainWindowLayout {
 
         // 2. Toolbar
         if let Some(tb) = &mut state.ui_components.toolbar {
-            let tb_y = top_margin + ab_box_height + bridge_margin;
-            tb.resize(side_margin, tb_y, width - side_margin * 2, tb_box_height);
+            tb.resize(side_margin, tb_y, width - side_margin * 2, tb_height);
         }
 
         total_header_height
@@ -68,7 +77,8 @@ impl MainWindowLayout {
         width: i32,
         height: i32,
     ) -> i32 {
-        let sb_height = layout::STATUS_BAR_HEIGHT;
+        let theme = &state.theme_state.theme;
+        let sb_height = theme.scale(layout::STATUS_BAR_HEIGHT);
         if let Some(sb) = &state.ui_components.status_bar {
             *hdwp = unsafe {
                 DeferWindowPos(
@@ -95,7 +105,7 @@ impl MainWindowLayout {
         header_height: i32,
         sb_height: i32,
     ) {
-        let gap = layout::SIDE_MARGIN;
+        let gap = state.theme_state.theme.scale(layout::SIDE_MARGIN);
         let list_y = header_height;
         let list_height = if height > header_height + sb_height {
             height - header_height - sb_height
@@ -161,9 +171,10 @@ impl MainWindowLayout {
         list_y: i32,
         list_height: i32,
     ) {
+        let theme = &state.theme_state.theme;
         let pane_count = state.pane_manager.panes.len();
-        let tab_height = layout::TAB_CONTROL_HEIGHT;
-        let gap = layout::SIDE_MARGIN;
+        let tab_height = theme.scale(layout::TAB_CONTROL_HEIGHT);
+        let gap = theme.scale(layout::SIDE_MARGIN);
 
         if pane_count == 1 {
             let pane = &mut state.pane_manager.panes[0];
@@ -291,7 +302,8 @@ impl MainWindowLayout {
             let _ = GetClientRect(window, &mut rect);
         }
         let width = rect.right - rect.left;
-        let gap = layout::SIDE_MARGIN;
+        let theme = &state.theme_state.theme;
+        let gap = theme.scale(layout::SIDE_MARGIN);
 
         let tree_width = if state.layout_state.show_tree_view {
             (width as f32 * state.layout_state.tree_splitter_pos) as i32
@@ -307,7 +319,7 @@ impl MainWindowLayout {
 
         // Check Tree Splitter
         if state.layout_state.show_tree_view
-            && (x - tree_width).abs() < layout::SPLITTER_HIT_TEST_TOLERANCE
+            && (x - tree_width).abs() < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE)
         {
             log::info!("[MainWindowLayout] Clicking Tree Splitter");
             state.layout_state.is_dragging_tree_splitter = true;
@@ -322,7 +334,7 @@ impl MainWindowLayout {
             let split_x_rel = (state.layout_state.pane_splitter_pos * content_width as f32) as i32;
             let split_x_abs = content_x + split_x_rel;
 
-            if (x - split_x_abs).abs() < layout::SPLITTER_HIT_TEST_TOLERANCE {
+            if (x - split_x_abs).abs() < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE) {
                 log::info!("[MainWindowLayout] Clicking Pane Splitter");
                 state.layout_state.is_dragging_pane_splitter = true;
                 unsafe {
@@ -367,7 +379,8 @@ impl MainWindowLayout {
             let _ = GetClientRect(window, &mut rect);
         }
         let width = rect.right - rect.left;
-        let gap = layout::SIDE_MARGIN;
+        let theme = &state.theme_state.theme;
+        let gap = theme.scale(layout::SIDE_MARGIN);
 
         let tree_width = if state.layout_state.show_tree_view {
             (width as f32 * state.layout_state.tree_splitter_pos) as i32
@@ -390,9 +403,9 @@ impl MainWindowLayout {
 
         // Cursor change logic
         let near_tree_split = state.layout_state.show_tree_view
-            && (x - tree_width).abs() < layout::SPLITTER_HIT_TEST_TOLERANCE;
-        let near_pane_split =
-            count == 2 && (x - split_x_abs).abs() < layout::SPLITTER_HIT_TEST_TOLERANCE;
+            && (x - tree_width).abs() < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE);
+        let near_pane_split = count == 2
+            && (x - split_x_abs).abs() < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE);
 
         if state.layout_state.is_dragging_pane_splitter
             || state.layout_state.is_dragging_tree_splitter

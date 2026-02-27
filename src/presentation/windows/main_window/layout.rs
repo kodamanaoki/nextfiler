@@ -1,11 +1,14 @@
 use crate::presentation::constants::layout;
 use crate::presentation::windows::main_window_layout::MainWindowLayout;
 use crate::presentation::windows::window_state::WindowState;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_WINDOW, EndPaint, FillRect, HBRUSH, PAINTSTRUCT,
+    BeginPaint, COLOR_WINDOW, DeleteObject, EndPaint, FillRect, HBRUSH, PAINTSTRUCT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MINMAXINFO, WM_GETMINMAXINFO, WM_PAINT, WM_SIZE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_DPICHANGED,
+    WM_GETMINMAXINFO, WM_PAINT, WM_SIZE,
+};
 
 /// # Safety
 ///
@@ -13,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{MINMAXINFO, WM_GETMINMAXINFO, WM_P
 pub unsafe fn handle(
     hwnd: HWND,
     msg: u32,
-    _wparam: WPARAM,
+    wparam: WPARAM,
     lparam: LPARAM,
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
@@ -37,12 +40,86 @@ pub unsafe fn handle(
             let _ = unsafe { EndPaint(hwnd, &ps) };
             Some(LRESULT(0))
         }
+        WM_DPICHANGED => {
+            if state_ptr.is_null() {
+                return None;
+            }
+            let dpi = (wparam.0 & 0xFFFF) as u32;
+            let rect_ptr = lparam.0 as *const RECT;
+            let state = unsafe { &mut *state_ptr };
+
+            // 1. Update state
+            state.theme_state.update_dpi(dpi);
+
+            // 2. Re-create fonts
+            if let Some(h_font) = state.theme_state.h_font {
+                unsafe {
+                    let _ = DeleteObject(h_font.into());
+                }
+            }
+            if let Some(ui_font) = state.theme_state.ui_font {
+                unsafe {
+                    let _ = DeleteObject(ui_font.into());
+                }
+            }
+            state.theme_state.h_font =
+                Some(state.theme_state.theme.create_font().unwrap_or_default());
+            state.theme_state.ui_font = Some(
+                state
+                    .theme_state
+                    .theme
+                    .create_system_menu_font()
+                    .unwrap_or_default(),
+            );
+
+            // 3. Update window position/size (suggested by Windows)
+            if !rect_ptr.is_null() {
+                let rect = unsafe { *rect_ptr };
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+
+            // 4. Update child window fonts
+            state.update_fonts();
+
+            // 5. Update Toolbar icons
+            if let Some(tb) = &mut state.ui_components.toolbar {
+                let _ = tb.update_icons(dpi);
+            }
+
+            // 6. Re-layout
+            let mut client_rect = RECT::default();
+            unsafe {
+                let _ = GetClientRect(hwnd, &mut client_rect);
+                MainWindowLayout::layout(
+                    hwnd,
+                    state,
+                    client_rect.right - client_rect.left,
+                    client_rect.bottom - client_rect.top,
+                );
+            }
+
+            log::info!("[Layout] DPI Changed to {}", dpi);
+            Some(LRESULT(0))
+        }
         WM_GETMINMAXINFO => {
             let minmax = lparam.0 as *mut MINMAXINFO;
-            if !minmax.is_null() {
+            if !minmax.is_null() && !state_ptr.is_null() {
                 unsafe {
-                    (*minmax).ptMinTrackSize.x = layout::MIN_WINDOW_WIDTH;
-                    (*minmax).ptMinTrackSize.y = layout::MIN_WINDOW_HEIGHT;
+                    let state = &*state_ptr;
+                    (*minmax).ptMinTrackSize.x =
+                        state.theme_state.theme.scale(layout::MIN_WINDOW_WIDTH);
+                    (*minmax).ptMinTrackSize.y =
+                        state.theme_state.theme.scale(layout::MIN_WINDOW_HEIGHT);
                 }
             }
             Some(LRESULT(0))

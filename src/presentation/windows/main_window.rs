@@ -96,6 +96,45 @@ impl MainWindow {
                 Some(Box::into_raw(state) as *mut _),
             )?;
 
+            // Detect DPI and initialize fonts *immediately* after window creation
+            // Note: WM_CREATE has already been handled by this point,
+            // but we need to ensure the detected DPI is applied before the first visible layout.
+            let state_ptr = GetWindowLongPtrW(handle, GWLP_USERDATA) as *mut WindowState;
+            if !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(handle);
+                if dpi > 0 {
+                    state.theme_state.update_dpi(dpi);
+                    state.theme_state.h_font =
+                        Some(state.theme_state.theme.create_font().unwrap_or_default());
+                    state.theme_state.ui_font = Some(
+                        state
+                            .theme_state
+                            .theme
+                            .create_system_menu_font()
+                            .unwrap_or_default(),
+                    );
+                    // Update Toolbar icons for detected DPI
+                    if let Some(tb) = &mut state.ui_components.toolbar {
+                        let _ = tb.update_icons(dpi);
+                    }
+                }
+                state.update_fonts();
+
+                // Re-trigger layout with the correct DPI applied
+                let mut client_rect = windows::Win32::Foundation::RECT::default();
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(
+                    handle,
+                    &mut client_rect,
+                );
+                crate::presentation::windows::main_window_layout::MainWindowLayout::layout(
+                    handle,
+                    state,
+                    client_rect.right - client_rect.left,
+                    client_rect.bottom - client_rect.top,
+                );
+            }
+
             notifier.set_hwnd(handle);
 
             if config.window.is_maximized {

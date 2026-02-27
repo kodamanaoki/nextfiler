@@ -92,6 +92,7 @@ pub trait AddressBarOperation {
     fn add_history(&self, path: &str);
     fn select_all(&self);
     fn apply_font(&self, font: HFONT);
+    fn set_item_height(&self, index: i32, height: i32);
     fn delete_word_backwards(&self);
 }
 
@@ -135,4 +136,5 @@ pub trait ToolbarOperation {
     fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation>;
     fn resize(&mut self, x: i32, y: i32, width: i32, height: i32);
     fn set_font(&self, font: HFONT);
+    fn update_icons(&mut self, dpi: u32);
 }

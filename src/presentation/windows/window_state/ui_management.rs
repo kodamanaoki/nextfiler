@@ -48,4 +48,35 @@ impl WindowState {
         let index = lv.get_focused_item_index()?;
         pane.active_tab().current_items.get(index as usize)
     }
+
+    pub fn update_fonts(&self) {
+        use crate::presentation::components::specs::*;
+
+        if let Some(h_font) = self.theme_state.h_font {
+            if let Some(tv) = &self.tree_view_state.view {
+                tv.apply_theme(&self.theme_state.theme, h_font);
+            }
+            for pane in &self.pane_manager.panes {
+                if let Some(tc) = &pane.tab_control {
+                    tc.apply_font(h_font);
+                }
+                for tab in &pane.tabs {
+                    if let Some(lv) = &tab.list_view {
+                        lv.apply_theme(&self.theme_state.theme, h_font);
+                    }
+                }
+            }
+        }
+        if let Some(ui_font) = self.theme_state.ui_font {
+            if let Some(ab) = &self.ui_components.address_bar {
+                ab.apply_font(ui_font);
+            }
+            if let Some(sb) = &self.ui_components.status_bar {
+                sb.apply_font(ui_font);
+            }
+            if let Some(tb) = &self.ui_components.toolbar {
+                tb.set_font(ui_font);
+            }
+        }
+    }
 }

@@ -3,9 +3,9 @@ pub const APP_NAME: &str = "NextFiler";
 pub mod layout {
     pub const TOP_MARGIN: i32 = 2;
     pub const SIDE_MARGIN: i32 = 2;
-    pub const ADDRESS_BAR_HEIGHT: i32 = 30;
+    pub const ADDRESS_BAR_HEIGHT: i32 = 32;
     pub const BRIDGE_MARGIN: i32 = 6;
-    pub const TOOLBAR_HEIGHT: i32 = 32;
+    pub const TOOLBAR_HEIGHT: i32 = 38;
     pub const BOTTOM_MARGIN: i32 = 6;
     pub const STATUS_BAR_HEIGHT: i32 = 30;
     pub const TAB_CONTROL_HEIGHT: i32 = 30;

@@ -387,6 +387,7 @@ impl AddressBarOperation for MockAddressBar {
         self.calls.lock().unwrap().push("select_all".to_string());
     }
     fn apply_font(&self, _: HFONT) {}
+    fn set_item_height(&self, _: i32, _: i32) {}
     fn delete_word_backwards(&self) {
         self.calls
             .lock()
@@ -578,6 +579,12 @@ impl ToolbarOperation for MockToolbar {
     }
     fn set_font(&self, _: HFONT) {
         self.calls.lock().unwrap().push("set_font".to_string());
+    }
+    fn update_icons(&mut self, dpi: u32) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("update_icons({})", dpi));
     }
 }
 

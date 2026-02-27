@@ -1,7 +1,5 @@
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Gdi::{
-    CreateFontIndirectW, GetDC, GetDeviceCaps, LOGPIXELSY, ReleaseDC,
-};
+use windows::Win32::Graphics::Gdi::CreateFontIndirectW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
@@ -31,6 +29,7 @@ pub struct Theme {
     pub mode: ThemeMode,
     pub font_family: Option<String>,
     pub font_size: Option<i32>,
+    pub dpi: u32,
 }
 
 impl Theme {
@@ -40,14 +39,21 @@ impl Theme {
                 mode: ThemeMode::from(c.mode.as_str()),
                 font_family: c.font_family.clone(),
                 font_size: c.font_size,
+                dpi: 96, // Default DPI
             }
         } else {
             Self {
                 mode: ThemeMode::System,
                 font_family: None,
                 font_size: None,
+                dpi: 96,
             }
         }
+    }
+
+    /// スケーリングされた値を計算する
+    pub fn scale(&self, value: i32) -> i32 {
+        (value * self.dpi as i32) / 96
     }
 
     /// 設定に基づいたフォントを作成する
@@ -60,22 +66,17 @@ impl Theme {
         let wide_family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
 
         // 9pt (default) -> height = -pt * dpi / 72.
-        // 簡易的に -12 (approx 9pt at 96dpi) か、指定サイズを使用。
         let size = self.font_size.unwrap_or(9);
 
-        // DPIを取得して計算
-        let dpi = unsafe {
-            let dc = GetDC(None);
-            let dpi = GetDeviceCaps(Some(dc), LOGPIXELSY);
-            ReleaseDC(None, dc);
-            dpi
-        };
+        let height = -((size * self.dpi as i32) / 72);
 
-        let height = -((size * dpi) / 72);
+        // Limit font height to avoid UI overflow (around 11pt equivalent at 96dpi)
+        let max_height = -((11 * self.dpi as i32) / 72);
+        let final_height = height.min(0).max(max_height); // height is negative
 
         unsafe {
             Ok(CreateFontW(
-                height,
+                final_height,
                 0,
                 0,
                 0,
@@ -111,9 +112,19 @@ impl Theme {
             )?;
 
             // lfMenuFont を使用
-            let logfont = &ncm.lfMenuFont;
+            let mut logfont = ncm.lfMenuFont;
 
-            Ok(CreateFontIndirectW(logfont))
+            // SystemParametersInfo returns metrics for 96 DPI usually.
+            // We need to rescale the height manually based on the theme's current DPI.
+            logfont.lfHeight = (logfont.lfHeight * self.dpi as i32) / 96;
+
+            // Cap the height to avoid overflow in small bars (around 11pt equivalent)
+            let max_scaled_height = -((11 * self.dpi as i32) / 72);
+            if logfont.lfHeight < max_scaled_height {
+                logfont.lfHeight = max_scaled_height;
+            }
+
+            Ok(CreateFontIndirectW(&logfont))
         }
     }
 

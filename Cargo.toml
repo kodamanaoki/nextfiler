@@ -20,6 +20,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Imaging",
     "Win32_System_SystemServices",
+    "Win32_UI_HiDpi",
 ] }
 windows-core = "0.62.2"
 resvg = "0.47.0"

@@ -17,4 +17,8 @@ impl ThemeState {
             ui_font: None,
         }
     }
+
+    pub fn update_dpi(&mut self, dpi: u32) {
+        self.theme.dpi = dpi;
+    }
 }
