@@ -291,6 +291,26 @@ mod tests {
     }
 
     #[test]
+    fn test_get_item_directory_distinction() {
+        let provider = Arc::new(MockArchiveProvider);
+        let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
+
+        // Directory (with trailing slash)
+        let item_dir = fs
+            .get_item(Path::new("folder/"))
+            .expect("Failed to get item");
+        assert_eq!(item_dir.file_type, FileType::Directory);
+        assert_eq!(item_dir.name, "folder");
+
+        // File (without trailing slash)
+        let item_file = fs
+            .get_item(Path::new("folder/file.txt"))
+            .expect("Failed to get item");
+        assert_eq!(item_file.file_type, FileType::File);
+        assert_eq!(item_file.name, "file.txt");
+    }
+
+    #[test]
     fn test_factory_creates_archive_filesystem() {
         let factory = ArchiveFileSystemFactoryImpl;
         let provider = Arc::new(MockArchiveProvider);

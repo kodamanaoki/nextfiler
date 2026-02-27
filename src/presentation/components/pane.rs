@@ -145,6 +145,15 @@ impl Pane {
         true
     }
 
+    pub fn switch_tab(&mut self, index: usize) {
+        if index < self.tabs.len() {
+            self.active_tab_index = index;
+            if let Some(tc) = &self.tab_control {
+                tc.set_current_sel(self.active_tab_index);
+            }
+        }
+    }
+
     pub fn get_tab_paths(&self) -> Vec<String> {
         self.tabs
             .iter()
@@ -295,5 +304,19 @@ mod tests {
         assert_eq!(paths.len(), 2);
         assert_eq!(paths[0], "C:\\");
         assert_eq!(paths[1], "D:\\");
+    }
+    #[test]
+    fn test_switch_tab_updates_active_path() {
+        let mut pane = create_dummy_pane(); // Initial tab is C:\
+        pane.add_tab(PathBuf::from("D:\\"));
+
+        // Initial active tab is 0 (C:\)
+        assert_eq!(pane.active_tab_index, 0);
+        assert_eq!(pane.get_current_path().display_path(), "C:\\");
+
+        // Switch to tab 1 (D:\)
+        pane.switch_tab(1);
+        assert_eq!(pane.active_tab_index, 1);
+        assert_eq!(pane.get_current_path().display_path(), "D:\\");
     }
 }

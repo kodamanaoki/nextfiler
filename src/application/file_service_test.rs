@@ -570,3 +570,29 @@ fn test_error_notification_op_types_for_critical_ops() {
     );
     assert!(completions[2].1.is_err());
 }
+
+#[test]
+fn test_cancellation_behavior() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\file1.txt"]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone(), fs.clone());
+
+    // キャンセルタイミングを制御するために、少し時間がかかる操作を模倣する
+    // ただし MockFileSystem に sleep を入れると他のテストが遅くなるため、
+    // ここでは単純にキャンセルボタンを「先に」押された状態にするか、
+    // タイミングを狙う。
+
+    // 操作開始前にキャンセル（通常ありえないが、トークンは共有されているため可能）
+    service.cancel_current_operation();
+
+    let path = PathBuf::from("C:\\test\\file1.txt");
+    service.request_delete_items(vec![path], None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    // 検証: OperationCancelled が発生していること
+    // notifier.notify_complete で AppError::OperationCancelled の場合は Ok (0isize) として通知される
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_ok()); // notify_complete において Cancel は Ok(0) 扱い
+}

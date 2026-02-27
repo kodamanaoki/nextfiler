@@ -650,4 +650,21 @@ mod tests {
             VirtualPath::Shell(_)
         ));
     }
+
+    #[test]
+    fn test_normalize_reserved_names() {
+        // Windows 予約デバイス名がパニックせずに正規化されることを確認
+        let reserved = vec!["CON", "PRN", "AUX", "NUL", "COM1", "LPT1"];
+        for name in reserved {
+            let p = VirtualPath::Physical(PathBuf::from(name));
+            let normalized = p.normalize();
+            // 予約名はそのまま維持されるべき
+            assert_eq!(normalized.display_path(), name);
+        }
+
+        // 親ディレクトリ解決との組み合わせ
+        let p = VirtualPath::Physical(PathBuf::from("C:\\foo\\..\\CON"));
+        let normalized = p.normalize();
+        assert_eq!(normalized.display_path(), "C:\\CON");
+    }
 }

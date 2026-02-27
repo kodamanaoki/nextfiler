@@ -163,6 +163,10 @@ impl FileSystem for MockFileSystem {
         _progress: Option<&(dyn Fn(crate::domain::ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
+        if _cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(AppError::OperationCancelled);
+        }
+
         self.calls
             .lock()
             .unwrap()
@@ -189,6 +193,10 @@ impl FileSystem for MockFileSystem {
         _progress: Option<&(dyn Fn(crate::domain::ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
+        if _cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(AppError::OperationCancelled);
+        }
+
         self.calls
             .lock()
             .unwrap()
@@ -220,6 +228,10 @@ impl FileSystem for MockFileSystem {
         _progress: Option<&(dyn Fn(crate::domain::ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
+        if _cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(AppError::OperationCancelled);
+        }
+
         self.calls
             .lock()
             .unwrap()
