@@ -599,4 +599,55 @@ mod tests {
         assert_eq!(shell_path.to_path_buf(), PathBuf::from("::{20D04FE0}"));
         assert_eq!(shell_path.normalize(), shell_path);
     }
+
+    #[test]
+    fn test_from_string() {
+        // Physical cases
+        assert!(matches!(
+            VirtualPath::from_string(""),
+            VirtualPath::Physical(_)
+        ));
+        assert!(matches!(
+            VirtualPath::from_string("   "),
+            VirtualPath::Physical(_)
+        ));
+        assert!(matches!(
+            VirtualPath::from_string("file.txt"),
+            VirtualPath::Physical(_)
+        ));
+        assert!(matches!(
+            VirtualPath::from_string("shellextension"),
+            VirtualPath::Physical(_)
+        ));
+        assert!(matches!(
+            VirtualPath::from_string("C:\\Windows"),
+            VirtualPath::Physical(_)
+        ));
+        assert!(matches!(
+            VirtualPath::from_string("/usr/bin"),
+            VirtualPath::Physical(_)
+        ));
+        assert!(matches!(
+            VirtualPath::from_string("\\\\server\\share"),
+            VirtualPath::Physical(_)
+        ));
+
+        // Shell cases
+        assert!(matches!(
+            VirtualPath::from_string("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
+            VirtualPath::Shell(_)
+        ));
+        assert!(matches!(
+            VirtualPath::from_string("::{"),
+            VirtualPath::Shell(_)
+        ));
+        assert!(matches!(
+            VirtualPath::from_string("shell:AppsFolder"),
+            VirtualPath::Shell(_)
+        ));
+        assert!(matches!(
+            VirtualPath::from_string("shell:"),
+            VirtualPath::Shell(_)
+        ));
+    }
 }
