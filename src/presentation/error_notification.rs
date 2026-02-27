@@ -41,3 +41,102 @@ impl ErrorPresenter {
         Self::show_error(dialog_service, parent, &title, error);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex, Once};
+
+    static INIT: Once = Once::new();
+
+    fn setup() {
+        INIT.call_once(|| {
+            crate::infrastructure::i18n::init(None);
+        });
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct SendSyncHWND(Option<HWND>);
+    unsafe impl Send for SendSyncHWND {}
+    unsafe impl Sync for SendSyncHWND {}
+
+    struct MockDialogService {
+        last_error: Arc<Mutex<Option<(SendSyncHWND, String, String)>>>,
+    }
+
+    impl MockDialogService {
+        fn new() -> (Self, Arc<Mutex<Option<(SendSyncHWND, String, String)>>>) {
+            let last_error = Arc::new(Mutex::new(None));
+            (
+                Self {
+                    last_error: last_error.clone(),
+                },
+                last_error,
+            )
+        }
+    }
+
+    impl DialogService for MockDialogService {
+        fn show_error_message(&self, parent: Option<HWND>, title: &str, message: &str) {
+            *self.last_error.lock().unwrap() =
+                Some((SendSyncHWND(parent), title.to_string(), message.to_string()));
+        }
+
+        fn show_confirm_dialog(&self, _parent: Option<HWND>, _title: &str, _message: &str) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn test_show_error_with_default_title() {
+        setup();
+        let (service, last_error) = MockDialogService::new();
+        let error = AppError::PathNotFound("C:\\test".to_string());
+
+        ErrorPresenter::show_error_with_default_title(&service, None, &error);
+
+        let (_, title, message) = last_error.lock().unwrap().clone().unwrap();
+        // Title should be the default one
+        assert_eq!(title, crate::fl!("error-title-default"));
+        // Message should contain the path
+        assert!(message.contains("C:\\test"));
+    }
+
+    #[test]
+    fn test_show_error_mapping() {
+        setup();
+        let (service, last_error) = MockDialogService::new();
+
+        let test_cases: Vec<(AppError, &str)> = vec![
+            (
+                AppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "test io error",
+                )),
+                "test io error",
+            ),
+            (AppError::PermissionDenied("denied".to_string()), "denied"),
+            (AppError::PathNotFound("notfound".to_string()), "notfound"),
+            (AppError::AlreadyExists("exists".to_string()), "exists"),
+            (AppError::InvalidPath("invalid".to_string()), "invalid"),
+            (AppError::InvalidFileName("badname".to_string()), "badname"),
+            (AppError::ArchiveError("archive".to_string()), "archive"),
+            (AppError::ConfigError("config".to_string()), "config"),
+            (AppError::Unknown("unknown".to_string()), "unknown"),
+            (
+                AppError::OperationCancelled,
+                "", // No dynamic content for cancelled
+            ),
+        ];
+
+        for (error, expected_snippet) in test_cases {
+            ErrorPresenter::show_error(&service, None, "Title", &error);
+            let (_, _, message) = last_error.lock().unwrap().clone().unwrap();
+            assert!(
+                message.contains(expected_snippet),
+                "Failed for error: {:?}",
+                error
+            );
+        }
+    }
+}
