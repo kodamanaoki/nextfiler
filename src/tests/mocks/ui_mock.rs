@@ -3,11 +3,13 @@ use crate::presentation::components::specs::{
     StatusBarOperation, TabControlOperation, ToolbarOperation, TreeViewOperation,
 };
 use crate::presentation::theme::Theme;
+use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 
 pub struct MockListView {
+    pub handle: HWND,
     pub calls: Arc<Mutex<Vec<String>>>,
     pub item_count: Arc<Mutex<i32>>,
     pub selected_index: Arc<Mutex<Option<i32>>>,
@@ -17,6 +19,7 @@ pub struct MockListView {
 impl MockListView {
     pub fn new() -> Self {
         Self {
+            handle: HWND(null_mut()),
             calls: Arc::new(Mutex::new(Vec::new())),
             item_count: Arc::new(Mutex::new(0)),
             selected_index: Arc::new(Mutex::new(None)),
@@ -33,7 +36,7 @@ impl Default for MockListView {
 
 impl ListViewOperation for MockListView {
     fn get_handle(&self) -> HWND {
-        HWND(std::ptr::null_mut())
+        self.handle
     }
 
     fn set_focus(&self) {
@@ -289,12 +292,14 @@ impl TabControlOperation for MockTabControl {
 }
 
 pub struct MockTreeView {
+    pub handle: HWND,
     pub calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockTreeView {
     pub fn new() -> Self {
         Self {
+            handle: HWND(null_mut()),
             calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
@@ -302,7 +307,7 @@ impl MockTreeView {
 
 impl TreeViewOperation for MockTreeView {
     fn get_handle(&self) -> HWND {
-        HWND(std::ptr::null_mut())
+        self.handle
     }
     fn set_focus(&self) {
         self.calls.lock().unwrap().push("set_focus".to_string());

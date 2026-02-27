@@ -6,6 +6,8 @@
 - [x] **`FileService::request_create_dir` – `parent_path` 指定あり**: `parent_path` 引数を渡した場合（再帰フォルダ作成の実際の呼び出しパターン）の動作をテストする。現状はフラットパスのみ検証。(`file_service_test.rs`)
 - [x] **`FileService` エラー通知の操作名検証（全操作）**: `rename` / `copy` / `move` 失敗時に `notify_complete` へ渡る `op_name` 文字列が正しいか検証する。現状 `create_dir` のみ確認済み。ローカライズ破損の早期検出に直結。(`file_service_test.rs`)
 - [x] **`VirtualPath::from_string` – シェルパス判定の境界ケース**: `"shellextension"` や `"::{"`（閉じなしブレース）など境界入力を渡したとき、正しく `Physical` / `Shell` に分岐するかテストする。アドレスバー誤判定の防止に重要。(`virtual_path.rs`)
+- [x] (2026-02-27) **`KeyEventFilter` – キーイベントのフィルタリングとディスパッチ**: グローバルおよびコンポーネント固有のショートカット、Tabキー等によるディスパッチロジックをテストする。(`key_event_filter.rs`)
+- [x] (2026-02-27) **`ErrorPresenter` – エラー表示のマッピング**: `AppError` のバリエーションが正しい多言語メッセージにマッピングされるか検証する。(`error_notification.rs`)
 - [ ] **`ArchiveFileSystem::get_item` – ファイル/ディレクトリの区別**: 末尾 `/` や `\` を持つエントリ名で `FileType::Directory`、そうでなければ `FileType::File` が返ることを実 ZIP データで検証する。(`archive_filesystem.rs`)
 
 ### 優先度 中
