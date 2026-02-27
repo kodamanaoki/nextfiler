@@ -144,3 +144,14 @@ fn test_handle_control_events_address_bar() {
     assert!(res.is_some());
     assert_eq!(res.unwrap(), LRESULT(0));
 }
+#[test]
+fn test_handle_navigation_unknown_id() {
+    let mut setup = TestSetup::new();
+    let window = HWND(std::ptr::null_mut());
+
+    // Test with an unknown/unmapped command ID
+    let unknown_id = 99999u32;
+    let res = NavigationHandler::handle(window, &mut setup.state, unknown_id);
+
+    assert!(res.is_none());
+}

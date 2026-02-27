@@ -13,7 +13,7 @@
 ### 優先度 中
 - [x] **`Pane` – タブ切り替え後のアクティブパスとリスト更新**: `switch_tab(idx)` 後に `active_tab().current_path` が変わること、および対応する `list_view` が正しく切り替わることをテストする。(`pane_test.rs`)
 - [x] **`FileService` キャンセルトークン経由の中断通知**: コピー/削除操作をキャンセルしたとき、`notify_complete` が適切に呼ばれる（またはされない）ことを検証する。進捗ダイアログのキャンセルボタンの動作保証に必要。(`file_service_test.rs`)
-- [ ] **`NavigationHandler` – 未知コマンドIDは `None` を返す**: `u32::MAX` など存在しないコマンド ID を渡したとき、`handle()` がクラッシュせず `None` を返すことをテストする。(`command_handler/tests.rs`)
+- [x] (2026-02-27) **`NavigationHandler` – 未知コマンドIDは `None` を返す**: `u32::MAX` など存在しないコマンド ID を渡したとき、`handle()` がクラッシュせず `None` を返すことをテストする。(`command_handler/tests.rs`)
 - [x] **`normalize_path_buf` – Windows 予約デバイス名（CON, NUL 等）**: `CON` / `NUL` / `PRN` を含む物理パスを渡したとき `normalize()` がパニックしないことを検証する。ファイル名バリデーション強化の足がかりにもなる。(`virtual_path.rs`)
 
 ### 優先度 低
