@@ -39,7 +39,7 @@ pub unsafe fn handle(
                 // Detect DPI as early as possible (at window creation)
                 let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
                 if dpi > 0 {
-                    state.theme_state.update_dpi(dpi);
+                    state.ui.theme_state.update_dpi(dpi);
                 }
 
                 if let Err(e) = unsafe { MainWindowInitializer::initialize(hwnd, state) } {
@@ -74,7 +74,7 @@ unsafe fn handle_wm_destroy(window: HWND, state_ptr: *mut WindowState) {
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };
 
-        if let Some(_config_repo) = &state.config_repository {
+        if let Some(_config_repo) = &state.services.config_repository {
             state.save_config(Some(window));
         }
 

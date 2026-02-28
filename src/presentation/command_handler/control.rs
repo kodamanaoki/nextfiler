@@ -13,30 +13,36 @@ impl ControlEventHandler {
 
         if id == ID_DRIVEBAR {
             if code == CBN_SELCHANGE
-                && let Some(tb) = &state.ui_components.toolbar
+                && let Some(tb) = &state.ui.ui_components.toolbar
                 && let Some(db) = tb.get_drive_bar()
                 && let Some(drive_str) = db.get_selected_drive()
             {
-                let active_idx = state.pane_manager.active_pane_index;
+                let active_idx = state.ui.pane_manager.active_pane_index;
                 let vpath = crate::domain::virtual_path::VirtualPath::from_string(&drive_str);
-                if state.pane_manager.panes[active_idx]
+                if state.ui.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(vpath)
                     .is_ok()
                 {
-                    let normalized_path = state.pane_manager.panes[active_idx]
+                    let normalized_path = state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .navigator
                         .get_current_path()
                         .display_path();
 
-                    state.history_manager.add_history(normalized_path.clone());
-                    if let Some(ab) = &state.ui_components.address_bar {
+                    state
+                        .services
+                        .history_manager
+                        .add_history(normalized_path.clone());
+                    if let Some(ab) = &state.ui.ui_components.address_bar {
                         ab.add_history(&normalized_path);
                     }
                     let _ = state.refresh_active_pane(Some(""));
-                    if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view {
+                    if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .list_view
+                    {
                         lv.set_focus();
                     }
                 }
@@ -50,20 +56,21 @@ impl ControlEventHandler {
             }
 
             if code == CBN_SELCHANGE {
-                if let Some(ab) = &state.ui_components.address_bar
+                if let Some(ab) = &state.ui.ui_components.address_bar
                     && let Some(history) = ab.get_selected_history()
                 {
-                    let active_idx = state.pane_manager.active_pane_index;
+                    let active_idx = state.ui.pane_manager.active_pane_index;
                     let vpath = crate::domain::virtual_path::VirtualPath::from_string(&history);
-                    if state.pane_manager.panes[active_idx]
+                    if state.ui.pane_manager.panes[active_idx]
                         .active_tab_mut()
                         .navigator
                         .set_path(vpath)
                         .is_ok()
                     {
                         let _ = state.refresh_active_pane(None);
-                        if let Some(lv) =
-                            &state.pane_manager.panes[active_idx].active_tab().list_view
+                        if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
+                            .active_tab()
+                            .list_view
                         {
                             lv.set_focus();
                         }

@@ -133,8 +133,8 @@ impl TabControl {
                             use crate::presentation::constants::id;
                             let pane_idx = if ctrl_id == id::TAB_CONTROL_1 { 0 } else { 1 };
 
-                            if pane_idx < state.pane_manager.panes.len()
-                                && let Some(tc) = &state.pane_manager.panes[pane_idx].tab_control
+                            if pane_idx < state.ui.pane_manager.panes.len()
+                                && let Some(tc) = &state.ui.pane_manager.panes[pane_idx].tab_control
                             {
                                 // ボタンハンドルからタブインデックスを検索
                                 if let Some(tab_idx) =

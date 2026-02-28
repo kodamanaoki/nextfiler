@@ -14,7 +14,7 @@ impl KeyboardHandler {
         if vkey == VK_RETURN.0 {
             let mut path_to_navigate = None;
 
-            if let Some(ab) = &state.ui_components.address_bar {
+            if let Some(ab) = &state.ui.ui_components.address_bar {
                 let ab_hwnd = ab.get_handle();
                 let (focus_hwnd, _focus_parent) = unsafe {
                     let f = GetFocus();
@@ -28,35 +28,36 @@ impl KeyboardHandler {
             }
 
             if let Some(path_str) = path_to_navigate {
-                let active_idx = state.pane_manager.active_pane_index;
+                let active_idx = state.ui.pane_manager.active_pane_index;
                 let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
-                match state.pane_manager.panes[active_idx]
+                match state.ui.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(virtual_path)
                 {
                     Ok(_) => {
-                        let normalized_path = state.pane_manager.panes[active_idx]
+                        let normalized_path = state.ui.pane_manager.panes[active_idx]
                             .active_tab()
                             .navigator
                             .get_current_path()
                             .display_path();
 
-                        if let Some(ab) = &state.ui_components.address_bar {
+                        if let Some(ab) = &state.ui.ui_components.address_bar {
                             ab.add_history(&normalized_path);
                         }
-                        state.history_manager.add_history(normalized_path);
+                        state.services.history_manager.add_history(normalized_path);
 
                         let _ = state.refresh_active_pane(None);
-                        if let Some(lv) =
-                            &state.pane_manager.panes[active_idx].active_tab().list_view
+                        if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
+                            .active_tab()
+                            .list_view
                         {
                             lv.set_focus();
                         }
                     }
                     Err(e) => {
                         crate::presentation::error_notification::ErrorPresenter::show_error(
-                            state.dialog_service.as_ref(),
+                            state.services.dialog_service.as_ref(),
                             Some(window),
                             &crate::fl!("error-path-not-found-title"),
                             &e,
@@ -66,14 +67,16 @@ impl KeyboardHandler {
                 return Some(LRESULT(0));
             }
         } else if vkey == VK_SPACE.0 {
-            let active_idx = state.pane_manager.active_pane_index;
-            if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
+                .active_tab()
+                .list_view
                 && let Some(index) = lv.get_focused_item_index()
             {
                 // インデックス 0 のアイテムが ".." かどうかを確認
                 let mut is_parent_dir = false;
                 if index == 0
-                    && let Some(pane) = state.pane_manager.panes.get(active_idx)
+                    && let Some(pane) = state.ui.pane_manager.panes.get(active_idx)
                     && let Some(item) = pane.active_tab().current_items.first()
                     && item.name == ".."
                 {
@@ -93,8 +96,11 @@ impl KeyboardHandler {
             }
             return Some(LRESULT(0));
         } else if vkey == VK_HOME.0 {
-            let active_idx = state.pane_manager.active_pane_index;
-            if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view {
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
+                .active_tab()
+                .list_view
+            {
                 let count = lv.get_item_count();
                 if count > 0 {
                     let any_checked = lv.has_any_checked();
@@ -103,8 +109,8 @@ impl KeyboardHandler {
             }
             return Some(LRESULT(0));
         } else if vkey == KEY_L {
-            let active_idx = state.pane_manager.active_pane_index;
-            let current_path_str = state.pane_manager.panes[active_idx]
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            let current_path_str = state.ui.pane_manager.panes[active_idx]
                 .active_tab()
                 .navigator
                 .get_current_path()
@@ -112,28 +118,31 @@ impl KeyboardHandler {
             let dialog =
                 crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
                     window,
-                    state.history_manager.clone(),
+                    state.services.history_manager.clone(),
                 );
             if let Some(target_path) = dialog
                 .show(
                     "Go to Location",
                     &current_path_str,
-                    state.history_manager.get_history(),
-                    state.theme_state.ui_font.unwrap_or_default(),
+                    state.services.history_manager.get_history(),
+                    state.ui.theme_state.ui_font.unwrap_or_default(),
                 )
                 .unwrap_or_else(|e| {
                     log::error!("FileOperationDialog::show failed: {}", e);
                     None
                 })
             {
-                state.history_manager.add_history(target_path.clone());
-                if let Some(ab) = &state.ui_components.address_bar {
+                state
+                    .services
+                    .history_manager
+                    .add_history(target_path.clone());
+                if let Some(ab) = &state.ui.ui_components.address_bar {
                     ab.add_history(&target_path);
                 }
 
                 let path_buf = PathBuf::from(&target_path);
                 let virtual_path = if path_buf.is_relative() {
-                    state.pane_manager.panes[active_idx]
+                    state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .navigator
                         .get_current_path()
@@ -142,33 +151,37 @@ impl KeyboardHandler {
                     crate::domain::virtual_path::VirtualPath::from_physical(path_buf)
                 };
 
-                match state.pane_manager.panes[active_idx]
+                match state.ui.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(virtual_path)
                 {
                     Ok(_) => {
-                        let normalized_path = state.pane_manager.panes[active_idx]
+                        let normalized_path = state.ui.pane_manager.panes[active_idx]
                             .active_tab()
                             .navigator
                             .get_current_path()
                             .display_path();
 
-                        state.history_manager.add_history(normalized_path.clone());
-                        if let Some(ab) = &state.ui_components.address_bar {
+                        state
+                            .services
+                            .history_manager
+                            .add_history(normalized_path.clone());
+                        if let Some(ab) = &state.ui.ui_components.address_bar {
                             ab.add_history(&normalized_path);
                         }
 
                         let _ = state.refresh_active_pane(None);
-                        if let Some(lv) =
-                            &state.pane_manager.panes[active_idx].active_tab().list_view
+                        if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
+                            .active_tab()
+                            .list_view
                         {
                             lv.set_focus();
                         }
                     }
                     Err(e) => {
                         crate::presentation::error_notification::ErrorPresenter::show_error(
-                            state.dialog_service.as_ref(),
+                            state.services.dialog_service.as_ref(),
                             Some(window),
                             &crate::fl!("error-path-not-found-title"),
                             &e,
@@ -179,8 +192,8 @@ impl KeyboardHandler {
             state.restore_active_pane_focus();
             return Some(LRESULT(0));
         } else if vkey == KEY_BACKSLASH {
-            let active_idx = state.pane_manager.active_pane_index;
-            let current_path = state.pane_manager.panes[active_idx]
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            let current_path = state.ui.pane_manager.panes[active_idx]
                 .active_tab()
                 .navigator
                 .get_current_path();
@@ -190,22 +203,23 @@ impl KeyboardHandler {
                 let root_buf = root_path.to_path_buf();
                 let virtual_root =
                     crate::domain::virtual_path::VirtualPath::from_physical(root_buf);
-                match state.pane_manager.panes[active_idx]
+                match state.ui.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(virtual_root)
                 {
                     Ok(_) => {
                         let _ = state.refresh_active_pane(Some(""));
-                        if let Some(lv) =
-                            &state.pane_manager.panes[active_idx].active_tab().list_view
+                        if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
+                            .active_tab()
+                            .list_view
                         {
                             lv.set_focus();
                         }
                     }
                     Err(e) => {
                         crate::presentation::error_notification::ErrorPresenter::show_error(
-                            state.dialog_service.as_ref(),
+                            state.services.dialog_service.as_ref(),
                             Some(window),
                             &crate::fl!("error-path-not-found-title"),
                             &e,
@@ -216,7 +230,7 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         } else if vkey == VK_TAB.0 {
             // アドレスバーにフォーカスがあるか確認
-            let is_ab_focus = if let Some(ab) = &state.ui_components.address_bar {
+            let is_ab_focus = if let Some(ab) = &state.ui.ui_components.address_bar {
                 let focus_hwnd = unsafe { GetFocus() };
                 let ab_hwnd = ab.get_handle();
                 focus_hwnd == ab_hwnd || unsafe { IsChild(ab_hwnd, focus_hwnd).as_bool() }
@@ -226,7 +240,7 @@ impl KeyboardHandler {
 
             if is_ab_focus {
                 // アドレスバーからの Tab は「直前のビューへの復帰」
-                if let Some(last_hwnd) = state.last_focused_hwnd {
+                if let Some(last_hwnd) = state.ui.last_focused_hwnd {
                     unsafe {
                         use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
                         let _ = SetFocus(Some(last_hwnd));
@@ -238,6 +252,7 @@ impl KeyboardHandler {
             // フォーカス位置の判定 (通常時のペイン切り替え)
             let focus_hwnd = unsafe { GetFocus() };
             let mut is_tree_focused = state
+                .ui
                 .tree_view_state
                 .view
                 .as_ref()
@@ -247,7 +262,7 @@ impl KeyboardHandler {
 
             // リストビューにフォーカスがあるか確認
             let mut current_pane_index = None;
-            for (i, pane) in state.pane_manager.panes.iter().enumerate() {
+            for (i, pane) in state.ui.pane_manager.panes.iter().enumerate() {
                 if let Some(lv) = &pane.active_tab().list_view
                     && focus_hwnd == lv.get_handle()
                 {
@@ -259,46 +274,49 @@ impl KeyboardHandler {
             // 何もフォーカスされていない場合や、他のコントロール（アドレスバー等）の場合は
             // TreeViewが表示されていればTreeViewから、そうでなければPane 0から開始するとみなす
             if !is_tree_focused && current_pane_index.is_none() {
-                if state.layout_state.show_tree_view && state.tree_view_state.view.is_some() {
+                if state.ui.layout_state.show_tree_view && state.ui.tree_view_state.view.is_some() {
                     is_tree_focused = true;
                 } else {
-                    current_pane_index = Some(state.pane_manager.panes.len() - 1); // 次へ進むと 0 になるように
+                    current_pane_index = Some(state.ui.pane_manager.panes.len() - 1); // 次へ進むと 0 になるように
                 }
             }
 
             // 次のフォーカス先を決定
             if is_tree_focused {
                 // Tree -> Pane 0 (if valid)
-                if !state.pane_manager.panes.is_empty() {
-                    state.pane_manager.active_pane_index = 0;
+                if !state.ui.pane_manager.panes.is_empty() {
+                    state.ui.pane_manager.active_pane_index = 0;
                     state.update_ui_state();
-                    if let Some(lv) = &state.pane_manager.panes[0].active_tab().list_view {
+                    if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
                         lv.set_focus();
                     }
                 }
             } else if let Some(idx) = current_pane_index {
                 // Pane N -> Pane N+1 or Tree
                 let next_idx = idx + 1;
-                if next_idx < state.pane_manager.panes.len() {
+                if next_idx < state.ui.pane_manager.panes.len() {
                     // Go to next pane
-                    state.pane_manager.active_pane_index = next_idx;
+                    state.ui.pane_manager.active_pane_index = next_idx;
                     state.update_ui_state();
-                    if let Some(lv) = &state.pane_manager.panes[next_idx].active_tab().list_view {
+                    if let Some(lv) = &state.ui.pane_manager.panes[next_idx].active_tab().list_view
+                    {
                         lv.set_focus();
                     }
                 } else {
                     // End of panes -> TreeView (if shown) or loop to Pane 0
-                    if state.layout_state.show_tree_view && state.tree_view_state.view.is_some() {
-                        if let Some(tv) = &state.tree_view_state.view {
+                    if state.ui.layout_state.show_tree_view
+                        && state.ui.tree_view_state.view.is_some()
+                    {
+                        if let Some(tv) = &state.ui.tree_view_state.view {
                             tv.set_focus();
                             // TreeViewに移動したことをStateに記録しても良いが、
                             // active_pane_index はPaneのコンテキストなので変更しない、または維持する
                         }
                     } else {
                         // Loop to Pane 0
-                        state.pane_manager.active_pane_index = 0;
+                        state.ui.pane_manager.active_pane_index = 0;
                         state.update_ui_state();
-                        if let Some(lv) = &state.pane_manager.panes[0].active_tab().list_view {
+                        if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
                             lv.set_focus();
                         }
                     }
@@ -308,7 +326,7 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         } else if vkey == VK_ESCAPE.0 {
             // アドレスバーにフォーカスがあるか確認
-            let is_ab_focus = if let Some(ab) = &state.ui_components.address_bar {
+            let is_ab_focus = if let Some(ab) = &state.ui.ui_components.address_bar {
                 let focus_hwnd = unsafe { GetFocus() };
                 let ab_hwnd = ab.get_handle();
                 focus_hwnd == ab_hwnd || unsafe { IsChild(ab_hwnd, focus_hwnd).as_bool() }
@@ -318,7 +336,7 @@ impl KeyboardHandler {
 
             if is_ab_focus {
                 // アドレスバーからの Escape は終了確認
-                if state.dialog_service.show_confirm_dialog(
+                if state.services.dialog_service.show_confirm_dialog(
                     Some(window),
                     &crate::fl!("confirmation-title"),
                     &crate::fl!("exit-confirmation-message"),
@@ -328,14 +346,14 @@ impl KeyboardHandler {
                     }
                 } else {
                     // 「いいえ」の場合、アドレスバーにフォーカスを戻す
-                    if let Some(ab) = &state.ui_components.address_bar {
+                    if let Some(ab) = &state.ui.ui_components.address_bar {
                         ab.set_focus();
                     }
                 }
                 return Some(LRESULT(0));
             }
 
-            if state.dialog_service.show_confirm_dialog(
+            if state.services.dialog_service.show_confirm_dialog(
                 Some(window),
                 &crate::fl!("confirmation-title"),
                 &crate::fl!("exit-confirmation-message"),

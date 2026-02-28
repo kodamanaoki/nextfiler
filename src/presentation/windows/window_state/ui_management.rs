@@ -43,7 +43,7 @@ impl WindowState {
     }
 
     pub fn get_focused_item(&self, pane_index: usize) -> Option<&crate::domain::FileItem> {
-        let pane = &self.pane_manager.panes.get(pane_index)?;
+        let pane = &self.ui.pane_manager.panes.get(pane_index)?;
         let lv = pane.active_tab().list_view.as_ref()?;
         let index = lv.get_focused_item_index()?;
         pane.active_tab().current_items.get(index as usize)
@@ -52,29 +52,29 @@ impl WindowState {
     pub fn update_fonts(&mut self) {
         use crate::presentation::components::specs::*;
 
-        if let Some(h_font) = self.theme_state.h_font {
-            if let Some(tv) = &self.tree_view_state.view {
-                tv.apply_theme(&self.theme_state.theme, h_font);
+        if let Some(h_font) = self.ui.theme_state.h_font {
+            if let Some(tv) = &self.ui.tree_view_state.view {
+                tv.apply_theme(&self.ui.theme_state.theme, h_font);
             }
-            for pane in self.pane_manager.panes.iter_mut() {
+            for pane in self.ui.pane_manager.panes.iter_mut() {
                 if let Some(tc) = &mut pane.tab_control {
-                    tc.apply_theme(&self.theme_state.theme, h_font);
+                    tc.apply_theme(&self.ui.theme_state.theme, h_font);
                 }
                 for tab in &pane.tabs {
                     if let Some(lv) = &tab.list_view {
-                        lv.apply_theme(&self.theme_state.theme, h_font);
+                        lv.apply_theme(&self.ui.theme_state.theme, h_font);
                     }
                 }
             }
         }
-        if let Some(ui_font) = self.theme_state.ui_font {
-            if let Some(ab) = &self.ui_components.address_bar {
+        if let Some(ui_font) = self.ui.theme_state.ui_font {
+            if let Some(ab) = &self.ui.ui_components.address_bar {
                 ab.apply_font(ui_font);
             }
-            if let Some(sb) = &self.ui_components.status_bar {
+            if let Some(sb) = &self.ui.ui_components.status_bar {
                 sb.apply_font(ui_font);
             }
-            if let Some(tb) = &self.ui_components.toolbar {
+            if let Some(tb) = &self.ui.ui_components.toolbar {
                 tb.set_font(ui_font);
             }
         }

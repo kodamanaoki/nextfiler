@@ -44,7 +44,7 @@ impl WindowState {
     pub fn handle_execute_file(&mut self, _active_idx: usize, window: HWND) {
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             window,
-            self.history_manager.clone(),
+            self.services.history_manager.clone(),
         );
         let title = crate::fl!("op-run-title");
         // Use empty string as default
@@ -52,13 +52,13 @@ impl WindowState {
             .show(
                 &title,
                 "",
-                self.history_manager.get_history(),
-                self.theme_state.ui_font.unwrap_or_default(),
+                self.services.history_manager.get_history(),
+                self.ui.theme_state.ui_font.unwrap_or_default(),
             )
             .unwrap_or_else(|e| {
                 log::error!("FileOperationDialog::show failed: {}", e);
                 crate::presentation::error_notification::ErrorPresenter::show_error(
-                    self.dialog_service.as_ref(),
+                    self.services.dialog_service.as_ref(),
                     Some(window),
                     &title,
                     &crate::domain::error::AppError::Unknown(e.to_string()),

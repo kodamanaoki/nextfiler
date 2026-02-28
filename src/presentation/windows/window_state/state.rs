@@ -18,16 +18,7 @@ pub enum FocusedPane {
     TreeView,
 }
 
-pub struct WindowState {
-    pub pane_manager: PaneManager,
-    pub pane_controller: super::pane_controller::PaneController,
-    pub tree_view_state: TreeViewState,
-    pub tree_controller: super::tree_controller::TreeController,
-    pub layout_state: LayoutState,
-    pub ui_components: UIComponents,
-    pub theme_state: ThemeState,
-    pub search_state: SearchState,
-
+pub struct WindowServices {
     pub file_service: Option<FileService>,
     pub history_manager: Arc<HistoryManager>,
     pub config_repository: Option<ConfigRepository>,
@@ -37,6 +28,15 @@ pub struct WindowState {
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     pub dialog_service: Arc<dyn DialogService>,
+}
+
+pub struct UIState {
+    pub pane_manager: PaneManager,
+    pub tree_view_state: TreeViewState,
+    pub layout_state: LayoutState,
+    pub ui_components: UIComponents,
+    pub theme_state: ThemeState,
+    pub search_state: SearchState,
 
     // File Operation Status
     pub processing_tasks_count: usize,
@@ -45,6 +45,15 @@ pub struct WindowState {
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
     /// Tabキー等での復帰に使用する。
     pub last_focused_hwnd: Option<windows::Win32::Foundation::HWND>,
+}
+
+pub struct WindowState {
+    pub ui: UIState,
+    pub services: WindowServices,
+
+    // Controllers (stateless or holding reference to WindowState)
+    pub pane_controller: super::pane_controller::PaneController,
+    pub tree_controller: super::tree_controller::TreeController,
 }
 
 impl WindowState {}

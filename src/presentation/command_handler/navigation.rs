@@ -17,9 +17,9 @@ impl NavigationHandler {
         }
 
         if id_val == menu::IDM_FILE_OPEN {
-            let active_idx = state.pane_manager.active_pane_index;
+            let active_idx = state.ui.pane_manager.active_pane_index;
             let mut target_virtual_path = None;
-            let active_pane = &state.pane_manager.panes[active_idx];
+            let active_pane = &state.ui.pane_manager.panes[active_idx];
             if let Some(lv) = &active_pane.active_tab().list_view
                 && let Some(index) = lv.get_focused_item_index()
                 && let Some(item) = active_pane.active_tab().current_items.get(index as usize)
@@ -57,7 +57,7 @@ impl NavigationHandler {
             }
 
             if let Some(path) = target_virtual_path {
-                match state.pane_manager.panes[active_idx]
+                match state.ui.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(path)
@@ -67,7 +67,7 @@ impl NavigationHandler {
                     }
                     Err(e) => {
                         crate::presentation::error_notification::ErrorPresenter::show_error(
-                            state.dialog_service.as_ref(),
+                            state.services.dialog_service.as_ref(),
                             Some(window),
                             &crate::fl!("error-path-not-found-title"),
                             &e,

@@ -53,25 +53,25 @@ impl MainWindowInitializer {
         let status_bar = StatusBar::new(window, id::STATUS_BAR);
         let tree_view = TreeView::new(window, id::TREE_VIEW);
         let file_service = FileService::new(
-            state.file_operation_notifier.clone(),
-            state.file_system.clone(),
+            state.services.file_operation_notifier.clone(),
+            state.services.file_system.clone(),
         );
 
         if let Ok(ab) = address_bar {
             // Populate history from history manager
-            let history = state.history_manager.get_history();
+            let history = state.services.history_manager.get_history();
             for h in history {
                 ab.add_history(&h);
             }
-            let registered = state.history_manager.get_registered();
+            let registered = state.services.history_manager.get_registered();
             for r in registered {
                 ab.add_history(&r);
             }
-            state.ui_components.address_bar = Some(ab);
+            state.ui.ui_components.address_bar = Some(ab);
         }
 
         // Initialize Panes (ListViews and TabControls)
-        for (pane_idx, pane) in state.pane_manager.panes.iter_mut().enumerate() {
+        for (pane_idx, pane) in state.ui.pane_manager.panes.iter_mut().enumerate() {
             let lv_id = if pane_idx == 0 {
                 id::LIST_VIEW
             } else {
@@ -89,8 +89,8 @@ impl MainWindowInitializer {
                     crate::presentation::components::listview::ListView::new(window, lv_id)
                 {
                     let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
-                    if let Some(h_font) = state.theme_state.h_font {
-                        boxed_lv.apply_theme(&state.theme_state.theme, h_font);
+                    if let Some(h_font) = state.ui.theme_state.h_font {
+                        boxed_lv.apply_theme(&state.ui.theme_state.theme, h_font);
                     }
                     // Set visibility: only active tab is visible
                     let is_active = tab_idx == pane.active_tab_index;
@@ -111,7 +111,7 @@ impl MainWindowInitializer {
         if let Ok(tb) = toolbar {
             // Populate drives directly
             if let Some(db) = tb.get_drive_bar() {
-                if let Ok(drives) = state.pane_manager.panes[0]
+                if let Ok(drives) = state.ui.pane_manager.panes[0]
                     .active_tab()
                     .navigator
                     .list_drives()
@@ -123,10 +123,10 @@ impl MainWindowInitializer {
                 // Initial selection based on current path (C:\)
                 db.set_cur_sel(0);
             }
-            state.ui_components.toolbar = Some(tb);
+            state.ui.ui_components.toolbar = Some(tb);
         }
         if let Ok(sb) = status_bar {
-            state.ui_components.status_bar = Some(sb);
+            state.ui.ui_components.status_bar = Some(sb);
         }
 
         if let Ok(tv) = tree_view {
@@ -134,23 +134,25 @@ impl MainWindowInitializer {
             let pc_parsing_name = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
             let pc_path = std::path::PathBuf::from(pc_parsing_name);
             let display_name = state
+                .services
                 .shell_fs
                 .get_display_name(&pc_path)
                 .unwrap_or_else(|| "PC".to_string());
             // 通常、PCのアイコンは特別だが簡易的にフォルダアイコン等で代用
             let icon_index = crate::presentation::icon_helper::get_file_icon_index(&pc_path);
             let h_pc = tv.insert_item(&display_name, None, 0, icon_index);
-            state.tree_view_state.item_map.insert(h_pc, pc_path);
+            state.ui.tree_view_state.item_map.insert(h_pc, pc_path);
             // ダミーを追加して展開可能にする
             tv.insert_item("", Some(h_pc), 0, -1);
 
             // Populate drives
-            if let Ok(drives) = state.file_system.list_drives() {
+            if let Ok(drives) = state.services.file_system.list_drives() {
                 for drive in drives {
                     let path = std::path::Path::new(&drive);
                     let icon_index = crate::presentation::icon_helper::get_file_icon_index(path);
                     let h_item = tv.insert_item(&drive, Some(h_pc), 0, icon_index);
                     state
+                        .ui
                         .tree_view_state
                         .item_map
                         .insert(h_item, path.to_path_buf());
@@ -158,10 +160,10 @@ impl MainWindowInitializer {
                     tv.insert_item("", Some(h_item), 0, -1);
                 }
             }
-            state.tree_view_state.view = Some(tv);
+            state.ui.tree_view_state.view = Some(tv);
         }
 
-        state.file_service = Some(file_service);
+        state.services.file_service = Some(file_service);
         state.apply_theme_all(window);
 
         let _ = state.refresh_all_panes();
@@ -174,11 +176,11 @@ impl MainWindowInitializer {
         }
 
         // Set focus to ListView by default
-        if let Some(lv_ref) = &state.pane_manager.panes[0].active_tab().list_view {
+        if let Some(lv_ref) = &state.ui.pane_manager.panes[0].active_tab().list_view {
             lv_ref.set_focus();
-            state.layout_state.last_focused_pane =
+            state.ui.layout_state.last_focused_pane =
                 crate::presentation::windows::window_state::FocusedPane::ListView;
-            state.last_focused_hwnd = Some(lv_ref.get_handle());
+            state.ui.last_focused_hwnd = Some(lv_ref.get_handle());
         }
 
         Ok(())

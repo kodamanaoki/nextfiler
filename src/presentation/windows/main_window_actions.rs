@@ -25,7 +25,7 @@ impl MainWindowActions {
             let mut active_pane_idx = None;
             let mut current_hwnd = hwnd_target;
             while !current_hwnd.0.is_null() {
-                for (i, pane) in state.pane_manager.panes.iter().enumerate() {
+                for (i, pane) in state.ui.pane_manager.panes.iter().enumerate() {
                     if let Some(lv) = &pane.active_tab().list_view
                         && lv.get_handle() == current_hwnd
                     {
@@ -41,7 +41,7 @@ impl MainWindowActions {
             }
 
             if let Some(idx) = active_pane_idx {
-                state.pane_manager.active_pane_index = idx;
+                state.ui.pane_manager.active_pane_index = idx;
                 state.update_ui_state();
 
                 let mut point = POINT::default();
@@ -49,7 +49,7 @@ impl MainWindowActions {
 
                 // 選択状態を確認
                 let mut has_selection = false;
-                if let Some(lv) = &state.pane_manager.panes[idx].active_tab().list_view
+                if let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view
                     && let Some(index) = lv.get_focused_item_index()
                     && index >= 0
                 {
@@ -119,7 +119,7 @@ impl MainWindowActions {
             // 各ペインのハンドラ（listview_notify_handler / treeview_notify_handler）に移管済
 
             // Check TreeView
-            if let Some(tv) = &state.tree_view_state.view
+            if let Some(tv) = &state.ui.tree_view_state.view
                 && nmhdr.hwndFrom == tv.get_handle()
                 && let Some(result) = unsafe {
                     super::treeview_notify_handler::handle(state, window, lparam, nmhdr, code)
@@ -161,7 +161,7 @@ impl MainWindowActions {
 
         // lparam is relative to the window that received the message (MainWindow)
         // We need to check if it's over a TabControl
-        for (idx, pane) in state.pane_manager.panes.iter_mut().enumerate() {
+        for (idx, pane) in state.ui.pane_manager.panes.iter_mut().enumerate() {
             if let Some(tc) = &pane.tab_control {
                 let tc_hwnd = tc.get_handle();
                 let mut tc_rect = windows::Win32::Foundation::RECT::default();

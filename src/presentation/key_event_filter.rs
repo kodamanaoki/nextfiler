@@ -104,7 +104,7 @@ impl KeyEventFilter {
 
         // リストビュー判定
         let mut active_list_views = Vec::new();
-        for pane in &state.pane_manager.panes {
+        for pane in &state.ui.pane_manager.panes {
             if let Some(lv) = &pane.active_tab().list_view {
                 active_list_views.push(lv.get_handle());
             }
@@ -122,7 +122,7 @@ impl KeyEventFilter {
 
         // ツリービュー判定
         if (message.hwnd == tree_hwnd || focus_hwnd == tree_hwnd)
-            && state.layout_state.show_tree_view
+            && state.ui.layout_state.show_tree_view
         {
             return self.tree_view_handler.handle(
                 vkey,
@@ -134,7 +134,7 @@ impl KeyEventFilter {
         }
 
         // アドレスバー判定
-        if let Some(ab) = &state.ui_components.address_bar {
+        if let Some(ab) = &state.ui.ui_components.address_bar {
             let ab_hwnd = ab.get_handle();
             if focus_hwnd == ab_hwnd
                 || message.hwnd == ab_hwnd
@@ -282,9 +282,8 @@ mod tests {
         use crate::presentation::windows::window_state::theme_state::ThemeState;
         use crate::presentation::windows::window_state::tree_view_state::TreeViewState;
         use crate::presentation::windows::window_state::ui_components::UIComponents;
-        use std::mem::MaybeUninit;
+        use crate::presentation::windows::window_state::{UIState, WindowServices};
         use std::path::PathBuf;
-        use std::ptr::addr_of_mut;
 
         let history_manager = Arc::new(HistoryManager::new());
         let local_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
@@ -301,36 +300,31 @@ mod tests {
         );
         let pane_manager = PaneManager::new(pane);
 
-        unsafe {
-            let mut state = MaybeUninit::<WindowState>::uninit();
-            let ptr = state.as_mut_ptr();
-
-            // 各フィールドを個別に初期化
-            addr_of_mut!((*ptr).pane_manager).write(pane_manager);
-            // pane_controller, tree_controller は private POD-like (HWND等) のため zeroed でOK
-            addr_of_mut!((*ptr).pane_controller).write(std::mem::zeroed());
-            addr_of_mut!((*ptr).tree_view_state).write(TreeViewState::default());
-            addr_of_mut!((*ptr).tree_controller).write(std::mem::zeroed());
-            addr_of_mut!((*ptr).layout_state).write(LayoutState::default());
-            addr_of_mut!((*ptr).ui_components).write(UIComponents::default());
-            addr_of_mut!((*ptr).theme_state).write(ThemeState::new(Theme::new(&None)));
-            addr_of_mut!((*ptr).search_state).write(SearchState::default());
-
-            addr_of_mut!((*ptr).file_service).write(None);
-            addr_of_mut!((*ptr).history_manager).write(history_manager);
-            addr_of_mut!((*ptr).config_repository).write(None);
-            addr_of_mut!((*ptr).file_system).write(local_fs.clone());
-            addr_of_mut!((*ptr).shell_fs).write(local_fs);
-            addr_of_mut!((*ptr).file_operation_notifier).write(notifier);
-            addr_of_mut!((*ptr).archive_factory).write(factory);
-            addr_of_mut!((*ptr).archive_providers).write(Vec::new());
-            addr_of_mut!((*ptr).dialog_service).write(dialog_service);
-
-            addr_of_mut!((*ptr).processing_tasks_count).write(0);
-            addr_of_mut!((*ptr).progress_dialog).write(None);
-            addr_of_mut!((*ptr).last_focused_hwnd).write(None);
-
-            state.assume_init()
+        WindowState {
+            ui: UIState {
+                pane_manager,
+                tree_view_state: TreeViewState::default(),
+                layout_state: LayoutState::default(),
+                ui_components: UIComponents::default(),
+                theme_state: ThemeState::new(Theme::new(&None)),
+                search_state: SearchState::default(),
+                processing_tasks_count: 0,
+                progress_dialog: None,
+                last_focused_hwnd: None,
+            },
+            services: WindowServices {
+                file_service: None,
+                history_manager,
+                config_repository: None,
+                file_system: local_fs.clone(),
+                shell_fs: local_fs,
+                file_operation_notifier: notifier,
+                archive_factory: factory,
+                archive_providers: Vec::new(),
+                dialog_service,
+            },
+            pane_controller: unsafe { std::mem::zeroed() },
+            tree_controller: unsafe { std::mem::zeroed() },
         }
     }
 
@@ -455,7 +449,7 @@ mod tests {
         // リストビューのハンドルを設定して、判定ロジックが通るようにする
         let mut mock_lv = MockListView::new();
         mock_lv.handle = lv_hwnd;
-        state.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock_lv));
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock_lv));
 
         let state_box = Box::new(state);
         inner.set_window_long_ptr(main_hwnd, GWLP_USERDATA.0, &*state_box as *const _ as isize);

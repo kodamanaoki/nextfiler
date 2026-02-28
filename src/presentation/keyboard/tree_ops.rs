@@ -30,7 +30,7 @@ impl KeyboardHandler {
         } else if vkey == KEY_C {
             state.handle_transfer_paths(window, false);
         } else if vkey == KEY_B {
-            state.handle_duplicate_file(state.pane_manager.active_pane_index, window);
+            state.handle_duplicate_file(state.ui.pane_manager.active_pane_index, window);
         } else if vkey == KEY_M {
             state.handle_transfer_paths(window, true);
         } else {

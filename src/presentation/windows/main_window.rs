@@ -76,7 +76,7 @@ impl MainWindow {
                 providers,
                 notifier.clone(), // Pass notifier to WindowState::new (which calls FileService::new)
             ));
-            state.config_repository = Some(config_repository);
+            state.services.config_repository = Some(config_repository);
 
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
             let title_pcwstr = PCWSTR(title_wide.as_ptr());
@@ -104,18 +104,19 @@ impl MainWindow {
                 let state = &mut *state_ptr;
                 let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(handle);
                 if dpi > 0 {
-                    state.theme_state.update_dpi(dpi);
-                    state.theme_state.h_font =
-                        Some(state.theme_state.theme.create_font().unwrap_or_default());
-                    state.theme_state.ui_font = Some(
+                    state.ui.theme_state.update_dpi(dpi);
+                    state.ui.theme_state.h_font =
+                        Some(state.ui.theme_state.theme.create_font().unwrap_or_default());
+                    state.ui.theme_state.ui_font = Some(
                         state
+                            .ui
                             .theme_state
                             .theme
                             .create_system_menu_font()
                             .unwrap_or_default(),
                     );
                     // Update Toolbar icons for detected DPI
-                    if let Some(tb) = &mut state.ui_components.toolbar {
+                    if let Some(tb) = &mut state.ui.ui_components.toolbar {
                         let _ = tb.update_icons(dpi);
                     }
                 }

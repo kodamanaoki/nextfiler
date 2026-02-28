@@ -1,7 +1,7 @@
-use super::WindowState;
 use super::layout_state::LayoutState;
 use super::pane_manager::PaneManager;
 use super::search_state::SearchState;
+use super::state::{UIState, WindowServices, WindowState};
 use super::theme_state::ThemeState;
 use super::tree_view_state::TreeViewState;
 use super::ui_components::UIComponents;
@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Gdi::DeleteObject;
 // Constant for the second List View ID
 // Duplicate definition removed
 
-impl Drop for WindowState {
+impl Drop for UIState {
     fn drop(&mut self) {
         if let Some(h_font) = self.theme_state.h_font {
             unsafe {
@@ -43,6 +43,7 @@ impl WindowState {
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
         notifier: Arc<dyn crate::application::file_service::FileOperationNotifier>,
     ) -> Self {
+        // ... (existing pane initialization logic)
         let start_path = config
             .window
             .left_pane_path
@@ -51,11 +52,9 @@ impl WindowState {
             .filter(|p| p.exists())
             .unwrap_or_else(|| std::path::PathBuf::from("C:\\"));
 
-        // Initialize Pane with tabs if available in config, otherwise use start_path
         let pane = if let Some(tabs) = &config.window.left_tabs
             && !tabs.is_empty()
         {
-            // Create pane with the first tab
             let first_path = PathBuf::from(&tabs[0]);
             let mut p = Pane::new(
                 first_path,
@@ -65,12 +64,10 @@ impl WindowState {
                 providers.clone(),
             );
 
-            // Add remaining tabs
             for path_str in tabs.iter().skip(1) {
                 p.add_tab(PathBuf::from(path_str));
             }
 
-            // Set active tab index
             if let Some(index) = config.window.left_active_tab_index
                 && index < p.tabs.len()
             {
@@ -143,32 +140,36 @@ impl WindowState {
         let tree_view_state = TreeViewState::new(fs.clone());
         let ui_components = UIComponents::default();
         let search_state = SearchState::default();
-        let config_repository = None; // Assuming this is initialized elsewhere or is optional
-        let file_system = fs;
-        let archive_factory = factory;
-        let archive_providers = providers;
 
-        WindowState {
+        let ui = UIState {
             pane_manager,
-            pane_controller: super::pane_controller::PaneController,
             tree_view_state,
-            tree_controller: super::tree_controller::TreeController,
             layout_state,
             ui_components,
             theme_state,
             search_state,
-            file_service: None,
-            history_manager,
-            config_repository,
-            file_system,
-            shell_fs,
-            file_operation_notifier: notifier,
-            archive_factory,
-            archive_providers,
-            dialog_service: Arc::new(crate::presentation::dialogs::service::WindowsDialogService),
             processing_tasks_count: 0,
             progress_dialog: None,
             last_focused_hwnd: None,
+        };
+
+        let services = WindowServices {
+            file_service: None,
+            history_manager,
+            config_repository: None,
+            file_system: fs,
+            shell_fs,
+            file_operation_notifier: notifier,
+            archive_factory: factory,
+            archive_providers: providers,
+            dialog_service: Arc::new(crate::presentation::dialogs::service::WindowsDialogService),
+        };
+
+        WindowState {
+            ui,
+            services,
+            pane_controller: super::pane_controller::PaneController,
+            tree_controller: super::tree_controller::TreeController,
         }
     }
 }

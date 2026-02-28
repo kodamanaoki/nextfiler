@@ -14,17 +14,17 @@ impl FileOperationController {
     where
         F: FnOnce(&crate::application::file_service::FileService),
     {
-        if state.file_service.is_some() {
-            state.processing_tasks_count += 1;
+        if state.services.file_service.is_some() {
+            state.ui.processing_tasks_count += 1;
             state.update_status_bar();
-            if let Some(fs) = state.file_service.as_ref() {
+            if let Some(fs) = state.services.file_service.as_ref() {
                 f(fs);
             }
         }
     }
 
     fn get_selected_paths(state: &WindowState) -> Vec<PathBuf> {
-        match state.layout_state.last_focused_pane {
+        match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => {
                 if let Some(path) = TreeController::get_tree_selected_path(state) {
                     vec![path]
@@ -32,9 +32,9 @@ impl FileOperationController {
                     vec![]
                 }
             }
-            FocusedPane::ListView => {
-                state.pane_manager.panes[state.pane_manager.active_pane_index].get_selected_paths()
-            }
+            FocusedPane::ListView => state.ui.pane_manager.panes
+                [state.ui.pane_manager.active_pane_index]
+                .get_selected_paths(),
         }
     }
 
@@ -44,7 +44,7 @@ impl FileOperationController {
         op_type: usize,
         error_ptr: isize,
     ) {
-        state.processing_tasks_count = state.processing_tasks_count.saturating_sub(1);
+        state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
         state.update_status_bar();
 
         if error_ptr != 0 {
@@ -61,7 +61,7 @@ impl FileOperationController {
         let title = crate::fl!("error-title-with-op", opname = op_name);
 
         crate::presentation::error_notification::ErrorPresenter::show_error(
-            state.dialog_service.as_ref(),
+            state.services.dialog_service.as_ref(),
             Some(window),
             &title,
             &error,
@@ -69,7 +69,7 @@ impl FileOperationController {
     }
 
     fn close_progress_dialog(state: &mut WindowState) {
-        if let Some(mut dialog) = state.progress_dialog.take() {
+        if let Some(mut dialog) = state.ui.progress_dialog.take() {
             dialog.close();
         }
     }
@@ -88,15 +88,15 @@ impl FileOperationController {
         let info =
             unsafe { Box::from_raw(info_ptr as *mut crate::domain::file_system::ProgressInfo) };
 
-        if state.progress_dialog.is_none() {
+        if state.ui.progress_dialog.is_none() {
             let mut dialog =
                 crate::presentation::dialogs::file_progress_dialog::FileProgressDialog::new(window);
             let title = crate::fl!("progress-dialog-title-default");
-            let _ = dialog.show(&title, state.theme_state.h_font.unwrap_or_default());
-            state.progress_dialog = Some(dialog);
+            let _ = dialog.show(&title, state.ui.theme_state.h_font.unwrap_or_default());
+            state.ui.progress_dialog = Some(dialog);
         }
 
-        if let Some(dialog) = &state.progress_dialog {
+        if let Some(dialog) = &state.ui.progress_dialog {
             dialog.set_progress(
                 info.total_items,
                 info.processed_items,
@@ -107,14 +107,14 @@ impl FileOperationController {
 
     pub fn handle_create_dir(state: &mut WindowState, window: HWND) {
         let (current_path, history, font, history_manager, title) = {
-            let active_idx = state.pane_manager.active_pane_index;
-            let current_path = state.pane_manager.panes[active_idx]
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            let current_path = state.ui.pane_manager.panes[active_idx]
                 .get_current_path()
                 .to_path_buf();
 
-            let history = state.history_manager.get_history();
-            let font = state.theme_state.ui_font.unwrap_or_default();
-            let history_manager = state.history_manager.clone();
+            let history = state.services.history_manager.get_history();
+            let font = state.ui.theme_state.ui_font.unwrap_or_default();
+            let history_manager = state.services.history_manager.clone();
             let title = crate::fl!("toolbar-mkdir");
             (current_path, history, font, history_manager, title)
         };
@@ -137,7 +137,7 @@ impl FileOperationController {
     }
 
     pub fn handle_create_file(state: &mut WindowState, active_idx: usize) {
-        let current_path = state.pane_manager.panes[active_idx]
+        let current_path = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
             .to_path_buf();
         Self::with_file_service(state, |fs| {
@@ -164,6 +164,7 @@ impl FileOperationController {
 
         let title = crate::fl!("confirmation-title");
         if state
+            .services
             .dialog_service
             .show_confirm_dialog(Some(window), &title, &message)
         {
@@ -187,9 +188,9 @@ impl FileOperationController {
                 .to_string_lossy()
                 .to_string();
 
-            let history = state.history_manager.get_history();
-            let font = state.theme_state.ui_font.unwrap_or_default();
-            let history_manager = state.history_manager.clone();
+            let history = state.services.history_manager.get_history();
+            let font = state.ui.theme_state.ui_font.unwrap_or_default();
+            let history_manager = state.services.history_manager.clone();
             let title = crate::fl!("toolbar-rename");
             (path, current_name, history, font, history_manager, title)
         };
@@ -217,27 +218,27 @@ impl FileOperationController {
             return;
         }
 
-        let target_dir = if state.pane_manager.panes.len() > 1 {
-            let active_index = state.pane_manager.active_pane_index;
+        let target_dir = if state.ui.pane_manager.panes.len() > 1 {
+            let active_index = state.ui.pane_manager.active_pane_index;
             let target_index = if active_index == 0 { 1 } else { 0 };
             Some(
-                state.pane_manager.panes[target_index]
+                state.ui.pane_manager.panes[target_index]
                     .get_current_path()
                     .to_path_buf(),
             )
         } else {
             // 1ペインモード: ダイアログを表示
             let (history, font, history_manager, title, current_path) = {
-                let history = state.history_manager.get_history();
-                let font = state.theme_state.ui_font.unwrap_or_default();
-                let history_manager = state.history_manager.clone();
+                let history = state.services.history_manager.get_history();
+                let font = state.ui.theme_state.ui_font.unwrap_or_default();
+                let history_manager = state.services.history_manager.clone();
                 let title = if is_move {
                     crate::fl!("toolbar-move")
                 } else {
                     crate::fl!("toolbar-copy")
                 };
-                let active_idx = state.pane_manager.active_pane_index;
-                let current_path = state.pane_manager.panes[active_idx]
+                let active_idx = state.ui.pane_manager.active_pane_index;
+                let current_path = state.ui.pane_manager.panes[active_idx]
                     .get_current_path()
                     .to_string_lossy()
                     .to_string();
@@ -285,12 +286,13 @@ impl FileOperationController {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            let unique_name =
-                FileOperationLogic::generate_unique_name(&path, |p| state.file_system.exists(p));
+            let unique_name = FileOperationLogic::generate_unique_name(&path, |p| {
+                state.services.file_system.exists(p)
+            });
 
-            let history = state.history_manager.get_history();
-            let font = state.theme_state.ui_font.unwrap_or_default();
-            let history_manager = state.history_manager.clone();
+            let history = state.services.history_manager.get_history();
+            let font = state.ui.theme_state.ui_font.unwrap_or_default();
+            let history_manager = state.services.history_manager.clone();
             let title = crate::fl!("op-duplicate-title");
 
             (
@@ -326,13 +328,13 @@ impl FileOperationController {
                 return;
             }
 
-            let active_index = state.pane_manager.active_pane_index;
-            let current_path = state.pane_manager.panes[active_index]
+            let active_index = state.ui.pane_manager.active_pane_index;
+            let current_path = state.ui.pane_manager.panes[active_index]
                 .get_current_path()
                 .to_path_buf();
-            let history = state.history_manager.get_history();
-            let font = state.theme_state.ui_font.unwrap_or_default();
-            let history_manager = state.history_manager.clone();
+            let history = state.services.history_manager.get_history();
+            let font = state.ui.theme_state.ui_font.unwrap_or_default();
+            let history_manager = state.services.history_manager.clone();
             let title = crate::fl!("op-compress-title");
             (paths, current_path, history, font, history_manager, title)
         };
@@ -372,15 +374,15 @@ impl FileOperationController {
                 return;
             }
             let path = paths[0].clone();
-            let active_index = state.pane_manager.active_pane_index;
-            let current_path = state.pane_manager.panes[active_index]
+            let active_index = state.ui.pane_manager.active_pane_index;
+            let current_path = state.ui.pane_manager.panes[active_index]
                 .get_current_path()
                 .to_string_lossy()
                 .to_string();
 
-            let history = state.history_manager.get_history();
-            let font = state.theme_state.ui_font.unwrap_or_default();
-            let history_manager = state.history_manager.clone();
+            let history = state.services.history_manager.get_history();
+            let font = state.ui.theme_state.ui_font.unwrap_or_default();
+            let history_manager = state.services.history_manager.clone();
             let title = crate::fl!("toolbar-unpack");
             (path, current_path, history, font, history_manager, title)
         };

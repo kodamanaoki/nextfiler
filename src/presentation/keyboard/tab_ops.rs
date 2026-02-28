@@ -22,10 +22,10 @@ pub unsafe fn handle(
         // New Tab (Ctrl+Insert)
         let new_tab_index;
         let listview_id;
-        let pane_idx = state.pane_manager.active_pane_index;
+        let pane_idx = state.ui.pane_manager.active_pane_index;
 
         {
-            let pane = &mut state.pane_manager.panes[pane_idx];
+            let pane = &mut state.ui.pane_manager.panes[pane_idx];
             let current_path = pane.get_current_path().to_path_buf();
             new_tab_index = pane.add_tab(current_path);
 
@@ -45,13 +45,13 @@ pub unsafe fn handle(
         // Create new ListView for the new tab
         if let Ok(lv) = ListView::new(window, listview_id) {
             let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
-            boxed_lv.set_columns(&state.theme_state.theme);
+            boxed_lv.set_columns(&state.ui.theme_state.theme);
             // Apply theme and font if possible
-            if let Some(font) = state.theme_state.h_font {
-                boxed_lv.apply_theme(&state.theme_state.theme, font);
+            if let Some(font) = state.ui.theme_state.h_font {
+                boxed_lv.apply_theme(&state.ui.theme_state.theme, font);
             }
 
-            let pane = &mut state.pane_manager.panes[pane_idx];
+            let pane = &mut state.ui.pane_manager.panes[pane_idx];
             pane.active_tab_mut().list_view = Some(boxed_lv);
             if let Some(lv_ref) = &pane.active_tab().list_view {
                 lv_ref.set_visible(true);
@@ -72,12 +72,12 @@ pub unsafe fn handle(
 
     if vkey == VK_F4.0 {
         // Close Tab (Ctrl+F4)
-        let pane_idx = state.pane_manager.active_pane_index;
+        let pane_idx = state.ui.pane_manager.active_pane_index;
         let mut old_lv_handle = None;
         let success;
 
         {
-            let pane = &mut state.pane_manager.panes[pane_idx];
+            let pane = &mut state.ui.pane_manager.panes[pane_idx];
             let close_idx = pane.active_tab_index;
 
             if let Some(lv) = &pane.tabs[close_idx].list_view {
@@ -94,7 +94,7 @@ pub unsafe fn handle(
                 }
             }
 
-            let pane = &mut state.pane_manager.panes[pane_idx];
+            let pane = &mut state.ui.pane_manager.panes[pane_idx];
             if let Some(lv) = &pane.active_tab().list_view {
                 lv.set_visible(true);
             }
@@ -109,9 +109,9 @@ pub unsafe fn handle(
 
     if vkey == VK_PRIOR.0 || vkey == VK_NEXT.0 {
         // Tab switching (Ctrl+PageUp / Ctrl+PageDown)
-        let pane_idx = state.pane_manager.active_pane_index;
+        let pane_idx = state.ui.pane_manager.active_pane_index;
 
-        let pane = &mut state.pane_manager.panes[pane_idx];
+        let pane = &mut state.ui.pane_manager.panes[pane_idx];
         let tab_count = pane.tabs.len();
         if tab_count > 1 {
             // Hide current

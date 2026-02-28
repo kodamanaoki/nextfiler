@@ -52,7 +52,7 @@ impl KeyHandler for TreeViewKeyHandler {
             vkey,
             ctrl_pressed,
             is_alpha,
-            state.search_state.is_searching,
+            state.ui.search_state.is_searching,
         ) {
             provider.send_message(
                 self.main_hwnd,

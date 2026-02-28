@@ -16,26 +16,27 @@ impl PaneController {
         state: &mut WindowState,
         target_name: Option<&str>,
     ) -> Result<(), windows::core::Error> {
-        Self::refresh_pane(state, state.pane_manager.active_pane_index, target_name)
+        Self::refresh_pane(state, state.ui.pane_manager.active_pane_index, target_name)
     }
 
     pub fn refresh_all_panes(state: &mut WindowState) -> Result<(), windows::core::Error> {
-        for i in 0..state.pane_manager.panes.len() {
+        for i in 0..state.ui.pane_manager.panes.len() {
             Self::refresh_pane(state, i, None)?;
         }
         Ok(())
     }
 
     pub fn update_ui_state(state: &mut WindowState) {
-        let pane_index = state.pane_manager.active_pane_index;
-        if let Some(pane) = state.pane_manager.panes.get(pane_index) {
+        let pane_index = state.ui.pane_manager.active_pane_index;
+        if let Some(pane) = state.ui.pane_manager.panes.get(pane_index) {
             // Update Address Bar
-            if let Some(ab) = &state.ui_components.address_bar {
+            if let Some(ab) = &state.ui.ui_components.address_bar {
                 let path = pane.get_current_path();
 
                 // 表示名を取得
                 let display_name = if let VirtualPath::Shell(s) = path {
                     state
+                        .services
                         .shell_fs
                         .get_display_name(&std::path::PathBuf::from(s))
                         .unwrap_or_else(|| path.to_string_lossy())
@@ -46,7 +47,7 @@ impl PaneController {
                 ab.set_path(&display_name);
 
                 // Synch drive bar
-                if let Some(tb) = &state.ui_components.toolbar
+                if let Some(tb) = &state.ui.ui_components.toolbar
                     && let Some(db) = tb.get_drive_bar()
                 {
                     db.select_drive_from_path(&path.to_string_lossy());
@@ -60,13 +61,14 @@ impl PaneController {
 
     pub fn update_status_bar(state: &mut WindowState) {
         if let Some(pane) = state
+            .ui
             .pane_manager
             .panes
-            .get(state.pane_manager.active_pane_index)
-            && let Some(sb) = &state.ui_components.status_bar
+            .get(state.ui.pane_manager.active_pane_index)
+            && let Some(sb) = &state.ui.ui_components.status_bar
         {
-            if state.processing_tasks_count > 0 {
-                let text = crate::fl!("status-processing", count = state.processing_tasks_count);
+            if state.ui.processing_tasks_count > 0 {
+                let text = crate::fl!("status-processing", count = state.ui.processing_tasks_count);
                 sb.set_text(&text);
             } else {
                 let count = pane.active_tab().current_items.len();
@@ -81,7 +83,7 @@ impl PaneController {
         pane_index: usize,
         target_name: Option<&str>,
     ) -> Result<(), windows::core::Error> {
-        if let Some(pane) = state.pane_manager.panes.get_mut(pane_index) {
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             let tab = pane.active_tab_mut();
             if let Some(lv) = &tab.list_view {
                 // Determine selection strategy
@@ -159,7 +161,7 @@ impl PaneController {
         }
 
         // After refreshing pane, if it's the active one, update chrome
-        if pane_index == state.pane_manager.active_pane_index {
+        if pane_index == state.ui.pane_manager.active_pane_index {
             Self::update_ui_state(state);
             // Ensure status bar reflects processing state
             Self::update_status_bar(state);
@@ -170,14 +172,15 @@ impl PaneController {
 
     pub fn set_dual_mode(state: &mut WindowState, enable: bool, window: HWND) {
         if enable {
-            if state.pane_manager.panes.len() < 2 {
-                let current_path = state.pane_manager.panes[state.pane_manager.active_pane_index]
+            if state.ui.pane_manager.panes.len() < 2 {
+                let current_path = state.ui.pane_manager.panes
+                    [state.ui.pane_manager.active_pane_index]
                     .get_current_path()
                     .to_path_buf();
-                let fs = state.file_system.clone();
-                let shell_fs = state.shell_fs.clone();
-                let factory = state.archive_factory.clone_box();
-                let providers = state.archive_providers.clone();
+                let fs = state.services.file_system.clone();
+                let shell_fs = state.services.shell_fs.clone();
+                let factory = state.services.archive_factory.clone_box();
+                let providers = state.services.archive_providers.clone();
                 let mut pane = crate::presentation::components::pane::Pane::new(
                     current_path,
                     fs,
@@ -191,9 +194,9 @@ impl PaneController {
                     ListView::new(window, crate::presentation::constants::id::LIST_VIEW_2)
                 {
                     let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
-                    boxed_lv.set_columns(&state.theme_state.theme);
-                    if let Some(font) = state.theme_state.h_font {
-                        boxed_lv.apply_theme(&state.theme_state.theme, font);
+                    boxed_lv.set_columns(&state.ui.theme_state.theme);
+                    if let Some(font) = state.ui.theme_state.h_font {
+                        boxed_lv.apply_theme(&state.ui.theme_state.theme, font);
                     }
 
                     pane.active_tab_mut().list_view = Some(boxed_lv);
@@ -205,28 +208,28 @@ impl PaneController {
                     crate::presentation::constants::id::TAB_CONTROL_2,
                 ) {
                     let mut boxed_tc: Box<dyn TabControlOperation> = Box::new(tc2);
-                    if let Some(h_font) = state.theme_state.h_font {
-                        boxed_tc.apply_theme(&state.theme_state.theme, h_font);
-                    } else if let Some(ui_font) = state.theme_state.ui_font {
-                        boxed_tc.apply_theme(&state.theme_state.theme, ui_font);
+                    if let Some(h_font) = state.ui.theme_state.h_font {
+                        boxed_tc.apply_theme(&state.ui.theme_state.theme, h_font);
+                    } else if let Some(ui_font) = state.ui.theme_state.ui_font {
+                        boxed_tc.apply_theme(&state.ui.theme_state.theme, ui_font);
                     }
 
                     pane.tab_control = Some(boxed_tc);
                     pane.sync_tabs();
                 }
 
-                state.pane_manager.panes.push(pane);
+                state.ui.pane_manager.panes.push(pane);
 
                 // Populate the new pane
-                let old_index = state.pane_manager.active_pane_index;
-                state.pane_manager.active_pane_index = 1;
+                let old_index = state.ui.pane_manager.active_pane_index;
+                state.ui.pane_manager.active_pane_index = 1;
                 let _ = Self::refresh_active_pane(state, None);
-                state.pane_manager.active_pane_index = old_index;
+                state.ui.pane_manager.active_pane_index = old_index;
             }
-        } else if state.pane_manager.panes.len() > 1 {
+        } else if state.ui.pane_manager.panes.len() > 1 {
             // 2ペイン目を削除（RAIIにより自動的にリソース解放される）
-            state.pane_manager.panes.truncate(1);
-            state.pane_manager.active_pane_index = 0;
+            state.ui.pane_manager.panes.truncate(1);
+            state.ui.pane_manager.active_pane_index = 0;
         }
 
         // Ensure UI update
@@ -234,19 +237,19 @@ impl PaneController {
     }
 
     pub fn close_tab(state: &mut WindowState, window: HWND, pane_index: usize, tab_index: usize) {
-        if let Some(pane) = state.pane_manager.panes.get_mut(pane_index) {
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             if pane.tabs.len() > 1 {
                 // RAIIによりTabがドロップされる際にListViewも自動破棄される
                 pane.remove_tab(tab_index);
 
                 // Switch focus to this pane if it wasn't active
-                state.pane_manager.active_pane_index = pane_index;
+                state.ui.pane_manager.active_pane_index = pane_index;
 
                 // Refresh UI
                 let _ = Self::refresh_pane(state, pane_index, None);
 
                 // Ensure the active tab's list view is visible
-                if let Some(pane) = state.pane_manager.panes.get(pane_index)
+                if let Some(pane) = state.ui.pane_manager.panes.get(pane_index)
                     && let Some(lv) = &pane.active_tab().list_view
                 {
                     lv.set_visible(true);
@@ -272,15 +275,15 @@ impl PaneController {
                 state.restore_active_pane_focus();
             } else {
                 // Last tab in the pane
-                if state.pane_manager.panes.len() > 1 {
+                if state.ui.pane_manager.panes.len() > 1 {
                     // 2-pane mode: Close the targeted pane
                     let removed_index = pane_index;
-                    state.pane_manager.panes.remove(removed_index);
+                    state.ui.pane_manager.panes.remove(removed_index);
 
                     // If we removed the first pane (left), the second pane (right) becomes pane 0.
                     // We must update its control IDs to match the primary pane IDs.
                     if removed_index == 0
-                        && let Some(pane) = state.pane_manager.panes.first()
+                        && let Some(pane) = state.ui.pane_manager.panes.first()
                     {
                         unsafe {
                             use windows::Win32::UI::WindowsAndMessaging::{
@@ -303,7 +306,7 @@ impl PaneController {
                         }
                     }
 
-                    state.pane_manager.active_pane_index = 0;
+                    state.ui.pane_manager.active_pane_index = 0;
 
                     // レイアウトを強制更新（view_mode.rs のパターンに合わせる）
                     use windows::Win32::Foundation::{RECT, TRUE};

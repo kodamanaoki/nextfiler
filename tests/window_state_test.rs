@@ -36,11 +36,11 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
         providers,
         notifier.clone(),
     );
-    state.dialog_service = dialog_service.clone();
+    state.services.dialog_service = dialog_service.clone();
 
     // Setup FileService with mock
     let file_service = FileService::new(notifier, fs.clone());
-    state.file_service = Some(file_service);
+    state.services.file_service = Some(file_service);
 
     (state, fs, dialog_service)
 }
@@ -48,19 +48,19 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
 #[test]
 fn test_handle_file_op_complete_success() {
     let (mut state, _, _) = setup_window_state();
-    state.processing_tasks_count = 1;
+    state.ui.processing_tasks_count = 1;
 
     // Simulate completion with success (error_ptr = 0)
     state.handle_file_op_complete(HWND(std::ptr::null_mut()), file_op::DELETE_ITEMS, 0);
 
-    assert_eq!(state.processing_tasks_count, 0);
-    assert!(state.progress_dialog.is_none());
+    assert_eq!(state.ui.processing_tasks_count, 0);
+    assert!(state.ui.progress_dialog.is_none());
 }
 
 #[test]
 fn test_handle_file_op_complete_error() {
     let (mut state, _, dialog_service) = setup_window_state();
-    state.processing_tasks_count = 1;
+    state.ui.processing_tasks_count = 1;
 
     // Simulate completion with error (AppError::Io)
     let error = nextfiler::domain::error::AppError::Io(std::io::Error::new(
@@ -71,7 +71,7 @@ fn test_handle_file_op_complete_error() {
 
     state.handle_file_op_complete(HWND(std::ptr::null_mut()), file_op::DELETE_ITEMS, error_ptr);
 
-    assert_eq!(state.processing_tasks_count, 0);
+    assert_eq!(state.ui.processing_tasks_count, 0);
 
     // Check if error dialog was shown
     let calls = dialog_service.error_calls.lock().unwrap();
@@ -95,7 +95,7 @@ fn test_handle_delete_paths_triggers_service() {
 
     state.handle_delete_paths(paths.clone(), HWND(std::ptr::null_mut()));
 
-    assert_eq!(state.processing_tasks_count, 1);
+    assert_eq!(state.ui.processing_tasks_count, 1);
 
     // FileService の非同期実行を待つ
     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -112,7 +112,7 @@ fn test_handle_delete_paths_triggers_service() {
 #[test]
 fn test_handle_file_op_progress_creates_dialog() {
     let (mut state, _, _) = setup_window_state();
-    assert!(state.progress_dialog.is_none());
+    assert!(state.ui.progress_dialog.is_none());
 
     let info = Box::new(nextfiler::domain::file_system::ProgressInfo {
         total_items: 10,
@@ -125,7 +125,7 @@ fn test_handle_file_op_progress_creates_dialog() {
 
     state.handle_file_op_progress(HWND(std::ptr::null_mut()), info_ptr);
 
-    assert!(state.progress_dialog.is_some());
+    assert!(state.ui.progress_dialog.is_some());
 }
 
 #[test]
@@ -142,10 +142,10 @@ fn test_close_last_tab_dual_pane_left() {
         factory.clone_box(),
         providers.clone(),
     );
-    state.pane_manager.panes.push(pane2);
-    assert_eq!(state.pane_manager.panes.len(), 2);
+    state.ui.pane_manager.panes.push(pane2);
+    assert_eq!(state.ui.pane_manager.panes.len(), 2);
     assert_eq!(
-        state.pane_manager.panes[1].tabs[0]
+        state.ui.pane_manager.panes[1].tabs[0]
             .navigator
             .get_current_path()
             .to_string_lossy(),
@@ -156,10 +156,10 @@ fn test_close_last_tab_dual_pane_left() {
     state.close_tab(HWND(std::ptr::null_mut()), 0, 0);
 
     // Verify
-    assert_eq!(state.pane_manager.panes.len(), 1);
+    assert_eq!(state.ui.pane_manager.panes.len(), 1);
     // The remaining pane should be the one that was at index 1 (D:\)
     assert_eq!(
-        state.pane_manager.panes[0].tabs[0]
+        state.ui.pane_manager.panes[0].tabs[0]
             .navigator
             .get_current_path()
             .to_string_lossy(),
@@ -180,17 +180,17 @@ fn test_close_last_tab_dual_pane_right() {
         factory.clone_box(),
         providers.clone(),
     );
-    state.pane_manager.panes.push(pane2);
-    assert_eq!(state.pane_manager.panes.len(), 2);
+    state.ui.pane_manager.panes.push(pane2);
+    assert_eq!(state.ui.pane_manager.panes.len(), 2);
 
     // Close the last tab of Pane 1 (Right)
     state.close_tab(HWND(std::ptr::null_mut()), 1, 0);
 
     // Verify
-    assert_eq!(state.pane_manager.panes.len(), 1);
+    assert_eq!(state.ui.pane_manager.panes.len(), 1);
     // The remaining pane should be the one that was at index 0 (C:\test)
     assert_eq!(
-        state.pane_manager.panes[0].tabs[0]
+        state.ui.pane_manager.panes[0].tabs[0]
             .navigator
             .get_current_path()
             .to_string_lossy(),

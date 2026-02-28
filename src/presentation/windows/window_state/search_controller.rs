@@ -9,11 +9,11 @@ impl WindowState {
         use crate::presentation::constants::{time, timer};
         use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
-        self.search_state.is_searching = true;
-        self.search_state.query.clear();
-        self.search_state.query.push(c);
-        self.search_state.last_input = Instant::now();
-        self.search_state.last_match_index = None;
+        self.ui.search_state.is_searching = true;
+        self.ui.search_state.query.clear();
+        self.ui.search_state.query.push(c);
+        self.ui.search_state.last_input = Instant::now();
+        self.ui.search_state.last_match_index = None;
 
         unsafe {
             let _ = SetTimer(
@@ -30,9 +30,9 @@ impl WindowState {
         use crate::presentation::constants::timer;
         use windows::Win32::UI::WindowsAndMessaging::KillTimer;
 
-        self.search_state.is_searching = false;
-        self.search_state.query.clear();
-        self.search_state.last_match_index = None;
+        self.ui.search_state.is_searching = false;
+        self.ui.search_state.query.clear();
+        self.ui.search_state.last_match_index = None;
 
         unsafe {
             let _ = KillTimer(Some(window), timer::SEARCH_TIMER_ID);
@@ -43,10 +43,11 @@ impl WindowState {
     /// start_after: このインデックスの次から検索を開始 (Noneなら先頭から)
     pub fn find_matching_item_from(&self, start_after: Option<i32>) -> Option<i32> {
         let pane = self
+            .ui
             .pane_manager
             .panes
-            .get(self.pane_manager.active_pane_index)?;
-        let query_lower = self.search_state.query.to_lowercase();
+            .get(self.ui.pane_manager.active_pane_index)?;
+        let query_lower = self.ui.search_state.query.to_lowercase();
         let item_count = pane.active_tab().current_items.len() as i32;
 
         if item_count == 0 {

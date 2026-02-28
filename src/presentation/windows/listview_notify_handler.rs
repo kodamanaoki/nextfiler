@@ -41,8 +41,8 @@ pub unsafe fn handle(
                 }
             } else if vkey == VK_BACK.0 {
                 // Backspace - Go up
-                let active_idx = state.pane_manager.active_pane_index;
-                let current_path = state.pane_manager.panes[active_idx]
+                let active_idx = state.ui.pane_manager.active_pane_index;
+                let current_path = state.ui.pane_manager.panes[active_idx]
                     .active_tab()
                     .navigator
                     .get_current_path()
@@ -50,7 +50,7 @@ pub unsafe fn handle(
                 // 遷移前のフォルダ名を取得（フォーカス復帰用）
                 let target_name = current_path.file_name();
 
-                if state.pane_manager.panes[active_idx]
+                if state.ui.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .go_up()
@@ -65,12 +65,14 @@ pub unsafe fn handle(
         let nmhdr = lparam.0 as *const NMHDR;
         let id_from = unsafe { (*nmhdr).idFrom } as i32;
         if id_from == id::LIST_VIEW || id_from == id::LIST_VIEW_2 {
-            let active_idx = state.pane_manager.active_pane_index;
+            let active_idx = state.ui.pane_manager.active_pane_index;
             let mut target_select_name = Some("".to_string()); // Default to reset to top
 
-            if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view
+            if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
+                .active_tab()
+                .list_view
                 && let Some(index) = lv.get_focused_item_index()
-                && let Some(item) = state.pane_manager.panes[active_idx]
+                && let Some(item) = state.ui.pane_manager.panes[active_idx]
                     .active_tab()
                     .current_items
                     .get(index as usize)
@@ -78,7 +80,7 @@ pub unsafe fn handle(
                 match item.file_type {
                     crate::domain::FileType::ParentDir => {
                         // 遷移前のフォルダ名（現在のカレント）を取得
-                        let current_path = state.pane_manager.panes[active_idx]
+                        let current_path = state.ui.pane_manager.panes[active_idx]
                             .active_tab()
                             .navigator
                             .get_current_path()
@@ -87,7 +89,7 @@ pub unsafe fn handle(
                             target_select_name = Some(name);
                         }
 
-                        if state.pane_manager.panes[active_idx]
+                        if state.ui.pane_manager.panes[active_idx]
                             .active_tab_mut()
                             .navigator
                             .go_up()
@@ -104,14 +106,14 @@ pub unsafe fn handle(
                             VirtualPath::from_string(&item.path.to_string_lossy())
                         } else {
                             // 相対的な場合は結合
-                            let current = state.pane_manager.panes[active_idx]
+                            let current = state.ui.pane_manager.panes[active_idx]
                                 .active_tab()
                                 .navigator
                                 .get_current_path();
                             current.join(&item.name)
                         };
 
-                        if state.pane_manager.panes[active_idx]
+                        if state.ui.pane_manager.panes[active_idx]
                             .active_tab_mut()
                             .navigator
                             .set_path(target_path)
@@ -127,7 +129,7 @@ pub unsafe fn handle(
                             archive_path: path,
                             internal_path: PathBuf::from(""),
                         };
-                        if state.pane_manager.panes[active_idx]
+                        if state.ui.pane_manager.panes[active_idx]
                             .active_tab_mut()
                             .navigator
                             .set_path(new_path)
@@ -165,14 +167,14 @@ pub unsafe fn handle(
 
             // 更新 active_pane_index
             if id_from == crate::presentation::constants::id::LIST_VIEW {
-                state.pane_manager.active_pane_index = 0;
+                state.ui.pane_manager.active_pane_index = 0;
             } else if id_from == crate::presentation::constants::id::LIST_VIEW_2 {
-                state.pane_manager.active_pane_index = 1;
+                state.ui.pane_manager.active_pane_index = 1;
             }
 
-            state.layout_state.last_focused_pane =
+            state.ui.layout_state.last_focused_pane =
                 crate::presentation::windows::window_state::FocusedPane::ListView;
-            state.last_focused_hwnd = Some(hwnd_from);
+            state.ui.last_focused_hwnd = Some(hwnd_from);
         }
         return Some(LRESULT(0));
     } else if code == NM_CLICK {
@@ -193,8 +195,8 @@ pub unsafe fn handle(
             if unsafe { (*item_activate).iItem } == -1 {
                 // Clicked on whitespace
                 if let Some(idx) = new_pane_index {
-                    state.pane_manager.active_pane_index = idx;
-                    if let Some(lv) = &state.pane_manager.panes[idx].active_tab().list_view {
+                    state.ui.pane_manager.active_pane_index = idx;
+                    if let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view {
                         lv.set_focus();
                         lv.select_all(false);
                     }
@@ -203,7 +205,7 @@ pub unsafe fn handle(
                 }
                 suppress_default = true;
             } else if let Some(idx) = new_pane_index {
-                state.pane_manager.active_pane_index = idx;
+                state.ui.pane_manager.active_pane_index = idx;
 
                 // Check if modifiers are pressed
                 let _ctrl_pressed = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
@@ -229,9 +231,9 @@ pub unsafe fn handle(
                 let new_state_image =
                     (nmlv.uNewState & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0) >> 12;
 
-                let active_idx = state.pane_manager.active_pane_index;
+                let active_idx = state.ui.pane_manager.active_pane_index;
                 if old_state_image != new_state_image
-                    && let Some(pane) = state.pane_manager.panes.get(active_idx)
+                    && let Some(pane) = state.ui.pane_manager.panes.get(active_idx)
                     && let Some(item) = pane.active_tab().current_items.first()
                     && item.name == ".."
                 {

@@ -65,8 +65,8 @@ impl FileOpsHandler {
         }
 
         if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
-            let active_idx = state.pane_manager.active_pane_index;
-            let active_pane = &state.pane_manager.panes[active_idx];
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            let active_pane = &state.ui.pane_manager.panes[active_idx];
             if let Some(lv) = &active_pane.active_tab().list_view
                 && let Some(index) = lv.get_focused_item_index()
                 && let Some(item) = active_pane.active_tab().current_items.get(index as usize)
@@ -75,21 +75,21 @@ impl FileOpsHandler {
                 let dialog =
                     crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
                         window,
-                        state.history_manager.clone(),
+                        state.services.history_manager.clone(),
                     );
                 if let Some(new_name) = dialog
                     .show(
                         &crate::fl!("toolbar-rename"),
                         &current_name,
-                        state.history_manager.get_history(),
-                        state.theme_state.ui_font.unwrap_or_default(),
+                        state.services.history_manager.get_history(),
+                        state.ui.theme_state.ui_font.unwrap_or_default(),
                     )
                     .unwrap_or_else(|e| {
                         log::error!("FileOperationDialog::show failed: {}", e);
                         None
                     })
                     && new_name != current_name
-                    && let Some(fs) = &state.file_service
+                    && let Some(fs) = &state.services.file_service
                 {
                     fs.request_rename(item.path.clone(), new_name, Some(window));
                 }
@@ -99,7 +99,7 @@ impl FileOpsHandler {
         }
 
         if id_val == menu::IDM_FILE_PROPERTIES {
-            state.handle_show_properties(state.pane_manager.active_pane_index, window);
+            state.handle_show_properties(state.ui.pane_manager.active_pane_index, window);
             return Some(LRESULT(0));
         }
 

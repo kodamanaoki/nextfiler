@@ -4,7 +4,7 @@ use windows::Win32::Foundation::HWND;
 
 impl WindowState {
     pub fn handle_file_op_cancel(&mut self, _window: HWND) {
-        if let Some(fs) = &self.file_service {
+        if let Some(fs) = &self.services.file_service {
             fs.cancel_current_operation();
         }
     }

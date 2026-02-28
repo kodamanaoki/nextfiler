@@ -26,7 +26,7 @@ impl MainWindowLayout {
     }
 
     unsafe fn layout_header(hdwp: &mut HDWP, state: &mut WindowState, width: i32) -> i32 {
-        let theme = &state.theme_state.theme;
+        let theme = &state.ui.theme_state.theme;
         let top_margin = theme.scale(layout::TOP_MARGIN);
         let side_margin = theme.scale(layout::SIDE_MARGIN);
 
@@ -44,7 +44,7 @@ impl MainWindowLayout {
         let total_header_height = tb_y + tb_height + bottom_gap;
 
         // 1. Address Bar
-        if let Some(ab) = &state.ui_components.address_bar {
+        if let Some(ab) = &state.ui.ui_components.address_bar {
             let dropdown_height = theme.scale(200);
             ab.set_item_height(-1, ab_height);
 
@@ -64,7 +64,7 @@ impl MainWindowLayout {
         }
 
         // 2. Toolbar
-        if let Some(tb) = &mut state.ui_components.toolbar {
+        if let Some(tb) = &mut state.ui.ui_components.toolbar {
             tb.resize(side_margin, tb_y, width - side_margin * 2, tb_height);
         }
 
@@ -77,9 +77,9 @@ impl MainWindowLayout {
         width: i32,
         height: i32,
     ) -> i32 {
-        let theme = &state.theme_state.theme;
+        let theme = &state.ui.theme_state.theme;
         let sb_height = theme.scale(layout::STATUS_BAR_HEIGHT);
-        if let Some(sb) = &state.ui_components.status_bar {
+        if let Some(sb) = &state.ui.ui_components.status_bar {
             *hdwp = unsafe {
                 DeferWindowPos(
                     *hdwp,
@@ -105,7 +105,7 @@ impl MainWindowLayout {
         header_height: i32,
         sb_height: i32,
     ) {
-        let gap = state.theme_state.theme.scale(layout::SIDE_MARGIN);
+        let gap = state.ui.theme_state.theme.scale(layout::SIDE_MARGIN);
         let list_y = header_height;
         let list_height = if height > header_height + sb_height {
             height - header_height - sb_height
@@ -113,14 +113,14 @@ impl MainWindowLayout {
             0
         };
 
-        let tree_width = if state.layout_state.show_tree_view {
-            (width as f32 * state.layout_state.tree_splitter_pos) as i32
+        let tree_width = if state.ui.layout_state.show_tree_view {
+            (width as f32 * state.ui.layout_state.tree_splitter_pos) as i32
         } else {
             0
         };
 
-        if let Some(tv) = &state.tree_view_state.view {
-            let cmd = if state.layout_state.show_tree_view {
+        if let Some(tv) = &state.ui.tree_view_state.view {
+            let cmd = if state.ui.layout_state.show_tree_view {
                 SW_SHOW
             } else {
                 SW_HIDE
@@ -129,7 +129,7 @@ impl MainWindowLayout {
                 windows::Win32::UI::WindowsAndMessaging::ShowWindow(tv.get_handle(), cmd)
             };
 
-            if state.layout_state.show_tree_view {
+            if state.ui.layout_state.show_tree_view {
                 *hdwp = unsafe {
                     DeferWindowPos(
                         *hdwp,
@@ -147,7 +147,7 @@ impl MainWindowLayout {
         }
 
         // List View Content Area
-        let content_x = if state.layout_state.show_tree_view {
+        let content_x = if state.ui.layout_state.show_tree_view {
             tree_width + gap
         } else {
             0
@@ -171,13 +171,13 @@ impl MainWindowLayout {
         list_y: i32,
         list_height: i32,
     ) {
-        let theme = &state.theme_state.theme;
-        let pane_count = state.pane_manager.panes.len();
+        let theme = &state.ui.theme_state.theme;
+        let pane_count = state.ui.pane_manager.panes.len();
         let tab_height = theme.scale(layout::TAB_CONTROL_HEIGHT);
         let gap = theme.scale(layout::SIDE_MARGIN);
 
         if pane_count == 1 {
-            let pane = &mut state.pane_manager.panes[0];
+            let pane = &mut state.ui.pane_manager.panes[0];
             if let Some(tc) = &pane.tab_control {
                 *hdwp = unsafe {
                     DeferWindowPos(
@@ -209,12 +209,13 @@ impl MainWindowLayout {
                 };
             }
         } else if pane_count == 2 {
-            let split_x_rel = (state.layout_state.pane_splitter_pos * content_width as f32) as i32;
+            let split_x_rel =
+                (state.ui.layout_state.pane_splitter_pos * content_width as f32) as i32;
             let split_x_abs = content_x + split_x_rel;
 
             // Left Pane (Pane 0)
             {
-                let pane = &mut state.pane_manager.panes[0];
+                let pane = &mut state.ui.pane_manager.panes[0];
                 let w = split_x_rel - gap;
                 if let Some(tc) = &pane.tab_control {
                     *hdwp = unsafe {
@@ -249,7 +250,7 @@ impl MainWindowLayout {
             }
             // Right Pane (Pane 1)
             {
-                let pane = &mut state.pane_manager.panes[1];
+                let pane = &mut state.ui.pane_manager.panes[1];
                 let x = split_x_abs + gap;
                 let w = content_width - split_x_rel - gap;
                 if let Some(tc) = &pane.tab_control {
@@ -295,18 +296,18 @@ impl MainWindowLayout {
         x: i32,
         _y: i32,
     ) -> bool {
-        let count = state.pane_manager.panes.len();
+        let count = state.ui.pane_manager.panes.len();
 
         let mut rect = RECT::default();
         unsafe {
             let _ = GetClientRect(window, &mut rect);
         }
         let width = rect.right - rect.left;
-        let theme = &state.theme_state.theme;
+        let theme = &state.ui.theme_state.theme;
         let gap = theme.scale(layout::SIDE_MARGIN);
 
-        let tree_width = if state.layout_state.show_tree_view {
-            (width as f32 * state.layout_state.tree_splitter_pos) as i32
+        let tree_width = if state.ui.layout_state.show_tree_view {
+            (width as f32 * state.ui.layout_state.tree_splitter_pos) as i32
         } else {
             0
         };
@@ -318,11 +319,11 @@ impl MainWindowLayout {
         };
 
         // Check Tree Splitter
-        if state.layout_state.show_tree_view
+        if state.ui.layout_state.show_tree_view
             && (x - tree_width).abs() < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE)
         {
             log::info!("[MainWindowLayout] Clicking Tree Splitter");
-            state.layout_state.is_dragging_tree_splitter = true;
+            state.ui.layout_state.is_dragging_tree_splitter = true;
             unsafe {
                 SetCapture(window);
             }
@@ -331,12 +332,13 @@ impl MainWindowLayout {
 
         // Check Pane Splitter
         if count == 2 {
-            let split_x_rel = (state.layout_state.pane_splitter_pos * content_width as f32) as i32;
+            let split_x_rel =
+                (state.ui.layout_state.pane_splitter_pos * content_width as f32) as i32;
             let split_x_abs = content_x + split_x_rel;
 
             if (x - split_x_abs).abs() < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE) {
                 log::info!("[MainWindowLayout] Clicking Pane Splitter");
-                state.layout_state.is_dragging_pane_splitter = true;
+                state.ui.layout_state.is_dragging_pane_splitter = true;
                 unsafe {
                     SetCapture(window);
                 }
@@ -352,12 +354,12 @@ impl MainWindowLayout {
     /// This function is unsafe because it releases Win32 mouse capture.
     pub unsafe fn handle_lbutton_up(_window: HWND, state: &mut WindowState) {
         let mut released = false;
-        if state.layout_state.is_dragging_pane_splitter {
-            state.layout_state.is_dragging_pane_splitter = false;
+        if state.ui.layout_state.is_dragging_pane_splitter {
+            state.ui.layout_state.is_dragging_pane_splitter = false;
             released = true;
         }
-        if state.layout_state.is_dragging_tree_splitter {
-            state.layout_state.is_dragging_tree_splitter = false;
+        if state.ui.layout_state.is_dragging_tree_splitter {
+            state.ui.layout_state.is_dragging_tree_splitter = false;
             released = true;
         }
 
@@ -372,18 +374,18 @@ impl MainWindowLayout {
     ///
     /// This function is unsafe because it handles Win32 mouse movement and coordinate transformations.
     pub unsafe fn handle_mouse_move(window: HWND, state: &mut WindowState, x: i32, _y: i32) {
-        let count = state.pane_manager.panes.len();
+        let count = state.ui.pane_manager.panes.len();
 
         let mut rect = RECT::default();
         unsafe {
             let _ = GetClientRect(window, &mut rect);
         }
         let width = rect.right - rect.left;
-        let theme = &state.theme_state.theme;
+        let theme = &state.ui.theme_state.theme;
         let gap = theme.scale(layout::SIDE_MARGIN);
 
-        let tree_width = if state.layout_state.show_tree_view {
-            (width as f32 * state.layout_state.tree_splitter_pos) as i32
+        let tree_width = if state.ui.layout_state.show_tree_view {
+            (width as f32 * state.ui.layout_state.tree_splitter_pos) as i32
         } else {
             0
         };
@@ -395,20 +397,20 @@ impl MainWindowLayout {
         };
 
         let split_x_rel = if count == 2 {
-            (state.layout_state.pane_splitter_pos * content_width as f32) as i32
+            (state.ui.layout_state.pane_splitter_pos * content_width as f32) as i32
         } else {
             0
         };
         let split_x_abs = content_x + split_x_rel;
 
         // Cursor change logic
-        let near_tree_split = state.layout_state.show_tree_view
+        let near_tree_split = state.ui.layout_state.show_tree_view
             && (x - tree_width).abs() < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE);
         let near_pane_split = count == 2
             && (x - split_x_abs).abs() < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE);
 
-        if state.layout_state.is_dragging_pane_splitter
-            || state.layout_state.is_dragging_tree_splitter
+        if state.ui.layout_state.is_dragging_pane_splitter
+            || state.ui.layout_state.is_dragging_tree_splitter
             || near_tree_split
             || near_pane_split
         {
@@ -419,10 +421,10 @@ impl MainWindowLayout {
         }
 
         // Handle Tree Resize
-        if state.layout_state.is_dragging_tree_splitter && width > 0 {
+        if state.ui.layout_state.is_dragging_tree_splitter && width > 0 {
             let mut new_pos = x as f32 / width as f32;
             new_pos = new_pos.clamp(0.1, 0.5); // Limit free view to 50% max for sanity
-            state.layout_state.tree_splitter_pos = new_pos;
+            state.ui.layout_state.tree_splitter_pos = new_pos;
             unsafe {
                 let mut rect = RECT::default();
                 let _ = GetClientRect(window, &mut rect);
@@ -433,12 +435,12 @@ impl MainWindowLayout {
         }
 
         // Handle Pane Resize
-        if state.layout_state.is_dragging_pane_splitter && content_width > 0 {
+        if state.ui.layout_state.is_dragging_pane_splitter && content_width > 0 {
             // Rel position relative to content area
             let rel_x = x - content_x; // x relative to content start
             let mut new_pos = rel_x as f32 / content_width as f32;
             new_pos = new_pos.clamp(0.1, 0.9);
-            state.layout_state.pane_splitter_pos = new_pos;
+            state.ui.layout_state.pane_splitter_pos = new_pos;
             unsafe {
                 let mut rect = RECT::default();
                 let _ = GetClientRect(window, &mut rect);

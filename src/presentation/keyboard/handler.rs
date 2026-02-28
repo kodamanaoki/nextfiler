@@ -28,6 +28,7 @@ impl KeyboardHandler {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
         let focus_hwnd = unsafe { GetFocus() };
         let is_tree_focus = state
+            .ui
             .tree_view_state
             .view
             .as_ref()
@@ -38,7 +39,7 @@ impl KeyboardHandler {
             return res;
         } else {
             // 検索キー以外が入力された場合、検索中であればキャンセルする
-            if state.search_state.is_searching {
+            if state.ui.search_state.is_searching {
                 state.end_search(window);
                 state.update_ui_state();
             }
@@ -50,7 +51,7 @@ impl KeyboardHandler {
         }
 
         // 検索中ならコマンドキー押下で検索終了
-        if state.search_state.is_searching && is_command_key(vkey) {
+        if state.ui.search_state.is_searching && is_command_key(vkey) {
             state.end_search(window);
             state.update_ui_state();
         }

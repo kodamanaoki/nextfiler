@@ -26,7 +26,8 @@ pub unsafe fn handle(
             let x = (lparam.0 & 0xFFFF) as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i32;
             if unsafe { MainWindowLayout::handle_lbutton_down(hwnd, state, x, y) } {
-                if let Some(lv) = &state.pane_manager.panes[state.pane_manager.active_pane_index]
+                if let Some(lv) = &state.ui.pane_manager.panes
+                    [state.ui.pane_manager.active_pane_index]
                     .active_tab()
                     .list_view
                 {

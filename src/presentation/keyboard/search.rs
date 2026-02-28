@@ -19,11 +19,11 @@ impl KeyboardHandler {
         // Ctrlキー押下時: 常に検索入力として処理（新規開始または追加）
         if ctrl_pressed {
             let c_lower = c.to_ascii_lowercase();
-            if state.search_state.is_searching
-                && state.search_state.query.len() == 1
-                && state.search_state.query.starts_with(c_lower)
+            if state.ui.search_state.is_searching
+                && state.ui.search_state.query.len() == 1
+                && state.ui.search_state.query.starts_with(c_lower)
             {
-                state.search_state.last_input = std::time::Instant::now();
+                state.ui.search_state.last_input = std::time::Instant::now();
                 Self::perform_search_and_jump(state, true);
                 // タイマーリセットのために再設定
                 use crate::presentation::constants::{time, timer};
@@ -42,7 +42,7 @@ impl KeyboardHandler {
 
                 {
                     let active_pane =
-                        &state.pane_manager.panes[state.pane_manager.active_pane_index];
+                        &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index];
                     if let Some(lv) = &active_pane.active_tab().list_view
                         && let Some(idx) = lv.get_focused_item_index()
                         && let Some(item) = active_pane.active_tab().current_items.get(idx as usize)
@@ -56,7 +56,7 @@ impl KeyboardHandler {
                 state.start_search(window, c);
 
                 if start_from_current {
-                    state.search_state.last_match_index = current_focused_index;
+                    state.ui.search_state.last_match_index = current_focused_index;
                     Self::perform_search_and_jump(state, true);
                 } else {
                     Self::perform_search_and_jump(state, false);
@@ -66,7 +66,7 @@ impl KeyboardHandler {
         }
 
         // Ctrlなし: 検索中なら文字追加として処理
-        if state.search_state.is_searching {
+        if state.ui.search_state.is_searching {
             Self::handle_search_input(state, window, c);
             return Some(LRESULT(0));
         }
@@ -76,13 +76,13 @@ impl KeyboardHandler {
 
     pub fn perform_search_and_jump(state: &mut WindowState, find_next: bool) {
         let start_from = if find_next {
-            state.search_state.last_match_index
+            state.ui.search_state.last_match_index
         } else {
             None
         };
 
         if let Some(index) = state.find_matching_item_from(start_from) {
-            if let Some(lv) = &state.pane_manager.panes[state.pane_manager.active_pane_index]
+            if let Some(lv) = &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
                 .active_tab()
                 .list_view
             {
@@ -90,11 +90,11 @@ impl KeyboardHandler {
                 lv.set_selected_item(index);
                 lv.ensure_visible(index);
             }
-            state.search_state.last_match_index = Some(index);
+            state.ui.search_state.last_match_index = Some(index);
         }
 
-        if let Some(sb) = &state.ui_components.status_bar {
-            sb.set_text(&format!("Search: {}", state.search_state.query));
+        if let Some(sb) = &state.ui.ui_components.status_bar {
+            sb.set_text(&format!("Search: {}", state.ui.search_state.query));
         }
     }
 
@@ -104,7 +104,7 @@ impl KeyboardHandler {
         c: char,
     ) {
         let c_lower = c.to_ascii_lowercase();
-        let current_query = state.search_state.query.clone();
+        let current_query = state.ui.search_state.query.clone();
 
         // タイマーリセット
         use crate::presentation::constants::{time, timer};
@@ -119,21 +119,21 @@ impl KeyboardHandler {
         }
 
         if current_query.len() == 1 && current_query.starts_with(c_lower) {
-            state.search_state.last_input = std::time::Instant::now();
+            state.ui.search_state.last_input = std::time::Instant::now();
             Self::perform_search_and_jump(state, true);
         } else {
             let combined_query = format!("{}{}", current_query, c_lower);
-            state.search_state.query = combined_query.clone();
+            state.ui.search_state.query = combined_query.clone();
 
             if state.find_matching_item_from(None).is_some() {
-                state.search_state.last_input = std::time::Instant::now();
-                state.search_state.last_match_index = None;
+                state.ui.search_state.last_input = std::time::Instant::now();
+                state.ui.search_state.last_match_index = None;
                 Self::perform_search_and_jump(state, false);
             } else {
-                state.search_state.query.clear();
-                state.search_state.query.push(c_lower);
-                state.search_state.last_input = std::time::Instant::now();
-                state.search_state.last_match_index = None;
+                state.ui.search_state.query.clear();
+                state.ui.search_state.query.push(c_lower);
+                state.ui.search_state.last_input = std::time::Instant::now();
+                state.ui.search_state.last_match_index = None;
                 Self::perform_search_and_jump(state, false);
             }
         }

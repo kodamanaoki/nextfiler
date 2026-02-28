@@ -49,23 +49,24 @@ pub unsafe fn handle(
             let state = unsafe { &mut *state_ptr };
 
             // 1. Update state
-            state.theme_state.update_dpi(dpi);
+            state.ui.theme_state.update_dpi(dpi);
 
             // 2. Re-create fonts
-            if let Some(h_font) = state.theme_state.h_font {
+            if let Some(h_font) = state.ui.theme_state.h_font {
                 unsafe {
                     let _ = DeleteObject(h_font.into());
                 }
             }
-            if let Some(ui_font) = state.theme_state.ui_font {
+            if let Some(ui_font) = state.ui.theme_state.ui_font {
                 unsafe {
                     let _ = DeleteObject(ui_font.into());
                 }
             }
-            state.theme_state.h_font =
-                Some(state.theme_state.theme.create_font().unwrap_or_default());
-            state.theme_state.ui_font = Some(
+            state.ui.theme_state.h_font =
+                Some(state.ui.theme_state.theme.create_font().unwrap_or_default());
+            state.ui.theme_state.ui_font = Some(
                 state
+                    .ui
                     .theme_state
                     .theme
                     .create_system_menu_font()
@@ -92,7 +93,7 @@ pub unsafe fn handle(
             state.update_fonts();
 
             // 5. Update Toolbar icons
-            if let Some(tb) = &mut state.ui_components.toolbar {
+            if let Some(tb) = &mut state.ui.ui_components.toolbar {
                 let _ = tb.update_icons(dpi);
             }
 
@@ -116,9 +117,9 @@ pub unsafe fn handle(
                 unsafe {
                     let state = &*state_ptr;
                     (*minmax).ptMinTrackSize.x =
-                        state.theme_state.theme.scale(layout::MIN_WINDOW_WIDTH);
+                        state.ui.theme_state.theme.scale(layout::MIN_WINDOW_WIDTH);
                     (*minmax).ptMinTrackSize.y =
-                        state.theme_state.theme.scale(layout::MIN_WINDOW_HEIGHT);
+                        state.ui.theme_state.theme.scale(layout::MIN_WINDOW_HEIGHT);
                 }
             }
             Some(LRESULT(0))

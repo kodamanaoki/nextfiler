@@ -51,7 +51,7 @@ fn test_handle_view_settings_theme() {
     );
     assert!(res.is_some());
     assert_eq!(
-        setup.state.theme_state.theme.mode,
+        setup.state.ui.theme_state.theme.mode,
         crate::presentation::theme::ThemeMode::Light
     );
 
@@ -63,7 +63,7 @@ fn test_handle_view_settings_theme() {
     );
     assert!(res.is_some());
     assert_eq!(
-        setup.state.theme_state.theme.mode,
+        setup.state.ui.theme_state.theme.mode,
         crate::presentation::theme::ThemeMode::Dark
     );
 }
@@ -72,16 +72,22 @@ fn test_handle_view_settings_tree_toggle() {
     let mut setup = TestSetup::new();
     let window = HWND(std::ptr::null_mut());
 
-    let initial_tree_view = setup.state.layout_state.show_tree_view;
+    let initial_tree_view = setup.state.ui.layout_state.show_tree_view;
 
     let res = ViewHandler::handle(window, &mut setup.state, menu::IDM_VIEW_TREE as u32);
     assert!(res.is_some());
-    assert_ne!(setup.state.layout_state.show_tree_view, initial_tree_view);
+    assert_ne!(
+        setup.state.ui.layout_state.show_tree_view,
+        initial_tree_view
+    );
 
     // Toggle back
     let res = ViewHandler::handle(window, &mut setup.state, menu::IDM_VIEW_TREE as u32);
     assert!(res.is_some());
-    assert_eq!(setup.state.layout_state.show_tree_view, initial_tree_view);
+    assert_eq!(
+        setup.state.ui.layout_state.show_tree_view,
+        initial_tree_view
+    );
 }
 
 #[test]

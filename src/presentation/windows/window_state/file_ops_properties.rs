@@ -59,12 +59,12 @@ impl WindowState {
             .show(
                 &name,
                 attributes,
-                self.theme_state.ui_font.unwrap_or_default(),
+                self.ui.theme_state.ui_font.unwrap_or_default(),
             )
             .unwrap_or_else(|e| {
                 log::error!("PropertyDialog::show failed: {}", e);
                 crate::presentation::error_notification::ErrorPresenter::show_error(
-                    self.dialog_service.as_ref(),
+                    self.services.dialog_service.as_ref(),
                     Some(window),
                     &crate::fl!("error-property-change-title"),
                     &crate::domain::error::AppError::Unknown(e.to_string()),
@@ -72,12 +72,12 @@ impl WindowState {
                 None
             })
             && new_attributes != attributes
-            && self.file_service.is_some()
+            && self.services.file_service.is_some()
         {
-            self.processing_tasks_count += 1;
+            self.ui.processing_tasks_count += 1;
             self.update_status_bar();
 
-            if let Some(fs) = &self.file_service {
+            if let Some(fs) = &self.services.file_service {
                 fs.request_change_attributes(path, new_attributes);
             }
         }
@@ -86,7 +86,7 @@ impl WindowState {
 
     pub fn handle_update_timestamp(&mut self, active_idx: usize, window: HWND) {
         let (targets, default_time) = {
-            let pane = &self.pane_manager.panes[active_idx];
+            let pane = &self.ui.pane_manager.panes[active_idx];
             let mut targets = Vec::new();
             let mut default_time = SystemTime::now();
 
@@ -149,12 +149,12 @@ impl WindowState {
             .show(
                 &title,
                 default_time,
-                self.theme_state.ui_font.unwrap_or_default(),
+                self.ui.theme_state.ui_font.unwrap_or_default(),
             )
             .unwrap_or_else(|e| {
                 log::error!("TimestampDialog::show failed: {}", e);
                 crate::presentation::error_notification::ErrorPresenter::show_error(
-                    self.dialog_service.as_ref(),
+                    self.services.dialog_service.as_ref(),
                     Some(window),
                     &title,
                     &crate::domain::error::AppError::Unknown(e.to_string()),
@@ -164,7 +164,11 @@ impl WindowState {
         {
             // Apply to all targets
             for path in targets {
-                if let Err(e) = self.file_system.update_last_modified(&path, system_time) {
+                if let Err(e) = self
+                    .services
+                    .file_system
+                    .update_last_modified(&path, system_time)
+                {
                     log::error!("Failed to update timestamp for {:?}: {:?}", path, e);
                 }
             }

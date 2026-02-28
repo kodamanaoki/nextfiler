@@ -18,7 +18,7 @@ impl ViewHandler {
         }
 
         if id_val == menu::IDM_VIEW_TREE {
-            state.layout_state.show_tree_view = !state.layout_state.show_tree_view;
+            state.ui.layout_state.show_tree_view = !state.ui.layout_state.show_tree_view;
             use crate::presentation::windows::main_window_layout::MainWindowLayout;
             unsafe {
                 let mut rect = windows::Win32::Foundation::RECT::default();
@@ -30,10 +30,10 @@ impl ViewHandler {
                     rect.bottom - rect.top,
                 );
             }
-            if state.layout_state.show_tree_view {
+            if state.ui.layout_state.show_tree_view {
                 state.sync_tree_with_current_path();
             } else {
-                state.layout_state.last_focused_pane =
+                state.ui.layout_state.last_focused_pane =
                     crate::presentation::windows::window_state::FocusedPane::ListView;
                 state.restore_active_pane_focus();
             }
@@ -51,21 +51,21 @@ impl ViewHandler {
                 "dark"
             };
 
-            state.theme_state.theme =
+            state.ui.theme_state.theme =
                 crate::presentation::theme::Theme::new(&Some(crate::domain::config::ThemeConfig {
                     mode: mode.to_string(),
-                    font_family: state.theme_state.theme.font_family.clone(),
-                    font_size: state.theme_state.theme.font_size,
+                    font_family: state.ui.theme_state.theme.font_family.clone(),
+                    font_size: state.ui.theme_state.theme.font_size,
                 }));
 
             state.apply_theme_all(window);
 
-            if let Some(repo) = &state.config_repository {
+            if let Some(repo) = &state.services.config_repository {
                 let mut config = repo.load();
                 config.theme = Some(crate::domain::config::ThemeConfig {
                     mode: mode.to_string(),
-                    font_family: state.theme_state.theme.font_family.clone(),
-                    font_size: state.theme_state.theme.font_size,
+                    font_family: state.ui.theme_state.theme.font_family.clone(),
+                    font_size: state.ui.theme_state.theme.font_size,
                 });
                 let _ = repo.save(&config);
             }

@@ -18,17 +18,17 @@ pub unsafe fn handle(
     code: u32,
 ) -> Option<LRESULT> {
     if code == TVN_SELCHANGEDW {
-        if state.tree_view_state.ignore_selection_change {
+        if state.ui.tree_view_state.ignore_selection_change {
             return Some(LRESULT(0));
         }
         let nm_tree = lparam.0 as *const NMTREEVIEWW;
         if !nm_tree.is_null() {
             let h_item = unsafe { (*nm_tree).itemNew.hItem };
-            let path_opt = state.tree_view_state.item_map.get(&h_item.0).cloned();
+            let path_opt = state.ui.tree_view_state.item_map.get(&h_item.0).cloned();
             if let Some(path) = path_opt {
-                let active_idx = state.pane_manager.active_pane_index;
+                let active_idx = state.ui.pane_manager.active_pane_index;
                 // TreeViewからの選択は物理パスとみなして遷移
-                if state.pane_manager.panes[active_idx]
+                if state.ui.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
                     .set_path(VirtualPath::from_physical(path))
@@ -43,9 +43,9 @@ pub unsafe fn handle(
         let nmhdr = lparam.0 as *const NMHDR;
         if !nmhdr.is_null() {
             let hwnd_from = unsafe { (*nmhdr).hwndFrom };
-            state.layout_state.last_focused_pane =
+            state.ui.layout_state.last_focused_pane =
                 crate::presentation::windows::window_state::FocusedPane::TreeView;
-            state.last_focused_hwnd = Some(hwnd_from);
+            state.ui.last_focused_hwnd = Some(hwnd_from);
         }
         return Some(LRESULT(0));
     } else if code == TVN_ITEMEXPANDINGW {
@@ -59,7 +59,13 @@ pub unsafe fn handle(
                 // Check for dummy child and populate if needed
                 // data.populate_tree_children handles the check for dummy item (empty text)
                 // so we can just call it directly. It is idempotent for already populated items.
-                if let Some(path) = state.tree_view_state.item_map.get(&h_item_isize).cloned() {
+                if let Some(path) = state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .get(&h_item_isize)
+                    .cloned()
+                {
                     state.populate_tree_children(h_item_isize, &path);
                 }
             }
@@ -67,7 +73,7 @@ pub unsafe fn handle(
         return Some(LRESULT(0));
     } else if code == TVN_ITEMEXPANDEDW {
         // 描画崩れを防ぐために強制再描画を行う
-        if let Some(tv) = &state.tree_view_state.view {
+        if let Some(tv) = &state.ui.tree_view_state.view {
             tv.invalidate();
         }
         return Some(LRESULT(0));
