@@ -1,6 +1,6 @@
 use crate::domain::{
     error::AppError,
-    file_system::{FileItem, FileSystem, FileType},
+    file_system::{FileItem, FileSystem, FileType, ShellActionFileSystem},
 };
 use std::path::{Path, PathBuf};
 use windows::Win32::System::SystemServices::SFGAO_FLAGS;
@@ -123,6 +123,10 @@ impl FileSystem for ShellFileSystem {
         }
     }
 
+    fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
+        Some(self)
+    }
+
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(vec![])
     }
@@ -197,5 +201,69 @@ impl ShellFileSystem {
         } else {
             None
         }
+    }
+
+    fn shell_execute(
+        &self,
+        path: &Path,
+        verb: Option<windows::core::PCWSTR>,
+        window: Option<isize>,
+        show_cmd: windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD,
+    ) -> Result<(), AppError> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::core::PCWSTR;
+
+        let path_str = path.to_string_lossy();
+        let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let hwnd = window.map(|w| HWND(w as *mut _));
+
+        unsafe {
+            let result = ShellExecuteW(
+                hwnd,
+                verb.unwrap_or(PCWSTR::null()),
+                PCWSTR(path_wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                show_cmd,
+            );
+
+            if result.0 as usize <= 32 {
+                return Err(AppError::Io(std::io::Error::other(format!(
+                    "ShellExecuteW failed with error code: {:?}",
+                    result.0
+                ))));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ShellActionFileSystem for ShellFileSystem {
+    fn execute(&self, path: &Path, window: Option<isize>) -> Result<(), AppError> {
+        self.shell_execute(
+            path,
+            None,
+            window,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        )
+    }
+
+    fn edit(&self, path: &Path, window: Option<isize>) -> Result<(), AppError> {
+        self.shell_execute(
+            path,
+            Some(windows::core::w!("edit")),
+            window,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+        )
+    }
+
+    fn show_properties(&self, path: &Path, window: Option<isize>) -> Result<(), AppError> {
+        self.shell_execute(
+            path,
+            Some(windows::core::w!("properties")),
+            window,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+        )
     }
 }

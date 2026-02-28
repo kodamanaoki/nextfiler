@@ -1,6 +1,5 @@
 use super::{WindowState, layout_controller::LayoutController, pane_controller::PaneController};
 use windows::Win32::Foundation::HWND;
-use windows::core::PCWSTR;
 
 pub struct FileExecuteController;
 
@@ -8,27 +7,9 @@ impl FileExecuteController {
     pub fn handle_edit_file(state: &WindowState, active_idx: usize, window: HWND) {
         if let Some(item) = PaneController::get_focused_item(state, active_idx)
             && !item.file_type.is_dir()
+            && let Some(shell_fs) = state.services.file_system.as_shell_actionable()
         {
-            use windows::Win32::UI::Shell::ShellExecuteW;
-            use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-
-            let path_wide: Vec<u16> = item
-                .path
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-
-            unsafe {
-                ShellExecuteW(
-                    Some(window),
-                    windows::core::w!("edit"),
-                    PCWSTR::from_raw(path_wide.as_ptr()),
-                    None,
-                    None,
-                    SW_SHOW,
-                );
-            }
+            let _ = shell_fs.edit(&item.path, Some(window.0 as isize));
         }
     }
 
@@ -45,24 +26,8 @@ impl FileExecuteController {
                     let _ = PaneController::refresh_pane(state, active_idx, None);
                 }
             } else {
-                use windows::Win32::UI::Shell::ShellExecuteW;
-                use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-
-                let path_wide: Vec<u16> = path
-                    .to_string_lossy()
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-
-                unsafe {
-                    ShellExecuteW(
-                        None,
-                        None,
-                        PCWSTR::from_raw(path_wide.as_ptr()),
-                        None,
-                        None,
-                        SW_SHOW,
-                    );
+                if let Some(shell_fs) = state.services.file_system.as_shell_actionable() {
+                    let _ = shell_fs.execute(&path, None);
                 }
                 LayoutController::restore_focus(state);
             }

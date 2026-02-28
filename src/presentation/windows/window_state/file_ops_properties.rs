@@ -31,23 +31,9 @@ impl FilePropertiesController {
         }
     }
 
-    pub fn handle_show_path_properties(_state: &mut WindowState, path: PathBuf, window: HWND) {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-        use windows::core::w;
-
-        let path_hstring = windows::core::HSTRING::from(&path.to_string_lossy().to_string());
-        let verb = w!("properties");
-
-        unsafe {
-            let _ = ShellExecuteW(
-                Some(window),
-                verb,
-                windows::core::PCWSTR(path_hstring.as_ptr()),
-                windows::core::PCWSTR::null(),
-                windows::core::PCWSTR::null(),
-                SW_SHOW,
-            );
+    pub fn handle_show_path_properties(state: &mut WindowState, path: PathBuf, window: HWND) {
+        if let Some(shell_fs) = state.services.file_system.as_shell_actionable() {
+            let _ = shell_fs.show_properties(&path, Some(window.0 as isize));
         }
     }
 

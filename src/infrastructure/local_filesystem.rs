@@ -1,6 +1,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CompressibleFileSystem, FileItem, FileSystem, ProgressInfo, WritableFileSystem,
+    CompressibleFileSystem, FileItem, FileSystem, ProgressInfo, ShellActionFileSystem,
+    WritableFileSystem,
 };
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -9,6 +10,7 @@ pub mod archive;
 pub mod crud;
 pub mod progress_sink;
 pub mod query;
+pub mod shell_action;
 pub mod transfer;
 pub mod validation;
 
@@ -69,6 +71,24 @@ impl FileSystem for LocalFileSystem {
 
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
         Some(self)
+    }
+
+    fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
+        Some(self)
+    }
+}
+
+impl ShellActionFileSystem for LocalFileSystem {
+    fn execute(&self, path: &Path, window: Option<isize>) -> Result<(), AppError> {
+        shell_action::execute(path, window)
+    }
+
+    fn edit(&self, path: &Path, window: Option<isize>) -> Result<(), AppError> {
+        shell_action::edit(path, window)
+    }
+
+    fn show_properties(&self, path: &Path, window: Option<isize>) -> Result<(), AppError> {
+        shell_action::show_properties(path, window)
     }
 }
 

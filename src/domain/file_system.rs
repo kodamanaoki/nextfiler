@@ -108,6 +108,23 @@ pub trait FileSystem: Send + Sync {
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
         None
     }
+
+    /// Get as shell actionable file system if supported
+    fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
+        None
+    }
+}
+
+/// OS シェルのアクション（実行、プロパティ表示など）を実行するための能力
+pub trait ShellActionFileSystem: Send + Sync {
+    /// デフォルトのアクション（通常は「開く」）でアイテムを実行します
+    fn execute(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
+
+    /// 「編集」アクションでアイテムを開きます
+    fn edit(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
+
+    /// OSのプロパティダイアログを表示します
+    fn show_properties(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
 }
 
 /// Operations that modify the file system

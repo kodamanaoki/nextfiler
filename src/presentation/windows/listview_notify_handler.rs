@@ -10,9 +10,7 @@ use windows::Win32::UI::Controls::{
     NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNORMAL, SendMessageW, WM_COMMAND};
-use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COMMAND};
 
 /// # Safety
 ///
@@ -123,19 +121,8 @@ pub unsafe fn handle(
                     }
                     _ => {
                         // Handle file execution
-                        let path_hstring =
-                            windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
-                        let operation = windows::core::w!("open");
-
-                        unsafe {
-                            let _ = ShellExecuteW(
-                                Some(window),
-                                operation,
-                                PCWSTR(path_hstring.as_ptr()),
-                                PCWSTR::null(),
-                                PCWSTR::null(),
-                                SW_SHOWNORMAL,
-                            );
+                        if let Some(shell_fs) = state.services.file_system.as_shell_actionable() {
+                            let _ = shell_fs.execute(&item.path, Some(window.0 as isize));
                         }
                     }
                 }
