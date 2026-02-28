@@ -15,6 +15,7 @@ use windows::core::w;
 pub struct TabControl {
     handle: HWND,
     close_buttons: Vec<HWND>,
+    dpi: u32,
 }
 
 impl TabControl {
@@ -58,6 +59,7 @@ impl TabControl {
             let tc = Self {
                 handle,
                 close_buttons: Vec::new(),
+                dpi: 96, // 暫定、後で適用される
             };
 
             // パディングを設定して、閉じるボタン用のスペースを確保（バグ4修正）
@@ -327,6 +329,28 @@ impl super::specs::TabControlOperation for TabControl {
         }
     }
 
+    fn apply_theme(&mut self, theme: &crate::presentation::theme::Theme, font: HFONT) {
+        self.dpi = theme.dpi;
+        unsafe {
+            // 1. フォントを適用
+            SendMessageW(
+                self.handle,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+
+            // 2. パディングを再設定 (WM_SETFONT でリセットされるため重要)
+            // 標準 96dpi で 20px のパディングをスケーリングする
+            let horizontal_padding = theme.scale(20);
+            let vertical_padding = theme.scale(3);
+            self.set_padding(horizontal_padding, vertical_padding);
+
+            // 3. ボタン位置を更新
+            self.update_close_button_positions();
+        }
+    }
+
     fn set_padding(&self, horizontal: i32, vertical: i32) {
         unsafe {
             SendMessageW(
@@ -375,12 +399,13 @@ impl super::specs::TabControlOperation for TabControl {
                 );
 
                 if result.0 != 0 {
+                    // DPI に基づいてボタンサイズとマージンを計算
+                    let button_size = (layout::TAB_CLOSE_BUTTON_SIZE * self.dpi as i32) / 96;
+                    let margin = (layout::TAB_CLOSE_BUTTON_MARGIN * self.dpi as i32) / 96;
+
                     // ボタン位置を計算（タブの右端から少し内側）
-                    let button_x = rect.right
-                        - layout::TAB_CLOSE_BUTTON_SIZE
-                        - layout::TAB_CLOSE_BUTTON_MARGIN;
-                    let button_y =
-                        rect.top + (rect.bottom - rect.top - layout::TAB_CLOSE_BUTTON_SIZE) / 2;
+                    let button_x = rect.right - button_size - margin;
+                    let button_y = rect.top + (rect.bottom - rect.top - button_size) / 2;
 
                     // 閉じるボタンを最前面に配置し、表示を強制
                     let _ = SetWindowPos(
@@ -388,8 +413,8 @@ impl super::specs::TabControlOperation for TabControl {
                         Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOP),
                         button_x,
                         button_y,
-                        layout::TAB_CLOSE_BUTTON_SIZE,
-                        layout::TAB_CLOSE_BUTTON_SIZE,
+                        button_size,
+                        button_size,
                         SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW,
                     );
                 }

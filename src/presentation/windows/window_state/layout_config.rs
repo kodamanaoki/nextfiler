@@ -23,15 +23,15 @@ impl WindowState {
         let ui_font = self.theme_state.ui_font.unwrap_or_default();
 
         // Panes (ListViews and TabControls)
-        for pane in &self.pane_manager.panes {
+        for pane in self.pane_manager.panes.iter_mut() {
             for tab in &pane.tabs {
                 if let Some(lv) = &tab.list_view {
                     lv.set_columns(&self.theme_state.theme);
                     lv.apply_theme(&self.theme_state.theme, h_font);
                 }
             }
-            if let Some(tc) = &pane.tab_control {
-                tc.apply_font(ui_font);
+            if let Some(tc) = &mut pane.tab_control {
+                tc.apply_theme(&self.theme_state.theme, ui_font);
             }
         }
 

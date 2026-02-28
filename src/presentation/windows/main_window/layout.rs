@@ -108,7 +108,6 @@ pub unsafe fn handle(
                 );
             }
 
-            log::info!("[Layout] DPI Changed to {}", dpi);
             Some(LRESULT(0))
         }
         WM_GETMINMAXINFO => {

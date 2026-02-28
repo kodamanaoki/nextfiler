@@ -254,6 +254,9 @@ impl TabControlOperation for MockTabControl {
     fn apply_font(&self, _: HFONT) {
         self.calls.lock().unwrap().push("apply_font".to_string());
     }
+    fn apply_theme(&mut self, _: &Theme, _: HFONT) {
+        self.calls.lock().unwrap().push("apply_theme".to_string());
+    }
     fn set_padding(&self, horizontal: i32, vertical: i32) {
         self.calls
             .lock()

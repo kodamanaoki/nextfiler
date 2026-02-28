@@ -49,16 +49,16 @@ impl WindowState {
         pane.active_tab().current_items.get(index as usize)
     }
 
-    pub fn update_fonts(&self) {
+    pub fn update_fonts(&mut self) {
         use crate::presentation::components::specs::*;
 
         if let Some(h_font) = self.theme_state.h_font {
             if let Some(tv) = &self.tree_view_state.view {
                 tv.apply_theme(&self.theme_state.theme, h_font);
             }
-            for pane in &self.pane_manager.panes {
-                if let Some(tc) = &pane.tab_control {
-                    tc.apply_font(h_font);
+            for pane in self.pane_manager.panes.iter_mut() {
+                if let Some(tc) = &mut pane.tab_control {
+                    tc.apply_theme(&self.theme_state.theme, h_font);
                 }
                 for tab in &pane.tabs {
                     if let Some(lv) = &tab.list_view {

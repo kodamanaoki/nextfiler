@@ -47,6 +47,7 @@ pub trait TabControlOperation {
     fn get_current_sel(&self) -> Option<usize>;
     fn set_current_sel(&self, index: usize);
     fn apply_font(&self, font: HFONT);
+    fn apply_theme(&mut self, theme: &Theme, font: HFONT);
     fn set_padding(&self, horizontal: i32, vertical: i32);
     fn remove_close_button(&mut self, tab_index: usize);
     fn update_close_button_positions(&self);
