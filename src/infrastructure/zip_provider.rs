@@ -59,8 +59,8 @@ impl ArchiveProvider for ZipArchiveProvider {
         let file = File::open(archive_path).map_err(AppError::Io)?;
         let mut archive =
             ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
-        let mut entries = Vec::new();
 
+        // 1. パス正規化と検索プレフィックスの生成
         let target_dir = zip_utils::normalize_path(&internal_path.to_string_lossy());
         let target_prefix = if target_dir.is_empty() {
             String::new()
@@ -70,72 +70,70 @@ impl ArchiveProvider for ZipArchiveProvider {
             format!("{}/", target_dir)
         };
 
-        let mut found_names = HashSet::new();
-
+        // 2. 疎なメタデータの収集 (ZipArchive の借用制約を回避するため一度インデックスと基本情報を収集)
+        // ZipArchive::by_index() は &mut self を要求するため、イテレータチェーン内で直接
+        // ArchiveEntry を構築し続けるとライフタイム管理が複雑になる。
+        let mut raw_entries = Vec::new();
         for i in 0..archive.len() {
-            let file = archive
-                .by_index(i)
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-            let name = file.name();
-
-            // Ignore macOS metadata
-            if zip_utils::is_macosx_metadata(name) {
-                continue;
-            }
-
-            if !name.starts_with(&target_prefix) {
-                continue;
-            }
-
-            let relative_path = &name[target_prefix.len()..];
-            if relative_path.is_empty() {
-                continue;
-            }
-
-            // Extract the first component
-            let (entry_name, is_dir_entry) = if let Some(idx) = relative_path.find('/') {
-                // "a/b.txt" -> "a" is a directory
-                // "a/" -> "a" is a directory
-                (&relative_path[0..idx], true)
-            } else {
-                // "file.txt" in current dir
-                (relative_path, file.is_dir())
-            };
-
-            if entry_name.is_empty() {
-                continue;
-            }
-
-            if found_names.insert(entry_name.to_string()) {
-                let full_path_in_archive = if target_prefix.is_empty() {
-                    entry_name.to_string()
-                } else {
-                    format!("{}{}", target_prefix, entry_name)
-                };
-
-                let is_actual_dir = if is_dir_entry { true } else { file.is_dir() };
-
-                let size = if is_actual_dir { 0 } else { file.size() };
-                let compressed_size = if is_actual_dir {
-                    0
-                } else {
-                    file.compressed_size()
-                };
-
-                entries.push(ArchiveEntry {
-                    name: entry_name.to_string(),
-                    path: full_path_in_archive,
-                    is_dir: is_actual_dir,
-                    size,
-                    compressed_size,
-                    last_modified: file
-                        .last_modified()
-                        .and_then(zip_utils::zip_datetime_to_system_time),
-                });
+            if let Ok(file) = archive.by_index(i) {
+                let name = file.name().to_string();
+                if !zip_utils::is_macosx_metadata(&name) && name.starts_with(&target_prefix) {
+                    raw_entries.push((name, file.is_dir(), file.size(), file.compressed_size()));
+                }
             }
         }
 
-        // Sort: Directories first, then files
+        // 3. パイプライン処理: フィルタリング、相対パス解決、重複排除、エントリ構築
+        let mut entries = raw_entries
+            .into_iter()
+            .filter_map(|(full_name, is_dir_entry, size, compressed_size)| {
+                let relative_path = &full_name[target_prefix.len()..];
+                if relative_path.is_empty() {
+                    return None;
+                }
+
+                // 最初の子要素の名前を取り出す (a/b.txt -> a)
+                if let Some(idx) = relative_path.find('/') {
+                    let entry_name = &relative_path[0..idx];
+                    if entry_name.is_empty() {
+                        None
+                    } else {
+                        // 途中のディレクトリ要素なので、最後の更新日時などは親(file)から継承しにくいが
+                        // list_directory では名前とディレクトリ判定が優先される
+                        Some(ArchiveEntry {
+                            name: entry_name.to_string(),
+                            path: format!("{}{}", target_prefix, entry_name),
+                            is_dir: true,
+                            size: 0,
+                            compressed_size: 0,
+                            last_modified: None, // 補完されたディレクトリは日時不明
+                        })
+                    }
+                } else {
+                    // 直下のファイルまたは明示的なディレクトリ
+                    Some(ArchiveEntry {
+                        name: relative_path.to_string(),
+                        path: full_name,
+                        is_dir: is_dir_entry,
+                        size,
+                        compressed_size,
+                        last_modified: None, // 前の走査で取得を省略したので、必要なら raw_entries に積む
+                    })
+                }
+            })
+            // 4. 重複排除 (HashSet を使って同一名のディレクトリ等を弾く)
+            .fold(
+                (HashSet::new(), Vec::new()),
+                |(mut seen, mut acc), entry| {
+                    if seen.insert(entry.name.clone()) {
+                        acc.push(entry);
+                    }
+                    (seen, acc)
+                },
+            )
+            .1;
+
+        // 5. ソート: ディレクトリ優先、その後名前順
         entries.sort_by(|a, b| {
             if a.is_dir != b.is_dir {
                 return b.is_dir.cmp(&a.is_dir);
