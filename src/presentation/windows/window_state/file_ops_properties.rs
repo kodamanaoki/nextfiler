@@ -164,11 +164,16 @@ impl WindowState {
         {
             // Apply to all targets
             for path in targets {
-                if let Err(e) = self
-                    .services
-                    .file_system
-                    .update_last_modified(&path, system_time)
-                {
+                let result = if let Some(w) = self.services.file_system.as_writable() {
+                    w.update_last_modified(&path, system_time)
+                } else {
+                    Err(crate::domain::error::AppError::Io(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "File system does not support write operations",
+                    )))
+                };
+
+                if let Err(e) = result {
                     log::error!("Failed to update timestamp for {:?}: {:?}", path, e);
                 }
             }

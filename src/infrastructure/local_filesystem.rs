@@ -1,5 +1,7 @@
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileSystem, ProgressInfo};
+use crate::domain::file_system::{
+    CompressibleFileSystem, FileItem, FileSystem, ProgressInfo, WritableFileSystem,
+};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -41,6 +43,36 @@ impl FileSystem for LocalFileSystem {
         query::list_drives()
     }
 
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        query::get_item(path)
+    }
+
+    fn get_display_name(&self, path: &Path) -> Option<String> {
+        if let Some(name) = path.file_name() {
+            Some(name.to_string_lossy().to_string())
+        } else if path.is_absolute() {
+            // C:\ のようなパスの場合、末尾の \ を除いた名前（C:）を返すか、そのまま返す
+            let s = path.to_string_lossy().to_string();
+            if s.ends_with('\\') && s.len() > 1 {
+                Some(s[..s.len() - 1].to_string())
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        }
+    }
+
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        Some(self)
+    }
+
+    fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
+        Some(self)
+    }
+}
+
+impl WritableFileSystem for LocalFileSystem {
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         crud::set_attributes(path, attributes)
     }
@@ -101,7 +133,9 @@ impl FileSystem for LocalFileSystem {
     fn update_last_modified(&self, path: &Path, time: SystemTime) -> Result<(), AppError> {
         crud::update_last_modified(path, time)
     }
+}
 
+impl CompressibleFileSystem for LocalFileSystem {
     fn compress_items(
         &self,
         srcs: &[PathBuf],
@@ -122,26 +156,6 @@ impl FileSystem for LocalFileSystem {
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         archive::extract_items(src, dest, owner, progress_callback, cancellation_token)
-    }
-
-    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        query::get_item(path)
-    }
-
-    fn get_display_name(&self, path: &Path) -> Option<String> {
-        if let Some(name) = path.file_name() {
-            Some(name.to_string_lossy().to_string())
-        } else if path.is_absolute() {
-            // C:\ のようなパスの場合、末尾の \ を除いた名前（C:）を返すか、そのまま返す
-            let s = path.to_string_lossy().to_string();
-            if s.ends_with('\\') && s.len() > 1 {
-                Some(s[..s.len() - 1].to_string())
-            } else {
-                Some(s)
-            }
-        } else {
-            None
-        }
     }
 }
 

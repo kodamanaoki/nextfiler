@@ -1,9 +1,8 @@
 use crate::domain::{
     error::AppError,
-    file_system::{FileItem, FileSystem, FileType, ProgressInfo},
+    file_system::{FileItem, FileSystem, FileType},
 };
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 use windows::Win32::System::SystemServices::SFGAO_FLAGS;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName,
@@ -126,127 +125,6 @@ impl FileSystem for ShellFileSystem {
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(vec![])
-    }
-
-    fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unsupported operation in shell namespace",
-        )))
-    }
-
-    fn create_dir(&self, _parent_path: &Path, _owner: Option<isize>) -> Result<(), AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unsupported operation in shell namespace",
-        )))
-    }
-
-    fn create_file(&self, _parent_path: &Path, _base_name: &str) -> Result<PathBuf, AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unsupported operation in shell namespace",
-        )))
-    }
-
-    fn rename(
-        &self,
-        _target: &Path,
-        _new_name: &str,
-        _owner: Option<isize>,
-    ) -> Result<(), AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unsupported operation in shell namespace",
-        )))
-    }
-
-    fn delete_items(
-        &self,
-        _paths: &[PathBuf],
-        _owner: Option<isize>,
-        _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unsupported operation in shell namespace",
-        )))
-    }
-
-    fn copy_items(
-        &self,
-        _srcs: &[PathBuf],
-        _dest: &Path,
-        _owner: Option<isize>,
-        _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unsupported operation in shell namespace",
-        )))
-    }
-
-    fn move_items(
-        &self,
-        _srcs: &[PathBuf],
-        _dest: &Path,
-        _owner: Option<isize>,
-        _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unsupported operation in shell namespace",
-        )))
-    }
-
-    fn duplicate_item(
-        &self,
-        _src: &Path,
-        _new_name: &str,
-        _owner: Option<isize>,
-    ) -> Result<(), AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unsupported operation in shell namespace",
-        )))
-    }
-
-    fn update_last_modified(&self, _path: &Path, _time: SystemTime) -> Result<(), AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unsupported operation in shell namespace",
-        )))
-    }
-
-    fn compress_items(
-        &self,
-        _srcs: &[PathBuf],
-        _dest: &Path,
-        _owner: Option<isize>,
-        _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unsupported operation in shell namespace",
-        )))
-    }
-
-    fn extract_items(
-        &self,
-        _src: &Path,
-        _dest: &Path,
-        _owner: Option<isize>,
-        _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        Err(AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Unsupported operation in shell namespace",
-        )))
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {

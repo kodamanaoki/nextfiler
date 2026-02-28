@@ -80,11 +80,38 @@ pub trait FileSystem: Send + Sync {
     /// List available drives
     fn list_drives(&self) -> Result<Vec<String>, AppError>;
 
-    /// Set file attributes
-    fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError>;
+    /// Get a single file item by path
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError>;
 
-    // ========== Write Operations ==========
+    /// Get display name for a path
+    fn get_display_name(&self, path: &Path) -> Option<String> {
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .or_else(|| {
+                // For root paths like C:\, return the path string itself
+                if path.is_absolute() {
+                    Some(path.to_string_lossy().to_string())
+                } else {
+                    None
+                }
+            })
+    }
 
+    // ========== Capabilities (Accessors) ==========
+
+    /// Get as writable file system if supported
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        None
+    }
+
+    /// Get as compressible file system if supported
+    fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
+        None
+    }
+}
+
+/// Operations that modify the file system
+pub trait WritableFileSystem: Send + Sync {
     /// Create a new directory
     fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<(), AppError>;
 
@@ -135,8 +162,12 @@ pub trait FileSystem: Send + Sync {
     /// Update the last modified time of a file or directory
     fn update_last_modified(&self, path: &Path, time: SystemTime) -> Result<(), AppError>;
 
-    // ========== Compression / Decompression ==========
+    /// Set file attributes
+    fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError>;
+}
 
+/// Operations for compression and extraction
+pub trait CompressibleFileSystem: Send + Sync {
     /// Compress items into a single archive
     fn compress_items(
         &self,
@@ -156,21 +187,4 @@ pub trait FileSystem: Send + Sync {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError>;
-
-    /// Get a single file item by path
-    fn get_item(&self, path: &Path) -> Result<FileItem, AppError>;
-
-    /// Get display name for a path
-    fn get_display_name(&self, path: &Path) -> Option<String> {
-        path.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .or_else(|| {
-                // For root paths like C:\, return the path string itself
-                if path.is_absolute() {
-                    Some(path.to_string_lossy().to_string())
-                } else {
-                    None
-                }
-            })
-    }
 }

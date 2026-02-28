@@ -1,4 +1,4 @@
-use nextfiler::domain::FileSystem;
+use nextfiler::domain::file_system::{CompressibleFileSystem, FileSystem, WritableFileSystem};
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
 use std::fs;
 use tempfile::tempdir;

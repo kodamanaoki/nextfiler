@@ -84,42 +84,8 @@ fn test_archive_fs_read_only_ops() {
     let provider = Arc::new(MockArchiveProvider { entries: vec![] });
     let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
 
-    let path = Path::new("test");
-    assert!(fs.create_dir(path, None).is_err());
-    assert!(fs.create_file(path, "new.txt").is_err());
-    assert!(fs.rename(path, "renamed", None).is_err());
-    assert!(
-        fs.delete_items(&[path.to_path_buf()], None, None, None)
-            .is_err()
-    );
-    assert!(
-        fs.copy_items(&[path.to_path_buf()], Path::new("dest"), None, None, None)
-            .is_err()
-    );
-    assert!(
-        fs.move_items(&[path.to_path_buf()], Path::new("dest"), None, None, None)
-            .is_err()
-    );
-    assert!(fs.duplicate_item(path, "copy", None).is_err());
-    assert!(
-        fs.update_last_modified(path, std::time::SystemTime::now())
-            .is_err()
-    );
-    assert!(
-        fs.compress_items(
-            &[path.to_path_buf()],
-            Path::new("dest.zip"),
-            None,
-            None,
-            None
-        )
-        .is_err()
-    );
-    assert!(
-        fs.extract_items(path, Path::new("dest"), None, None, None)
-            .is_err()
-    );
-    assert!(fs.set_attributes(path, 0).is_err());
+    assert!(fs.as_writable().is_none());
+    assert!(fs.as_compressible().is_none());
 }
 
 #[test]

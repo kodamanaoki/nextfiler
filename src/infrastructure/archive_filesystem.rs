@@ -3,7 +3,6 @@ use crate::domain::error::AppError;
 use crate::domain::{FileItem, FileSystem, FileType};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 pub struct ArchiveFileSystem {
     archive_path: PathBuf,
@@ -68,106 +67,6 @@ impl FileSystem for ArchiveFileSystem {
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(Vec::new())
-    }
-
-    fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
-        Err(AppError::ArchiveError("Read-only archive".to_string()))
-    }
-
-    fn create_dir(&self, _parent_path: &Path, _owner: Option<isize>) -> Result<(), AppError> {
-        Err(AppError::ArchiveError("Read-only archive".to_string()))
-    }
-
-    fn create_file(&self, _parent_path: &Path, _base_name: &str) -> Result<PathBuf, AppError> {
-        Err(AppError::ArchiveError("Read-only archive".to_string()))
-    }
-
-    fn rename(
-        &self,
-        _target: &Path,
-        _new_name: &str,
-        _owner: Option<isize>,
-    ) -> Result<(), AppError> {
-        Err(AppError::ArchiveError("Read-only archive".to_string()))
-    }
-
-    fn delete_items(
-        &self,
-        _paths: &[PathBuf],
-        _owner: Option<isize>,
-        _progress_callback: Option<
-            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
-        >,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        Err(AppError::ArchiveError("Read-only archive".to_string()))
-    }
-
-    fn copy_items(
-        &self,
-        _srcs: &[PathBuf],
-        _dest: &Path,
-        _owner: Option<isize>,
-        _progress_callback: Option<
-            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
-        >,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        Err(AppError::ArchiveError(
-            "Read-only archive (copy not implemented yet)".to_string(),
-        ))
-    }
-
-    fn move_items(
-        &self,
-        _srcs: &[PathBuf],
-        _dest: &Path,
-        _owner: Option<isize>,
-        _progress_callback: Option<
-            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
-        >,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        Err(AppError::ArchiveError("Read-only archive".to_string()))
-    }
-
-    fn duplicate_item(
-        &self,
-        _src: &Path,
-        _new_name: &str,
-        _owner: Option<isize>,
-    ) -> Result<(), AppError> {
-        Err(AppError::ArchiveError("Read-only archive".to_string()))
-    }
-
-    fn update_last_modified(&self, _path: &Path, _time: SystemTime) -> Result<(), AppError> {
-        Err(AppError::ArchiveError("Read-only archive".to_string()))
-    }
-
-    fn compress_items(
-        &self,
-        _srcs: &[PathBuf],
-        _dest: &Path,
-        _owner: Option<isize>,
-        _progress_callback: Option<
-            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
-        >,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        Err(AppError::ArchiveError("Read-only archive".to_string()))
-    }
-
-    fn extract_items(
-        &self,
-        _src: &Path,
-        _dest: &Path,
-        _owner: Option<isize>,
-        _progress_callback: Option<
-            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
-        >,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        Err(AppError::ArchiveError("Read-only archive".to_string()))
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
@@ -280,14 +179,12 @@ mod tests {
     }
 
     #[test]
-    fn test_read_only_operations_return_error() {
+    fn test_read_only_operations_return_none() {
         let provider = Arc::new(MockArchiveProvider);
         let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
 
-        assert!(fs.create_dir(Path::new("foo"), None).is_err());
-        assert!(fs.create_file(Path::new("foo"), "bar").is_err());
-        assert!(fs.rename(Path::new("foo"), "bar", None).is_err());
-        assert!(fs.delete_items(&[], None, None, None).is_err());
+        assert!(fs.as_writable().is_none());
+        assert!(fs.as_compressible().is_none());
     }
 
     #[test]

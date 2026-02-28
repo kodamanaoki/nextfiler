@@ -1,5 +1,7 @@
 use crate::domain::error::AppError;
-use crate::domain::{FileItem, FileSystem, FileType};
+use crate::domain::file_system::{
+    CompressibleFileSystem, FileItem, FileSystem, FileType, ProgressInfo, WritableFileSystem,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -92,6 +94,33 @@ impl FileSystem for MockFileSystem {
         Ok(vec!["C:\\".to_string()])
     }
 
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        if *self.should_fail.lock().unwrap() {
+            return Err(AppError::Unknown("Mock error: get_item".to_string()));
+        }
+
+        Ok(FileItem::new(
+            path.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "mock".to_string()),
+            path.to_path_buf(),
+            FileType::File,
+            0,
+            None,
+            0,
+        ))
+    }
+
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        Some(self)
+    }
+
+    fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
+        Some(self)
+    }
+}
+
+impl WritableFileSystem for MockFileSystem {
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         self.calls
             .lock()
@@ -160,7 +189,7 @@ impl FileSystem for MockFileSystem {
         &self,
         paths: &[PathBuf],
         _: Option<isize>,
-        _progress: Option<&(dyn Fn(crate::domain::ProgressInfo) + Send + Sync)>,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         if _cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -190,7 +219,7 @@ impl FileSystem for MockFileSystem {
         driver_srcs: &[PathBuf],
         dest: &Path,
         _: Option<isize>,
-        _progress: Option<&(dyn Fn(crate::domain::ProgressInfo) + Send + Sync)>,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         if _cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -225,7 +254,7 @@ impl FileSystem for MockFileSystem {
         driver_srcs: &[PathBuf],
         dest: &Path,
         _: Option<isize>,
-        _progress: Option<&(dyn Fn(crate::domain::ProgressInfo) + Send + Sync)>,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         if _cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -288,13 +317,15 @@ impl FileSystem for MockFileSystem {
         }
         Ok(())
     }
+}
 
+impl CompressibleFileSystem for MockFileSystem {
     fn compress_items(
         &self,
         srcs: &[PathBuf],
         dest: &Path,
         _: Option<isize>,
-        _progress: Option<&(dyn Fn(crate::domain::ProgressInfo) + Send + Sync)>,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         self.calls
@@ -325,7 +356,7 @@ impl FileSystem for MockFileSystem {
         src: &Path,
         dest: &Path,
         _: Option<isize>,
-        _progress: Option<&(dyn Fn(crate::domain::ProgressInfo) + Send + Sync)>,
+        _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         self.calls
@@ -347,22 +378,5 @@ impl FileSystem for MockFileSystem {
             return Err(AppError::Unknown("Mock error: extract_items".to_string()));
         }
         Ok(())
-    }
-
-    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: get_item".to_string()));
-        }
-
-        Ok(FileItem::new(
-            path.file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "mock".to_string()),
-            path.to_path_buf(),
-            FileType::File,
-            0,
-            None,
-            0,
-        ))
     }
 }
