@@ -16,7 +16,7 @@
 ### 優先度 中
 
 ### 優先度 低
-- [ ] **`ZipArchiveProvider` からのユーティリティ抽出**: ZIP 特有の日時変換ロジックなどを `infrastructure/zip_utils.rs` 等に抽出し、テスタビリティを高める。(`zip_provider.rs`)
+- [x] **`ZipArchiveProvider` からのユーティリティ抽出**: ZIP 特有の日時変換ロジックなどを `infrastructure/zip_utils.rs` 等に抽出し、テスタビリティを高める。(`zip_provider.rs`)
 - [ ] **`WindowState` の責務分離の強化**: UI 状態の保持とビジネスロジック（アクション）の境界をより明確にする。(`state.rs`)
 - [ ] **インフラ層とドメイン層の DI 徹底**: ドメイン層がインフラ層の具象クラスに依存しないよう、依存性の注入（DI）を再点検・強化する。
 
