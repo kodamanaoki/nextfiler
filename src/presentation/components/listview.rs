@@ -13,6 +13,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+mod selection;
+use super::specs::ListViewOperation;
+use selection::ListViewSelectionAccessor;
+
 pub struct ListView {
     handle: HWND,
 }
@@ -89,6 +93,88 @@ impl ListView {
                 self.handle,
                 windows::Win32::UI::Controls::LVM_SETITEMW,
                 Some(WPARAM(0)),
+                Some(LPARAM(&mut item as *mut _ as isize)),
+            );
+        }
+    }
+}
+
+impl ListViewSelectionAccessor for ListView {
+    fn get_item_count(&self) -> i32 {
+        unsafe {
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_GETITEMCOUNT,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0 as i32
+        }
+    }
+
+    fn get_item_text(&self, index: i32) -> String {
+        unsafe {
+            let mut text_buf = [0u16; 16];
+            let mut lv_item = windows::Win32::UI::Controls::LVITEMW {
+                mask: windows::Win32::UI::Controls::LVIF_TEXT,
+                iItem: index,
+                iSubItem: 0,
+                pszText: windows::core::PWSTR(text_buf.as_mut_ptr()),
+                cchTextMax: text_buf.len() as i32,
+                ..Default::default()
+            };
+            let res = SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_GETITEMW,
+                Some(WPARAM(index as usize)),
+                Some(LPARAM(&mut lv_item as *mut _ as isize)),
+            );
+            if res.0 != 0 {
+                String::from_utf16_lossy(&text_buf)
+            } else {
+                String::new()
+            }
+        }
+    }
+
+    fn is_checked(&self, index: i32) -> bool {
+        unsafe {
+            let state = SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_GETITEMSTATE,
+                Some(WPARAM(index as usize)),
+                Some(LPARAM(
+                    windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0 as isize,
+                )),
+            )
+            .0 as u32;
+
+            let image_index = (state & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0) >> 12;
+            image_index == 2
+        }
+    }
+
+    fn set_checked(&self, index: i32, checked: bool) {
+        self.set_item_state_image(index, if checked { 2 } else { 1 });
+    }
+
+    fn clear_selection_and_focus(&self, index: i32) {
+        unsafe {
+            let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0
+                | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
+            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(mask_val);
+            let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0);
+
+            let mut item = windows::Win32::UI::Controls::LVITEMW {
+                stateMask: mask,
+                state,
+                ..Default::default()
+            };
+
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
+                Some(WPARAM(index as usize)),
                 Some(LPARAM(&mut item as *mut _ as isize)),
             );
         }
@@ -362,180 +448,27 @@ impl super::specs::ListViewOperation for ListView {
     }
 
     fn get_item_count(&self) -> i32 {
-        unsafe {
-            SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_GETITEMCOUNT,
-                Some(WPARAM(0)),
-                Some(LPARAM(0)),
-            )
-            .0 as i32
-        }
+        ListViewSelectionAccessor::get_item_count(self)
     }
 
     fn is_selected(&self, index: i32) -> bool {
-        unsafe {
-            // Get state image index
-            let state = SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_GETITEMSTATE,
-                Some(WPARAM(index as usize)),
-                Some(LPARAM(
-                    windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0 as isize,
-                )),
-            )
-            .0 as u32;
-
-            // Check if state image index is 2 (Checked)
-            // Mask is 0xF000, shift is 12
-            let image_index = (state & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0) >> 12;
-            image_index == 2
-        }
+        ListViewSelectionAccessor::is_checked(self, index)
     }
 
     fn toggle_selection(&self, index: i32) {
-        unsafe {
-            // 親フォルダー ".." はトグル不可にする
-            if index == 0 {
-                let mut text_buf = [0u16; 8];
-                let mut lv_item = windows::Win32::UI::Controls::LVITEMW {
-                    mask: windows::Win32::UI::Controls::LVIF_TEXT,
-                    iItem: 0,
-                    iSubItem: 0,
-                    pszText: windows::core::PWSTR(text_buf.as_mut_ptr()),
-                    cchTextMax: text_buf.len() as i32,
-                    ..Default::default()
-                };
-                let res = SendMessageW(
-                    self.handle,
-                    windows::Win32::UI::Controls::LVM_GETITEMW,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(&mut lv_item as *mut _ as isize)),
-                );
-                if res.0 != 0 {
-                    let name = String::from_utf16_lossy(&text_buf);
-                    if name.starts_with("..") {
-                        return;
-                    }
-                }
-            }
-
-            // Get current state to determine what to set
-            let is_sel = self.is_selected(index);
-            // 1 = Unchecked, 2 = Checked
-            let new_image_index = if is_sel { 1 } else { 2 };
-            let state_val = new_image_index << 12;
-
-            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(
-                windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0,
-            );
-            let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(state_val);
-
-            let mut item = windows::Win32::UI::Controls::LVITEMW {
-                stateMask: mask,
-                state,
-                ..Default::default()
-            };
-
-            SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
-                Some(WPARAM(index as usize)),
-                Some(LPARAM(&mut item as *mut _ as isize)),
-            );
-        }
+        selection::toggle_selection(self, index);
     }
 
     fn select_all(&self, select: bool) {
-        unsafe {
-            // 2 = Checked, 1 = Unchecked
-            let new_image_index = if select { 2 } else { 1 };
-            let state_val = new_image_index << 12;
-
-            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(
-                windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0,
-            );
-            let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(state_val);
-
-            let mut item = windows::Win32::UI::Controls::LVITEMW {
-                stateMask: mask,
-                state,
-                ..Default::default()
-            };
-
-            let count = self.get_item_count();
-            for i in 0..count {
-                // 親フォルダー ".." (通常インデックス 0) はスキップする
-                if i == 0 {
-                    let mut text_buf = [0u16; 4];
-                    let mut lv_item = windows::Win32::UI::Controls::LVITEMW {
-                        mask: windows::Win32::UI::Controls::LVIF_TEXT,
-                        iItem: 0,
-                        iSubItem: 0,
-                        pszText: windows::core::PWSTR(text_buf.as_mut_ptr()),
-                        cchTextMax: text_buf.len() as i32,
-                        ..Default::default()
-                    };
-                    let res = SendMessageW(
-                        self.handle,
-                        windows::Win32::UI::Controls::LVM_GETITEMW,
-                        Some(WPARAM(0)),
-                        Some(LPARAM(&mut lv_item as *mut _ as isize)),
-                    );
-                    if res.0 != 0 {
-                        let name = String::from_utf16_lossy(&text_buf);
-                        if name.starts_with("..") {
-                            continue;
-                        }
-                    }
-                }
-
-                SendMessageW(
-                    self.handle,
-                    windows::Win32::UI::Controls::LVM_SETITEMSTATE,
-                    Some(WPARAM(i as usize)),
-                    Some(LPARAM(&mut item as *mut _ as isize)),
-                );
-            }
-        }
+        selection::select_all(self, select);
     }
 
     fn remove_selection_and_focus(&self, index: i32) {
-        unsafe {
-            let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0
-                | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
-            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(mask_val);
-            let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0); // Clear bits
-
-            let mut item = windows::Win32::UI::Controls::LVITEMW {
-                stateMask: mask,
-                state,
-                ..Default::default()
-            };
-
-            SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
-                Some(WPARAM(index as usize)),
-                Some(LPARAM(&mut item as *mut _ as isize)),
-            );
-            SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
-                Some(WPARAM(index as usize)),
-                Some(LPARAM(&mut item as *mut _ as isize)),
-            );
-        }
+        ListViewSelectionAccessor::clear_selection_and_focus(self, index);
     }
 
     fn has_any_checked(&self) -> bool {
-        let count = self.get_item_count();
-        for i in 0..count {
-            if self.is_selected(i) {
-                return true;
-            }
-        }
-        false
+        selection::has_any_checked(self)
     }
 
     /// 全アイテムの選択とフォーカスを解除
