@@ -79,6 +79,7 @@ error-title-default = Error
 # Dialogs
 confirmation-title = Confirmation
 exit-confirmation-message = Are you sure you want to exit?
+confirmation-delete-message = Are you sure you want to delete the selected items? ({$name})
 
 progress-dialog-title-default = File Operation
 progress-dialog-cancelling = Cancelling...

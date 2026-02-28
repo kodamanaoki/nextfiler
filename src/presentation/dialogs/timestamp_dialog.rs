@@ -11,7 +11,8 @@ use windows::core::w;
 
 use crate::presentation::components::date_time_picker::DateTimePicker;
 use crate::presentation::components::specs::DateTimePickerOperation;
-use crate::presentation::dialogs::dialog_helper::{DialogHandler, DialogHelper, dialog_wnd_proc};
+use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
 // Shared state for the dialog instance
 struct DialogState {

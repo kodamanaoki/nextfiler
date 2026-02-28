@@ -79,6 +79,7 @@ error-title-default = エラー
 # Dialogs
 confirmation-title = 確認
 exit-confirmation-message = 終了しますか？
+confirmation-delete-message = 選択した項目を削除してもよろしいですか？ ({$name})
 
 progress-dialog-title-default = ファイル操作
 progress-dialog-cancelling = キャンセル処理中...

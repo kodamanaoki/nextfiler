@@ -8,8 +8,7 @@ use crate::application::file_service::{FileOperationNotifier, FileService};
 use crate::application::history_manager::HistoryManager;
 use crate::domain::FileSystem;
 use crate::domain::config::ConfigStore;
-use crate::presentation::dialogs::file_progress_dialog::FileProgressDialog;
-use crate::presentation::dialogs::service::DialogService;
+use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +27,7 @@ pub struct WindowServices {
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     pub dialog_service: Arc<dyn DialogService>,
+    pub view_factory: Arc<dyn crate::presentation::components::view_factory::ViewFactory>,
 }
 
 pub struct UIState {
@@ -40,7 +40,7 @@ pub struct UIState {
 
     // File Operation Status
     pub processing_tasks_count: usize,
-    pub progress_dialog: Option<FileProgressDialog>,
+    pub progress_dialog: Option<Box<dyn ProgressDialog>>,
 
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
     /// Tabキー等での復帰に使用する。

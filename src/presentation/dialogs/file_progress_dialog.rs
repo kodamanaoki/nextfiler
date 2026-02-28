@@ -1,5 +1,7 @@
 use crate::application::file_service::WM_APP_FILE_OP_CANCEL;
-use crate::presentation::dialogs::dialog_helper::{DialogHandler, DialogHelper, dialog_wnd_proc};
+use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+use crate::presentation::dialogs::service::ProgressDialog;
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -267,3 +269,22 @@ impl FileProgressDialog {
         }
     }
 }
+
+// ProgressDialog trait 実装
+impl ProgressDialog for FileProgressDialog {
+    fn show(&mut self, title: &str, h_font: HFONT) -> anyhow::Result<()> {
+        self.show(title, h_font)
+    }
+
+    fn set_progress(&self, total: usize, processed: usize, item_name: &str) {
+        self.set_progress(total, processed, item_name)
+    }
+
+    fn close(&mut self) {
+        self.close()
+    }
+}
+
+// Win32 ハンドルと制御されたポインタ操作のため、Send/Sync を許可
+unsafe impl Send for FileProgressDialog {}
+unsafe impl Sync for FileProgressDialog {}

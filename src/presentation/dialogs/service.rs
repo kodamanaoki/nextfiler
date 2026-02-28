@@ -2,12 +2,49 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO, MessageBoxW};
 use windows::core::PCWSTR;
 
+pub trait ProgressDialog: Send + Sync {
+    fn show(
+        &mut self,
+        title: &str,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> anyhow::Result<()>;
+    fn set_progress(&self, total: usize, processed: usize, item_name: &str);
+    fn close(&mut self);
+}
+
 pub trait DialogService: Send + Sync {
     /// エラーメッセージダイアログを表示する
     fn show_error_message(&self, parent: Option<HWND>, title: &str, message: &str);
 
     /// 確認ダイアログ (Yes/No) を表示し、Yesなら true を返す
     fn show_confirm_dialog(&self, parent: Option<HWND>, title: &str, message: &str) -> bool;
+
+    /// 入力ダイアログを表示する
+    fn show_input_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_value: &str,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+    ) -> anyhow::Result<Option<String>>;
+
+    /// プログレスダイアログを作成する
+    fn create_progress_dialog(&self, parent: HWND) -> Box<dyn ProgressDialog>;
+
+    /// リネームダイアログを表示する
+    fn show_rename_dialog(
+        &self,
+        parent: HWND,
+        current_name: &str,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+    ) -> anyhow::Result<Option<String>>;
+
+    /// 削除確認ダイアログを表示する
+    fn show_delete_confirm_dialog(&self, parent: HWND, message: &str) -> bool;
 }
 
 pub struct WindowsDialogService;
@@ -22,7 +59,7 @@ impl DialogService for WindowsDialogService {
     }
 
     fn show_confirm_dialog(&self, parent: Option<HWND>, title: &str, message: &str) -> bool {
-        use crate::presentation::dialogs::dialog_helper::to_pcwstr;
+        use crate::utils::windows::to_pcwstr;
 
         let title_w = to_pcwstr(title);
         let message_w = to_pcwstr(message);
@@ -36,5 +73,51 @@ impl DialogService for WindowsDialogService {
             );
             result == IDYES
         }
+    }
+
+    fn show_input_dialog(
+        &self,
+        parent: HWND,
+        title: &str,
+        initial_value: &str,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+    ) -> anyhow::Result<Option<String>> {
+        let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
+            parent,
+            history_manager,
+        );
+        dialog.show(title, initial_value, history, h_font)
+    }
+
+    fn create_progress_dialog(&self, parent: HWND) -> Box<dyn ProgressDialog> {
+        Box::new(
+            crate::presentation::dialogs::file_progress_dialog::FileProgressDialog::new(parent),
+        )
+    }
+
+    fn show_rename_dialog(
+        &self,
+        parent: HWND,
+        current_name: &str,
+        history: Vec<String>,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+    ) -> anyhow::Result<Option<String>> {
+        let title = crate::fl!("toolbar-rename");
+        self.show_input_dialog(
+            parent,
+            &title,
+            current_name,
+            history,
+            h_font,
+            history_manager,
+        )
+    }
+
+    fn show_delete_confirm_dialog(&self, parent: HWND, message: &str) -> bool {
+        let title = crate::fl!("confirmation-title");
+        self.show_confirm_dialog(Some(parent), &title, message)
     }
 }

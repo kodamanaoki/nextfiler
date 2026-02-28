@@ -13,7 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::presentation::dialogs::dialog_helper::{DialogHandler, DialogHelper, dialog_wnd_proc};
+use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
 // Shared state for the dialog instance
 struct DialogState {

@@ -45,6 +45,7 @@ impl ErrorPresenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::presentation::dialogs::service::ProgressDialog;
     use std::sync::{Arc, Mutex, Once};
 
     static INIT: Once = Once::new();
@@ -60,12 +61,29 @@ mod tests {
     unsafe impl Send for SendSyncHWND {}
     unsafe impl Sync for SendSyncHWND {}
 
+    type ErrorCall = (SendSyncHWND, String, String);
+
+    struct MockProgressDialog;
+    impl ProgressDialog for MockProgressDialog {
+        fn show(
+            &mut self,
+            _title: &str,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn set_progress(&self, _total: usize, _processed: usize, _item_name: &str) {}
+        fn close(&mut self) {}
+    }
+    unsafe impl Send for MockProgressDialog {}
+    unsafe impl Sync for MockProgressDialog {}
+
     struct MockDialogService {
-        last_error: Arc<Mutex<Option<(SendSyncHWND, String, String)>>>,
+        last_error: Arc<Mutex<Option<ErrorCall>>>,
     }
 
     impl MockDialogService {
-        fn new() -> (Self, Arc<Mutex<Option<(SendSyncHWND, String, String)>>>) {
+        fn new() -> (Self, Arc<Mutex<Option<ErrorCall>>>) {
             let last_error = Arc::new(Mutex::new(None));
             (
                 Self {
@@ -83,6 +101,37 @@ mod tests {
         }
 
         fn show_confirm_dialog(&self, _parent: Option<HWND>, _title: &str, _message: &str) -> bool {
+            false
+        }
+
+        fn show_input_dialog(
+            &self,
+            _parent: HWND,
+            _title: &str,
+            _initial_value: &str,
+            _history: Vec<String>,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+            _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        ) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn create_progress_dialog(&self, _parent: HWND) -> Box<dyn ProgressDialog> {
+            Box::new(MockProgressDialog)
+        }
+
+        fn show_rename_dialog(
+            &self,
+            _parent: HWND,
+            _current_name: &str,
+            _history: Vec<String>,
+            _h_font: windows::Win32::Graphics::Gdi::HFONT,
+            _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        ) -> anyhow::Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn show_delete_confirm_dialog(&self, _parent: HWND, _message: &str) -> bool {
             false
         }
     }

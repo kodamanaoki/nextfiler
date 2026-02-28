@@ -2,31 +2,7 @@
 
 ## 🧪 テスト拡充 (Testing)
 
-### 優先度 高
-
-### 優先度 中
-
-### 優先度 低
-
 ## 🔧 リファクタリング (Refactoring)
-
-### 優先度 高
-- [x] `FileSystem` trait の分割 (Capability pattern の導入)
-巨大 trait を `ReadableFileSystem` / `WritableFileSystem` / `CompressibleFileSystem` 等に分割（`ShellFileSystem` で12個のスタブ実装が発生している）
-- [x] **`handle_navigation` 巨大関数の分割**: `keyboard/navigation.rs` の357行単一関数をキーカテゴリごとのサブハンドラに分割
-- [x] **`window_state` モジュールの責務整理**: 22ファイルが `impl WindowState` を追加する God Object 状態を解消。コントローラー群を独立した構造体へ抽出
-
-### 優先度 中
-- [x] **`file_ops_properties.rs` のレイヤー違反修正**: presentation 層からの `ShellExecuteExW` / `std::fs::metadata` 直接呼び出しを infrastructure 層の trait 経由に変更
-- [x] **`tab_control.rs` の構造改善**: 3つの `impl` ブロック統合、`tab_subclass_proc`（121行）の分割、閉じるボタン管理の `CloseButtonManager` 分離
-- [x] **`listview.rs` の選択ロジック分離とテスト追加**: `toggle_selection`（52行）/ `select_all`（53行）等の複雑なロジックを Win32 API 非依存に抽出しテスト可能化
-- [x] **`zip_provider.rs` の `list_directory` パイプライン化**: 94行の関数をパス正規化・フィルタリング・ディレクトリ補完の各段階に分割
-
-### 優先度 低
-- [ ] **`dialog_helper.rs` の分離**: `DialogHandler` trait + `dialog_wnd_proc` を別ファイルに分離、`to_pcwstr` を汎用ユーティリティへ移動
-- [ ] **`main_window_layout.rs` の `layout_panes` 分割**: 122行の関数を `SinglePaneLayout` / `DualPaneLayout` の戦略パターンに分割
-- [ ] **`pane_controller.rs` / `file_operation_controller.rs` のテスト導入**: 計800行弱のテスト不在コントローラーに Win32 API 依存部の trait 抽象化とユニットテスト追加
-
 
 ## 📚 ドキュメント (Documentation)
 
@@ -52,10 +28,6 @@
 - [ ] **シェルネームスペース**: シェルネームスペース（ゴミ箱、PCなど）のブラウズ対応
 - [ ] **圧縮ファイル**: 圧縮ファイルの中身をフォルダーとしてブラウズ
 - [ ] **クラウドストレージ**: Google Drive, OneDrive, iCloud, SharePoint等への対応
-- [x] リストビューの表示不具合調査
-    - [x] ログ出力の追加と分析
-    - [x] カラム設定の冗長性排除による修正
-    - [x] 調査用ログの完全削除
 - [ ] **ネットワークプロトコル**: FTP, SMB, HTTP等への対応
 - [ ] **検索フォルダー**: 検索結果を仮想フォルダーとして扱う機能
 - [ ] **ファイルタグ付け**: OSの階層構造に依存しないファイル/フォルダへのタグ付けと抽出機能

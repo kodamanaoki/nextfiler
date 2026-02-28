@@ -3,3 +3,4 @@ pub mod domain;
 pub mod infrastructure;
 pub mod presentation;
 pub mod tests;
+pub mod utils;

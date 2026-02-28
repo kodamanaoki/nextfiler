@@ -165,6 +165,9 @@ impl WindowState {
             archive_factory: factory,
             archive_providers: providers,
             dialog_service: Arc::new(crate::presentation::dialogs::service::WindowsDialogService),
+            view_factory: Arc::new(
+                crate::presentation::components::view_factory::WindowsViewFactory,
+            ),
         };
 
         WindowState { ui, services }

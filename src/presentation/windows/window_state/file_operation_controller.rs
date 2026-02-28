@@ -1,7 +1,6 @@
 use super::file_operation_logic::FileOperationLogic;
 use super::tree_controller::TreeController;
 use super::{WindowState, layout_controller::LayoutController, pane_controller::PaneController};
-use crate::presentation::dialogs::file_operation_dialog::FileOperationDialog;
 use crate::presentation::windows::window_state::FocusedPane;
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
@@ -88,8 +87,7 @@ impl FileOperationController {
             unsafe { Box::from_raw(info_ptr as *mut crate::domain::file_system::ProgressInfo) };
 
         if state.ui.progress_dialog.is_none() {
-            let mut dialog =
-                crate::presentation::dialogs::file_progress_dialog::FileProgressDialog::new(window);
+            let mut dialog = state.services.dialog_service.create_progress_dialog(window);
             let title = crate::fl!("progress-dialog-title-default");
             let _ = dialog.show(&title, state.ui.theme_state.h_font.unwrap_or_default());
             state.ui.progress_dialog = Some(dialog);
@@ -118,12 +116,11 @@ impl FileOperationController {
             (current_path, history, font, history_manager, title)
         };
 
-        let dialog = FileOperationDialog::new(window, history_manager);
-
-        if let Some(new_name) = dialog
-            .show(title.as_str(), "", history, font)
+        let dialog_service = state.services.dialog_service.clone();
+        if let Some(new_name) = dialog_service
+            .show_input_dialog(window, &title, "", history, font, history_manager)
             .unwrap_or_else(|e| {
-                log::error!("FileOperationDialog::show failed: {}", e);
+                log::error!("show_input_dialog failed: {}", e);
                 None
             })
         {
@@ -159,23 +156,29 @@ impl FileOperationController {
             return;
         }
 
-        let message = FileOperationLogic::get_delete_confirmation_message(&paths);
+        let names = paths
+            .iter()
+            .take(3)
+            .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+            .collect::<Vec<_>>()
+            .join(", ");
 
-        let title = crate::fl!("confirmation-title");
-        if state
-            .services
-            .dialog_service
-            .show_confirm_dialog(Some(window), &title, &message)
-        {
-            Self::with_file_service(state, |fs| {
-                fs.request_delete_items(paths, Some(window));
-            });
+        let message = crate::fl!("confirmation-delete-message", name = names);
+
+        let dialog_service = state.services.dialog_service.clone();
+        if !dialog_service.show_delete_confirm_dialog(window, &message) {
+            LayoutController::restore_focus(state);
+            return;
         }
+
+        Self::with_file_service(state, |fs| {
+            fs.request_delete_items(paths, Some(window));
+        });
         LayoutController::restore_focus(state);
     }
 
     pub fn handle_rename_path(state: &mut WindowState, window: HWND) {
-        let (path, current_name, history, font, history_manager, title) = {
+        let (path, current_name, font, history_manager) = {
             let paths = Self::get_selected_paths(state);
             if paths.len() != 1 {
                 LayoutController::restore_focus(state);
@@ -188,24 +191,34 @@ impl FileOperationController {
                 .to_string_lossy()
                 .to_string();
 
-            let history = state.services.history_manager.get_history();
             let font = state.ui.theme_state.ui_font.unwrap_or_default();
             let history_manager = state.services.history_manager.clone();
-            let title = crate::fl!("toolbar-rename");
-            (path, current_name, history, font, history_manager, title)
+            (path, current_name, font, history_manager)
         };
 
-        let dialog = FileOperationDialog::new(window, history_manager);
-        if let Some(new_name) = dialog
-            .show(title.as_str(), &current_name, history, font)
+        let dialog_service = state.services.dialog_service.clone();
+        let history = history_manager.get_history();
+
+        if let Some(new_name) = dialog_service
+            .show_rename_dialog(
+                window,
+                &current_name,
+                history,
+                font,
+                history_manager.clone(),
+            )
             .unwrap_or_else(|e| {
-                log::error!("FileOperationDialog::show failed: {}", e);
+                log::error!("show_rename_dialog failed: {}", e);
                 None
             })
-            .filter(|name| name != &current_name && !name.is_empty())
         {
+            let new_name_trimmed = new_name.trim();
+            if new_name_trimmed.is_empty() || new_name_trimmed == current_name {
+                LayoutController::restore_focus(state);
+                return;
+            }
             Self::with_file_service(state, |fs| {
-                fs.request_rename(path, new_name, Some(window));
+                fs.request_rename(path, new_name_trimmed.to_string(), Some(window));
             });
         }
         LayoutController::restore_focus(state);
@@ -245,11 +258,18 @@ impl FileOperationController {
                 (history, font, history_manager, title, current_path)
             };
 
-            let dialog = FileOperationDialog::new(window, history_manager);
-            dialog
-                .show(&title, &current_path, history, font)
+            let dialog_service = state.services.dialog_service.clone();
+            dialog_service
+                .show_input_dialog(
+                    window,
+                    &title,
+                    &current_path,
+                    history,
+                    font,
+                    history_manager,
+                )
                 .unwrap_or_else(|e| {
-                    log::error!("FileOperationDialog::show failed: {}", e);
+                    log::error!("show_input_dialog failed: {}", e);
                     None
                 })
                 .map(PathBuf::from)
@@ -304,11 +324,18 @@ impl FileOperationController {
             )
         };
 
-        let dialog = FileOperationDialog::new(window, history_manager);
-        if let Some(new_name) = dialog
-            .show(title.as_str(), &unique_name, history, font)
+        let dialog_service = state.services.dialog_service.clone();
+        if let Some(new_name) = dialog_service
+            .show_input_dialog(
+                window,
+                title.as_str(),
+                &unique_name,
+                history,
+                font,
+                history_manager,
+            )
             .unwrap_or_else(|e| {
-                log::error!("FileOperationDialog::show failed: {}", e);
+                log::error!("show_input_dialog failed: {}", e);
                 None
             })
             .filter(|name| name != &file_name && !name.is_empty())
@@ -348,11 +375,18 @@ impl FileOperationController {
             "Archive".to_string()
         } + ".zip";
 
-        let dialog = FileOperationDialog::new(window, history_manager);
-        if let Some(archive_name) = dialog
-            .show(title.as_str(), &default_name, history, font)
+        let dialog_service = state.services.dialog_service.clone();
+        if let Some(archive_name) = dialog_service
+            .show_input_dialog(
+                window,
+                title.as_str(),
+                &default_name,
+                history,
+                font,
+                history_manager,
+            )
             .unwrap_or_else(|e| {
-                log::error!("FileOperationDialog::show failed: {}", e);
+                log::error!("show_input_dialog failed: {}", e);
                 None
             })
             .filter(|name| !name.is_empty())
@@ -386,11 +420,18 @@ impl FileOperationController {
             (path, current_path, history, font, history_manager, title)
         };
 
-        let dialog = FileOperationDialog::new(window, history_manager);
-        if let Some(dest_path_str) = dialog
-            .show(title.as_str(), &current_path, history, font)
+        let dialog_service = state.services.dialog_service.clone();
+        if let Some(dest_path_str) = dialog_service
+            .show_input_dialog(
+                window,
+                title.as_str(),
+                &current_path,
+                history,
+                font,
+                history_manager,
+            )
             .unwrap_or_else(|e| {
-                log::error!("FileOperationDialog::show failed: {}", e);
+                log::error!("show_input_dialog failed: {}", e);
                 None::<String>
             })
             .filter(|p| !p.is_empty())
@@ -407,5 +448,178 @@ impl FileOperationController {
         if let Some(fs) = state.services.file_service.as_ref() {
             fs.request_cancel();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::history_manager::HistoryManager;
+    use crate::presentation::windows::window_state::FocusedPane;
+    use crate::presentation::windows::window_state::layout_state::LayoutState;
+    use crate::presentation::windows::window_state::pane_manager::PaneManager;
+    use crate::presentation::windows::window_state::search_state::SearchState;
+    use crate::presentation::windows::window_state::state::{UIState, WindowServices, WindowState};
+    use crate::presentation::windows::window_state::theme_state::ThemeState;
+    use crate::presentation::windows::window_state::tree_view_state::TreeViewState;
+    use crate::presentation::windows::window_state::ui_components::UIComponents;
+    use crate::tests::mocks::file_system_mock::MockFileSystem;
+    use crate::tests::mocks::service_mock::MockDialogService;
+    use crate::tests::mocks::ui_mock::MockViewFactory;
+    use std::sync::Arc;
+
+    fn setup_test_state() -> (WindowState, Arc<MockDialogService>, Arc<MockFileSystem>) {
+        let dialog_service = Arc::new(MockDialogService::new());
+        let file_system = Arc::new(MockFileSystem::new(vec![]));
+        let history_manager = Arc::new(HistoryManager::new());
+        let view_factory = Arc::new(MockViewFactory);
+
+        let services = WindowServices {
+            file_service: None,
+            history_manager: history_manager.clone(),
+            config_repository: None,
+            file_system: file_system.clone(),
+            shell_fs: file_system.clone(),
+            file_operation_notifier: Arc::new(
+                crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
+            ),
+            archive_factory: Box::new(
+                crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl,
+            ),
+            archive_providers: vec![],
+            dialog_service: dialog_service.clone(),
+            view_factory,
+        };
+
+        let initial_pane = crate::presentation::components::pane::Pane::new(
+            PathBuf::from("C:\\"),
+            file_system.clone(),
+            file_system.clone(),
+            Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
+            vec![],
+        );
+
+        let ui = UIState {
+            pane_manager: PaneManager::new(initial_pane),
+            tree_view_state: TreeViewState::default(),
+            layout_state: LayoutState::default(),
+            ui_components: UIComponents::default(),
+            theme_state: ThemeState::new(crate::presentation::theme::Theme::new(&None)),
+            search_state: SearchState::default(),
+            processing_tasks_count: 0,
+            progress_dialog: None,
+            last_focused_hwnd: None,
+        };
+
+        (WindowState { ui, services }, dialog_service, file_system)
+    }
+
+    #[test]
+    fn test_handle_delete_cancel() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // Set up selection
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        // Mock selection empty -> should return early
+        FileOperationController::handle_delete_paths(&mut state, window);
+
+        // No dialog should be shown if no paths selected
+        assert!(
+            dialog_service
+                .delete_confirm_results
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_handle_rename_no_selection() {
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        FileOperationController::handle_rename_path(&mut state, window);
+
+        // Should return early and not crash
+    }
+
+    #[test]
+    fn test_handle_delete_cancel_with_selection() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // Set up selection
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        *mock_lv.item_count.lock().unwrap() = 1;
+        mock_lv.checked_indices.lock().unwrap().push(0);
+        pane.active_tab_mut().list_view = Some(mock_lv);
+        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
+            "test.txt".to_string(),
+            PathBuf::from("C:\\test.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        // Inject dialog result: false (Cancel)
+        dialog_service.push_delete_confirm_result(false);
+
+        FileOperationController::handle_delete_paths(&mut state, window);
+
+        // Verify no tasks started
+        assert_eq!(state.ui.processing_tasks_count, 0);
+        assert!(
+            dialog_service
+                .delete_confirm_results
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_handle_rename_success() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // Set up selection (Exactly 1)
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        *mock_lv.item_count.lock().unwrap() = 1;
+        mock_lv.checked_indices.lock().unwrap().push(0);
+        pane.active_tab_mut().list_view = Some(mock_lv);
+        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
+            "test.txt".to_string(),
+            PathBuf::from("C:\\test.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        // Mock FileService to check if request is sent
+        state.services.file_service = Some(crate::application::file_service::FileService::new(
+            state.services.file_operation_notifier.clone(),
+            state.services.file_system.clone(),
+        ));
+
+        // Inject rename result: Some("new.txt")
+        dialog_service.push_rename_result(Some("new.txt".to_string()));
+
+        FileOperationController::handle_rename_path(&mut state, window);
+
+        // Verify task started
+        assert_eq!(state.ui.processing_tasks_count, 1);
+        assert!(dialog_service.rename_results.lock().unwrap().is_empty());
     }
 }

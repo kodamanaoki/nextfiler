@@ -84,7 +84,10 @@ impl FileSystem for MockFileSystem {
             .unwrap()
             .push(CallLog::Exists(path.to_path_buf()));
         let p = path.to_path_buf();
-        self.existing_paths.contains(&p) || p.as_os_str().is_empty() || p == Path::new(".")
+        let normalized_p = crate::domain::virtual_path::normalize_path_buf(&p);
+        self.existing_paths.contains(&normalized_p)
+            || p.as_os_str().is_empty()
+            || p == Path::new(".")
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {

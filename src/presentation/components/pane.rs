@@ -169,7 +169,7 @@ mod tests {
 
     use crate::tests::mocks::*;
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     fn create_dummy_pane() -> Pane {
         let fs = Arc::new(MockFileSystem::new(vec![]));
@@ -183,23 +183,31 @@ mod tests {
     fn test_sync_tabs() {
         let mut pane = create_dummy_pane();
         let mock_tc = Box::new(MockTabControl::new());
-        let calls = mock_tc.calls.clone();
+        let calls: Arc<Mutex<Vec<String>>> = mock_tc.calls.clone();
         pane.tab_control = Some(mock_tc);
 
         pane.sync_tabs();
 
         let calls = calls.lock().unwrap();
         // Initial tab is created in Pane::new
-        assert!(calls.iter().any(|c| c.starts_with("insert_tab(0")));
-        assert!(calls.iter().any(|c| c.contains("add_close_button(0)")));
-        assert!(calls.iter().any(|c| c.contains("set_current_sel(0)")));
+        assert!(calls.iter().any(|c: &String| c.starts_with("insert_tab(0")));
+        assert!(
+            calls
+                .iter()
+                .any(|c: &String| c.contains("add_close_button(0)"))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c: &String| c.contains("set_current_sel(0)"))
+        );
     }
 
     #[test]
     fn test_add_tab_updates_control() {
         let mut pane = create_dummy_pane();
         let mock_tc = Box::new(MockTabControl::new());
-        let calls = mock_tc.calls.clone();
+        let calls: Arc<Mutex<Vec<String>>> = mock_tc.calls.clone();
         pane.tab_control = Some(mock_tc);
         pane.sync_tabs();
         calls.lock().unwrap().clear();
@@ -208,15 +216,19 @@ mod tests {
 
         let calls = calls.lock().unwrap();
         // Index 1 (second tab)
-        assert!(calls.iter().any(|c| c.starts_with("insert_tab(1")));
-        assert!(calls.iter().any(|c| c.contains("add_close_button(1)")));
+        assert!(calls.iter().any(|c: &String| c.starts_with("insert_tab(1")));
+        assert!(
+            calls
+                .iter()
+                .any(|c: &String| c.contains("add_close_button(1)"))
+        );
     }
 
     #[test]
     fn test_remove_tab_updates_control() {
         let mut pane = create_dummy_pane();
         let mock_tc = Box::new(MockTabControl::new());
-        let calls = mock_tc.calls.clone();
+        let calls: Arc<Mutex<Vec<String>>> = mock_tc.calls.clone();
         pane.tab_control = Some(mock_tc);
         pane.sync_tabs();
 
@@ -231,28 +243,40 @@ mod tests {
         assert!(removed);
 
         let calls = calls.lock().unwrap();
-        assert!(calls.iter().any(|c| c.contains("delete_tab(0)")));
-        assert!(calls.iter().any(|c| c.contains("remove_close_button(0)")));
+        assert!(calls.iter().any(|c: &String| c.contains("delete_tab(0)")));
+        assert!(
+            calls
+                .iter()
+                .any(|c: &String| c.contains("remove_close_button(0)"))
+        );
         // Should update selection
-        assert!(calls.iter().any(|c| c.contains("set_current_sel")));
+        assert!(calls.iter().any(|c: &String| c.contains("set_current_sel")));
     }
 
     #[test]
     fn test_update_active_tab_text() {
         let mut pane = create_dummy_pane();
         let mock_tc = Box::new(MockTabControl::new());
-        let calls = mock_tc.calls.clone();
+        let calls: Arc<Mutex<Vec<String>>> = mock_tc.calls.clone();
         pane.tab_control = Some(mock_tc);
 
         pane.update_active_tab_text();
 
         let calls = calls.lock().unwrap();
-        assert!(calls.iter().any(|c| c.starts_with("set_item_text(0")));
-        assert!(calls.iter().any(|c| c.contains("set_current_sel(0)")));
         assert!(
             calls
                 .iter()
-                .any(|c| c.contains("update_close_button_positions"))
+                .any(|c: &String| c.starts_with("set_item_text(0"))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c: &String| c.contains("set_current_sel(0)"))
+        );
+        assert!(
+            calls
+                .iter()
+                .any(|c: &String| c.contains("update_close_button_positions"))
         );
     }
 

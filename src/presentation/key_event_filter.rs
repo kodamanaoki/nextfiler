@@ -322,6 +322,9 @@ mod tests {
                 archive_factory: factory,
                 archive_providers: Vec::new(),
                 dialog_service,
+                view_factory: Arc::new(
+                    crate::presentation::components::view_factory::WindowsViewFactory,
+                ),
             },
         }
     }

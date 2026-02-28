@@ -1,7 +1,7 @@
 use crate::application::file_service::FileOperationNotifier;
 use crate::domain::ProgressInfo;
 use crate::domain::error::AppError;
-use crate::presentation::dialogs::service::DialogService;
+use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::HWND;
@@ -42,9 +42,26 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
     }
 }
 
+pub struct MockProgressDialog;
+impl ProgressDialog for MockProgressDialog {
+    fn show(
+        &mut self,
+        _title: &str,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn set_progress(&self, _total: usize, _processed: usize, _item_name: &str) {}
+    fn close(&mut self) {}
+}
+unsafe impl Send for MockProgressDialog {}
+unsafe impl Sync for MockProgressDialog {}
+
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
     pub confirm_results: Arc<Mutex<VecDeque<bool>>>,
+    pub rename_results: Arc<Mutex<VecDeque<Option<String>>>>,
+    pub delete_confirm_results: Arc<Mutex<VecDeque<bool>>>,
 }
 
 impl MockDialogService {
@@ -52,11 +69,24 @@ impl MockDialogService {
         Self {
             error_calls: Arc::new(Mutex::new(Vec::new())),
             confirm_results: Arc::new(Mutex::new(VecDeque::new())),
+            rename_results: Arc::new(Mutex::new(VecDeque::new())),
+            delete_confirm_results: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
     pub fn push_confirm_result(&self, result: bool) {
         self.confirm_results.lock().unwrap().push_back(result);
+    }
+
+    pub fn push_rename_result(&self, result: Option<String>) {
+        self.rename_results.lock().unwrap().push_back(result);
+    }
+
+    pub fn push_delete_confirm_result(&self, result: bool) {
+        self.delete_confirm_results
+            .lock()
+            .unwrap()
+            .push_back(result);
     }
 }
 
@@ -76,6 +106,40 @@ impl DialogService for MockDialogService {
 
     fn show_confirm_dialog(&self, _parent: Option<HWND>, _title: &str, _message: &str) -> bool {
         self.confirm_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(false)
+    }
+    fn show_input_dialog(
+        &self,
+        _parent: HWND,
+        _title: &str,
+        _initial_value: &str,
+        _history: Vec<String>,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn create_progress_dialog(&self, _parent: HWND) -> Box<dyn ProgressDialog> {
+        Box::new(MockProgressDialog)
+    }
+
+    fn show_rename_dialog(
+        &self,
+        _parent: HWND,
+        _current_name: &str,
+        _history: Vec<String>,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(self.rename_results.lock().unwrap().pop_front().flatten())
+    }
+
+    fn show_delete_confirm_dialog(&self, _parent: HWND, _message: &str) -> bool {
+        self.delete_confirm_results
             .lock()
             .unwrap()
             .pop_front()

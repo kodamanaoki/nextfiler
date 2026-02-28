@@ -1,9 +1,6 @@
 use super::{WindowState, layout_controller::LayoutController};
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::listview::ListView;
-use crate::presentation::components::specs::{
-    AddressBarOperation, DriveBarOperation, ListViewOperation, TabControlOperation,
-};
+use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
 use crate::presentation::icon_helper;
 use crate::presentation::utils::format_with_commas;
 use chrono::{DateTime, Local};
@@ -229,10 +226,11 @@ impl PaneController {
                 );
 
                 // Init ListView with ID 6 (LIST_VIEW_2)
-                if let Ok(lv) =
-                    ListView::new(window, crate::presentation::constants::id::LIST_VIEW_2)
+                if let Ok(boxed_lv) = state
+                    .services
+                    .view_factory
+                    .create_list_view(window, crate::presentation::constants::id::LIST_VIEW_2)
                 {
-                    let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
                     boxed_lv.set_columns(&state.ui.theme_state.theme);
                     if let Some(font) = state.ui.theme_state.h_font {
                         boxed_lv.apply_theme(&state.ui.theme_state.theme, font);
@@ -241,12 +239,12 @@ impl PaneController {
                     pane.active_tab_mut().list_view = Some(boxed_lv);
                 }
 
-                // Initialize TabControl for Pane 1
-                if let Ok(tc2) = crate::presentation::components::tab_control::TabControl::new(
-                    window,
-                    crate::presentation::constants::id::TAB_CONTROL_2,
-                ) {
-                    let mut boxed_tc: Box<dyn TabControlOperation> = Box::new(tc2);
+                // Initialize TabControl for Pane 2
+                if let Ok(mut boxed_tc) = state
+                    .services
+                    .view_factory
+                    .create_tab_control(window, crate::presentation::constants::id::TAB_CONTROL_2)
+                {
                     if let Some(h_font) = state.ui.theme_state.h_font {
                         boxed_tc.apply_theme(&state.ui.theme_state.theme, h_font);
                     } else if let Some(ui_font) = state.ui.theme_state.ui_font {
@@ -439,5 +437,165 @@ impl SelectionStrategy {
             }
             SelectionStrategy::Restore(None) => 0,
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::archive_provider::ArchiveFileSystemFactory;
+    use crate::presentation::components::pane::Pane;
+    use crate::presentation::theme::Theme;
+    use crate::presentation::windows::window_state::UIState;
+    use crate::presentation::windows::window_state::layout_state::LayoutState;
+    use crate::presentation::windows::window_state::pane_manager::PaneManager;
+    use crate::presentation::windows::window_state::search_state::SearchState;
+    use crate::presentation::windows::window_state::state::WindowServices;
+    use crate::presentation::windows::window_state::theme_state::ThemeState;
+    use crate::presentation::windows::window_state::tree_view_state::TreeViewState;
+    use crate::presentation::windows::window_state::ui_components::UIComponents;
+    use crate::tests::mocks::{
+        CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
+        MockViewFactory,
+    };
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use windows::Win32::Foundation::HWND;
+
+    fn create_test_state() -> WindowState {
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let history_manager = Arc::new(crate::application::history_manager::HistoryManager::new());
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        let dialog_service = Arc::new(MockDialogService::new());
+        let view_factory = Arc::new(MockViewFactory);
+        let archive_factory = Box::new(MockFactory {});
+
+        let pane = Pane::new(
+            PathBuf::from("C:\\"),
+            fs.clone(),
+            fs.clone(),
+            archive_factory.clone_box(),
+            Vec::new(),
+        );
+
+        WindowState {
+            ui: UIState {
+                pane_manager: PaneManager::new(pane),
+                tree_view_state: TreeViewState::default(),
+                layout_state: LayoutState::default(),
+                ui_components: UIComponents::default(),
+                theme_state: ThemeState::new(Theme::new(&None)),
+                search_state: SearchState::default(),
+                processing_tasks_count: 0,
+                progress_dialog: None,
+                last_focused_hwnd: None,
+            },
+            services: WindowServices {
+                file_service: None,
+                history_manager,
+                config_repository: None,
+                file_system: fs.clone(),
+                shell_fs: fs,
+                file_operation_notifier: notifier,
+                archive_factory,
+                archive_providers: Vec::new(),
+                dialog_service,
+                view_factory,
+            },
+        }
+    }
+
+    #[test]
+    fn test_go_up() {
+        let fs = Arc::new(MockFileSystem::new(vec![
+            "C:\\",
+            "C:\\test",
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        ]));
+        let history_manager = Arc::new(crate::application::history_manager::HistoryManager::new());
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        let dialog_service = Arc::new(MockDialogService::new());
+        let view_factory = Arc::new(MockViewFactory);
+        let archive_factory = Box::new(MockFactory {});
+
+        // Use the SAME fs for both Pane and WindowServices
+        let pane = Pane::new(
+            PathBuf::from("C:\\"),
+            fs.clone(),
+            fs.clone(),
+            archive_factory.clone_box(),
+            Vec::new(),
+        );
+
+        let mut state = WindowState {
+            ui: UIState {
+                pane_manager: PaneManager::new(pane),
+                tree_view_state: TreeViewState::default(),
+                layout_state: LayoutState::default(),
+                ui_components: UIComponents::default(),
+                theme_state: ThemeState::new(Theme::new(&None)),
+                search_state: SearchState::default(),
+                processing_tasks_count: 0,
+                progress_dialog: None,
+                last_focused_hwnd: None,
+            },
+            services: WindowServices {
+                file_service: None,
+                history_manager,
+                config_repository: None,
+                file_system: fs.clone(),
+                shell_fs: fs,
+                file_operation_notifier: notifier,
+                archive_factory,
+                archive_providers: Vec::new(),
+                dialog_service,
+                view_factory,
+            },
+        };
+
+        let path = VirtualPath::from_physical(PathBuf::from("C:\\test"));
+        PaneController::set_path(&mut state, 0, path).expect("set_path should succeed");
+
+        let result = PaneController::go_up(&mut state, 0);
+        assert!(result.is_ok(), "go_up should return Ok");
+        assert_eq!(
+            state.ui.pane_manager.panes[0]
+                .get_current_path()
+                .display_path(),
+            "C:\\"
+        );
+
+        // One more go_up leads to My Computer
+        let result = PaneController::go_up(&mut state, 0);
+        assert!(result.is_ok(), "Second go_up should return Ok");
+        assert!(state.ui.pane_manager.panes[0].get_current_path().is_shell());
+    }
+
+    #[test]
+    fn test_set_dual_mode_enables_second_pane() {
+        let mut state = create_test_state();
+        let dummy_hwnd = HWND(std::ptr::null_mut());
+
+        PaneController::set_dual_mode(&mut state, true, dummy_hwnd);
+
+        assert_eq!(state.ui.pane_manager.panes.len(), 2);
+        assert!(
+            state.ui.pane_manager.panes[1]
+                .active_tab()
+                .list_view
+                .is_some()
+        );
+        assert!(state.ui.pane_manager.panes[1].tab_control.is_some());
+    }
+
+    #[test]
+    fn test_set_dual_mode_disables_second_pane() {
+        let mut state = create_test_state();
+        let dummy_hwnd = HWND(std::ptr::null_mut());
+
+        PaneController::set_dual_mode(&mut state, true, dummy_hwnd);
+        assert_eq!(state.ui.pane_manager.panes.len(), 2);
+
+        PaneController::set_dual_mode(&mut state, false, dummy_hwnd);
+        assert_eq!(state.ui.pane_manager.panes.len(), 1);
     }
 }

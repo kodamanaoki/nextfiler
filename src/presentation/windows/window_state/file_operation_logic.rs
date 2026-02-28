@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::path::PathBuf;
 
 pub struct FileOperationLogic;
 
@@ -18,18 +17,6 @@ impl FileOperationLogic {
             op::COMPRESS_ITEMS => crate::fl!("op-compress-title"),
             op::EXTRACT_ITEMS => crate::fl!("op-extract-title"),
             _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
-        }
-    }
-
-    pub fn get_delete_confirmation_message(paths: &[PathBuf]) -> String {
-        let count = paths.len();
-        if count == 1 {
-            format!(
-                "Delete {}?",
-                paths[0].file_name().unwrap_or_default().to_string_lossy()
-            )
-        } else {
-            format!("Delete {} items?", count)
         }
     }
 

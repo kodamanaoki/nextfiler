@@ -10,3 +10,4 @@ pub mod status_bar;
 pub mod tab_control;
 pub mod toolbar;
 pub mod treeview;
+pub mod view_factory;

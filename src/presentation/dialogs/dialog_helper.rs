@@ -1,13 +1,12 @@
-use std::rc::Rc;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, IsWindow, MSG,
-    SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WM_SETFONT,
-    WS_CHILD, WS_VISIBLE,
+    SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD,
+    WS_VISIBLE,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
 pub struct DialogHelper;
 
@@ -19,7 +18,8 @@ pub struct WindowCreateParams<'a> {
     pub height: i32,
     pub style: WINDOW_STYLE,
     pub ex_style: WINDOW_EX_STYLE,
-    pub wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    pub wnd_proc:
+        unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> windows::Win32::Foundation::LRESULT,
     pub state_ptr: *mut core::ffi::c_void,
 }
 
@@ -60,6 +60,7 @@ impl DialogHelper {
 
     /// ダイアログウィンドウを登録して作成する
     pub fn register_and_create_window(params: WindowCreateParams) -> anyhow::Result<HWND> {
+        use crate::utils::windows::to_pcwstr;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, IDC_ARROW, LoadCursorW, RegisterClassW, WNDCLASSW,
@@ -99,11 +100,7 @@ impl DialogHelper {
             );
             let (x, y) = Self::center_in_parent(params.parent, real_width, real_height);
 
-            let title_wide: Vec<u16> = params
-                .title
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let title_wide = to_pcwstr(params.title);
 
             CreateWindowExW(
                 params.ex_style,
@@ -155,6 +152,7 @@ impl DialogHelper {
         use crate::presentation::constants::id;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::WindowsAndMessaging::{BS_DEFPUSHBUTTON, CreateWindowExW, HMENU};
+        use windows::core::w;
 
         unsafe {
             let instance = GetModuleHandleW(None).map_err(|e| {
@@ -236,6 +234,7 @@ impl DialogHelper {
 
     /// モーダルメッセージループを実行する
     pub fn run_modal_loop(parent: HWND, handle: HWND) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
         unsafe {
             // 親ウィンドウを無効化
             let _ = EnableWindow(parent, false);
@@ -243,7 +242,9 @@ impl DialogHelper {
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).into() {
                 // ESCキーで閉じる
-                if message.message == WM_KEYDOWN && message.wParam.0 == VK_ESCAPE.0 as usize {
+                if message.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
+                    && message.wParam.0 == VK_ESCAPE.0 as usize
+                {
                     let _ = DestroyWindow(handle);
                 }
 
@@ -263,7 +264,6 @@ impl DialogHelper {
 
     /// 指定したコントロールID群にフォントを適用する
     pub fn apply_font_to_controls(hwnd: HWND, ids: &[i32], h_font: HFONT) {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::WindowsAndMessaging::GetDlgItem;
 
         for &id in ids {
@@ -272,128 +272,29 @@ impl DialogHelper {
                     let _ = SendMessageW(
                         ctrl,
                         WM_SETFONT,
-                        Some(WPARAM(h_font.0 as usize)),
-                        Some(LPARAM(1)),
+                        Some(windows::Win32::Foundation::WPARAM(h_font.0 as usize)),
+                        Some(windows::Win32::Foundation::LPARAM(1)),
                     );
                 }
             }
         }
     }
+
     /// エラーメッセージボックスを表示する
     pub fn show_error_message(parent: HWND, title: &str, message: &str) {
+        use crate::utils::windows::to_pcwstr;
         use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
-        let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let msg_wide: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let title_wide = to_pcwstr(title);
+        let msg_wide = to_pcwstr(message);
 
         unsafe {
             let _ = MessageBoxW(
                 Some(parent),
-                windows::core::PCWSTR(msg_wide.as_ptr()),
-                windows::core::PCWSTR(title_wide.as_ptr()),
+                PCWSTR(msg_wide.as_ptr()),
+                PCWSTR(title_wide.as_ptr()),
                 MB_OK | MB_ICONERROR,
             );
         }
     }
-}
-
-pub trait DialogHandler: Sized {
-    fn on_create(&mut self, _window: HWND) -> LRESULT {
-        LRESULT(0)
-    }
-    fn on_command(&mut self, _window: HWND, _id: i32) -> LRESULT {
-        LRESULT(0)
-    }
-    fn on_close(&mut self, _window: HWND) -> LRESULT {
-        DialogHelper::restore_parent_and_close(_window);
-        LRESULT(0)
-    }
-    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
-        LRESULT(0)
-    }
-    fn on_message(
-        &mut self,
-        _window: HWND,
-        _message: u32,
-        _wparam: WPARAM,
-        _lparam: LPARAM,
-    ) -> Option<LRESULT> {
-        None
-    }
-
-    /// Returns true if the dialog is modal. If false, the state pointer
-    /// in `GWLP_USERDATA` will be re-acquired and dropped automatically
-    /// during `WM_DESTROY`.
-    fn is_modal(&self) -> bool {
-        true
-    }
-}
-
-/// # Safety
-///
-/// This function is intended to be used as a Win32 window procedure.
-/// It assumes that `GWLP_USERDATA` contains a valid pointer to `RefCell<T>`,
-/// where `T` implements `DialogHandler`. This pointer must have been
-/// correctly initialized during `WM_CREATE`.
-pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
-    window: HWND,
-    message: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, WM_CLOSE, WM_COMMAND, WM_CREATE,
-        WM_DESTROY,
-    };
-
-    if message == WM_CREATE {
-        let state_ptr =
-            DialogHelper::store_state_ptr(window, lparam) as *const std::cell::RefCell<T>;
-        if let Some(state_ref) = unsafe { state_ptr.as_ref() }
-            && let Ok(mut state) = state_ref.try_borrow_mut()
-        {
-            return state.on_create(window);
-        }
-        return LRESULT(-1);
-    }
-
-    let state_ptr =
-        unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const std::cell::RefCell<T>;
-    if !state_ptr.is_null()
-        && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
-    {
-        if let Some(res) = state.on_message(window, message, wparam, lparam) {
-            return res;
-        }
-
-        match message {
-            WM_COMMAND => {
-                let id = (wparam.0 & 0xFFFF) as i32;
-                return state.on_command(window, id);
-            }
-            WM_CLOSE => {
-                return state.on_close(window);
-            }
-            WM_DESTROY => {
-                let res = state.on_destroy(window);
-                let is_modal = state.is_modal();
-                drop(state);
-                if !is_modal {
-                    unsafe {
-                        let _ = Rc::from_raw(state_ptr as *mut std::cell::RefCell<T>);
-                    }
-                }
-                return res;
-            }
-            _ => {}
-        }
-    }
-
-    unsafe { DefWindowProcW(window, message, wparam, lparam) }
-}
-
-pub(crate) fn to_pcwstr(s: &str) -> Vec<u16> {
-    let mut v: Vec<u16> = s.encode_utf16().collect();
-    v.push(0);
-    v
 }

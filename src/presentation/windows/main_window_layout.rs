@@ -1,3 +1,4 @@
+use super::pane_layout::{PaneLayoutStrategy, dual::DualPaneLayout, single::SinglePaneLayout};
 use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
 use crate::presentation::constants::layout;
 use crate::presentation::windows::window_state::WindowState;
@@ -171,119 +172,15 @@ impl MainWindowLayout {
         list_y: i32,
         list_height: i32,
     ) {
-        let theme = &state.ui.theme_state.theme;
         let pane_count = state.ui.pane_manager.panes.len();
-        let tab_height = theme.scale(layout::TAB_CONTROL_HEIGHT);
-        let gap = theme.scale(layout::SIDE_MARGIN);
+        let strategy: Box<dyn PaneLayoutStrategy> = if pane_count == 2 {
+            Box::new(DualPaneLayout)
+        } else {
+            Box::new(SinglePaneLayout)
+        };
 
-        if pane_count == 1 {
-            let pane = &mut state.ui.pane_manager.panes[0];
-            if let Some(tc) = &pane.tab_control {
-                *hdwp = unsafe {
-                    DeferWindowPos(
-                        *hdwp,
-                        tc.get_handle(),
-                        None,
-                        content_x,
-                        list_y,
-                        content_width,
-                        tab_height,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                    .unwrap_or(*hdwp)
-                };
-            }
-            if let Some(lv) = &pane.active_tab().list_view {
-                *hdwp = unsafe {
-                    DeferWindowPos(
-                        *hdwp,
-                        lv.get_handle(),
-                        None,
-                        content_x,
-                        list_y + tab_height,
-                        content_width,
-                        list_height - tab_height,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                    .unwrap_or(*hdwp)
-                };
-            }
-        } else if pane_count == 2 {
-            let split_x_rel =
-                (state.ui.layout_state.pane_splitter_pos * content_width as f32) as i32;
-            let split_x_abs = content_x + split_x_rel;
-
-            // Left Pane (Pane 0)
-            {
-                let pane = &mut state.ui.pane_manager.panes[0];
-                let w = split_x_rel - gap;
-                if let Some(tc) = &pane.tab_control {
-                    *hdwp = unsafe {
-                        DeferWindowPos(
-                            *hdwp,
-                            tc.get_handle(),
-                            None,
-                            content_x,
-                            list_y,
-                            w,
-                            tab_height,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        )
-                        .unwrap_or(*hdwp)
-                    };
-                }
-                if let Some(lv) = &pane.active_tab().list_view {
-                    *hdwp = unsafe {
-                        DeferWindowPos(
-                            *hdwp,
-                            lv.get_handle(),
-                            None,
-                            content_x,
-                            list_y + tab_height,
-                            w,
-                            list_height - tab_height,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        )
-                        .unwrap_or(*hdwp)
-                    };
-                }
-            }
-            // Right Pane (Pane 1)
-            {
-                let pane = &mut state.ui.pane_manager.panes[1];
-                let x = split_x_abs + gap;
-                let w = content_width - split_x_rel - gap;
-                if let Some(tc) = &pane.tab_control {
-                    *hdwp = unsafe {
-                        DeferWindowPos(
-                            *hdwp,
-                            tc.get_handle(),
-                            None,
-                            x,
-                            list_y,
-                            w,
-                            tab_height,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        )
-                        .unwrap_or(*hdwp)
-                    };
-                }
-                if let Some(lv) = &pane.active_tab().list_view {
-                    *hdwp = unsafe {
-                        DeferWindowPos(
-                            *hdwp,
-                            lv.get_handle(),
-                            None,
-                            x,
-                            list_y + tab_height,
-                            w,
-                            list_height - tab_height,
-                            SWP_NOZORDER | SWP_NOACTIVATE,
-                        )
-                        .unwrap_or(*hdwp)
-                    };
-                }
-            }
+        unsafe {
+            strategy.layout(hdwp, state, content_x, content_width, list_y, list_height);
         }
     }
 

@@ -105,7 +105,7 @@ fn test_handle_delete_paths_triggers_service() {
     let paths = vec![PathBuf::from("C:\\test\\file1.txt")];
 
     // Confirm dialog should be accepted
-    dialog_service.push_confirm_result(true);
+    dialog_service.push_delete_confirm_result(true);
 
     FileOperationController::handle_delete_paths_direct(
         &mut state,
