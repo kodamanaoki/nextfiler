@@ -24,8 +24,11 @@ impl WindowState {
 
         // Panes (ListViews and TabControls)
         for pane in &self.pane_manager.panes {
-            if let Some(lv) = &pane.active_tab().list_view {
-                lv.apply_theme(&self.theme_state.theme, h_font);
+            for tab in &pane.tabs {
+                if let Some(lv) = &tab.list_view {
+                    lv.set_columns(&self.theme_state.theme);
+                    lv.apply_theme(&self.theme_state.theme, h_font);
+                }
             }
             if let Some(tc) = &pane.tab_control {
                 tc.apply_font(ui_font);

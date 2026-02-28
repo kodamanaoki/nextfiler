@@ -34,11 +34,18 @@ pub unsafe fn handle(
             Some(LRESULT(0))
         }
         WM_CREATE => {
-            if !state_ptr.is_null()
-                && let Err(e) = unsafe { MainWindowInitializer::initialize(hwnd, &mut *state_ptr) }
-            {
-                log::error!("Initialization failed: {:?}", e);
-                return Some(LRESULT(-1));
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                // Detect DPI as early as possible (at window creation)
+                let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+                if dpi > 0 {
+                    state.theme_state.update_dpi(dpi);
+                }
+
+                if let Err(e) = unsafe { MainWindowInitializer::initialize(hwnd, state) } {
+                    log::error!("Initialization failed: {:?}", e);
+                    return Some(LRESULT(-1));
+                }
             }
             Some(LRESULT(0))
         }

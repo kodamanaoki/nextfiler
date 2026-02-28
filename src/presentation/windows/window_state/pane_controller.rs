@@ -188,8 +188,8 @@ impl PaneController {
                     ListView::new(window, crate::presentation::constants::id::LIST_VIEW_2)
                 {
                     let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
-                    boxed_lv.set_columns();
-                    if let Some(font) = state.theme_state.ui_font {
+                    boxed_lv.set_columns(&state.theme_state.theme);
+                    if let Some(font) = state.theme_state.h_font {
                         boxed_lv.apply_theme(&state.theme_state.theme, font);
                     }
 

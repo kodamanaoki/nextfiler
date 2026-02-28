@@ -45,9 +45,9 @@ pub unsafe fn handle(
         // Create new ListView for the new tab
         if let Ok(lv) = ListView::new(window, listview_id) {
             let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
-            boxed_lv.set_columns();
+            boxed_lv.set_columns(&state.theme_state.theme);
             // Apply theme and font if possible
-            if let Some(font) = state.theme_state.ui_font {
+            if let Some(font) = state.theme_state.h_font {
                 boxed_lv.apply_theme(&state.theme_state.theme, font);
             }
 

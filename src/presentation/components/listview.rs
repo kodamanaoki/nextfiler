@@ -137,27 +137,27 @@ impl super::specs::ListViewOperation for ListView {
         }
     }
 
-    fn set_columns(&self) {
+    fn set_columns(&self, theme: &Theme) {
         unsafe {
             let columns = [
                 (
                     crate::fl!("label-col-name"),
-                    200,
+                    theme.scale(200),
                     windows::Win32::UI::Controls::LVCFMT_LEFT,
                 ),
                 (
                     crate::fl!("label-col-size"),
-                    100,
+                    theme.scale(100),
                     windows::Win32::UI::Controls::LVCFMT_RIGHT,
                 ),
                 (
                     crate::fl!("label-col-type"),
-                    100,
+                    theme.scale(100),
                     windows::Win32::UI::Controls::LVCFMT_LEFT,
                 ),
                 (
                     crate::fl!("label-col-modified"),
-                    150,
+                    theme.scale(150),
                     windows::Win32::UI::Controls::LVCFMT_LEFT,
                 ),
             ];

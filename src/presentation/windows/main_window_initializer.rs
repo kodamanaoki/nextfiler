@@ -89,7 +89,10 @@ impl MainWindowInitializer {
                     crate::presentation::components::listview::ListView::new(window, lv_id)
                 {
                     let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
-                    boxed_lv.set_columns();
+                    boxed_lv.set_columns(&state.theme_state.theme);
+                    if let Some(h_font) = state.theme_state.h_font {
+                        boxed_lv.apply_theme(&state.theme_state.theme, h_font);
+                    }
                     // Set visibility: only active tab is visible
                     let is_active = tab_idx == pane.active_tab_index;
                     boxed_lv.set_visible(is_active);

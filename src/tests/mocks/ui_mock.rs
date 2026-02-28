@@ -58,7 +58,7 @@ impl ListViewOperation for MockListView {
             .unwrap()
             .push(format!("set_visible({})", visible));
     }
-    fn set_columns(&self) {
+    fn set_columns(&self, _: &Theme) {
         self.calls.lock().unwrap().push("set_columns".to_string());
     }
     fn add_item(

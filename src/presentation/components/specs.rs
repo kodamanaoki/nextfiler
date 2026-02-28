@@ -9,7 +9,7 @@ pub trait ListViewOperation {
     fn invalidate(&self);
     fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     fn set_visible(&self, visible: bool);
-    fn set_columns(&self);
+    fn set_columns(&self, theme: &Theme);
     fn add_item(
         &self,
         index: i32,
