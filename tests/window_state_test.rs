@@ -26,12 +26,16 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
     let providers = vec![];
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let dialog_service = Arc::new(MockDialogService::new());
+    let config_store = Arc::new(
+        nextfiler::infrastructure::config_repository::ConfigRepository::new("test_config.toml"),
+    );
 
     let mut state = WindowState::new(
         &config,
         fs.clone(),
         fs.clone(),
         history_manager,
+        config_store,
         factory,
         providers,
         notifier.clone(),

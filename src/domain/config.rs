@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
 
+pub trait ConfigStore: Send + Sync {
+    fn load(&self) -> AppConfig;
+    fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>>;
+}
+
 #[derive(Default, Serialize, Deserialize, Debug, Clone)]
 pub struct AppConfig {
     pub window: WindowConfig,

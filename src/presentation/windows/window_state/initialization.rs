@@ -34,11 +34,13 @@ impl Drop for UIState {
 }
 
 impl WindowState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: &AppConfig,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         history_manager: Arc<HistoryManager>,
+        config_store: Arc<dyn crate::domain::config::ConfigStore>,
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
         notifier: Arc<dyn crate::application::file_service::FileOperationNotifier>,
@@ -156,7 +158,7 @@ impl WindowState {
         let services = WindowServices {
             file_service: None,
             history_manager,
-            config_repository: None,
+            config_repository: Some(config_store),
             file_system: fs,
             shell_fs,
             file_operation_notifier: notifier,

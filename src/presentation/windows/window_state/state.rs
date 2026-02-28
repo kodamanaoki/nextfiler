@@ -7,7 +7,7 @@ use super::ui_components::UIComponents;
 use crate::application::file_service::{FileOperationNotifier, FileService};
 use crate::application::history_manager::HistoryManager;
 use crate::domain::FileSystem;
-use crate::infrastructure::config_repository::ConfigRepository;
+use crate::domain::config::ConfigStore;
 use crate::presentation::dialogs::file_progress_dialog::FileProgressDialog;
 use crate::presentation::dialogs::service::DialogService;
 use std::sync::Arc;
@@ -21,7 +21,7 @@ pub enum FocusedPane {
 pub struct WindowServices {
     pub file_service: Option<FileService>,
     pub history_manager: Arc<HistoryManager>,
-    pub config_repository: Option<ConfigRepository>,
+    pub config_repository: Option<Arc<dyn ConfigStore>>,
     pub file_system: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
     pub file_operation_notifier: Arc<dyn FileOperationNotifier>,

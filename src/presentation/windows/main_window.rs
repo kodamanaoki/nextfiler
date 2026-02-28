@@ -5,7 +5,7 @@ pub mod lifecycle;
 
 use crate::application::history_manager::HistoryManager;
 use crate::domain::FileSystem;
-use crate::infrastructure::config_repository::ConfigRepository;
+use crate::domain::config::ConfigStore;
 use crate::presentation::windows::window_state::WindowState;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -31,8 +31,9 @@ impl MainWindow {
     pub fn new(
         title: &str,
         fs: Arc<dyn FileSystem>,
+        shell_fs: Arc<dyn FileSystem>,
         history_manager: Arc<HistoryManager>,
-        config_repository: ConfigRepository,
+        config_store: Arc<dyn ConfigStore>,
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     ) -> Result<Self, windows::core::Error> {
@@ -53,7 +54,7 @@ impl MainWindow {
 
             RegisterClassW(&wnd_class);
 
-            let config = config_repository.load();
+            let config = config_store.load();
 
             // Load history state
             if let Some(history_config) = &config.history {
@@ -62,21 +63,22 @@ impl MainWindow {
 
             // Create FileService using FileOperationWindowsNotifier with dummy handle
             let notifier = Arc::new(
-                crate::application::file_service::FileOperationWindowsNotifier::new(HWND(
-                    std::ptr::null_mut(),
-                )),
+                crate::presentation::windows::file_operation_notifier::FileOperationWindowsNotifier::new(
+                    HWND(std::ptr::null_mut()),
+                ),
             );
 
             let mut state = Box::new(WindowState::new(
                 &config,
                 fs.clone(),
-                Arc::new(crate::infrastructure::shell_filesystem::ShellFileSystem::new()), // shell_fs
+                shell_fs, // Injected shell_fs
                 history_manager,
+                config_store.clone(),
                 factory,
                 providers,
                 notifier.clone(), // Pass notifier to WindowState::new (which calls FileService::new)
             ));
-            state.services.config_repository = Some(config_repository);
+            state.services.config_repository = Some(config_store);
 
             let title_wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
             let title_pcwstr = PCWSTR(title_wide.as_ptr());

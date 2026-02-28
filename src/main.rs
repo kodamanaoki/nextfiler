@@ -1,5 +1,6 @@
 use nextfiler::application::history_manager::HistoryManager;
 use nextfiler::domain::archive_provider::ArchiveProvider;
+use nextfiler::domain::config::ConfigStore;
 use nextfiler::infrastructure;
 use nextfiler::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl;
 use nextfiler::infrastructure::config_repository::ConfigRepository;
@@ -21,20 +22,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     infrastructure::i18n::init(config.language.clone());
 
     let fs = Arc::new(LocalFileSystem);
+    let shell_fs = Arc::new(crate::infrastructure::shell_filesystem::ShellFileSystem::new());
     let history_manager = Arc::new(HistoryManager::new());
 
     let factory = Box::new(ArchiveFileSystemFactoryImpl);
     let zip_provider = Arc::new(ZipArchiveProvider);
     let providers: Vec<Arc<dyn ArchiveProvider>> = vec![zip_provider];
 
-    // MainWindow::new internally calls WindowState::new.
-    // Wait, MainWindow::new calls WindowState::new. I need to check MainWindow::new signature.
-    // I should update MainWindow::new as well.
+    let config_store = Arc::new(config_repo);
+
     let window = MainWindow::new(
         infrastructure::i18n::APP_NAME,
         fs,
+        shell_fs,
         history_manager,
-        config_repo,
+        config_store,
         factory,
         providers,
     )?;

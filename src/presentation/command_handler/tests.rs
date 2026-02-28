@@ -23,12 +23,16 @@ impl TestSetup {
         let factory = Box::new(MockFactory);
         let providers = vec![];
         let notifier = Arc::new(crate::tests::mocks::CapturingFileOperationNotifier::new());
+        let config_store = Arc::new(
+            crate::infrastructure::config_repository::ConfigRepository::new("test_config_cmd.toml"),
+        );
 
         let state = WindowState::new(
             &config,
             fs.clone(),
             fs.clone(), // shell_fs
             history_manager,
+            config_store,
             factory,
             providers,
             notifier,

@@ -1,4 +1,4 @@
-use crate::domain::config::AppConfig;
+use crate::domain::config::{AppConfig, ConfigStore};
 use std::fs;
 use std::path::PathBuf;
 #[cfg(test)]
@@ -8,13 +8,8 @@ pub struct ConfigRepository {
     file_path: PathBuf,
 }
 
-impl ConfigRepository {
-    pub fn new(file_name: &str) -> Self {
-        let file_path = PathBuf::from(file_name);
-        Self { file_path }
-    }
-
-    pub fn load(&self) -> AppConfig {
+impl ConfigStore for ConfigRepository {
+    fn load(&self) -> AppConfig {
         if self.file_path.exists() {
             match fs::read_to_string(&self.file_path) {
                 Ok(content) => match toml::from_str::<AppConfig>(&content) {
@@ -29,10 +24,17 @@ impl ConfigRepository {
         AppConfig::default()
     }
 
-    pub fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+    fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
         let content = toml::to_string(config)?;
         fs::write(&self.file_path, content)?;
         Ok(())
+    }
+}
+
+impl ConfigRepository {
+    pub fn new(file_name: &str) -> Self {
+        let file_path = PathBuf::from(file_name);
+        Self { file_path }
     }
 }
 
