@@ -201,8 +201,12 @@ impl PaneController {
                     window,
                     crate::presentation::constants::id::TAB_CONTROL_2,
                 ) {
-                    let boxed_tc: Box<dyn TabControlOperation> = Box::new(tc2);
-                    boxed_tc.apply_font(state.theme_state.ui_font.unwrap_or_default());
+                    let mut boxed_tc: Box<dyn TabControlOperation> = Box::new(tc2);
+                    if let Some(h_font) = state.theme_state.h_font {
+                        boxed_tc.apply_theme(&state.theme_state.theme, h_font);
+                    } else if let Some(ui_font) = state.theme_state.ui_font {
+                        boxed_tc.apply_theme(&state.theme_state.theme, ui_font);
+                    }
 
                     pane.tab_control = Some(boxed_tc);
                     pane.sync_tabs();

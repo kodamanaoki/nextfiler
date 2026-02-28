@@ -31,7 +31,7 @@ impl WindowState {
                 }
             }
             if let Some(tc) = &mut pane.tab_control {
-                tc.apply_theme(&self.theme_state.theme, ui_font);
+                tc.apply_theme(&self.theme_state.theme, h_font);
             }
         }
 
