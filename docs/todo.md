@@ -3,29 +3,17 @@
 ## 🧪 テスト拡充 (Testing)
 
 ### 優先度 高
-- [x] **`FileService::request_create_dir` – `parent_path` 指定あり**: `parent_path` 引数を渡した場合（再帰フォルダ作成の実際の呼び出しパターン）の動作をテストする。現状はフラットパスのみ検証。(`file_service_test.rs`)
-- [x] **`FileService` エラー通知の操作名検証（全操作）**: `rename` / `copy` / `move` 失敗時に `notify_complete` へ渡る `op_name` 文字列が正しいか検証する。現状 `create_dir` のみ確認済み。ローカライズ破損の早期検出に直結。(`file_service_test.rs`)
-- [x] **`VirtualPath::from_string` – シェルパス判定の境界ケース**: `"shellextension"` や `"::{"`（閉じなしブレース）など境界入力を渡したとき、正しく `Physical` / `Shell` に分岐するかテストする。アドレスバー誤判定の防止に重要。(`virtual_path.rs`)
-- [x] (2026-02-27) **`KeyEventFilter` – キーイベントのフィルタリングとディスパッチ**: グローバルおよびコンポーネント固有のショートカット、Tabキー等によるディスパッチロジックをテストする。(`key_event_filter.rs`)
-- [x] (2026-02-27) **`ErrorPresenter` – エラー表示のマッピング**: `AppError` のバリエーションが正しい多言語メッセージにマッピングされるか検証する。(`error_notification.rs`)
-- [x] **`ArchiveFileSystem::get_item` – ファイル/ディレクトリの区別**: 末尾 `/` や `\` を持つエントリ名で `FileType::Directory`、そうでなければ `FileType::File` が返ることを実 ZIP データで検証する。(`archive_filesystem.rs`)
 
 ### 優先度 中
-- [x] **`Pane` – タブ切り替え後のアクティブパスとリスト更新**: `switch_tab(idx)` 後に `active_tab().current_path` が変わること、および対応する `list_view` が正しく切り替わることをテストする。(`pane_test.rs`)
-- [x] **`FileService` キャンセルトークン経由の中断通知**: コピー/削除操作をキャンセルしたとき、`notify_complete` が適切に呼ばれる（またはされない）ことを検証する。進捗ダイアログのキャンセルボタンの動作保証に必要。(`file_service_test.rs`)
-- [x] (2026-02-27) **`NavigationHandler` – 未知コマンドIDは `None` を返す**: `u32::MAX` など存在しないコマンド ID を渡したとき、`handle()` がクラッシュせず `None` を返すことをテストする。(`command_handler/tests.rs`)
-- [x] **`normalize_path_buf` – Windows 予約デバイス名（CON, NUL 等）**: `CON` / `NUL` / `PRN` を含む物理パスを渡したとき `normalize()` がパニックしないことを検証する。ファイル名バリデーション強化の足がかりにもなる。(`virtual_path.rs`)
 
 ### 優先度 低
-- [ ] **`ZipArchiveProvider::list_directory` – `__MACOSX` エントリのフィルタリング**: macOS 作成の ZIP に含まれる `__MACOSX/` プレフィックスエントリが結果から除外されることを、実際にそのエントリを含む ZIP で検証する。(`zip_provider.rs`)
+- [x] **`ZipArchiveProvider::list_directory` – `__MACOSX` エントリのフィルタリング**: macOS 作成の ZIP に含まれる `__MACOSX/` プレフィックスエントリが結果から除外されることを、実際にそのエントリを含む ZIP で検証する。(`zip_provider.rs`)
 
 ## 🔧 リファクタリング (Refactoring)
-- [x] **`save_config` 内の `splitter_pos` 二重代入を削除**: `config.window.splitter_pos = Some(...)` が2行（L142, L154）に重複して存在する。片方を削除する。(`layout_config.rs`)
 
 ### 優先度 高
 
 ### 優先度 中
-- [x] (2026-02-27) **エラー通知フローの統一 (AppError, DialogService)**: 各コントローラー（`FileOperationController`, `PaneController` 等）でのエラー表示方法を、共通の `ErrorNotificationService` 等を利用した仕組みに統一する。
 
 ### 優先度 低
 - [ ] **`ZipArchiveProvider` からのユーティリティ抽出**: ZIP 特有の日時変換ロジックなどを `infrastructure/zip_utils.rs` 等に抽出し、テスタビリティを高める。(`zip_provider.rs`)
@@ -75,7 +63,6 @@
 - [ ] **テーマ対応**: ダークモード/ライトモード切替機能
 - [ ] **カラーテーマ**: ユーザーによるアクセントカラー等のカスタマイズ
 - [ ] **背景画像**: ウィンドウ背景への画像設定（不透明度調整など）
-- [x] (2026-02-28) **高DPI対応**: 異なるディスプレイ解像度でも崩れないレイアウトと鮮明なアイコン表示 (#10)
 - [ ] **タブの色分け**: 特定のパス（本番環境、システムフォルダ等）に基づくタブや背景色の自動変更
 - [ ] **コマンドバーの機能強化**: 標準で使用できるコマンドボタンの種類を増やし、より多くの操作をワンクリックで実行可能にする
 - [ ] **ツールバーのカスタマイズ**: ユーザーがツールバー（コマンドバー）に表示するボタンを自由に配置・変更し、その設定を保存・復元できる機能

@@ -24,14 +24,20 @@ impl ArchiveProvider for ZipArchiveProvider {
             let file = archive
                 .by_index(i)
                 .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-            let name = file.name().to_string();
+            let name = file.name();
+
+            // Ignore macOS metadata
+            if name.starts_with("__MACOSX/") || name == "__MACOSX" {
+                continue;
+            }
+
             let is_dir = file.is_dir();
             let size = file.size();
             let compressed_size = file.compressed_size();
 
             entries.push(ArchiveEntry {
-                name, // ここでのnameはフルパス
-                path: file.name().to_string(),
+                name: name.to_string(), // ここでのnameはフルパス
+                path: name.to_string(),
                 is_dir,
                 size,
                 compressed_size,
@@ -69,8 +75,8 @@ impl ArchiveProvider for ZipArchiveProvider {
                 .map_err(|e| AppError::ArchiveError(e.to_string()))?;
             let name = file.name();
 
-            // Mac __MACOSX ignore
-            if name.starts_with("__MACOSX/") {
+            // Ignore macOS metadata
+            if name.starts_with("__MACOSX/") || name == "__MACOSX" {
                 continue;
             }
 
@@ -358,5 +364,66 @@ mod tests {
         assert_eq!(ab_entries.len(), 1);
         assert_eq!(ab_entries[0].name, "c.txt");
         assert!(!ab_entries[0].is_dir);
+    }
+
+    #[test]
+    fn test_zip_provider_macosx_filtering() {
+        use std::fs;
+        use std::io::Write;
+        use zip::write::FileOptions;
+
+        // Create a temporary zip file with __MACOSX entries
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("macosx.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+
+        let mut zip = zip::ZipWriter::new(file);
+        let options =
+            FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+
+        // Regular entries
+        zip.start_file("readme.txt", options).unwrap();
+        zip.write_all(b"hello").unwrap();
+        zip.add_directory("data/", options).unwrap();
+        zip.start_file("data/config.json", options).unwrap();
+        zip.write_all(b"{}").unwrap();
+
+        // __MACOSX entries
+        zip.add_directory("__MACOSX/", options).unwrap();
+        zip.start_file("__MACOSX/._readme.txt", options).unwrap();
+        zip.write_all(b"metadata").unwrap();
+        zip.add_directory("__MACOSX/data/", options).unwrap();
+        zip.start_file("__MACOSX/data/._config.json", options)
+            .unwrap();
+        zip.write_all(b"metadata").unwrap();
+
+        zip.finish().unwrap();
+
+        // Test Provider
+        let provider = ZipArchiveProvider;
+
+        // 1. list_entries should not contain __MACOSX
+        let all_entries = provider.list_entries(&zip_path).unwrap();
+        for entry in &all_entries {
+            assert!(
+                !entry.path.starts_with("__MACOSX/") && entry.path != "__MACOSX",
+                "list_entries should filter out __MACOSX: {}",
+                entry.path
+            );
+        }
+        assert!(all_entries.iter().any(|e| e.path == "readme.txt"));
+        assert!(all_entries.iter().any(|e| e.path == "data/"));
+
+        // 2. list_directory (root) should not contain __MACOSX
+        let root_entries = provider.list_directory(&zip_path, Path::new("")).unwrap();
+        for entry in &root_entries {
+            assert!(
+                entry.name != "__MACOSX",
+                "list_directory (root) should filter out __MACOSX"
+            );
+        }
+        assert_eq!(root_entries.len(), 2); // readme.txt, data
+        assert!(root_entries.iter().any(|e| e.name == "readme.txt"));
+        assert!(root_entries.iter().any(|e| e.name == "data"));
     }
 }
