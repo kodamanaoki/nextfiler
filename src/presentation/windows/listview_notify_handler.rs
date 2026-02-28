@@ -6,7 +6,8 @@ use crate::presentation::windows::window_state::WindowState;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::{
-    LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NM_SETFOCUS, NMHDR, NMITEMACTIVATE, NMLVKEYDOWN,
+    LVN_ITEMCHANGING, LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NM_SETFOCUS, NMHDR,
+    NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -215,6 +216,29 @@ pub unsafe fn handle(
             return Some(LRESULT(1));
         }
         return Some(LRESULT(0));
+    } else if code == LVN_ITEMCHANGING {
+        let nmlv = lparam.0 as *const NMLISTVIEW;
+        if !nmlv.is_null() {
+            let nmlv = unsafe { &*nmlv };
+            if nmlv.iItem == 0
+                && (nmlv.uChanged.0 & windows::Win32::UI::Controls::LVIF_STATE.0) != 0
+            {
+                // 状態イメージの変更を検出し、インデックス 0 が ".." の場合は拒否する
+                let old_state_image =
+                    (nmlv.uOldState & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0) >> 12;
+                let new_state_image =
+                    (nmlv.uNewState & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0) >> 12;
+
+                let active_idx = state.pane_manager.active_pane_index;
+                if old_state_image != new_state_image
+                    && let Some(pane) = state.pane_manager.panes.get(active_idx)
+                    && let Some(item) = pane.active_tab().current_items.first()
+                    && item.name == ".."
+                {
+                    return Some(LRESULT(1)); // 変更をブロック
+                }
+            }
+        }
     }
     None
 }

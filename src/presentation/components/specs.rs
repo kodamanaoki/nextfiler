@@ -19,6 +19,7 @@ pub trait ListViewOperation {
         modified: &str,
         icon_index: i32,
     );
+    fn set_item_state_image(&self, index: i32, image_index: i32);
     fn delete_all_items(&self);
     fn get_selected_item_index(&self) -> Option<i32>;
     fn get_selected_item_indices(&self) -> Vec<i32>;

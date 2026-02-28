@@ -76,6 +76,12 @@ impl ListViewOperation for MockListView {
         ));
         *self.item_count.lock().unwrap() += 1;
     }
+    fn set_item_state_image(&self, index: i32, image_index: i32) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("set_item_state_image({}, {})", index, image_index));
+    }
     fn delete_all_items(&self) {
         self.calls
             .lock()
@@ -139,6 +145,11 @@ impl ListViewOperation for MockListView {
         if select {
             let count = *self.item_count.lock().unwrap();
             for i in 0..count {
+                // Mock behavior: assuming index 0 is the parent dir ".."
+                // In a more complex mock, we would check the item name.
+                if i == 0 {
+                    continue;
+                }
                 checked.push(i);
             }
         }

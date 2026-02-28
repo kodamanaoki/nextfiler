@@ -135,6 +135,9 @@ impl PaneController {
                     lv.add_item(
                         i as i32, &item.name, &size_str, &type_str, &date_str, icon_index,
                     );
+                    if item.name == ".." {
+                        lv.set_item_state_image(i as i32, 0);
+                    }
                 }
 
                 // Determine final selection index

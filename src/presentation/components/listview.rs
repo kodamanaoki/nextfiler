@@ -223,6 +223,29 @@ impl super::specs::ListViewOperation for ListView {
         }
     }
 
+    fn set_item_state_image(&self, index: i32, image_index: i32) {
+        unsafe {
+            let state_val = (image_index as u32) << 12;
+            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(
+                windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0,
+            );
+            let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(state_val);
+
+            let mut item = windows::Win32::UI::Controls::LVITEMW {
+                stateMask: mask,
+                state,
+                ..Default::default()
+            };
+
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
+                Some(WPARAM(index as usize)),
+                Some(LPARAM(&mut item as *mut _ as isize)),
+            );
+        }
+    }
+
     fn delete_all_items(&self) {
         unsafe {
             SendMessageW(
@@ -353,6 +376,31 @@ impl super::specs::ListViewOperation for ListView {
 
     fn toggle_selection(&self, index: i32) {
         unsafe {
+            // 親フォルダー ".." はトグル不可にする
+            if index == 0 {
+                let mut text_buf = [0u16; 8];
+                let mut lv_item = windows::Win32::UI::Controls::LVITEMW {
+                    mask: windows::Win32::UI::Controls::LVIF_TEXT,
+                    iItem: 0,
+                    iSubItem: 0,
+                    pszText: windows::core::PWSTR(text_buf.as_mut_ptr()),
+                    cchTextMax: text_buf.len() as i32,
+                    ..Default::default()
+                };
+                let res = SendMessageW(
+                    self.handle,
+                    windows::Win32::UI::Controls::LVM_GETITEMW,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut lv_item as *mut _ as isize)),
+                );
+                if res.0 != 0 {
+                    let name = String::from_utf16_lossy(&text_buf);
+                    if name.starts_with("..") {
+                        return;
+                    }
+                }
+            }
+
             // Get current state to determine what to set
             let is_sel = self.is_selected(index);
             // 1 = Unchecked, 2 = Checked
@@ -396,12 +444,40 @@ impl super::specs::ListViewOperation for ListView {
                 ..Default::default()
             };
 
-            SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
-                Some(WPARAM((-1i32) as usize)),
-                Some(LPARAM(&mut item as *mut _ as isize)),
-            );
+            let count = self.get_item_count();
+            for i in 0..count {
+                // 親フォルダー ".." (通常インデックス 0) はスキップする
+                if i == 0 {
+                    let mut text_buf = [0u16; 4];
+                    let mut lv_item = windows::Win32::UI::Controls::LVITEMW {
+                        mask: windows::Win32::UI::Controls::LVIF_TEXT,
+                        iItem: 0,
+                        iSubItem: 0,
+                        pszText: windows::core::PWSTR(text_buf.as_mut_ptr()),
+                        cchTextMax: text_buf.len() as i32,
+                        ..Default::default()
+                    };
+                    let res = SendMessageW(
+                        self.handle,
+                        windows::Win32::UI::Controls::LVM_GETITEMW,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(&mut lv_item as *mut _ as isize)),
+                    );
+                    if res.0 != 0 {
+                        let name = String::from_utf16_lossy(&text_buf);
+                        if name.starts_with("..") {
+                            continue;
+                        }
+                    }
+                }
+
+                SendMessageW(
+                    self.handle,
+                    windows::Win32::UI::Controls::LVM_SETITEMSTATE,
+                    Some(WPARAM(i as usize)),
+                    Some(LPARAM(&mut item as *mut _ as isize)),
+                );
+            }
         }
     }
 

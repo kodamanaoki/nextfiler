@@ -70,13 +70,25 @@ impl KeyboardHandler {
             if let Some(lv) = &state.pane_manager.panes[active_idx].active_tab().list_view
                 && let Some(index) = lv.get_focused_item_index()
             {
-                lv.toggle_selection(index);
+                // インデックス 0 のアイテムが ".." かどうかを確認
+                let mut is_parent_dir = false;
+                if index == 0
+                    && let Some(pane) = state.pane_manager.panes.get(active_idx)
+                    && let Some(item) = pane.active_tab().current_items.first()
+                    && item.name == ".."
+                {
+                    is_parent_dir = true;
+                }
 
-                let next_index = index + 1;
-                if next_index < lv.get_item_count() {
-                    lv.remove_selection_and_focus(index);
-                    lv.set_selected_item(next_index);
-                    lv.ensure_visible(next_index);
+                if !is_parent_dir {
+                    lv.toggle_selection(index);
+
+                    let next_index = index + 1;
+                    if next_index < lv.get_item_count() {
+                        lv.remove_selection_and_focus(index);
+                        lv.set_selected_item(next_index);
+                        lv.ensure_visible(next_index);
+                    }
                 }
             }
             return Some(LRESULT(0));
