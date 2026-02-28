@@ -4,7 +4,7 @@
 
 use super::constants;
 use crate::presentation::components::specs::TreeViewOperation;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
 
@@ -40,8 +40,8 @@ impl KeyboardHandler {
         } else {
             // 検索キー以外が入力された場合、検索中であればキャンセルする
             if state.ui.search_state.is_searching {
-                state.end_search(window);
-                state.update_ui_state();
+                SearchController::end_search(state, window);
+                PaneController::update_ui_state(state);
             }
         }
 
@@ -52,8 +52,8 @@ impl KeyboardHandler {
 
         // 検索中ならコマンドキー押下で検索終了
         if state.ui.search_state.is_searching && is_command_key(vkey) {
-            state.end_search(window);
-            state.update_ui_state();
+            SearchController::end_search(state, window);
+            PaneController::update_ui_state(state);
         }
 
         // 2. 表示モード (1, 2, 3) - ツリーフォーカス時も有効にするためここで処理

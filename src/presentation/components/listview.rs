@@ -139,7 +139,7 @@ impl super::specs::ListViewOperation for ListView {
 
     fn set_columns(&self, theme: &Theme) {
         unsafe {
-            // 既存のカラムをすべて削除（逆順に削除するのが一般的）
+            // 既存のカラムをすべて削除
             loop {
                 let res = SendMessageW(
                     self.handle,
@@ -222,17 +222,23 @@ impl super::specs::ListViewOperation for ListView {
                 iImage: icon_index,
                 ..Default::default()
             };
-            SendMessageW(
+            let res = SendMessageW(
                 self.handle,
                 windows::Win32::UI::Controls::LVM_INSERTITEMW,
                 Some(WPARAM(0)),
                 Some(LPARAM(&mut item as *mut _ as isize)),
             );
 
+            let actual_index = res.0 as i32;
+            if actual_index == -1 {
+                return;
+            }
+
             // Set SubItems
-            self.set_subitem(index, 1, size);
-            self.set_subitem(index, 2, type_);
-            self.set_subitem(index, 3, modified);
+            self.set_subitem(actual_index, 0, name);
+            self.set_subitem(actual_index, 1, size);
+            self.set_subitem(actual_index, 2, type_);
+            self.set_subitem(actual_index, 3, modified);
         }
     }
 

@@ -19,6 +19,13 @@ pub enum FileOperationRequest {
     DuplicateItem(PathBuf, String, Option<isize>),
     CompressItems(Vec<PathBuf>, PathBuf), // Zip処理は HWND 不要
     ExtractItems(PathBuf, PathBuf),       // Zip処理は HWND 不要
+    UpdateTimestamps(
+        PathBuf,
+        Option<std::time::SystemTime>,
+        Option<std::time::SystemTime>,
+        Option<std::time::SystemTime>,
+        Option<isize>,
+    ),
 }
 
 // Custom message constants (values relative to WM_APP = 0x8000)
@@ -58,7 +65,7 @@ impl FileService {
         }
     }
 
-    pub fn cancel_current_operation(&self) {
+    pub fn request_cancel(&self) {
         if let Ok(guard) = self.cancellation_token_store.lock()
             && let Some(token) = &*guard
         {
@@ -146,6 +153,23 @@ impl FileService {
         let _ = self
             .sender
             .send(FileOperationRequest::ExtractItems(src, dst));
+    }
+
+    pub fn request_update_timestamps(
+        &self,
+        path: PathBuf,
+        created: Option<std::time::SystemTime>,
+        modified: Option<std::time::SystemTime>,
+        accessed: Option<std::time::SystemTime>,
+        hwnd: Option<HWND>,
+    ) {
+        let _ = self.sender.send(FileOperationRequest::UpdateTimestamps(
+            path,
+            created,
+            modified,
+            accessed,
+            hwnd.map(|h| h.0 as isize),
+        ));
     }
 
     fn worker_loop(
@@ -295,6 +319,17 @@ impl FileService {
                             Err(AppError::Io(std::io::Error::new(
                                 std::io::ErrorKind::Unsupported,
                                 "File system does not support extraction operations",
+                            )))
+                        }),
+                ),
+                FileOperationRequest::UpdateTimestamps(path, c, m, a, hwnd) => (
+                    file_op::UPDATE_TIMESTAMPS,
+                    fs.as_writable()
+                        .map(|w| w.update_timestamps(&path, c, m, a, hwnd))
+                        .unwrap_or_else(|| {
+                            Err(AppError::Io(std::io::Error::new(
+                                std::io::ErrorKind::Unsupported,
+                                "File system does not support write operations",
                             )))
                         }),
                 ),

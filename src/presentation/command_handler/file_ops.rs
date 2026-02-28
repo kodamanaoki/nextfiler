@@ -2,8 +2,10 @@ use crate::presentation::components::menu;
 use crate::presentation::components::toolbar;
 use crate::presentation::keyboard::constants::{KEY_C, KEY_K, KEY_M};
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
-use crate::presentation::windows::window_state::WindowState;
-use log;
+use crate::presentation::windows::window_state::{
+    WindowState, file_operation_controller::FileOperationController,
+    file_ops_properties::FilePropertiesController,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE;
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
@@ -65,41 +67,16 @@ impl FileOpsHandler {
         }
 
         if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
-            let active_idx = state.ui.pane_manager.active_pane_index;
-            let active_pane = &state.ui.pane_manager.panes[active_idx];
-            if let Some(lv) = &active_pane.active_tab().list_view
-                && let Some(index) = lv.get_focused_item_index()
-                && let Some(item) = active_pane.active_tab().current_items.get(index as usize)
-            {
-                let current_name = item.name.clone();
-                let dialog =
-                    crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
-                        window,
-                        state.services.history_manager.clone(),
-                    );
-                if let Some(new_name) = dialog
-                    .show(
-                        &crate::fl!("toolbar-rename"),
-                        &current_name,
-                        state.services.history_manager.get_history(),
-                        state.ui.theme_state.ui_font.unwrap_or_default(),
-                    )
-                    .unwrap_or_else(|e| {
-                        log::error!("FileOperationDialog::show failed: {}", e);
-                        None
-                    })
-                    && new_name != current_name
-                    && let Some(fs) = &state.services.file_service
-                {
-                    fs.request_rename(item.path.clone(), new_name, Some(window));
-                }
-            }
-            state.restore_active_pane_focus();
+            FileOperationController::handle_rename_path(state, window);
             return Some(LRESULT(0));
         }
 
         if id_val == menu::IDM_FILE_PROPERTIES {
-            state.handle_show_properties(state.ui.pane_manager.active_pane_index, window);
+            FilePropertiesController::handle_show_properties(
+                state,
+                state.ui.pane_manager.active_pane_index,
+                window,
+            );
             return Some(LRESULT(0));
         }
 

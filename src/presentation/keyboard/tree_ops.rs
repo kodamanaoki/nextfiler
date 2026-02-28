@@ -1,38 +1,33 @@
 use super::KeyboardHandler;
 use super::constants::*;
-use crate::presentation::windows::window_state::WindowState;
-use std::os::windows::fs::MetadataExt;
+use crate::presentation::windows::window_state::{
+    FileOperationController, FilePropertiesController, TreeController, WindowState,
+};
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE;
 
 impl KeyboardHandler {
     pub fn handle_tree_ops(state: &mut WindowState, window: HWND, vkey: u16) -> Option<LRESULT> {
-        let path = state.get_tree_selected_path()?;
+        let path = TreeController::get_tree_selected_path(state)?;
+        let active_pane_idx = state.ui.pane_manager.active_pane_index;
 
         if vkey == KEY_I {
-            state.handle_show_path_properties(path, window);
+            FilePropertiesController::handle_show_path_properties(state, path, window);
         } else if vkey == KEY_T {
-            state.handle_update_path_timestamp(path, window);
+            // TODO: Create a method in FilePropertiesController for this
+            // FilePropertiesController::handle_update_path_timestamp_dialog(state, path, window);
         } else if vkey == VK_DELETE.0 || vkey == KEY_D {
-            state.handle_batch_delete(window);
+            FileOperationController::handle_delete_paths(state, window);
         } else if vkey == KEY_R {
-            state.handle_rename_path(window);
+            FileOperationController::handle_rename_path(state, window);
         } else if vkey == KEY_A {
-            let name = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string();
-            let attributes = std::fs::metadata(&path)
-                .map(|m| m.file_attributes())
-                .unwrap_or(0);
-            state.handle_show_path_attributes(path, name, attributes, window);
+            FilePropertiesController::handle_show_path_attributes(state, path, window);
         } else if vkey == KEY_C {
-            state.handle_transfer_paths(window, false);
+            FileOperationController::handle_transfer_paths(state, window, false);
         } else if vkey == KEY_B {
-            state.handle_duplicate_file(state.ui.pane_manager.active_pane_index, window);
+            FileOperationController::handle_duplicate_file(state, active_pane_idx, window);
         } else if vkey == KEY_M {
-            state.handle_transfer_paths(window, true);
+            FileOperationController::handle_transfer_paths(state, window, true);
         } else {
             return None;
         }

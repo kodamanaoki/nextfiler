@@ -1,6 +1,6 @@
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::TreeViewOperation;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{PaneController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -42,7 +42,7 @@ impl MainWindowActions {
 
             if let Some(idx) = active_pane_idx {
                 state.ui.pane_manager.active_pane_index = idx;
-                state.update_ui_state();
+                PaneController::update_ui_state(state);
 
                 let mut point = POINT::default();
                 let _ = GetCursorPos(&mut point);
@@ -187,7 +187,7 @@ impl MainWindowActions {
 
                     if let Some(close_tab_idx) = tc.hit_test(tc_client_pt) {
                         // Consolidate tab closing logic to WindowState::close_tab
-                        state.close_tab(window, idx, close_tab_idx);
+                        PaneController::close_tab(state, window, idx, close_tab_idx);
                         return LRESULT(0);
                     }
                 }

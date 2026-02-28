@@ -1,6 +1,6 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::TreeViewOperation;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{PaneController, TreeController, WindowState};
 use windows::Win32::Foundation::{LPARAM, LRESULT};
 use windows::Win32::UI::Controls::{
     NM_SETFOCUS, NMHDR, NMTREEVIEWW, TVE_EXPAND, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
@@ -34,7 +34,7 @@ pub unsafe fn handle(
                     .set_path(VirtualPath::from_physical(path))
                     .is_ok()
                 {
-                    let _ = state.refresh_active_pane(None);
+                    let _ = PaneController::refresh_active_pane(state, None);
                 }
             }
         }
@@ -66,7 +66,7 @@ pub unsafe fn handle(
                     .get(&h_item_isize)
                     .cloned()
                 {
-                    state.populate_tree_children(h_item_isize, &path);
+                    TreeController::populate_tree_children(state, h_item_isize, &path);
                 }
             }
         }

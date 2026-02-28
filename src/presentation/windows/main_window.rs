@@ -6,7 +6,9 @@ pub mod lifecycle;
 use crate::application::history_manager::HistoryManager;
 use crate::domain::FileSystem;
 use crate::domain::config::ConfigStore;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{
+    LayoutController, PaneController, SearchController, WindowState,
+};
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -122,7 +124,7 @@ impl MainWindow {
                         let _ = tb.update_icons(dpi);
                     }
                 }
-                state.update_fonts();
+                LayoutController::apply_theme_all(state, handle);
 
                 // Re-trigger layout with the correct DPI applied
                 let mut client_rect = windows::Win32::Foundation::RECT::default();
@@ -201,8 +203,8 @@ impl MainWindow {
                             let timer_id = wparam.0;
                             if timer_id == crate::presentation::constants::timer::SEARCH_TIMER_ID {
                                 let state = &mut *state_ptr;
-                                state.end_search(hwnd);
-                                state.update_ui_state();
+                                SearchController::end_search(state, hwnd);
+                                PaneController::update_ui_state(state);
                             }
                         }
                         LRESULT(0)

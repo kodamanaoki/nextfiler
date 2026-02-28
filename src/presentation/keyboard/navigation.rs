@@ -1,7 +1,7 @@
 use super::KeyboardHandler;
 use super::constants::*;
 use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -66,7 +66,7 @@ impl KeyboardHandler {
                     }
                     state.services.history_manager.add_history(normalized_path);
 
-                    let _ = state.refresh_active_pane(None);
+                    let _ = PaneController::refresh_active_pane(state, None);
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .list_view
@@ -196,7 +196,7 @@ impl KeyboardHandler {
                         ab.add_history(&normalized_path);
                     }
 
-                    let _ = state.refresh_active_pane(None);
+                    let _ = PaneController::refresh_active_pane(state, None);
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .list_view
@@ -214,7 +214,7 @@ impl KeyboardHandler {
                 }
             }
         }
-        state.restore_active_pane_focus();
+        LayoutController::restore_active_pane_focus(state);
         Some(LRESULT(0))
     }
 
@@ -235,7 +235,7 @@ impl KeyboardHandler {
                 .set_path(virtual_root)
             {
                 Ok(_) => {
-                    let _ = state.refresh_active_pane(Some(""));
+                    let _ = PaneController::refresh_active_pane(state, Some(""));
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .list_view
@@ -313,7 +313,8 @@ impl KeyboardHandler {
             // Tree -> Pane 0 (if valid)
             if !state.ui.pane_manager.panes.is_empty() {
                 state.ui.pane_manager.active_pane_index = 0;
-                state.update_ui_state();
+                // Trigger UI update to refresh address bar and list view
+                PaneController::update_ui_state(state);
                 if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
                     lv.set_focus();
                 }
@@ -324,7 +325,8 @@ impl KeyboardHandler {
             if next_idx < state.ui.pane_manager.panes.len() {
                 // Go to next pane
                 state.ui.pane_manager.active_pane_index = next_idx;
-                state.update_ui_state();
+                // Trigger UI update to refresh address bar and list view
+                PaneController::update_ui_state(state);
                 if let Some(lv) = &state.ui.pane_manager.panes[next_idx].active_tab().list_view {
                     lv.set_focus();
                 }
@@ -337,7 +339,7 @@ impl KeyboardHandler {
                 } else {
                     // Loop to Pane 0
                     state.ui.pane_manager.active_pane_index = 0;
-                    state.update_ui_state();
+                    PaneController::update_ui_state(state);
                     if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
                         lv.set_focus();
                     }

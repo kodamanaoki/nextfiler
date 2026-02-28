@@ -1,7 +1,7 @@
 use super::KeyboardHandler;
 use super::constants::*;
 use crate::presentation::components::menu;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{PaneController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW, WM_CO
 impl KeyboardHandler {
     pub fn handle_view_mode(state: &mut WindowState, window: HWND, vkey: u16) -> Option<LRESULT> {
         if vkey == KEY_1 {
-            state.set_dual_mode(false, window);
+            PaneController::set_dual_mode(state, false, window);
             let mut rect = RECT::default();
             unsafe {
                 let _ = GetClientRect(window, &mut rect);
@@ -34,7 +34,7 @@ impl KeyboardHandler {
             }
             return Some(LRESULT(0));
         } else if vkey == KEY_2 {
-            state.set_dual_mode(true, window);
+            PaneController::set_dual_mode(state, true, window);
             let mut rect = RECT::default();
             unsafe {
                 let _ = GetClientRect(window, &mut rect);

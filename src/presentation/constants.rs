@@ -66,6 +66,7 @@ pub mod file_op {
     pub const DUPLICATE_ITEM: usize = 9;
     pub const COMPRESS_ITEMS: usize = 10;
     pub const EXTRACT_ITEMS: usize = 11;
+    pub const UPDATE_TIMESTAMPS: usize = 12;
 }
 
 pub mod time {

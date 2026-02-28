@@ -25,7 +25,7 @@ pub enum CallLog {
     CopyItems(Vec<PathBuf>, PathBuf),
     MoveItems(Vec<PathBuf>, PathBuf),
     DuplicateItem(PathBuf, String),
-    UpdateLastModified(PathBuf),
+    UpdateTimestamps(PathBuf),
     CompressItems(Vec<PathBuf>, PathBuf),
     ExtractItems(PathBuf, PathBuf),
 }
@@ -300,11 +300,18 @@ impl WritableFileSystem for MockFileSystem {
         Ok(())
     }
 
-    fn update_last_modified(&self, path: &Path, _: std::time::SystemTime) -> Result<(), AppError> {
+    fn update_timestamps(
+        &self,
+        path: &Path,
+        _created: Option<std::time::SystemTime>,
+        _modified: Option<std::time::SystemTime>,
+        _accessed: Option<std::time::SystemTime>,
+        _owner: Option<isize>,
+    ) -> Result<(), AppError> {
         self.calls
             .lock()
             .unwrap()
-            .push(CallLog::UpdateLastModified(path.to_path_buf()));
+            .push(CallLog::UpdateTimestamps(path.to_path_buf()));
 
         if let Some(err) = self.errors.lock().unwrap().get(path) {
             return Err(AppError::Unknown(err.clone()));
@@ -312,7 +319,7 @@ impl WritableFileSystem for MockFileSystem {
 
         if *self.should_fail.lock().unwrap() {
             return Err(AppError::Unknown(
-                "Mock error: update_last_modified".to_string(),
+                "Mock error: update_timestamps".to_string(),
             ));
         }
         Ok(())

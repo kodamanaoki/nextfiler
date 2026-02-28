@@ -1,6 +1,6 @@
 use crate::presentation::constants::layout;
 use crate::presentation::windows::main_window_layout::MainWindowLayout;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_WINDOW, DeleteObject, EndPaint, FillRect, HBRUSH, PAINTSTRUCT,
@@ -90,7 +90,7 @@ pub unsafe fn handle(
             }
 
             // 4. Update child window fonts
-            state.update_fonts();
+            LayoutController::apply_theme_all(state, hwnd);
 
             // 5. Update Toolbar icons
             if let Some(tb) = &mut state.ui.ui_components.toolbar {

@@ -1,7 +1,7 @@
 use crate::presentation::components::listview::ListView;
 use crate::presentation::components::specs::ListViewOperation;
 use crate::presentation::constants::id;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR};
 
@@ -64,8 +64,8 @@ pub unsafe fn handle(
             }
         }
 
-        let _ = state.refresh_pane(pane_idx, None);
-        state.update_ui_state();
+        let _ = PaneController::refresh_pane(state, pane_idx, None);
+        PaneController::update_ui_state(state);
         trigger_layout(window, state);
         return Some(LRESULT(0));
     }
@@ -98,10 +98,10 @@ pub unsafe fn handle(
             if let Some(lv) = &pane.active_tab().list_view {
                 lv.set_visible(true);
             }
-            let _ = state.refresh_pane(pane_idx, None);
-            state.update_ui_state();
+            let _ = PaneController::refresh_pane(state, pane_idx, None);
+            PaneController::update_ui_state(state);
             // Restore focus to the list view in the newly active tab
-            state.restore_active_pane_focus();
+            LayoutController::restore_active_pane_focus(state);
             trigger_layout(window, state);
         }
         return Some(LRESULT(0));
@@ -141,8 +141,8 @@ pub unsafe fn handle(
                 }
             }
 
-            let _ = state.refresh_pane(pane_idx, None);
-            state.update_ui_state();
+            let _ = PaneController::refresh_pane(state, pane_idx, None);
+            PaneController::update_ui_state(state);
             trigger_layout(window, state);
         }
         return Some(LRESULT(0));

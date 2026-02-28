@@ -1,4 +1,4 @@
-use super::WindowState;
+use super::{WindowState, layout_controller::LayoutController};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::listview::ListView;
 use crate::presentation::components::specs::{
@@ -12,6 +12,43 @@ use windows::Win32::Foundation::HWND;
 pub struct PaneController;
 
 impl PaneController {
+    pub fn go_up(
+        state: &mut WindowState,
+        pane_index: usize,
+    ) -> Result<Vec<crate::domain::FileItem>, crate::domain::error::AppError> {
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+            pane.active_tab_mut().navigator.go_up()
+        } else {
+            Err(crate::domain::error::AppError::PathNotFound(
+                "Pane not found".to_string(),
+            ))
+        }
+    }
+
+    pub fn set_path(
+        state: &mut WindowState,
+        pane_index: usize,
+        path: VirtualPath,
+    ) -> Result<Vec<crate::domain::FileItem>, crate::domain::error::AppError> {
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+            pane.active_tab_mut().navigator.set_path(path)
+        } else {
+            Err(crate::domain::error::AppError::PathNotFound(
+                "Pane not found".to_string(),
+            ))
+        }
+    }
+
+    pub fn get_focused_item(
+        state: &WindowState,
+        pane_index: usize,
+    ) -> Option<&crate::domain::FileItem> {
+        let pane = state.ui.pane_manager.panes.get(pane_index)?;
+        let lv = pane.active_tab().list_view.as_ref()?;
+        let index = lv.get_focused_item_index()?;
+        pane.active_tab().current_items.get(index as usize)
+    }
+
     pub fn refresh_active_pane(
         state: &mut WindowState,
         target_name: Option<&str>,
@@ -139,6 +176,8 @@ impl PaneController {
                     );
                     if item.name == ".." {
                         lv.set_item_state_image(i as i32, 0);
+                    } else {
+                        lv.set_item_state_image(i as i32, 1);
                     }
                 }
 
@@ -272,7 +311,7 @@ impl PaneController {
                 }
 
                 // Restore focus to list view
-                state.restore_active_pane_focus();
+                LayoutController::restore_active_pane_focus(state);
             } else {
                 // Last tab in the pane
                 if state.ui.pane_manager.panes.len() > 1 {
@@ -330,11 +369,11 @@ impl PaneController {
                     }
 
                     // Focus should already be on pane 0
-                    state.restore_active_pane_focus();
+                    LayoutController::restore_active_pane_focus(state);
                 } else {
                     // 1-pane mode: Keep the last tab
                     // NOP as per requirements, but restore focus to list view
-                    state.restore_active_pane_focus();
+                    LayoutController::restore_active_pane_focus(state);
                 }
             }
         }

@@ -1,5 +1,5 @@
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{WindowState, pane_controller::PaneController};
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::WindowsAndMessaging::{CBN_SELCHANGE, CBN_SETFOCUS};
 
@@ -38,7 +38,7 @@ impl ControlEventHandler {
                     if let Some(ab) = &state.ui.ui_components.address_bar {
                         ab.add_history(&normalized_path);
                     }
-                    let _ = state.refresh_active_pane(Some(""));
+                    let _ = PaneController::refresh_active_pane(state, Some(""));
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .list_view
@@ -67,7 +67,7 @@ impl ControlEventHandler {
                         .set_path(vpath)
                         .is_ok()
                     {
-                        let _ = state.refresh_active_pane(None);
+                        let _ = PaneController::refresh_active_pane(state, None);
                         if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                             .active_tab()
                             .list_view

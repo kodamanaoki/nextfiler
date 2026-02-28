@@ -1,7 +1,10 @@
 use crate::presentation::components::menu;
 use crate::presentation::components::toolbar;
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{
+    WindowState, layout_controller::LayoutController, pane_controller::PaneController,
+    tree_controller::TreeController,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
@@ -13,7 +16,7 @@ impl ViewHandler {
         let id_val = id as usize;
 
         if id_val == menu::IDM_VIEW_REFRESH {
-            let _ = state.refresh_active_pane(None);
+            let _ = PaneController::refresh_active_pane(state, None);
             return Some(LRESULT(0));
         }
 
@@ -31,11 +34,11 @@ impl ViewHandler {
                 );
             }
             if state.ui.layout_state.show_tree_view {
-                state.sync_tree_with_current_path();
+                TreeController::sync_tree_with_current_path(state);
             } else {
                 state.ui.layout_state.last_focused_pane =
                     crate::presentation::windows::window_state::FocusedPane::ListView;
-                state.restore_active_pane_focus();
+                LayoutController::restore_active_pane_focus(state);
             }
             return Some(LRESULT(0));
         }
@@ -58,7 +61,7 @@ impl ViewHandler {
                     font_size: state.ui.theme_state.theme.font_size,
                 }));
 
-            state.apply_theme_all(window);
+            LayoutController::apply_theme_all(state, window);
 
             if let Some(repo) = &state.services.config_repository {
                 let mut config = repo.load();

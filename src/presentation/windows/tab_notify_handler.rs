@@ -1,4 +1,4 @@
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT};
 use windows::Win32::UI::Controls::{NM_CLICK, NMHDR, TCN_SELCHANGE};
 
@@ -58,12 +58,12 @@ pub unsafe fn handle(
                 state.ui.pane_manager.active_pane_index = idx;
 
                 // Refresh pane to populate items in the new ListView
-                if let Err(e) = state.refresh_pane(idx, None) {
+                if let Err(e) = PaneController::refresh_pane(state, idx, None) {
                     log::error!("Failed to refresh pane {}: {}", idx, e);
                 }
 
                 // Restore focus to the list view in the active tab
-                state.restore_active_pane_focus();
+                LayoutController::restore_active_pane_focus(state);
 
                 // Trigger layout and font apply
                 unsafe {
@@ -101,8 +101,8 @@ pub unsafe fn handle(
         {
             // アクティブペインを更新
             state.ui.pane_manager.active_pane_index = idx;
-            state.update_ui_state();
-            state.restore_active_pane_focus();
+            PaneController::update_ui_state(state);
+            LayoutController::restore_active_pane_focus(state);
             return Some(LRESULT(0));
         }
     }

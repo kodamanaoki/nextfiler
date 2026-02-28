@@ -1,5 +1,7 @@
 use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{
+    WindowState, layout_controller::LayoutController,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, GWLP_USERDATA, PostQuitMessage, SetWindowLongPtrW, WA_ACTIVE, WA_CLICKACTIVE,
@@ -29,7 +31,7 @@ pub unsafe fn handle(
         WM_ACTIVATE => {
             let active = (wparam.0 & 0xFFFF) as u32;
             if (active == WA_ACTIVE || active == WA_CLICKACTIVE) && !state_ptr.is_null() {
-                unsafe { (*state_ptr).restore_active_pane_focus() };
+                unsafe { LayoutController::restore_active_pane_focus(&*state_ptr) };
             }
             Some(LRESULT(0))
         }
@@ -75,7 +77,7 @@ unsafe fn handle_wm_destroy(window: HWND, state_ptr: *mut WindowState) {
         let state = unsafe { &mut *state_ptr };
 
         if let Some(_config_repo) = &state.services.config_repository {
-            state.save_config(Some(window));
+            LayoutController::save_config(state, Some(window));
         }
 
         let _ = unsafe { Box::from_raw(state_ptr) };

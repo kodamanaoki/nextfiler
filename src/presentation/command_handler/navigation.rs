@@ -1,8 +1,8 @@
 use crate::presentation::components::menu;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{
+    WindowState, file_execute_controller::FileExecuteController, pane_controller::PaneController,
+};
 use windows::Win32::Foundation::{HWND, LRESULT};
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-use windows::core::{PCWSTR, w};
 
 pub struct NavigationHandler;
 
@@ -38,20 +38,7 @@ impl NavigationHandler {
                             });
                     }
                     _ => {
-                        use windows::Win32::UI::Shell::ShellExecuteW;
-                        let path_hstring =
-                            windows::core::HSTRING::from(&item.path.to_string_lossy().to_string());
-                        let operation = w!("open");
-                        unsafe {
-                            let _ = ShellExecuteW(
-                                Some(window),
-                                operation,
-                                PCWSTR(path_hstring.as_ptr()),
-                                PCWSTR::null(),
-                                PCWSTR::null(),
-                                SW_SHOW,
-                            );
-                        }
+                        FileExecuteController::handle_execute_file(state, active_idx, window);
                     }
                 }
             }
@@ -63,7 +50,7 @@ impl NavigationHandler {
                     .set_path(path)
                 {
                     Ok(_) => {
-                        let _ = state.refresh_active_pane(Some(""));
+                        let _ = PaneController::refresh_active_pane(state, Some(""));
                     }
                     Err(e) => {
                         crate::presentation::error_notification::ErrorPresenter::show_error(

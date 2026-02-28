@@ -130,8 +130,15 @@ impl WritableFileSystem for LocalFileSystem {
         transfer::duplicate_item(src, new_name, owner)
     }
 
-    fn update_last_modified(&self, path: &Path, time: SystemTime) -> Result<(), AppError> {
-        crud::update_last_modified(path, time)
+    fn update_timestamps(
+        &self,
+        path: &Path,
+        created: Option<SystemTime>,
+        modified: Option<SystemTime>,
+        accessed: Option<SystemTime>,
+        owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        crud::update_timestamps(path, created, modified, accessed, owner)
     }
 }
 

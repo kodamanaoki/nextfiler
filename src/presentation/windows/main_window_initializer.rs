@@ -6,7 +6,9 @@ use crate::presentation::components::specs::{
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::components::treeview::TreeView;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{
+    WindowState, layout_controller::LayoutController, pane_controller::PaneController,
+};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW, RegisterClassW, WNDCLASSW};
@@ -89,6 +91,7 @@ impl MainWindowInitializer {
                     crate::presentation::components::listview::ListView::new(window, lv_id)
                 {
                     let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
+                    boxed_lv.set_columns(&state.ui.theme_state.theme);
                     if let Some(h_font) = state.ui.theme_state.h_font {
                         boxed_lv.apply_theme(&state.ui.theme_state.theme, h_font);
                     }
@@ -164,9 +167,9 @@ impl MainWindowInitializer {
         }
 
         state.services.file_service = Some(file_service);
-        state.apply_theme_all(window);
+        LayoutController::apply_theme_all(state, window);
 
-        let _ = state.refresh_all_panes();
+        let _ = PaneController::refresh_all_panes(state);
 
         // 初期選択のために同期をリクエスト
         unsafe {

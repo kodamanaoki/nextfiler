@@ -167,11 +167,6 @@ impl WindowState {
             dialog_service: Arc::new(crate::presentation::dialogs::service::WindowsDialogService),
         };
 
-        WindowState {
-            ui,
-            services,
-            pane_controller: super::pane_controller::PaneController,
-            tree_controller: super::tree_controller::TreeController,
-        }
+        WindowState { ui, services }
     }
 }

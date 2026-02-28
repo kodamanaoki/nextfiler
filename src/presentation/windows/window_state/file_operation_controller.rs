@@ -1,7 +1,6 @@
-use super::WindowState;
 use super::file_operation_logic::FileOperationLogic;
-use super::pane_controller::PaneController;
 use super::tree_controller::TreeController;
+use super::{WindowState, layout_controller::LayoutController, pane_controller::PaneController};
 use crate::presentation::dialogs::file_operation_dialog::FileOperationDialog;
 use crate::presentation::windows::window_state::FocusedPane;
 use std::path::PathBuf;
@@ -16,7 +15,7 @@ impl FileOperationController {
     {
         if state.services.file_service.is_some() {
             state.ui.processing_tasks_count += 1;
-            state.update_status_bar();
+            PaneController::update_status_bar(state);
             if let Some(fs) = state.services.file_service.as_ref() {
                 f(fs);
             }
@@ -45,7 +44,7 @@ impl FileOperationController {
         error_ptr: isize,
     ) {
         state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
-        state.update_status_bar();
+        PaneController::update_status_bar(state);
 
         if error_ptr != 0 {
             Self::handle_error(state, window, op_type, error_ptr);
@@ -77,7 +76,7 @@ impl FileOperationController {
     fn refresh_ui_after_op(state: &mut WindowState) {
         let _ = PaneController::refresh_all_panes(state);
         TreeController::sync_tree_with_current_path(state);
-        state.restore_focus();
+        LayoutController::restore_focus(state);
     }
 
     pub fn handle_file_op_progress(state: &mut WindowState, window: HWND, info_ptr: isize) {
@@ -133,7 +132,7 @@ impl FileOperationController {
                 fs.request_create_dir(new_path, Some(window));
             });
         }
-        state.restore_focus();
+        LayoutController::restore_focus(state);
     }
 
     pub fn handle_create_file(state: &mut WindowState, active_idx: usize) {
@@ -156,7 +155,7 @@ impl FileOperationController {
 
     pub fn handle_delete_paths_direct(state: &mut WindowState, paths: Vec<PathBuf>, window: HWND) {
         if paths.is_empty() {
-            state.restore_focus();
+            LayoutController::restore_focus(state);
             return;
         }
 
@@ -172,13 +171,14 @@ impl FileOperationController {
                 fs.request_delete_items(paths, Some(window));
             });
         }
-        state.restore_focus();
+        LayoutController::restore_focus(state);
     }
 
     pub fn handle_rename_path(state: &mut WindowState, window: HWND) {
         let (path, current_name, history, font, history_manager, title) = {
             let paths = Self::get_selected_paths(state);
             if paths.len() != 1 {
+                LayoutController::restore_focus(state);
                 return;
             }
             let path = paths[0].clone();
@@ -208,13 +208,13 @@ impl FileOperationController {
                 fs.request_rename(path, new_name, Some(window));
             });
         }
-        state.restore_focus();
+        LayoutController::restore_focus(state);
     }
 
     pub fn handle_transfer_paths(state: &mut WindowState, window: HWND, is_move: bool) {
         let paths = Self::get_selected_paths(state);
         if paths.is_empty() {
-            state.restore_focus();
+            LayoutController::restore_focus(state);
             return;
         }
 
@@ -264,18 +264,17 @@ impl FileOperationController {
                 }
             });
         }
-        state.restore_focus();
+        LayoutController::restore_focus(state);
     }
 
     pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize, window: HWND) {
-        let path = state
-            .get_focused_item(active_idx)
-            .map(|item| item.path.clone());
+        let path =
+            PaneController::get_focused_item(state, active_idx).map(|item| item.path.clone());
 
         if let Some(path) = path {
             Self::handle_duplicate_path(state, path, window);
         } else {
-            state.restore_focus();
+            LayoutController::restore_focus(state);
         }
     }
 
@@ -318,7 +317,7 @@ impl FileOperationController {
                 fs.request_duplicate_item(path, new_name, Some(window));
             });
         }
-        state.restore_focus();
+        LayoutController::restore_focus(state);
     }
 
     pub fn handle_compress_paths(state: &mut WindowState, window: HWND) {
@@ -363,14 +362,14 @@ impl FileOperationController {
                 fs.request_compress_items(paths, archive_path);
             });
         }
-        state.restore_focus();
+        LayoutController::restore_focus(state);
     }
 
     pub fn handle_extract_paths(state: &mut WindowState, window: HWND) {
         let (path, current_path, history, font, history_manager, title) = {
             let paths = Self::get_selected_paths(state);
             if paths.len() != 1 {
-                state.restore_focus();
+                LayoutController::restore_focus(state);
                 return;
             }
             let path = paths[0].clone();
@@ -401,6 +400,12 @@ impl FileOperationController {
                 fs.request_extract_items(path, dest_path);
             });
         }
-        state.restore_focus();
+        LayoutController::restore_focus(state);
+    }
+
+    pub fn handle_file_op_cancel(state: &mut WindowState) {
+        if let Some(fs) = state.services.file_service.as_ref() {
+            fs.request_cancel();
+        }
     }
 }

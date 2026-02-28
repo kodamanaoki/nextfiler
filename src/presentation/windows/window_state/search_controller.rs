@@ -1,19 +1,25 @@
 use super::WindowState;
 use std::time::Instant;
 
-impl WindowState {
+pub struct SearchController;
+
+impl SearchController {
     // ========== インクリメンタルサーチ ==========
 
     /// 検索モードを開始し、最初の文字を設定
-    pub fn start_search(&mut self, window: windows::Win32::Foundation::HWND, c: char) {
+    pub fn start_search(
+        state: &mut WindowState,
+        window: windows::Win32::Foundation::HWND,
+        c: char,
+    ) {
         use crate::presentation::constants::{time, timer};
         use windows::Win32::UI::WindowsAndMessaging::SetTimer;
 
-        self.ui.search_state.is_searching = true;
-        self.ui.search_state.query.clear();
-        self.ui.search_state.query.push(c);
-        self.ui.search_state.last_input = Instant::now();
-        self.ui.search_state.last_match_index = None;
+        state.ui.search_state.is_searching = true;
+        state.ui.search_state.query.clear();
+        state.ui.search_state.query.push(c);
+        state.ui.search_state.last_input = Instant::now();
+        state.ui.search_state.last_match_index = None;
 
         unsafe {
             let _ = SetTimer(
@@ -26,13 +32,13 @@ impl WindowState {
     }
 
     /// 検索モードを終了
-    pub fn end_search(&mut self, window: windows::Win32::Foundation::HWND) {
+    pub fn end_search(state: &mut WindowState, window: windows::Win32::Foundation::HWND) {
         use crate::presentation::constants::timer;
         use windows::Win32::UI::WindowsAndMessaging::KillTimer;
 
-        self.ui.search_state.is_searching = false;
-        self.ui.search_state.query.clear();
-        self.ui.search_state.last_match_index = None;
+        state.ui.search_state.is_searching = false;
+        state.ui.search_state.query.clear();
+        state.ui.search_state.last_match_index = None;
 
         unsafe {
             let _ = KillTimer(Some(window), timer::SEARCH_TIMER_ID);
@@ -41,13 +47,13 @@ impl WindowState {
 
     /// アクティブペインで前方一致するアイテムのインデックスを返す
     /// start_after: このインデックスの次から検索を開始 (Noneなら先頭から)
-    pub fn find_matching_item_from(&self, start_after: Option<i32>) -> Option<i32> {
-        let pane = self
+    pub fn find_matching_item_from(state: &WindowState, start_after: Option<i32>) -> Option<i32> {
+        let pane = state
             .ui
             .pane_manager
             .panes
-            .get(self.ui.pane_manager.active_pane_index)?;
-        let query_lower = self.ui.search_state.query.to_lowercase();
+            .get(state.ui.pane_manager.active_pane_index)?;
+        let query_lower = state.ui.search_state.query.to_lowercase();
         let item_count = pane.active_tab().current_items.len() as i32;
 
         if item_count == 0 {

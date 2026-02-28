@@ -159,8 +159,15 @@ pub trait WritableFileSystem: Send + Sync {
         owner: Option<isize>,
     ) -> Result<(), AppError>;
 
-    /// Update the last modified time of a file or directory
-    fn update_last_modified(&self, path: &Path, time: SystemTime) -> Result<(), AppError>;
+    /// Update timestamps of a file or directory
+    fn update_timestamps(
+        &self,
+        path: &Path,
+        created: Option<SystemTime>,
+        modified: Option<SystemTime>,
+        accessed: Option<SystemTime>,
+        owner: Option<isize>,
+    ) -> Result<(), AppError>;
 
     /// Set file attributes
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError>;

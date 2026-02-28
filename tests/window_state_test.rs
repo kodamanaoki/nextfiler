@@ -3,7 +3,9 @@ use nextfiler::application::history_manager::HistoryManager;
 use nextfiler::domain::archive_provider::ArchiveFileSystemFactory;
 use nextfiler::domain::config::AppConfig;
 use nextfiler::presentation::constants::file_op;
-use nextfiler::presentation::windows::window_state::WindowState;
+use nextfiler::presentation::windows::window_state::{
+    FileOperationController, PaneController, WindowState,
+};
 use nextfiler::tests::mocks::{
     CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
 };
@@ -55,7 +57,12 @@ fn test_handle_file_op_complete_success() {
     state.ui.processing_tasks_count = 1;
 
     // Simulate completion with success (error_ptr = 0)
-    state.handle_file_op_complete(HWND(std::ptr::null_mut()), file_op::DELETE_ITEMS, 0);
+    FileOperationController::handle_file_op_complete(
+        &mut state,
+        HWND(std::ptr::null_mut()),
+        file_op::DELETE_ITEMS,
+        0,
+    );
 
     assert_eq!(state.ui.processing_tasks_count, 0);
     assert!(state.ui.progress_dialog.is_none());
@@ -67,13 +74,16 @@ fn test_handle_file_op_complete_error() {
     state.ui.processing_tasks_count = 1;
 
     // Simulate completion with error (AppError::Io)
-    let error = nextfiler::domain::error::AppError::Io(std::io::Error::new(
-        std::io::ErrorKind::Other,
-        "Something went wrong",
-    ));
+    let error =
+        nextfiler::domain::error::AppError::Io(std::io::Error::other("Something went wrong"));
     let error_ptr = Box::into_raw(Box::new(error)) as isize;
 
-    state.handle_file_op_complete(HWND(std::ptr::null_mut()), file_op::DELETE_ITEMS, error_ptr);
+    FileOperationController::handle_file_op_complete(
+        &mut state,
+        HWND(std::ptr::null_mut()),
+        file_op::DELETE_ITEMS,
+        error_ptr,
+    );
 
     assert_eq!(state.ui.processing_tasks_count, 0);
 
@@ -97,7 +107,11 @@ fn test_handle_delete_paths_triggers_service() {
     // Confirm dialog should be accepted
     dialog_service.push_confirm_result(true);
 
-    state.handle_delete_paths(paths.clone(), HWND(std::ptr::null_mut()));
+    FileOperationController::handle_delete_paths_direct(
+        &mut state,
+        paths.clone(),
+        HWND(std::ptr::null_mut()),
+    );
 
     assert_eq!(state.ui.processing_tasks_count, 1);
 
@@ -127,7 +141,11 @@ fn test_handle_file_op_progress_creates_dialog() {
     });
     let info_ptr = Box::into_raw(info) as isize;
 
-    state.handle_file_op_progress(HWND(std::ptr::null_mut()), info_ptr);
+    FileOperationController::handle_file_op_progress(
+        &mut state,
+        HWND(std::ptr::null_mut()),
+        info_ptr,
+    );
 
     assert!(state.ui.progress_dialog.is_some());
 }
@@ -157,7 +175,7 @@ fn test_close_last_tab_dual_pane_left() {
     );
 
     // Close the last tab of Pane 0 (Left)
-    state.close_tab(HWND(std::ptr::null_mut()), 0, 0);
+    PaneController::close_tab(&mut state, HWND(std::ptr::null_mut()), 0, 0);
 
     // Verify
     assert_eq!(state.ui.pane_manager.panes.len(), 1);
@@ -188,7 +206,7 @@ fn test_close_last_tab_dual_pane_right() {
     assert_eq!(state.ui.pane_manager.panes.len(), 2);
 
     // Close the last tab of Pane 1 (Right)
-    state.close_tab(HWND(std::ptr::null_mut()), 1, 0);
+    PaneController::close_tab(&mut state, HWND(std::ptr::null_mut()), 1, 0);
 
     // Verify
     assert_eq!(state.ui.pane_manager.panes.len(), 1);

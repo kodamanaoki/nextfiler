@@ -2,7 +2,7 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::constants::id;
 use crate::presentation::keyboard::constants::KEY_R;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{PaneController, WindowState};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::{
@@ -50,13 +50,8 @@ pub unsafe fn handle(
                 // 遷移前のフォルダ名を取得（フォーカス復帰用）
                 let target_name = current_path.file_name();
 
-                if state.ui.pane_manager.panes[active_idx]
-                    .active_tab_mut()
-                    .navigator
-                    .go_up()
-                    .is_ok()
-                {
-                    let _ = state.refresh_active_pane(target_name.as_deref());
+                if PaneController::go_up(state, active_idx).is_ok() {
+                    let _ = PaneController::refresh_active_pane(state, target_name.as_deref());
                 }
             }
         }
@@ -89,13 +84,11 @@ pub unsafe fn handle(
                             target_select_name = Some(name);
                         }
 
-                        if state.ui.pane_manager.panes[active_idx]
-                            .active_tab_mut()
-                            .navigator
-                            .go_up()
-                            .is_ok()
-                        {
-                            let _ = state.refresh_active_pane(target_select_name.as_deref());
+                        if PaneController::go_up(state, active_idx).is_ok() {
+                            let _ = PaneController::refresh_active_pane(
+                                state,
+                                target_select_name.as_deref(),
+                            );
                         }
                     }
                     crate::domain::FileType::Directory => {
@@ -113,13 +106,8 @@ pub unsafe fn handle(
                             current.join(&item.name)
                         };
 
-                        if state.ui.pane_manager.panes[active_idx]
-                            .active_tab_mut()
-                            .navigator
-                            .set_path(target_path)
-                            .is_ok()
-                        {
-                            let _ = state.refresh_active_pane(Some(""));
+                        if PaneController::set_path(state, active_idx, target_path).is_ok() {
+                            let _ = PaneController::refresh_active_pane(state, Some(""));
                         }
                     }
                     crate::domain::FileType::Archive => {
@@ -129,13 +117,8 @@ pub unsafe fn handle(
                             archive_path: path,
                             internal_path: PathBuf::from(""),
                         };
-                        if state.ui.pane_manager.panes[active_idx]
-                            .active_tab_mut()
-                            .navigator
-                            .set_path(new_path)
-                            .is_ok()
-                        {
-                            let _ = state.refresh_active_pane(Some(""));
+                        if PaneController::set_path(state, active_idx, new_path).is_ok() {
+                            let _ = PaneController::refresh_active_pane(state, Some(""));
                         }
                     }
                     _ => {
@@ -201,7 +184,7 @@ pub unsafe fn handle(
                         lv.select_all(false);
                     }
                     // Call update_ui_state to refresh status bar
-                    state.update_ui_state();
+                    PaneController::update_ui_state(state);
                 }
                 suppress_default = true;
             } else if let Some(idx) = new_pane_index {
@@ -211,7 +194,7 @@ pub unsafe fn handle(
                 let _ctrl_pressed = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
                 let _shift_pressed = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
 
-                state.update_ui_state();
+                PaneController::update_ui_state(state);
             }
         }
         if suppress_default {

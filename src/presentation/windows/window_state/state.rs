@@ -50,10 +50,6 @@ pub struct UIState {
 pub struct WindowState {
     pub ui: UIState,
     pub services: WindowServices,
-
-    // Controllers (stateless or holding reference to WindowState)
-    pub pane_controller: super::pane_controller::PaneController,
-    pub tree_controller: super::tree_controller::TreeController,
 }
 
 impl WindowState {}

@@ -1,5 +1,5 @@
 use super::KeyboardHandler;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{SearchController, WindowState};
 use windows::Win32::Foundation::LRESULT;
 
 impl KeyboardHandler {
@@ -53,7 +53,7 @@ impl KeyboardHandler {
                     }
                 }
 
-                state.start_search(window, c);
+                SearchController::start_search(state, window, c);
 
                 if start_from_current {
                     state.ui.search_state.last_match_index = current_focused_index;
@@ -81,7 +81,7 @@ impl KeyboardHandler {
             None
         };
 
-        if let Some(index) = state.find_matching_item_from(start_from) {
+        if let Some(index) = SearchController::find_matching_item_from(state, start_from) {
             if let Some(lv) = &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
                 .active_tab()
                 .list_view
@@ -125,7 +125,7 @@ impl KeyboardHandler {
             let combined_query = format!("{}{}", current_query, c_lower);
             state.ui.search_state.query = combined_query.clone();
 
-            if state.find_matching_item_from(None).is_some() {
+            if SearchController::find_matching_item_from(state, None).is_some() {
                 state.ui.search_state.last_input = std::time::Instant::now();
                 state.ui.search_state.last_match_index = None;
                 Self::perform_search_and_jump(state, false);

@@ -2,7 +2,10 @@ use crate::application::file_service::WM_APP_FILE_OP_CANCEL;
 use crate::application::file_service::WM_APP_FILE_OP_COMPLETE;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{
+    WindowState, file_operation_controller::FileOperationController,
+    pane_controller::PaneController, tree_controller::TreeController,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
 /// # Safety
@@ -33,7 +36,12 @@ pub unsafe fn handle(
         WM_APP_FILE_OP_COMPLETE => {
             if !state_ptr.is_null() {
                 unsafe {
-                    (*state_ptr).handle_file_op_complete(hwnd, wparam.0, lparam.0);
+                    FileOperationController::handle_file_op_complete(
+                        &mut *state_ptr,
+                        hwnd,
+                        wparam.0,
+                        lparam.0,
+                    );
                 }
             }
             return Some(LRESULT(0));
@@ -41,7 +49,11 @@ pub unsafe fn handle(
         crate::application::file_service::WM_APP_FILE_OP_PROGRESS => {
             if !state_ptr.is_null() {
                 unsafe {
-                    (*state_ptr).handle_file_op_progress(hwnd, lparam.0);
+                    FileOperationController::handle_file_op_progress(
+                        &mut *state_ptr,
+                        hwnd,
+                        lparam.0,
+                    );
                 }
             }
             return Some(LRESULT(0));
@@ -49,7 +61,9 @@ pub unsafe fn handle(
         WM_APP_FILE_OP_CANCEL => {
             if !state_ptr.is_null() {
                 unsafe {
-                    (*state_ptr).handle_file_op_cancel(hwnd);
+                    if let Some(fs) = &(*state_ptr).services.file_service {
+                        fs.request_cancel();
+                    }
                 }
             }
             return Some(LRESULT(0));
@@ -60,7 +74,7 @@ pub unsafe fn handle(
     if msg == WM_APP_SYNC_TREE {
         if !state_ptr.is_null() {
             unsafe {
-                (*state_ptr).sync_tree_with_current_path();
+                TreeController::sync_tree_with_current_path(&mut *state_ptr);
             }
         }
         return Some(LRESULT(0));
@@ -71,7 +85,7 @@ pub unsafe fn handle(
             let pane_idx = wparam.0;
             let tab_idx = lparam.0 as usize;
             unsafe {
-                (*state_ptr).close_tab(hwnd, pane_idx, tab_idx);
+                PaneController::close_tab(&mut *state_ptr, hwnd, pane_idx, tab_idx);
             }
         }
         return Some(LRESULT(0));

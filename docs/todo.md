@@ -13,7 +13,7 @@
 ### 優先度 高
 - [x] `FileSystem` trait の分割 (Capability pattern の導入)
 巨大 trait を `ReadableFileSystem` / `WritableFileSystem` / `CompressibleFileSystem` 等に分割（`ShellFileSystem` で12個のスタブ実装が発生している）
-- [ ] **`handle_navigation` 巨大関数の分割**: `keyboard/navigation.rs` の357行単一関数をキーカテゴリごとのサブハンドラに分割
+- [x] **`handle_navigation` 巨大関数の分割**: `keyboard/navigation.rs` の357行単一関数をキーカテゴリごとのサブハンドラに分割
 - [ ] **`window_state` モジュールの責務整理**: 22ファイルが `impl WindowState` を追加する God Object 状態を解消。コントローラー群を独立した構造体へ抽出
 
 ### 優先度 中
@@ -52,6 +52,11 @@
 - [ ] **シェルネームスペース**: シェルネームスペース（ゴミ箱、PCなど）のブラウズ対応
 - [ ] **圧縮ファイル**: 圧縮ファイルの中身をフォルダーとしてブラウズ
 - [ ] **クラウドストレージ**: Google Drive, OneDrive, iCloud, SharePoint等への対応
+- [x] リストビューの表示不具合調査
+    - [x] ログ出力の追加と分析
+    - [x] カラム設定の冗長性排除による修正
+    - [x] 調査用ログの完全削除
+- [ ] ウィンドウ状態のリファクタリング（継続中）
 - [ ] **ネットワークプロトコル**: FTP, SMB, HTTP等への対応
 - [ ] **検索フォルダー**: 検索結果を仮想フォルダーとして扱う機能
 - [ ] **ファイルタグ付け**: OSの階層構造に依存しないファイル/フォルダへのタグ付けと抽出機能

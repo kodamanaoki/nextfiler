@@ -583,7 +583,7 @@ fn test_cancellation_behavior() {
     // タイミングを狙う。
 
     // 操作開始前にキャンセル（通常ありえないが、トークンは共有されているため可能）
-    service.cancel_current_operation();
+    service.request_cancel();
 
     let path = PathBuf::from("C:\\test\\file1.txt");
     service.request_delete_items(vec![path], None);

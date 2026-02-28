@@ -323,8 +323,6 @@ mod tests {
                 archive_providers: Vec::new(),
                 dialog_service,
             },
-            pane_controller: unsafe { std::mem::zeroed() },
-            tree_controller: unsafe { std::mem::zeroed() },
         }
     }
 

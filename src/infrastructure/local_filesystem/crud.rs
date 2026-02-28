@@ -2,7 +2,6 @@ use crate::domain::error::AppError;
 use crate::infrastructure::filetime_utils::system_time_to_filetime;
 use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
 use crate::infrastructure::local_filesystem::validation;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use windows::Win32::Foundation::HWND;
@@ -214,7 +213,13 @@ pub fn delete_items(
     Ok(())
 }
 
-pub fn update_last_modified(path: &Path, time: SystemTime) -> Result<(), AppError> {
+pub fn update_timestamps(
+    path: &Path,
+    created: Option<SystemTime>,
+    modified: Option<SystemTime>,
+    accessed: Option<SystemTime>,
+    _owner: Option<isize>,
+) -> Result<(), AppError> {
     use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -222,10 +227,12 @@ pub fn update_last_modified(path: &Path, time: SystemTime) -> Result<(), AppErro
     };
 
     let path = crate::domain::virtual_path::normalize_path_buf(path);
-    let ft = system_time_to_filetime(time)
-        .map_err(|e| AppError::Io(io::Error::new(io::ErrorKind::InvalidInput, e.to_string())))?;
     let path_str = path.to_string_lossy();
     let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let created_ft = created.and_then(|t| system_time_to_filetime(t).ok());
+    let modified_ft = modified.and_then(|t| system_time_to_filetime(t).ok());
+    let accessed_ft = accessed.and_then(|t| system_time_to_filetime(t).ok());
 
     unsafe {
         let handle = CreateFileW(
@@ -243,7 +250,12 @@ pub fn update_last_modified(path: &Path, time: SystemTime) -> Result<(), AppErro
             return Err(AppError::PathNotFound(path_str.to_string()));
         }
 
-        let result = SetFileTime(handle, None, None, Some(&ft));
+        let result = SetFileTime(
+            handle,
+            created_ft.as_ref().map(|f| f as *const _),
+            accessed_ft.as_ref().map(|f| f as *const _),
+            modified_ft.as_ref().map(|f| f as *const _),
+        );
         let _ = windows::Win32::Foundation::CloseHandle(handle);
 
         result.map_err(|e| AppError::Io(e.into()))?;

@@ -245,7 +245,7 @@ fn test_update_last_modified() {
     // Let's use SystemTime::now() + 1 hour.
     let new_time = SystemTime::now() + std::time::Duration::from_secs(3600);
 
-    fs.update_last_modified(&file_path, new_time)
+    fs.update_timestamps(&file_path, None, Some(new_time), None, None)
         .expect("Failed to update last modified time");
 
     let metadata = std::fs::metadata(&file_path).expect("Failed to get metadata");
@@ -263,7 +263,7 @@ fn test_update_last_modified() {
     std::fs::create_dir(&dir_path).expect("Failed to create dir");
 
     let new_time_dir = SystemTime::now() - std::time::Duration::from_secs(3600);
-    fs.update_last_modified(&dir_path, new_time_dir)
+    fs.update_timestamps(&dir_path, None, Some(new_time_dir), None, None)
         .expect("Failed to update dir last modified time");
 
     let metadata_dir = std::fs::metadata(&dir_path).expect("Failed to get dir metadata");
