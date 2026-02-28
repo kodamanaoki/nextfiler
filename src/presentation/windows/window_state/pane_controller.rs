@@ -7,7 +7,7 @@ use crate::presentation::components::specs::{
 use crate::presentation::icon_helper;
 use crate::presentation::utils::format_with_commas;
 use chrono::{DateTime, Local};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM};
 
 pub struct PaneController;
 
@@ -275,11 +275,32 @@ impl PaneController {
         let _ = Self::refresh_all_panes(state);
     }
 
-    pub fn close_tab(state: &mut WindowState, window: HWND, pane_index: usize, tab_index: usize) {
+    pub fn close_tab(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        tab_identifier: LPARAM,
+    ) {
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+            let tab_index = if tab_identifier.0 > 1000 {
+                // LPARAM is likely an HWND relative pointer
+                let button_hwnd = HWND(tab_identifier.0 as *mut _);
+                if let Some(tc) = &pane.tab_control {
+                    tc.get_tab_index_from_close_button(button_hwnd)
+                } else {
+                    None
+                }
+            } else {
+                Some(tab_identifier.0 as usize)
+            };
+
+            let Some(tab_idx) = tab_index else {
+                return;
+            };
+
             if pane.tabs.len() > 1 {
                 // RAIIによりTabがドロップされる際にListViewも自動破棄される
-                pane.remove_tab(tab_index);
+                pane.remove_tab(tab_idx);
 
                 // Switch focus to this pane if it wasn't active
                 state.ui.pane_manager.active_pane_index = pane_index;

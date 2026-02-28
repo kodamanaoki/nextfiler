@@ -11,7 +11,7 @@ use nextfiler::tests::mocks::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM};
 
 use std::sync::Once;
 
@@ -175,7 +175,7 @@ fn test_close_last_tab_dual_pane_left() {
     );
 
     // Close the last tab of Pane 0 (Left)
-    PaneController::close_tab(&mut state, HWND(std::ptr::null_mut()), 0, 0);
+    PaneController::close_tab(&mut state, HWND(std::ptr::null_mut()), 0, LPARAM(0));
 
     // Verify
     assert_eq!(state.ui.pane_manager.panes.len(), 1);
@@ -206,7 +206,7 @@ fn test_close_last_tab_dual_pane_right() {
     assert_eq!(state.ui.pane_manager.panes.len(), 2);
 
     // Close the last tab of Pane 1 (Right)
-    PaneController::close_tab(&mut state, HWND(std::ptr::null_mut()), 1, 0);
+    PaneController::close_tab(&mut state, HWND(std::ptr::null_mut()), 1, LPARAM(0));
 
     // Verify
     assert_eq!(state.ui.pane_manager.panes.len(), 1);

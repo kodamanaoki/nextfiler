@@ -18,7 +18,7 @@
 
 ### 優先度 中
 - [x] **`file_ops_properties.rs` のレイヤー違反修正**: presentation 層からの `ShellExecuteExW` / `std::fs::metadata` 直接呼び出しを infrastructure 層の trait 経由に変更
-- [ ] **`tab_control.rs` の構造改善**: 3つの `impl` ブロック統合、`tab_subclass_proc`（121行）の分割、閉じるボタン管理の `CloseButtonManager` 分離
+- [x] **`tab_control.rs` の構造改善**: 3つの `impl` ブロック統合、`tab_subclass_proc`（121行）の分割、閉じるボタン管理の `CloseButtonManager` 分離
 - [ ] **`listview.rs` の選択ロジック分離とテスト追加**: `toggle_selection`（52行）/ `select_all`（53行）等の複雑なロジックを Win32 API 非依存に抽出しテスト可能化
 - [ ] **`zip_provider.rs` の `list_directory` パイプライン化**: 94行の関数をパス正規化・フィルタリング・ディレクトリ補完の各段階に分割
 

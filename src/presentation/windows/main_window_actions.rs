@@ -187,7 +187,12 @@ impl MainWindowActions {
 
                     if let Some(close_tab_idx) = tc.hit_test(tc_client_pt) {
                         // Consolidate tab closing logic to WindowState::close_tab
-                        PaneController::close_tab(state, window, idx, close_tab_idx);
+                        PaneController::close_tab(
+                            state,
+                            window,
+                            idx,
+                            LPARAM(close_tab_idx as isize),
+                        );
                         return LRESULT(0);
                     }
                 }

@@ -83,9 +83,9 @@ pub unsafe fn handle(
     if msg == WM_APP_CLOSE_TAB {
         if !state_ptr.is_null() {
             let pane_idx = wparam.0;
-            let tab_idx = lparam.0 as usize;
+            let tab_identifier = lparam;
             unsafe {
-                PaneController::close_tab(&mut *state_ptr, hwnd, pane_idx, tab_idx);
+                PaneController::close_tab(&mut *state_ptr, hwnd, pane_idx, tab_identifier);
             }
         }
         return Some(LRESULT(0));
