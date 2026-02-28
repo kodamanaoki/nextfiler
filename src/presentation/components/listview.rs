@@ -139,6 +139,19 @@ impl super::specs::ListViewOperation for ListView {
 
     fn set_columns(&self, theme: &Theme) {
         unsafe {
+            // 既存のカラムをすべて削除（逆順に削除するのが一般的）
+            loop {
+                let res = SendMessageW(
+                    self.handle,
+                    windows::Win32::UI::Controls::LVM_DELETECOLUMN,
+                    Some(WPARAM(0)),
+                    None,
+                );
+                if res.0 == 0 {
+                    break;
+                }
+            }
+
             let columns = [
                 (
                     crate::fl!("label-col-name"),

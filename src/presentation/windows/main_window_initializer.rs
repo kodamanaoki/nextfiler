@@ -89,7 +89,6 @@ impl MainWindowInitializer {
                     crate::presentation::components::listview::ListView::new(window, lv_id)
                 {
                     let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
-                    boxed_lv.set_columns(&state.theme_state.theme);
                     if let Some(h_font) = state.theme_state.h_font {
                         boxed_lv.apply_theme(&state.theme_state.theme, h_font);
                     }
