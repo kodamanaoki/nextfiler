@@ -15,6 +15,12 @@ pub enum VirtualPath {
     },
     /// シェルネームスペース（仮想フォルダ）
     Shell(String),
+    /// SharePoint Online のパス
+    SharePoint {
+        site_url: String,
+        drive_id: String,
+        item_path: PathBuf,
+    },
 }
 
 impl VirtualPath {
@@ -22,6 +28,37 @@ impl VirtualPath {
     pub fn from_string(path_str: &str) -> Self {
         if path_str.starts_with("::{") || path_str.starts_with("shell:") {
             Self::Shell(path_str.to_string())
+        } else if let Some(stripped) = path_str.strip_prefix("sp://") {
+            // format: sp://site_url/drive_id/item_path
+            let mut parts = stripped.split('/');
+            let host = parts.next().unwrap_or("");
+            let p2 = parts.next().unwrap_or("");
+
+            let (site_url, drive_id, item_path_str) =
+                if p2 == "sites" || p2 == "personal" || p2 == "teams" {
+                    let p3 = parts.next().unwrap_or("");
+                    let site_url = format!("{}/{}/{}", host, p2, p3);
+                    let drive_id = parts.next().unwrap_or("").to_string();
+                    let item_path = parts.collect::<Vec<_>>().join("/");
+                    (site_url, drive_id, item_path)
+                } else {
+                    let site_url = host.to_string();
+                    let drive_id = p2.to_string();
+                    let item_path = parts.collect::<Vec<_>>().join("/");
+                    (site_url, drive_id, item_path)
+                };
+
+            let item_path = if item_path_str.is_empty() {
+                PathBuf::new()
+            } else {
+                PathBuf::from(item_path_str)
+            };
+
+            Self::SharePoint {
+                site_url,
+                drive_id,
+                item_path,
+            }
         } else {
             Self::Physical(PathBuf::from(path_str))
         }
@@ -64,6 +101,18 @@ impl VirtualPath {
                 }
             }
             Self::Shell(s) => s.clone(),
+            Self::SharePoint {
+                site_url,
+                drive_id,
+                item_path,
+            } => {
+                let item_str = item_path.to_string_lossy().replace('\\', "/");
+                if item_str.is_empty() {
+                    format!("sp://{}/{}", site_url, drive_id)
+                } else {
+                    format!("sp://{}/{}/{}", site_url, drive_id, item_str)
+                }
+            }
         }
     }
 
@@ -129,6 +178,22 @@ impl VirtualPath {
                     None
                 }
             }
+            Self::SharePoint {
+                site_url,
+                drive_id,
+                item_path,
+            } => {
+                // Return none for root, or the parent of the item path
+                if item_path.as_os_str().is_empty() {
+                    None
+                } else {
+                    item_path.parent().map(|parent| Self::SharePoint {
+                        site_url: site_url.clone(),
+                        drive_id: drive_id.clone(),
+                        item_path: parent.to_path_buf(),
+                    })
+                }
+            }
         }
     }
 
@@ -148,6 +213,15 @@ impl VirtualPath {
                 // Assuming child is a parsing name relative to the current shell item.
                 Self::Shell(format!("{}\\{}", s, child))
             }
+            Self::SharePoint {
+                site_url,
+                drive_id,
+                item_path,
+            } => Self::SharePoint {
+                site_url: site_url.clone(),
+                drive_id: drive_id.clone(),
+                item_path: item_path.join(child),
+            },
         }
     }
 
@@ -176,6 +250,19 @@ impl VirtualPath {
                 // 正確にはCOMが必要
                 s.rsplit('\\').next().map(|n| n.to_string())
             }
+            Self::SharePoint {
+                site_url: _,
+                drive_id: _,
+                item_path,
+            } => {
+                if item_path.as_os_str().is_empty() {
+                    Some("SharePoint Drive".to_string())
+                } else {
+                    item_path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                }
+            }
         }
     }
 
@@ -189,12 +276,18 @@ impl VirtualPath {
         matches!(self, Self::Shell(_))
     }
 
+    /// SharePoint関連かどうか
+    pub fn is_sharepoint(&self) -> bool {
+        matches!(self, Self::SharePoint { .. })
+    }
+
     /// 物理パスとして取得できる場合は取得
     pub fn as_physical_path(&self) -> Option<&PathBuf> {
         match self {
             VirtualPath::Physical(p) => Some(p),
             VirtualPath::Archive { .. } => None,
             VirtualPath::Shell(_) => None,
+            VirtualPath::SharePoint { .. } => None,
         }
     }
 
@@ -215,6 +308,7 @@ impl VirtualPath {
                 p
             }
             VirtualPath::Shell(s) => PathBuf::from(s),
+            VirtualPath::SharePoint { .. } => PathBuf::from(self.display_path()),
         }
     }
 
@@ -236,6 +330,15 @@ impl VirtualPath {
                 internal_path: normalize_path_buf(internal_path),
             },
             Self::Shell(s) => Self::Shell(s.clone()),
+            Self::SharePoint {
+                site_url,
+                drive_id,
+                item_path,
+            } => Self::SharePoint {
+                site_url: site_url.clone(),
+                drive_id: drive_id.clone(),
+                item_path: normalize_path_buf(item_path),
+            },
         }
     }
 }
@@ -666,5 +769,121 @@ mod tests {
         let p = VirtualPath::Physical(PathBuf::from("C:\\foo\\..\\CON"));
         let normalized = p.normalize();
         assert_eq!(normalized.display_path(), "C:\\CON");
+    }
+
+    #[test]
+    fn test_sharepoint_path_creation_and_display() {
+        let sp = VirtualPath::SharePoint {
+            site_url: "contoso.sharepoint.com/sites/team".to_string(),
+            drive_id: "b!xxx".to_string(),
+            item_path: PathBuf::from("folder/file.txt"),
+        };
+        assert!(sp.is_sharepoint());
+        assert_eq!(
+            sp.display_path(),
+            "sp://contoso.sharepoint.com/sites/team/b!xxx/folder/file.txt"
+        );
+
+        let sp_root = VirtualPath::SharePoint {
+            site_url: "contoso.sharepoint.com/sites/team".to_string(),
+            drive_id: "b!xxx".to_string(),
+            item_path: PathBuf::new(),
+        };
+        assert_eq!(
+            sp_root.display_path(),
+            "sp://contoso.sharepoint.com/sites/team/b!xxx"
+        );
+    }
+
+    #[test]
+    fn test_sharepoint_path_parent() {
+        let sp = VirtualPath::SharePoint {
+            site_url: "contoso.sharepoint.com/sites/team".to_string(),
+            drive_id: "b!xxx".to_string(),
+            item_path: PathBuf::from("folder/file.txt"),
+        };
+        let parent = sp.parent();
+        assert_eq!(
+            parent,
+            Some(VirtualPath::SharePoint {
+                site_url: "contoso.sharepoint.com/sites/team".to_string(),
+                drive_id: "b!xxx".to_string(),
+                item_path: PathBuf::from("folder"),
+            })
+        );
+
+        let parent_of_parent = parent.unwrap().parent();
+        assert_eq!(
+            parent_of_parent,
+            Some(VirtualPath::SharePoint {
+                site_url: "contoso.sharepoint.com/sites/team".to_string(),
+                drive_id: "b!xxx".to_string(),
+                item_path: PathBuf::new(),
+            })
+        );
+
+        // Root has no parent
+        let root_parent = parent_of_parent.unwrap().parent();
+        assert_eq!(root_parent, None);
+    }
+
+    #[test]
+    fn test_sharepoint_path_join() {
+        let sp_root = VirtualPath::SharePoint {
+            site_url: "site".to_string(),
+            drive_id: "drive".to_string(),
+            item_path: PathBuf::new(),
+        };
+        let joined = sp_root.join("folder").join("file.txt");
+        assert_eq!(
+            joined,
+            VirtualPath::SharePoint {
+                site_url: "site".to_string(),
+                drive_id: "drive".to_string(),
+                item_path: PathBuf::from("folder/file.txt"),
+            }
+        );
+    }
+
+    #[test]
+    fn test_sharepoint_path_file_name() {
+        let sp = VirtualPath::SharePoint {
+            site_url: "site".to_string(),
+            drive_id: "drive".to_string(),
+            item_path: PathBuf::from("folder/file.txt"),
+        };
+        assert_eq!(sp.file_name(), Some("file.txt".to_string()));
+
+        let sp_root = VirtualPath::SharePoint {
+            site_url: "site".to_string(),
+            drive_id: "drive".to_string(),
+            item_path: PathBuf::new(),
+        };
+        assert_eq!(sp_root.file_name(), Some("SharePoint Drive".to_string()));
+    }
+
+    #[test]
+    fn test_sharepoint_from_string() {
+        let path_str = "sp://contoso.com/sites/test/drive_id/folder/child";
+        let parsed = VirtualPath::from_string(path_str);
+        assert_eq!(
+            parsed,
+            VirtualPath::SharePoint {
+                site_url: "contoso.com/sites/test".to_string(),
+                drive_id: "drive_id".to_string(),
+                item_path: PathBuf::from("folder/child"),
+            }
+        );
+
+        let root_str = "sp://contoso.com/sites/test/drive_id";
+        let root_parsed = VirtualPath::from_string(root_str);
+        assert_eq!(
+            root_parsed,
+            VirtualPath::SharePoint {
+                site_url: "contoso.com/sites/test".to_string(),
+                drive_id: "drive_id".to_string(),
+                item_path: PathBuf::new(),
+            }
+        );
     }
 }

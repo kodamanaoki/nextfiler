@@ -12,6 +12,7 @@ pub struct Pane {
     pub tab_control: Option<Box<dyn TabControlOperation>>,
     pub fs: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
+    pub sharepoint_fs: Option<Arc<dyn FileSystem>>,
     pub archive_factory: Arc<dyn ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 }
@@ -21,6 +22,7 @@ impl Pane {
         start_path: PathBuf,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
+        sharepoint_fs: Option<Arc<dyn FileSystem>>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -28,6 +30,7 @@ impl Pane {
             start_path,
             fs.clone(),
             shell_fs.clone(),
+            sharepoint_fs.clone(),
             factory.clone_box(),
             providers.clone(),
         );
@@ -37,6 +40,7 @@ impl Pane {
             tab_control: None,
             fs,
             shell_fs,
+            sharepoint_fs,
             archive_factory: Arc::from(factory),
             archive_providers: providers,
         }
@@ -111,6 +115,7 @@ impl Pane {
             path,
             self.fs.clone(),
             self.shell_fs.clone(),
+            self.sharepoint_fs.clone(),
             self.archive_factory.clone_box(),
             self.archive_providers.clone(),
         );
@@ -174,9 +179,17 @@ mod tests {
     fn create_dummy_pane() -> Pane {
         let fs = Arc::new(MockFileSystem::new(vec![]));
         let shell_fs = Arc::new(MockFileSystem::new(vec![]));
+        let sharepoint_fs: Option<Arc<dyn FileSystem>> = None;
         let factory = Box::new(MockFactory);
         let providers = vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>];
-        Pane::new(PathBuf::from("C:\\"), fs, shell_fs, factory, providers)
+        Pane::new(
+            PathBuf::from("C:\\"),
+            fs,
+            shell_fs,
+            sharepoint_fs,
+            factory,
+            providers,
+        )
     }
 
     #[test]

@@ -18,10 +18,11 @@ impl Tab {
         start_path: PathBuf,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
+        sharepoint_fs: Option<Arc<dyn FileSystem>>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
-        let navigator = Navigator::new(fs, shell_fs, factory, providers, start_path);
+        let navigator = Navigator::new(fs, shell_fs, sharepoint_fs, factory, providers, start_path);
         Self {
             navigator,
             list_view: None,

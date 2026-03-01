@@ -215,12 +215,14 @@ impl PaneController {
                     .to_path_buf();
                 let fs = state.services.file_system.clone();
                 let shell_fs = state.services.shell_fs.clone();
+                let sharepoint_fs = state.services.sharepoint_fs.clone();
                 let factory = state.services.archive_factory.clone_box();
                 let providers = state.services.archive_providers.clone();
                 let mut pane = crate::presentation::components::pane::Pane::new(
                     current_path,
                     fs,
                     shell_fs,
+                    sharepoint_fs,
                     factory,
                     providers,
                 );
@@ -473,6 +475,7 @@ mod tests {
             PathBuf::from("C:\\"),
             fs.clone(),
             fs.clone(),
+            None,
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -495,6 +498,7 @@ mod tests {
                 config_repository: None,
                 file_system: fs.clone(),
                 shell_fs: fs,
+                sharepoint_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),
@@ -522,6 +526,7 @@ mod tests {
             PathBuf::from("C:\\"),
             fs.clone(),
             fs.clone(),
+            None,
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -544,6 +549,7 @@ mod tests {
                 config_repository: None,
                 file_system: fs.clone(),
                 shell_fs: fs,
+                sharepoint_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),

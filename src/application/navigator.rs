@@ -8,6 +8,7 @@ use std::sync::Arc;
 pub struct Navigator {
     local_fs: Arc<dyn FileSystem>,
     shell_fs: Arc<dyn FileSystem>,
+    sharepoint_fs: Option<Arc<dyn FileSystem>>,
     current_fs: Arc<dyn FileSystem>,
     current_path: VirtualPath,
     history: Vec<VirtualPath>,
@@ -20,6 +21,7 @@ impl Navigator {
     pub fn new(
         local_fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
+        sharepoint_fs: Option<Arc<dyn FileSystem>>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
         start_path: PathBuf,
@@ -28,6 +30,7 @@ impl Navigator {
         Self {
             local_fs: local_fs.clone(),
             shell_fs,
+            sharepoint_fs,
             current_fs: local_fs,
             current_path: initial_path.clone(),
             history: vec![initial_path],
@@ -94,6 +97,14 @@ impl Navigator {
                 let p = PathBuf::from(s);
                 self.current_fs.list_directory(&p)
             }
+            VirtualPath::SharePoint {
+                site_url: _,
+                drive_id,
+                item_path,
+            } => {
+                let p = PathBuf::from(format!("{}/{}", drive_id, item_path.display()));
+                self.current_fs.list_directory(&p)
+            }
         }
     }
 
@@ -110,6 +121,7 @@ impl Navigator {
             VirtualPath::Physical(p) => p,
             VirtualPath::Archive { internal_path, .. } => internal_path,
             VirtualPath::Shell(s) => &PathBuf::from(s),
+            VirtualPath::SharePoint { item_path, .. } => item_path,
         };
         self.current_fs
             .get_display_name(path)
@@ -213,6 +225,12 @@ impl Navigator {
                 }
                 self.current_fs = self.shell_fs.clone();
             }
+            VirtualPath::SharePoint { .. } => {
+                let sp_fs = self.sharepoint_fs.as_ref().ok_or_else(|| {
+                    AppError::SharePointError("SharePoint is not configured".to_string())
+                })?;
+                self.current_fs = sp_fs.clone();
+            }
         }
         Ok(())
     }
@@ -231,6 +249,7 @@ mod tests {
         let nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test"),
@@ -248,6 +267,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test"),
@@ -269,6 +289,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test"),
@@ -288,6 +309,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test\\subdir"),
@@ -307,6 +329,7 @@ mod tests {
         let nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\"),
@@ -322,6 +345,7 @@ mod tests {
         let nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test"),
@@ -341,6 +365,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\a"),
@@ -412,10 +437,11 @@ mod tests {
         // MockFactoryの実装を変えずに対応するため、ここではVirtualPath::Archiveのinternal_pathが空のケースをテストする。
 
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test", "C:\\test\\data.zip"]));
-        let provider = Arc::new(MockArchiveProvider);
+        let provider = Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>;
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
             vec![provider],
             PathBuf::from("C:\\test"),
@@ -456,6 +482,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\a"),
@@ -491,8 +518,9 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
-            vec![Arc::new(MockArchiveProvider)],
+            vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
             PathBuf::from("C:\\test"),
         );
 
@@ -516,8 +544,9 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
-            vec![Arc::new(MockArchiveProvider)], // これは .zip しかサポートしない
+            vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>], // これは .zip しかサポートしない
             PathBuf::from("C:\\test"),
         );
 
@@ -541,6 +570,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test"),
@@ -564,6 +594,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test"),
@@ -587,6 +618,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\a"),

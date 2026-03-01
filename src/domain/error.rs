@@ -32,6 +32,9 @@ pub enum AppError {
 
     #[error("Unknown error: {0}")]
     Unknown(String),
+
+    #[error("SharePoint error: {0}")]
+    SharePointError(String),
 }
 
 impl AppError {
@@ -48,6 +51,7 @@ impl AppError {
             AppError::ArchiveError(_) => "error-archive-error",
             AppError::ConfigError(_) => "error-config-error",
             AppError::Unknown(_) => "error-unknown",
+            AppError::SharePointError(_) => "error-sharepoint",
         }
     }
 }

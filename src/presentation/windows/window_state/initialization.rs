@@ -39,6 +39,7 @@ impl WindowState {
         config: &AppConfig,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
+        sharepoint_fs: Option<Arc<dyn FileSystem>>,
         history_manager: Arc<HistoryManager>,
         config_store: Arc<dyn crate::domain::config::ConfigStore>,
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
@@ -62,6 +63,7 @@ impl WindowState {
                 first_path,
                 fs.clone(),
                 shell_fs.clone(),
+                sharepoint_fs.clone(),
                 factory.clone_box(),
                 providers.clone(),
             );
@@ -81,6 +83,7 @@ impl WindowState {
                 start_path.clone(),
                 fs.clone(),
                 shell_fs.clone(),
+                sharepoint_fs.clone(),
                 factory.clone_box(),
                 providers.clone(),
             )
@@ -105,6 +108,7 @@ impl WindowState {
                     first_path,
                     fs.clone(),
                     shell_fs.clone(),
+                    sharepoint_fs.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 );
@@ -122,6 +126,7 @@ impl WindowState {
                     start_path2,
                     fs.clone(),
                     shell_fs.clone(),
+                    sharepoint_fs.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 )
@@ -161,6 +166,7 @@ impl WindowState {
             config_repository: Some(config_store),
             file_system: fs,
             shell_fs,
+            sharepoint_fs,
             file_operation_notifier: notifier,
             archive_factory: factory,
             archive_providers: providers,

@@ -3,8 +3,10 @@ use super::navigation::NavigationHandler;
 use super::view::ViewHandler;
 use crate::domain::config::AppConfig;
 use crate::presentation::components::menu;
+
 use crate::presentation::windows::window_state::WindowState;
 use crate::tests::mocks::{MockFactory, MockFileSystem};
+
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LRESULT};
 
@@ -31,6 +33,7 @@ impl TestSetup {
             &config,
             fs.clone(),
             fs.clone(), // shell_fs
+            None,       // sharepoint_fs
             history_manager,
             config_store,
             factory,

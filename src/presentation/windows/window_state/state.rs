@@ -23,6 +23,7 @@ pub struct WindowServices {
     pub config_repository: Option<Arc<dyn ConfigStore>>,
     pub file_system: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
+    pub sharepoint_fs: Option<Arc<dyn FileSystem>>,
     pub file_operation_notifier: Arc<dyn FileOperationNotifier>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,

@@ -39,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config_store,
         factory,
         providers,
+        None, // sharepoint_fs is initially None until auth is implemented
     )?;
     window.run()?;
 

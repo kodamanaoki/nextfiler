@@ -35,7 +35,8 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
     let mut state = WindowState::new(
         &config,
         fs.clone(),
-        fs.clone(),
+        fs.clone(), // shell_fs
+        None,       // sharepoint_fs
         history_manager,
         config_store,
         factory,
@@ -161,6 +162,7 @@ fn test_close_last_tab_dual_pane_left() {
         PathBuf::from("D:\\"),
         fs.clone(),
         fs.clone(),
+        None, // sharepoint_fs
         factory.clone_box(),
         providers.clone(),
     );
@@ -199,6 +201,7 @@ fn test_close_last_tab_dual_pane_right() {
         PathBuf::from("D:\\"),
         fs.clone(),
         fs.clone(),
+        None, // sharepoint_fs
         factory.clone_box(),
         providers.clone(),
     );

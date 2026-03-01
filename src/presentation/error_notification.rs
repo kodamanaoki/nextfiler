@@ -25,6 +25,7 @@ impl ErrorPresenter {
             AppError::ArchiveError(m) => crate::fl!("error-archive-error", message = m.clone()),
             AppError::ConfigError(m) => crate::fl!("error-config-error", message = m.clone()),
             AppError::Unknown(m) => crate::fl!("error-unknown", message = m.clone()),
+            AppError::SharePointError(m) => crate::fl!("error-sharepoint", message = m.clone()),
             AppError::OperationCancelled => crate::fl!("error-operation-cancelled"),
         };
 
@@ -172,6 +173,10 @@ mod tests {
             (AppError::ArchiveError("archive".to_string()), "archive"),
             (AppError::ConfigError("config".to_string()), "config"),
             (AppError::Unknown("unknown".to_string()), "unknown"),
+            (
+                AppError::SharePointError("sharepoint".to_string()),
+                "sharepoint",
+            ),
             (
                 AppError::OperationCancelled,
                 "", // No dynamic content for cancelled

@@ -30,6 +30,7 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         title: &str,
         fs: Arc<dyn FileSystem>,
@@ -38,6 +39,7 @@ impl MainWindow {
         config_store: Arc<dyn ConfigStore>,
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
+        sharepoint_fs: Option<Arc<dyn FileSystem>>,
     ) -> Result<Self, windows::core::Error> {
         unsafe {
             let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
@@ -74,6 +76,7 @@ impl MainWindow {
                 &config,
                 fs.clone(),
                 shell_fs, // Injected shell_fs
+                sharepoint_fs,
                 history_manager,
                 config_store.clone(),
                 factory,

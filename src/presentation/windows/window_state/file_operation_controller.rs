@@ -486,6 +486,7 @@ mod tests {
             config_repository: None,
             file_system: file_system.clone(),
             shell_fs: file_system.clone(),
+            sharepoint_fs: None, // Added this line
             file_operation_notifier: Arc::new(
                 crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
             ),
@@ -501,6 +502,7 @@ mod tests {
             PathBuf::from("C:\\"),
             file_system.clone(),
             file_system.clone(),
+            None, // Added this line for sharepoint_fs
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );
@@ -639,6 +641,7 @@ mod tests {
             PathBuf::from("C:\\"),
             state.services.file_system.clone(),
             state.services.file_system.clone(),
+            None,
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );

@@ -3,9 +3,11 @@ pub mod error;
 
 pub mod file_system;
 pub use file_system::*;
-
 pub mod archive_provider;
+pub mod sharepoint_models;
 pub mod virtual_path;
+
+pub use archive_provider::{ArchiveEntry, ArchiveFileSystemFactory, ArchiveProvider};
 
 #[cfg(test)]
 mod tests {

@@ -289,13 +289,17 @@ mod tests {
         let local_fs = Arc::new(crate::tests::mocks::MockFileSystem::new(vec![]));
         let notifier = Arc::new(crate::tests::mocks::CapturingFileOperationNotifier::new());
         let dialog_service = Arc::new(crate::tests::mocks::MockDialogService::new());
-        let factory = Box::new(crate::tests::mocks::MockFactory {});
+        let archive_factory = Box::new(crate::tests::mocks::MockFactory {});
+        let config_store = Arc::new(
+            crate::infrastructure::config_repository::ConfigRepository::new("test_config.toml"),
+        );
 
         let pane = Pane::new(
             PathBuf::from("C:\\"),
             local_fs.clone(),
             local_fs.clone(),
-            factory.clone_box(),
+            None, // sharepoint_fs
+            archive_factory.clone_box(),
             Vec::new(),
         );
         let pane_manager = PaneManager::new(pane);
@@ -315,11 +319,12 @@ mod tests {
             services: WindowServices {
                 file_service: None,
                 history_manager,
-                config_repository: None,
+                config_repository: Some(config_store),
                 file_system: local_fs.clone(),
-                shell_fs: local_fs,
+                shell_fs: local_fs.clone(), // Injected shell_fs -> Used local_fs instead for test
+                sharepoint_fs: None,        // sharepoint_fs
                 file_operation_notifier: notifier,
-                archive_factory: factory,
+                archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,
                 view_factory: Arc::new(
