@@ -494,6 +494,7 @@ mod tests {
             },
             services: WindowServices {
                 file_service: None,
+                auth_service: None,
                 history_manager,
                 config_repository: None,
                 file_system: fs.clone(),
@@ -545,6 +546,7 @@ mod tests {
             },
             services: WindowServices {
                 file_service: None,
+                auth_service: None,
                 history_manager,
                 config_repository: None,
                 file_system: fs.clone(),

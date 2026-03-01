@@ -39,6 +39,7 @@ impl TestSetup {
             factory,
             providers,
             notifier,
+            None, // auth_service
         );
 
         Self { state }

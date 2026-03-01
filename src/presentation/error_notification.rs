@@ -26,6 +26,10 @@ impl ErrorPresenter {
             AppError::ConfigError(m) => crate::fl!("error-config-error", message = m.clone()),
             AppError::Unknown(m) => crate::fl!("error-unknown", message = m.clone()),
             AppError::SharePointError(m) => crate::fl!("error-sharepoint", message = m.clone()),
+            AppError::AuthenticationError(m) => {
+                crate::fl!("error-auth", message = m.clone())
+            }
+            AppError::AuthenticationCancelled => crate::fl!("error-auth-cancelled"),
             AppError::OperationCancelled => crate::fl!("error-operation-cancelled"),
         };
 
@@ -177,6 +181,11 @@ mod tests {
                 AppError::SharePointError("sharepoint".to_string()),
                 "sharepoint",
             ),
+            (
+                AppError::AuthenticationError("auth failed".to_string()),
+                "auth failed",
+            ),
+            (AppError::AuthenticationCancelled, ""),
             (
                 AppError::OperationCancelled,
                 "", // No dynamic content for cancelled

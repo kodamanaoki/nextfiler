@@ -21,6 +21,8 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Imaging",
     "Win32_System_SystemServices",
     "Win32_UI_HiDpi",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
 ] }
 windows-core = "0.62.2"
 resvg = "0.47.0"
@@ -30,6 +32,7 @@ crossbeam-channel = "0.5.15"
 zip = "8.1.0"
 walkdir = "2.5.0"
 serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0"
 toml = "1.0.3"
 log = "0.4.29"
 chrono = "0.4.43"
@@ -41,6 +44,13 @@ anyhow = "1.0.102"
 simplelog = "0.12.2"
 time = { version = "0.3.47", features = ["macros", "local-offset", "formatting"] }
 thiserror = "2.0.18"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+url = "2.5"
+urlencoding = "2.1"
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.9"
+dirs = "6.0"
 
 [dev-dependencies]
 tempfile = "3.25.0"

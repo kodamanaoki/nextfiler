@@ -42,6 +42,7 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
         factory,
         providers,
         notifier.clone(),
+        None, // auth_service
     );
     state.services.dialog_service = dialog_service.clone();
 

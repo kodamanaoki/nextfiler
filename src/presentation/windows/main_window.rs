@@ -39,6 +39,7 @@ impl MainWindow {
         config_store: Arc<dyn ConfigStore>,
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
+        auth_service: Arc<crate::application::auth_service::AuthService>,
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
     ) -> Result<Self, windows::core::Error> {
         unsafe {
@@ -81,7 +82,8 @@ impl MainWindow {
                 config_store.clone(),
                 factory,
                 providers,
-                notifier.clone(), // Pass notifier to WindowState::new (which calls FileService::new)
+                notifier.clone(),
+                Some(auth_service),
             ));
             state.services.config_repository = Some(config_store);
 

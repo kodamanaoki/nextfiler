@@ -11,6 +11,7 @@ pub struct AppConfig {
     pub language: Option<String>,
     pub theme: Option<ThemeConfig>,
     pub history: Option<HistoryConfig>,
+    pub sharepoint: Option<SharePointConfig>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -26,6 +27,12 @@ pub struct ThemeConfig {
     pub mode: String, // "system", "light", "dark"
     pub font_family: Option<String>,
     pub font_size: Option<i32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct SharePointConfig {
+    pub client_id: Option<String>,
+    pub tenant_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

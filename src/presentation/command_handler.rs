@@ -4,6 +4,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 pub mod control;
 pub mod file_ops;
 pub mod navigation;
+pub mod network;
 pub mod view;
 
 #[cfg(test)]
@@ -35,6 +36,10 @@ impl CommandHandler {
         }
 
         if let Some(res) = file_ops::FileOpsHandler::handle(window, state, id) {
+            return res;
+        }
+
+        if let Some(res) = network::NetworkHandler::handle(window, state, id) {
             return res;
         }
 

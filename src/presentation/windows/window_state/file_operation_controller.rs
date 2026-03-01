@@ -482,6 +482,7 @@ mod tests {
 
         let services = WindowServices {
             file_service: None,
+            auth_service: None,
             history_manager: history_manager.clone(),
             config_repository: None,
             file_system: file_system.clone(),

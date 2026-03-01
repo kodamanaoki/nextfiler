@@ -45,6 +45,7 @@ impl WindowState {
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
         notifier: Arc<dyn crate::application::file_service::FileOperationNotifier>,
+        auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
     ) -> Self {
         // ... (existing pane initialization logic)
         let start_path = config
@@ -162,6 +163,7 @@ impl WindowState {
 
         let services = WindowServices {
             file_service: None,
+            auth_service,
             history_manager,
             config_repository: Some(config_store),
             file_system: fs,

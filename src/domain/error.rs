@@ -15,6 +15,11 @@ pub enum AppError {
     #[error("File already exists: {0}")]
     AlreadyExists(String),
 
+    #[error("Authentication error: {0}")]
+    AuthenticationError(String),
+    #[error("Authentication cancelled")]
+    AuthenticationCancelled,
+
     #[error("Invalid path: {0}")]
     InvalidPath(String),
 
@@ -45,6 +50,8 @@ impl AppError {
             AppError::PermissionDenied(_) => "error-permission-denied",
             AppError::PathNotFound(_) => "error-path-not-found",
             AppError::AlreadyExists(_) => "error-already-exists",
+            AppError::AuthenticationError(_) => "error-auth",
+            AppError::AuthenticationCancelled => "error-auth-cancelled",
             AppError::InvalidPath(_) => "error-invalid-path",
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::OperationCancelled => "error-operation-cancelled",

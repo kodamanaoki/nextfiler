@@ -1,4 +1,5 @@
 pub mod archive_filesystem;
+pub mod auth;
 pub mod config_repository;
 pub mod filetime_utils;
 pub mod i18n;

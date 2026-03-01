@@ -4,6 +4,7 @@ use super::search_state::SearchState;
 use super::theme_state::ThemeState;
 use super::tree_view_state::TreeViewState;
 use super::ui_components::UIComponents;
+use crate::application::auth_service::AuthService;
 use crate::application::file_service::{FileOperationNotifier, FileService};
 use crate::application::history_manager::HistoryManager;
 use crate::domain::FileSystem;
@@ -19,6 +20,7 @@ pub enum FocusedPane {
 
 pub struct WindowServices {
     pub file_service: Option<FileService>,
+    pub auth_service: Option<Arc<AuthService>>,
     pub history_manager: Arc<HistoryManager>,
     pub config_repository: Option<Arc<dyn ConfigStore>>,
     pub file_system: Arc<dyn FileSystem>,

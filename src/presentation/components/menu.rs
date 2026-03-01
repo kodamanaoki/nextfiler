@@ -15,6 +15,8 @@ pub const IDM_VIEW_TREE: usize = 132;
 pub const IDM_SETTINGS_THEME_SYSTEM: usize = 141;
 pub const IDM_SETTINGS_THEME_LIGHT: usize = 142;
 pub const IDM_SETTINGS_THEME_DARK: usize = 143;
+pub const IDM_NET_SP_LOGIN: usize = 151;
+pub const IDM_NET_SP_LOGOUT: usize = 152;
 pub const IDM_HELP_ABOUT: usize = 191;
 
 // Context Menu Specific IDs
@@ -37,7 +39,14 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
         dir_menu = dir_menu.add_item(IDM_DIR_NEW, &crate::fl!("menu-dir-new"));
         builder = builder.add_submenu(dir_menu, &crate::fl!("menu-dir"));
 
-        // 3. Edit (編集)
+        // 3. Network (ネットワーク)
+        let mut net_menu = MenuBuilder::new_popup()?;
+        net_menu = net_menu
+            .add_item(IDM_NET_SP_LOGIN, &crate::fl!("menu-sharepoint-login"))
+            .add_item(IDM_NET_SP_LOGOUT, &crate::fl!("menu-sharepoint-logout"));
+        builder = builder.add_submenu(net_menu, &crate::fl!("menu-network"));
+
+        // 4. Edit (編集)
         let mut edit_menu = MenuBuilder::new_popup()?;
         edit_menu = edit_menu
             .add_item(IDM_EDIT_COPY, &crate::fl!("menu-edit-copy"))

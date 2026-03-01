@@ -1,8 +1,11 @@
+use nextfiler::application::auth_service::AuthService;
 use nextfiler::application::history_manager::HistoryManager;
 use nextfiler::domain::archive_provider::ArchiveProvider;
 use nextfiler::domain::config::ConfigStore;
 use nextfiler::infrastructure;
 use nextfiler::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl;
+use nextfiler::infrastructure::auth::dpapi_token_storage::DpapiTokenStorage;
+use nextfiler::infrastructure::auth::oauth_token_provider::OAuthTokenProvider;
 use nextfiler::infrastructure::config_repository::ConfigRepository;
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
 use nextfiler::infrastructure::zip_provider::ZipArchiveProvider;
@@ -22,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     infrastructure::i18n::init(config.language.clone());
 
     let fs = Arc::new(LocalFileSystem);
-    let shell_fs = Arc::new(crate::infrastructure::shell_filesystem::ShellFileSystem::new());
+    let shell_fs = Arc::new(nextfiler::infrastructure::shell_filesystem::ShellFileSystem::new());
     let history_manager = Arc::new(HistoryManager::new());
 
     let factory = Box::new(ArchiveFileSystemFactoryImpl);
@@ -30,6 +33,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let providers: Vec<Arc<dyn ArchiveProvider>> = vec![zip_provider];
 
     let config_store = Arc::new(config_repo);
+
+    // Initialize Authentication
+    let auth_config =
+        nextfiler::domain::auth::AuthConfig::from_sharepoint_config(&config.sharepoint);
+    let auth_service = Arc::new(AuthService::new(
+        Arc::new(OAuthTokenProvider::new()),
+        Arc::new(DpapiTokenStorage::new()),
+        auth_config,
+    ));
+
+    // Try to restore session
+    if let Ok(true) = auth_service.try_restore_session() {
+        log::info!("Authentication session restored");
+    }
 
     let window = MainWindow::new(
         infrastructure::i18n::APP_NAME,
@@ -39,7 +56,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config_store,
         factory,
         providers,
-        None, // sharepoint_fs is initially None until auth is implemented
+        auth_service,
+        None, // sharepoint_fs is initially None
     )?;
     window.run()?;
 
