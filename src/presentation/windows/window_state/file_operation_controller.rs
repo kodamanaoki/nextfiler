@@ -276,6 +276,12 @@ impl FileOperationController {
         };
 
         if let Some(target_dir) = target_dir {
+            // 全ての選択ファイルの親ディレクトリが宛先ディレクトリと一致する場合、早期終了
+            if paths.iter().all(|p| p.parent() == Some(&target_dir)) {
+                LayoutController::restore_focus(state);
+                return;
+            }
+
             Self::with_file_service(state, |fs| {
                 if is_move {
                     fs.request_move_items(paths, target_dir, Some(window));
@@ -621,5 +627,51 @@ mod tests {
         // Verify task started
         assert_eq!(state.ui.processing_tasks_count, 1);
         assert!(dialog_service.rename_results.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_handle_transfer_same_path_early_exit() {
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // Set up 2 panes with same path
+        let pane2 = crate::presentation::components::pane::Pane::new(
+            PathBuf::from("C:\\"),
+            state.services.file_system.clone(),
+            state.services.file_system.clone(),
+            Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
+            vec![],
+        );
+        state.ui.pane_manager.panes.push(pane2);
+
+        // Set up selection in active pane (0)
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        *mock_lv.item_count.lock().unwrap() = 1;
+        mock_lv.checked_indices.lock().unwrap().push(0);
+        pane.active_tab_mut().list_view = Some(mock_lv);
+        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
+            "test.txt".to_string(),
+            PathBuf::from("C:\\test.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        state.ui.pane_manager.active_pane_index = 0;
+
+        // Mock FileService
+        state.services.file_service = Some(crate::application::file_service::FileService::new(
+            state.services.file_operation_notifier.clone(),
+            state.services.file_system.clone(),
+        ));
+
+        // Attempt Move (transfer) to pane 1 (which also has "C:\")
+        FileOperationController::handle_transfer_paths(&mut state, window, true);
+
+        // Verify NO tasks started (early exit)
+        assert_eq!(state.ui.processing_tasks_count, 0);
     }
 }
