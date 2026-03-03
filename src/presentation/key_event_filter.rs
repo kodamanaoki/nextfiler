@@ -299,6 +299,7 @@ mod tests {
             local_fs.clone(),
             local_fs.clone(),
             None, // sharepoint_fs
+            None, // auth_service
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -368,6 +369,7 @@ mod tests {
         let main_hwnd = HWND(null_mut::<std::ffi::c_void>().wrapping_add(1));
         let focus_hwnd = main_hwnd;
 
+        #[allow(clippy::arc_with_non_send_sync)]
         let provider_ptr = Arc::new(MockKeyboardStateProvider::new());
         provider_ptr.set_focus(focus_hwnd);
 

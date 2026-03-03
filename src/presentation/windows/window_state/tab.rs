@@ -1,3 +1,4 @@
+use crate::application::auth_service::AuthService;
 use crate::application::navigator::Navigator;
 use crate::domain::FileItem;
 use crate::domain::FileSystem;
@@ -19,10 +20,19 @@ impl Tab {
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
+        auth_service: Option<Arc<AuthService>>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
-        let navigator = Navigator::new(fs, shell_fs, sharepoint_fs, factory, providers, start_path);
+        let navigator = Navigator::new(
+            fs,
+            shell_fs,
+            sharepoint_fs,
+            auth_service,
+            factory,
+            providers,
+            start_path,
+        );
         Self {
             navigator,
             list_view: None,

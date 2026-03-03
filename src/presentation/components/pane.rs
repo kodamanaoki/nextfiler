@@ -1,3 +1,4 @@
+use crate::application::auth_service::AuthService;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::virtual_path::VirtualPath;
@@ -23,6 +24,7 @@ impl Pane {
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
+        auth_service: Option<Arc<AuthService>>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -31,6 +33,7 @@ impl Pane {
             fs.clone(),
             shell_fs.clone(),
             sharepoint_fs.clone(),
+            auth_service,
             factory.clone_box(),
             providers.clone(),
         );
@@ -116,6 +119,7 @@ impl Pane {
             self.fs.clone(),
             self.shell_fs.clone(),
             self.sharepoint_fs.clone(),
+            None, // FIXME: Pane should probably store auth_service if needed for new tabs
             self.archive_factory.clone_box(),
             self.archive_providers.clone(),
         );
@@ -187,6 +191,7 @@ mod tests {
             fs,
             shell_fs,
             sharepoint_fs,
+            None,
             factory,
             providers,
         )

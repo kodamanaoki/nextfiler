@@ -1,3 +1,4 @@
+use crate::application::auth_service::AuthService;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
@@ -9,6 +10,7 @@ pub struct Navigator {
     local_fs: Arc<dyn FileSystem>,
     shell_fs: Arc<dyn FileSystem>,
     sharepoint_fs: Option<Arc<dyn FileSystem>>,
+    auth_service: Option<Arc<AuthService>>,
     current_fs: Arc<dyn FileSystem>,
     current_path: VirtualPath,
     history: Vec<VirtualPath>,
@@ -22,6 +24,7 @@ impl Navigator {
         local_fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
+        auth_service: Option<Arc<AuthService>>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
         start_path: PathBuf,
@@ -31,6 +34,7 @@ impl Navigator {
             local_fs: local_fs.clone(),
             shell_fs,
             sharepoint_fs,
+            auth_service,
             current_fs: local_fs,
             current_path: initial_path.clone(),
             history: vec![initial_path],
@@ -226,8 +230,23 @@ impl Navigator {
                 self.current_fs = self.shell_fs.clone();
             }
             VirtualPath::SharePoint { .. } => {
+                #[allow(clippy::collapsible_if)]
+                if self.sharepoint_fs.is_none() {
+                    if let Some(auth) = self.auth_service.as_ref().filter(|a| a.is_authenticated())
+                    {
+                        // 動的に構築
+                        let sp_fs =
+                            crate::infrastructure::sharepoint_filesystem::SharePointFileSystem::new(
+                                auth.clone(),
+                            );
+                        self.sharepoint_fs = Some(Arc::new(sp_fs));
+                    }
+                }
+
                 let sp_fs = self.sharepoint_fs.as_ref().ok_or_else(|| {
-                    AppError::SharePointError("SharePoint is not configured".to_string())
+                    AppError::SharePointError(
+                        "SharePoint is not configured or not logged in".to_string(),
+                    )
                 })?;
                 self.current_fs = sp_fs.clone();
             }
@@ -250,14 +269,15 @@ mod tests {
             fs.clone(),
             fs.clone(),
             None,
+            None,
             Box::new(MockFactory),
             vec![],
-            PathBuf::from("C:\\test"),
+            PathBuf::from("C:\\"),
         );
 
         assert_eq!(
             nav.get_current_path(),
-            &VirtualPath::Physical(PathBuf::from("C:\\test"))
+            &VirtualPath::Physical(PathBuf::from("C:\\"))
         );
     }
 
@@ -267,6 +287,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             None,
             Box::new(MockFactory),
             vec![],
@@ -290,6 +311,7 @@ mod tests {
             fs.clone(),
             fs.clone(),
             None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test"),
@@ -309,6 +331,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             None,
             Box::new(MockFactory),
             vec![],
@@ -330,6 +353,7 @@ mod tests {
             fs.clone(),
             fs.clone(),
             None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\"),
@@ -345,6 +369,7 @@ mod tests {
         let nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             None,
             Box::new(MockFactory),
             vec![],
@@ -365,6 +390,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             None,
             Box::new(MockFactory),
             vec![],
@@ -442,6 +468,7 @@ mod tests {
             fs.clone(),
             fs.clone(),
             None,
+            None,
             Box::new(MockFactory),
             vec![provider],
             PathBuf::from("C:\\test"),
@@ -483,6 +510,7 @@ mod tests {
             fs.clone(),
             fs.clone(),
             None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\a"),
@@ -519,6 +547,7 @@ mod tests {
             fs.clone(),
             fs.clone(),
             None,
+            None,
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
             PathBuf::from("C:\\test"),
@@ -544,6 +573,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             None,
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>], // これは .zip しかサポートしない
@@ -571,6 +601,7 @@ mod tests {
             fs.clone(),
             fs.clone(),
             None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test"),
@@ -595,6 +626,7 @@ mod tests {
             fs.clone(),
             fs.clone(),
             None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test"),
@@ -618,6 +650,7 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
             None,
             Box::new(MockFactory),
             vec![],

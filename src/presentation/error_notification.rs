@@ -31,6 +31,7 @@ impl ErrorPresenter {
             }
             AppError::AuthenticationCancelled => crate::fl!("error-auth-cancelled"),
             AppError::OperationCancelled => crate::fl!("error-operation-cancelled"),
+            AppError::Unsupported => crate::fl!("error-unsupported"),
         };
 
         dialog_service.show_error_message(parent, title, &message);
@@ -62,7 +63,7 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Debug)]
-    struct SendSyncHWND(Option<HWND>);
+    struct SendSyncHWND(#[allow(dead_code)] Option<HWND>);
     unsafe impl Send for SendSyncHWND {}
     unsafe impl Sync for SendSyncHWND {}
 
@@ -163,10 +164,7 @@ mod tests {
 
         let test_cases: Vec<(AppError, &str)> = vec![
             (
-                AppError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "test io error",
-                )),
+                AppError::Io(std::io::Error::other("test io error")),
                 "test io error",
             ),
             (AppError::PermissionDenied("denied".to_string()), "denied"),

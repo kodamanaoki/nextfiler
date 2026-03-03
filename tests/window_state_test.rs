@@ -164,6 +164,7 @@ fn test_close_last_tab_dual_pane_left() {
         fs.clone(),
         fs.clone(),
         None, // sharepoint_fs
+        None, // auth_service
         factory.clone_box(),
         providers.clone(),
     );
@@ -203,6 +204,7 @@ fn test_close_last_tab_dual_pane_right() {
         fs.clone(),
         fs.clone(),
         None, // sharepoint_fs
+        None, // auth_service
         factory.clone_box(),
         providers.clone(),
     );

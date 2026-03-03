@@ -503,7 +503,8 @@ mod tests {
             PathBuf::from("C:\\"),
             file_system.clone(),
             file_system.clone(),
-            None, // Added this line for sharepoint_fs
+            None,
+            None,
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );
@@ -642,6 +643,7 @@ mod tests {
             PathBuf::from("C:\\"),
             state.services.file_system.clone(),
             state.services.file_system.clone(),
+            None,
             None,
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],

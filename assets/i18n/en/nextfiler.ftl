@@ -84,6 +84,7 @@ error-sharepoint = SharePoint error occurred: {$message}
 error-unknown = Unknown error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
 error-title-default = Error
+error-unsupported = Unsupported operation.
 
 # Dialogs
 confirmation-title = Confirmation
