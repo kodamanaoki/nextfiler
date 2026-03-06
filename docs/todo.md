@@ -1,6 +1,7 @@
 # Nextfiler TODO List
 
 ## 🧪 テスト拡充 (Testing)
+- [ ] **[SP-007] SharePoint 認証フロー E2E 疎通確認**: 実機での初回ログイン・セッション復元・ブラウズ・ログアウトの手動テスト
 
 ## 🔧 リファクタリング (Refactoring)
 
@@ -29,8 +30,11 @@
 - [ ] **圧縮ファイル**: 圧縮ファイルの中身をフォルダーとしてブラウズ
 - [ ] **クラウドストレージ**: Google Drive, OneDrive, iCloud, SharePoint等への対応
   - [x] SharePoint / OneDrive: バックエンドのファイルシステム統合とGraph APIアクセス(読取専用)
-  - [ ] SharePoint / OneDrive: アプリUI上からのログインダイアログ・認証フロー呼び出し
-  - [ ] SharePoint / OneDrive: ドライブバーまたはツリービューからサイト・ドライブ一覧へのアクセス実装
+  - [x] **[SP-002]** SharePoint / OneDrive: 認証ダイアログUI統合（ログイン成功→UIスレッド通知→SharePointFS有効化）
+  - [ ] **[SP-003]** SharePoint / OneDrive: スタブ操作の具象化（`exists`, `get_item`, `create_dir`, `list_drives` 等を Graph API で実装）
+  - [ ] **[SP-004]** SharePoint / OneDrive: ドライブバーまたはツリービューからサイト・ドライブ一覧へのアクセス実装
+  - [ ] **[SP-005]** SharePoint / OneDrive: トークン自動リフレッシュのバックグラウンド実行
+  - [ ] **[SP-006]** SharePoint / OneDrive: ログイン状態のステータスバー表示
 - [ ] **ネットワークプロトコル**: FTP, SMB, HTTP等への対応
 - [ ] **検索フォルダー**: 検索結果を仮想フォルダーとして扱う機能
 - [ ] **ファイルタグ付け**: OSの階層構造に依存しないファイル/フォルダへのタグ付けと抽出機能

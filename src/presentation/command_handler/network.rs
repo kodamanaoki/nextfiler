@@ -31,28 +31,85 @@ impl NetworkHandler {
             let h_font = state.ui.theme_state.h_font.unwrap_or_default();
 
             let h_font_raw = h_font.0 as isize;
+            let rt_handle = tokio::runtime::Handle::current();
 
             std::thread::spawn(move || {
+                let _rt_guard = rt_handle.enter();
                 use crate::presentation::dialogs::auth_dialog::AuthWaitDialog;
                 use windows::Win32::Graphics::Gdi::HFONT;
 
-                // 非同期でログインを開始
+                // 認証スレッドの JoinHandle を保持
+                let auth_thread_handle = std::sync::Arc::new(std::sync::Mutex::new(None));
+                let auth_thread_handle_clone = auth_thread_handle.clone();
                 let auth_clone = auth.clone();
-                let thread_auth = std::thread::spawn(move || -> Result<AuthToken, AppError> {
-                    auth_clone.start_login(Some(hwnd_raw))
-                });
+                let rt_handle_inner = rt_handle.clone();
 
                 // ダイアログを表示
-                if AuthWaitDialog::show(HWND(hwnd_raw as _), HFONT(h_font_raw as _)) {
-                    // ダイアログが正常に閉じられた（または自動で閉じられた）場合
-                    match thread_auth.join().unwrap() {
-                        Ok(token) => {
-                            log::info!("SharePoint login success: {:?}", token.user_email);
-                            // TODO: UI スレッドに通知して SharePointFileSystem を有効化
-                        }
-                        Err(e) => {
-                            log::error!("SharePoint login failed: {}", e);
-                            // エラー通知
+                let success = AuthWaitDialog::show(
+                    HWND(hwnd_raw as _),
+                    HFONT(h_font_raw as _),
+                    move |dialog_hwnd| {
+                        let d_hwnd = dialog_hwnd.0 as isize;
+                        let t = std::thread::spawn(move || -> Result<AuthToken, AppError> {
+                            let _rt_guard = rt_handle_inner.enter();
+                            // 非同期でログインを開始
+                            let res = auth_clone.start_login(Some(hwnd_raw));
+
+                            // 完了したらダイアログに通知して閉じる
+                            use crate::presentation::dialogs::auth_dialog::WM_APP_AUTHORIZATION_COMPLETE;
+                            use windows::Win32::Foundation::{LPARAM, WPARAM};
+                            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(d_hwnd as _)),
+                                    WM_APP_AUTHORIZATION_COMPLETE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                            res
+                        });
+                        *auth_thread_handle_clone.lock().unwrap() = Some(t);
+                    },
+                );
+
+                if success {
+                    let mut locked = auth_thread_handle.lock().unwrap();
+                    if let Some(t) = locked.take() {
+                        // ダイアログが正常に閉じられた（または自動で閉じられた）場合
+                        match t.join().unwrap() {
+                            Ok(token) => {
+                                log::info!("SharePoint login success: {:?}", token.user_email);
+                                use crate::presentation::constants::msg::WM_APP_OFFSET_SP_LOGIN_SUCCESS;
+                                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                                use windows::Win32::UI::WindowsAndMessaging::{
+                                    PostMessageW, WM_APP,
+                                };
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(hwnd_raw as _)),
+                                        WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                log::error!("SharePoint login failed: {}", e);
+                                use crate::presentation::constants::msg::WM_APP_OFFSET_SP_LOGIN_ERROR;
+                                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                                use windows::Win32::UI::WindowsAndMessaging::{
+                                    PostMessageW, WM_APP,
+                                };
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(hwnd_raw as _)),
+                                        WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
                         }
                     }
                 } else {

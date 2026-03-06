@@ -18,9 +18,40 @@ pub unsafe fn handle(
     lparam: LPARAM,
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
-    // The following use statement is redundant as these are already imported at the top level.
-    // However, following the instruction to include it.
+    use crate::presentation::constants::msg::{
+        WM_APP_OFFSET_SP_LOGIN_ERROR, WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+    };
     use crate::presentation::windows::main_window::{WM_APP_CLOSE_TAB, WM_APP_SYNC_TREE};
+    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+    let wm_app_sp_login_success = WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS;
+    let wm_app_sp_login_error = WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR;
+
+    if msg == wm_app_sp_login_success {
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            if let Some(auth) = &state.services.auth_service {
+                use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
+                use std::sync::Arc;
+                state.services.sharepoint_fs =
+                    Some(Arc::new(SharePointFileSystem::new(auth.clone())));
+                // Update UI to reflect the new file system (e.g. drive bar, tree)
+                PaneController::update_ui_state(state);
+            }
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_sp_login_error {
+        use crate::presentation::dialogs::dialog_helper::DialogHelper;
+        // The error message could be passed via lparam, but for now we just show a generic error
+        DialogHelper::show_error_message(
+            hwnd,
+            "SharePoint Login Error",
+            "Failed to login to SharePoint. Please try again.",
+        );
+        return Some(LRESULT(0));
+    }
 
     match msg {
         WM_APP_KEY_EVENT => {

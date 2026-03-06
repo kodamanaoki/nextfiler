@@ -12,6 +12,7 @@ use windows::core::{PCWSTR, w};
 
 const AUTH_TIMEOUT_TIMER: usize = 10;
 const AUTH_TIMEOUT_MS: u32 = 120_000; // 120秒
+pub const WM_APP_AUTHORIZATION_COMPLETE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 99;
 
 struct AuthDialogState {
     window: HWND,
@@ -122,6 +123,11 @@ impl DialogHandler for AuthDialogState {
                 DialogHelper::restore_parent_and_close(window);
                 Some(LRESULT(0))
             }
+            WM_APP_AUTHORIZATION_COMPLETE => {
+                self.cancelled = false;
+                DialogHelper::restore_parent_and_close(window);
+                Some(LRESULT(0))
+            }
             WM_CTLCOLORSTATIC => {
                 let hdc = HDC(wparam.0 as _);
                 unsafe {
@@ -139,7 +145,10 @@ pub struct AuthWaitDialog;
 impl AuthWaitDialog {
     /// 認証待機ダイアログを表示（モーダル）
     /// 戻り値: true=正常クローズ, false=キャンセル/タイムアウト
-    pub fn show(parent: HWND, h_font: HFONT) -> bool {
+    pub fn show<F>(parent: HWND, h_font: HFONT, on_created: F) -> bool
+    where
+        F: FnOnce(HWND),
+    {
         let state = Rc::new(RefCell::new(AuthDialogState {
             window: HWND::default(),
             _parent: parent,
@@ -164,6 +173,7 @@ impl AuthWaitDialog {
 
         match handle {
             Ok(hwnd) => {
+                on_created(hwnd);
                 DialogHelper::run_modal_loop(parent, hwnd);
                 let cancelled = state.borrow().cancelled;
                 !cancelled
