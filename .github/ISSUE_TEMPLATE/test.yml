@@ -1,0 +1,61 @@
+name: テストチケット
+description: テストの実施や追加に関するチケット
+labels: ["type:test"]
+body:
+  - type: markdown
+    attributes:
+      value: "## テストチケット"
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 概要
+      description: テストの目的と対象を記述してください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: tasks
+    attributes:
+      label: テスト内容
+      description: 具体的なテスト項目をリスト化してください。
+      value: |
+        - [ ] テスト項目1
+        - [ ] テスト項目2
+    validations:
+      required: true
+
+  - type: textarea
+    id: preconditions
+    attributes:
+      label: 前提条件
+      description: テスト実施の前提となるチケットや環境条件
+    validations:
+      required: false
+
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: 完了条件
+      value: |
+        - [ ] 条件1
+    validations:
+      required: true
+
+  - type: dropdown
+    id: priority
+    attributes:
+      label: 優先度
+      options:
+        - "🔴 高"
+        - "🟡 中"
+        - "🟢 低"
+    validations:
+      required: true
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: 備考
+    validations:
+      required: false

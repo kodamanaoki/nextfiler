@@ -1,0 +1,84 @@
+name: 機能チケット
+description: 新機能や機能改善のチケット
+labels: ["type:feature"]
+body:
+  - type: markdown
+    attributes:
+      value: "## 機能チケット"
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: 概要
+      description: 作業の背景と目的を簡潔に記述してください。
+    validations:
+      required: true
+
+  - type: textarea
+    id: tasks
+    attributes:
+      label: 作業内容
+      description: 具体的な作業ステップをリスト化してください。
+      value: |
+        - [ ] ステップ1
+        - [ ] ステップ2
+    validations:
+      required: true
+
+  - type: textarea
+    id: target-files
+    attributes:
+      label: 対象ファイル
+      description: 変更対象のファイルパスを記述してください。
+      value: |
+        - `src/path/to/file.rs`
+    validations:
+      required: false
+
+  - type: textarea
+    id: acceptance-criteria
+    attributes:
+      label: 完了条件
+      description: 受入基準をチェックリスト形式で記述してください。
+      value: |
+        - [ ] 条件1
+        - [ ] CI パス
+    validations:
+      required: true
+
+  - type: dropdown
+    id: priority
+    attributes:
+      label: 優先度
+      options:
+        - "🔴 高"
+        - "🟡 中"
+        - "🟢 低"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: estimate
+    attributes:
+      label: 見積もり
+      options:
+        - "小（1時間以内）"
+        - "中（1-2時間）"
+        - "大（3時間以上）"
+    validations:
+      required: true
+
+  - type: textarea
+    id: related
+    attributes:
+      label: 関連
+      description: 関連チケットやドキュメントへのリンク
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: 備考
+    validations:
+      required: false
