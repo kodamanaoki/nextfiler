@@ -127,6 +127,8 @@ pub trait DriveBarOperation {
 /// StatusBar操作の抽象インターフェース
 pub trait StatusBarOperation {
     fn get_handle(&self) -> HWND;
+    fn set_parts(&self, widths: &[i32]);
+    fn set_part_text(&self, part: usize, text: &str);
     fn set_text(&self, text: &str);
     fn resize(&self, width: i32, height: i32, y: i32);
     fn apply_font(&self, font: HFONT);

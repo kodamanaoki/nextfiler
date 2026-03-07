@@ -1,8 +1,7 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Controls::STATUSCLASSNAMEW;
+use windows::Win32::UI::Controls::{SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SWP_NOZORDER, SendMessageW, SetWindowPos, WM_SETTEXT, WS_CHILD,
-    WS_VISIBLE,
+    CreateWindowExW, HMENU, SWP_NOZORDER, SendMessageW, SetWindowPos, WS_CHILD, WS_VISIBLE,
 };
 
 pub struct StatusBar {
@@ -38,16 +37,31 @@ impl StatusBar {
         }
     }
 
-    pub fn set_text(&self, text: &str) {
+    pub fn set_parts(&self, widths: &[i32]) {
+        unsafe {
+            SendMessageW(
+                self.handle,
+                SB_SETPARTS,
+                Some(WPARAM(widths.len())),
+                Some(LPARAM(widths.as_ptr() as isize)),
+            );
+        }
+    }
+
+    pub fn set_part_text(&self, part: usize, text: &str) {
         let text_wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
             SendMessageW(
                 self.handle,
-                WM_SETTEXT,
-                Some(WPARAM(0)),
+                SB_SETTEXTW,
+                Some(WPARAM(part)),
                 Some(LPARAM(text_wide.as_ptr() as isize)),
             );
         }
+    }
+
+    pub fn set_text(&self, text: &str) {
+        self.set_part_text(0, text);
     }
 
     pub fn get_handle(&self) -> HWND {
@@ -58,6 +72,14 @@ impl StatusBar {
 impl super::specs::StatusBarOperation for StatusBar {
     fn get_handle(&self) -> HWND {
         self.handle
+    }
+
+    fn set_parts(&self, widths: &[i32]) {
+        self.set_parts(widths);
+    }
+
+    fn set_part_text(&self, part: usize, text: &str) {
+        self.set_part_text(part, text);
     }
 
     fn set_text(&self, text: &str) {

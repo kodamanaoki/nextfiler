@@ -129,6 +129,7 @@ impl MainWindowInitializer {
             state.ui.ui_components.toolbar = Some(tb);
         }
         if let Ok(sb) = status_bar {
+            sb.set_parts(&[-1]);
             state.ui.ui_components.status_bar = Some(sb);
         }
 

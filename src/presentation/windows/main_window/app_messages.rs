@@ -44,10 +44,13 @@ pub unsafe fn handle(
         let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
         log::error!("Background token refresh failed: {}", *err_box);
 
-        // TODO: SP-006 実装時、ここにステータスバーへの「再認証が必要です」表示処理を追加する
+        // ステータスバーへの「再認証が必要です」表示処理を追加
         if !state_ptr.is_null() {
-            let _state = unsafe { &mut *state_ptr };
-            // 例: state.ui.ui_components.status_bar...
+            let state = unsafe { &mut *state_ptr };
+            if let Some(sb) = &state.ui.ui_components.status_bar {
+                let msg = crate::fl!("status-reauth-required");
+                sb.set_part_text(1, &msg);
+            }
         }
 
         return Some(LRESULT(0));
@@ -56,13 +59,23 @@ pub unsafe fn handle(
     if msg == wm_app_sp_login_success {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
-            if let Some(auth) = &state.services.auth_service {
+            let auth_opt = state.services.auth_service.clone();
+            if let Some(auth) = auth_opt {
                 use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
                 use std::sync::Arc;
                 state.services.sharepoint_fs =
                     Some(Arc::new(SharePointFileSystem::new(auth.clone())));
                 // Update UI to reflect the new file system (e.g. drive bar, tree)
                 PaneController::update_ui_state(state);
+
+                // ステータスバーを更新
+                if let Some(sb) = &state.ui.ui_components.status_bar
+                    && let Some(user_display) = auth.get_user_display()
+                {
+                    // cloneされたauthを利用するためborrowのコンフリクトがない
+                    let msg = crate::fl!("status-sp-connected", user = user_display);
+                    sb.set_part_text(1, &msg);
+                }
 
                 // Start background token refresh timer
                 let interval =

@@ -356,6 +356,10 @@ impl StatusBarOperation for MockStatusBar {
     fn get_handle(&self) -> HWND {
         HWND(null_mut())
     }
+    fn set_parts(&self, _widths: &[i32]) {}
+    fn set_part_text(&self, _part: usize, text: &str) {
+        *self.text.lock().unwrap() = text.to_string();
+    }
     fn set_text(&self, text: &str) {
         *self.text.lock().unwrap() = text.to_string();
     }

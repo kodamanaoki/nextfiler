@@ -81,6 +81,13 @@ impl MainWindowLayout {
         let theme = &state.ui.theme_state.theme;
         let sb_height = theme.scale(layout::STATUS_BAR_HEIGHT);
         if let Some(sb) = &state.ui.ui_components.status_bar {
+            // 右端200pxをSharePoint接続状態表示用に確保 (全体の幅が狭い場合は適宜制限)
+            let mut pt_right = width - 250;
+            if pt_right < 100 {
+                pt_right = 100;
+            }
+            sb.set_parts(&[pt_right, -1]);
+
             *hdwp = unsafe {
                 DeferWindowPos(
                     *hdwp,

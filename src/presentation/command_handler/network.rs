@@ -133,6 +133,10 @@ impl NetworkHandler {
             };
             log::info!("Token refresh timer stopped on logout");
 
+            if let Some(sb) = &state.ui.ui_components.status_bar {
+                sb.set_part_text(1, "");
+            }
+
             state.services.sharepoint_fs = None;
         }
     }
