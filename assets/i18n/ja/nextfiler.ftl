@@ -27,6 +27,7 @@ status-processing = 処理中... ({$count})
 status-preparing = 準備中...
 status-items = {$count} 項目
 status-sp-connected = SharePoint: {$user}
+status-sp-connected-anonymous = SharePoint: 接続済み
 status-reauth-required = 再認証が必要です
 file-type-dir = ファイルフォルダー
 file-type-file = {$ext} ファイル

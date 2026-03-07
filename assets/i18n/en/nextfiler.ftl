@@ -27,6 +27,7 @@ status-processing = Processing... ({$count})
 status-preparing = Preparing...
 status-items = {$count} items
 status-sp-connected = SharePoint: {$user}
+status-sp-connected-anonymous = SharePoint: Connected
 status-reauth-required = Re-authentication required
 file-type-dir = File folder
 file-type-file = {$ext} File
