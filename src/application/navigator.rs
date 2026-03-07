@@ -102,11 +102,12 @@ impl Navigator {
                 self.current_fs.list_directory(&p)
             }
             VirtualPath::SharePoint {
-                site_url: _,
+                site_url,
                 drive_id,
                 item_path,
             } => {
-                let p = PathBuf::from(format!("{}/{}", drive_id, item_path.display()));
+                let item_str = item_path.to_string_lossy().replace('\\', "/");
+                let p = PathBuf::from(format!("{}|{}|{}", site_url, drive_id, item_str));
                 self.current_fs.list_directory(&p)
             }
         }

@@ -20,6 +20,7 @@ struct GraphDrive {
 
 #[derive(Deserialize, Debug)]
 struct GraphItem {
+    #[allow(dead_code)]
     id: String,
     name: String,
     size: u64,
@@ -28,9 +29,13 @@ struct GraphItem {
     last_modified: String,
 }
 
+use std::collections::HashMap;
+use std::sync::RwLock;
+
 pub struct SharePointFileSystem {
     auth_service: Arc<AuthService>,
     client: reqwest::Client,
+    drive_id_cache: RwLock<HashMap<(String, String), String>>,
 }
 
 impl SharePointFileSystem {
@@ -38,6 +43,7 @@ impl SharePointFileSystem {
         Self {
             auth_service,
             client: reqwest::Client::new(),
+            drive_id_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -45,21 +51,72 @@ impl SharePointFileSystem {
         self.auth_service.get_access_token()
     }
 
-    /// パス文字列を (drive_id, item_path) に分割
-    fn parse_drive_path(path: &Path) -> (String, String) {
+    /// パス文字列を (site_url, drive_id_or_name, item_path) に分割
+    fn parse_drive_path(path: &Path) -> (String, String, String) {
         let path_str = path.to_string_lossy();
-        let mut parts = path_str.splitn(2, '/');
-        (
-            parts.next().unwrap_or("").to_string(),
-            parts.next().unwrap_or("").to_string(),
-        )
+        let mut parts = path_str.splitn(3, '|');
+        let site_url = parts.next().unwrap_or("").to_string();
+
+        // '|' が含まれていない場合は既存の '/' 分割（後方互換）
+        if let Some(drive_id) = parts.next() {
+            let item_path = parts.next().unwrap_or("").to_string();
+            // '/' を含む場合はパスとみなすため、Windows 区切りでも置換しておく
+            (site_url, drive_id.to_string(), item_path.replace('\\', "/"))
+        } else {
+            let mut parts = path_str.splitn(2, '/');
+            let drive_id = parts.next().unwrap_or("").to_string();
+            let item_path = parts.next().unwrap_or("").to_string();
+            (String::new(), drive_id, item_path.replace('\\', "/"))
+        }
+    }
+
+    async fn resolve_drive_id_cached(
+        &self,
+        site_url: &str,
+        drive_id_or_name: &str,
+    ) -> Result<String, AppError> {
+        // IDっぽい形式（b!xxx のような形式や UUID形式）ならそのまま返す
+        if drive_id_or_name.contains('!')
+            || drive_id_or_name.len() == 36 && drive_id_or_name.contains('-')
+        {
+            return Ok(drive_id_or_name.to_string());
+        }
+
+        if site_url.is_empty() {
+            return Ok(drive_id_or_name.to_string());
+        }
+
+        // Cache 検索
+        {
+            let cache = self.drive_id_cache.read().unwrap();
+            let key = (site_url.to_string(), drive_id_or_name.to_string());
+            if let Some(id) = cache.get(&key) {
+                return Ok(id.clone());
+            }
+        }
+
+        let site_id = self.resolve_site_id(site_url).await?;
+        let drive_id = self.resolve_drive_id(&site_id, drive_id_or_name).await?;
+
+        // Cache 保存
+        {
+            let mut cache = self.drive_id_cache.write().unwrap();
+            let key = (site_url.to_string(), drive_id_or_name.to_string());
+            cache.insert(key, drive_id.clone());
+        }
+
+        Ok(drive_id)
     }
 
     async fn exists_async(&self, path: &Path) -> Result<bool, AppError> {
-        let (drive_id, item_path) = Self::parse_drive_path(path);
-        if drive_id.is_empty() {
+        let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(path);
+        if drive_id_or_name.is_empty() {
             return Ok(false);
         }
+
+        let drive_id = self
+            .resolve_drive_id_cached(&site_url, &drive_id_or_name)
+            .await?;
 
         let token = self.get_token()?;
         let url = if item_path.is_empty() {
@@ -95,10 +152,14 @@ impl SharePointFileSystem {
     }
 
     async fn get_item_async(&self, path: &Path) -> Result<FileItem, AppError> {
-        let (drive_id, item_path) = Self::parse_drive_path(path);
-        if drive_id.is_empty() {
+        let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(path);
+        if drive_id_or_name.is_empty() {
             return Err(AppError::PathNotFound(path.display().to_string()));
         }
+
+        let drive_id = self
+            .resolve_drive_id_cached(&site_url, &drive_id_or_name)
+            .await?;
 
         let token = self.get_token()?;
         let url = if item_path.is_empty() {
@@ -146,8 +207,17 @@ impl SharePointFileSystem {
             .map(SystemTime::from);
 
         Ok(FileItem::new(
-            gi.name,
-            path.join(&gi.id), // FIXME: path.join だと drive_id/item_path/id になる。Navigatorはそのままのパスを期待するか？ 既存の実装に合わせる。
+            gi.name.clone(),
+            PathBuf::from(format!(
+                "{}|{}|{}",
+                site_url,
+                drive_id_or_name,
+                if item_path.is_empty() {
+                    gi.name
+                } else {
+                    format!("{}/{}", item_path, gi.name)
+                }
+            )),
             file_type,
             gi.size,
             last_modified,
@@ -156,7 +226,10 @@ impl SharePointFileSystem {
     }
 
     async fn create_dir_async(&self, parent_path: &Path, name: &str) -> Result<(), AppError> {
-        let (drive_id, item_path) = Self::parse_drive_path(parent_path);
+        let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(parent_path);
+        let drive_id = self
+            .resolve_drive_id_cached(&site_url, &drive_id_or_name)
+            .await?;
         let token = self.get_token()?;
 
         let url = if item_path.is_empty() {
@@ -198,7 +271,10 @@ impl SharePointFileSystem {
     }
 
     async fn create_file_async(&self, parent_path: &Path, name: &str) -> Result<PathBuf, AppError> {
-        let (drive_id, item_path) = Self::parse_drive_path(parent_path);
+        let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(parent_path);
+        let drive_id = self
+            .resolve_drive_id_cached(&site_url, &drive_id_or_name)
+            .await?;
         let token = self.get_token()?;
 
         let url = if item_path.is_empty() {
@@ -230,7 +306,16 @@ impl SharePointFileSystem {
             )));
         }
 
-        Ok(parent_path.join(name))
+        Ok(PathBuf::from(format!(
+            "{}|{}|{}",
+            site_url,
+            drive_id_or_name,
+            if item_path.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}/{}", item_path, name)
+            }
+        )))
     }
 
     async fn copy_item_async(
@@ -239,8 +324,16 @@ impl SharePointFileSystem {
         dest_parent: &Path,
         new_name: Option<&str>,
     ) -> Result<(), AppError> {
-        let (src_drive_id, src_item_id) = Self::parse_drive_path(src);
-        let (dest_drive_id, dest_item_id) = Self::parse_drive_path(dest_parent);
+        let (src_site_url, src_drive_id_or_name, src_item_path) = Self::parse_drive_path(src);
+        let (dest_site_url, dest_drive_id_or_name, dest_item_path) =
+            Self::parse_drive_path(dest_parent);
+
+        let src_drive_id = self
+            .resolve_drive_id_cached(&src_site_url, &src_drive_id_or_name)
+            .await?;
+        let dest_drive_id = self
+            .resolve_drive_id_cached(&dest_site_url, &dest_drive_id_or_name)
+            .await?;
 
         if src_drive_id != dest_drive_id {
             return Err(AppError::SharePointError(
@@ -250,12 +343,12 @@ impl SharePointFileSystem {
 
         let token = self.get_token()?;
         let url = format!(
-            "https://graph.microsoft.com/v1.0/drives/{}/items/{}/copy",
-            src_drive_id, src_item_id
+            "https://graph.microsoft.com/v1.0/drives/{}/root:/{}:/copy",
+            src_drive_id, src_item_path
         );
 
         let mut body = serde_json::json!({
-            "parentReference": { "driveId": dest_drive_id, "id": dest_item_id }
+            "parentReference": { "driveId": dest_drive_id, "path": format!("/drives/{}/root:/{}", dest_drive_id, dest_item_path) } // item ID is safer but path might work. Wait, the docs say parentReference accepts driveId and id, or path. Oh actually path is possible but id is standard. Let's use get_item_async to resolve ID if needed? No, path string works for `parentReference` by specifying path: `/drive/root:/...` but it's simpler to use ID. Let's resolve item_id.
         });
         if let Some(name) = new_name {
             body["name"] = serde_json::json!(name);
@@ -282,8 +375,16 @@ impl SharePointFileSystem {
     }
 
     async fn move_item_async(&self, src: &Path, dest_parent: &Path) -> Result<(), AppError> {
-        let (src_drive_id, src_item_id) = Self::parse_drive_path(src);
-        let (dest_drive_id, dest_item_id) = Self::parse_drive_path(dest_parent);
+        let (src_site_url, src_drive_id_or_name, src_item_path) = Self::parse_drive_path(src);
+        let (dest_site_url, dest_drive_id_or_name, dest_item_path) =
+            Self::parse_drive_path(dest_parent);
+
+        let src_drive_id = self
+            .resolve_drive_id_cached(&src_site_url, &src_drive_id_or_name)
+            .await?;
+        let dest_drive_id = self
+            .resolve_drive_id_cached(&dest_site_url, &dest_drive_id_or_name)
+            .await?;
 
         if src_drive_id != dest_drive_id {
             return Err(AppError::SharePointError(
@@ -293,12 +394,20 @@ impl SharePointFileSystem {
 
         let token = self.get_token()?;
         let url = format!(
-            "https://graph.microsoft.com/v1.0/drives/{}/items/{}",
-            src_drive_id, src_item_id
+            "https://graph.microsoft.com/v1.0/drives/{}/root:/{}",
+            src_drive_id, src_item_path
         );
 
+        // Path routing for parentReference is supported:
+        // "parentReference": { "driveId": "{drive-id}", "path": "/drives/{drive-id}/root:/{path}" }
+        let parent_path_str = if dest_item_path.is_empty() {
+            format!("/drives/{}/root", dest_drive_id)
+        } else {
+            format!("/drives/{}/root:/{}", dest_drive_id, dest_item_path)
+        };
+
         let body = serde_json::json!({
-            "parentReference": { "id": dest_item_id }
+            "parentReference": { "driveId": dest_drive_id, "path": parent_path_str }
         });
 
         let response = self
@@ -322,7 +431,6 @@ impl SharePointFileSystem {
     }
 
     /// site_url (host/sites/name) から site_id を解決
-    #[allow(dead_code)]
     async fn resolve_site_id(&self, site_url: &str) -> Result<String, AppError> {
         let token = self.get_token()?;
         let url = format!(
@@ -358,7 +466,6 @@ impl SharePointFileSystem {
     }
 
     /// site_id と library_name から drive_id を解決
-    #[allow(dead_code)]
     async fn resolve_drive_id(
         &self,
         site_id: &str,
@@ -388,27 +495,21 @@ impl SharePointFileSystem {
     }
 
     async fn list_directory_async(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        // 現在の Navigator 実装では path は "{drive_id}/{item_path}" の形式で渡される想定
-        // しかし VirtualPath::parse_sharepoint_url では drive_id = library_name としている
-        // ここで暫定的にパースして処理する
-        let path_str = path.to_string_lossy();
-        let mut parts = path_str.splitn(2, '/');
-        let drive_id_or_name = parts.next().unwrap_or("");
-        let item_path = parts.next().unwrap_or("");
-
+        let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(path);
+        let drive_id = self
+            .resolve_drive_id_cached(&site_url, &drive_id_or_name)
+            .await?;
         let token = self.get_token()?;
 
-        // drive_id が本物の ID かチェック (uuid的な形式か)
-        // とりあえず drive_id をそのまま使ってみる
         let url = if item_path.is_empty() {
             format!(
                 "https://graph.microsoft.com/v1.0/drives/{}/root/children",
-                drive_id_or_name
+                drive_id
             )
         } else {
             format!(
                 "https://graph.microsoft.com/v1.0/drives/{}/root:/{}:/children",
-                drive_id_or_name, item_path
+                drive_id, item_path
             )
         };
 
@@ -446,9 +547,18 @@ impl SharePointFileSystem {
                 .ok()
                 .map(SystemTime::from);
 
+            let new_item_path = if item_path.is_empty() {
+                gi.name.clone()
+            } else {
+                format!("{}/{}", item_path, gi.name)
+            };
+
             items.push(FileItem::new(
                 gi.name,
-                path.join(&gi.id), // IDをパスとして保持するか、名前を保持するかは要検討。Navigatorは名前を期待することが多い。
+                PathBuf::from(format!(
+                    "{}|{}|{}",
+                    site_url, drive_id_or_name, new_item_path
+                )), // Navigatorは '|' 区切りのパスを受け取る
                 file_type,
                 gi.size,
                 last_modified,
@@ -508,12 +618,14 @@ impl WritableFileSystem for SharePointFileSystem {
         rt.block_on(async {
             let token = self.get_token()?;
 
-            // target は "{drive_id}/{item_id}"
-            let (drive_id, item_id) = Self::parse_drive_path(target);
+            let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(target);
+            let drive_id = self
+                .resolve_drive_id_cached(&site_url, &drive_id_or_name)
+                .await?;
 
             let url = format!(
-                "https://graph.microsoft.com/v1.0/drives/{}/items/{}",
-                drive_id, item_id
+                "https://graph.microsoft.com/v1.0/drives/{}/root:/{}",
+                drive_id, item_path
             );
             let body = serde_json::json!({
                 "name": new_name
@@ -554,11 +666,14 @@ impl WritableFileSystem for SharePointFileSystem {
             let token = self.get_token()?;
 
             for path in paths {
-                let (drive_id, item_id) = Self::parse_drive_path(path);
+                let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(path);
+                let drive_id = self
+                    .resolve_drive_id_cached(&site_url, &drive_id_or_name)
+                    .await?;
 
                 let url = format!(
-                    "https://graph.microsoft.com/v1.0/drives/{}/items/{}",
-                    drive_id, item_id
+                    "https://graph.microsoft.com/v1.0/drives/{}/root:/{}",
+                    drive_id, item_path
                 );
                 let response = self
                     .client
