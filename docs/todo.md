@@ -31,7 +31,7 @@
 - [ ] **クラウドストレージ**: Google Drive, OneDrive, iCloud, SharePoint等への対応
   - [x] SharePoint / OneDrive: バックエンドのファイルシステム統合とGraph APIアクセス(読取専用)
   - [x] **[SP-002]** SharePoint / OneDrive: 認証ダイアログUI統合（ログイン成功→UIスレッド通知→SharePointFS有効化）
-  - [ ] **[SP-003]** SharePoint / OneDrive: スタブ操作の具象化（`exists`, `get_item`, `create_dir`, `list_drives` 等を Graph API で実装）
+  - [x] **[SP-003]** SharePoint / OneDrive: スタブ操作の具象化（`exists`, `get_item`, `create_dir`, `list_drives` 等を Graph API で実装）
   - [ ] **[SP-004]** SharePoint / OneDrive: ドライブバーまたはツリービューからサイト・ドライブ一覧へのアクセス実装
   - [ ] **[SP-005]** SharePoint / OneDrive: トークン自動リフレッシュのバックグラウンド実行
   - [ ] **[SP-006]** SharePoint / OneDrive: ログイン状態のステータスバー表示
