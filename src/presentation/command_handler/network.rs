@@ -124,6 +124,15 @@ impl NetworkHandler {
             if let Err(e) = auth.logout() {
                 log::error!("SharePoint logout failed: {}", e);
             }
+
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(_window),
+                    crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
+                )
+            };
+            log::info!("Token refresh timer stopped on logout");
+
             state.services.sharepoint_fs = None;
         }
     }

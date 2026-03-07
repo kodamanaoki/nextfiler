@@ -48,6 +48,26 @@ pub unsafe fn handle(
                     log::error!("Initialization failed: {:?}", e);
                     return Some(LRESULT(-1));
                 }
+
+                // セッション復元などで既に認証済みの場合、トークンリフレッシュタイマーを起動
+                if state
+                    .services
+                    .auth_service
+                    .as_ref()
+                    .is_some_and(|a| a.is_authenticated())
+                {
+                    let interval = crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL
+                        .as_millis() as u32;
+                    let _ = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                            Some(hwnd),
+                            crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
+                            interval,
+                            None,
+                        )
+                    };
+                    log::info!("Token refresh timer started at window creation");
+                }
             }
             Some(LRESULT(0))
         }
@@ -56,6 +76,12 @@ pub unsafe fn handle(
             Some(LRESULT(0))
         }
         WM_DESTROY => {
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(hwnd),
+                    crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
+                )
+            };
             unsafe { handle_wm_destroy(hwnd, state_ptr) };
             Some(LRESULT(0))
         }

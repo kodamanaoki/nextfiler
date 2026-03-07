@@ -20,12 +20,38 @@ pub unsafe fn handle(
 ) -> Option<LRESULT> {
     use crate::presentation::constants::msg::{
         WM_APP_OFFSET_SP_LOGIN_ERROR, WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+        WM_APP_OFFSET_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_TOKEN_REFRESHED,
     };
     use crate::presentation::windows::main_window::{WM_APP_CLOSE_TAB, WM_APP_SYNC_TREE};
     use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
     let wm_app_sp_login_success = WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS;
     let wm_app_sp_login_error = WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR;
+    let wm_app_token_refreshed = crate::presentation::windows::main_window::WM_APP_KEY_EVENT
+        - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
+        + WM_APP_OFFSET_TOKEN_REFRESHED;
+    let wm_app_token_refresh_failed = crate::presentation::windows::main_window::WM_APP_KEY_EVENT
+        - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
+        + WM_APP_OFFSET_TOKEN_REFRESH_FAILED;
+
+    if msg == wm_app_token_refreshed {
+        log::info!("Token refreshed successfully in background");
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_token_refresh_failed {
+        // LPARAMに入っているエラーメッセージを取り出す
+        let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
+        log::error!("Background token refresh failed: {}", *err_box);
+
+        // TODO: SP-006 実装時、ここにステータスバーへの「再認証が必要です」表示処理を追加する
+        if !state_ptr.is_null() {
+            let _state = unsafe { &mut *state_ptr };
+            // 例: state.ui.ui_components.status_bar...
+        }
+
+        return Some(LRESULT(0));
+    }
 
     if msg == wm_app_sp_login_success {
         if !state_ptr.is_null() {
@@ -37,6 +63,19 @@ pub unsafe fn handle(
                     Some(Arc::new(SharePointFileSystem::new(auth.clone())));
                 // Update UI to reflect the new file system (e.g. drive bar, tree)
                 PaneController::update_ui_state(state);
+
+                // Start background token refresh timer
+                let interval =
+                    crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                        Some(hwnd),
+                        crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
+                        interval,
+                        None,
+                    )
+                };
+                log::info!("Token refresh timer started after login");
             }
         }
         return Some(LRESULT(0));

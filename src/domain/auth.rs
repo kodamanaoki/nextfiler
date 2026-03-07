@@ -64,11 +64,11 @@ impl AuthToken {
         }
     }
 
-    /// 有効期限の5分前なら true（リフレッシュ推奨）
+    /// 有効期限の10分前なら true（リフレッシュ推奨）
     pub fn needs_refresh(&self) -> bool {
         match self.expires_at {
             Some(exp) => {
-                let margin = Duration::from_secs(300);
+                let margin = Duration::from_secs(600); // 10分マージン（SPトークン有効期限60分向け）
                 SystemTime::now() + margin >= exp
             }
             None => true,

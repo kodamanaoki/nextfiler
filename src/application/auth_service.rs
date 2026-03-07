@@ -71,6 +71,49 @@ impl AuthService {
         Err(AppError::AuthenticationError("未認証です".to_string()))
     }
 
+    /// バックグラウンドでのトークンリフレッシュを試みる
+    /// リフレッシュが実行され成功した場合は Ok(true), 不要だった場合は Ok(false) を返す。
+    pub fn try_background_refresh(&self) -> Result<bool, AppError> {
+        // 現在のトークンの状態確認フェーズ (ロック最小化)
+        let rt = {
+            let guard = self.current_token.lock().unwrap();
+            match &*guard {
+                Some(token) => {
+                    if !token.needs_refresh() {
+                        return Ok(false); // リフレッシュ不要
+                    }
+                    token.refresh_token.clone()
+                }
+                None => return Err(AppError::AuthenticationError("未認証です".to_string())),
+            }
+        };
+
+        // リフレッシュ実行フェーズ (ロック非保持)
+        if let Some(refresh_token) = rt {
+            match self.provider.refresh(&self.config, &refresh_token) {
+                Ok(new_token) => {
+                    let _ = self.storage.save(&new_token);
+                    // 新しいトークンの書き込み
+                    let mut guard = self.current_token.lock().unwrap();
+                    *guard = Some(new_token);
+                    Ok(true)
+                }
+                Err(e) => {
+                    let mut guard = self.current_token.lock().unwrap();
+                    *guard = None; // 失敗時はセッション破棄
+                    Err(AppError::AuthenticationError(format!(
+                        "バックグラウンドリフレッシュ失敗: {}",
+                        e
+                    )))
+                }
+            }
+        } else {
+            Err(AppError::AuthenticationError(
+                "リフレッシュトークンがありません".to_string(),
+            ))
+        }
+    }
+
     /// 起動時のセッション復元
     pub fn try_restore_session(&self) -> Result<bool, AppError> {
         if let Some(token) = self.storage.load()? {

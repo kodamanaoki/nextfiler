@@ -54,6 +54,8 @@ pub mod msg {
     pub const WM_APP_OFFSET_FILE_OP_CANCEL: u32 = 6;
     pub const WM_APP_OFFSET_SP_LOGIN_SUCCESS: u32 = 7;
     pub const WM_APP_OFFSET_SP_LOGIN_ERROR: u32 = 8;
+    pub const WM_APP_OFFSET_TOKEN_REFRESHED: u32 = 9;
+    pub const WM_APP_OFFSET_TOKEN_REFRESH_FAILED: u32 = 10;
 }
 
 pub mod file_op {
@@ -76,10 +78,14 @@ pub mod time {
 
     pub const SEARCH_INPUT_TIMEOUT: Duration = Duration::from_secs(1);
     pub const SEARCH_RESET_TIMEOUT: Duration = Duration::from_secs(3);
+
+    // トークンリフレッシュ間隔: 5分 (SharePoint有効期限60分に対して)
+    pub const TOKEN_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 }
 
 pub mod timer {
     pub const SEARCH_TIMER_ID: usize = 1;
+    pub const TOKEN_REFRESH_TIMER_ID: usize = 2;
 }
 
 pub mod shell {
