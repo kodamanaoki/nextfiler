@@ -25,8 +25,6 @@ impl CommandHandler {
         let id = (wparam.0 as u32) & 0xFFFF;
         let code = ((wparam.0 >> 16) as u32) & 0xFFFF;
 
-        log::debug!("CommandHandler::handle: id={}, code={}", id, code);
-
         if let Some(res) = navigation::NavigationHandler::handle(window, state, id) {
             return res;
         }
