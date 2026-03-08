@@ -33,10 +33,11 @@
   - [x] **[SP-002]** SharePoint / OneDrive: 認証ダイアログUI統合（ログイン成功→UIスレッド通知→SharePointFS有効化）
   - [x] **[SP-003]** SharePoint / OneDrive: スタブ操作の具象化（`exists`, `get_item`, `create_dir`, `list_drives` 等を Graph API で実装）
   - [ ] **[SP-004]** SharePoint / OneDrive: ドライブバーまたはツリービューからサイト・ドライブ一覧へのアクセス実装
-  - [ ] **[SP-005]** SharePoint / OneDrive: トークン自動リフレッシュのバックグラウンド実行
-  - [ ] **[SP-006]** SharePoint / OneDrive: ログイン状態のステータスバー表示
+  - [x] **[SP-005]** SharePoint / OneDrive: トークン自動リフレッシュのバックグラウンド実行
+  - [x] **[SP-006]** SharePoint / OneDrive: ログイン状態のステータスバー表示
   - [ ] **[SP-008]** SharePoint / OneDrive: Graph APIのモックテスト（自動テスト）導入
   - [ ] **[SP-009]** SharePoint / OneDrive: コピー操作の非同期進捗監視の実装
+  - [ ] **[SP-012]** SharePoint / OneDrive: 認証完了後のブラウザタブ自動クローズ
 - [ ] **ネットワークプロトコル**: FTP, SMB, HTTP等への対応
 - [ ] **検索フォルダー**: 検索結果を仮想フォルダーとして扱う機能
 - [ ] **ファイルタグ付け**: OSの階層構造に依存しないファイル/フォルダへのタグ付けと抽出機能
@@ -63,4 +64,7 @@
 - [ ] **マウスジェスチャー/サイドボタン対応**: 進む/戻るサイドボタンでのナビゲーション履歴移動、右ボタン+ホイールでのタブ切り替え等のジェスチャー機能
 
 ## 🐛 バグ修正 (Bug Fixes)
+- [ ] **[SP-011]** SharePoint 認証待ちダイアログへのUIフォント未適用
+- [ ] **[SP-013]** SharePoint ナビゲーション時のblock_onランタイムパニック
+- [ ] **[SP-014]** ログイン済み状態での重複ログイン制御
 

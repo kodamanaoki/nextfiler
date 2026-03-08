@@ -180,7 +180,11 @@ mod tests {
         sent_messages: Mutex<Vec<(HWND, u32, WPARAM, LPARAM)>>,
     }
 
-    // RefCell を Mutex に変更したため、Arc<MockKeyboardStateProvider> は Send/Sync になる。
+    // HWND を含むため自動では Send/Sync にならないが、テスト用のモックであり
+    // 実際にスレッド間共有を行うわけではないため unsafe impl で回避する。
+    unsafe impl Send for MockKeyboardStateProvider {}
+    unsafe impl Sync for MockKeyboardStateProvider {}
+
     use std::sync::Mutex;
 
     impl MockKeyboardStateProvider {

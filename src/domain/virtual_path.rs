@@ -366,7 +366,7 @@ impl VirtualPath {
                 .unwrap_or_default();
 
             // /sites/SiteName or /teams/TeamName
-            if path_segs.len() >= 2
+            let (site_url, library_name, item_path) = if path_segs.len() >= 2
                 && (path_segs[0] == "sites"
                     || path_segs[0] == "teams"
                     || path_segs[0] == "personal")
@@ -378,14 +378,29 @@ impl VirtualPath {
                 } else {
                     String::new()
                 };
-                // drive_id はログイン後にGraph APIで解決するため、
-                // ライブラリ名を仮IDとして格納
-                return Self::SharePoint {
-                    site_url,
-                    drive_id: library_name,
-                    item_path: PathBuf::from(item_path),
+                (site_url, library_name, item_path)
+            } else if !path_segs.is_empty() && !path_segs[0].is_empty() {
+                // ルートサイト直下（/sites/ 等を含まない）のライブラリ
+                let site_url = host;
+                let library_name = path_segs[0].clone();
+                let item_path = if path_segs.len() > 1 {
+                    path_segs[1..].join("/")
+                } else {
+                    String::new()
                 };
-            }
+                (site_url, library_name, item_path)
+            } else {
+                // その他の場合はパース失敗とする
+                return Self::Physical(PathBuf::from(url_str));
+            };
+
+            // drive_id はログイン後にGraph APIで解決するため、
+            // ライブラリ名を仮IDとして格納
+            return Self::SharePoint {
+                site_url,
+                drive_id: library_name,
+                item_path: PathBuf::from(item_path),
+            };
         }
         // パース失敗時はPhysicalとして扱う
         Self::Physical(PathBuf::from(url_str))

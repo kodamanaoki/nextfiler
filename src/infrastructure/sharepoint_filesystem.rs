@@ -6,6 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+fn block_on_async<F, R>(future: F) -> R
+where
+    F: std::future::Future<Output = R> + Send,
+    R: Send,
+{
+    let rt = tokio::runtime::Handle::current();
+    std::thread::scope(|s| s.spawn(move || rt.block_on(future)).join().unwrap())
+}
+
 #[derive(Deserialize, Debug)]
 struct GraphResponse<T> {
     value: Vec<T>,
@@ -16,6 +25,8 @@ struct GraphResponse<T> {
 struct GraphDrive {
     id: String,
     name: String,
+    #[serde(rename = "webUrl")]
+    web_url: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -435,7 +446,7 @@ impl SharePointFileSystem {
         let token = self.get_token()?;
         let url = format!(
             "https://graph.microsoft.com/v1.0/sites/{}",
-            site_url.replace('/', ":/")
+            site_url.replacen('/', ":/", 1)
         );
 
         let response = self
@@ -487,9 +498,33 @@ impl SharePointFileSystem {
             .await
             .map_err(|e| AppError::SharePointError(e.to_string()))?;
 
+        let decoded_library_name = urlencoding::decode(library_name)
+            .unwrap_or(std::borrow::Cow::Borrowed(library_name))
+            .into_owned();
+
+        let target_suffix = format!("/{}", decoded_library_name);
+
         json.value
             .iter()
-            .find(|d| d.name == library_name)
+            .find(|d| {
+                let decoded_name = urlencoding::decode(&d.name)
+                    .unwrap_or(std::borrow::Cow::Borrowed(&d.name))
+                    .into_owned();
+
+                if decoded_name == decoded_library_name {
+                    return true;
+                }
+
+                if let Some(web_url) = &d.web_url {
+                    let decoded_web_url = urlencoding::decode(web_url)
+                        .unwrap_or(std::borrow::Cow::Borrowed(web_url))
+                        .into_owned();
+                    if decoded_web_url.ends_with(&target_suffix) {
+                        return true;
+                    }
+                }
+                false
+            })
             .map(|d| d.id.clone())
             .ok_or_else(|| AppError::SharePointError(format!("Drive not found: {}", library_name)))
     }
@@ -572,13 +607,11 @@ impl SharePointFileSystem {
 
 impl FileSystem for SharePointFileSystem {
     fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(self.list_directory_async(path))
+        block_on_async(self.list_directory_async(path))
     }
 
     fn exists(&self, path: &Path) -> bool {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(self.exists_async(path)).unwrap_or(false)
+        block_on_async(self.exists_async(path)).unwrap_or(false)
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -587,8 +620,7 @@ impl FileSystem for SharePointFileSystem {
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(self.get_item_async(path))
+        block_on_async(self.get_item_async(path))
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
@@ -598,24 +630,21 @@ impl FileSystem for SharePointFileSystem {
 
 impl WritableFileSystem for SharePointFileSystem {
     fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<(), AppError> {
-        let rt = tokio::runtime::Handle::current();
         let name = parent_path
             .file_name()
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
         let parent_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
-        rt.block_on(self.create_dir_async(parent_dir, &name))
+        block_on_async(self.create_dir_async(parent_dir, &name))
     }
 
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(self.create_file_async(parent_path, base_name))
+        block_on_async(self.create_file_async(parent_path, base_name))
     }
 
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
+        block_on_async(async {
             let token = self.get_token()?;
 
             let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(target);
@@ -661,8 +690,7 @@ impl WritableFileSystem for SharePointFileSystem {
         >,
         _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
+        block_on_async(async {
             let token = self.get_token()?;
 
             for path in paths {
@@ -702,8 +730,7 @@ impl WritableFileSystem for SharePointFileSystem {
         >,
         _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
+        block_on_async(async {
             for src in srcs {
                 self.copy_item_async(src, dest, None).await?;
             }
@@ -721,8 +748,7 @@ impl WritableFileSystem for SharePointFileSystem {
         >,
         _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
+        block_on_async(async {
             for src in srcs {
                 self.move_item_async(src, dest).await?;
             }
@@ -736,9 +762,8 @@ impl WritableFileSystem for SharePointFileSystem {
         new_name: &str,
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
-        let rt = tokio::runtime::Handle::current();
         let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
-        rt.block_on(self.copy_item_async(src, dest_parent, Some(new_name)))
+        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name)))
     }
 
     fn update_timestamps(
