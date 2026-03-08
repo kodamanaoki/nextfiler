@@ -226,7 +226,6 @@ impl MainWindowLayout {
         if state.ui.layout_state.show_tree_view
             && (x - tree_width).abs() < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE)
         {
-            log::info!("[MainWindowLayout] Clicking Tree Splitter");
             state.ui.layout_state.is_dragging_tree_splitter = true;
             unsafe {
                 SetCapture(window);
@@ -241,7 +240,6 @@ impl MainWindowLayout {
             let split_x_abs = content_x + split_x_rel;
 
             if (x - split_x_abs).abs() < theme.scale(layout::SPLITTER_HIT_TEST_TOLERANCE) {
-                log::info!("[MainWindowLayout] Clicking Pane Splitter");
                 state.ui.layout_state.is_dragging_pane_splitter = true;
                 unsafe {
                     SetCapture(window);
@@ -249,7 +247,6 @@ impl MainWindowLayout {
                 return true;
             }
         }
-        log::debug!("[MainWindowLayout] Click not on splitters");
         false
     }
 
