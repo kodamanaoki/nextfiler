@@ -40,8 +40,19 @@ struct GraphItem {
     last_modified: String,
 }
 
+#[derive(Deserialize, Debug)]
+#[allow(dead_code)]
+struct GraphMonitorResponse {
+    #[serde(rename = "percentageComplete")]
+    percentage_complete: Option<f64>,
+    status: Option<String>,
+    error: Option<serde_json::Value>,
+}
+
 use std::collections::HashMap;
 use std::sync::RwLock;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 pub struct SharePointFileSystem {
     auth_service: Arc<AuthService>,
@@ -333,6 +344,10 @@ impl SharePointFileSystem {
         src: &Path,
         dest_parent: &Path,
         new_name: Option<&str>,
+        progress_callback: Option<
+            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+        >,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         let (src_site_url, src_drive_id_or_name, src_item_path) = Self::parse_drive_path(src);
         let (dest_site_url, dest_drive_id_or_name, dest_item_path) =
@@ -367,7 +382,7 @@ impl SharePointFileSystem {
         let response = self
             .client
             .post(&url)
-            .bearer_auth(token)
+            .bearer_auth(token.clone())
             .json(&body)
             .send()
             .await
@@ -379,6 +394,92 @@ impl SharePointFileSystem {
                 "Failed to copy item: {}",
                 err_body
             )));
+        }
+
+        // Monitor progress if 202 Accepted and Location header is present
+        #[allow(clippy::collapsible_if)]
+        if response.status() == reqwest::StatusCode::ACCEPTED {
+            if let Some(location_url) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|h| h.to_str().ok())
+            {
+                let mut current_token = token;
+                loop {
+                    // Check for cancellation
+                    if cancellation_token.is_some_and(|token| token.load(Ordering::Relaxed)) {
+                        return Err(AppError::OperationCancelled);
+                    }
+
+                    // Sleep before polling
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+                    // Check for cancellation again after sleep
+                    if cancellation_token.is_some_and(|token| token.load(Ordering::Relaxed)) {
+                        return Err(AppError::OperationCancelled);
+                    }
+
+                    // Refresh token if needed
+                    if let Ok(new_token) = self.get_token() {
+                        current_token = new_token;
+                    }
+
+                    let monitor_response = self
+                        .client
+                        .get(location_url)
+                        .bearer_auth(current_token.clone())
+                        .send()
+                        .await
+                        .map_err(|e| AppError::SharePointError(e.to_string()))?;
+
+                    if !monitor_response.status().is_success() {
+                        let err_body = monitor_response.text().await.unwrap_or_default();
+                        return Err(AppError::SharePointError(format!(
+                            "Monitor polling failed: {}",
+                            err_body
+                        )));
+                    }
+
+                    let monitor_data: GraphMonitorResponse = monitor_response
+                        .json()
+                        .await
+                        .map_err(|e| AppError::SharePointError(e.to_string()))?;
+
+                    let is_completed = if let Some(status) = monitor_data.status.as_deref() {
+                        if status == "failed" {
+                            return Err(AppError::SharePointError(format!(
+                                "Copy job failed: {:?}",
+                                monitor_data.error
+                            )));
+                        }
+                        status == "completed"
+                    } else {
+                        false
+                    };
+
+                    if let Some(callback) = progress_callback {
+                        let mut progress = crate::domain::file_system::ProgressInfo {
+                            total_items: 1,
+                            processed_items: if is_completed { 1 } else { 0 },
+                            total_bytes: 100,
+                            processed_bytes: 0,
+                            current_item_name: src
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_string(),
+                        };
+                        if let Some(percent) = monitor_data.percentage_complete {
+                            progress.processed_bytes = percent.round() as u64;
+                        }
+                        callback(progress);
+                    }
+
+                    if is_completed {
+                        break;
+                    }
+                }
+            }
         }
 
         Ok(())
@@ -716,14 +817,15 @@ impl WritableFileSystem for SharePointFileSystem {
         srcs: &[PathBuf],
         dest: &Path,
         _owner: Option<isize>,
-        _progress_callback: Option<
+        progress_callback: Option<
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
         >,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         block_on_async(async {
             for src in srcs {
-                self.copy_item_async(src, dest, None).await?;
+                self.copy_item_async(src, dest, None, progress_callback, cancellation_token)
+                    .await?;
             }
             Ok(())
         })
@@ -754,7 +856,7 @@ impl WritableFileSystem for SharePointFileSystem {
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
         let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
-        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name)))
+        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name), None, None))
     }
 
     fn update_timestamps(
@@ -1039,11 +1141,70 @@ mod tests {
             .await;
 
         let fs = create_test_fs(&server.url());
-        fs.copy_item_async(src, dest, Some("copied.txt"))
+        fs.copy_item_async(src, dest, Some("copied.txt"), None, None)
             .await
             .unwrap();
 
         _mock_copy.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_copy_item_async_polling() {
+        let mut server = Server::new_async().await;
+        let src = Path::new("testsite|testdrive|folder/file.txt");
+        let dest = Path::new("testsite|testdrive|folder2");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+
+        let monitor_url = format!("{}/monitor", server.url());
+
+        let _mock_copy = server
+            .mock("POST", "/drives/drive1/root:/folder/file.txt:/copy")
+            .with_status(202)
+            .with_header("Location", &monitor_url)
+            .create_async()
+            .await;
+
+        let _mock_monitor = server
+            .mock("GET", "/monitor")
+            .with_status(200)
+            .with_body(r#"{"status": "completed", "percentageComplete": 100.0}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let fs = create_test_fs(&server.url());
+
+        let progress_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let progress_called_clone = progress_called.clone();
+
+        let cb = move |info: crate::domain::file_system::ProgressInfo| {
+            if info.processed_bytes == 100 {
+                progress_called_clone.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+
+        fs.copy_item_async(src, dest, Some("copied.txt"), Some(&cb), None)
+            .await
+            .unwrap();
+
+        _mock_copy.assert_async().await;
+        _mock_monitor.assert_async().await;
+        assert!(progress_called.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[tokio::test]
