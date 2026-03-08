@@ -47,6 +47,7 @@ pub struct SharePointFileSystem {
     auth_service: Arc<AuthService>,
     client: reqwest::Client,
     drive_id_cache: RwLock<HashMap<(String, String), String>>,
+    base_url: String,
 }
 
 impl SharePointFileSystem {
@@ -55,7 +56,14 @@ impl SharePointFileSystem {
             auth_service,
             client: reqwest::Client::new(),
             drive_id_cache: RwLock::new(HashMap::new()),
+            base_url: "https://graph.microsoft.com/v1.0".to_string(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn with_base_url(mut self, url: &str) -> Self {
+        self.base_url = url.to_string();
+        self
     }
 
     fn get_token(&self) -> Result<String, AppError> {
@@ -131,12 +139,9 @@ impl SharePointFileSystem {
 
         let token = self.get_token()?;
         let url = if item_path.is_empty() {
-            format!("https://graph.microsoft.com/v1.0/drives/{}/root", drive_id)
+            format!("{}/drives/{}/root", self.base_url, drive_id)
         } else {
-            format!(
-                "https://graph.microsoft.com/v1.0/drives/{}/root:/{}",
-                drive_id, item_path
-            )
+            format!("{}/drives/{}/root:/{}", self.base_url, drive_id, item_path)
         };
 
         let response = self
@@ -174,12 +179,9 @@ impl SharePointFileSystem {
 
         let token = self.get_token()?;
         let url = if item_path.is_empty() {
-            format!("https://graph.microsoft.com/v1.0/drives/{}/root", drive_id)
+            format!("{}/drives/{}/root", self.base_url, drive_id)
         } else {
-            format!(
-                "https://graph.microsoft.com/v1.0/drives/{}/root:/{}",
-                drive_id, item_path
-            )
+            format!("{}/drives/{}/root:/{}", self.base_url, drive_id, item_path)
         };
 
         let response = self
@@ -244,14 +246,11 @@ impl SharePointFileSystem {
         let token = self.get_token()?;
 
         let url = if item_path.is_empty() {
-            format!(
-                "https://graph.microsoft.com/v1.0/drives/{}/root/children",
-                drive_id
-            )
+            format!("{}/drives/{}/root/children", self.base_url, drive_id)
         } else {
             format!(
-                "https://graph.microsoft.com/v1.0/drives/{}/root:/{}:/children",
-                drive_id, item_path
+                "{}/drives/{}/root:/{}:/children",
+                self.base_url, drive_id, item_path
             )
         };
 
@@ -290,13 +289,13 @@ impl SharePointFileSystem {
 
         let url = if item_path.is_empty() {
             format!(
-                "https://graph.microsoft.com/v1.0/drives/{}/root:/{}:/content",
-                drive_id, name
+                "{}/drives/{}/root:/{}:/content",
+                self.base_url, drive_id, name
             )
         } else {
             format!(
-                "https://graph.microsoft.com/v1.0/drives/{}/root:/{}/{}:/content",
-                drive_id, item_path, name
+                "{}/drives/{}/root:/{}/{}:/content",
+                self.base_url, drive_id, item_path, name
             )
         };
 
@@ -354,8 +353,8 @@ impl SharePointFileSystem {
 
         let token = self.get_token()?;
         let url = format!(
-            "https://graph.microsoft.com/v1.0/drives/{}/root:/{}:/copy",
-            src_drive_id, src_item_path
+            "{}/drives/{}/root:/{}:/copy",
+            self.base_url, src_drive_id, src_item_path
         );
 
         let mut body = serde_json::json!({
@@ -405,8 +404,8 @@ impl SharePointFileSystem {
 
         let token = self.get_token()?;
         let url = format!(
-            "https://graph.microsoft.com/v1.0/drives/{}/root:/{}",
-            src_drive_id, src_item_path
+            "{}/drives/{}/root:/{}",
+            self.base_url, src_drive_id, src_item_path
         );
 
         // Path routing for parentReference is supported:
@@ -445,7 +444,8 @@ impl SharePointFileSystem {
     async fn resolve_site_id(&self, site_url: &str) -> Result<String, AppError> {
         let token = self.get_token()?;
         let url = format!(
-            "https://graph.microsoft.com/v1.0/sites/{}",
+            "{}/sites/{}",
+            self.base_url,
             site_url.replacen('/', ":/", 1)
         );
 
@@ -483,7 +483,7 @@ impl SharePointFileSystem {
         library_name: &str,
     ) -> Result<String, AppError> {
         let token = self.get_token()?;
-        let url = format!("https://graph.microsoft.com/v1.0/sites/{}/drives", site_id);
+        let url = format!("{}/sites/{}/drives", self.base_url, site_id);
 
         let response = self
             .client
@@ -537,14 +537,11 @@ impl SharePointFileSystem {
         let token = self.get_token()?;
 
         let url = if item_path.is_empty() {
-            format!(
-                "https://graph.microsoft.com/v1.0/drives/{}/root/children",
-                drive_id
-            )
+            format!("{}/drives/{}/root/children", self.base_url, drive_id)
         } else {
             format!(
-                "https://graph.microsoft.com/v1.0/drives/{}/root:/{}:/children",
-                drive_id, item_path
+                "{}/drives/{}/root:/{}:/children",
+                self.base_url, drive_id, item_path
             )
         };
 
@@ -652,10 +649,7 @@ impl WritableFileSystem for SharePointFileSystem {
                 .resolve_drive_id_cached(&site_url, &drive_id_or_name)
                 .await?;
 
-            let url = format!(
-                "https://graph.microsoft.com/v1.0/drives/{}/root:/{}",
-                drive_id, item_path
-            );
+            let url = format!("{}/drives/{}/root:/{}", self.base_url, drive_id, item_path);
             let body = serde_json::json!({
                 "name": new_name
             });
@@ -699,10 +693,7 @@ impl WritableFileSystem for SharePointFileSystem {
                     .resolve_drive_id_cached(&site_url, &drive_id_or_name)
                     .await?;
 
-                let url = format!(
-                    "https://graph.microsoft.com/v1.0/drives/{}/root:/{}",
-                    drive_id, item_path
-                );
+                let url = format!("{}/drives/{}/root:/{}", self.base_url, drive_id, item_path);
                 let response = self
                     .client
                     .delete(&url)
@@ -779,5 +770,355 @@ impl WritableFileSystem for SharePointFileSystem {
 
     fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
         Err(AppError::Unsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
+    use mockito::Server;
+    use std::sync::Arc;
+
+    struct DummyProvider;
+    impl AuthTokenProvider for DummyProvider {
+        fn login(
+            &self,
+            _config: &AuthConfig,
+            _parent_window: Option<isize>,
+        ) -> Result<AuthToken, AppError> {
+            Ok(AuthToken {
+                access_token: "dummy_token".to_string(),
+                refresh_token: None,
+                expires_at: Some(
+                    std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
+                ),
+                user_email: None,
+                user_display_name: None,
+            })
+        }
+        fn refresh(
+            &self,
+            _config: &AuthConfig,
+            _refresh_token: &str,
+        ) -> Result<AuthToken, AppError> {
+            Err(AppError::AuthenticationError("Not supported".to_string()))
+        }
+    }
+
+    struct DummyStorage;
+    impl TokenStorage for DummyStorage {
+        fn save(&self, _token: &AuthToken) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn load(&self) -> Result<Option<AuthToken>, AppError> {
+            Ok(None)
+        }
+        fn clear(&self) -> Result<(), AppError> {
+            Ok(())
+        }
+    }
+
+    fn create_test_fs(url: &str) -> SharePointFileSystem {
+        let auth_service = Arc::new(AuthService::new(
+            Arc::new(DummyProvider),
+            Arc::new(DummyStorage),
+            AuthConfig {
+                client_id: "dummy".to_string(),
+                tenant_id: "dummy".to_string(),
+                scopes: vec![],
+            },
+        ));
+        auth_service.start_login(None).unwrap();
+        SharePointFileSystem::new(auth_service).with_base_url(url)
+    }
+
+    #[tokio::test]
+    async fn test_exists_async_found() {
+        let mut server = Server::new_async().await;
+        let path = Path::new("testsite|testdrive|folder/file.txt");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create_async()
+            .await;
+
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create_async()
+            .await;
+
+        let _mock_item = server.mock("GET", "/drives/drive1/root:/folder/file.txt")
+            .with_status(200)
+            .with_body(r#"{"id": "item1", "name": "file.txt", "size": 1024, "lastModifiedDateTime": "2026-03-08T12:00:00Z"}"#)
+            .create_async().await;
+
+        let fs = create_test_fs(&server.url());
+        let exists = fs.exists_async(path).await.unwrap();
+
+        assert!(exists);
+        _mock_site.assert_async().await;
+        _mock_drives.assert_async().await;
+        _mock_item.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_exists_async_not_found() {
+        let mut server = Server::new_async().await;
+        let path = Path::new("testsite|testdrive|folder/file.txt");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create_async()
+            .await;
+
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create_async()
+            .await;
+
+        let _mock_item = server
+            .mock("GET", "/drives/drive1/root:/folder/file.txt")
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let fs = create_test_fs(&server.url());
+        let exists = fs.exists_async(path).await.unwrap();
+
+        assert!(!exists);
+        _mock_site.assert_async().await;
+        _mock_drives.assert_async().await;
+        _mock_item.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_get_item_async() {
+        let mut server = Server::new_async().await;
+        let path = Path::new("testsite|testdrive|folder/file.txt");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create_async()
+            .await;
+
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create_async()
+            .await;
+
+        let _mock_item = server.mock("GET", "/drives/drive1/root:/folder/file.txt")
+            .with_status(200)
+            .with_body(r#"{"id": "item1", "name": "file.txt", "size": 1024, "lastModifiedDateTime": "2026-03-08T12:00:00Z"}"#)
+            .create_async().await;
+
+        let fs = create_test_fs(&server.url());
+        let item = fs.get_item_async(path).await.unwrap();
+
+        assert_eq!(item.name, "file.txt");
+        assert_eq!(item.size, 1024);
+        assert!(!item.is_dir());
+    }
+
+    #[tokio::test]
+    async fn test_create_dir_async() {
+        let mut server = Server::new_async().await;
+        let path = Path::new("testsite|testdrive|folder");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create_async()
+            .await;
+
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create_async()
+            .await;
+
+        let _mock_create = server
+            .mock("POST", "/drives/drive1/root:/folder:/children")
+            .match_body(mockito::Matcher::Json(serde_json::json!({
+                "name": "newdir",
+                "folder": {},
+                "@microsoft.graph.conflictBehavior": "fail"
+            })))
+            .with_status(201)
+            .create_async()
+            .await;
+
+        let fs = create_test_fs(&server.url());
+        fs.create_dir_async(path, "newdir").await.unwrap();
+
+        _mock_create.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_create_file_async() {
+        let mut server = Server::new_async().await;
+        let path = Path::new("testsite|testdrive|folder");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create_async()
+            .await;
+
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create_async()
+            .await;
+
+        let _mock_create = server
+            .mock("PUT", "/drives/drive1/root:/folder/newfile.txt:/content")
+            .with_status(201)
+            .create_async()
+            .await;
+
+        let fs = create_test_fs(&server.url());
+        let created_path = fs.create_file_async(path, "newfile.txt").await.unwrap();
+
+        assert_eq!(
+            created_path.to_string_lossy(),
+            "testsite|testdrive|folder/newfile.txt"
+        );
+        _mock_create.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_copy_item_async() {
+        let mut server = Server::new_async().await;
+        let src = Path::new("testsite|testdrive|folder/file.txt");
+        let dest = Path::new("testsite|testdrive|folder2");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+
+        let _mock_copy = server
+            .mock("POST", "/drives/drive1/root:/folder/file.txt:/copy")
+            .match_body(mockito::Matcher::Json(serde_json::json!({
+                "parentReference": {
+                    "driveId": "drive1",
+                    "path": "/drives/drive1/root:/folder2"
+                },
+                "name": "copied.txt"
+            })))
+            .with_status(202)
+            .create_async()
+            .await;
+
+        let fs = create_test_fs(&server.url());
+        fs.copy_item_async(src, dest, Some("copied.txt"))
+            .await
+            .unwrap();
+
+        _mock_copy.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_move_item_async() {
+        let mut server = Server::new_async().await;
+        let src = Path::new("testsite|testdrive|folder/file.txt");
+        let dest = Path::new("testsite|testdrive|folder2");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+
+        let _mock_move = server
+            .mock("PATCH", "/drives/drive1/root:/folder/file.txt")
+            .match_body(mockito::Matcher::Json(serde_json::json!({
+                "parentReference": {
+                    "driveId": "drive1",
+                    "path": "/drives/drive1/root:/folder2"
+                }
+            })))
+            .with_status(200)
+            .create_async()
+            .await;
+
+        let fs = create_test_fs(&server.url());
+        fs.move_item_async(src, dest).await.unwrap();
+
+        _mock_move.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn test_error_handling_500() {
+        let mut server = Server::new_async().await;
+        let path = Path::new("testsite|testdrive|folder/file.txt");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create_async()
+            .await;
+
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create_async()
+            .await;
+
+        let _mock_item = server
+            .mock("GET", "/drives/drive1/root:/folder/file.txt")
+            .with_status(500)
+            .with_body("Internal Server Error")
+            .create_async()
+            .await;
+
+        let fs = create_test_fs(&server.url());
+        let res = fs.get_item_async(path).await;
+
+        assert!(res.is_err());
+        match res {
+            Err(AppError::SharePointError(msg)) => assert!(msg.contains("Internal Server Error")),
+            _ => panic!("Expected SharePointError"),
+        }
     }
 }

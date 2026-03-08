@@ -35,7 +35,7 @@
   - [ ] **[SP-004]** SharePoint / OneDrive: ドライブバーまたはツリービューからサイト・ドライブ一覧へのアクセス実装
   - [x] **[SP-005]** SharePoint / OneDrive: トークン自動リフレッシュのバックグラウンド実行
   - [x] **[SP-006]** SharePoint / OneDrive: ログイン状態のステータスバー表示
-  - [ ] **[SP-008]** SharePoint / OneDrive: Graph APIのモックテスト（自動テスト）導入
+  - [x] **[SP-008]** SharePoint / OneDrive: Graph APIのモックテスト（自動テスト）導入
   - [ ] **[SP-009]** SharePoint / OneDrive: コピー操作の非同期進捗監視の実装
   - [ ] **[SP-012]** SharePoint / OneDrive: 認証完了後のブラウザタブ自動クローズ
 - [ ] **ネットワークプロトコル**: FTP, SMB, HTTP等への対応

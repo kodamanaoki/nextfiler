@@ -54,6 +54,7 @@ dirs = "6.0"
 
 [dev-dependencies]
 tempfile = "3.25.0"
+mockito = "1.4.0"
 
 [build-dependencies]
 winres = "0.1.12"
