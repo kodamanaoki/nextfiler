@@ -97,6 +97,14 @@ pub trait FileSystem: Send + Sync {
             })
     }
 
+    /// Open a path for reading bytes
+    fn open_read(&self, _path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        Err(AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Read operation is not supported by this file system",
+        )))
+    }
+
     // ========== Capabilities (Accessors) ==========
 
     /// Get as writable file system if supported
@@ -188,6 +196,14 @@ pub trait WritableFileSystem: Send + Sync {
 
     /// Set file attributes
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError>;
+
+    /// Open a path for writing bytes
+    fn open_write(&self, _path: &Path) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        Err(AppError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "Write operation is not supported by this file system",
+        )))
+    }
 }
 
 /// Operations for compression and extraction

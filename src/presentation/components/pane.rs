@@ -61,6 +61,10 @@ impl Pane {
         self.active_tab().navigator.get_current_path()
     }
 
+    pub fn get_current_fs(&self) -> Arc<dyn FileSystem> {
+        self.active_tab().navigator.get_current_fs()
+    }
+
     pub fn get_selected_paths(&self) -> Vec<PathBuf> {
         let mut paths = Vec::new();
         let tab = self.active_tab();
@@ -360,5 +364,11 @@ mod tests {
         pane.switch_tab(1);
         assert_eq!(pane.active_tab_index, 1);
         assert_eq!(pane.get_current_path().display_path(), "D:\\");
+    }
+
+    #[test]
+    fn test_get_current_fs() {
+        let pane = create_dummy_pane();
+        let _fs = pane.get_current_fs(); // Should not panic
     }
 }

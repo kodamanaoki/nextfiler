@@ -52,6 +52,10 @@ impl Navigator {
         (&self.history, self.history_index)
     }
 
+    pub fn get_current_fs(&self) -> Arc<dyn FileSystem> {
+        self.current_fs.clone()
+    }
+
     pub fn restore_history(&mut self, history: Vec<VirtualPath>, index: usize) {
         if !history.is_empty() && index < history.len() {
             self.history = history;
@@ -166,12 +170,17 @@ impl Navigator {
     }
 
     fn apply_path(&mut self, path: VirtualPath) -> Result<Vec<FileItem>, AppError> {
-        self.update_current_fs(&path)?;
+        self.current_fs = self.resolve_fs(&path)?;
         self.current_path = path;
         self.list_current()
     }
 
     fn update_current_fs(&mut self, path: &VirtualPath) -> Result<(), AppError> {
+        self.current_fs = self.resolve_fs(path)?;
+        Ok(())
+    }
+
+    pub fn resolve_fs(&mut self, path: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
         match path {
             VirtualPath::Physical(p) => {
                 if !self.local_fs.exists(p) {
@@ -180,7 +189,7 @@ impl Navigator {
                         p.display()
                     )));
                 }
-                self.current_fs = self.local_fs.clone();
+                Ok(self.local_fs.clone())
             }
             VirtualPath::Archive {
                 archive_path,
@@ -196,7 +205,7 @@ impl Navigator {
                     need_create_fs = false;
                 }
 
-                if need_create_fs {
+                let fs = if need_create_fs {
                     let provider = self
                         .providers
                         .iter()
@@ -208,17 +217,19 @@ impl Navigator {
                             ))
                         })?;
 
-                    self.current_fs = self
-                        .archive_fs_factory
-                        .create(archive_path.clone(), provider.clone());
-                }
+                    self.archive_fs_factory
+                        .create(archive_path.clone(), provider.clone())
+                } else {
+                    self.current_fs.clone()
+                };
 
-                if !self.current_fs.exists(internal_path) {
+                if !fs.exists(internal_path) {
                     return Err(AppError::PathNotFound(format!(
                         "Path does not exist in archive: {}",
                         internal_path.display()
                     )));
                 }
+                Ok(fs)
             }
             VirtualPath::Shell(s) => {
                 let p = PathBuf::from(s);
@@ -228,7 +239,7 @@ impl Navigator {
                         s
                     )));
                 }
-                self.current_fs = self.shell_fs.clone();
+                Ok(self.shell_fs.clone())
             }
             VirtualPath::SharePoint { .. } => {
                 #[allow(clippy::collapsible_if)]
@@ -249,10 +260,9 @@ impl Navigator {
                         "SharePoint is not configured or not logged in".to_string(),
                     )
                 })?;
-                self.current_fs = sp_fs.clone();
+                Ok(sp_fs.clone())
             }
         }
-        Ok(())
     }
 }
 

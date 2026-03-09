@@ -54,6 +54,58 @@ use std::sync::RwLock;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+pub struct SharePointWriter {
+    buffer: std::io::Cursor<Vec<u8>>,
+    url: String,
+    auth_service: Arc<AuthService>,
+    client: reqwest::Client,
+}
+
+impl std::io::Write for SharePointWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buffer.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let bytes = self.buffer.get_ref().clone();
+        if bytes.is_empty() {
+            return Ok(());
+        }
+
+        let auth_service = self.auth_service.clone();
+        let client = self.client.clone();
+        let url = self.url.clone();
+
+        block_on_async(async move {
+            let token = auth_service
+                .get_access_token()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+
+            let response = client
+                .put(&url)
+                .bearer_auth(token)
+                .body(bytes)
+                .send()
+                .await
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+
+            if !response.status().is_success() {
+                let err = response.text().await.unwrap_or_default();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("Failed to upload to SharePoint: {}", err),
+                ));
+            }
+            Ok(())
+        })?;
+
+        // Clear buffer
+        self.buffer.get_mut().clear();
+        self.buffer.set_position(0);
+        Ok(())
+    }
+}
+
 pub struct SharePointFileSystem {
     auth_service: Arc<AuthService>,
     client: reqwest::Client,
@@ -721,6 +773,43 @@ impl FileSystem for SharePointFileSystem {
         block_on_async(self.get_item_async(path))
     }
 
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        block_on_async(async {
+            let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(path);
+            let drive_id = self
+                .resolve_drive_id_cached(&site_url, &drive_id_or_name)
+                .await?;
+            let token = self.get_token()?;
+
+            let url = format!(
+                "{}/drives/{}/root:/{}:/content",
+                self.base_url, drive_id, item_path
+            );
+
+            let response = self
+                .client
+                .get(&url)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|e| AppError::SharePointError(e.to_string()))?;
+
+            if !response.status().is_success() {
+                let err = response.text().await.unwrap_or_default();
+                return Err(AppError::SharePointError(format!(
+                    "Failed to download from SharePoint: {}",
+                    err
+                )));
+            }
+
+            let bytes = response
+                .bytes()
+                .await
+                .map_err(|e| AppError::SharePointError(e.to_string()))?;
+            Ok(Box::new(std::io::Cursor::new(bytes.to_vec())) as Box<dyn std::io::Read + Send>)
+        })
+    }
+
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         Some(self)
     }
@@ -739,6 +828,33 @@ impl WritableFileSystem for SharePointFileSystem {
 
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
         block_on_async(self.create_file_async(parent_path, base_name))
+    }
+
+    fn open_write(&self, path: &Path) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        block_on_async(async {
+            let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(path);
+            let drive_id = self
+                .resolve_drive_id_cached(&site_url, &drive_id_or_name)
+                .await?;
+
+            if item_path.is_empty() {
+                return Err(AppError::SharePointError(
+                    "Cannot write file content to root".to_string(),
+                ));
+            }
+
+            let url = format!(
+                "{}/drives/{}/root:/{}:/content",
+                self.base_url, drive_id, item_path
+            );
+
+            Ok(Box::new(SharePointWriter {
+                buffer: std::io::Cursor::new(Vec::new()),
+                url,
+                auth_service: self.auth_service.clone(),
+                client: self.client.clone(),
+            }) as Box<dyn std::io::Write + Send>)
+        })
     }
 
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {

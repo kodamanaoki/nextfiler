@@ -42,6 +42,7 @@ impl FilePropertiesController {
     }
 
     pub fn handle_update_timestamp(state: &mut WindowState, pane_index: usize, window: HWND) {
+        let active_fs = state.ui.pane_manager.panes[pane_index].get_current_fs();
         let item = PaneController::get_focused_item(state, pane_index)
             .map(|item| (item.path.clone(), item.name.clone(), item.last_modified));
 
@@ -56,6 +57,7 @@ impl FilePropertiesController {
                 Self::handle_update_path_timestamp(
                     state,
                     path,
+                    active_fs,
                     None,           // created
                     Some(new_time), // modified
                     None,           // accessed
@@ -68,6 +70,7 @@ impl FilePropertiesController {
     pub fn handle_update_path_timestamp(
         state: &mut WindowState,
         path: PathBuf,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         created: Option<SystemTime>,
         modified: Option<SystemTime>,
         accessed: Option<SystemTime>,
@@ -78,7 +81,14 @@ impl FilePropertiesController {
         }
 
         if let Some(fs) = &state.services.file_service {
-            fs.request_update_timestamps(path, created, modified, accessed, Some(window));
+            fs.request_update_timestamps(
+                path,
+                created,
+                modified,
+                accessed,
+                active_fs,
+                Some(window),
+            );
         }
     }
 }

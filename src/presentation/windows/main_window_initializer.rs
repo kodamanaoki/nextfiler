@@ -54,10 +54,7 @@ impl MainWindowInitializer {
         let toolbar = Toolbar::new(window, id::DRIVE_BAR);
         let status_bar = StatusBar::new(window, id::STATUS_BAR);
         let tree_view = TreeView::new(window, id::TREE_VIEW);
-        let file_service = FileService::new(
-            state.services.file_operation_notifier.clone(),
-            state.services.file_system.clone(),
-        );
+        let file_service = FileService::new(state.services.file_operation_notifier.clone());
 
         if let Ok(ab) = address_bar {
             // Populate history from history manager

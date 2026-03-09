@@ -65,6 +65,11 @@ impl FileSystem for LocalFileSystem {
         }
     }
 
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        let file = std::fs::File::open(path).map_err(AppError::Io)?;
+        Ok(Box::new(file))
+    }
+
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         Some(self)
     }
@@ -159,6 +164,12 @@ impl WritableFileSystem for LocalFileSystem {
         owner: Option<isize>,
     ) -> Result<(), AppError> {
         crud::update_timestamps(path, created, modified, accessed, owner)
+    }
+
+    fn open_write(&self, path: &Path) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        // Create a new file or truncate existing
+        let file = std::fs::File::create(path).map_err(AppError::Io)?;
+        Ok(Box::new(file))
     }
 }
 

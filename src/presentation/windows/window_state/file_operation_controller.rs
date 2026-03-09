@@ -103,17 +103,24 @@ impl FileOperationController {
     }
 
     pub fn handle_create_dir(state: &mut WindowState, window: HWND) {
-        let (current_path, history, font, history_manager, title) = {
+        let (current_path, active_fs, history, font, history_manager, title) = {
             let active_idx = state.ui.pane_manager.active_pane_index;
-            let current_path = state.ui.pane_manager.panes[active_idx]
-                .get_current_path()
-                .to_path_buf();
+            let pane = &state.ui.pane_manager.panes[active_idx];
+            let current_path = pane.get_current_path().to_path_buf();
+            let active_fs = pane.get_current_fs();
 
             let history = state.services.history_manager.get_history();
             let font = state.ui.theme_state.ui_font.unwrap_or_default();
             let history_manager = state.services.history_manager.clone();
             let title = crate::fl!("toolbar-mkdir");
-            (current_path, history, font, history_manager, title)
+            (
+                current_path,
+                active_fs,
+                history,
+                font,
+                history_manager,
+                title,
+            )
         };
 
         let dialog_service = state.services.dialog_service.clone();
@@ -126,18 +133,18 @@ impl FileOperationController {
         {
             Self::with_file_service(state, |fs| {
                 let new_path = current_path.join(&new_name);
-                fs.request_create_dir(new_path, Some(window));
+                fs.request_create_dir(new_path, active_fs, Some(window));
             });
         }
         LayoutController::restore_focus(state);
     }
 
     pub fn handle_create_file(state: &mut WindowState, active_idx: usize) {
-        let current_path = state.ui.pane_manager.panes[active_idx]
-            .get_current_path()
-            .to_path_buf();
+        let pane = &state.ui.pane_manager.panes[active_idx];
+        let current_path = pane.get_current_path().to_path_buf();
+        let active_fs = pane.get_current_fs();
         Self::with_file_service(state, |fs| {
-            fs.request_create_file(current_path);
+            fs.request_create_file(current_path, active_fs);
         });
     }
 
@@ -156,6 +163,9 @@ impl FileOperationController {
             return;
         }
 
+        let active_fs =
+            state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
+
         let names = paths
             .iter()
             .take(3)
@@ -172,19 +182,21 @@ impl FileOperationController {
         }
 
         Self::with_file_service(state, |fs| {
-            fs.request_delete_items(paths, Some(window));
+            fs.request_delete_items(paths, active_fs, Some(window));
         });
         LayoutController::restore_focus(state);
     }
 
     pub fn handle_rename_path(state: &mut WindowState, window: HWND) {
-        let (path, current_name, font, history_manager) = {
+        let (path, active_fs, current_name, font, history_manager) = {
             let paths = Self::get_selected_paths(state);
             if paths.len() != 1 {
                 LayoutController::restore_focus(state);
                 return;
             }
             let path = paths[0].clone();
+            let active_fs = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
+                .get_current_fs();
             let current_name = path
                 .file_name()
                 .unwrap_or_default()
@@ -193,7 +205,7 @@ impl FileOperationController {
 
             let font = state.ui.theme_state.ui_font.unwrap_or_default();
             let history_manager = state.services.history_manager.clone();
-            (path, current_name, font, history_manager)
+            (path, active_fs, current_name, font, history_manager)
         };
 
         let dialog_service = state.services.dialog_service.clone();
@@ -218,7 +230,7 @@ impl FileOperationController {
                 return;
             }
             Self::with_file_service(state, |fs| {
-                fs.request_rename(path, new_name_trimmed.to_string(), Some(window));
+                fs.request_rename(path, new_name_trimmed.to_string(), active_fs, Some(window));
             });
         }
         LayoutController::restore_focus(state);
@@ -231,14 +243,17 @@ impl FileOperationController {
             return;
         }
 
-        let target_dir = if state.ui.pane_manager.panes.len() > 1 {
-            let active_index = state.ui.pane_manager.active_pane_index;
+        let active_index = state.ui.pane_manager.active_pane_index;
+        let active_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+
+        let target_info = if state.ui.pane_manager.panes.len() > 1 {
             let target_index = if active_index == 0 { 1 } else { 0 };
-            Some(
+            Some((
                 state.ui.pane_manager.panes[target_index]
                     .get_current_path()
                     .to_path_buf(),
-            )
+                state.ui.pane_manager.panes[target_index].get_current_fs(),
+            ))
         } else {
             // 1ペインモード: ダイアログを表示
             let (history, font, history_manager, title, current_path) = {
@@ -250,8 +265,7 @@ impl FileOperationController {
                 } else {
                     crate::fl!("toolbar-copy")
                 };
-                let active_idx = state.ui.pane_manager.active_pane_index;
-                let current_path = state.ui.pane_manager.panes[active_idx]
+                let current_path = state.ui.pane_manager.panes[active_index]
                     .get_current_path()
                     .to_string_lossy()
                     .to_string();
@@ -259,7 +273,7 @@ impl FileOperationController {
             };
 
             let dialog_service = state.services.dialog_service.clone();
-            dialog_service
+            if let Some(dest_path_str) = dialog_service
                 .show_input_dialog(
                     window,
                     &title,
@@ -272,21 +286,63 @@ impl FileOperationController {
                     log::error!("show_input_dialog failed: {}", e);
                     None
                 })
-                .map(PathBuf::from)
+            {
+                let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
+                let dest_fs_result = state.ui.pane_manager.panes[active_index]
+                    .active_tab_mut()
+                    .navigator
+                    .resolve_fs(&vp);
+
+                match dest_fs_result {
+                    Ok(dest_fs) => {
+                        let target_dir = match vp {
+                            crate::domain::virtual_path::VirtualPath::Physical(p) => p,
+                            crate::domain::virtual_path::VirtualPath::SharePoint {
+                                site_url,
+                                drive_id,
+                                item_path,
+                            } => {
+                                let item_str = item_path.to_string_lossy().replace('\\', "/");
+                                if item_str.is_empty() {
+                                    PathBuf::from(format!("{}|{}", site_url, drive_id))
+                                } else {
+                                    PathBuf::from(format!("{}|{}|{}", site_url, drive_id, item_str))
+                                }
+                            }
+                            crate::domain::virtual_path::VirtualPath::Archive {
+                                internal_path,
+                                ..
+                            } => internal_path,
+                            _ => PathBuf::from(dest_path_str),
+                        };
+                        Some((target_dir, dest_fs))
+                    }
+                    Err(e) => {
+                        log::error!("Failed to resolve destination filesystem: {}", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
         };
 
-        if let Some(target_dir) = target_dir {
-            // 全ての選択ファイルの親ディレクトリが宛先ディレクトリと一致する場合、早期終了
-            if paths.iter().all(|p| p.parent() == Some(&target_dir)) {
+        if let Some((target_dir, dest_fs)) = target_info {
+            // 全ての選択ファイルの親ディレクトリが宛先ディレクトリと一致し、ファイルシステムも同じ場合、早期終了
+            if std::ptr::eq(
+                std::sync::Arc::as_ptr(&active_fs) as *const (),
+                std::sync::Arc::as_ptr(&dest_fs) as *const (),
+            ) && paths.iter().all(|p| p.parent() == Some(&target_dir))
+            {
                 LayoutController::restore_focus(state);
                 return;
             }
 
             Self::with_file_service(state, |fs| {
                 if is_move {
-                    fs.request_move_items(paths, target_dir, Some(window));
+                    fs.request_move_items(paths, active_fs, target_dir, dest_fs, Some(window));
                 } else {
-                    fs.request_copy_items(paths, target_dir, Some(window));
+                    fs.request_copy_items(paths, active_fs, target_dir, dest_fs, Some(window));
                 }
             });
         }
@@ -305,15 +361,17 @@ impl FileOperationController {
     }
 
     pub fn handle_duplicate_path(state: &mut WindowState, path: PathBuf, window: HWND) {
-        let (file_name, unique_name, history, font, history_manager, title) = {
+        let (active_fs, file_name, unique_name, history, font, history_manager, title) = {
+            let active_fs = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
+                .get_current_fs();
             let file_name = path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            let unique_name = FileOperationLogic::generate_unique_name(&path, |p| {
-                state.services.file_system.exists(p)
-            });
+            let active_fs_clone = active_fs.clone();
+            let unique_name =
+                FileOperationLogic::generate_unique_name(&path, |p| active_fs_clone.exists(p));
 
             let history = state.services.history_manager.get_history();
             let font = state.ui.theme_state.ui_font.unwrap_or_default();
@@ -321,6 +379,7 @@ impl FileOperationController {
             let title = crate::fl!("op-duplicate-title");
 
             (
+                active_fs,
                 file_name,
                 unique_name,
                 history,
@@ -347,28 +406,36 @@ impl FileOperationController {
             .filter(|name| name != &file_name && !name.is_empty())
         {
             Self::with_file_service(state, |fs| {
-                fs.request_duplicate_item(path, new_name, Some(window));
+                fs.request_duplicate_item(path, new_name, active_fs, Some(window));
             });
         }
         LayoutController::restore_focus(state);
     }
 
     pub fn handle_compress_paths(state: &mut WindowState, window: HWND) {
-        let (paths, current_path, history, font, history_manager, title) = {
+        let (paths, current_path, active_fs, history, font, history_manager, title) = {
             let paths = Self::get_selected_paths(state);
             if paths.is_empty() {
                 return;
             }
 
             let active_index = state.ui.pane_manager.active_pane_index;
-            let current_path = state.ui.pane_manager.panes[active_index]
-                .get_current_path()
-                .to_path_buf();
+            let pane = &state.ui.pane_manager.panes[active_index];
+            let current_path = pane.get_current_path().to_path_buf();
+            let active_fs = pane.get_current_fs();
             let history = state.services.history_manager.get_history();
             let font = state.ui.theme_state.ui_font.unwrap_or_default();
             let history_manager = state.services.history_manager.clone();
             let title = crate::fl!("op-compress-title");
-            (paths, current_path, history, font, history_manager, title)
+            (
+                paths,
+                current_path,
+                active_fs,
+                history,
+                font,
+                history_manager,
+                title,
+            )
         };
 
         let default_name = if paths.len() == 1 {
@@ -399,14 +466,14 @@ impl FileOperationController {
         {
             Self::with_file_service(state, |fs| {
                 let archive_path = current_path.join(archive_name);
-                fs.request_compress_items(paths, archive_path);
+                fs.request_compress_items(paths, active_fs.clone(), archive_path, active_fs);
             });
         }
         LayoutController::restore_focus(state);
     }
 
     pub fn handle_extract_paths(state: &mut WindowState, window: HWND) {
-        let (path, current_path, history, font, history_manager, title) = {
+        let (path, current_path, active_fs, history, font, history_manager, title) = {
             let paths = Self::get_selected_paths(state);
             if paths.len() != 1 {
                 LayoutController::restore_focus(state);
@@ -414,18 +481,26 @@ impl FileOperationController {
             }
             let path = paths[0].clone();
             let active_index = state.ui.pane_manager.active_pane_index;
-            let current_path = state.ui.pane_manager.panes[active_index]
-                .get_current_path()
-                .to_string_lossy()
-                .to_string();
+            let pane = &state.ui.pane_manager.panes[active_index];
+            let current_path = pane.get_current_path().to_string_lossy().to_string();
+            let active_fs = pane.get_current_fs();
 
             let history = state.services.history_manager.get_history();
             let font = state.ui.theme_state.ui_font.unwrap_or_default();
             let history_manager = state.services.history_manager.clone();
             let title = crate::fl!("toolbar-unpack");
-            (path, current_path, history, font, history_manager, title)
+            (
+                path,
+                current_path,
+                active_fs,
+                history,
+                font,
+                history_manager,
+                title,
+            )
         };
 
+        let active_idx = state.ui.pane_manager.active_pane_index;
         let dialog_service = state.services.dialog_service.clone();
         if let Some(dest_path_str) = dialog_service
             .show_input_dialog(
@@ -442,10 +517,41 @@ impl FileOperationController {
             })
             .filter(|p| !p.is_empty())
         {
-            let dest_path = PathBuf::from(dest_path_str);
-            Self::with_file_service(state, |fs| {
-                fs.request_extract_items(path, dest_path);
-            });
+            let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
+            let dest_fs_result = state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .navigator
+                .resolve_fs(&vp);
+
+            match dest_fs_result {
+                Ok(dest_fs) => {
+                    let dest_path = match vp {
+                        crate::domain::virtual_path::VirtualPath::Physical(p) => p,
+                        crate::domain::virtual_path::VirtualPath::SharePoint {
+                            site_url,
+                            drive_id,
+                            item_path,
+                        } => {
+                            let item_str = item_path.to_string_lossy().replace('\\', "/");
+                            if item_str.is_empty() {
+                                PathBuf::from(format!("{}|{}", site_url, drive_id))
+                            } else {
+                                PathBuf::from(format!("{}|{}|{}", site_url, drive_id, item_str))
+                            }
+                        }
+                        crate::domain::virtual_path::VirtualPath::Archive {
+                            internal_path, ..
+                        } => internal_path,
+                        _ => PathBuf::from(dest_path_str),
+                    };
+                    Self::with_file_service(state, |fs| {
+                        fs.request_extract_items(path, active_fs, dest_path, dest_fs);
+                    });
+                }
+                Err(e) => {
+                    log::error!("Failed to resolve destination filesystem: {}", e);
+                }
+            }
         }
         LayoutController::restore_focus(state);
     }
@@ -620,7 +726,6 @@ mod tests {
         // Mock FileService to check if request is sent
         state.services.file_service = Some(crate::application::file_service::FileService::new(
             state.services.file_operation_notifier.clone(),
-            state.services.file_system.clone(),
         ));
 
         // Inject rename result: Some("new.txt")
@@ -671,7 +776,6 @@ mod tests {
         // Mock FileService
         state.services.file_service = Some(crate::application::file_service::FileService::new(
             state.services.file_operation_notifier.clone(),
-            state.services.file_system.clone(),
         ));
 
         // Attempt Move (transfer) to pane 1 (which also has "C:\")

@@ -47,7 +47,7 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
     state.services.dialog_service = dialog_service.clone();
 
     // Setup FileService with mock
-    let file_service = FileService::new(notifier, fs.clone());
+    let file_service = FileService::new(notifier);
     state.services.file_service = Some(file_service);
 
     (state, fs, dialog_service)
