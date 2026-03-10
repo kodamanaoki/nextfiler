@@ -188,6 +188,66 @@ fn test_copy_items() {
 }
 
 #[test]
+fn test_copy_items_to_nonexistent_dest() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let source_dir = temp_path.join("source_nonexistent");
+    std::fs::create_dir(&source_dir).expect("Failed to create source dir");
+    let file_path = source_dir.join("test_copy.txt");
+    File::create(&file_path).expect("Failed to create file");
+
+    let dest_dir = temp_path.join("dest_new");
+    // 事前に dest_dir を作成しない
+
+    let fs = LocalFileSystem::new();
+    let result = fs.copy_items(
+        std::slice::from_ref(&file_path),
+        &dest_dir,
+        None,
+        None,
+        None,
+    );
+
+    // エラー詳細を出力
+    if let Err(e) = &result {
+        println!("Error: {:?}", e);
+    }
+    result.expect("Failed to copy items to nonexistent dest");
+
+    assert!(file_path.exists());
+    assert!(dest_dir.join("test_copy.txt").exists());
+}
+
+#[test]
+fn test_copy_items_to_nonexistent_dest_with_trailing_slash() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    let source_dir = temp_path.join("source_trailing");
+    std::fs::create_dir(&source_dir).expect("Failed to create source dir");
+    let file_path = source_dir.join("test_copy.txt");
+    File::create(&file_path).expect("Failed to create file");
+
+    let dest_dir_str = format!("{}\\", temp_path.join("dest_trailing").display());
+    let dest_dir = std::path::PathBuf::from(dest_dir_str);
+
+    let fs = LocalFileSystem::new();
+    let result = fs.copy_items(
+        std::slice::from_ref(&file_path),
+        &dest_dir,
+        None,
+        None,
+        None,
+    );
+
+    if let Err(e) = &result {
+        println!("Error with trailing slash: {:?}", e);
+    }
+    result.expect("Failed to copy items to nonexistent dest with trailing slash");
+}
+
+#[test]
 fn test_move_items() {
     let _com = ComGuard::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");

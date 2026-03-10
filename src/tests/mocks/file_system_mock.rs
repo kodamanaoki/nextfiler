@@ -60,6 +60,10 @@ impl FileSystem for MockFileSystem {
             .unwrap()
             .push(CallLog::ListDirectory(path.to_path_buf()));
 
+        if !self.exists(path) {
+            return Err(AppError::PathNotFound(path.display().to_string()));
+        }
+
         if let Some(err) = self.errors.lock().unwrap().get(path) {
             return Err(AppError::Unknown(err.clone()));
         }

@@ -83,8 +83,27 @@ impl Navigator {
             path = VirtualPath::Physical(resolved).normalize();
         }
 
-        self.update_current_fs(&path)?;
+        // 新しいパスに対応するFSを解決
+        let next_fs = self.resolve_fs(&path)?;
 
+        // そのパスでリスト取得ができるか試みる
+        let items = match &path {
+            VirtualPath::Physical(p) => next_fs.list_directory(p),
+            VirtualPath::Archive { internal_path, .. } => next_fs.list_directory(internal_path),
+            VirtualPath::Shell(s) => next_fs.list_directory(&PathBuf::from(s)),
+            VirtualPath::SharePoint {
+                site_url,
+                drive_id,
+                item_path,
+            } => {
+                let item_str = item_path.to_string_lossy().replace('\\', "/");
+                let p = PathBuf::from(format!("{}|{}|{}", site_url, drive_id, item_str));
+                next_fs.list_directory(&p)
+            }
+        }?;
+
+        // 成功した場合のみ状態を更新
+        self.current_fs = next_fs;
         if self.history_index < self.history.len() - 1 {
             self.history.truncate(self.history_index + 1);
         }
@@ -92,7 +111,7 @@ impl Navigator {
         self.history_index = self.history.len() - 1;
         self.current_path = path;
 
-        self.list_current()
+        Ok(items)
     }
 
     pub fn list_current(&self) -> Result<Vec<FileItem>, AppError> {
@@ -175,22 +194,9 @@ impl Navigator {
         self.list_current()
     }
 
-    fn update_current_fs(&mut self, path: &VirtualPath) -> Result<(), AppError> {
-        self.current_fs = self.resolve_fs(path)?;
-        Ok(())
-    }
-
     pub fn resolve_fs(&mut self, path: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
         match path {
-            VirtualPath::Physical(p) => {
-                if !self.local_fs.exists(p) {
-                    return Err(AppError::PathNotFound(format!(
-                        "Path does not exist: {}",
-                        p.display()
-                    )));
-                }
-                Ok(self.local_fs.clone())
-            }
+            VirtualPath::Physical(_) => Ok(self.local_fs.clone()),
             VirtualPath::Archive {
                 archive_path,
                 internal_path,
