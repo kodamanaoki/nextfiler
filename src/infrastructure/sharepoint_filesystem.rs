@@ -11,8 +11,17 @@ where
     F: std::future::Future<Output = R> + Send,
     R: Send,
 {
-    let rt = tokio::runtime::Handle::current();
-    std::thread::scope(|s| s.spawn(move || rt.block_on(future)).join().unwrap())
+    match tokio::runtime::Handle::try_current() {
+        Ok(rt) => std::thread::scope(|s| s.spawn(move || rt.block_on(future)).join().unwrap()),
+        Err(_) => {
+            // tokioコンテキストが存在しない場合（ワーカースレッド等）、新しくランタイムを作成して実行する
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(future)
+        }
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -79,7 +88,7 @@ impl std::io::Write for SharePointWriter {
         block_on_async(async move {
             let token = auth_service
                 .get_access_token()
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
 
             let response = client
                 .put(&url)
@@ -87,14 +96,14 @@ impl std::io::Write for SharePointWriter {
                 .body(bytes)
                 .send()
                 .await
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
 
             if !response.status().is_success() {
                 let err = response.text().await.unwrap_or_default();
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("Failed to upload to SharePoint: {}", err),
-                ));
+                return Err(std::io::Error::other(format!(
+                    "Failed to upload to SharePoint: {}",
+                    err
+                )));
             }
             Ok(())
         })?;
@@ -424,8 +433,12 @@ impl SharePointFileSystem {
             self.base_url, src_drive_id, src_item_path
         );
 
+        let dest_item_id = self
+            .resolve_item_id(&dest_drive_id, &dest_item_path)
+            .await?;
+
         let mut body = serde_json::json!({
-            "parentReference": { "driveId": dest_drive_id, "path": format!("/drives/{}/root:/{}", dest_drive_id, dest_item_path) } // item ID is safer but path might work. Wait, the docs say parentReference accepts driveId and id, or path. Oh actually path is possible but id is standard. Let's use get_item_async to resolve ID if needed? No, path string works for `parentReference` by specifying path: `/drive/root:/...` but it's simpler to use ID. Let's resolve item_id.
+            "parentReference": { "driveId": dest_drive_id, "id": dest_item_id }
         });
         if let Some(name) = new_name {
             body["name"] = serde_json::json!(name);
@@ -456,7 +469,6 @@ impl SharePointFileSystem {
                 .get(reqwest::header::LOCATION)
                 .and_then(|h| h.to_str().ok())
             {
-                let mut current_token = token;
                 loop {
                     // Check for cancellation
                     if cancellation_token.is_some_and(|token| token.load(Ordering::Relaxed)) {
@@ -471,15 +483,9 @@ impl SharePointFileSystem {
                         return Err(AppError::OperationCancelled);
                     }
 
-                    // Refresh token if needed
-                    if let Ok(new_token) = self.get_token() {
-                        current_token = new_token;
-                    }
-
                     let monitor_response = self
                         .client
                         .get(location_url)
-                        .bearer_auth(current_token.clone())
                         .send()
                         .await
                         .map_err(|e| AppError::SharePointError(e.to_string()))?;
@@ -524,6 +530,10 @@ impl SharePointFileSystem {
                         if let Some(percent) = monitor_data.percentage_complete {
                             progress.processed_bytes = percent.round() as u64;
                         }
+                        // For immediate layout, 100 on completion is safer
+                        if is_completed {
+                            progress.processed_bytes = 100;
+                        }
                         callback(progress);
                     }
 
@@ -531,6 +541,22 @@ impl SharePointFileSystem {
                         break;
                     }
                 }
+            }
+        } else {
+            // Immediate completion (e.g. 200 OK or 201 Created)
+            if let Some(callback) = progress_callback {
+                let progress = crate::domain::file_system::ProgressInfo {
+                    total_items: 1,
+                    processed_items: 1,
+                    total_bytes: 100,
+                    processed_bytes: 100,
+                    current_item_name: src
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string(),
+                };
+                callback(progress);
             }
         }
 
@@ -561,16 +587,12 @@ impl SharePointFileSystem {
             self.base_url, src_drive_id, src_item_path
         );
 
-        // Path routing for parentReference is supported:
-        // "parentReference": { "driveId": "{drive-id}", "path": "/drives/{drive-id}/root:/{path}" }
-        let parent_path_str = if dest_item_path.is_empty() {
-            format!("/drives/{}/root", dest_drive_id)
-        } else {
-            format!("/drives/{}/root:/{}", dest_drive_id, dest_item_path)
-        };
+        let dest_item_id = self
+            .resolve_item_id(&dest_drive_id, &dest_item_path)
+            .await?;
 
         let body = serde_json::json!({
-            "parentReference": { "driveId": dest_drive_id, "path": parent_path_str }
+            "parentReference": { "driveId": dest_drive_id, "id": dest_item_id }
         });
 
         let response = self
@@ -680,6 +702,42 @@ impl SharePointFileSystem {
             })
             .map(|d| d.id.clone())
             .ok_or_else(|| AppError::SharePointError(format!("Drive not found: {}", library_name)))
+    }
+
+    /// graph item id を解決
+    async fn resolve_item_id(&self, drive_id: &str, item_path: &str) -> Result<String, AppError> {
+        let token = self.get_token()?;
+        let url = if item_path.is_empty() {
+            format!("{}/drives/{}/root", self.base_url, drive_id)
+        } else {
+            format!("{}/drives/{}/root:/{}", self.base_url, drive_id, item_path)
+        };
+
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| AppError::SharePointError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            let err_body = response.text().await.unwrap_or_default();
+            return Err(AppError::SharePointError(format!(
+                "Failed to resolve item ID: {}",
+                err_body
+            )));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AppError::SharePointError(e.to_string()))?;
+
+        json["id"]
+            .as_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| AppError::SharePointError("Item ID not found in response".to_string()))
     }
 
     async fn list_directory_async(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
@@ -1243,12 +1301,19 @@ mod tests {
             .create_async()
             .await;
 
+        let _mock_dest_id = server
+            .mock("GET", "/drives/drive1/root:/folder2")
+            .with_status(200)
+            .with_body(r#"{"id": "folder2_id"}"#)
+            .create_async()
+            .await;
+
         let _mock_copy = server
             .mock("POST", "/drives/drive1/root:/folder/file.txt:/copy")
             .match_body(mockito::Matcher::Json(serde_json::json!({
                 "parentReference": {
                     "driveId": "drive1",
-                    "path": "/drives/drive1/root:/folder2"
+                    "id": "folder2_id"
                 },
                 "name": "copied.txt"
             })))
@@ -1262,6 +1327,7 @@ mod tests {
             .unwrap();
 
         _mock_copy.assert_async().await;
+        _mock_dest_id.assert_async().await;
     }
 
     #[tokio::test]
@@ -1287,6 +1353,13 @@ mod tests {
             .await;
 
         let monitor_url = format!("{}/monitor", server.url());
+
+        let _mock_dest_id = server
+            .mock("GET", "/drives/drive1/root:/folder2")
+            .with_status(200)
+            .with_body(r#"{"id": "folder2_id"}"#)
+            .create_async()
+            .await;
 
         let _mock_copy = server
             .mock("POST", "/drives/drive1/root:/folder/file.txt:/copy")
@@ -1319,6 +1392,7 @@ mod tests {
             .unwrap();
 
         _mock_copy.assert_async().await;
+        _mock_dest_id.assert_async().await;
         _mock_monitor.assert_async().await;
         assert!(progress_called.load(std::sync::atomic::Ordering::Relaxed));
     }
@@ -1345,12 +1419,19 @@ mod tests {
             .create_async()
             .await;
 
+        let _mock_dest_id = server
+            .mock("GET", "/drives/drive1/root:/folder2")
+            .with_status(200)
+            .with_body(r#"{"id": "folder2_id"}"#)
+            .create_async()
+            .await;
+
         let _mock_move = server
             .mock("PATCH", "/drives/drive1/root:/folder/file.txt")
             .match_body(mockito::Matcher::Json(serde_json::json!({
                 "parentReference": {
                     "driveId": "drive1",
-                    "path": "/drives/drive1/root:/folder2"
+                    "id": "folder2_id"
                 }
             })))
             .with_status(200)
@@ -1361,6 +1442,7 @@ mod tests {
         fs.move_item_async(src, dest).await.unwrap();
 
         _mock_move.assert_async().await;
+        _mock_dest_id.assert_async().await;
     }
 
     #[tokio::test]
