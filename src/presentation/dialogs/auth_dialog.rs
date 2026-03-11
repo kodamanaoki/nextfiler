@@ -14,6 +14,10 @@ const AUTH_TIMEOUT_TIMER: usize = 10;
 const AUTH_TIMEOUT_MS: u32 = 120_000; // 120秒
 pub const WM_APP_AUTHORIZATION_COMPLETE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 99;
 
+const ID_MESSAGE: i32 = 101;
+const ID_DESCRIPTION: i32 = 102;
+const ID_CANCEL: i32 = 2;
+
 struct AuthDialogState {
     window: HWND,
     _parent: HWND,
@@ -44,7 +48,7 @@ impl DialogHandler for AuthDialogState {
                 340,
                 25,
                 Some(window),
-                None,
+                Some(HMENU(ID_MESSAGE as isize as *mut _)),
                 Some(instance.into()),
                 None,
             )
@@ -63,9 +67,9 @@ impl DialogHandler for AuthDialogState {
                 30,
                 55,
                 340,
-                60,
+                80,
                 Some(window),
-                None,
+                Some(HMENU(ID_DESCRIPTION as isize as *mut _)),
                 Some(instance.into()),
                 None,
             )
@@ -80,11 +84,11 @@ impl DialogHandler for AuthDialogState {
                 PCWSTR(cancel_w.as_ptr()),
                 WS_CHILD | WS_VISIBLE,
                 150,
-                130,
+                145,
                 100,
                 30,
                 Some(window),
-                Some(HMENU(2 as *mut _)),
+                Some(HMENU(ID_CANCEL as isize as *mut _)),
                 Some(instance.into()),
                 None,
             )
@@ -94,12 +98,12 @@ impl DialogHandler for AuthDialogState {
             let _ = SetTimer(Some(window), AUTH_TIMEOUT_TIMER, AUTH_TIMEOUT_MS, None);
         }
 
-        DialogHelper::apply_font_to_controls(window, &[2], self.h_font);
+        DialogHelper::apply_font_to_controls(window, &[ID_MESSAGE, ID_DESCRIPTION, ID_CANCEL], self.h_font);
         LRESULT(0)
     }
 
     fn on_command(&mut self, _window: HWND, id: i32) -> LRESULT {
-        if id == 2 {
+        if id == ID_CANCEL {
             // IDCANCEL
             self.cancelled = true;
             DialogHelper::restore_parent_and_close(self.window);
@@ -164,7 +168,7 @@ impl AuthWaitDialog {
             class_name: w!("NextFilerAuthDialog"),
             title: &title,
             width: 400,
-            height: 220,
+            height: 205,
             style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
             ex_style: WINDOW_EX_STYLE::default(),
             wnd_proc: dialog_wnd_proc::<AuthDialogState>,
