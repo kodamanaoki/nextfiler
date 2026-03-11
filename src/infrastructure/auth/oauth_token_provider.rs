@@ -97,16 +97,70 @@ impl OAuthTokenProvider {
             .and_then(|v| v.as_u64())
             .unwrap_or(3600);
 
-        Ok(AuthToken {
-            access_token: json["access_token"].as_str().unwrap_or("").to_string(),
-            refresh_token: json
-                .get("refresh_token")
-                .and_then(|v| v.as_str())
-                .map(String::from),
-            expires_at: Some(SystemTime::now() + Duration::from_secs(expires_in)),
+        let access_token = json["access_token"].as_str().unwrap_or("").to_string();
+        let refresh_token = json
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let expires_at = Some(SystemTime::now() + Duration::from_secs(expires_in));
+
+        let mut token = AuthToken {
+            access_token,
+            refresh_token,
+            expires_at,
             user_display_name: None,
             user_email: None,
-        })
+        };
+
+        // ユーザー情報を取得（失敗してもトークン自体は有効なので無視する）
+        if let Ok((name, email)) = Self::fetch_user_info(&token.access_token).await {
+            token.user_display_name = name;
+            token.user_email = email;
+        }
+
+        Ok(token)
+    }
+
+    /// Graph API (/me) からユーザー情報を取得
+    async fn fetch_user_info(
+        access_token: &str,
+    ) -> Result<(Option<String>, Option<String>), AppError> {
+        Self::fetch_user_info_with_base("https://graph.microsoft.com/v1.0", access_token).await
+    }
+
+    async fn fetch_user_info_with_base(
+        base_url: &str,
+        access_token: &str,
+    ) -> Result<(Option<String>, Option<String>), AppError> {
+        let client = reqwest::Client::new();
+        let url = format!("{}/me", base_url);
+        let response = client
+            .get(&url)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            return Ok((None, None));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+
+        let display_name = json
+            .get("displayName")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let email = json
+            .get("mail")
+            .and_then(|v| v.as_str())
+            .or_else(|| json.get("userPrincipalName").and_then(|v| v.as_str()))
+            .map(String::from);
+
+        Ok((display_name, email))
     }
 
     /// ShellExecuteW でブラウザを開く
@@ -180,16 +234,29 @@ impl OAuthTokenProvider {
             .get("expires_in")
             .and_then(|v| v.as_u64())
             .unwrap_or(3600);
-        Ok(AuthToken {
-            access_token: json["access_token"].as_str().unwrap_or("").to_string(),
-            refresh_token: json
-                .get("refresh_token")
-                .and_then(|v| v.as_str())
-                .map(String::from),
-            expires_at: Some(SystemTime::now() + Duration::from_secs(expires_in)),
+
+        let access_token = json["access_token"].as_str().unwrap_or("").to_string();
+        let refresh_token = json
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let expires_at = Some(SystemTime::now() + Duration::from_secs(expires_in));
+
+        let mut token = AuthToken {
+            access_token,
+            refresh_token,
+            expires_at,
             user_display_name: None,
             user_email: None,
-        })
+        };
+
+        // ユーザー情報を取得
+        if let Ok((name, email)) = Self::fetch_user_info(&token.access_token).await {
+            token.user_display_name = name;
+            token.user_email = email;
+        }
+
+        Ok(token)
     }
 }
 
@@ -255,5 +322,83 @@ impl AuthTokenProvider for OAuthTokenProvider {
     fn refresh(&self, config: &AuthConfig, refresh_token: &str) -> Result<AuthToken, AppError> {
         let rt = tokio::runtime::Handle::current();
         rt.block_on(Self::refresh_token_async(config, refresh_token))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mockito::Server;
+
+    #[tokio::test]
+    async fn test_fetch_user_info_success() {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+
+        let _m = server
+            .mock("GET", "/me")
+            .match_header("authorization", "Bearer test-token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "displayName": "Test User",
+                "mail": "test@example.com"
+            }"#,
+            )
+            .create_async()
+            .await;
+
+        let (name, email) = OAuthTokenProvider::fetch_user_info_with_base(&url, "test-token")
+            .await
+            .unwrap();
+
+        assert_eq!(name, Some("Test User".to_string()));
+        assert_eq!(email, Some("test@example.com".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_user_info_upn_fallback() {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+
+        let _m = server
+            .mock("GET", "/me")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "displayName": "Test User",
+                "userPrincipalName": "upn@example.com"
+            }"#,
+            )
+            .create_async()
+            .await;
+
+        let (name, email) = OAuthTokenProvider::fetch_user_info_with_base(&url, "test-token")
+            .await
+            .unwrap();
+
+        assert_eq!(name, Some("Test User".to_string()));
+        assert_eq!(email, Some("upn@example.com".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_user_info_error_graceful() {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+
+        let _m = server
+            .mock("GET", "/me")
+            .with_status(401)
+            .create_async()
+            .await;
+
+        let (name, email) = OAuthTokenProvider::fetch_user_info_with_base(&url, "test-token")
+            .await
+            .unwrap();
+
+        assert_eq!(name, None);
+        assert_eq!(email, None);
     }
 }

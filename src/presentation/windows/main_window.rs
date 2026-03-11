@@ -143,6 +143,7 @@ impl MainWindow {
                     client_rect.right - client_rect.left,
                     client_rect.bottom - client_rect.top,
                 );
+                PaneController::update_status_bar(state);
             }
 
             notifier.set_hwnd(handle);

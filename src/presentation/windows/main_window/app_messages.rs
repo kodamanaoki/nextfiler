@@ -36,6 +36,10 @@ pub unsafe fn handle(
 
     if msg == wm_app_token_refreshed {
         log::info!("Token refreshed successfully in background");
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            PaneController::update_status_bar(state);
+        }
         return Some(LRESULT(0));
     }
 
@@ -67,16 +71,6 @@ pub unsafe fn handle(
                     Some(Arc::new(SharePointFileSystem::new(auth.clone())));
                 // Update UI to reflect the new file system (e.g. drive bar, tree)
                 PaneController::update_ui_state(state);
-
-                // ステータスバーを更新
-                if let Some(sb) = &state.ui.ui_components.status_bar {
-                    let msg = if let Some(user_display) = auth.get_user_display() {
-                        crate::fl!("status-sp-connected", user = user_display)
-                    } else {
-                        crate::fl!("status-sp-connected-anonymous")
-                    };
-                    sb.set_part_text(1, &msg);
-                }
 
                 // Start background token refresh timer
                 let interval =

@@ -101,6 +101,7 @@ impl PaneController {
             .get(state.ui.pane_manager.active_pane_index)
             && let Some(sb) = &state.ui.ui_components.status_bar
         {
+            // Part 0: Item count or processing status
             if state.ui.processing_tasks_count > 0 {
                 let text = crate::fl!("status-processing", count = state.ui.processing_tasks_count);
                 sb.set_text(&text);
@@ -108,6 +109,20 @@ impl PaneController {
                 let count = pane.active_tab().current_items.len();
                 let text = crate::fl!("status-items", count = count);
                 sb.set_text(&text);
+            }
+
+            // Part 1: SharePoint connection status
+            if let Some(auth) = &state.services.auth_service {
+                if auth.is_authenticated() {
+                    let msg = if let Some(user_display) = auth.get_user_display() {
+                        crate::fl!("status-sp-connected", user = user_display)
+                    } else {
+                        crate::fl!("status-sp-connected-anonymous")
+                    };
+                    sb.set_part_text(1, &msg);
+                } else {
+                    sb.set_part_text(1, "");
+                }
             }
         }
     }

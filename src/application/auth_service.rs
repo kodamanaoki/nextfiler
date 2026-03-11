@@ -138,6 +138,6 @@ impl AuthService {
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|t| t.user_email.clone().or_else(|| t.user_display_name.clone()))
+            .and_then(|t| t.user_display_name.clone().or_else(|| t.user_email.clone()))
     }
 }

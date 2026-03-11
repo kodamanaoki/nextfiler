@@ -45,8 +45,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     // Try to restore session
+    let mut sharepoint_fs = None;
     if let Ok(true) = auth_service.try_restore_session() {
         log::info!("Authentication session restored");
+        sharepoint_fs = Some(Arc::new(
+            nextfiler::infrastructure::sharepoint_filesystem::SharePointFileSystem::new(
+                auth_service.clone(),
+            ),
+        ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
     let window = MainWindow::new(
@@ -58,7 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         factory,
         providers,
         auth_service,
-        None, // sharepoint_fs is initially None
+        sharepoint_fs,
     )?;
     window.run()?;
 
