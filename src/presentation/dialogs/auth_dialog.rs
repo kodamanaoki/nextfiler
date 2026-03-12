@@ -98,7 +98,11 @@ impl DialogHandler for AuthDialogState {
             let _ = SetTimer(Some(window), AUTH_TIMEOUT_TIMER, AUTH_TIMEOUT_MS, None);
         }
 
-        DialogHelper::apply_font_to_controls(window, &[ID_MESSAGE, ID_DESCRIPTION, ID_CANCEL], self.h_font);
+        DialogHelper::apply_font_to_controls(
+            window,
+            &[ID_MESSAGE, ID_DESCRIPTION, ID_CANCEL],
+            self.h_font,
+        );
         LRESULT(0)
     }
 
