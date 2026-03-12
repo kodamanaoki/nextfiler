@@ -4,8 +4,9 @@ use crate::presentation::windows::window_state::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, GWLP_USERDATA, PostQuitMessage, SetWindowLongPtrW, WA_ACTIVE, WA_CLICKACTIVE,
-    WM_ACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_NCCREATE, WM_NCDESTROY,
+    CREATESTRUCTW, GWLP_USERDATA, GetMenuState, MF_BYCOMMAND, MF_STRING, ModifyMenuW,
+    PostQuitMessage, SetWindowLongPtrW, WA_ACTIVE, WA_CLICKACTIVE, WM_ACTIVATE, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_INITMENUPOPUP, WM_NCCREATE, WM_NCDESTROY,
     WM_QUERYENDSESSION,
 };
 
@@ -19,6 +20,9 @@ pub unsafe fn handle(
     lparam: LPARAM,
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
+    use crate::presentation::components::menu::{IDM_NET_SP_LOGIN, IDM_NET_SP_LOGOUT};
+    use windows::Win32::UI::WindowsAndMessaging::HMENU;
+
     match msg {
         WM_NCCREATE => {
             let createstruct = lparam.0 as *const CREATESTRUCTW;
@@ -32,6 +36,58 @@ pub unsafe fn handle(
             let active = (wparam.0 & 0xFFFF) as u32;
             if (active == WA_ACTIVE || active == WA_CLICKACTIVE) && !state_ptr.is_null() {
                 unsafe { LayoutController::restore_active_pane_focus(&*state_ptr) };
+            }
+            Some(LRESULT(0))
+        }
+        WM_INITMENUPOPUP => {
+            let hmenu = HMENU(wparam.0 as *mut _);
+            if !state_ptr.is_null() {
+                let state = unsafe { &*state_ptr };
+                if let Some(auth) = &state.services.auth_service {
+                    let is_auth = auth.is_authenticated();
+
+                    // Check which item exists
+                    let login_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_SP_LOGIN as u32, MF_BYCOMMAND) };
+                    let logout_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_SP_LOGOUT as u32, MF_BYCOMMAND) };
+
+                    if is_auth {
+                        // Already logged in: we want Logout (152)
+                        // If Login (151) is present, swap it to Logout (152)
+                        if login_state != 0xFFFFFFFF {
+                            let text = crate::fl!("menu-sharepoint-logout");
+                            let wide_text: Vec<u16> =
+                                text.encode_utf16().chain(std::iter::once(0)).collect();
+                            unsafe {
+                                let _ = ModifyMenuW(
+                                    hmenu,
+                                    IDM_NET_SP_LOGIN as u32,
+                                    MF_BYCOMMAND | MF_STRING,
+                                    IDM_NET_SP_LOGOUT,
+                                    windows::core::PCWSTR(wide_text.as_ptr()),
+                                );
+                            }
+                        }
+                    } else {
+                        // Not logged in: we want Login (151)
+                        // If Logout (152) is present, swap it to Login (151)
+                        if logout_state != 0xFFFFFFFF {
+                            let text = crate::fl!("menu-sharepoint-login");
+                            let wide_text: Vec<u16> =
+                                text.encode_utf16().chain(std::iter::once(0)).collect();
+                            unsafe {
+                                let _ = ModifyMenuW(
+                                    hmenu,
+                                    IDM_NET_SP_LOGOUT as u32,
+                                    MF_BYCOMMAND | MF_STRING,
+                                    IDM_NET_SP_LOGIN,
+                                    windows::core::PCWSTR(wide_text.as_ptr()),
+                                );
+                            }
+                        }
+                    }
+                }
             }
             Some(LRESULT(0))
         }

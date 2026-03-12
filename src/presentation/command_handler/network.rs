@@ -25,6 +25,12 @@ impl NetworkHandler {
 
     fn handle_sp_login(window: HWND, state: &mut WindowState) {
         if let Some(auth) = state.services.auth_service.clone() {
+            // Already authenticated check
+            if auth.is_authenticated() {
+                log::info!("SharePoint is already logged in, skipping login flow.");
+                return;
+            }
+
             // バックグラウンドスレッドでログインを実行
             let hwnd_raw = window.0 as isize;
             // フォントを取得 (ダイアログ用)

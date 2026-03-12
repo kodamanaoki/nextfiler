@@ -41,9 +41,7 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
 
         // 3. Network (ネットワーク)
         let mut net_menu = MenuBuilder::new_popup()?;
-        net_menu = net_menu
-            .add_item(IDM_NET_SP_LOGIN, &crate::fl!("menu-sharepoint-login"))
-            .add_item(IDM_NET_SP_LOGOUT, &crate::fl!("menu-sharepoint-logout"));
+        net_menu = net_menu.add_item(IDM_NET_SP_LOGIN, &crate::fl!("menu-sharepoint-login"));
         builder = builder.add_submenu(net_menu, &crate::fl!("menu-network"));
 
         // 4. Edit (編集)
