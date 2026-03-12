@@ -38,7 +38,7 @@
   - [x] **[SP-008]** SharePoint / OneDrive: Graph APIのモックテスト（自動テスト）導入
   - [x] **[SP-009]** SharePoint / OneDrive: コピー操作の非同期進捗監視の実装
   - [x] **[SP-010]** SharePoint / OneDrive: OAuth 認証時のユーザー名称取得とステータスバー表示の改善
-  - [ ] **[SP-012]** SharePoint / OneDrive: 認証完了後のブラウザタブ自動クローズ
+  - [x] **[SP-012]** SharePoint / OneDrive: 認証完了後のブラウザタブ自動クローズ
 - [ ] **ネットワークプロトコル**: FTP, SMB, HTTP等への対応
 - [ ] **検索フォルダー**: 検索結果を仮想フォルダーとして扱う機能
 - [ ] **ファイルタグ付け**: OSの階層構造に依存しないファイル/フォルダへのタグ付けと抽出機能
