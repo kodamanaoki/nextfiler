@@ -871,6 +871,10 @@ impl FileSystem for SharePointFileSystem {
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         Some(self)
     }
+
+    fn fs_type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
 }
 
 impl WritableFileSystem for SharePointFileSystem {

@@ -1,5 +1,6 @@
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
+use crate::domain::file_system::is_same_filesystem;
 use crate::presentation::constants::file_op;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::path::PathBuf;
@@ -349,10 +350,7 @@ impl FileService {
                 ),
                 FileOperationRequest::CopyItems(srcs, src_fs, dest, dest_fs, hwnd) => (
                     file_op::COPY_ITEMS,
-                    if std::ptr::eq(
-                        Arc::as_ptr(&src_fs) as *const (),
-                        Arc::as_ptr(&dest_fs) as *const (),
-                    ) {
+                    if is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref()) {
                         // 同じファイルシステムの場合はネイティブの copy_items を使用
                         src_fs
                             .as_writable()
@@ -370,10 +368,7 @@ impl FileService {
                 ),
                 FileOperationRequest::MoveItems(srcs, src_fs, dest, dest_fs, hwnd) => (
                     file_op::MOVE_ITEMS,
-                    if std::ptr::eq(
-                        Arc::as_ptr(&src_fs) as *const (),
-                        Arc::as_ptr(&dest_fs) as *const (),
-                    ) {
+                    if is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref()) {
                         src_fs
                             .as_writable()
                             .map(|w| w.move_items(&srcs, &dest, hwnd, Some(cb_ref), token_ref))
@@ -473,6 +468,35 @@ impl FileService {
     }
 }
 
+/// Join a destination path with a file name, handling SharePoint's `|`-delimited path format.
+///
+/// SharePoint paths use `site_url|drive_id|item_path` (with `/` inside `item_path`).
+/// A plain `PathBuf::join` would insert an OS path separator (`\`) before the name, which
+/// `parse_drive_path` cannot correctly handle.
+fn join_dest_path(dest: &std::path::Path, name: &str) -> PathBuf {
+    let s = dest.to_string_lossy();
+    let pipe_count = s.chars().filter(|&c| c == '|').count();
+    if pipe_count >= 2 {
+        // "site_url|drive_id|item_path" — append name inside item_path using '/'
+        let mut parts = s.splitn(3, '|');
+        let site = parts.next().unwrap_or("");
+        let drive = parts.next().unwrap_or("");
+        let item_path = parts.next().unwrap_or("").replace('\\', "/");
+        let new_item = if item_path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{}", item_path.trim_end_matches('/'), name)
+        };
+        PathBuf::from(format!("{}|{}|{}", site, drive, new_item))
+    } else if pipe_count == 1 {
+        // "site_url|drive_id" (drive root) — add item_path segment
+        PathBuf::from(format!("{}|{}", s, name))
+    } else {
+        // Local or archive path — standard join
+        dest.join(name)
+    }
+}
+
 fn cross_fs_copy_items(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,
@@ -514,7 +538,7 @@ fn cross_fs_copy_items(
         }
 
         let item = src_fs.get_item(&src_path)?;
-        let target_path = current_dest_dir.join(&item.name);
+        let target_path = join_dest_path(&current_dest_dir, &item.name);
 
         if item.is_dir() {
             // create directory

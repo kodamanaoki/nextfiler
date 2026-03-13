@@ -6,4 +6,5 @@
 *.swp
 Thumbs.db
 .agent/
+.claude/
 config.toml

@@ -64,6 +64,19 @@ impl FileItem {
     }
 }
 
+/// Returns true if `a` and `b` represent the same logical file system.
+///
+/// Checks pointer equality first (same Arc clone), then falls back to
+/// type-level identity so that independently-created instances of the same
+/// concrete type (e.g. two navigators that lazily constructed their own
+/// `SharePointFileSystem`) are still treated as one filesystem.
+pub fn is_same_filesystem(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
+    std::ptr::eq(
+        a as *const dyn FileSystem as *const (),
+        b as *const dyn FileSystem as *const (),
+    ) || a.fs_type_id() == b.fs_type_id()
+}
+
 /// Abstract interactions with the file system
 pub trait FileSystem: Send + Sync {
     /// List items in the directory
@@ -121,6 +134,10 @@ pub trait FileSystem: Send + Sync {
     fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
         None
     }
+
+    /// Return the concrete type identifier of this filesystem implementation.
+    /// Used by [`is_same_filesystem`] to detect same-type instances.
+    fn fs_type_id(&self) -> std::any::TypeId;
 }
 
 /// OS シェルのアクション（実行、プロパティ表示など）を実行するための能力
@@ -227,4 +244,72 @@ pub trait CompressibleFileSystem: Send + Sync {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    // Two minimal stub types with different Rust types to simulate Local vs SharePoint.
+    struct FsA;
+    struct FsB;
+
+    impl FileSystem for FsA {
+        fn list_directory(&self, _: &Path) -> Result<Vec<FileItem>, AppError> {
+            unimplemented!()
+        }
+        fn exists(&self, _: &Path) -> bool {
+            false
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
+            unimplemented!()
+        }
+        fn fs_type_id(&self) -> std::any::TypeId {
+            std::any::TypeId::of::<Self>()
+        }
+    }
+
+    impl FileSystem for FsB {
+        fn list_directory(&self, _: &Path) -> Result<Vec<FileItem>, AppError> {
+            unimplemented!()
+        }
+        fn exists(&self, _: &Path) -> bool {
+            false
+        }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> {
+            Ok(vec![])
+        }
+        fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
+            unimplemented!()
+        }
+        fn fs_type_id(&self) -> std::any::TypeId {
+            std::any::TypeId::of::<Self>()
+        }
+    }
+
+    #[test]
+    fn same_arc_clone_is_same_filesystem() {
+        let fs: Arc<dyn FileSystem> = Arc::new(FsA);
+        let clone = fs.clone();
+        assert!(is_same_filesystem(fs.as_ref(), clone.as_ref()));
+    }
+
+    #[test]
+    fn different_instances_of_same_type_are_same_filesystem() {
+        // Simulates two navigators that each lazily constructed their own SharePointFileSystem.
+        let fs1: Arc<dyn FileSystem> = Arc::new(FsA);
+        let fs2: Arc<dyn FileSystem> = Arc::new(FsA);
+        assert!(is_same_filesystem(fs1.as_ref(), fs2.as_ref()));
+    }
+
+    #[test]
+    fn different_types_are_not_same_filesystem() {
+        let local: Arc<dyn FileSystem> = Arc::new(FsA);
+        let remote: Arc<dyn FileSystem> = Arc::new(FsB);
+        assert!(!is_same_filesystem(local.as_ref(), remote.as_ref()));
+    }
 }

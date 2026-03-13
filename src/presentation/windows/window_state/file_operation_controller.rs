@@ -1,6 +1,7 @@
 use super::file_operation_logic::FileOperationLogic;
 use super::tree_controller::TreeController;
 use super::{WindowState, layout_controller::LayoutController, pane_controller::PaneController};
+use crate::domain::file_system::is_same_filesystem;
 use crate::presentation::windows::window_state::FocusedPane;
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
@@ -248,10 +249,24 @@ impl FileOperationController {
 
         let target_info = if state.ui.pane_manager.panes.len() > 1 {
             let target_index = if active_index == 0 { 1 } else { 0 };
+            let vp = state.ui.pane_manager.panes[target_index].get_current_path();
+            let target_dir = match vp {
+                crate::domain::virtual_path::VirtualPath::SharePoint {
+                    site_url,
+                    drive_id,
+                    item_path,
+                } => {
+                    let item_str = item_path.to_string_lossy().replace('\\', "/");
+                    if item_str.is_empty() {
+                        PathBuf::from(format!("{}|{}", site_url, drive_id))
+                    } else {
+                        PathBuf::from(format!("{}|{}|{}", site_url, drive_id, item_str))
+                    }
+                }
+                _ => vp.to_path_buf(),
+            };
             Some((
-                state.ui.pane_manager.panes[target_index]
-                    .get_current_path()
-                    .to_path_buf(),
+                target_dir,
                 state.ui.pane_manager.panes[target_index].get_current_fs(),
             ))
         } else {
@@ -329,10 +344,8 @@ impl FileOperationController {
 
         if let Some((target_dir, dest_fs)) = target_info {
             // 全ての選択ファイルの親ディレクトリが宛先ディレクトリと一致し、ファイルシステムも同じ場合、早期終了
-            if std::ptr::eq(
-                std::sync::Arc::as_ptr(&active_fs) as *const (),
-                std::sync::Arc::as_ptr(&dest_fs) as *const (),
-            ) && paths.iter().all(|p| p.parent() == Some(&target_dir))
+            if is_same_filesystem(active_fs.as_ref(), dest_fs.as_ref())
+                && paths.iter().all(|p| p.parent() == Some(&target_dir))
             {
                 LayoutController::restore_focus(state);
                 return;
