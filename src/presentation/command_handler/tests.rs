@@ -12,6 +12,7 @@ use windows::Win32::Foundation::{HWND, LRESULT};
 
 struct TestSetup {
     state: WindowState,
+    _config_file: tempfile::NamedTempFile,
 }
 
 impl TestSetup {
@@ -25,8 +26,11 @@ impl TestSetup {
         let factory = Box::new(MockFactory);
         let providers = vec![];
         let notifier = Arc::new(crate::tests::mocks::CapturingFileOperationNotifier::new());
+        let config_file = tempfile::NamedTempFile::new().unwrap();
         let config_store = Arc::new(
-            crate::infrastructure::config_repository::ConfigRepository::new("test_config_cmd.toml"),
+            crate::infrastructure::config_repository::ConfigRepository::new(
+                config_file.path().to_str().unwrap(),
+            ),
         );
 
         let state = WindowState::new(
@@ -42,7 +46,10 @@ impl TestSetup {
             None, // auth_service
         );
 
-        Self { state }
+        Self {
+            state,
+            _config_file: config_file,
+        }
     }
 }
 
