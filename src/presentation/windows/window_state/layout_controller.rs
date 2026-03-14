@@ -1,4 +1,5 @@
 use super::WindowState;
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
 use crate::presentation::windows::window_state::FocusedPane;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -131,7 +132,6 @@ impl LayoutController {
                 }
             }
 
-            config.window.is_dual_pane = state.ui.pane_manager.panes.len() > 1;
             config.window.show_tree_view = state.ui.layout_state.show_tree_view;
             config.window.splitter_pos = Some(state.ui.layout_state.pane_splitter_pos);
 
@@ -152,37 +152,72 @@ impl LayoutController {
                 }
             }
 
-            // Save pane paths
+            // Save pane paths (non-local paths such as SharePoint are excluded)
             if !state.ui.pane_manager.panes.is_empty() {
-                // Left Pane (Index 0)
-                config.window.left_pane_path = Some(
-                    state.ui.pane_manager.panes[0]
-                        .active_tab()
-                        .navigator
-                        .get_current_path()
-                        .to_string_lossy(),
-                );
-                config.window.left_tabs = Some(state.ui.pane_manager.panes[0].get_tab_paths());
-                config.window.left_active_tab_index =
-                    Some(state.ui.pane_manager.panes[0].active_tab_index);
-            }
+                let panes = &state.ui.pane_manager.panes;
 
-            if state.ui.pane_manager.panes.len() > 1 {
-                // Right Pane (Index 1)
-                config.window.right_pane_path = Some(
-                    state.ui.pane_manager.panes[1]
-                        .active_tab()
-                        .navigator
-                        .get_current_path()
-                        .to_string_lossy(),
-                );
-                config.window.right_tabs = Some(state.ui.pane_manager.panes[1].get_tab_paths());
-                config.window.right_active_tab_index =
-                    Some(state.ui.pane_manager.panes[1].active_tab_index);
-            } else {
-                config.window.right_pane_path = None;
-                config.window.right_tabs = None;
-                config.window.right_active_tab_index = None;
+                let left_all = panes[0].get_tab_paths();
+                let left_local = filter_local_tabs(&left_all);
+                let left_new_idx =
+                    compute_new_active_index(&left_all, panes[0].active_tab_index, &left_local);
+
+                let right_info: Option<(Vec<String>, usize)> = if panes.len() > 1 {
+                    let right_all = panes[1].get_tab_paths();
+                    let right_local = filter_local_tabs(&right_all);
+                    let right_new_idx = compute_new_active_index(
+                        &right_all,
+                        panes[1].active_tab_index,
+                        &right_local,
+                    );
+                    Some((right_local, right_new_idx))
+                } else {
+                    None
+                };
+
+                let has_local_left = !left_local.is_empty();
+                let has_local_right = right_info
+                    .as_ref()
+                    .is_some_and(|(tabs, _)| !tabs.is_empty());
+
+                if has_local_left && has_local_right {
+                    // 両ペインにローカルパスあり: デュアルペインを維持
+                    let (right_local, right_new_idx) = right_info.unwrap();
+                    config.window.left_pane_path = left_local.first().cloned();
+                    config.window.left_tabs = Some(left_local);
+                    config.window.left_active_tab_index = Some(left_new_idx);
+                    config.window.right_pane_path = right_local.first().cloned();
+                    config.window.right_tabs = Some(right_local);
+                    config.window.right_active_tab_index = Some(right_new_idx);
+                    config.window.is_dual_pane = true;
+                } else if has_local_left {
+                    // 左のみローカルあり: 左を保存してシングルペインに縮退
+                    config.window.left_pane_path = left_local.first().cloned();
+                    config.window.left_tabs = Some(left_local);
+                    config.window.left_active_tab_index = Some(left_new_idx);
+                    config.window.right_pane_path = None;
+                    config.window.right_tabs = None;
+                    config.window.right_active_tab_index = None;
+                    config.window.is_dual_pane = false;
+                } else if has_local_right {
+                    // 右のみローカルあり: 右の情報を左として保存してシングルペインに縮退
+                    let (right_local, right_new_idx) = right_info.unwrap();
+                    config.window.left_pane_path = right_local.first().cloned();
+                    config.window.left_tabs = Some(right_local);
+                    config.window.left_active_tab_index = Some(right_new_idx);
+                    config.window.right_pane_path = None;
+                    config.window.right_tabs = None;
+                    config.window.right_active_tab_index = None;
+                    config.window.is_dual_pane = false;
+                } else {
+                    // ローカルパスなし: パスを保存せず起動時にデフォルト (C:\) を使用
+                    config.window.left_pane_path = None;
+                    config.window.left_tabs = None;
+                    config.window.left_active_tab_index = None;
+                    config.window.right_pane_path = None;
+                    config.window.right_tabs = None;
+                    config.window.right_active_tab_index = None;
+                    config.window.is_dual_pane = false;
+                }
             }
 
             // Save history
@@ -193,4 +228,32 @@ impl LayoutController {
             }
         }
     }
+}
+
+/// ローカル (Physical) パスのみを残すフィルタ。
+/// SharePoint / Shell / Archive パスは除外される。
+fn filter_local_tabs(tab_paths: &[String]) -> Vec<String> {
+    tab_paths
+        .iter()
+        .filter(|p| matches!(VirtualPath::from_string(p), VirtualPath::Physical(_)))
+        .cloned()
+        .collect()
+}
+
+/// フィルタ後のタブリストに対するアクティブインデックスを算出する。
+/// - 元のアクティブタブがフィルタ後も残っていれば、そのインデックスを返す。
+/// - 除外されていれば 0 を返す。
+fn compute_new_active_index(
+    all_tabs: &[String],
+    active_index: usize,
+    local_tabs: &[String],
+) -> usize {
+    if local_tabs.is_empty() {
+        return 0;
+    }
+    let active_path = all_tabs.get(active_index).map(String::as_str).unwrap_or("");
+    local_tabs
+        .iter()
+        .position(|p| p == active_path)
+        .unwrap_or(0)
 }
