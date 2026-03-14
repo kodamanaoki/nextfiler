@@ -18,7 +18,7 @@
 - [x] **[PB-001] cross_fs_copy_items のサイズバーを per-file 化**: `src/application/file_service.rs` の `cross_fs_copy_items` 関数（L500付近）で、現在は `total_bytes`=全ファイル合計・`processed_bytes`=累積値になっているが、`total_bytes`=現在処理中ファイルのサイズ・`processed_bytes`=そのファイルの読み込み済みバイト数（チャンク毎にリセット）に変更する。
 - [x] **[PB-002] compress_items にバイト進捗を追加**: `src/infrastructure/local_filesystem/archive.rs` の `compress_items` 関数で `total_bytes`/`processed_bytes` が 0 固定になっている。各ファイルの圧縮前に `total_bytes=metadata().len(), processed_bytes=0` でコールバックを呼び、圧縮後の既存コールバックで `processed_bytes=file_size`（100%）を通知するよう修正する。
 - [x] **[PB-003] extract_items にバイト進捗を追加**: `src/infrastructure/local_filesystem/archive.rs` の `extract_items` 関数で `total_bytes`/`processed_bytes` が 0 固定かつコールバックが展開**前**に呼ばれている。`file.size()`（zip エントリの非圧縮サイズ）を使い、展開**後**に `total_bytes=file.size(), processed_bytes=file.size()` でコールバックを呼ぶよう修正する。
-- [ ] **[PB-004] SharePoint copy_item_async の進捗コメント整備**: `src/infrastructure/sharepoint_filesystem.rs` の `copy_item_async` 関数（L756付近）で `total_bytes: 100, processed_bytes: percent` という百分率代用が実バイト数と誤解されないようコメントを整理する。Graph API の監視レスポンスには実バイト数がないため現行方式（百分率スケール）を維持しつつ意図を明確化する。
+- [x] **[PB-004] SharePoint copy_item_async の進捗コメント整備**: `src/infrastructure/sharepoint_filesystem.rs` の `copy_item_async` 関数（L756付近）で `total_bytes: 100, processed_bytes: percent` という百分率代用が実バイト数と誤解されないようコメントを整理する。Graph API の監視レスポンスには実バイト数がないため現行方式（百分率スケール）を維持しつつ意図を明確化する。
 - [ ] **[PB-005] SharePoint move_items の完了時にサイズバーを 100% にする**: `src/infrastructure/sharepoint_filesystem.rs` の `move_items` 関数（L1337付近）で move 完了後のコールバックが `total_bytes: 0, processed_bytes: 0` のまま。サーバー側処理でバイト転送データがないため、完了通知として `total_bytes: 1, processed_bytes: 1` に変更しサイズバーが完了時に満杯になるよう修正する。
 
 ### ファイル操作

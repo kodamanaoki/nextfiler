@@ -754,10 +754,13 @@ impl SharePointFileSystem {
                     };
 
                     if let Some(callback) = progress_callback {
+                        // Graph API の監視レスポンスには実バイト数が含まれないため、
+                        // total_bytes=100 を固定スケールとして使い、processed_bytes に
+                        // percentage_complete (0〜100) の値をマップする百分率代用方式。
                         let mut progress = crate::domain::file_system::ProgressInfo {
                             total_items: 1,
                             processed_items: if is_completed { 1 } else { 0 },
-                            total_bytes: 100,
+                            total_bytes: 100, // 固定スケール（実バイト数ではなく百分率の分母）
                             processed_bytes: 0,
                             current_item_name: src
                                 .file_name()
@@ -766,9 +769,8 @@ impl SharePointFileSystem {
                                 .to_string(),
                         };
                         if let Some(percent) = monitor_data.percentage_complete {
-                            progress.processed_bytes = percent.round() as u64;
+                            progress.processed_bytes = percent.round() as u64; // 0〜100 の百分率
                         }
-                        // For immediate layout, 100 on completion is safer
                         if is_completed {
                             progress.processed_bytes = 100;
                         }
@@ -781,13 +783,14 @@ impl SharePointFileSystem {
                 }
             }
         } else {
-            // Immediate completion (e.g. 200 OK or 201 Created)
+            // 即時完了 (200/201) の場合も百分率代用で total_bytes=100, processed_bytes=100 を返す。
+            // Graph API がバイト転送情報を提供しないため、ポーリングブランチと同じスケールを維持する。
             if let Some(callback) = progress_callback {
                 let progress = crate::domain::file_system::ProgressInfo {
                     total_items: 1,
                     processed_items: 1,
-                    total_bytes: 100,
-                    processed_bytes: 100,
+                    total_bytes: 100, // 固定スケール（実バイト数ではなく百分率の分母）
+                    processed_bytes: 100, // 完了 = 100%
                     current_item_name: src
                         .file_name()
                         .unwrap_or_default()
