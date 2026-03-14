@@ -192,7 +192,9 @@ impl std::io::Write for SharePointWriter {
         }
 
         let use_session = bytes.len() > SIMPLE_UPLOAD_LIMIT
-            || self.size_hint.is_some_and(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
+            || self
+                .size_hint
+                .is_some_and(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
 
         let auth_service = self.auth_service.clone();
         let client = self.client.clone();
@@ -1119,14 +1121,33 @@ impl WritableFileSystem for SharePointFileSystem {
         srcs: &[PathBuf],
         dest: &Path,
         _owner: Option<isize>,
-        _progress_callback: Option<
+        progress_callback: Option<
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
         >,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
+        let total = srcs.len();
         block_on_async(async {
-            for src in srcs {
+            for (i, src) in srcs.iter().enumerate() {
+                if cancellation_token.is_some_and(|token| token.load(Ordering::Relaxed)) {
+                    return Err(AppError::OperationCancelled);
+                }
+
                 self.move_item_async(src, dest).await?;
+
+                if let Some(callback) = progress_callback {
+                    callback(crate::domain::file_system::ProgressInfo {
+                        total_items: total,
+                        processed_items: i + 1,
+                        total_bytes: 0,
+                        processed_bytes: 0,
+                        current_item_name: src
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string(),
+                    });
+                }
             }
             Ok(())
         })
@@ -1552,6 +1573,87 @@ mod tests {
 
         _mock_move.assert_async().await;
         _mock_dest_id.assert_async().await;
+    }
+
+    #[test]
+    fn test_move_items_progress_callback() {
+        let mut server = Server::new();
+        let src1 = PathBuf::from("testsite|testdrive|folder/file1.txt");
+        let src2 = PathBuf::from("testsite|testdrive|folder/file2.txt");
+        let dest = Path::new("testsite|testdrive|folder2");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .expect_at_least(1)
+            .create();
+
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .expect_at_least(1)
+            .create();
+
+        let _mock_dest_id = server
+            .mock("GET", "/drives/drive1/root:/folder2")
+            .with_status(200)
+            .with_body(r#"{"id": "folder2_id"}"#)
+            .expect_at_least(1)
+            .create();
+
+        let _mock_move1 = server
+            .mock("PATCH", "/drives/drive1/root:/folder/file1.txt")
+            .with_status(200)
+            .expect(1)
+            .create();
+
+        let _mock_move2 = server
+            .mock("PATCH", "/drives/drive1/root:/folder/file2.txt")
+            .with_status(200)
+            .expect(1)
+            .create();
+
+        let fs = create_test_fs(&server.url());
+
+        let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let call_count_clone = call_count.clone();
+
+        let cb = move |_info: crate::domain::file_system::ProgressInfo| {
+            call_count_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+
+        fs.move_items(&[src1, src2], dest, None, Some(&cb), None)
+            .unwrap();
+
+        assert_eq!(call_count.load(std::sync::atomic::Ordering::Relaxed), 2);
+        _mock_move1.assert();
+        _mock_move2.assert();
+    }
+
+    #[test]
+    fn test_move_items_cancellation() {
+        let server = Server::new();
+        let src1 = PathBuf::from("testsite|testdrive|folder/file1.txt");
+        let src2 = PathBuf::from("testsite|testdrive|folder/file2.txt");
+        let dest = Path::new("testsite|testdrive|folder2");
+
+        // No mocks needed — cancellation fires before any HTTP call
+
+        let fs = create_test_fs(&server.url());
+
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let result = fs.move_items(&[src1, src2], dest, None, None, Some(&cancel));
+
+        assert!(
+            matches!(
+                result,
+                Err(crate::domain::error::AppError::OperationCancelled)
+            ),
+            "Expected OperationCancelled, got: {:?}",
+            result
+        );
     }
 
     #[tokio::test]
