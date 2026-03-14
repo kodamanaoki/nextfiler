@@ -99,6 +99,61 @@ pub struct SharePointWriter {
     mode: SharePointUploadMode,
 }
 
+/// A synchronous `Read` implementation that streams a SharePoint file download
+/// from a background thread.  The background thread owns a single-threaded
+/// Tokio runtime and feeds byte chunks through a bounded channel; `read()`
+/// blocks on the receiving end, so callers (e.g. `cross_fs_copy_items`) see
+/// real network latency between each chunk and can report accurate progress.
+struct SharePointStreamingReader {
+    rx: std::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+    /// Bytes that arrived in the last chunk but haven't been consumed yet.
+    pending: Option<Vec<u8>>,
+    pending_offset: usize,
+}
+
+impl SharePointStreamingReader {
+    fn new(rx: std::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>) -> Self {
+        Self {
+            rx,
+            pending: None,
+            pending_offset: 0,
+        }
+    }
+}
+
+impl std::io::Read for SharePointStreamingReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            // Drain the current pending chunk first.
+            if let Some(chunk) = &self.pending {
+                let remaining = chunk.len() - self.pending_offset;
+                if remaining > 0 {
+                    let to_copy = remaining.min(buf.len());
+                    buf[..to_copy].copy_from_slice(
+                        &chunk[self.pending_offset..self.pending_offset + to_copy],
+                    );
+                    self.pending_offset += to_copy;
+                    if self.pending_offset >= chunk.len() {
+                        self.pending = None;
+                        self.pending_offset = 0;
+                    }
+                    return Ok(to_copy);
+                }
+            }
+
+            // Need the next chunk from the download thread.
+            match self.rx.recv() {
+                Ok(Ok(bytes)) => {
+                    self.pending = Some(bytes);
+                    self.pending_offset = 0;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => return Ok(0), // Channel closed — background thread finished (EOF).
+            }
+        }
+    }
+}
+
 async fn do_simple_put(
     client: &reqwest::Client,
     token: &str,
@@ -1086,40 +1141,77 @@ impl FileSystem for SharePointFileSystem {
     }
 
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-        block_on_async(async {
-            let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(path);
-            let drive_id = self
-                .resolve_drive_id_cached(&site_url, &drive_id_or_name)
-                .await?;
-            let token = self.get_token()?;
-
-            let url = format!(
-                "{}/drives/{}/root:/{}:/content",
-                self.base_url, drive_id, item_path
-            );
-
-            let response = self
-                .client
-                .get(&url)
-                .bearer_auth(token)
-                .send()
+        // Resolve metadata (drive ID, token) synchronously — these are cheap
+        // cached lookups — then hand off the actual HTTP streaming to a
+        // background thread so that `cross_fs_copy_items` sees real per-chunk
+        // latency and can report meaningful progress.
+        let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(path);
+        let drive_id = block_on_async(async {
+            self.resolve_drive_id_cached(&site_url, &drive_id_or_name)
                 .await
-                .map_err(|e| AppError::SharePointError(e.to_string()))?;
+        })?;
+        let token = self.get_token()?;
 
-            if !response.status().is_success() {
-                let err = response.text().await.unwrap_or_default();
-                return Err(AppError::SharePointError(format!(
-                    "Failed to download from SharePoint: {}",
-                    err
-                )));
-            }
+        let url = format!(
+            "{}/drives/{}/root:/{}:/content",
+            self.base_url, drive_id, item_path
+        );
 
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|e| AppError::SharePointError(e.to_string()))?;
-            Ok(Box::new(std::io::Cursor::new(bytes.to_vec())) as Box<dyn std::io::Read + Send>)
-        })
+        // Bounded channel: at most 4 in-flight chunks to cap memory usage while
+        // keeping the downloader one step ahead of the writer.
+        // Bounded channel: at most 4 in-flight chunks to cap memory usage while
+        // keeping the downloader one step ahead of the writer.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(4);
+        let client = self.client.clone();
+
+        std::thread::spawn(move || {
+            // Each spawned thread gets its own single-threaded Tokio runtime so
+            // we never need to worry about whether a runtime is already active.
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build Tokio runtime for SharePoint download");
+
+            rt.block_on(async move {
+                let mut response = match client.get(&url).bearer_auth(&token).send().await {
+                    Ok(r) if r.status().is_success() => r,
+                    Ok(r) => {
+                        let err = r.text().await.unwrap_or_default();
+                        let _ = tx.send(Err(std::io::Error::other(format!(
+                            "Failed to download from SharePoint: {}",
+                            err
+                        ))));
+                        return;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(std::io::Error::other(e)));
+                        return;
+                    }
+                };
+
+                // Stream response body in network-sized chunks.  `chunk()` does
+                // not require the `stream` reqwest feature.
+                loop {
+                    match response.chunk().await {
+                        Ok(Some(bytes)) => {
+                            if tx.send(Ok(bytes.to_vec())).is_err() {
+                                // Reader was dropped; abort early.
+                                break;
+                            }
+                        }
+                        Ok(None) => break, // EOF
+                        Err(e) => {
+                            let _ = tx.send(Err(std::io::Error::other(e)));
+                            break;
+                        }
+                    }
+                }
+                // `tx` is dropped here, which closes the channel and signals EOF
+                // to the `SharePointStreamingReader`.
+            });
+        });
+
+        Ok(Box::new(SharePointStreamingReader::new(rx)) as Box<dyn std::io::Read + Send>)
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
