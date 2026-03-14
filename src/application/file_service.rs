@@ -513,16 +513,6 @@ pub(crate) fn cross_fs_copy_items(
     })?;
 
     // basic directory traversal and stream copy logic
-    let mut total_bytes = 0;
-    let mut processed_bytes = 0;
-
-    // Very simplified counting
-    for src in &srcs {
-        if let Ok(item) = src_fs.get_item(src) {
-            total_bytes += item.size;
-        }
-    }
-
     let mut processed_items = 0;
     let total_items = srcs.len();
 
@@ -553,12 +543,15 @@ pub(crate) fn cross_fs_copy_items(
                 }
             }
         } else {
-            // copy file content
+            // copy file content (per-file progress)
+            let file_total_bytes = item.size;
+            let mut file_processed_bytes: u64 = 0;
+
             progress_callback(crate::domain::file_system::ProgressInfo {
                 total_items,
                 processed_items,
-                total_bytes,
-                processed_bytes,
+                total_bytes: file_total_bytes,
+                processed_bytes: 0,
                 current_item_name: item.name.clone(),
             });
 
@@ -577,13 +570,13 @@ pub(crate) fn cross_fs_copy_items(
                     break;
                 }
                 writer.write_all(&chunk[..n]).map_err(AppError::Io)?;
-                processed_bytes += n as u64;
+                file_processed_bytes += n as u64;
 
                 progress_callback(crate::domain::file_system::ProgressInfo {
                     total_items,
                     processed_items,
-                    total_bytes,
-                    processed_bytes,
+                    total_bytes: file_total_bytes,
+                    processed_bytes: file_processed_bytes,
                     current_item_name: item.name.clone(),
                 });
             }

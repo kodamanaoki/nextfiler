@@ -937,11 +937,11 @@ mod sharepoint_copy_tests {
 mod mock_cross_fs_tests {
     use super::super::cross_fs_copy_items;
     use crate::domain::error::AppError;
-    use crate::domain::file_system::FileSystem;
+    use crate::domain::file_system::{FileSystem, ProgressInfo};
     use crate::tests::mocks::MockFileSystem;
     use std::path::PathBuf;
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     };
 
@@ -1146,6 +1146,74 @@ mod mock_cross_fs_tests {
         );
 
         token.store(false, Ordering::Relaxed);
+    }
+
+    // ---- Test: per-file progress (PB-001) ----
+
+    #[test]
+    fn test_cross_fs_copy_per_file_progress() {
+        let src = MockFileSystem::new(vec![]);
+        let dest_inner = MockFileSystem::new(vec![]);
+
+        let file_a = PathBuf::from("C:\\src\\small.bin");
+        let file_b = PathBuf::from("C:\\src\\large.bin");
+        src.set_read_data(file_a.clone(), vec![0u8; 50]);
+        src.set_read_data(file_b.clone(), vec![1u8; 150]);
+
+        let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+        let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner));
+
+        let log: Arc<Mutex<Vec<ProgressInfo>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_clone = log.clone();
+        let callback = move |info: ProgressInfo| {
+            log_clone.lock().unwrap().push(info);
+        };
+
+        let result = cross_fs_copy_items(
+            vec![file_a, file_b],
+            src_fs,
+            PathBuf::from("C:\\dest"),
+            dest_fs,
+            &callback,
+            None,
+        );
+        assert!(result.is_ok(), "copy failed: {:?}", result);
+
+        let logs = log.lock().unwrap();
+        assert!(!logs.is_empty(), "no progress callbacks fired");
+
+        // Every callback must satisfy processed_bytes <= total_bytes (no cross-file accumulation).
+        for info in logs.iter() {
+            assert!(
+                info.processed_bytes <= info.total_bytes,
+                "processed_bytes ({}) > total_bytes ({}) for file '{}'",
+                info.processed_bytes,
+                info.total_bytes,
+                info.current_item_name,
+            );
+        }
+
+        // total_bytes must be one of the two file sizes (50 or 150), never the sum (200).
+        for info in logs.iter() {
+            assert!(
+                info.total_bytes == 50 || info.total_bytes == 150,
+                "total_bytes ({}) is not a per-file size for file '{}'",
+                info.total_bytes,
+                info.current_item_name,
+            );
+        }
+
+        // The first callback for each file must have processed_bytes == 0.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for info in logs.iter() {
+            if seen.insert(info.current_item_name.clone()) {
+                assert_eq!(
+                    info.processed_bytes, 0,
+                    "first callback for '{}' should have processed_bytes=0",
+                    info.current_item_name,
+                );
+            }
+        }
     }
 }
 
