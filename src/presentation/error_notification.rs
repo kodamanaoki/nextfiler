@@ -78,7 +78,7 @@ mod tests {
         ) -> anyhow::Result<()> {
             Ok(())
         }
-        fn set_progress(&self, _total: usize, _processed: usize, _item_name: &str) {}
+        fn set_progress(&self, _info: &crate::domain::file_system::ProgressInfo) {}
         fn close(&mut self) {}
     }
     unsafe impl Send for MockProgressDialog {}

@@ -95,11 +95,7 @@ impl FileOperationController {
         }
 
         if let Some(dialog) = &state.ui.progress_dialog {
-            dialog.set_progress(
-                info.total_items,
-                info.processed_items,
-                &info.current_item_name,
-            );
+            dialog.set_progress(&info);
         }
     }
 

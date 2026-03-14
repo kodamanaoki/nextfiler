@@ -28,6 +28,7 @@ pub struct FileProgressDialog {
 struct ProgressDialogState {
     window: HWND,
     progress_bar: HWND,
+    size_progress_bar: HWND,
     item_text: HWND,
     _cancel_button: HWND,
     parent: HWND,
@@ -55,7 +56,7 @@ impl DialogHandler for ProgressDialogState {
                 w!(""),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ss_pathellipsis),
                 30,
-                20,
+                15,
                 340,
                 30,
                 Some(window),
@@ -66,6 +67,7 @@ impl DialogHandler for ProgressDialogState {
             .unwrap_or_default()
         };
 
+        // ファイル数単位の進捗バー (ID=102)
         let progress_bar_h = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -73,12 +75,33 @@ impl DialogHandler for ProgressDialogState {
                 w!(""),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(1), // PBS_SMOOTH
                 30,
-                65,
+                55,
                 340,
                 20,
                 Some(window),
                 Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
                     102 as *mut _,
+                )),
+                Some(instance.into()),
+                None,
+            )
+            .unwrap_or_default()
+        };
+
+        // ファイルサイズ単位の進捗バー (ID=103)
+        let size_progress_bar_h = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("msctls_progress32"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(1), // PBS_SMOOTH
+                30,
+                85,
+                340,
+                20,
+                Some(window),
+                Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
+                    103 as *mut _,
                 )),
                 Some(instance.into()),
                 None,
@@ -105,7 +128,7 @@ impl DialogHandler for ProgressDialogState {
                 PCWSTR(cancel_text_wide.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0), // BS_PUSHBUTTON
                 270,
-                100,
+                120,
                 100,
                 30,
                 Some(window),
@@ -116,10 +139,11 @@ impl DialogHandler for ProgressDialogState {
             .unwrap_or_default()
         };
 
-        DialogHelper::apply_font_to_controls(window, &[101, 102, 2], h_font);
+        DialogHelper::apply_font_to_controls(window, &[101, 102, 103, 2], h_font);
 
         self.item_text = item_text_h;
         self.progress_bar = progress_bar_h;
+        self.size_progress_bar = size_progress_bar_h;
         self._cancel_button = cancel_button_h;
 
         LRESULT(0)
@@ -192,6 +216,7 @@ impl FileProgressDialog {
         let state = Rc::new(RefCell::new(ProgressDialogState {
             window: HWND::default(),
             progress_bar: HWND::default(),
+            size_progress_bar: HWND::default(),
             item_text: HWND::default(),
             _cancel_button: HWND::default(),
             parent: self.parent,
@@ -206,7 +231,7 @@ impl FileProgressDialog {
                 class_name,
                 title,
                 width: 400,
-                height: 150,
+                height: 175,
                 // 最初は WS_VISIBLE なしとして遅延表示する
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
@@ -229,7 +254,7 @@ impl FileProgressDialog {
         Ok(())
     }
 
-    pub fn set_progress(&self, total: usize, processed: usize, item_name: &str) {
+    pub fn set_progress(&self, info: &crate::domain::file_system::ProgressInfo) {
         if self.state_ptr.is_null() {
             return;
         }
@@ -239,23 +264,46 @@ impl FileProgressDialog {
         }
 
         unsafe {
-            // プログレスバーの範囲設定
+            // ファイル数バー: 範囲・現在位置設定
             let _ = SendMessageW(
                 state.progress_bar,
                 PBM_SETRANGE32,
                 Some(WPARAM(0)),
-                Some(LPARAM(total as isize)),
+                Some(LPARAM(info.total_items as isize)),
             );
-            // 現在位置設定
             let _ = SendMessageW(
                 state.progress_bar,
                 PBM_SETPOS,
-                Some(WPARAM(processed)),
+                Some(WPARAM(info.processed_items)),
                 None,
             );
 
+            // ファイルサイズバー: 0〜1000 にスケーリングして設定
+            // total_bytes == 0 の場合は範囲(0,0)のまま（空表示）
+            if !state.size_progress_bar.0.is_null() {
+                let (range, pos) = if info.total_bytes > 0 {
+                    let scaled_total = 1000usize;
+                    let scaled_pos = (info.processed_bytes.min(info.total_bytes) * 1000
+                        / info.total_bytes) as usize;
+                    (scaled_total, scaled_pos)
+                } else {
+                    (0, 0)
+                };
+                let _ = SendMessageW(
+                    state.size_progress_bar,
+                    PBM_SETRANGE32,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(range as isize)),
+                );
+                let _ = SendMessageW(state.size_progress_bar, PBM_SETPOS, Some(WPARAM(pos)), None);
+            }
+
             // テキスト設定
-            let text_wide: Vec<u16> = item_name.encode_utf16().chain(std::iter::once(0)).collect();
+            let text_wide: Vec<u16> = info
+                .current_item_name
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             let _ = SetWindowTextW(state.item_text, PCWSTR(text_wide.as_ptr()));
         }
     }
@@ -276,8 +324,8 @@ impl ProgressDialog for FileProgressDialog {
         self.show(title, h_font)
     }
 
-    fn set_progress(&self, total: usize, processed: usize, item_name: &str) {
-        self.set_progress(total, processed, item_name)
+    fn set_progress(&self, info: &crate::domain::file_system::ProgressInfo) {
+        self.set_progress(info)
     }
 
     fn close(&mut self) {

@@ -8,7 +8,7 @@ pub trait ProgressDialog: Send + Sync {
         title: &str,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> anyhow::Result<()>;
-    fn set_progress(&self, total: usize, processed: usize, item_name: &str);
+    fn set_progress(&self, info: &crate::domain::file_system::ProgressInfo);
     fn close(&mut self);
 }
 
