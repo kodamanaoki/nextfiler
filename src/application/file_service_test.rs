@@ -763,11 +763,13 @@ mod sharepoint_copy_tests {
             .with_status(200)
             .with_body(format!(r#"{{"uploadUrl": "{}"}}"#, upload_session_url))
             .create();
-        // Accept any Content-Range for the chunk PUT
+        // Accept any Content-Range for the chunk PUTs.
+        // SESSION_CHUNK_SIZE ≈ 1.25 MiB, so a 5 MiB file splits into 4 chunks.
         let chunk_mock = server
             .mock("PUT", "/upload-session")
             .with_status(201)
             .with_body(r#"{"id":"item2"}"#)
+            .expect(4)
             .create();
 
         let dir = tempfile::tempdir().unwrap();

@@ -66,8 +66,9 @@ use std::time::Duration;
 
 /// Files up to this size use the simple PUT endpoint (Graph API limit: 4 MB).
 const SIMPLE_UPLOAD_LIMIT: usize = 4 * 1024 * 1024;
-/// Each upload-session chunk must be a multiple of 320 KiB; 10 MiB = 32 × 320 KiB.
-const SESSION_CHUNK_SIZE: usize = 10 * 1024 * 1024;
+/// Each upload-session chunk must be a multiple of 320 KiB; 4 × 320 KiB ≈ 1.25 MiB gives
+/// fine-grained progress updates without excessive HTTP round-trips.
+const SESSION_CHUNK_SIZE: usize = 4 * 327_680; // 1.25 MiB = 4 × 320 KiB
 /// Maximum number of retry attempts for a failed chunk upload.
 const MAX_CHUNK_RETRIES: u32 = 3;
 
@@ -81,12 +82,18 @@ enum SharePointUploadMode {
         client: reqwest::Client,
     },
     /// Files > SIMPLE_UPLOAD_LIMIT: stream chunks to a background Tokio task that
-    /// owns the upload session, so the caller's thread is never blocked by HTTP I/O.
+    /// owns the upload session.  After each chunk upload the background task sends an
+    /// ACK through `ack_rx`, causing `write()` to block at actual upload speed.  This
+    /// makes progress callbacks in `cross_fs_copy_items` reflect real upload throughput
+    /// rather than instant local-read speed.
     UploadSession {
         /// Accumulates bytes until SESSION_CHUNK_SIZE is reached.
         chunk_buf: Vec<u8>,
         /// Sending side; set to `None` in `flush()` to signal EOF to the background task.
         tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+        /// Receives one `()` per successfully uploaded chunk; `write()` blocks on this
+        /// after each `blocking_send` so the caller experiences real upload latency.
+        ack_rx: std::sync::mpsc::Receiver<()>,
         /// Receives the final upload result from the background task.
         result_rx: std::sync::mpsc::Receiver<std::io::Result<()>>,
         /// Owned runtime created when no Tokio context was available at construction time.
@@ -228,9 +235,11 @@ async fn create_upload_session(
 /// Background Tokio task that receives file chunks and uploads them to an
 /// already-created Graph API upload session.  Runs entirely on the existing
 /// Tokio runtime — no `block_on_async` is used here.
+#[allow(clippy::too_many_arguments)]
 async fn background_upload_task(
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     result_tx: std::sync::mpsc::Sender<std::io::Result<()>>,
+    ack_tx: std::sync::mpsc::Sender<()>,
     client: reqwest::Client,
     upload_url: String,
     total_size: Option<u64>,
@@ -262,16 +271,28 @@ async fn background_upload_task(
             break;
         }
 
-        // Receive the next chunk to determine whether the current one is last.
-        let next = rx.recv().await;
-        let is_last = next.is_none();
+        // Non-blocking peek: check whether the next chunk is already queued.
+        // Using try_recv() instead of a blocking recv() avoids the deadlock that
+        // would occur with the ACK mechanism: if the writer is blocked in
+        // ack_rx.recv() waiting for the ACK of the current chunk, a blocking
+        // rx.recv().await here would wait forever for a chunk that the writer
+        // won't send until it gets the ACK — a classic circular wait.
+        //
+        // Disconnected = channel closed (flush() dropped the sender) → last chunk.
+        // Empty        = no next chunk buffered yet; is_last remains false until we
+        //                check again after the upload (channel may close by then).
+        let (peek, peek_is_last) = match rx.try_recv() {
+            Ok(next_chunk) => (Some(next_chunk), false),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => (None, true),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => (None, false),
+        };
 
         // Build the Content-Range header value.
         let chunk_len = chunk.len() as u64;
         let range_end = offset + chunk_len - 1;
         let total_str = if let Some(t) = total_size {
             t.to_string()
-        } else if is_last {
+        } else if peek_is_last {
             // Compute the concrete total from what we have uploaded so far.
             (offset + chunk_len).to_string()
         } else {
@@ -320,12 +341,22 @@ async fn background_upload_task(
                 if let Some(cb) = &progress_callback {
                     cb(chunk_len);
                 }
-                pending = next;
+                // Notify write() that this chunk has been uploaded.  The writer is
+                // now unblocked and may enqueue the next chunk, making
+                // `rx.recv().await` below safe (no circular wait).
+                let _ = ack_tx.send(());
+                // Use the already-peeked chunk if available; otherwise wait for the
+                // next one (safe now that the ACK has been sent).
+                pending = if peek.is_some() {
+                    peek
+                } else {
+                    rx.recv().await
+                };
             }
             Err(e) => {
                 upload_result = Err(e);
                 // Drain the receiver so any blocking_send in the caller can unblock.
-                drop(next);
+                drop(peek);
                 while rx.recv().await.is_some() {}
                 break;
             }
@@ -343,16 +374,27 @@ impl std::io::Write for SharePointWriter {
                 buffer.extend_from_slice(buf);
                 Ok(buf.len())
             }
-            SharePointUploadMode::UploadSession { chunk_buf, tx, .. } => {
+            SharePointUploadMode::UploadSession {
+                chunk_buf,
+                tx,
+                ack_rx,
+                ..
+            } => {
                 chunk_buf.extend_from_slice(buf);
-                // Send full SESSION_CHUNK_SIZE chunks eagerly to the background task.
-                // blocking_send is safe here because write() is always called from a
-                // synchronous (non-async) context — typically tokio::task::spawn_blocking.
+                // Send full SESSION_CHUNK_SIZE chunks to the background task and then
+                // wait for the per-chunk ACK.  Blocking on the ACK makes write() return
+                // only after the chunk has actually been uploaded, so the caller's
+                // progress callbacks (in cross_fs_copy_items) fire at real upload speed
+                // rather than at instant local-read speed.
                 while chunk_buf.len() >= SESSION_CHUNK_SIZE {
                     let chunk: Vec<u8> = chunk_buf.drain(..SESSION_CHUNK_SIZE).collect();
                     if let Some(sender) = tx.as_ref() {
                         sender.blocking_send(chunk).map_err(|_| {
                             std::io::Error::other("Upload task terminated unexpectedly")
+                        })?;
+                        // Block until the background task confirms the chunk was uploaded.
+                        ack_rx.recv().map_err(|_| {
+                            std::io::Error::other("Upload chunk failed or was cancelled")
                         })?;
                     }
                 }
@@ -1293,6 +1335,9 @@ impl WritableFileSystem for SharePointFileSystem {
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
         // Channel for the background task to return its final result to flush().
         let (result_tx, result_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
+        // Per-chunk ACK channel: background task sends () after each successful chunk
+        // upload so write() can block at actual upload speed for accurate progress.
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
 
         // Spawn the background upload task on the existing Tokio runtime.
         // If no runtime is available (e.g., in synchronous unit tests), create a
@@ -1301,6 +1346,7 @@ impl WritableFileSystem for SharePointFileSystem {
         let task_future = background_upload_task(
             rx,
             result_tx,
+            ack_tx,
             client,
             upload_url,
             size_hint,
@@ -1327,6 +1373,7 @@ impl WritableFileSystem for SharePointFileSystem {
             mode: SharePointUploadMode::UploadSession {
                 chunk_buf: Vec::new(),
                 tx: Some(tx),
+                ack_rx,
                 result_rx,
                 _runtime: owned_runtime,
             },
