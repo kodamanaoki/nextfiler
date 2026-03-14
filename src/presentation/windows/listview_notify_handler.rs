@@ -2,6 +2,7 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::constants::id;
 use crate::presentation::keyboard::constants::KEY_R;
+use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{PaneController, WindowState};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -50,6 +51,7 @@ pub unsafe fn handle(
 
                 if PaneController::go_up(state, active_idx).is_ok() {
                     let _ = PaneController::refresh_active_pane(state, target_name.as_deref());
+                    TreeController::sync_tree_with_current_path(state);
                 }
             }
         }
@@ -87,6 +89,7 @@ pub unsafe fn handle(
                                 state,
                                 target_select_name.as_deref(),
                             );
+                            TreeController::sync_tree_with_current_path(state);
                         }
                     }
                     crate::domain::FileType::Directory => {
@@ -106,6 +109,7 @@ pub unsafe fn handle(
 
                         if PaneController::set_path(state, active_idx, target_path).is_ok() {
                             let _ = PaneController::refresh_active_pane(state, Some(""));
+                            TreeController::sync_tree_with_current_path(state);
                         }
                     }
                     crate::domain::FileType::Archive => {

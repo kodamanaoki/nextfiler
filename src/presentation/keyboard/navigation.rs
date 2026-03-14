@@ -1,6 +1,7 @@
 use super::KeyboardHandler;
 use super::constants::*;
 use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
+use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LRESULT};
@@ -236,6 +237,7 @@ impl KeyboardHandler {
             {
                 Ok(_) => {
                     let _ = PaneController::refresh_active_pane(state, Some(""));
+                    TreeController::sync_tree_with_current_path(state);
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .list_view
