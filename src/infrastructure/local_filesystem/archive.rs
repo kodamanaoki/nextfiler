@@ -65,6 +65,18 @@ pub fn compress_items(
                     .replace('\\', "/");
 
                 if path.is_file() {
+                    let file_size = path.metadata().map(|m| m.len()).unwrap_or(0);
+
+                    if let Some(cb) = progress_callback {
+                        cb(crate::domain::file_system::ProgressInfo {
+                            total_items: total_files,
+                            processed_items: processed,
+                            total_bytes: file_size,
+                            processed_bytes: 0,
+                            current_item_name: name.clone(),
+                        });
+                    }
+
                     zip.start_file(&name, options)
                         .map_err(|e| AppError::ArchiveError(e.to_string()))?;
                     let mut f = File::open(path).map_err(AppError::Io)?;
@@ -77,8 +89,8 @@ pub fn compress_items(
                         cb(crate::domain::file_system::ProgressInfo {
                             total_items: total_files,
                             processed_items: processed,
-                            total_bytes: 0, // サイズ計算はスキップ
-                            processed_bytes: 0,
+                            total_bytes: file_size,
+                            processed_bytes: file_size,
                             current_item_name: name.clone(),
                         });
                     }
@@ -96,6 +108,18 @@ pub fn compress_items(
             }
 
             let name_str = name.to_string_lossy();
+            let file_size = src.metadata().map(|m| m.len()).unwrap_or(0);
+
+            if let Some(cb) = progress_callback {
+                cb(crate::domain::file_system::ProgressInfo {
+                    total_items: total_files,
+                    processed_items: processed,
+                    total_bytes: file_size,
+                    processed_bytes: 0,
+                    current_item_name: name_str.to_string(),
+                });
+            }
+
             zip.start_file(&name_str, options)
                 .map_err(|e| AppError::ArchiveError(e.to_string()))?;
             let mut f = File::open(src).map_err(AppError::Io)?;
@@ -108,8 +132,8 @@ pub fn compress_items(
                 cb(crate::domain::file_system::ProgressInfo {
                     total_items: total_files,
                     processed_items: processed,
-                    total_bytes: 0, // サイズ計算はスキップ
-                    processed_bytes: 0,
+                    total_bytes: file_size,
+                    processed_bytes: file_size,
                     current_item_name: name_str.to_string(),
                 });
             }
@@ -210,6 +234,40 @@ mod tests {
 
         assert_eq!(fs::read_to_string(extracted_file1).unwrap(), "Content 1");
         assert_eq!(fs::read_to_string(extracted_file2).unwrap(), "Content 2");
+    }
+
+    #[test]
+    fn test_compress_items_progress_callback() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("progress_test.txt");
+        let zip_path = temp_dir.path().join("progress_test.zip");
+        let content = b"Hello, progress!";
+        fs::write(&file_path, content).unwrap();
+        let file_size = content.len() as u64;
+
+        let events: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+        compress_items(
+            std::slice::from_ref(&file_path),
+            &zip_path,
+            None,
+            Some(&|info: crate::domain::file_system::ProgressInfo| {
+                events
+                    .lock()
+                    .unwrap()
+                    .push((info.total_bytes, info.processed_bytes));
+            }),
+            None,
+        )
+        .expect("compress failed");
+
+        let events = events.into_inner().unwrap();
+        assert_eq!(events.len(), 2, "コールバックは開始と完了の2回呼ばれる");
+        assert_eq!(events[0], (file_size, 0), "開始時は processed_bytes=0");
+        assert_eq!(
+            events[1],
+            (file_size, file_size),
+            "完了時は processed_bytes=file_size"
+        );
     }
 
     #[test]
