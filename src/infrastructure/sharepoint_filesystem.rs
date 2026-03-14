@@ -1,6 +1,7 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, FileType, WritableFileSystem};
+use crate::domain::virtual_path::VirtualPath;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -540,17 +541,17 @@ impl SharePointFileSystem {
             .ok()
             .map(SystemTime::from);
 
+        let full_item_path = if item_path.is_empty() {
+            gi.name.clone()
+        } else {
+            format!("{}/{}", item_path, gi.name)
+        };
         Ok(FileItem::new(
-            gi.name.clone(),
-            PathBuf::from(format!(
-                "{}|{}|{}",
-                site_url,
-                drive_id_or_name,
-                if item_path.is_empty() {
-                    gi.name
-                } else {
-                    format!("{}/{}", item_path, gi.name)
-                }
+            gi.name,
+            PathBuf::from(VirtualPath::build_sharepoint_url(
+                &site_url,
+                &drive_id_or_name,
+                &full_item_path,
             )),
             file_type,
             gi.size,
@@ -637,15 +638,15 @@ impl SharePointFileSystem {
             )));
         }
 
-        Ok(PathBuf::from(format!(
-            "{}|{}|{}",
-            site_url,
-            drive_id_or_name,
-            if item_path.is_empty() {
-                name.to_string()
-            } else {
-                format!("{}/{}", item_path, name)
-            }
+        let full_item_path = if item_path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{}", item_path, name)
+        };
+        Ok(PathBuf::from(VirtualPath::build_sharepoint_url(
+            &site_url,
+            &drive_id_or_name,
+            &full_item_path,
         )))
     }
 
@@ -1050,10 +1051,11 @@ impl SharePointFileSystem {
 
             items.push(FileItem::new(
                 gi.name,
-                PathBuf::from(format!(
-                    "{}|{}|{}",
-                    site_url, drive_id_or_name, new_item_path
-                )), // Navigatorは '|' 区切りのパスを受け取る
+                PathBuf::from(VirtualPath::build_sharepoint_url(
+                    &site_url,
+                    &drive_id_or_name,
+                    &new_item_path,
+                )),
                 file_type,
                 gi.size,
                 last_modified,
@@ -1617,7 +1619,7 @@ mod tests {
 
         assert_eq!(
             created_path.to_string_lossy(),
-            "testsite|testdrive|folder/newfile.txt"
+            "https://testsite/testdrive/folder/newfile.txt"
         );
         _mock_create.assert_async().await;
     }
