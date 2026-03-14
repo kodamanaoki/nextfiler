@@ -1341,8 +1341,8 @@ impl WritableFileSystem for SharePointFileSystem {
                     callback(crate::domain::file_system::ProgressInfo {
                         total_items: total,
                         processed_items: i + 1,
-                        total_bytes: 0,
-                        processed_bytes: 0,
+                        total_bytes: 1,
+                        processed_bytes: 1,
                         current_item_name: src
                             .file_name()
                             .unwrap_or_default()
