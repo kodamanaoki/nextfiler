@@ -168,16 +168,7 @@ pub fn extract_items(
             .by_index(i)
             .map_err(|e| AppError::ArchiveError(e.to_string()))?;
         let name = file.name().to_string();
-
-        if let Some(cb) = progress_callback {
-            cb(crate::domain::file_system::ProgressInfo {
-                total_items: total_files,
-                processed_items: i + 1,
-                total_bytes: 0,
-                processed_bytes: 0,
-                current_item_name: name.clone(),
-            });
-        }
+        let file_size = file.size();
 
         let outpath = match file.enclosed_name() {
             Some(path) => dest.join(path),
@@ -194,6 +185,16 @@ pub fn extract_items(
             }
             let mut outfile = std::fs::File::create(&outpath).map_err(AppError::Io)?;
             std::io::copy(&mut file, &mut outfile).map_err(AppError::Io)?;
+        }
+
+        if let Some(cb) = progress_callback {
+            cb(crate::domain::file_system::ProgressInfo {
+                total_items: total_files,
+                processed_items: i + 1,
+                total_bytes: file_size,
+                processed_bytes: file_size,
+                current_item_name: name,
+            });
         }
     }
     Ok(())
@@ -267,6 +268,50 @@ mod tests {
             events[1],
             (file_size, file_size),
             "完了時は processed_bytes=file_size"
+        );
+    }
+
+    #[test]
+    fn test_extract_items_progress_callback() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("extract_progress_test.txt");
+        let zip_path = temp_dir.path().join("extract_progress_test.zip");
+        let dest_dir = temp_dir.path().join("dest_extract_progress");
+        let content = b"Hello, extract progress!";
+        fs::write(&file_path, content).unwrap();
+        let file_size = content.len() as u64;
+
+        compress_items(
+            std::slice::from_ref(&file_path),
+            &zip_path,
+            None,
+            None,
+            None,
+        )
+        .expect("compress failed");
+
+        fs::create_dir_all(&dest_dir).unwrap();
+        let events: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+        extract_items(
+            &zip_path,
+            &dest_dir,
+            None,
+            Some(&|info: crate::domain::file_system::ProgressInfo| {
+                events
+                    .lock()
+                    .unwrap()
+                    .push((info.total_bytes, info.processed_bytes));
+            }),
+            None,
+        )
+        .expect("extract failed");
+
+        let events = events.into_inner().unwrap();
+        assert_eq!(events.len(), 1, "コールバックは展開後に1回呼ばれる");
+        assert_eq!(
+            events[0],
+            (file_size, file_size),
+            "展開後は total_bytes=processed_bytes=file_size"
         );
     }
 
