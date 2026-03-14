@@ -170,7 +170,11 @@ impl WritableFileSystem for LocalFileSystem {
         crud::update_timestamps(path, created, modified, accessed, owner)
     }
 
-    fn open_write(&self, path: &Path) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+    fn open_write(
+        &self,
+        path: &Path,
+        _size_hint: Option<u64>,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
         // Create a new file or truncate existing
         let file = std::fs::File::create(path).map_err(AppError::Io)?;
         Ok(Box::new(file))

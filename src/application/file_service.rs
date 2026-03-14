@@ -497,7 +497,7 @@ fn join_dest_path(dest: &std::path::Path, name: &str) -> PathBuf {
     }
 }
 
-fn cross_fs_copy_items(
+pub(crate) fn cross_fs_copy_items(
     srcs: Vec<PathBuf>,
     src_fs: Arc<dyn FileSystem>,
     dest_dir: PathBuf,
@@ -544,10 +544,12 @@ fn cross_fs_copy_items(
             // create directory
             let _ = w_dest_fs.create_dir(&target_path, None);
 
-            // list inner
+            // list inner (skip parent-dir ".." entries to avoid infinite recursion)
             if let Ok(children) = src_fs.list_directory(&src_path) {
                 for child in children {
-                    copy_queue.push((child.path, target_path.clone()));
+                    if child.file_type != crate::domain::file_system::FileType::ParentDir {
+                        copy_queue.push((child.path, target_path.clone()));
+                    }
                 }
             }
         } else {
@@ -561,7 +563,7 @@ fn cross_fs_copy_items(
             });
 
             let mut reader = src_fs.open_read(&src_path)?;
-            let mut writer = w_dest_fs.open_write(&target_path)?;
+            let mut writer = w_dest_fs.open_write(&target_path, Some(item.size))?;
 
             let mut chunk = [0u8; 8192];
             loop {

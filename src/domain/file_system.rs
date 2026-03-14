@@ -214,8 +214,15 @@ pub trait WritableFileSystem: Send + Sync {
     /// Set file attributes
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError>;
 
-    /// Open a path for writing bytes
-    fn open_write(&self, _path: &Path) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+    /// Open a path for writing bytes.
+    /// `size_hint` is the expected total byte count of the file being written;
+    /// implementations may use it to select an optimal upload strategy (e.g.
+    /// resumable upload sessions for large files).
+    fn open_write(
+        &self,
+        _path: &Path,
+        _size_hint: Option<u64>,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
         Err(AppError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "Write operation is not supported by this file system",

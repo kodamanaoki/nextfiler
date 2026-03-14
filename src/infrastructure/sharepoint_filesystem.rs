@@ -63,11 +63,121 @@ use std::sync::RwLock;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+/// Files up to this size use the simple PUT endpoint (Graph API limit: 4 MB).
+const SIMPLE_UPLOAD_LIMIT: usize = 4 * 1024 * 1024;
+/// Each upload-session chunk must be a multiple of 320 KiB; 10 MiB = 32 × 320 KiB.
+const SESSION_CHUNK_SIZE: usize = 10 * 1024 * 1024;
+
 pub struct SharePointWriter {
     buffer: std::io::Cursor<Vec<u8>>,
+    /// Graph API content URL: `{base}/drives/{id}/root:/{path}:/content`
     url: String,
     auth_service: Arc<AuthService>,
     client: reqwest::Client,
+    /// Expected file size forwarded by the caller; used to choose the upload strategy.
+    size_hint: Option<u64>,
+}
+
+async fn do_simple_put(
+    client: &reqwest::Client,
+    token: &str,
+    url: &str,
+    bytes: Vec<u8>,
+) -> std::io::Result<()> {
+    let response = client
+        .put(url)
+        .bearer_auth(token)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    if !response.status().is_success() {
+        let err = response.text().await.unwrap_or_default();
+        return Err(std::io::Error::other(format!(
+            "Failed to upload to SharePoint: {}",
+            err
+        )));
+    }
+    Ok(())
+}
+
+async fn do_upload_session(
+    client: &reqwest::Client,
+    auth_service: &AuthService,
+    content_url: &str,
+    bytes: Vec<u8>,
+) -> std::io::Result<()> {
+    // Derive session-creation URL from the content URL:
+    // ".../root:/{path}:/content"  →  ".../root:/{path}:/createUploadSession"
+    let session_url = content_url.replace(":/content", ":/createUploadSession");
+
+    let token = auth_service
+        .get_access_token()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    #[derive(serde::Deserialize)]
+    struct UploadSession {
+        #[serde(rename = "uploadUrl")]
+        upload_url: String,
+    }
+
+    let session_body = serde_json::json!({
+        "item": { "@microsoft.graph.conflictBehavior": "replace" }
+    });
+
+    let session_resp = client
+        .post(&session_url)
+        .bearer_auth(&token)
+        .json(&session_body)
+        .send()
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    if !session_resp.status().is_success() {
+        let err = session_resp.text().await.unwrap_or_default();
+        return Err(std::io::Error::other(format!(
+            "Failed to create upload session: {}",
+            err
+        )));
+    }
+
+    let session: UploadSession = session_resp
+        .json()
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    let total = bytes.len();
+    let mut offset = 0usize;
+
+    while offset < total {
+        let end = (offset + SESSION_CHUNK_SIZE).min(total);
+        let chunk = bytes[offset..end].to_vec();
+        let range = format!("bytes {}-{}/{}", offset, end - 1, total);
+
+        let resp = client
+            .put(&session.upload_url)
+            .header("Content-Range", &range)
+            .header("Content-Length", chunk.len().to_string())
+            .body(chunk)
+            .send()
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+        let status = resp.status();
+        // 200 OK / 201 Created = done; 202 Accepted = more chunks expected
+        if !status.is_success() {
+            let err = resp.text().await.unwrap_or_default();
+            return Err(std::io::Error::other(format!(
+                "Upload session chunk failed (range {}): {}",
+                range, err
+            )));
+        }
+
+        offset = end;
+    }
+
+    Ok(())
 }
 
 impl std::io::Write for SharePointWriter {
@@ -81,31 +191,22 @@ impl std::io::Write for SharePointWriter {
             return Ok(());
         }
 
+        let use_session = bytes.len() > SIMPLE_UPLOAD_LIMIT
+            || self.size_hint.is_some_and(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
+
         let auth_service = self.auth_service.clone();
         let client = self.client.clone();
         let url = self.url.clone();
 
         block_on_async(async move {
-            let token = auth_service
-                .get_access_token()
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-            let response = client
-                .put(&url)
-                .bearer_auth(token)
-                .body(bytes)
-                .send()
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-
-            if !response.status().is_success() {
-                let err = response.text().await.unwrap_or_default();
-                return Err(std::io::Error::other(format!(
-                    "Failed to upload to SharePoint: {}",
-                    err
-                )));
+            if use_session {
+                do_upload_session(&client, &auth_service, &url, bytes).await
+            } else {
+                let token = auth_service
+                    .get_access_token()
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                do_simple_put(&client, &token, &url, bytes).await
             }
-            Ok(())
         })?;
 
         // Clear buffer
@@ -132,7 +233,6 @@ impl SharePointFileSystem {
         }
     }
 
-    #[cfg(test)]
     pub fn with_base_url(mut self, url: &str) -> Self {
         self.base_url = url.to_string();
         self
@@ -892,7 +992,11 @@ impl WritableFileSystem for SharePointFileSystem {
         block_on_async(self.create_file_async(parent_path, base_name))
     }
 
-    fn open_write(&self, path: &Path) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+    fn open_write(
+        &self,
+        path: &Path,
+        size_hint: Option<u64>,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
         block_on_async(async {
             let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(path);
             let drive_id = self
@@ -915,6 +1019,7 @@ impl WritableFileSystem for SharePointFileSystem {
                 url,
                 auth_service: self.auth_service.clone(),
                 client: self.client.clone(),
+                size_hint,
             }) as Box<dyn std::io::Write + Send>)
         })
     }
