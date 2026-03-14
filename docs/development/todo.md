@@ -1,7 +1,6 @@
 # Nextfiler TODO List
 
 ## 🧪 テスト拡充 (Testing)
-- [x] **[SP-007] SharePoint 認証フロー E2E 疎通確認**: 実機での初回ログイン・セッション復元・ブラウズ・ログアウトの手動テスト
 
 ## 🔧 リファクタリング (Refactoring)
 
@@ -13,13 +12,6 @@
 - [ ] **ブックマーク**: 頻繁にアクセスするパスを登録・ジャンプできる機能（履歴とは別管理）
 - [ ] **コマンドパレット**: `Ctrl+Shift+P` 等で全コマンドを検索・実行できるインターフェース
 - [ ] **キーバインディング**: ユーザー設定ファイルによるショートカットキーのフルカスタマイズ
-
-### 進捗ダイアログ（ファイルサイズバー）
-- [x] **[PB-001] cross_fs_copy_items のサイズバーを per-file 化**: `src/application/file_service.rs` の `cross_fs_copy_items` 関数（L500付近）で、現在は `total_bytes`=全ファイル合計・`processed_bytes`=累積値になっているが、`total_bytes`=現在処理中ファイルのサイズ・`processed_bytes`=そのファイルの読み込み済みバイト数（チャンク毎にリセット）に変更する。
-- [x] **[PB-002] compress_items にバイト進捗を追加**: `src/infrastructure/local_filesystem/archive.rs` の `compress_items` 関数で `total_bytes`/`processed_bytes` が 0 固定になっている。各ファイルの圧縮前に `total_bytes=metadata().len(), processed_bytes=0` でコールバックを呼び、圧縮後の既存コールバックで `processed_bytes=file_size`（100%）を通知するよう修正する。
-- [x] **[PB-003] extract_items にバイト進捗を追加**: `src/infrastructure/local_filesystem/archive.rs` の `extract_items` 関数で `total_bytes`/`processed_bytes` が 0 固定かつコールバックが展開**前**に呼ばれている。`file.size()`（zip エントリの非圧縮サイズ）を使い、展開**後**に `total_bytes=file.size(), processed_bytes=file.size()` でコールバックを呼ぶよう修正する。
-- [x] **[PB-004] SharePoint copy_item_async の進捗コメント整備**: `src/infrastructure/sharepoint_filesystem.rs` の `copy_item_async` 関数（L756付近）で `total_bytes: 100, processed_bytes: percent` という百分率代用が実バイト数と誤解されないようコメントを整理する。Graph API の監視レスポンスには実バイト数がないため現行方式（百分率スケール）を維持しつつ意図を明確化する。
-- [x] **[PB-005] SharePoint move_items の完了時にサイズバーを 100% にする**: `src/infrastructure/sharepoint_filesystem.rs` の `move_items` 関数（L1337付近）で move 完了後のコールバックが `total_bytes: 0, processed_bytes: 0` のまま。サーバー側処理でバイト転送データがないため、完了通知として `total_bytes: 1, processed_bytes: 1` に変更しサイズバーが完了時に満杯になるよう修正する。
 
 ### ファイル操作
 
@@ -36,17 +28,7 @@
 ### ファイルシステム拡張
 - [ ] **シェルネームスペース**: シェルネームスペース（ゴミ箱、PCなど）のブラウズ対応
 - [ ] **圧縮ファイル**: 圧縮ファイルの中身をフォルダーとしてブラウズ
-- [ ] **クラウドストレージ**: Google Drive, OneDrive, iCloud, SharePoint等への対応
-  - [x] SharePoint / OneDrive: バックエンドのファイルシステム統合とGraph APIアクセス(読取専用)
-  - [x] **[SP-002]** SharePoint / OneDrive: 認証ダイアログUI統合（ログイン成功→UIスレッド通知→SharePointFS有効化）
-  - [x] **[SP-003]** SharePoint / OneDrive: スタブ操作の具象化（`exists`, `get_item`, `create_dir`, `list_drives` 等を Graph API で実装）
-  - [ ] **[SP-004]** SharePoint / OneDrive: ドライブバーまたはツリービューからサイト・ドライブ一覧へのアクセス実装
-  - [x] **[SP-005]** SharePoint / OneDrive: トークン自動リフレッシュのバックグラウンド実行
-  - [x] **[SP-006]** SharePoint / OneDrive: ログイン状態のステータスバー表示
-  - [x] **[SP-008]** SharePoint / OneDrive: Graph APIのモックテスト（自動テスト）導入
-  - [x] **[SP-009]** SharePoint / OneDrive: コピー操作の非同期進捗監視の実装
-  - [x] **[SP-010]** SharePoint / OneDrive: OAuth 認証時のユーザー名称取得とステータスバー表示の改善
-  - [x] **[SP-012]** SharePoint / OneDrive: 認証完了後のブラウザタブ自動クローズ
+- [ ] **クラウドストレージ**: Google Drive, OneDrive, iCloud等への対応
 - [ ] **ネットワークプロトコル**: FTP, SMB, HTTP等への対応
 - [ ] **検索フォルダー**: 検索結果を仮想フォルダーとして扱う機能
 - [ ] **ファイルタグ付け**: OSの階層構造に依存しないファイル/フォルダへのタグ付けと抽出機能
@@ -73,7 +55,3 @@
 - [ ] **マウスジェスチャー/サイドボタン対応**: 進む/戻るサイドボタンでのナビゲーション履歴移動、右ボタン+ホイールでのタブ切り替え等のジェスチャー機能
 
 ## 🐛 バグ修正 (Bug Fixes)
-- [x] **[SP-011]** SharePoint 認証待ちダイアログへのUIフォント未適用
-- [x] **[SP-013]** SharePoint ナびゲーション時のblock_onランタイムパニック
-- [x] **[SP-014]** ログイン済み状態での重複ログイン制御
-
