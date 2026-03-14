@@ -11,6 +11,12 @@ pub struct MockFileSystem {
     pub calls: Arc<Mutex<Vec<CallLog>>>,
     pub should_fail: Arc<Mutex<bool>>,
     pub errors: Arc<Mutex<HashMap<PathBuf, String>>>,
+    /// Pre-populated byte data served by `open_read()`.
+    pub read_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
+    /// Byte data written via `open_write()` / `MockWriter::flush()`.
+    pub write_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
+    /// When true, `open_write()` returns a `PermissionDenied` error.
+    pub open_write_fail: Arc<Mutex<bool>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +34,31 @@ pub enum CallLog {
     UpdateTimestamps(PathBuf),
     CompressItems(Vec<PathBuf>, PathBuf),
     ExtractItems(PathBuf, PathBuf),
+    OpenRead(PathBuf),
+    OpenWrite(PathBuf),
+}
+
+/// In-memory writer that accumulates bytes and commits them to `MockFileSystem::write_data`
+/// on `flush()`.
+struct MockWriter {
+    buf: Vec<u8>,
+    storage: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
+    path: PathBuf,
+}
+
+impl std::io::Write for MockWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.storage
+            .lock()
+            .unwrap()
+            .insert(self.path.clone(), self.buf.clone());
+        Ok(())
+    }
 }
 
 impl MockFileSystem {
@@ -37,6 +68,9 @@ impl MockFileSystem {
             calls: Arc::new(Mutex::new(Vec::new())),
             should_fail: Arc::new(Mutex::new(false)),
             errors: Arc::new(Mutex::new(HashMap::new())),
+            read_data: Arc::new(Mutex::new(HashMap::new())),
+            write_data: Arc::new(Mutex::new(HashMap::new())),
+            open_write_fail: Arc::new(Mutex::new(false)),
         }
     }
 
@@ -50,6 +84,16 @@ impl MockFileSystem {
 
     pub fn set_error(&self, path: PathBuf, error: String) {
         self.errors.lock().unwrap().insert(path, error);
+    }
+
+    /// Pre-populate a file's byte content so that `open_read()` can serve it.
+    pub fn set_read_data(&self, path: PathBuf, data: Vec<u8>) {
+        self.read_data.lock().unwrap().insert(path, data);
+    }
+
+    /// Retrieve bytes written to `path` by a `MockWriter`.
+    pub fn get_write_data(&self, path: &Path) -> Option<Vec<u8>> {
+        self.write_data.lock().unwrap().get(path).cloned()
     }
 }
 
@@ -106,16 +150,47 @@ impl FileSystem for MockFileSystem {
             return Err(AppError::Unknown("Mock error: get_item".to_string()));
         }
 
+        // Report the actual size of pre-populated read_data if present.
+        let size = self
+            .read_data
+            .lock()
+            .unwrap()
+            .get(path)
+            .map(|d| d.len() as u64)
+            .unwrap_or(0);
+
         Ok(FileItem::new(
             path.file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "mock".to_string()),
             path.to_path_buf(),
             FileType::File,
-            0,
+            size,
             None,
             0,
         ))
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::OpenRead(path.to_path_buf()));
+
+        let data = self
+            .read_data
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .ok_or_else(|| {
+                AppError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("MockFileSystem: no read_data for {}", path.display()),
+                ))
+            })?;
+
+        Ok(Box::new(std::io::Cursor::new(data)))
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
@@ -334,6 +409,32 @@ impl WritableFileSystem for MockFileSystem {
             ));
         }
         Ok(())
+    }
+
+    fn open_write(
+        &self,
+        path: &Path,
+        _size_hint: Option<u64>,
+        _progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        _cancellation_token: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(CallLog::OpenWrite(path.to_path_buf()));
+
+        if *self.open_write_fail.lock().unwrap() {
+            return Err(AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Mock open_write failure",
+            )));
+        }
+
+        Ok(Box::new(MockWriter {
+            buf: Vec::new(),
+            storage: self.write_data.clone(),
+            path: path.to_path_buf(),
+        }))
     }
 }
 

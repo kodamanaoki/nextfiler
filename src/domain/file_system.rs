@@ -1,5 +1,6 @@
 use super::error::AppError;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
@@ -218,10 +219,15 @@ pub trait WritableFileSystem: Send + Sync {
     /// `size_hint` is the expected total byte count of the file being written;
     /// implementations may use it to select an optimal upload strategy (e.g.
     /// resumable upload sessions for large files).
+    /// `progress_callback` is called with the number of bytes confirmed uploaded
+    /// to the server after each chunk. `cancellation_token` allows the upload
+    /// to be interrupted between chunks.
     fn open_write(
         &self,
         _path: &Path,
         _size_hint: Option<u64>,
+        _progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        _cancellation_token: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
         Err(AppError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,

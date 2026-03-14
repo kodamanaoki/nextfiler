@@ -563,7 +563,7 @@ pub(crate) fn cross_fs_copy_items(
             });
 
             let mut reader = src_fs.open_read(&src_path)?;
-            let mut writer = w_dest_fs.open_write(&target_path, Some(item.size))?;
+            let mut writer = w_dest_fs.open_write(&target_path, Some(item.size), None, None)?;
 
             let mut chunk = [0u8; 8192];
             loop {

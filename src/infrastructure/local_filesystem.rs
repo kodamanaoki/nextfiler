@@ -174,6 +174,8 @@ impl WritableFileSystem for LocalFileSystem {
         &self,
         path: &Path,
         _size_hint: Option<u64>,
+        _progress_callback: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
+        _cancellation_token: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
         // Create a new file or truncate existing
         let file = std::fs::File::create(path).map_err(AppError::Io)?;

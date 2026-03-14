@@ -67,15 +67,35 @@ use std::time::Duration;
 const SIMPLE_UPLOAD_LIMIT: usize = 4 * 1024 * 1024;
 /// Each upload-session chunk must be a multiple of 320 KiB; 10 MiB = 32 × 320 KiB.
 const SESSION_CHUNK_SIZE: usize = 10 * 1024 * 1024;
+/// Maximum number of retry attempts for a failed chunk upload.
+const MAX_CHUNK_RETRIES: u32 = 3;
+
+/// Internal upload strategy for [`SharePointWriter`].
+enum SharePointUploadMode {
+    /// Files ≤ SIMPLE_UPLOAD_LIMIT: buffer everything then use a single PUT on flush.
+    SimplePut {
+        buffer: Vec<u8>,
+        url: String,
+        auth_service: Arc<AuthService>,
+        client: reqwest::Client,
+    },
+    /// Files > SIMPLE_UPLOAD_LIMIT: stream chunks to a background Tokio task that
+    /// owns the upload session, so the caller's thread is never blocked by HTTP I/O.
+    UploadSession {
+        /// Accumulates bytes until SESSION_CHUNK_SIZE is reached.
+        chunk_buf: Vec<u8>,
+        /// Sending side; set to `None` in `flush()` to signal EOF to the background task.
+        tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+        /// Receives the final upload result from the background task.
+        result_rx: std::sync::mpsc::Receiver<std::io::Result<()>>,
+        /// Owned runtime created when no Tokio context was available at construction time.
+        /// Kept alive here so the background task continues running until `flush()` completes.
+        _runtime: Option<tokio::runtime::Runtime>,
+    },
+}
 
 pub struct SharePointWriter {
-    buffer: std::io::Cursor<Vec<u8>>,
-    /// Graph API content URL: `{base}/drives/{id}/root:/{path}:/content`
-    url: String,
-    auth_service: Arc<AuthService>,
-    client: reqwest::Client,
-    /// Expected file size forwarded by the caller; used to choose the upload strategy.
-    size_hint: Option<u64>,
+    mode: SharePointUploadMode,
 }
 
 async fn do_simple_put(
@@ -102,13 +122,12 @@ async fn do_simple_put(
     Ok(())
 }
 
-async fn do_upload_session(
+/// Creates a Graph API resumable upload session and returns the `uploadUrl`.
+async fn create_upload_session(
     client: &reqwest::Client,
     auth_service: &AuthService,
     content_url: &str,
-    bytes: Vec<u8>,
-) -> std::io::Result<()> {
-    // Derive session-creation URL from the content URL:
+) -> std::io::Result<String> {
     // ".../root:/{path}:/content"  →  ".../root:/{path}:/createUploadSession"
     let session_url = content_url.replace(":/content", ":/createUploadSession");
 
@@ -147,74 +166,189 @@ async fn do_upload_session(
         .await
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
-    let total = bytes.len();
-    let mut offset = 0usize;
+    Ok(session.upload_url)
+}
 
-    while offset < total {
-        let end = (offset + SESSION_CHUNK_SIZE).min(total);
-        let chunk = bytes[offset..end].to_vec();
-        let range = format!("bytes {}-{}/{}", offset, end - 1, total);
+/// Background Tokio task that receives file chunks and uploads them to an
+/// already-created Graph API upload session.  Runs entirely on the existing
+/// Tokio runtime — no `block_on_async` is used here.
+async fn background_upload_task(
+    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    result_tx: std::sync::mpsc::Sender<std::io::Result<()>>,
+    client: reqwest::Client,
+    upload_url: String,
+    total_size: Option<u64>,
+    progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    cancellation_token: Option<Arc<std::sync::atomic::AtomicBool>>,
+) {
+    let mut offset: u64 = 0;
+    let mut upload_result: std::io::Result<()> = Ok(());
 
-        let resp = client
-            .put(&session.upload_url)
-            .header("Content-Range", &range)
-            .header("Content-Length", chunk.len().to_string())
-            .body(chunk)
-            .send()
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?;
+    // Peek-ahead: hold the current chunk until we know whether the next chunk
+    // exists, so we can set a concrete total in the final Content-Range.
+    let mut pending: Option<Vec<u8>> = rx.recv().await;
 
-        let status = resp.status();
-        // 200 OK / 201 Created = done; 202 Accepted = more chunks expected
-        if !status.is_success() {
-            let err = resp.text().await.unwrap_or_default();
-            return Err(std::io::Error::other(format!(
-                "Upload session chunk failed (range {}): {}",
-                range, err
-            )));
+    loop {
+        let chunk = match pending.take() {
+            None => break, // channel drained → all chunks uploaded
+            Some(c) => c,
+        };
+
+        // Check cancellation before uploading this chunk.
+        if cancellation_token
+            .as_ref()
+            .is_some_and(|t| t.load(Ordering::Relaxed))
+        {
+            upload_result = Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Upload cancelled",
+            ));
+            break;
         }
 
-        offset = end;
+        // Receive the next chunk to determine whether the current one is last.
+        let next = rx.recv().await;
+        let is_last = next.is_none();
+
+        // Build the Content-Range header value.
+        let chunk_len = chunk.len() as u64;
+        let range_end = offset + chunk_len - 1;
+        let total_str = if let Some(t) = total_size {
+            t.to_string()
+        } else if is_last {
+            // Compute the concrete total from what we have uploaded so far.
+            (offset + chunk_len).to_string()
+        } else {
+            "*".to_string()
+        };
+        let range = format!("bytes {}-{}/{}", offset, range_end, total_str);
+
+        // Upload this chunk with up to MAX_CHUNK_RETRIES retry attempts.
+        let mut attempt = 0u32;
+        let chunk_result: std::io::Result<()> = loop {
+            attempt += 1;
+            let resp = client
+                .put(&upload_url)
+                .header("Content-Range", &range)
+                .header("Content-Length", chunk_len.to_string())
+                .body(chunk.clone())
+                .send()
+                .await;
+
+            match resp {
+                Err(e) if attempt < MAX_CHUNK_RETRIES => {
+                    tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                }
+                Err(e) => break Err(std::io::Error::other(e.to_string())),
+                Ok(r) => {
+                    let status = r.status();
+                    // 200 OK / 201 Created = done; 202 Accepted = more chunks expected.
+                    if status.is_success() {
+                        break Ok(());
+                    } else if status.is_server_error() && attempt < MAX_CHUNK_RETRIES {
+                        tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+                    } else {
+                        let body = r.text().await.unwrap_or_default();
+                        break Err(std::io::Error::other(format!(
+                            "Upload chunk failed ({}): {}",
+                            range, body
+                        )));
+                    }
+                }
+            }
+        };
+
+        match chunk_result {
+            Ok(()) => {
+                offset += chunk_len;
+                if let Some(cb) = &progress_callback {
+                    cb(chunk_len);
+                }
+                pending = next;
+            }
+            Err(e) => {
+                upload_result = Err(e);
+                // Drain the receiver so any blocking_send in the caller can unblock.
+                drop(next);
+                while rx.recv().await.is_some() {}
+                break;
+            }
+        }
     }
 
-    Ok(())
+    // Send the result back to flush() which is blocking on result_rx.recv().
+    let _ = result_tx.send(upload_result);
 }
 
 impl std::io::Write for SharePointWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.buffer.write(buf)
+        match &mut self.mode {
+            SharePointUploadMode::SimplePut { buffer, .. } => {
+                buffer.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            SharePointUploadMode::UploadSession { chunk_buf, tx, .. } => {
+                chunk_buf.extend_from_slice(buf);
+                // Send full SESSION_CHUNK_SIZE chunks eagerly to the background task.
+                // blocking_send is safe here because write() is always called from a
+                // synchronous (non-async) context — typically tokio::task::spawn_blocking.
+                while chunk_buf.len() >= SESSION_CHUNK_SIZE {
+                    let chunk: Vec<u8> = chunk_buf.drain(..SESSION_CHUNK_SIZE).collect();
+                    if let Some(sender) = tx.as_ref() {
+                        sender.blocking_send(chunk).map_err(|_| {
+                            std::io::Error::other("Upload task terminated unexpectedly")
+                        })?;
+                    }
+                }
+                Ok(buf.len())
+            }
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        let bytes = self.buffer.get_ref().clone();
-        if bytes.is_empty() {
-            return Ok(());
-        }
-
-        let use_session = bytes.len() > SIMPLE_UPLOAD_LIMIT
-            || self
-                .size_hint
-                .is_some_and(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
-
-        let auth_service = self.auth_service.clone();
-        let client = self.client.clone();
-        let url = self.url.clone();
-
-        block_on_async(async move {
-            if use_session {
-                do_upload_session(&client, &auth_service, &url, bytes).await
-            } else {
-                let token = auth_service
-                    .get_access_token()
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                do_simple_put(&client, &token, &url, bytes).await
+        match &mut self.mode {
+            SharePointUploadMode::SimplePut {
+                buffer,
+                url,
+                auth_service,
+                client,
+            } => {
+                if buffer.is_empty() {
+                    return Ok(());
+                }
+                let bytes = std::mem::take(buffer);
+                let auth_service = auth_service.clone();
+                let client = client.clone();
+                let url = url.clone();
+                // Small file: a single block_on_async for one PUT is acceptable.
+                block_on_async(async move {
+                    let token = auth_service
+                        .get_access_token()
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    do_simple_put(&client, &token, &url, bytes).await
+                })
             }
-        })?;
-
-        // Clear buffer
-        self.buffer.get_mut().clear();
-        self.buffer.set_position(0);
-        Ok(())
+            SharePointUploadMode::UploadSession {
+                chunk_buf,
+                tx,
+                result_rx,
+                ..
+            } => {
+                // Send any remaining bytes as the final chunk.
+                let remaining = std::mem::take(chunk_buf);
+                if !remaining.is_empty() && let Some(sender) = tx.as_ref() {
+                    sender.blocking_send(remaining).map_err(|_| {
+                        std::io::Error::other("Upload task terminated unexpectedly")
+                    })?;
+                }
+                // Close the channel: dropping the sender signals EOF to the background task.
+                *tx = None;
+                // Block until the background task sends its result.
+                result_rx
+                    .recv()
+                    .map_err(|_| std::io::Error::other("Upload task did not return a result"))?
+            }
+        }
     }
 }
 
@@ -998,8 +1132,12 @@ impl WritableFileSystem for SharePointFileSystem {
         &self,
         path: &Path,
         size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
-        block_on_async(async {
+        // Resolve drive ID: block_on_async is acceptable here because we are only
+        // making a metadata API call, not streaming any file data.
+        let (url, use_session) = block_on_async(async {
             let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(path);
             let drive_id = self
                 .resolve_drive_id_cached(&site_url, &drive_id_or_name)
@@ -1016,14 +1154,73 @@ impl WritableFileSystem for SharePointFileSystem {
                 self.base_url, drive_id, item_path
             );
 
-            Ok(Box::new(SharePointWriter {
-                buffer: std::io::Cursor::new(Vec::new()),
-                url,
-                auth_service: self.auth_service.clone(),
-                client: self.client.clone(),
-                size_hint,
-            }) as Box<dyn std::io::Write + Send>)
-        })
+            // Use the resumable session path when the file is known to be large or
+            // when size is unknown (safe default to avoid OOM on very large files).
+            let use_session = size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
+            Ok((url, use_session))
+        })?;
+
+        if !use_session {
+            return Ok(Box::new(SharePointWriter {
+                mode: SharePointUploadMode::SimplePut {
+                    buffer: Vec::new(),
+                    url,
+                    auth_service: self.auth_service.clone(),
+                    client: self.client.clone(),
+                },
+            }));
+        }
+
+        // Create the upload session upfront: another single metadata call.
+        let upload_url = block_on_async(async {
+            create_upload_session(&self.client, &self.auth_service, &url)
+                .await
+                .map_err(AppError::Io)
+        })?;
+
+        // Channel for sending file chunks to the background upload task.
+        // Capacity 2: provides backpressure so at most 2 chunks are buffered in flight.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        // Channel for the background task to return its final result to flush().
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
+
+        // Spawn the background upload task on the existing Tokio runtime.
+        // If no runtime is available (e.g., in synchronous unit tests), create a
+        // temporary multi-threaded runtime owned by the writer.
+        let client = self.client.clone();
+        let task_future = background_upload_task(
+            rx,
+            result_tx,
+            client,
+            upload_url,
+            size_hint,
+            progress_callback,
+            cancellation_token,
+        );
+
+        let owned_runtime = match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn(task_future);
+                None
+            }
+            Err(_) => {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+                rt.spawn(task_future);
+                Some(rt)
+            }
+        };
+
+        Ok(Box::new(SharePointWriter {
+            mode: SharePointUploadMode::UploadSession {
+                chunk_buf: Vec::new(),
+                tx: Some(tx),
+                result_rx,
+                _runtime: owned_runtime,
+            },
+        }))
     }
 
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {

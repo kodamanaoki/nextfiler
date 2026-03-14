@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
 use std::sync::Arc;
 use std::time::Duration;
@@ -918,25 +918,168 @@ mod sharepoint_copy_tests {
         let dest_fs: Arc<dyn FileSystem> = Arc::new(create_sp_fs(&base_url));
 
         let dest_dir = PathBuf::from("testsite|testdrive|dest");
-        let result = cross_fs_copy_items(
-            vec![src_file],
-            src_fs,
-            dest_dir,
-            dest_fs,
-            &callback,
-            None,
-        );
+        let result =
+            cross_fs_copy_items(vec![src_file], src_fs, dest_dir, dest_fs, &callback, None);
 
         assert!(result.is_ok(), "copy failed: {:?}", result);
         let logs = progress_log.lock().unwrap();
-        assert!(
-            !logs.is_empty(),
-            "expected at least one progress callback"
-        );
+        assert!(!logs.is_empty(), "expected at least one progress callback");
         let last = logs.last().unwrap();
         assert!(
             last.processed_bytes > 0,
             "expected processed_bytes > 0 in final callback"
         );
+    }
+}
+
+// ── Tests for cross_fs_copy_items using two MockFileSystems ────────────────
+#[cfg(test)]
+mod mock_cross_fs_tests {
+    use super::super::cross_fs_copy_items;
+    use crate::domain::error::AppError;
+    use crate::domain::file_system::FileSystem;
+    use crate::tests::mocks::MockFileSystem;
+    use std::path::PathBuf;
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    /// Helper: build two MockFileSystems with distinct type IDs.
+    /// MockFileSystem always returns the same TypeId, so we need a thin
+    /// newtype wrapper for the destination to make `is_same_filesystem` return false.
+    struct DestMockFs(MockFileSystem);
+
+    impl crate::domain::file_system::FileSystem for DestMockFs {
+        fn list_directory(&self, path: &std::path::Path) -> Result<Vec<crate::domain::file_system::FileItem>, AppError> {
+            self.0.list_directory(path)
+        }
+        fn exists(&self, path: &std::path::Path) -> bool { self.0.exists(path) }
+        fn list_drives(&self) -> Result<Vec<String>, AppError> { self.0.list_drives() }
+        fn get_item(&self, path: &std::path::Path) -> Result<crate::domain::file_system::FileItem, AppError> {
+            self.0.get_item(path)
+        }
+        fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
+            Some(&self.0)
+        }
+        fn open_read(&self, path: &std::path::Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+            self.0.open_read(path)
+        }
+        fn fs_type_id(&self) -> std::any::TypeId {
+            std::any::TypeId::of::<Self>()
+        }
+    }
+
+    #[test]
+    fn test_cross_fs_copy_with_mock_filesystems() {
+        let src = MockFileSystem::new(vec![]);
+        let dest_inner = MockFileSystem::new(vec![]);
+
+        let file_path = PathBuf::from("C:\\src\\hello.txt");
+        let content = b"hello, world!".to_vec();
+        src.set_read_data(file_path.clone(), content.clone());
+
+        let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+        let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner));
+
+        let dest_dir = PathBuf::from("C:\\dest");
+
+        let result = cross_fs_copy_items(
+            vec![file_path],
+            src_fs,
+            dest_dir.clone(),
+            dest_fs.clone(),
+            &|_| {},
+            None,
+        );
+
+        // Success means data flowed from src through cross_fs_copy_items to dest.
+        assert!(result.is_ok(), "cross_fs_copy_items failed: {:?}", result);
+    }
+
+    #[test]
+    fn test_cross_fs_copy_with_mock_filesystems_data_integrity() {
+        let src_inner = MockFileSystem::new(vec![]);
+        let dest_inner = MockFileSystem::new(vec![]);
+
+        let file_path = PathBuf::from("C:\\src\\data.bin");
+        let content: Vec<u8> = (0u8..=255).cycle().take(1024).collect();
+        src_inner.set_read_data(file_path.clone(), content.clone());
+
+        // Share dest_inner so we can inspect write_data after the copy.
+        let dest_inner_arc = Arc::new(dest_inner);
+
+        struct DestFs(Arc<MockFileSystem>);
+        impl FileSystem for DestFs {
+            fn list_directory(&self, p: &std::path::Path) -> Result<Vec<crate::domain::file_system::FileItem>, AppError> { self.0.list_directory(p) }
+            fn exists(&self, p: &std::path::Path) -> bool { self.0.exists(p) }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> { self.0.list_drives() }
+            fn get_item(&self, p: &std::path::Path) -> Result<crate::domain::file_system::FileItem, AppError> { self.0.get_item(p) }
+            fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> { Some(self.0.as_ref()) }
+            fn open_read(&self, p: &std::path::Path) -> Result<Box<dyn std::io::Read + Send>, AppError> { self.0.open_read(p) }
+            fn fs_type_id(&self) -> std::any::TypeId { std::any::TypeId::of::<Self>() }
+        }
+
+        let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+        let dest_fs: Arc<dyn FileSystem> = Arc::new(DestFs(dest_inner_arc.clone()));
+
+        let dest_dir = PathBuf::from("C:\\dest");
+
+        let result = cross_fs_copy_items(
+            vec![file_path.clone()],
+            src_fs,
+            dest_dir.clone(),
+            dest_fs,
+            &|_| {},
+            None,
+        );
+
+        assert!(result.is_ok(), "copy failed: {:?}", result);
+
+        let dest_path = dest_dir.join("data.bin");
+        let written = dest_inner_arc
+            .get_write_data(&dest_path)
+            .expect("no write_data for dest path");
+        assert_eq!(written, content, "written bytes do not match source content");
+    }
+
+    #[test]
+    fn test_cross_fs_copy_cancellation_with_mock() {
+        let src_inner = MockFileSystem::new(vec![]);
+        let dest_inner = MockFileSystem::new(vec![]);
+
+        let file_path = PathBuf::from("C:\\src\\file.txt");
+        src_inner.set_read_data(file_path.clone(), b"should not copy".to_vec());
+
+        struct DestFs(MockFileSystem);
+        impl FileSystem for DestFs {
+            fn list_directory(&self, p: &std::path::Path) -> Result<Vec<crate::domain::file_system::FileItem>, AppError> { self.0.list_directory(p) }
+            fn exists(&self, p: &std::path::Path) -> bool { self.0.exists(p) }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> { self.0.list_drives() }
+            fn get_item(&self, p: &std::path::Path) -> Result<crate::domain::file_system::FileItem, AppError> { self.0.get_item(p) }
+            fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> { Some(&self.0) }
+            fn open_read(&self, p: &std::path::Path) -> Result<Box<dyn std::io::Read + Send>, AppError> { self.0.open_read(p) }
+            fn fs_type_id(&self) -> std::any::TypeId { std::any::TypeId::of::<Self>() }
+        }
+
+        let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+        let dest_fs: Arc<dyn FileSystem> = Arc::new(DestFs(dest_inner));
+
+        // Pre-set cancellation token to true.
+        let token = AtomicBool::new(true);
+
+        let result = cross_fs_copy_items(
+            vec![file_path],
+            src_fs,
+            PathBuf::from("C:\\dest"),
+            dest_fs,
+            &|_| {},
+            Some(&token),
+        );
+
+        assert!(
+            matches!(result, Err(AppError::OperationCancelled)),
+            "expected OperationCancelled, got {:?}",
+            result
+        );
+
+        token.store(false, Ordering::Relaxed);
     }
 }
