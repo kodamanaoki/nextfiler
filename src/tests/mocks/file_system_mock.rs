@@ -17,6 +17,11 @@ pub struct MockFileSystem {
     pub write_data: Arc<Mutex<HashMap<PathBuf, Vec<u8>>>>,
     /// When true, `open_write()` returns a `PermissionDenied` error.
     pub open_write_fail: Arc<Mutex<bool>>,
+    /// Custom directory listings returned by `list_directory()`.
+    /// When set for a path, the exists() check is bypassed.
+    pub directory_listings: Arc<Mutex<HashMap<PathBuf, Vec<FileItem>>>>,
+    /// Paths that `get_item()` should report as `FileType::Dir`.
+    pub dir_paths: Arc<Mutex<Vec<PathBuf>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +76,8 @@ impl MockFileSystem {
             read_data: Arc::new(Mutex::new(HashMap::new())),
             write_data: Arc::new(Mutex::new(HashMap::new())),
             open_write_fail: Arc::new(Mutex::new(false)),
+            directory_listings: Arc::new(Mutex::new(HashMap::new())),
+            dir_paths: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -95,6 +102,17 @@ impl MockFileSystem {
     pub fn get_write_data(&self, path: &Path) -> Option<Vec<u8>> {
         self.write_data.lock().unwrap().get(path).cloned()
     }
+
+    /// Set a custom listing returned by `list_directory()` for `path`.
+    /// Bypasses the `exists()` check, allowing pipe-format SharePoint paths.
+    pub fn set_directory_listing(&self, path: PathBuf, items: Vec<FileItem>) {
+        self.directory_listings.lock().unwrap().insert(path, items);
+    }
+
+    /// Mark `path` so that `get_item()` returns `FileType::Dir`.
+    pub fn mark_as_dir(&self, path: PathBuf) {
+        self.dir_paths.lock().unwrap().push(path);
+    }
 }
 
 impl FileSystem for MockFileSystem {
@@ -103,6 +121,12 @@ impl FileSystem for MockFileSystem {
             .lock()
             .unwrap()
             .push(CallLog::ListDirectory(path.to_path_buf()));
+
+        // Return custom listing if set — bypasses exists() to support pipe-format paths.
+        let custom = self.directory_listings.lock().unwrap().get(path).cloned();
+        if let Some(items) = custom {
+            return Ok(items);
+        }
 
         if !self.exists(path) {
             return Err(AppError::PathNotFound(path.display().to_string()));
@@ -150,6 +174,8 @@ impl FileSystem for MockFileSystem {
             return Err(AppError::Unknown("Mock error: get_item".to_string()));
         }
 
+        let is_dir = self.dir_paths.lock().unwrap().contains(&path.to_path_buf());
+
         // Report the actual size of pre-populated read_data if present.
         let size = self
             .read_data
@@ -159,12 +185,21 @@ impl FileSystem for MockFileSystem {
             .map(|d| d.len() as u64)
             .unwrap_or(0);
 
+        // For pipe-format SharePoint paths ("site|drive|item/path"), Rust's Path
+        // treats '/' as a separator so file_name() correctly returns the last segment.
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "mock".to_string());
+
         Ok(FileItem::new(
-            path.file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "mock".to_string()),
+            name,
             path.to_path_buf(),
-            FileType::File,
+            if is_dir {
+                FileType::Directory
+            } else {
+                FileType::File
+            },
             size,
             None,
             0,

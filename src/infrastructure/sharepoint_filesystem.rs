@@ -336,7 +336,9 @@ impl std::io::Write for SharePointWriter {
             } => {
                 // Send any remaining bytes as the final chunk.
                 let remaining = std::mem::take(chunk_buf);
-                if !remaining.is_empty() && let Some(sender) = tx.as_ref() {
+                if !remaining.is_empty()
+                    && let Some(sender) = tx.as_ref()
+                {
                     sender.blocking_send(remaining).map_err(|_| {
                         std::io::Error::other("Upload task terminated unexpectedly")
                     })?;
