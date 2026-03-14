@@ -91,15 +91,7 @@ impl Navigator {
             VirtualPath::Physical(p) => next_fs.list_directory(p),
             VirtualPath::Archive { internal_path, .. } => next_fs.list_directory(internal_path),
             VirtualPath::Shell(s) => next_fs.list_directory(&PathBuf::from(s)),
-            VirtualPath::SharePoint {
-                site_url,
-                drive_id,
-                item_path,
-            } => {
-                let item_str = item_path.to_string_lossy().replace('\\', "/");
-                let p = PathBuf::from(format!("{}|{}|{}", site_url, drive_id, item_str));
-                next_fs.list_directory(&p)
-            }
+            VirtualPath::SharePoint { url } => next_fs.list_directory(&PathBuf::from(url)),
         }?;
 
         // 成功した場合のみ状態を更新
@@ -124,15 +116,7 @@ impl Navigator {
                 let p = PathBuf::from(s);
                 self.current_fs.list_directory(&p)
             }
-            VirtualPath::SharePoint {
-                site_url,
-                drive_id,
-                item_path,
-            } => {
-                let item_str = item_path.to_string_lossy().replace('\\', "/");
-                let p = PathBuf::from(format!("{}|{}|{}", site_url, drive_id, item_str));
-                self.current_fs.list_directory(&p)
-            }
+            VirtualPath::SharePoint { url } => self.current_fs.list_directory(&PathBuf::from(url)),
         }
     }
 
@@ -149,7 +133,7 @@ impl Navigator {
             VirtualPath::Physical(p) => p,
             VirtualPath::Archive { internal_path, .. } => internal_path,
             VirtualPath::Shell(s) => &PathBuf::from(s),
-            VirtualPath::SharePoint { item_path, .. } => item_path,
+            VirtualPath::SharePoint { url } => &PathBuf::from(url.as_str()),
         };
         self.current_fs
             .get_display_name(path)

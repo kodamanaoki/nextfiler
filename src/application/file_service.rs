@@ -475,24 +475,11 @@ impl FileService {
 /// `parse_drive_path` cannot correctly handle.
 fn join_dest_path(dest: &std::path::Path, name: &str) -> PathBuf {
     let s = dest.to_string_lossy();
-    let pipe_count = s.chars().filter(|&c| c == '|').count();
-    if pipe_count >= 2 {
-        // "site_url|drive_id|item_path" — append name inside item_path using '/'
-        let mut parts = s.splitn(3, '|');
-        let site = parts.next().unwrap_or("");
-        let drive = parts.next().unwrap_or("");
-        let item_path = parts.next().unwrap_or("").replace('\\', "/");
-        let new_item = if item_path.is_empty() {
-            name.to_string()
-        } else {
-            format!("{}/{}", item_path.trim_end_matches('/'), name)
-        };
-        PathBuf::from(format!("{}|{}|{}", site, drive, new_item))
-    } else if pipe_count == 1 {
-        // "site_url|drive_id" (drive root) — add item_path segment
-        PathBuf::from(format!("{}|{}", s, name))
+    if s.starts_with("https://") && s.contains(".sharepoint.com") {
+        // https:// 形式の SharePoint URL — "/" で連結
+        PathBuf::from(format!("{}/{}", s.trim_end_matches('/'), name))
     } else {
-        // Local or archive path — standard join
+        // ローカルパスまたはアーカイブパス
         dest.join(name)
     }
 }

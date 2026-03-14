@@ -380,16 +380,27 @@ impl SharePointFileSystem {
         self.auth_service.get_access_token()
     }
 
-    /// パス文字列を (site_url, drive_id_or_name, item_path) に分割
+    /// パス文字列を (site_url, library_name_or_drive_id, item_path) に分割
+    ///
+    /// 新形式: https:// URL → VirtualPath::parse_sharepoint_url_parts() で分割
+    /// 旧形式 (後方互換): site_url|drive_id|item_path のパイプ区切り
     fn parse_drive_path(path: &Path) -> (String, String, String) {
         let path_str = path.to_string_lossy();
+
+        // https:// 形式の SharePoint URL
+        if path_str.starts_with("https://")
+            && let Some((site_url, library, item_path)) =
+                crate::domain::virtual_path::VirtualPath::parse_sharepoint_url_parts(&path_str)
+        {
+            return (site_url, library, item_path);
+        }
+
+        // 後方互換: パイプ区切り形式 (site_url|drive_id|item_path)
         let mut parts = path_str.splitn(3, '|');
         let site_url = parts.next().unwrap_or("").to_string();
 
-        // '|' が含まれていない場合は既存の '/' 分割（後方互換）
         if let Some(drive_id) = parts.next() {
             let item_path = parts.next().unwrap_or("").to_string();
-            // '/' を含む場合はパスとみなすため、Windows 区切りでも置換しておく
             (site_url, drive_id.to_string(), item_path.replace('\\', "/"))
         } else {
             let mut parts = path_str.splitn(2, '/');

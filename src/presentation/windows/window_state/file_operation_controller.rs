@@ -247,18 +247,7 @@ impl FileOperationController {
             let target_index = if active_index == 0 { 1 } else { 0 };
             let vp = state.ui.pane_manager.panes[target_index].get_current_path();
             let target_dir = match vp {
-                crate::domain::virtual_path::VirtualPath::SharePoint {
-                    site_url,
-                    drive_id,
-                    item_path,
-                } => {
-                    let item_str = item_path.to_string_lossy().replace('\\', "/");
-                    if item_str.is_empty() {
-                        PathBuf::from(format!("{}|{}", site_url, drive_id))
-                    } else {
-                        PathBuf::from(format!("{}|{}|{}", site_url, drive_id, item_str))
-                    }
-                }
+                crate::domain::virtual_path::VirtualPath::SharePoint { url } => PathBuf::from(url),
                 _ => vp.to_path_buf(),
             };
             Some((
@@ -308,17 +297,8 @@ impl FileOperationController {
                     Ok(dest_fs) => {
                         let target_dir = match vp {
                             crate::domain::virtual_path::VirtualPath::Physical(p) => p,
-                            crate::domain::virtual_path::VirtualPath::SharePoint {
-                                site_url,
-                                drive_id,
-                                item_path,
-                            } => {
-                                let item_str = item_path.to_string_lossy().replace('\\', "/");
-                                if item_str.is_empty() {
-                                    PathBuf::from(format!("{}|{}", site_url, drive_id))
-                                } else {
-                                    PathBuf::from(format!("{}|{}|{}", site_url, drive_id, item_str))
-                                }
+                            crate::domain::virtual_path::VirtualPath::SharePoint { url } => {
+                                PathBuf::from(url)
                             }
                             crate::domain::virtual_path::VirtualPath::Archive {
                                 internal_path,
@@ -536,17 +516,8 @@ impl FileOperationController {
                 Ok(dest_fs) => {
                     let dest_path = match vp {
                         crate::domain::virtual_path::VirtualPath::Physical(p) => p,
-                        crate::domain::virtual_path::VirtualPath::SharePoint {
-                            site_url,
-                            drive_id,
-                            item_path,
-                        } => {
-                            let item_str = item_path.to_string_lossy().replace('\\', "/");
-                            if item_str.is_empty() {
-                                PathBuf::from(format!("{}|{}", site_url, drive_id))
-                            } else {
-                                PathBuf::from(format!("{}|{}|{}", site_url, drive_id, item_str))
-                            }
+                        crate::domain::virtual_path::VirtualPath::SharePoint { url } => {
+                            PathBuf::from(url)
                         }
                         crate::domain::virtual_path::VirtualPath::Archive {
                             internal_path, ..

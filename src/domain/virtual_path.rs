@@ -16,11 +16,9 @@ pub enum VirtualPath {
     /// シェルネームスペース（仮想フォルダ）
     Shell(String),
     /// SharePoint Online のパス
-    SharePoint {
-        site_url: String,
-        drive_id: String,
-        item_path: PathBuf,
-    },
+    /// url は完全な https:// 形式の WebURL (デコード済み)
+    /// 例: "https://contoso.sharepoint.com/sites/Team/Shared Documents/Reports"
+    SharePoint { url: String },
 }
 
 impl VirtualPath {
@@ -29,38 +27,7 @@ impl VirtualPath {
         if path_str.starts_with("::{") || path_str.starts_with("shell:") {
             Self::Shell(path_str.to_string())
         } else if Self::is_sharepoint_url(path_str) {
-            Self::parse_sharepoint_url(path_str)
-        } else if let Some(stripped) = path_str.strip_prefix("sp://") {
-            // format: sp://site_url/drive_id/item_path
-            let mut parts = stripped.split('/');
-            let host = parts.next().unwrap_or("");
-            let p2 = parts.next().unwrap_or("");
-
-            let (site_url, drive_id, item_path_str) =
-                if p2 == "sites" || p2 == "personal" || p2 == "teams" {
-                    let p3 = parts.next().unwrap_or("");
-                    let site_url = format!("{}/{}/{}", host, p2, p3);
-                    let drive_id = parts.next().unwrap_or("").to_string();
-                    let item_path = parts.collect::<Vec<_>>().join("/");
-                    (site_url, drive_id, item_path)
-                } else {
-                    let site_url = host.to_string();
-                    let drive_id = p2.to_string();
-                    let item_path = parts.collect::<Vec<_>>().join("/");
-                    (site_url, drive_id, item_path)
-                };
-
-            let item_path = if item_path_str.is_empty() {
-                PathBuf::new()
-            } else {
-                PathBuf::from(item_path_str)
-            };
-
-            Self::SharePoint {
-                site_url,
-                drive_id,
-                item_path,
-            }
+            Self::parse_sharepoint_from_https(path_str)
         } else {
             Self::Physical(PathBuf::from(path_str))
         }
@@ -103,18 +70,7 @@ impl VirtualPath {
                 }
             }
             Self::Shell(s) => s.clone(),
-            Self::SharePoint {
-                site_url,
-                drive_id,
-                item_path,
-            } => {
-                let item_str = item_path.to_string_lossy().replace('\\', "/");
-                if item_str.is_empty() {
-                    format!("sp://{}/{}", site_url, drive_id)
-                } else {
-                    format!("sp://{}/{}/{}", site_url, drive_id, item_str)
-                }
-            }
+            Self::SharePoint { url } => url.clone(),
         }
     }
 
@@ -180,19 +136,20 @@ impl VirtualPath {
                     None
                 }
             }
-            Self::SharePoint {
-                site_url,
-                drive_id,
-                item_path,
-            } => {
-                // Return none for root, or the parent of the item path
-                if item_path.as_os_str().is_empty() {
+            Self::SharePoint { url } => {
+                let (site_url, library, item_path) = Self::parse_sharepoint_url_parts(url)?;
+                if item_path.is_empty() {
+                    // ライブラリルートからは上に行けない
                     None
+                } else if let Some(pos) = item_path.rfind('/') {
+                    let parent_item = &item_path[..pos];
+                    Some(Self::SharePoint {
+                        url: Self::build_sharepoint_url(&site_url, &library, parent_item),
+                    })
                 } else {
-                    item_path.parent().map(|parent| Self::SharePoint {
-                        site_url: site_url.clone(),
-                        drive_id: drive_id.clone(),
-                        item_path: parent.to_path_buf(),
+                    // item_path がシングルセグメント → ライブラリルートへ
+                    Some(Self::SharePoint {
+                        url: Self::build_sharepoint_url(&site_url, &library, ""),
                     })
                 }
             }
@@ -215,14 +172,8 @@ impl VirtualPath {
                 // Assuming child is a parsing name relative to the current shell item.
                 Self::Shell(format!("{}\\{}", s, child))
             }
-            Self::SharePoint {
-                site_url,
-                drive_id,
-                item_path,
-            } => Self::SharePoint {
-                site_url: site_url.clone(),
-                drive_id: drive_id.clone(),
-                item_path: item_path.join(child),
+            Self::SharePoint { url } => Self::SharePoint {
+                url: format!("{}/{}", url.trim_end_matches('/'), child),
             },
         }
     }
@@ -252,19 +203,11 @@ impl VirtualPath {
                 // 正確にはCOMが必要
                 s.rsplit('\\').next().map(|n| n.to_string())
             }
-            Self::SharePoint {
-                site_url: _,
-                drive_id: _,
-                item_path,
-            } => {
-                if item_path.as_os_str().is_empty() {
-                    Some("SharePoint Drive".to_string())
-                } else {
-                    item_path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                }
-            }
+            Self::SharePoint { url } => url
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .map(|s| s.to_string()),
         }
     }
 
@@ -332,15 +275,20 @@ impl VirtualPath {
                 internal_path: normalize_path_buf(internal_path),
             },
             Self::Shell(s) => Self::Shell(s.clone()),
-            Self::SharePoint {
-                site_url,
-                drive_id,
-                item_path,
-            } => Self::SharePoint {
-                site_url: site_url.clone(),
-                drive_id: drive_id.clone(),
-                item_path: normalize_path_buf(item_path),
-            },
+            Self::SharePoint { url } => {
+                if let Some((site_url, library, item_path)) = Self::parse_sharepoint_url_parts(url)
+                {
+                    Self::SharePoint {
+                        url: Self::build_sharepoint_url(
+                            &site_url,
+                            &library,
+                            &normalize_url_path(&item_path),
+                        ),
+                    }
+                } else {
+                    self.clone()
+                }
+            }
         }
     }
 
@@ -348,63 +296,84 @@ impl VirtualPath {
         s.starts_with("https://") && s.contains(".sharepoint.com")
     }
 
-    /// https://contoso.sharepoint.com/sites/Team/Shared Documents/folder
-    /// → SharePoint { site_url, drive_id: "(未解決)", item_path }
-    fn parse_sharepoint_url(url_str: &str) -> Self {
-        if let Ok(url) = url::Url::parse(url_str) {
-            let host = url.host_str().unwrap_or("").to_string();
-            let path_segs: Vec<String> = url
-                .path_segments()
-                .map(|it| {
-                    it.map(|s| {
-                        urlencoding::decode(s)
-                            .unwrap_or(std::borrow::Cow::Borrowed(s))
-                            .into_owned()
-                    })
-                    .collect()
-                })
-                .unwrap_or_default();
+    /// https:// URL を (site_url_without_scheme, library_name, item_path) に分割する
+    /// - site_url: "contoso.sharepoint.com/sites/Team"
+    /// - library_name: "Shared Documents" (URLデコード済み)
+    /// - item_path: "Reports/Q1.xlsx" (URLデコード済み、"/" 区切り)
+    pub fn parse_sharepoint_url_parts(url: &str) -> Option<(String, String, String)> {
+        let parsed = url::Url::parse(url).ok()?;
+        let host = parsed.host_str()?.to_string();
+        let path_segs: Vec<String> = parsed
+            .path_segments()?
+            .map(|s| {
+                urlencoding::decode(s)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| s.to_string())
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
 
-            // /sites/SiteName or /teams/TeamName
-            let (site_url, library_name, item_path) = if path_segs.len() >= 2
-                && (path_segs[0] == "sites"
-                    || path_segs[0] == "teams"
-                    || path_segs[0] == "personal")
-            {
-                let site_url = format!("{}/{}/{}", host, path_segs[0], path_segs[1]);
-                let library_name = path_segs.get(2).cloned().unwrap_or_default();
-                let item_path = if path_segs.len() > 3 {
-                    path_segs[3..].join("/")
-                } else {
-                    String::new()
-                };
-                (site_url, library_name, item_path)
-            } else if !path_segs.is_empty() && !path_segs[0].is_empty() {
-                // ルートサイト直下（/sites/ 等を含まない）のライブラリ
-                let site_url = host;
-                let library_name = path_segs[0].clone();
-                let item_path = if path_segs.len() > 1 {
-                    path_segs[1..].join("/")
-                } else {
-                    String::new()
-                };
-                (site_url, library_name, item_path)
+        if path_segs.len() >= 2
+            && (path_segs[0] == "sites" || path_segs[0] == "teams" || path_segs[0] == "personal")
+        {
+            let site_url = format!("{}/{}/{}", host, path_segs[0], path_segs[1]);
+            let library = path_segs.get(2).cloned().unwrap_or_default();
+            let item_path = if path_segs.len() > 3 {
+                path_segs[3..].join("/")
             } else {
-                // その他の場合はパース失敗とする
-                return Self::Physical(PathBuf::from(url_str));
+                String::new()
             };
-
-            // drive_id はログイン後にGraph APIで解決するため、
-            // ライブラリ名を仮IDとして格納
-            return Self::SharePoint {
-                site_url,
-                drive_id: library_name,
-                item_path: PathBuf::from(item_path),
+            Some((site_url, library, item_path))
+        } else if !path_segs.is_empty() {
+            let library = path_segs[0].clone();
+            let item_path = if path_segs.len() > 1 {
+                path_segs[1..].join("/")
+            } else {
+                String::new()
             };
+            Some((host, library, item_path))
+        } else {
+            None
         }
-        // パース失敗時はPhysicalとして扱う
-        Self::Physical(PathBuf::from(url_str))
     }
+
+    /// (site_url_without_scheme, library, item_path) から https:// URL を組み立てる
+    pub fn build_sharepoint_url(site_url: &str, library: &str, item_path: &str) -> String {
+        if item_path.is_empty() {
+            format!("https://{}/{}", site_url, library)
+        } else {
+            format!("https://{}/{}/{}", site_url, library, item_path)
+        }
+    }
+
+    /// https:// SharePoint URL を VirtualPath::SharePoint に変換する
+    fn parse_sharepoint_from_https(url_str: &str) -> Self {
+        if let Some((site_url, library, item_path)) = Self::parse_sharepoint_url_parts(url_str) {
+            if library.is_empty() {
+                return Self::Physical(PathBuf::from(url_str));
+            }
+            Self::SharePoint {
+                url: Self::build_sharepoint_url(&site_url, &library, &item_path),
+            }
+        } else {
+            Self::Physical(PathBuf::from(url_str))
+        }
+    }
+}
+
+/// SharePoint URL の item_path 部分を正規化するヘルパー関数 ("." と ".." を解決)
+fn normalize_url_path(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "." | "" => {}
+            ".." => {
+                segments.pop();
+            }
+            s => segments.push(s),
+        }
+    }
+    segments.join("/")
 }
 
 /// PathBuf を正規化するヘルパー関数
@@ -838,41 +807,36 @@ mod tests {
     #[test]
     fn test_sharepoint_path_creation_and_display() {
         let sp = VirtualPath::SharePoint {
-            site_url: "contoso.sharepoint.com/sites/team".to_string(),
-            drive_id: "b!xxx".to_string(),
-            item_path: PathBuf::from("folder/file.txt"),
+            url: "https://contoso.sharepoint.com/sites/team/Shared Documents/folder/file.txt"
+                .to_string(),
         };
         assert!(sp.is_sharepoint());
         assert_eq!(
             sp.display_path(),
-            "sp://contoso.sharepoint.com/sites/team/b!xxx/folder/file.txt"
+            "https://contoso.sharepoint.com/sites/team/Shared Documents/folder/file.txt"
         );
 
         let sp_root = VirtualPath::SharePoint {
-            site_url: "contoso.sharepoint.com/sites/team".to_string(),
-            drive_id: "b!xxx".to_string(),
-            item_path: PathBuf::new(),
+            url: "https://contoso.sharepoint.com/sites/team/Shared Documents".to_string(),
         };
         assert_eq!(
             sp_root.display_path(),
-            "sp://contoso.sharepoint.com/sites/team/b!xxx"
+            "https://contoso.sharepoint.com/sites/team/Shared Documents"
         );
     }
 
     #[test]
     fn test_sharepoint_path_parent() {
         let sp = VirtualPath::SharePoint {
-            site_url: "contoso.sharepoint.com/sites/team".to_string(),
-            drive_id: "b!xxx".to_string(),
-            item_path: PathBuf::from("folder/file.txt"),
+            url: "https://contoso.sharepoint.com/sites/team/Shared Documents/folder/file.txt"
+                .to_string(),
         };
         let parent = sp.parent();
         assert_eq!(
             parent,
             Some(VirtualPath::SharePoint {
-                site_url: "contoso.sharepoint.com/sites/team".to_string(),
-                drive_id: "b!xxx".to_string(),
-                item_path: PathBuf::from("folder"),
+                url: "https://contoso.sharepoint.com/sites/team/Shared Documents/folder"
+                    .to_string(),
             })
         );
 
@@ -880,13 +844,11 @@ mod tests {
         assert_eq!(
             parent_of_parent,
             Some(VirtualPath::SharePoint {
-                site_url: "contoso.sharepoint.com/sites/team".to_string(),
-                drive_id: "b!xxx".to_string(),
-                item_path: PathBuf::new(),
+                url: "https://contoso.sharepoint.com/sites/team/Shared Documents".to_string(),
             })
         );
 
-        // Root has no parent
+        // ライブラリルートには親がない
         let root_parent = parent_of_parent.unwrap().parent();
         assert_eq!(root_parent, None);
     }
@@ -894,17 +856,14 @@ mod tests {
     #[test]
     fn test_sharepoint_path_join() {
         let sp_root = VirtualPath::SharePoint {
-            site_url: "site".to_string(),
-            drive_id: "drive".to_string(),
-            item_path: PathBuf::new(),
+            url: "https://contoso.sharepoint.com/sites/test/Library".to_string(),
         };
         let joined = sp_root.join("folder").join("file.txt");
         assert_eq!(
             joined,
             VirtualPath::SharePoint {
-                site_url: "site".to_string(),
-                drive_id: "drive".to_string(),
-                item_path: PathBuf::from("folder/file.txt"),
+                url: "https://contoso.sharepoint.com/sites/test/Library/folder/file.txt"
+                    .to_string(),
             }
         );
     }
@@ -912,58 +871,54 @@ mod tests {
     #[test]
     fn test_sharepoint_path_file_name() {
         let sp = VirtualPath::SharePoint {
-            site_url: "site".to_string(),
-            drive_id: "drive".to_string(),
-            item_path: PathBuf::from("folder/file.txt"),
+            url: "https://contoso.sharepoint.com/sites/test/Library/folder/file.txt".to_string(),
         };
         assert_eq!(sp.file_name(), Some("file.txt".to_string()));
 
         let sp_root = VirtualPath::SharePoint {
-            site_url: "site".to_string(),
-            drive_id: "drive".to_string(),
-            item_path: PathBuf::new(),
+            url: "https://contoso.sharepoint.com/sites/test/Shared Documents".to_string(),
         };
-        assert_eq!(sp_root.file_name(), Some("SharePoint Drive".to_string()));
+        assert_eq!(sp_root.file_name(), Some("Shared Documents".to_string()));
     }
 
     #[test]
     fn test_sharepoint_from_string() {
-        let path_str = "sp://contoso.com/sites/test/drive_id/folder/child";
+        let path_str = "https://contoso.sharepoint.com/sites/test/Shared Documents/folder/child";
         let parsed = VirtualPath::from_string(path_str);
         assert_eq!(
             parsed,
             VirtualPath::SharePoint {
-                site_url: "contoso.com/sites/test".to_string(),
-                drive_id: "drive_id".to_string(),
-                item_path: PathBuf::from("folder/child"),
+                url: "https://contoso.sharepoint.com/sites/test/Shared Documents/folder/child"
+                    .to_string(),
             }
         );
 
-        let root_str = "sp://contoso.com/sites/test/drive_id";
+        let root_str = "https://contoso.sharepoint.com/sites/test/Shared Documents";
         let root_parsed = VirtualPath::from_string(root_str);
         assert_eq!(
             root_parsed,
             VirtualPath::SharePoint {
-                site_url: "contoso.com/sites/test".to_string(),
-                drive_id: "drive_id".to_string(),
-                item_path: PathBuf::new(),
+                url: "https://contoso.sharepoint.com/sites/test/Shared Documents".to_string(),
             }
         );
+
+        // sp:// は Physical として扱われる（旧スキームは非サポート）
+        assert!(matches!(
+            VirtualPath::from_string("sp://contoso.com/sites/test/drive_id/folder"),
+            VirtualPath::Physical(_)
+        ));
     }
 
     #[test]
     fn test_parse_sharepoint_https_url() {
         let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder1";
         let parsed = VirtualPath::from_string(url);
-        if let VirtualPath::SharePoint {
-            site_url,
-            drive_id,
-            item_path,
-        } = parsed
-        {
-            assert_eq!(site_url, "contoso.sharepoint.com/sites/Team");
-            assert_eq!(drive_id, "Shared Documents"); // URLデコードされるはず
-            assert_eq!(item_path, PathBuf::from("Folder1"));
+        if let VirtualPath::SharePoint { url: parsed_url } = parsed {
+            // URL デコードされてから格納される
+            assert_eq!(
+                parsed_url,
+                "https://contoso.sharepoint.com/sites/Team/Shared Documents/Folder1"
+            );
         } else {
             panic!("Should be parsed as SharePoint");
         }

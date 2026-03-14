@@ -50,42 +50,30 @@ SharePoint Online のリソース階層を NextFiler のファイルシステム
 https://contoso.sharepoint.com/sites/TeamSite/Shared Documents/Reports/2024
 ```
 
-**URL 解析ルール** (`VirtualPath::parse_sharepoint_url`):
+**URL 解析ルール** (`VirtualPath::parse_sharepoint_url_parts`):
 
-| URL パスセグメント                                       | マッピング                                  |
-| -------------------------------------------------------- | ------------------------------------------- |
-| ホスト部分                                               | テナント識別子                              |
-| `/sites/{name}` or `/teams/{name}` or `/personal/{name}` | `site_url` = `{host}/{prefix}/{name}`       |
-| 3番目のセグメント                                        | ドキュメントライブラリ名（暫定 `drive_id`） |
-| 4番目以降                                                | `item_path`（フォルダー/ファイルパス）      |
+| URL パスセグメント                                       | マッピング                            |
+| -------------------------------------------------------- | ------------------------------------- |
+| ホスト部分                                               | テナント識別子                        |
+| `/sites/{name}` or `/teams/{name}` or `/personal/{name}` | `site_url` = `{host}/{prefix}/{name}` |
+| 3番目のセグメント                                        | ドキュメントライブラリ名              |
+| 4番目以降                                                | `item_path`（フォルダー/ファイルパス） |
 
 **判定条件**: `https://` で始まり `.sharepoint.com` を含む文字列。
 
-### 2.2 内部 URL スキーム (`sp://`)
+**内部表現** (`VirtualPath::SharePoint { url }`): URL をデコードしてそのまま保持。
+例: `"https://contoso.sharepoint.com/sites/TeamSite/Shared Documents/Reports/Q1.xlsx"`
 
-NextFiler 内部でのパス表現。アドレスバーの表示や履歴の保存に使用する。
+> [!NOTE]
+> 旧スキーム `sp://` は非サポートになりました。`sp://` で始まる文字列は Physical パスとして扱われます。
 
-```
-sp://{site_url}/{drive_id}/{item_path}
-```
-
-**例**:
-```
-sp://contoso.sharepoint.com/sites/TeamSite/driveId123/Reports/2024/Q1.xlsx
-```
-
-**パース規則** (`VirtualPath::from_string`):
-- `sp://` プレフィックスで開始する文字列を `VirtualPath::SharePoint` として解釈
-- 2番目のセグメントが `sites` / `personal` / `teams` の場合、3番目まで含めて `site_url` を構成
-- その次のセグメントを `drive_id`、残りを `item_path` とする
-
-### 2.3 認証済みセッションからのアクセス
+### 2.2 認証済みセッションからのアクセス
 
 - メニュー「ネットワーク → SharePoint ログイン」で OAuth 2.0 認証を実行
 - 認証成功後、`AuthService` がアクセストークンを保持
 - `Navigator` は `VirtualPath::SharePoint` の遷移時に `SharePointFileSystem` を動的に構築
 
-### 2.4 事前登録サイト/ドライブの参照
+### 2.3 事前登録サイト/ドライブの参照
 
 > [!NOTE]
 > この機能は未実装。将来的に `config.toml` でブックマーク的に登録したサイト/ドライブへのクイックアクセスを提供予定。
@@ -108,46 +96,51 @@ library = "Shared Documents"
 
 ```rust
 VirtualPath::SharePoint {
-    site_url: String,     // "contoso.sharepoint.com/sites/TeamSite"
-    drive_id: String,     // Graph API drive ID（または未解決のライブラリ名）
-    item_path: PathBuf,   // ドライブ内の相対パス
+    url: String,  // デコード済み https:// WebURL
+                  // 例: "https://contoso.sharepoint.com/sites/TeamSite/Shared Documents/Reports"
 }
+```
+
+URL は `parse_sharepoint_url_parts()` でオンデマンドに分解される:
+
+```rust
+VirtualPath::parse_sharepoint_url_parts(&url)
+// → Some(("contoso.sharepoint.com/sites/TeamSite", "Shared Documents", "Reports"))
+//       (site_url,                                   library_name,        item_path)
 ```
 
 ### 3.2 パス操作
 
-| 操作             | 動作                                                                        |
-| ---------------- | --------------------------------------------------------------------------- |
-| `display_path()` | `sp://{site_url}/{drive_id}/{item_path}` 形式の文字列を返す                 |
-| `parent()`       | `item_path` が空なら `None`、そうでなければ `item_path` の親                |
-| `join(child)`    | `item_path` に子パスを連結                                                  |
-| `file_name()`    | `item_path` が空なら `"SharePoint Drive"`、そうでなければ末尾コンポーネント |
-| `normalize()`    | `item_path` 内の `.` / `..` を解決                                          |
+| 操作             | 動作                                                          |
+| ---------------- | ------------------------------------------------------------- |
+| `display_path()` | url フィールドをそのまま返す                                  |
+| `parent()`       | ライブラリルートなら `None`、それ以外は URL の末尾セグメントを除去 |
+| `join(child)`    | URL 末尾に `/{child}` を追加                                  |
+| `file_name()`    | URL の最後のパスセグメントを返す                              |
+| `normalize()`    | URL 内の item_path 部分の `.` / `..` を解決                   |
 
 ### 3.3 drive_id の解決フロー
 
-SharePoint URL から `VirtualPath` を生成する際、`drive_id` はドキュメントライブラリ名（例: `"Shared Documents"`）が暫定的に設定される。実際の Graph API `driveId` への解決は以下のフローで行う:
+`VirtualPath::SharePoint` は drive_id を保持しない。Graph API 呼び出し時に `SharePointFileSystem` がライブラリ名から都度解決し、キャッシュする:
 
+```text
+1. parse_sharepoint_url_parts(url) → (site_url, library_name, item_path)
+2. SharePointFileSystem.resolve_site_id(site_url) → site_id
+3. SharePointFileSystem.resolve_drive_id(site_id, library_name) → drive_id (キャッシュ)
+4. Graph API 呼び出し: /drives/{drive_id}/root:/{item_path}:/children
 ```
-1. parse_sharepoint_url() → drive_id = ライブラリ名（暫定値）
-2. Navigator.update_current_fs() → SharePointFileSystem を構築
-3. SharePointFileSystem.resolve_site_id(site_url) → site_id を取得
-4. SharePointFileSystem.resolve_drive_id(site_id, library_name) → drive_id を解決
-```
-
-> [!IMPORTANT]
-> 現在の実装では drive_id 解決が `list_directory_async` 内で暫定的に処理されている。将来的に初回アクセス時に一括解決し、VirtualPath を更新する設計に改善予定。
 
 ### 3.4 パス変換（Navigator との連携）
 
-`Navigator.list_current()` では SharePoint パスを `{drive_id}/{item_path}` 形式の `PathBuf` に変換し、`SharePointFileSystem.list_directory()` に渡す:
+`Navigator.list_current()` では `VirtualPath::SharePoint { url }` の URL を `PathBuf` に変換して `SharePointFileSystem.list_directory()` に渡す:
 
 ```rust
-VirtualPath::SharePoint { drive_id, item_path, .. } => {
-    let p = PathBuf::from(format!("{}/{}", drive_id, item_path.display()));
-    self.current_fs.list_directory(&p)
+VirtualPath::SharePoint { url } => {
+    self.current_fs.list_directory(&PathBuf::from(url))
 }
 ```
+
+`SharePointFileSystem.parse_drive_path()` が `https://` URL を検出して `parse_sharepoint_url_parts()` に委譲し、`(site_url, library_name, item_path)` タプルを返す。
 
 ---
 
