@@ -504,7 +504,7 @@ pub(crate) fn cross_fs_copy_items(
     let total_items = srcs.len();
 
     let mut copy_queue = Vec::new();
-    for src in srcs {
+    for src in srcs.into_iter().rev() {
         copy_queue.push((src, dest_dir.clone()));
     }
 
