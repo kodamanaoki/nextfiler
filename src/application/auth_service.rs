@@ -39,7 +39,11 @@ impl AuthService {
     }
 
     pub fn is_authenticated(&self) -> bool {
-        self.current_token.lock().unwrap().is_some()
+        self.current_token
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|t| !t.is_expired())
     }
 
     /// 有効なアクセストークンを取得（必要に応じて自動リフレッシュ）
@@ -121,13 +125,28 @@ impl AuthService {
                 *self.current_token.lock().unwrap() = Some(token);
                 return Ok(true);
             }
-            // 期限切れだがrefresh_tokenがあればリフレッシュ試行
-            if let Some(ref rt) = token.refresh_token
-                && let Ok(new_token) = self.provider.refresh(&self.config, rt)
-            {
-                let _ = self.storage.save(&new_token);
-                *self.current_token.lock().unwrap() = Some(new_token);
-                return Ok(true);
+            // 期限切れの場合はリフレッシュを試みる
+            if let Some(ref rt) = token.refresh_token {
+                match self.provider.refresh(&self.config, rt) {
+                    Ok(new_token) => {
+                        let _ = self.storage.save(&new_token);
+                        *self.current_token.lock().unwrap() = Some(new_token);
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "セッション復元: リフレッシュ失敗 ({}). ストレージをクリアします。",
+                            e
+                        );
+                        let _ = self.storage.clear();
+                    }
+                }
+            } else {
+                // refresh_token がない場合（offline_access スコープ不足など）は再ログイン必須
+                log::warn!(
+                    "セッション復元: refresh_token がありません。ストレージをクリアします。"
+                );
+                let _ = self.storage.clear();
             }
         }
         Ok(false)

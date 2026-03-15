@@ -5,7 +5,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// デフォルト Client ID（Nextfiler 公式）
 pub const DEFAULT_CLIENT_ID: &str = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx";
 pub const DEFAULT_TENANT_ID: &str = "common";
-pub const DEFAULT_SCOPES: &[&str] = &["Files.ReadWrite", "Sites.ReadWrite.All", "User.Read"];
+pub const DEFAULT_SCOPES: &[&str] = &[
+    "Files.ReadWrite",
+    "Sites.ReadWrite.All",
+    "User.Read",
+    "offline_access", // リフレッシュトークン取得に必要
+];
 
 /// 認証設定（方式非依存）
 #[derive(Debug, Clone)]

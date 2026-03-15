@@ -48,9 +48,18 @@ pub unsafe fn handle(
         let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
         log::error!("Background token refresh failed: {}", *err_box);
 
-        // ステータスバーへの「再認証が必要です」表示処理を追加
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
+            // SharePoint ファイルシステムもクリアしてセッションを完全にリセット
+            state.services.sharepoint_fs = None;
+            // タイマーも停止（auth_service の current_token はすでに None になっている）
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(hwnd),
+                    crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
+                )
+            };
+            // ステータスバーへの「再認証が必要です」表示
             if let Some(sb) = &state.ui.ui_components.status_bar {
                 let msg = crate::fl!("status-reauth-required");
                 sb.set_part_text(1, &msg);
