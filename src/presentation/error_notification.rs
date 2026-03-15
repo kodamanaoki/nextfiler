@@ -122,7 +122,11 @@ mod tests {
             Ok(None)
         }
 
-        fn create_progress_dialog(&self, _parent: HWND, _total_items: usize) -> Box<dyn ProgressDialog> {
+        fn create_progress_dialog(
+            &self,
+            _parent: HWND,
+            _total_items: usize,
+        ) -> Box<dyn ProgressDialog> {
             Box::new(MockProgressDialog)
         }
 
