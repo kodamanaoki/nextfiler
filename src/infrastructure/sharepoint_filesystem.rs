@@ -747,6 +747,7 @@ impl SharePointFileSystem {
         )))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn copy_item_async(
         &self,
         src: &Path,
@@ -756,7 +757,26 @@ impl SharePointFileSystem {
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
         >,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+        total_items: usize,
+        item_index: usize,
     ) -> Result<(), AppError> {
+        let item_name = src
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+
+        // Fix B: 操作開始前に 0% を通知してダイアログを早期生成させる
+        if let Some(callback) = progress_callback {
+            callback(crate::domain::file_system::ProgressInfo {
+                total_items,
+                processed_items: item_index,
+                total_bytes: 100,
+                processed_bytes: 0,
+                current_item_name: item_name.clone(),
+            });
+        }
+
         let (src_site_url, src_drive_id_or_name, src_item_path) = Self::parse_drive_path(src);
         let (dest_site_url, dest_drive_id_or_name, dest_item_path) =
             Self::parse_drive_path(dest_parent);
@@ -816,18 +836,23 @@ impl SharePointFileSystem {
                 .get(reqwest::header::LOCATION)
                 .and_then(|h| h.to_str().ok())
             {
+                let mut first_poll = true;
                 loop {
                     // Check for cancellation
                     if cancellation_token.is_some_and(|token| token.load(Ordering::Relaxed)) {
                         return Err(AppError::OperationCancelled);
                     }
 
-                    // Sleep before polling
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    // 初回はすぐポーリング、2回目以降は待機（速く完了するコピーの進捗を捕捉するため）
+                    if first_poll {
+                        first_poll = false;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
 
-                    // Check for cancellation again after sleep
-                    if cancellation_token.is_some_and(|token| token.load(Ordering::Relaxed)) {
-                        return Err(AppError::OperationCancelled);
+                        // Check for cancellation again after sleep
+                        if cancellation_token.is_some_and(|token| token.load(Ordering::Relaxed)) {
+                            return Err(AppError::OperationCancelled);
+                        }
                     }
 
                     let monitor_response = self
@@ -867,15 +892,15 @@ impl SharePointFileSystem {
                         // total_bytes=100 を固定スケールとして使い、processed_bytes に
                         // percentage_complete (0〜100) の値をマップする百分率代用方式。
                         let mut progress = crate::domain::file_system::ProgressInfo {
-                            total_items: 1,
-                            processed_items: if is_completed { 1 } else { 0 },
+                            total_items,
+                            processed_items: if is_completed {
+                                item_index + 1
+                            } else {
+                                item_index
+                            },
                             total_bytes: 100, // 固定スケール（実バイト数ではなく百分率の分母）
                             processed_bytes: 0,
-                            current_item_name: src
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_string(),
+                            current_item_name: item_name.clone(),
                         };
                         if let Some(percent) = monitor_data.percentage_complete {
                             progress.processed_bytes = percent.round() as u64; // 0〜100 の百分率
@@ -896,15 +921,11 @@ impl SharePointFileSystem {
             // Graph API がバイト転送情報を提供しないため、ポーリングブランチと同じスケールを維持する。
             if let Some(callback) = progress_callback {
                 let progress = crate::domain::file_system::ProgressInfo {
-                    total_items: 1,
-                    processed_items: 1,
+                    total_items,
+                    processed_items: item_index + 1,
                     total_bytes: 100, // 固定スケール（実バイト数ではなく百分率の分母）
                     processed_bytes: 100, // 完了 = 100%
-                    current_item_name: src
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string(),
+                    current_item_name: item_name.clone(),
                 };
                 callback(progress);
             }
@@ -1461,10 +1482,19 @@ impl WritableFileSystem for SharePointFileSystem {
         >,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
+        let total = srcs.len();
         block_on_async(async {
-            for src in srcs {
-                self.copy_item_async(src, dest, None, progress_callback, cancellation_token)
-                    .await?;
+            for (i, src) in srcs.iter().enumerate() {
+                self.copy_item_async(
+                    src,
+                    dest,
+                    None,
+                    progress_callback,
+                    cancellation_token,
+                    total,
+                    i,
+                )
+                .await?;
             }
             Ok(())
         })
@@ -1487,6 +1517,23 @@ impl WritableFileSystem for SharePointFileSystem {
                     return Err(AppError::OperationCancelled);
                 }
 
+                let item_name = src
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+
+                // Fix B: 各ファイル移動前に 0% を通知してダイアログを早期生成させる
+                if let Some(callback) = progress_callback {
+                    callback(crate::domain::file_system::ProgressInfo {
+                        total_items: total,
+                        processed_items: i,
+                        total_bytes: 1,
+                        processed_bytes: 0,
+                        current_item_name: item_name.clone(),
+                    });
+                }
+
                 self.move_item_async(src, dest).await?;
 
                 if let Some(callback) = progress_callback {
@@ -1495,11 +1542,7 @@ impl WritableFileSystem for SharePointFileSystem {
                         processed_items: i + 1,
                         total_bytes: 1,
                         processed_bytes: 1,
-                        current_item_name: src
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string(),
+                        current_item_name: item_name,
                     });
                 }
             }
@@ -1514,7 +1557,7 @@ impl WritableFileSystem for SharePointFileSystem {
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
         let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
-        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name), None, None))
+        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name), None, None, 1, 0))
     }
 
     fn update_timestamps(
@@ -1806,7 +1849,7 @@ mod tests {
             .await;
 
         let fs = create_test_fs(&server.url());
-        fs.copy_item_async(src, dest, Some("copied.txt"), None, None)
+        fs.copy_item_async(src, dest, Some("copied.txt"), None, None, 1, 0)
             .await
             .unwrap();
 
@@ -1871,7 +1914,7 @@ mod tests {
             }
         };
 
-        fs.copy_item_async(src, dest, Some("copied.txt"), Some(&cb), None)
+        fs.copy_item_async(src, dest, Some("copied.txt"), Some(&cb), None, 1, 0)
             .await
             .unwrap();
 
@@ -1981,7 +2024,8 @@ mod tests {
         fs.move_items(&[src1, src2], dest, None, Some(&cb), None)
             .unwrap();
 
-        assert_eq!(call_count.load(std::sync::atomic::Ordering::Relaxed), 2);
+        // Fix B により各ファイルの開始時(0%)と完了時の2回ずつ、合計4回呼ばれる
+        assert_eq!(call_count.load(std::sync::atomic::Ordering::Relaxed), 4);
         _mock_move1.assert();
         _mock_move2.assert();
     }
