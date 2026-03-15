@@ -30,7 +30,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 
 ### 実行フロー
 
-```
+```text
 1. Request  : ユーザー操作 → CommandHandler → FileService へリクエスト送信
 2. Worker   : FileService 内部の STA スレッドがリクエストを受信
 3. Execution: IFileOperation (Win32 API) を使用してファイル操作を実行
@@ -42,6 +42,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 
 - ファイル操作の進捗はプログレスダイアログで表示
 - キャンセルボタンで操作を中断可能
+- 詳細仕様: [progress_dialog.md](ui/dialogs/progress.md)
 
 ---
 
