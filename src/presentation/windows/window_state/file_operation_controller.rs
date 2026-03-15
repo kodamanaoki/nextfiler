@@ -88,7 +88,10 @@ impl FileOperationController {
             unsafe { Box::from_raw(info_ptr as *mut crate::domain::file_system::ProgressInfo) };
 
         if state.ui.progress_dialog.is_none() {
-            let mut dialog = state.services.dialog_service.create_progress_dialog(window);
+            let mut dialog = state
+                .services
+                .dialog_service
+                .create_progress_dialog(window, info.total_items);
             let title = crate::fl!("progress-dialog-title-default");
             let _ = dialog.show(&title, state.ui.theme_state.h_font.unwrap_or_default());
             state.ui.progress_dialog = Some(dialog);

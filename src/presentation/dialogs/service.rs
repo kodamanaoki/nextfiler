@@ -30,8 +30,8 @@ pub trait DialogService: Send + Sync {
         history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
     ) -> anyhow::Result<Option<String>>;
 
-    /// プログレスダイアログを作成する
-    fn create_progress_dialog(&self, parent: HWND) -> Box<dyn ProgressDialog>;
+    /// プログレスダイアログを作成する（total_items == 1 のとき単ファイル用ダイアログを返す）
+    fn create_progress_dialog(&self, parent: HWND, total_items: usize) -> Box<dyn ProgressDialog>;
 
     /// リネームダイアログを表示する
     fn show_rename_dialog(
@@ -91,10 +91,20 @@ impl DialogService for WindowsDialogService {
         dialog.show(title, initial_value, history, h_font)
     }
 
-    fn create_progress_dialog(&self, parent: HWND) -> Box<dyn ProgressDialog> {
-        Box::new(
-            crate::presentation::dialogs::file_progress_dialog::FileProgressDialog::new(parent),
-        )
+    fn create_progress_dialog(&self, parent: HWND, total_items: usize) -> Box<dyn ProgressDialog> {
+        if total_items == 1 {
+            Box::new(
+                crate::presentation::dialogs::file_progress_dialog::SingleFileProgressDialog::new(
+                    parent,
+                ),
+            )
+        } else {
+            Box::new(
+                crate::presentation::dialogs::file_progress_dialog::MultiFileProgressDialog::new(
+                    parent,
+                ),
+            )
+        }
     }
 
     fn show_rename_dialog(
