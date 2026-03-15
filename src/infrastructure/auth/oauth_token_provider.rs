@@ -262,8 +262,8 @@ impl OAuthTokenProvider {
 
 impl AuthTokenProvider for OAuthTokenProvider {
     fn login(&self, config: &AuthConfig, _parent: Option<isize>) -> Result<AuthToken, AppError> {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(async {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
             let verifier = Self::generate_code_verifier();
             let challenge = Self::generate_code_challenge(&verifier);
 
@@ -327,11 +327,14 @@ impl AuthTokenProvider for OAuthTokenProvider {
             // 4. トークン交換
             Self::exchange_code_for_token(config, &code, &verifier, &redirect_uri).await
         })
+        })
     }
 
     fn refresh(&self, config: &AuthConfig, refresh_token: &str) -> Result<AuthToken, AppError> {
-        let rt = tokio::runtime::Handle::current();
-        rt.block_on(Self::refresh_token_async(config, refresh_token))
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(Self::refresh_token_async(config, refresh_token))
+        })
     }
 }
 

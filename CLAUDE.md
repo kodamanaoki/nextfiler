@@ -14,6 +14,15 @@ cargo test --verbose       # Run all tests
 cargo test <test_name>     # Run a specific test
 ```
 
+After making changes, run the following in CI order before committing:
+
+```bash
+cargo fmt
+cargo check
+cargo clippy -- -D warnings
+cargo test
+```
+
 ## Architecture
 
 Nextfiler is a Windows-native file manager written in Rust using Win32 APIs directly (no UI frameworks like Slint or Tauri). It follows Clean Architecture with four layers:
