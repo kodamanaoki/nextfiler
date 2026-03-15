@@ -1149,6 +1149,25 @@ impl SharePointFileSystem {
             .map_err(|e| AppError::SharePointError(e.to_string()))?;
 
         let mut items = Vec::new();
+
+        // ライブラリルート以外の場合、".." 親フォルダーアイテムを先頭に追加
+        if !item_path.is_empty() {
+            let parent_item_path = match item_path.rfind('/') {
+                Some(pos) => item_path[..pos].to_string(),
+                None => String::new(),
+            };
+            let parent_virtual_path =
+                VirtualPath::build_sharepoint_url(&site_url, &drive_id_or_name, &parent_item_path);
+            items.push(FileItem::new(
+                "..".to_string(),
+                PathBuf::from(parent_virtual_path),
+                FileType::ParentDir,
+                0,
+                None,
+                0,
+            ));
+        }
+
         for gi in json.value {
             let file_type = if gi.folder.is_some() {
                 FileType::Directory
