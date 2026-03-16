@@ -95,14 +95,13 @@ exit-confirmation-message = 終了しますか？
 confirmation-delete-single = "{$name}" を削除してもよろしいですか？
 confirmation-delete-multiple = 以下の {$count} 件を削除してもよろしいですか？
 confirmation-overwrite-title = 上書き確認
-confirmation-overwrite-message = コピー先に "{$name}" が既に存在します。上書きしますか？
-confirmation-overwrite-all = すべて上書き(&A)
+confirmation-overwrite-message =
+    コピー先に "{$name}" が既に存在します。
+    上書きしますか？
+confirmation-overwrite-apply-to-all = 以降の同名ファイルにも適用する
 confirmation-overwrite-skip = スキップ(&S)
-confirmation-overwrite-skip-all = すべてスキップ(&K)
 label-overwrite-button = 上書きボタン
-label-overwrite-all-button = すべて上書きボタン
 label-skip-button = スキップボタン
-label-skip-all-button = すべてスキップボタン
 
 progress-dialog-title-default = ファイル操作
 progress-dialog-cancelling = キャンセル処理中...
