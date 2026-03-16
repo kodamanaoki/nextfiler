@@ -207,6 +207,10 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
         use crate::presentation::constants::id as const_id;
+        // チェックボックスのクリックは状態変更のみで、ダイアログを閉じない
+        if id == ID_APPLY_ALL {
+            return LRESULT(0);
+        }
         let apply_all = self.show_checkbox && Self::is_apply_all_checked(window);
         self.result = match id {
             const_id::ID_OK => {
