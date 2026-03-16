@@ -1495,15 +1495,66 @@ impl WritableFileSystem for SharePointFileSystem {
         &self,
         srcs: &[PathBuf],
         dest: &Path,
-        _owner: Option<isize>,
+        owner: Option<isize>,
         progress_callback: Option<
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
         >,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
+        use crate::application::file_service::make_conflict_callback;
+        use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+
         let total = srcs.len();
+        let show_all_buttons = total > 1;
+        let conflict_cb = make_conflict_callback(owner);
+        let mut overwrite_all = false;
+        let mut skip_all = false;
+
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
+                if cancellation_token.is_some_and(|token| token.load(Ordering::Relaxed)) {
+                    return Err(AppError::OperationCancelled);
+                }
+
+                // 競合チェック: コピー先に同名ファイルが存在する場合はユーザーに確認する
+                let item_name = src
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+                let target_path = {
+                    let s = dest.to_string_lossy();
+                    if s.starts_with("https://") {
+                        std::path::PathBuf::from(format!(
+                            "{}/{}",
+                            s.trim_end_matches('/'),
+                            item_name
+                        ))
+                    } else {
+                        dest.join(&item_name)
+                    }
+                };
+                // block_on_async のネストを避けるため exists_async を直接 await する
+                if self.exists_async(&target_path).await.unwrap_or(false) {
+                    if skip_all {
+                        continue;
+                    }
+                    if !overwrite_all {
+                        match conflict_cb(&item_name, show_all_buttons) {
+                            OverwriteChoice::Overwrite => {}
+                            OverwriteChoice::OverwriteAll => overwrite_all = true,
+                            OverwriteChoice::Skip => continue,
+                            OverwriteChoice::SkipAll => {
+                                skip_all = true;
+                                continue;
+                            }
+                            OverwriteChoice::Cancel => {
+                                return Err(AppError::OperationCancelled)
+                            }
+                        }
+                    }
+                }
+
                 self.copy_item_async(
                     src,
                     dest,
@@ -1523,13 +1574,21 @@ impl WritableFileSystem for SharePointFileSystem {
         &self,
         srcs: &[PathBuf],
         dest: &Path,
-        _owner: Option<isize>,
+        owner: Option<isize>,
         progress_callback: Option<
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
         >,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
+        use crate::application::file_service::make_conflict_callback;
+        use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+
         let total = srcs.len();
+        let show_all_buttons = total > 1;
+        let conflict_cb = make_conflict_callback(owner);
+        let mut overwrite_all = false;
+        let mut skip_all = false;
+
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
                 if cancellation_token.is_some_and(|token| token.load(Ordering::Relaxed)) {
@@ -1541,6 +1600,40 @@ impl WritableFileSystem for SharePointFileSystem {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string();
+
+                // 競合チェック: 移動先に同名ファイルが存在する場合はユーザーに確認する
+                let target_path = {
+                    let s = dest.to_string_lossy();
+                    if s.starts_with("https://") {
+                        std::path::PathBuf::from(format!(
+                            "{}/{}",
+                            s.trim_end_matches('/'),
+                            item_name
+                        ))
+                    } else {
+                        dest.join(&item_name)
+                    }
+                };
+                // block_on_async のネストを避けるため exists_async を直接 await する
+                if self.exists_async(&target_path).await.unwrap_or(false) {
+                    if skip_all {
+                        continue;
+                    }
+                    if !overwrite_all {
+                        match conflict_cb(&item_name, show_all_buttons) {
+                            OverwriteChoice::Overwrite => {}
+                            OverwriteChoice::OverwriteAll => overwrite_all = true,
+                            OverwriteChoice::Skip => continue,
+                            OverwriteChoice::SkipAll => {
+                                skip_all = true;
+                                continue;
+                            }
+                            OverwriteChoice::Cancel => {
+                                return Err(AppError::OperationCancelled)
+                            }
+                        }
+                    }
+                }
 
                 // Fix B: 各ファイル移動前に 0% を通知してダイアログを早期生成させる
                 if let Some(callback) = progress_callback {

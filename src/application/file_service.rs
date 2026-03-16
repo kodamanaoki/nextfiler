@@ -363,7 +363,16 @@ impl FileService {
                             })
                     } else {
                         // 異なるFS間のコピー
-                        cross_fs_copy_items(srcs, src_fs, dest, dest_fs, cb_ref, token_ref)
+                        let conflict_cb = make_conflict_callback(hwnd);
+                        cross_fs_copy_items(
+                            srcs,
+                            src_fs,
+                            dest,
+                            dest_fs,
+                            cb_ref,
+                            token_ref,
+                            &conflict_cb,
+                        )
                     },
                 ),
                 FileOperationRequest::MoveItems(srcs, src_fs, dest, dest_fs, hwnd) => (
@@ -380,6 +389,7 @@ impl FileService {
                             })
                     } else {
                         // 異なるFS間の移動は、コピーして削除でエミュレートする
+                        let conflict_cb = make_conflict_callback(hwnd);
                         let res = cross_fs_copy_items(
                             srcs.clone(),
                             src_fs.clone(),
@@ -387,6 +397,7 @@ impl FileService {
                             dest_fs,
                             cb_ref,
                             token_ref,
+                            &conflict_cb,
                         );
                         if res.is_ok() {
                             src_fs
@@ -468,6 +479,33 @@ impl FileService {
     }
 }
 
+/// ワーカースレッドからクロスFS競合ダイアログを表示するコールバックを生成する。
+///
+/// HWND がある場合は Win32 上書き確認ダイアログを表示し、ない場合は常に上書きを返す。
+/// ダイアログはワーカースレッド上で直接作成・実行される（Win32 はスレッド不問）。
+pub(crate) fn make_conflict_callback(
+    hwnd: Option<isize>,
+) -> impl Fn(&str, bool) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice
+       + Send
+       + Sync {
+    move |file_name: &str, show_all_buttons: bool| {
+        use crate::presentation::dialogs::overwrite_confirm_dialog::{
+            OverwriteChoice, OverwriteConfirmDialog,
+        };
+        if let Some(h) = hwnd {
+            let parent = windows::Win32::Foundation::HWND(h as *mut _);
+            let dialog = OverwriteConfirmDialog::new(parent);
+            dialog.show(
+                file_name,
+                windows::Win32::Graphics::Gdi::HFONT(std::ptr::null_mut()),
+                show_all_buttons,
+            )
+        } else {
+            OverwriteChoice::Overwrite
+        }
+    }
+}
+
 /// Join a destination path with a file name, handling SharePoint's `|`-delimited path format.
 ///
 /// SharePoint paths use `site_url|drive_id|item_path` (with `/` inside `item_path`).
@@ -491,7 +529,10 @@ pub(crate) fn cross_fs_copy_items(
     dest_fs: Arc<dyn FileSystem>,
     progress_callback: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    conflict_callback: &(dyn Fn(&str, bool) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice + Send + Sync),
 ) -> Result<(), AppError> {
+    use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+
     let w_dest_fs = dest_fs.as_writable().ok_or_else(|| {
         AppError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -502,6 +543,11 @@ pub(crate) fn cross_fs_copy_items(
     // basic directory traversal and stream copy logic
     let mut processed_items = 0;
     let total_items = srcs.len();
+    let show_all_buttons = total_items > 1;
+
+    // 「すべて〜」選択時の状態
+    let mut overwrite_all = false;
+    let mut skip_all = false;
 
     let mut copy_queue = Vec::new();
     for src in srcs.into_iter().rev() {
@@ -530,6 +576,30 @@ pub(crate) fn cross_fs_copy_items(
                 }
             }
         } else {
+            // 競合チェック: コピー先に同名ファイルが存在する場合はユーザーに確認する
+            if dest_fs.exists(&target_path) {
+                if skip_all {
+                    processed_items += 1;
+                    continue;
+                }
+                if !overwrite_all {
+                    match conflict_callback(&item.name, show_all_buttons) {
+                        OverwriteChoice::Overwrite => {}
+                        OverwriteChoice::OverwriteAll => overwrite_all = true,
+                        OverwriteChoice::Skip => {
+                            processed_items += 1;
+                            continue;
+                        }
+                        OverwriteChoice::SkipAll => {
+                            skip_all = true;
+                            processed_items += 1;
+                            continue;
+                        }
+                        OverwriteChoice::Cancel => return Err(AppError::OperationCancelled),
+                    }
+                }
+            }
+
             // copy file content (per-file progress)
             let file_total_bytes = item.size;
             let mut file_processed_bytes: u64 = 0;

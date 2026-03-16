@@ -94,6 +94,15 @@ confirmation-title = Confirmation
 exit-confirmation-message = Are you sure you want to exit?
 confirmation-delete-single = Are you sure you want to delete "{$name}"?
 confirmation-delete-multiple = Are you sure you want to delete the following {$count} items?
+confirmation-overwrite-title = Confirm Overwrite
+confirmation-overwrite-message = "{$name}" already exists at the destination. Overwrite?
+confirmation-overwrite-all = Overwrite &All
+confirmation-overwrite-skip = &Skip
+confirmation-overwrite-skip-all = S&kip All
+label-overwrite-button = Overwrite button
+label-overwrite-all-button = Overwrite All button
+label-skip-button = Skip button
+label-skip-all-button = Skip All button
 
 progress-dialog-title-default = File Operation
 progress-dialog-cancelling = Cancelling...

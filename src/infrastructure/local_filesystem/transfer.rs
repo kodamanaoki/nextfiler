@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_SILENT, FileOperation, IFileOperation, IFileOperationProgressSink,
-    IShellItem, SHCreateItemFromParsingName,
+    FOF_ALLOWUNDO, FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
+    SHCreateItemFromParsingName,
 };
 use windows::core::PCWSTR;
 
@@ -34,7 +34,7 @@ pub fn copy_items(
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
         file_op
-            .SetOperationFlags(FOF_ALLOWUNDO | FOF_SILENT)
+            .SetOperationFlags(FOF_ALLOWUNDO)
             .map_err(|e| AppError::Io(e.into()))?;
 
         let cancel_ptr = cancellation_token.map(|t| t as *const _);
@@ -114,7 +114,7 @@ pub fn move_items(
             let _ = file_op.SetOwnerWindow(owner_hwnd);
         }
         file_op
-            .SetOperationFlags(FOF_ALLOWUNDO | FOF_SILENT)
+            .SetOperationFlags(FOF_ALLOWUNDO)
             .map_err(|e| AppError::Io(e.into()))?;
 
         let cancel_ptr = cancellation_token.map(|t| t as *const _);

@@ -635,6 +635,7 @@ mod sharepoint_copy_tests {
     use crate::domain::file_system::{FileSystem, ProgressInfo};
     use crate::infrastructure::local_filesystem::LocalFileSystem;
     use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
+    use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
@@ -740,6 +741,7 @@ mod sharepoint_copy_tests {
             dest_fs,
             &no_op_progress,
             None,
+            &|_, _| OverwriteChoice::Overwrite,
         );
 
         assert!(result.is_ok(), "copy failed: {:?}", result);
@@ -789,6 +791,7 @@ mod sharepoint_copy_tests {
             dest_fs,
             &no_op_progress,
             None,
+            &|_, _| OverwriteChoice::Overwrite,
         );
 
         assert!(result.is_ok(), "large file copy failed: {:?}", result);
@@ -838,6 +841,7 @@ mod sharepoint_copy_tests {
             dest_fs,
             &no_op_progress,
             None,
+            &|_, _| OverwriteChoice::Overwrite,
         );
 
         assert!(result.is_ok(), "directory copy failed: {:?}", result);
@@ -879,6 +883,7 @@ mod sharepoint_copy_tests {
             dest_fs,
             &no_op_progress,
             Some(&token),
+            &|_, _| OverwriteChoice::Overwrite,
         );
 
         assert!(
@@ -921,7 +926,15 @@ mod sharepoint_copy_tests {
 
         let dest_dir = PathBuf::from("testsite|testdrive|dest");
         let result =
-            cross_fs_copy_items(vec![src_file], src_fs, dest_dir, dest_fs, &callback, None);
+            cross_fs_copy_items(
+                vec![src_file],
+                src_fs,
+                dest_dir,
+                dest_fs,
+                &callback,
+                None,
+                &|_, _| OverwriteChoice::Overwrite,
+            );
 
         assert!(result.is_ok(), "copy failed: {:?}", result);
         let logs = progress_log.lock().unwrap();
@@ -940,6 +953,7 @@ mod mock_cross_fs_tests {
     use super::super::cross_fs_copy_items;
     use crate::domain::error::AppError;
     use crate::domain::file_system::{FileSystem, ProgressInfo};
+    use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
     use crate::tests::mocks::MockFileSystem;
     use std::path::PathBuf;
     use std::sync::{
@@ -1006,6 +1020,7 @@ mod mock_cross_fs_tests {
             dest_fs.clone(),
             &|_| {},
             None,
+            &|_, _| OverwriteChoice::Overwrite,
         );
 
         // Success means data flowed from src through cross_fs_copy_items to dest.
@@ -1070,6 +1085,7 @@ mod mock_cross_fs_tests {
             dest_fs,
             &|_| {},
             None,
+            &|_, _| OverwriteChoice::Overwrite,
         );
 
         assert!(result.is_ok(), "copy failed: {:?}", result);
@@ -1139,6 +1155,7 @@ mod mock_cross_fs_tests {
             dest_fs,
             &|_| {},
             Some(&token),
+            &|_, _| OverwriteChoice::Overwrite,
         );
 
         assert!(
@@ -1178,6 +1195,7 @@ mod mock_cross_fs_tests {
             dest_fs,
             &callback,
             None,
+            &|_, _| OverwriteChoice::Overwrite,
         );
         assert!(result.is_ok(), "copy failed: {:?}", result);
 
@@ -1223,6 +1241,7 @@ mod mock_cross_fs_tests {
 mod virtual_path_cross_fs_tests {
     use super::super::cross_fs_copy_items;
     use crate::domain::file_system::{FileItem, FileSystem, FileType};
+    use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
     use crate::tests::mocks::{MockFileSystem, file_system_mock::CallLog};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1338,7 +1357,7 @@ mod virtual_path_cross_fs_tests {
         let dest_dir = PathBuf::from("sp.example.com|drive01|Docs");
 
         let result =
-            cross_fs_copy_items(vec![parent_path], src_fs, dest_dir, dest_fs, &|_| {}, None);
+            cross_fs_copy_items(vec![parent_path], src_fs, dest_dir, dest_fs, &|_| {}, None, &|_, _| OverwriteChoice::Overwrite);
         assert!(result.is_ok(), "copy failed: {:?}", result);
 
         let calls = dest_inner.get_calls();
@@ -1417,7 +1436,7 @@ mod virtual_path_cross_fs_tests {
 
         let dest_dir = PathBuf::from("C:\\dest");
 
-        let result = cross_fs_copy_items(vec![sp_parent], src_fs, dest_dir, dest_fs, &|_| {}, None);
+        let result = cross_fs_copy_items(vec![sp_parent], src_fs, dest_dir, dest_fs, &|_| {}, None, &|_, _| OverwriteChoice::Overwrite);
         assert!(result.is_ok(), "copy failed: {:?}", result);
 
         let calls = dest_inner.get_calls();
@@ -1462,7 +1481,7 @@ mod virtual_path_cross_fs_tests {
 
         let dest_dir = PathBuf::from("sp.example.com|drive01|Docs");
 
-        let result = cross_fs_copy_items(vec![file_path], src_fs, dest_dir, dest_fs, &|_| {}, None);
+        let result = cross_fs_copy_items(vec![file_path], src_fs, dest_dir, dest_fs, &|_| {}, None, &|_, _| OverwriteChoice::Overwrite);
         assert!(result.is_ok(), "copy failed: {:?}", result);
 
         let writes = open_write_paths(&dest_inner.get_calls());
@@ -1495,7 +1514,7 @@ mod virtual_path_cross_fs_tests {
 
         let dest_dir = PathBuf::from("sp.example.com|drive01|Docs");
 
-        let result = cross_fs_copy_items(vec![file_path], src_fs, dest_dir, dest_fs, &|_| {}, None);
+        let result = cross_fs_copy_items(vec![file_path], src_fs, dest_dir, dest_fs, &|_| {}, None, &|_, _| OverwriteChoice::Overwrite);
         assert!(result.is_ok(), "copy failed: {:?}", result);
 
         let writes = open_write_paths(&dest_inner.get_calls());

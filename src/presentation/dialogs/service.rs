@@ -50,6 +50,15 @@ pub trait DialogService: Send + Sync {
         items: &[String],
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> bool;
+
+    /// 上書き確認ダイアログを表示する（クロスFS コピー・移動用）
+    fn show_overwrite_confirm_dialog(
+        &self,
+        parent: HWND,
+        file_name: &str,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        show_all_buttons: bool,
+    ) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
 }
 
 pub struct WindowsDialogService;
@@ -152,5 +161,19 @@ impl DialogService for WindowsDialogService {
                 dialog.show(items, h_font)
             }
         }
+    }
+
+    fn show_overwrite_confirm_dialog(
+        &self,
+        parent: HWND,
+        file_name: &str,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+        show_all_buttons: bool,
+    ) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice {
+        let dialog =
+            crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteConfirmDialog::new(
+                parent,
+            );
+        dialog.show(file_name, h_font, show_all_buttons)
     }
 }

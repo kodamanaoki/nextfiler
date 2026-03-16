@@ -154,4 +154,14 @@ impl DialogService for MockDialogService {
             .pop_front()
             .unwrap_or(false)
     }
+
+    fn show_overwrite_confirm_dialog(
+        &self,
+        _parent: HWND,
+        _file_name: &str,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+        _show_all_buttons: bool,
+    ) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice {
+        crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice::Overwrite
+    }
 }
