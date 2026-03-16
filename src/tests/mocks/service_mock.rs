@@ -142,7 +142,12 @@ impl DialogService for MockDialogService {
         Ok(self.rename_results.lock().unwrap().pop_front().flatten())
     }
 
-    fn show_delete_confirm_dialog(&self, _parent: HWND, _message: &str) -> bool {
+    fn show_delete_confirm_dialog(
+        &self,
+        _parent: HWND,
+        _items: &[String],
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> bool {
         self.delete_confirm_results
             .lock()
             .unwrap()

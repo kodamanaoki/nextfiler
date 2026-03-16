@@ -62,6 +62,18 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
         return LRESULT(-1);
     }
 
+    // WM_CTLCOLORSTATIC: ラベル等の静的コントロールの背景をダイアログ背景色と統一する
+    if message == windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC {
+        use windows::Win32::Graphics::Gdi::{
+            COLOR_WINDOW, GetSysColorBrush, HDC, SetBkMode, TRANSPARENT,
+        };
+        let hdc = HDC(wparam.0 as *mut _);
+        unsafe {
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+        }
+    }
+
     let state_ptr =
         unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const std::cell::RefCell<T>;
     if !state_ptr.is_null()

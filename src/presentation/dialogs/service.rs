@@ -43,8 +43,13 @@ pub trait DialogService: Send + Sync {
         history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
     ) -> anyhow::Result<Option<String>>;
 
-    /// 削除確認ダイアログを表示する
-    fn show_delete_confirm_dialog(&self, parent: HWND, message: &str) -> bool;
+    /// 削除確認ダイアログを表示する（1件はシンプルなメッセージ、複数件はカスタムダイアログ）
+    fn show_delete_confirm_dialog(
+        &self,
+        parent: HWND,
+        items: &[String],
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> bool;
 }
 
 pub struct WindowsDialogService;
@@ -126,8 +131,26 @@ impl DialogService for WindowsDialogService {
         )
     }
 
-    fn show_delete_confirm_dialog(&self, parent: HWND, message: &str) -> bool {
-        let title = crate::fl!("confirmation-title");
-        self.show_confirm_dialog(Some(parent), &title, message)
+    fn show_delete_confirm_dialog(
+        &self,
+        parent: HWND,
+        items: &[String],
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> bool {
+        match items {
+            [] => false,
+            [single] => {
+                let title = crate::fl!("confirmation-title");
+                let message = crate::fl!("confirmation-delete-single", name = single.as_str());
+                self.show_confirm_dialog(Some(parent), &title, &message)
+            }
+            _ => {
+                let dialog =
+                    crate::presentation::dialogs::delete_confirm_dialog::DeleteConfirmDialog::new(
+                        parent,
+                    );
+                dialog.show(items, h_font)
+            }
+        }
     }
 }

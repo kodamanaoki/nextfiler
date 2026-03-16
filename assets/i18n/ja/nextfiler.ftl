@@ -92,7 +92,8 @@ error-unsupported = サポートされていない操作です。
 # Dialogs
 confirmation-title = 確認
 exit-confirmation-message = 終了しますか？
-confirmation-delete-message = 選択した項目を削除してもよろしいですか？ ({$name})
+confirmation-delete-single = "{$name}" を削除してもよろしいですか？
+confirmation-delete-multiple = 以下の {$count} 件を削除してもよろしいですか？
 
 progress-dialog-title-default = ファイル操作
 progress-dialog-cancelling = キャンセル処理中...

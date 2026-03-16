@@ -58,9 +58,9 @@ impl DialogHandler for DialogState {
 
         // OK/Cancel Buttons
         if let Err(e) = DialogHelper::create_ok_cancel_buttons(
-            window, 104, // OK X
+            window, 72,  // OK X
             60,  // OK Y
-            194, // Cancel X
+            178, // Cancel X
             60,  // Cancel Y
             h_font,
         ) {

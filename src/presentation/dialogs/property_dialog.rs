@@ -107,7 +107,7 @@ impl DialogHandler for DialogState {
         set_check(self.chk_archive, FILE_ATTRIBUTE_ARCHIVE.0);
 
         // OK/Cancel Buttons
-        if let Err(e) = DialogHelper::create_ok_cancel_buttons(window, 104, 150, 194, 150, h_font) {
+        if let Err(e) = DialogHelper::create_ok_cancel_buttons(window, 72, 150, 178, 150, h_font) {
             log::error!("{}", e);
             return LRESULT(-1);
         }

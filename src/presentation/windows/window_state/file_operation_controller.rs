@@ -166,17 +166,14 @@ impl FileOperationController {
         let active_fs =
             state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
 
-        let names = paths
+        let names: Vec<String> = paths
             .iter()
-            .take(3)
             .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
-            .collect::<Vec<_>>()
-            .join(", ");
+            .collect();
 
-        let message = crate::fl!("confirmation-delete-message", name = names);
-
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
-        if !dialog_service.show_delete_confirm_dialog(window, &message) {
+        if !dialog_service.show_delete_confirm_dialog(window, &names, h_font) {
             LayoutController::restore_focus(state);
             return;
         }

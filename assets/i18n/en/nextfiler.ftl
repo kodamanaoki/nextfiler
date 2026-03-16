@@ -92,7 +92,8 @@ error-unsupported = Unsupported operation.
 # Dialogs
 confirmation-title = Confirmation
 exit-confirmation-message = Are you sure you want to exit?
-confirmation-delete-message = Are you sure you want to delete the selected items? ({$name})
+confirmation-delete-single = Are you sure you want to delete "{$name}"?
+confirmation-delete-multiple = Are you sure you want to delete the following {$count} items?
 
 progress-dialog-title-default = File Operation
 progress-dialog-cancelling = Cancelling...
