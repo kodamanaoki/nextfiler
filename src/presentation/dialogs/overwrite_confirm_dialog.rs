@@ -91,10 +91,7 @@ impl DialogState {
         // BS_AUTOCHECKBOX = 3
         if show_checkbox {
             let cb_text = crate::fl!("confirmation-overwrite-apply-to-all");
-            let cb_wide: Vec<u16> = cb_text
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let cb_wide: Vec<u16> = cb_text.encode_utf16().chain(std::iter::once(0)).collect();
             unsafe {
                 CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
@@ -129,14 +126,11 @@ impl DialogState {
         if show_checkbox {
             // 3ボタン: OK=72, Skip=178, Cancel=284
             let ok_x = 380 - (3 * btn_w + 2 * gap); // 72
-            let skip_x = ok_x + btn_w + gap;         // 178
-            let cancel_x = skip_x + btn_w + gap;     // 284
+            let skip_x = ok_x + btn_w + gap; // 178
+            let cancel_x = skip_x + btn_w + gap; // 284
 
             let skip_text = crate::fl!("confirmation-overwrite-skip");
-            let skip_wide: Vec<u16> = skip_text
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let skip_wide: Vec<u16> = skip_text.encode_utf16().chain(std::iter::once(0)).collect();
             unsafe {
                 CreateWindowExW(
                     WINDOW_EX_STYLE::default(),
@@ -164,7 +158,7 @@ impl DialogState {
         } else {
             // 2ボタン: OK=178, Cancel=284
             let ok_x = 380 - (2 * btn_w + gap); // 178
-            let cancel_x = ok_x + btn_w + gap;  // 284
+            let cancel_x = ok_x + btn_w + gap; // 284
 
             DialogHelper::create_ok_cancel_buttons(window, ok_x, btn_y, cancel_x, btn_y, h_font)?;
             DialogHelper::apply_font_to_controls(window, &[ID_LABEL], h_font);

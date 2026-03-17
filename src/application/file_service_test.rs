@@ -925,16 +925,15 @@ mod sharepoint_copy_tests {
         let dest_fs: Arc<dyn FileSystem> = Arc::new(create_sp_fs(&base_url));
 
         let dest_dir = PathBuf::from("testsite|testdrive|dest");
-        let result =
-            cross_fs_copy_items(
-                vec![src_file],
-                src_fs,
-                dest_dir,
-                dest_fs,
-                &callback,
-                None,
-                &|_, _| OverwriteChoice::Overwrite,
-            );
+        let result = cross_fs_copy_items(
+            vec![src_file],
+            src_fs,
+            dest_dir,
+            dest_fs,
+            &callback,
+            None,
+            &|_, _| OverwriteChoice::Overwrite,
+        );
 
         assert!(result.is_ok(), "copy failed: {:?}", result);
         let logs = progress_log.lock().unwrap();
@@ -1356,8 +1355,15 @@ mod virtual_path_cross_fs_tests {
         // SharePoint dest: "site|drive_id|item_path" — two pipes triggers pipe-path logic
         let dest_dir = PathBuf::from("sp.example.com|drive01|Docs");
 
-        let result =
-            cross_fs_copy_items(vec![parent_path], src_fs, dest_dir, dest_fs, &|_| {}, None, &|_, _| OverwriteChoice::Overwrite);
+        let result = cross_fs_copy_items(
+            vec![parent_path],
+            src_fs,
+            dest_dir,
+            dest_fs,
+            &|_| {},
+            None,
+            &|_, _| OverwriteChoice::Overwrite,
+        );
         assert!(result.is_ok(), "copy failed: {:?}", result);
 
         let calls = dest_inner.get_calls();
@@ -1436,7 +1442,15 @@ mod virtual_path_cross_fs_tests {
 
         let dest_dir = PathBuf::from("C:\\dest");
 
-        let result = cross_fs_copy_items(vec![sp_parent], src_fs, dest_dir, dest_fs, &|_| {}, None, &|_, _| OverwriteChoice::Overwrite);
+        let result = cross_fs_copy_items(
+            vec![sp_parent],
+            src_fs,
+            dest_dir,
+            dest_fs,
+            &|_| {},
+            None,
+            &|_, _| OverwriteChoice::Overwrite,
+        );
         assert!(result.is_ok(), "copy failed: {:?}", result);
 
         let calls = dest_inner.get_calls();
@@ -1481,7 +1495,15 @@ mod virtual_path_cross_fs_tests {
 
         let dest_dir = PathBuf::from("sp.example.com|drive01|Docs");
 
-        let result = cross_fs_copy_items(vec![file_path], src_fs, dest_dir, dest_fs, &|_| {}, None, &|_, _| OverwriteChoice::Overwrite);
+        let result = cross_fs_copy_items(
+            vec![file_path],
+            src_fs,
+            dest_dir,
+            dest_fs,
+            &|_| {},
+            None,
+            &|_, _| OverwriteChoice::Overwrite,
+        );
         assert!(result.is_ok(), "copy failed: {:?}", result);
 
         let writes = open_write_paths(&dest_inner.get_calls());
@@ -1514,7 +1536,15 @@ mod virtual_path_cross_fs_tests {
 
         let dest_dir = PathBuf::from("sp.example.com|drive01|Docs");
 
-        let result = cross_fs_copy_items(vec![file_path], src_fs, dest_dir, dest_fs, &|_| {}, None, &|_, _| OverwriteChoice::Overwrite);
+        let result = cross_fs_copy_items(
+            vec![file_path],
+            src_fs,
+            dest_dir,
+            dest_fs,
+            &|_| {},
+            None,
+            &|_, _| OverwriteChoice::Overwrite,
+        );
         assert!(result.is_ok(), "copy failed: {:?}", result);
 
         let writes = open_write_paths(&dest_inner.get_calls());

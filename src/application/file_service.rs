@@ -486,8 +486,8 @@ impl FileService {
 pub(crate) fn make_conflict_callback(
     hwnd: Option<isize>,
 ) -> impl Fn(&str, bool) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice
-       + Send
-       + Sync {
++ Send
++ Sync {
     move |file_name: &str, show_all_buttons: bool| {
         use crate::presentation::dialogs::overwrite_confirm_dialog::{
             OverwriteChoice, OverwriteConfirmDialog,
@@ -529,7 +529,14 @@ pub(crate) fn cross_fs_copy_items(
     dest_fs: Arc<dyn FileSystem>,
     progress_callback: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    conflict_callback: &(dyn Fn(&str, bool) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice + Send + Sync),
+    conflict_callback: &(
+         dyn Fn(
+        &str,
+        bool,
+    ) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice
+             + Send
+             + Sync
+     ),
 ) -> Result<(), AppError> {
     use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
 
