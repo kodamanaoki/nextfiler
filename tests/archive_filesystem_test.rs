@@ -2,8 +2,11 @@ use nextfiler::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use nextfiler::domain::error::AppError;
 use nextfiler::domain::{FileSystem, FileType};
 use nextfiler::infrastructure::archive_filesystem::ArchiveFileSystem;
+use nextfiler::infrastructure::zip_provider::ZipArchiveProvider;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use zip::write::FileOptions;
 
 struct MockArchiveProvider {
     entries: Vec<ArchiveEntry>,
@@ -236,4 +239,139 @@ fn test_archive_fs_list_directory_with_trailing_slash() {
         .list_directory(Path::new("dir1\\"))
         .expect("Failed to list dir1\\");
     assert!(items_bs.iter().any(|i| i.name == "file2.txt"));
+}
+
+// ── Phase 6: ArchiveFileSystem + ZipArchiveProvider round-trip tests ──────────
+
+fn make_test_zip(zip_path: &Path) {
+    let file = std::fs::File::create(zip_path).unwrap();
+    let mut zip = zip::ZipWriter::new(file);
+    let opts = FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+
+    zip.start_file("readme.txt", opts).unwrap();
+    zip.write_all(b"hello").unwrap();
+
+    zip.add_directory("folder/", opts).unwrap();
+    zip.start_file("folder/inner.txt", opts).unwrap();
+    zip.write_all(b"world").unwrap();
+
+    zip.finish().unwrap();
+}
+
+#[test]
+fn test_archive_fs_with_zip_provider_list_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("test.zip");
+    make_test_zip(&zip_path);
+
+    let provider = Arc::new(ZipArchiveProvider);
+    let fs = ArchiveFileSystem::new(zip_path, provider);
+
+    let items = fs.list_directory(Path::new("")).expect("list root");
+    // ".." + "folder" + "readme.txt"
+    assert_eq!(items.len(), 3);
+    assert!(
+        items
+            .iter()
+            .any(|i| i.name == ".." && i.file_type == FileType::ParentDir)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i.name == "readme.txt" && i.file_type == FileType::File)
+    );
+    assert!(
+        items
+            .iter()
+            .any(|i| i.name == "folder" && i.file_type == FileType::Directory)
+    );
+}
+
+#[test]
+fn test_archive_fs_with_zip_provider_list_subdir() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("test.zip");
+    make_test_zip(&zip_path);
+
+    let provider = Arc::new(ZipArchiveProvider);
+    let fs = ArchiveFileSystem::new(zip_path, provider);
+
+    let items = fs.list_directory(Path::new("folder")).expect("list folder");
+    // ".." + "inner.txt"
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().any(|i| i.name == ".."));
+    assert!(
+        items
+            .iter()
+            .any(|i| i.name == "inner.txt" && i.file_type == FileType::File)
+    );
+}
+
+#[test]
+fn test_archive_fs_with_zip_provider_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("test.zip");
+    make_test_zip(&zip_path);
+
+    let provider = Arc::new(ZipArchiveProvider);
+    let fs = ArchiveFileSystem::new(zip_path, provider);
+
+    assert!(fs.exists(Path::new("readme.txt")));
+    assert!(fs.exists(Path::new("folder")));
+    assert!(fs.exists(Path::new("folder/inner.txt")));
+    assert!(fs.exists(Path::new(""))); // root always exists
+    assert!(!fs.exists(Path::new("nonexistent.txt")));
+}
+
+#[test]
+fn test_archive_fs_with_zip_provider_nested_subdirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("nested.zip");
+
+    {
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("a/b/c.txt", opts).unwrap();
+        zip.write_all(b"deep").unwrap();
+        zip.finish().unwrap();
+    }
+
+    let provider = Arc::new(ZipArchiveProvider);
+    let fs = ArchiveFileSystem::new(zip_path, provider);
+
+    // Root: ".." + "a"
+    let root = fs.list_directory(Path::new("")).expect("list root");
+    assert!(
+        root.iter()
+            .any(|i| i.name == "a" && i.file_type == FileType::Directory)
+    );
+
+    // a: ".." + "b"
+    let a = fs.list_directory(Path::new("a")).expect("list a");
+    assert!(
+        a.iter()
+            .any(|i| i.name == "b" && i.file_type == FileType::Directory)
+    );
+
+    // a/b: ".." + "c.txt"
+    let ab = fs.list_directory(Path::new("a/b")).expect("list a/b");
+    assert!(
+        ab.iter()
+            .any(|i| i.name == "c.txt" && i.file_type == FileType::File)
+    );
+}
+
+#[test]
+fn test_archive_fs_open_read_not_supported() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip_path = dir.path().join("test.zip");
+    make_test_zip(&zip_path);
+
+    let provider = Arc::new(ZipArchiveProvider);
+    let fs = ArchiveFileSystem::new(zip_path, provider);
+
+    // ArchiveFileSystem does not implement open_read; default returns Unsupported
+    let result = fs.open_read(Path::new("readme.txt"));
+    assert!(result.is_err());
 }

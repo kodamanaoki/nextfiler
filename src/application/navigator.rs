@@ -673,4 +673,167 @@ mod tests {
         assert_eq!(idx, 1);
         assert!(nav.can_go_back());
     }
+
+    #[test]
+    fn test_sharepoint_not_authenticated() {
+        // sharepoint_fs も auth_service も None の状態では AppError::SharePointError が返る
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let mut nav = Navigator::new(
+            fs.clone(),
+            fs.clone(),
+            None,
+            None,
+            Box::new(MockFactory),
+            vec![],
+            PathBuf::from("C:\\"),
+        );
+
+        let result = nav.set_path(VirtualPath::SharePoint {
+            url: "example|Documents|subfolder".to_string(),
+        });
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), AppError::SharePointError(_)));
+    }
+
+    #[test]
+    fn test_shell_path_not_found() {
+        // shell_fs に登録されていないパスへの遷移は AppError::PathNotFound を返す
+        let local_fs = Arc::new(MockFileSystem::new(vec![]));
+        let shell_fs = Arc::new(MockFileSystem::new(vec![]));
+        let mut nav = Navigator::new(
+            local_fs,
+            shell_fs,
+            None,
+            None,
+            Box::new(MockFactory),
+            vec![],
+            PathBuf::from("C:\\"),
+        );
+
+        let result = nav.set_path(VirtualPath::Shell("::{unknown-guid}".to_string()));
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), AppError::PathNotFound(_)));
+    }
+
+    #[test]
+    fn test_shell_path_found() {
+        // shell_fs に登録されているパスへの遷移は成功し current_path が更新される
+        let local_fs = Arc::new(MockFileSystem::new(vec![]));
+        let shell_guid = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        let shell_fs = Arc::new(MockFileSystem::new(vec![shell_guid]));
+        let mut nav = Navigator::new(
+            local_fs,
+            shell_fs,
+            None,
+            None,
+            Box::new(MockFactory),
+            vec![],
+            PathBuf::from("C:\\"),
+        );
+
+        let result = nav.set_path(VirtualPath::Shell(shell_guid.to_string()));
+        assert!(result.is_ok());
+        assert_eq!(
+            nav.get_current_path(),
+            &VirtualPath::Shell(shell_guid.to_string())
+        );
+    }
+
+    #[test]
+    fn test_go_back_when_list_fails() {
+        // go_back() 先のディレクトリでリスト取得が失敗した場合にエラーが伝播する
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
+        let mut nav = Navigator::new(
+            fs.clone(),
+            fs.clone(),
+            None,
+            None,
+            Box::new(MockFactory),
+            vec![],
+            PathBuf::from("C:\\a"),
+        );
+
+        nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
+            .unwrap();
+
+        // C:\\a へ戻ったときにリスト取得が失敗するよう設定
+        fs.set_error(PathBuf::from("C:\\a"), "simulated list error".to_string());
+
+        let result = nav.go_back();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_go_forward_when_list_fails() {
+        // go_forward() 先のディレクトリでリスト取得が失敗した場合にエラーが伝播する
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
+        let mut nav = Navigator::new(
+            fs.clone(),
+            fs.clone(),
+            None,
+            None,
+            Box::new(MockFactory),
+            vec![],
+            PathBuf::from("C:\\a"),
+        );
+
+        nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
+            .unwrap();
+        // C:\\a に戻る（エラーなしで成功）
+        nav.go_back().unwrap();
+
+        // C:\\b へ進んだときにリスト取得が失敗するよう設定
+        fs.set_error(PathBuf::from("C:\\b"), "simulated list error".to_string());
+
+        let result = nav.go_forward();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_restore_history_out_of_bounds_index() {
+        // インデックスが履歴の範囲外の場合 restore_history は状態を変更しない
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
+        let mut nav = Navigator::new(
+            fs.clone(),
+            fs.clone(),
+            None,
+            None,
+            Box::new(MockFactory),
+            vec![],
+            PathBuf::from("C:\\a"),
+        );
+
+        let initial_path = nav.get_current_path().clone();
+        let (initial_hist, initial_idx) = nav.get_history();
+        let initial_hist = initial_hist.to_vec();
+
+        // 1件の履歴に対してインデックス 5 は範囲外 → 無視される
+        nav.restore_history(vec![VirtualPath::from_physical(PathBuf::from("C:\\b"))], 5);
+
+        assert_eq!(nav.get_current_path(), &initial_path);
+        let (hist, idx) = nav.get_history();
+        assert_eq!(hist, initial_hist.as_slice());
+        assert_eq!(idx, initial_idx);
+    }
+
+    #[test]
+    fn test_restore_history_empty_history() {
+        // 空の履歴を渡した場合 restore_history は状態を変更しない
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
+        let mut nav = Navigator::new(
+            fs.clone(),
+            fs.clone(),
+            None,
+            None,
+            Box::new(MockFactory),
+            vec![],
+            PathBuf::from("C:\\a"),
+        );
+
+        let initial_path = nav.get_current_path().clone();
+
+        nav.restore_history(vec![], 0);
+
+        assert_eq!(nav.get_current_path(), &initial_path);
+    }
 }

@@ -62,6 +62,9 @@ pub struct MockDialogService {
     pub confirm_results: Arc<Mutex<VecDeque<bool>>>,
     pub rename_results: Arc<Mutex<VecDeque<Option<String>>>>,
     pub delete_confirm_results: Arc<Mutex<VecDeque<bool>>>,
+    pub overwrite_results: Arc<
+        Mutex<VecDeque<crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice>>,
+    >,
 }
 
 impl MockDialogService {
@@ -71,7 +74,15 @@ impl MockDialogService {
             confirm_results: Arc::new(Mutex::new(VecDeque::new())),
             rename_results: Arc::new(Mutex::new(VecDeque::new())),
             delete_confirm_results: Arc::new(Mutex::new(VecDeque::new())),
+            overwrite_results: Arc::new(Mutex::new(VecDeque::new())),
         }
+    }
+
+    pub fn push_overwrite_result(
+        &self,
+        result: crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice,
+    ) {
+        self.overwrite_results.lock().unwrap().push_back(result);
     }
 
     pub fn push_confirm_result(&self, result: bool) {
@@ -162,6 +173,12 @@ impl DialogService for MockDialogService {
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
         _show_all_buttons: bool,
     ) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice {
-        crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice::Overwrite
+        self.overwrite_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(
+                crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice::Overwrite,
+            )
     }
 }

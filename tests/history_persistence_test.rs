@@ -33,4 +33,56 @@ mod tests {
         assert_eq!(restored_config.history, history);
         assert_eq!(restored_config.current_index, index);
     }
+
+    #[test]
+    fn test_input_history_and_registered_persistence() {
+        // add_history / add_registered API で積んだ状態が to_config → load_state を経て正確に復元される
+        let manager = HistoryManager::new();
+        manager.add_history("C:\\Work".to_string());
+        manager.add_history("C:\\Projects".to_string());
+        manager.add_history("C:\\Temp".to_string());
+        manager.add_registered("D:\\Shared".to_string());
+        manager.add_registered("E:\\Backup".to_string());
+
+        let config = manager.to_config();
+
+        // 新しいマネージャーにリストア
+        let restored = HistoryManager::new();
+        restored.load_state(&config);
+
+        let input = restored.get_history();
+        assert_eq!(input.len(), 3);
+        // add_history は最後に追加したものが先頭
+        assert_eq!(input[0], "C:\\Temp");
+        assert_eq!(input[1], "C:\\Projects");
+        assert_eq!(input[2], "C:\\Work");
+
+        let reg = restored.get_registered();
+        assert_eq!(reg.len(), 2);
+        assert_eq!(reg[0], "D:\\Shared");
+        assert_eq!(reg[1], "E:\\Backup");
+    }
+
+    #[test]
+    fn test_all_history_types_persist_together() {
+        // ナビ履歴・入力履歴・登録フォルダの3種類が同時に正しく永続化される
+        let manager = HistoryManager::new();
+        manager.save_navigation_history(vec!["C:\\a".to_string(), "C:\\b".to_string()], 1);
+        manager.add_history("C:\\input1".to_string());
+        manager.add_registered("C:\\fav1".to_string());
+
+        let config = manager.to_config();
+        let restored = HistoryManager::new();
+        restored.load_state(&config);
+
+        let (nav, idx) = restored.get_navigation_history();
+        assert_eq!(nav, vec!["C:\\a", "C:\\b"]);
+        assert_eq!(idx, 1);
+
+        let input = restored.get_history();
+        assert_eq!(input, vec!["C:\\input1"]);
+
+        let reg = restored.get_registered();
+        assert_eq!(reg, vec!["C:\\fav1"]);
+    }
 }

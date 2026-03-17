@@ -254,4 +254,73 @@ mod tests {
         assert_eq!(exported.history[0], "nav/1");
         assert_eq!(exported.registered.len(), 1);
     }
+
+    #[test]
+    fn test_load_state_replaces_existing_entries() {
+        // load_state を2回呼んだとき、2回目の内容で完全に置き換わる（追記にならない）
+        let manager = HistoryManager::new();
+
+        let first = HistoryConfig {
+            input_history: vec!["old/1".to_string(), "old/2".to_string()],
+            history: vec!["nav/old".to_string()],
+            current_index: 0,
+            registered: vec!["reg/old".to_string()],
+        };
+        manager.load_state(&first);
+
+        let second = HistoryConfig {
+            input_history: vec!["new/1".to_string()],
+            history: vec!["nav/new".to_string()],
+            current_index: 0,
+            registered: vec!["reg/new".to_string()],
+        };
+        manager.load_state(&second);
+
+        let history = manager.get_history();
+        assert_eq!(history.len(), 1, "2回目のload_stateで1件になるはず");
+        assert_eq!(history[0], "new/1");
+
+        let registered = manager.get_registered();
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0], "reg/new");
+    }
+
+    #[test]
+    fn test_load_state_preserves_input_history_order() {
+        // load_state 後に get_history でエントリの順序が保持される
+        let manager = HistoryManager::new();
+        let config = HistoryConfig {
+            input_history: vec![
+                "z/path".to_string(),
+                "a/path".to_string(),
+                "m/path".to_string(),
+            ],
+            history: vec![],
+            current_index: 0,
+            registered: vec![],
+        };
+        manager.load_state(&config);
+
+        let history = manager.get_history();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0], "z/path");
+        assert_eq!(history[1], "a/path");
+        assert_eq!(history[2], "m/path");
+    }
+
+    #[test]
+    fn test_to_config_navigation_index_roundtrip() {
+        // save_navigation_history で保存したインデックスが to_config で正しく取得できる
+        let manager = HistoryManager::new();
+        let nav = vec![
+            "C:\\a".to_string(),
+            "C:\\b".to_string(),
+            "C:\\c".to_string(),
+        ];
+        manager.save_navigation_history(nav.clone(), 2);
+
+        let config = manager.to_config();
+        assert_eq!(config.history, nav);
+        assert_eq!(config.current_index, 2);
+    }
 }

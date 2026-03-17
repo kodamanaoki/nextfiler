@@ -2210,4 +2210,234 @@ mod tests {
             _ => panic!("Expected SharePointError"),
         }
     }
+
+    // -----------------------------------------------------------------------
+    // 未認証状態で list_directory を呼ぶと AuthenticationError が返る
+    // -----------------------------------------------------------------------
+    #[test]
+    fn test_list_directory_unauthenticated() {
+        // start_login を呼ばずに作成した FS はトークンを持たない
+        let auth_service = Arc::new(AuthService::new(
+            Arc::new(DummyProvider),
+            Arc::new(DummyStorage),
+            crate::domain::auth::AuthConfig {
+                client_id: "dummy".to_string(),
+                tenant_id: "dummy".to_string(),
+                scopes: vec![],
+            },
+        ));
+        // start_login を意図的に呼ばない
+        let fs = SharePointFileSystem::new(auth_service).with_base_url("http://localhost:1");
+
+        let res = fs.list_directory(Path::new("testsite|testdrive|folder"));
+        assert!(res.is_err());
+        assert!(
+            matches!(res.unwrap_err(), AppError::AuthenticationError(_)),
+            "unauthenticated list_directory should return AuthenticationError"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // list_directory: Graph API が 500 を返すとき SharePointError が返る
+    // -----------------------------------------------------------------------
+    #[test]
+    fn test_list_directory_500() {
+        let mut server = Server::new();
+        let path = Path::new("testsite|testdrive|folder");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create();
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create();
+        let _mock_list = server
+            .mock("GET", "/drives/drive1/root:/folder:/children")
+            .with_status(500)
+            .with_body("Internal Server Error")
+            .create();
+
+        let fs = create_test_fs(&server.url());
+        let res = fs.list_directory(path);
+
+        assert!(res.is_err());
+        match res {
+            Err(AppError::SharePointError(msg)) => {
+                assert!(msg.contains("Graph API error"), "got: {}", msg)
+            }
+            _ => panic!("Expected SharePointError"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // list_directory: Graph API が 401 を返すとき SharePointError が返る
+    // -----------------------------------------------------------------------
+    #[test]
+    fn test_list_directory_401() {
+        let mut server = Server::new();
+        let path = Path::new("testsite|testdrive|folder");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create();
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create();
+        let _mock_list = server
+            .mock("GET", "/drives/drive1/root:/folder:/children")
+            .with_status(401)
+            .with_body("Unauthorized")
+            .create();
+
+        let fs = create_test_fs(&server.url());
+        let res = fs.list_directory(path);
+
+        assert!(res.is_err());
+        assert!(matches!(res.unwrap_err(), AppError::SharePointError(_)));
+    }
+
+    // -----------------------------------------------------------------------
+    // rename: 正常系 (PATCH 200)
+    // -----------------------------------------------------------------------
+    #[test]
+    fn test_rename_async_success() {
+        let mut server = Server::new();
+        let path = Path::new("testsite|testdrive|folder/file.txt");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create();
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create();
+        let _mock_patch = server
+            .mock("PATCH", "/drives/drive1/root:/folder/file.txt")
+            .with_status(200)
+            .with_body(r#"{"id": "item1", "name": "renamed.txt"}"#)
+            .create();
+
+        let fs = create_test_fs(&server.url());
+        let res = fs.as_writable().unwrap().rename(path, "renamed.txt", None);
+
+        assert!(res.is_ok());
+        _mock_patch.assert();
+    }
+
+    // -----------------------------------------------------------------------
+    // rename: エラー系 (PATCH 500)
+    // -----------------------------------------------------------------------
+    #[test]
+    fn test_rename_async_error() {
+        let mut server = Server::new();
+        let path = Path::new("testsite|testdrive|folder/file.txt");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create();
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create();
+        let _mock_patch = server
+            .mock("PATCH", "/drives/drive1/root:/folder/file.txt")
+            .with_status(500)
+            .with_body("Server Error")
+            .create();
+
+        let fs = create_test_fs(&server.url());
+        let res = fs.as_writable().unwrap().rename(path, "renamed.txt", None);
+
+        assert!(res.is_err());
+        match res {
+            Err(AppError::SharePointError(msg)) => {
+                assert!(msg.contains("Failed to rename"), "got: {}", msg)
+            }
+            _ => panic!("Expected SharePointError"),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // delete_items: 正常系 (DELETE 204)
+    // -----------------------------------------------------------------------
+    #[test]
+    fn test_delete_items_async_success() {
+        let mut server = Server::new();
+        let path = PathBuf::from("testsite|testdrive|folder/file.txt");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create();
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create();
+        let _mock_delete = server
+            .mock("DELETE", "/drives/drive1/root:/folder/file.txt")
+            .with_status(204)
+            .create();
+
+        let fs = create_test_fs(&server.url());
+        let res = fs
+            .as_writable()
+            .unwrap()
+            .delete_items(&[path], None, None, None);
+
+        assert!(res.is_ok());
+        _mock_delete.assert();
+    }
+
+    // -----------------------------------------------------------------------
+    // delete_items: 非成功レスポンス (403) はサイレントに無視され Ok が返る
+    // -----------------------------------------------------------------------
+    #[test]
+    fn test_delete_items_async_non_success_is_silent() {
+        let mut server = Server::new();
+        let path = PathBuf::from("testsite|testdrive|folder/file.txt");
+
+        let _mock_site = server
+            .mock("GET", "/sites/testsite")
+            .with_status(200)
+            .with_body(r#"{"id": "site1"}"#)
+            .create();
+        let _mock_drives = server
+            .mock("GET", "/sites/site1/drives")
+            .with_status(200)
+            .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+            .create();
+        let _mock_delete = server
+            .mock("DELETE", "/drives/drive1/root:/folder/file.txt")
+            .with_status(403)
+            .with_body("Forbidden")
+            .create();
+
+        let fs = create_test_fs(&server.url());
+        // delete_items は HTTP 非成功をログに記録するだけで Ok を返す（現在の仕様）
+        let res = fs
+            .as_writable()
+            .unwrap()
+            .delete_items(&[path], None, None, None);
+
+        assert!(
+            res.is_ok(),
+            "delete_items should silently swallow HTTP errors and return Ok"
+        );
+    }
 }

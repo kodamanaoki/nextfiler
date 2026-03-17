@@ -473,6 +473,45 @@ impl WritableFileSystem for MockFileSystem {
     }
 }
 
+/// A read-only wrapper around `MockFileSystem`.
+/// `as_writable()` and `as_compressible()` always return `None`,
+/// making this useful for testing "unsupported write" code paths.
+pub struct MockReadOnlyFs(pub MockFileSystem);
+
+impl FileSystem for MockReadOnlyFs {
+    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
+        self.0.list_directory(path)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.0.exists(path)
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.0.list_drives()
+    }
+
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        self.0.get_item(path)
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.0.open_read(path)
+    }
+
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        None
+    }
+
+    fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
+        None
+    }
+
+    fn fs_type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+}
+
 impl CompressibleFileSystem for MockFileSystem {
     fn compress_items(
         &self,
