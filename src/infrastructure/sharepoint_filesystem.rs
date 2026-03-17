@@ -795,8 +795,11 @@ impl SharePointFileSystem {
         }
 
         let token = self.get_token()?;
+        // conflictBehavior はリクエストボディではなく URL クエリパラメータとして渡す必要がある。
+        // ボディに含めると SharePoint が無視してデフォルト (fail) が適用され nameAlreadyExists になる。
+        // 参考: https://github.com/OneDrive/onedrive-api-docs/issues/981
         let url = format!(
-            "{}/drives/{}/root:/{}:/copy",
+            "{}/drives/{}/root:/{}:/copy?@microsoft.graph.conflictBehavior=replace",
             self.base_url, src_drive_id, src_item_path
         );
 
@@ -1548,9 +1551,7 @@ impl WritableFileSystem for SharePointFileSystem {
                                 skip_all = true;
                                 continue;
                             }
-                            OverwriteChoice::Cancel => {
-                                return Err(AppError::OperationCancelled)
-                            }
+                            OverwriteChoice::Cancel => return Err(AppError::OperationCancelled),
                         }
                     }
                 }
@@ -1628,9 +1629,7 @@ impl WritableFileSystem for SharePointFileSystem {
                                 skip_all = true;
                                 continue;
                             }
-                            OverwriteChoice::Cancel => {
-                                return Err(AppError::OperationCancelled)
-                            }
+                            OverwriteChoice::Cancel => return Err(AppError::OperationCancelled),
                         }
                     }
                 }
@@ -1948,7 +1947,12 @@ mod tests {
             .await;
 
         let _mock_copy = server
-            .mock("POST", "/drives/drive1/root:/folder/file.txt:/copy")
+            .mock(
+                "POST",
+                mockito::Matcher::Regex(
+                    r"^/drives/drive1/root:/folder/file\.txt:/copy".to_string(),
+                ),
+            )
             .match_body(mockito::Matcher::Json(serde_json::json!({
                 "parentReference": {
                     "driveId": "drive1",
@@ -2001,7 +2005,12 @@ mod tests {
             .await;
 
         let _mock_copy = server
-            .mock("POST", "/drives/drive1/root:/folder/file.txt:/copy")
+            .mock(
+                "POST",
+                mockito::Matcher::Regex(
+                    r"^/drives/drive1/root:/folder/file\.txt:/copy".to_string(),
+                ),
+            )
             .with_status(202)
             .with_header("Location", &monitor_url)
             .create_async()
