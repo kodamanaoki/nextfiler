@@ -92,6 +92,7 @@ impl Navigator {
             VirtualPath::Archive { internal_path, .. } => next_fs.list_directory(internal_path),
             VirtualPath::Shell(s) => next_fs.list_directory(&PathBuf::from(s)),
             VirtualPath::SharePoint { url } => next_fs.list_directory(&PathBuf::from(url)),
+            VirtualPath::OneDrive { url } => next_fs.list_directory(&PathBuf::from(url)),
         }?;
 
         // 成功した場合のみ状態を更新
@@ -117,6 +118,7 @@ impl Navigator {
                 self.current_fs.list_directory(&p)
             }
             VirtualPath::SharePoint { url } => self.current_fs.list_directory(&PathBuf::from(url)),
+            VirtualPath::OneDrive { url } => self.current_fs.list_directory(&PathBuf::from(url)),
         }
     }
 
@@ -134,6 +136,7 @@ impl Navigator {
             VirtualPath::Archive { internal_path, .. } => internal_path,
             VirtualPath::Shell(s) => &PathBuf::from(s),
             VirtualPath::SharePoint { url } => &PathBuf::from(url.as_str()),
+            VirtualPath::OneDrive { url } => &PathBuf::from(url.as_str()),
         };
         self.current_fs
             .get_display_name(path)
@@ -248,6 +251,27 @@ impl Navigator {
                 let sp_fs = self.sharepoint_fs.as_ref().ok_or_else(|| {
                     AppError::SharePointError(
                         "SharePoint is not configured or not logged in".to_string(),
+                    )
+                })?;
+                Ok(sp_fs.clone())
+            }
+            VirtualPath::OneDrive { .. } => {
+                // OneDrive for Business は SharePoint と同じ Microsoft Graph API を使用する
+                #[allow(clippy::collapsible_if)]
+                if self.sharepoint_fs.is_none() {
+                    if let Some(auth) = self.auth_service.as_ref().filter(|a| a.is_authenticated())
+                    {
+                        let sp_fs =
+                            crate::infrastructure::sharepoint_filesystem::SharePointFileSystem::new(
+                                auth.clone(),
+                            );
+                        self.sharepoint_fs = Some(Arc::new(sp_fs));
+                    }
+                }
+
+                let sp_fs = self.sharepoint_fs.as_ref().ok_or_else(|| {
+                    AppError::SharePointError(
+                        "OneDrive is not configured or not logged in".to_string(),
                     )
                 })?;
                 Ok(sp_fs.clone())

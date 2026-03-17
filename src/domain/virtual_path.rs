@@ -19,6 +19,10 @@ pub enum VirtualPath {
     /// url は完全な https:// 形式の WebURL (デコード済み)
     /// 例: "https://contoso.sharepoint.com/sites/Team/Shared Documents/Reports"
     SharePoint { url: String },
+    /// OneDrive のパス（Consumer / Business 共通、デコード済み）
+    /// Consumer 例: "https://onedrive.live.com/Documents/folder"
+    /// Business 例: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
+    OneDrive { url: String },
 }
 
 impl VirtualPath {
@@ -26,6 +30,10 @@ impl VirtualPath {
     pub fn from_string(path_str: &str) -> Self {
         if path_str.starts_with("::{") || path_str.starts_with("shell:") {
             Self::Shell(path_str.to_string())
+        } else if Self::is_onedrive_url(path_str) {
+            Self::OneDrive {
+                url: path_str.to_string(),
+            }
         } else if Self::is_sharepoint_url(path_str) {
             Self::parse_sharepoint_from_https(path_str)
         } else {
@@ -71,6 +79,7 @@ impl VirtualPath {
             }
             Self::Shell(s) => s.clone(),
             Self::SharePoint { url } => url.clone(),
+            Self::OneDrive { url } => url.clone(),
         }
     }
 
@@ -153,6 +162,44 @@ impl VirtualPath {
                     })
                 }
             }
+            Self::OneDrive { url } => {
+                let parsed = url::Url::parse(url).ok()?;
+                let host = parsed.host_str()?.to_string();
+                let segments: Vec<String> = parsed
+                    .path_segments()?
+                    .map(|s| {
+                        urlencoding::decode(s)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| s.to_string())
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect();
+
+                if host.contains("-my.sharepoint.com") {
+                    // Business: /personal/{username}/{item...}
+                    // segments[0]="personal", segments[1]=username, segments[2..]=item_path
+                    // ルートは segments.len() <= 3（Documents フォルダまで）
+                    if segments.len() <= 3 {
+                        None
+                    } else {
+                        let parent_path = segments[..segments.len() - 1].join("/");
+                        Some(Self::OneDrive {
+                            url: format!("https://{}/{}", host, parent_path),
+                        })
+                    }
+                } else {
+                    // Consumer: /Documents/folder/...
+                    // ルートは segments.len() <= 1
+                    if segments.len() <= 1 {
+                        None
+                    } else {
+                        let parent_path = segments[..segments.len() - 1].join("/");
+                        Some(Self::OneDrive {
+                            url: format!("https://{}/{}", host, parent_path),
+                        })
+                    }
+                }
+            }
         }
     }
 
@@ -173,6 +220,9 @@ impl VirtualPath {
                 Self::Shell(format!("{}\\{}", s, child))
             }
             Self::SharePoint { url } => Self::SharePoint {
+                url: format!("{}/{}", url.trim_end_matches('/'), child),
+            },
+            Self::OneDrive { url } => Self::OneDrive {
                 url: format!("{}/{}", url.trim_end_matches('/'), child),
             },
         }
@@ -208,6 +258,11 @@ impl VirtualPath {
                 .rsplit('/')
                 .next()
                 .map(|s| s.to_string()),
+            Self::OneDrive { url } => url
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .map(|s| s.to_string()),
         }
     }
 
@@ -226,6 +281,11 @@ impl VirtualPath {
         matches!(self, Self::SharePoint { .. })
     }
 
+    /// OneDrive関連かどうか
+    pub fn is_onedrive(&self) -> bool {
+        matches!(self, Self::OneDrive { .. })
+    }
+
     /// 物理パスとして取得できる場合は取得
     pub fn as_physical_path(&self) -> Option<&PathBuf> {
         match self {
@@ -233,6 +293,7 @@ impl VirtualPath {
             VirtualPath::Archive { .. } => None,
             VirtualPath::Shell(_) => None,
             VirtualPath::SharePoint { .. } => None,
+            VirtualPath::OneDrive { .. } => None,
         }
     }
 
@@ -254,6 +315,7 @@ impl VirtualPath {
             }
             VirtualPath::Shell(s) => PathBuf::from(s),
             VirtualPath::SharePoint { .. } => PathBuf::from(self.display_path()),
+            VirtualPath::OneDrive { .. } => PathBuf::from(self.display_path()),
         }
     }
 
@@ -289,7 +351,51 @@ impl VirtualPath {
                     self.clone()
                 }
             }
+            Self::OneDrive { url } => {
+                if let Ok(parsed) = url::Url::parse(url) {
+                    let host = match parsed.host_str() {
+                        Some(h) => h.to_string(),
+                        None => return self.clone(),
+                    };
+                    let path_segs: Vec<String> = parsed
+                        .path_segments()
+                        .map(|segs| {
+                            segs.map(|s| {
+                                urlencoding::decode(s)
+                                    .map(|c| c.into_owned())
+                                    .unwrap_or_else(|_| s.to_string())
+                            })
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                        })
+                        .unwrap_or_default();
+                    let normalized = normalize_url_path(&path_segs.join("/"));
+                    if normalized.is_empty() {
+                        Self::OneDrive {
+                            url: format!("https://{}", host),
+                        }
+                    } else {
+                        Self::OneDrive {
+                            url: format!("https://{}/{}", host, normalized),
+                        }
+                    }
+                } else {
+                    self.clone()
+                }
+            }
         }
+    }
+
+    fn is_onedrive_url(s: &str) -> bool {
+        if !s.starts_with("https://") {
+            return false;
+        }
+        // Consumer OneDrive
+        if s.contains("onedrive.live.com") {
+            return true;
+        }
+        // OneDrive for Business: -my.sharepoint.com/personal/ の組み合わせ
+        s.contains("-my.sharepoint.com") && s.contains("/personal/")
     }
 
     fn is_sharepoint_url(s: &str) -> bool {
@@ -922,5 +1028,153 @@ mod tests {
         } else {
             panic!("Should be parsed as SharePoint");
         }
+    }
+
+    // ─── OneDrive テスト ───────────────────────────────────────────
+
+    #[test]
+    fn test_is_onedrive_url() {
+        // Consumer OneDrive
+        assert!(matches!(
+            VirtualPath::from_string("https://onedrive.live.com/Documents/folder"),
+            VirtualPath::OneDrive { .. }
+        ));
+        // OneDrive for Business
+        assert!(matches!(
+            VirtualPath::from_string(
+                "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
+            ),
+            VirtualPath::OneDrive { .. }
+        ));
+        // 通常の SharePoint は OneDrive にならない
+        assert!(matches!(
+            VirtualPath::from_string("https://contoso.sharepoint.com/sites/Team/Shared Documents"),
+            VirtualPath::SharePoint { .. }
+        ));
+        // -my.sharepoint.com でも /personal/ がなければ SharePoint
+        assert!(matches!(
+            VirtualPath::from_string("https://contoso-my.sharepoint.com/sites/Team/Docs"),
+            VirtualPath::SharePoint { .. }
+        ));
+    }
+
+    #[test]
+    fn test_onedrive_display_path() {
+        let od = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents/folder".to_string(),
+        };
+        assert_eq!(
+            od.display_path(),
+            "https://onedrive.live.com/Documents/folder"
+        );
+    }
+
+    #[test]
+    fn test_onedrive_file_name() {
+        let od = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents/folder/file.txt".to_string(),
+        };
+        assert_eq!(od.file_name(), Some("file.txt".to_string()));
+
+        let od_root = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents".to_string(),
+        };
+        assert_eq!(od_root.file_name(), Some("Documents".to_string()));
+    }
+
+    #[test]
+    fn test_onedrive_join() {
+        let od = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents".to_string(),
+        };
+        let joined = od.join("subfolder").join("file.txt");
+        assert_eq!(
+            joined,
+            VirtualPath::OneDrive {
+                url: "https://onedrive.live.com/Documents/subfolder/file.txt".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_onedrive_parent_consumer() {
+        let od = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents/folder/file.txt".to_string(),
+        };
+        assert_eq!(
+            od.parent(),
+            Some(VirtualPath::OneDrive {
+                url: "https://onedrive.live.com/Documents/folder".to_string(),
+            })
+        );
+        assert_eq!(
+            od.parent().unwrap().parent(),
+            Some(VirtualPath::OneDrive {
+                url: "https://onedrive.live.com/Documents".to_string(),
+            })
+        );
+        // ルート（1セグメント）からは上に行けない
+        assert_eq!(od.parent().unwrap().parent().unwrap().parent(), None);
+    }
+
+    #[test]
+    fn test_onedrive_parent_business() {
+        let od = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder/file.txt"
+                .to_string(),
+        };
+        assert_eq!(
+            od.parent(),
+            Some(VirtualPath::OneDrive {
+                url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
+                    .to_string(),
+            })
+        );
+        assert_eq!(
+            od.parent().unwrap().parent(),
+            Some(VirtualPath::OneDrive {
+                url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents"
+                    .to_string(),
+            })
+        );
+        // Documents がルート → None
+        assert_eq!(od.parent().unwrap().parent().unwrap().parent(), None);
+    }
+
+    #[test]
+    fn test_onedrive_normalize() {
+        let od = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents/a/../b/./c".to_string(),
+        };
+        assert_eq!(
+            od.normalize(),
+            VirtualPath::OneDrive {
+                url: "https://onedrive.live.com/Documents/b/c".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_onedrive_is_onedrive() {
+        let od = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents".to_string(),
+        };
+        assert!(od.is_onedrive());
+        assert!(!od.is_sharepoint());
+        assert!(!od.is_in_archive());
+        assert!(!od.is_shell());
+        assert_eq!(od.as_physical_path(), None);
+    }
+
+    #[test]
+    fn test_onedrive_from_string_precedence() {
+        // -my.sharepoint.com/personal/ は SharePoint ではなく OneDrive として分類される
+        let url =
+            "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/report.xlsx";
+        let parsed = VirtualPath::from_string(url);
+        assert!(
+            matches!(parsed, VirtualPath::OneDrive { .. }),
+            "OneDrive for Business URL should be classified as OneDrive, not SharePoint"
+        );
     }
 }
