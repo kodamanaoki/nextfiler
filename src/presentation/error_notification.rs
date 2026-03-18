@@ -26,6 +26,7 @@ impl ErrorPresenter {
             AppError::ConfigError(m) => crate::fl!("error-config-error", message = m.clone()),
             AppError::Unknown(m) => crate::fl!("error-unknown", message = m.clone()),
             AppError::SharePointError(m) => crate::fl!("error-sharepoint", message = m.clone()),
+            AppError::OneDriveError(m) => crate::fl!("error-onedrive", message = m.clone()),
             AppError::AuthenticationError(m) => {
                 crate::fl!("error-auth", message = m.clone())
             }

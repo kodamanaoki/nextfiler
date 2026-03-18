@@ -84,6 +84,7 @@ menu-sharepoint-logout = SharePoint &Logout
 error-archive-error = Archive error: {$message}
 error-config-error = Configuration error: {$message}
 error-sharepoint = SharePoint error occurred: {$message}
+error-onedrive = OneDrive error occurred: {$message}
 error-unknown = Unknown error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
 error-title-default = Error

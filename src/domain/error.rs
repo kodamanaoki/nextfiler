@@ -40,6 +40,8 @@ pub enum AppError {
 
     #[error("SharePoint error: {0}")]
     SharePointError(String),
+    #[error("OneDrive error: {0}")]
+    OneDriveError(String),
     #[error("Unsupported operation")]
     Unsupported,
 }
@@ -61,6 +63,7 @@ impl AppError {
             AppError::ConfigError(_) => "error-config-error",
             AppError::Unknown(_) => "error-unknown",
             AppError::SharePointError(_) => "error-sharepoint",
+            AppError::OneDriveError(_) => "error-onedrive",
             AppError::Unsupported => "error-unsupported",
         }
     }
