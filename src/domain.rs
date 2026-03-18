@@ -5,6 +5,7 @@ pub mod error;
 pub mod file_system;
 pub use file_system::*;
 pub mod archive_provider;
+pub mod onedrive_models;
 pub mod sharepoint_models;
 pub mod virtual_path;
 
