@@ -2,6 +2,9 @@ use crate::domain::auth::{AuthToken, TokenStorage};
 use crate::domain::error::AppError;
 use std::path::PathBuf;
 
+pub const STORAGE_KEY_SHAREPOINT: &str = "tokens";
+pub const STORAGE_KEY_ONEDRIVE_BUSINESS: &str = "onedrive_business_token";
+
 #[derive(Default)]
 pub struct DpapiTokenStorage {
     file_path: PathBuf,
@@ -12,6 +15,13 @@ impl DpapiTokenStorage {
         let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
         path.push("nextfiler");
         path.push("tokens.dat");
+        Self { file_path: path }
+    }
+
+    pub fn with_key(key: &str) -> Self {
+        let mut path = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
+        path.push("nextfiler");
+        path.push(format!("{}.dat", key));
         Self { file_path: path }
     }
 
@@ -107,5 +117,35 @@ impl TokenStorage for DpapiTokenStorage {
                 .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_new_uses_default_key() {
+        let storage = DpapiTokenStorage::new();
+        assert!(storage.file_path.ends_with("tokens.dat"));
+    }
+
+    #[test]
+    fn test_with_key_sharepoint() {
+        let storage = DpapiTokenStorage::with_key(STORAGE_KEY_SHAREPOINT);
+        assert!(storage.file_path.ends_with("tokens.dat"));
+    }
+
+    #[test]
+    fn test_with_key_onedrive_business() {
+        let storage = DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_BUSINESS);
+        assert!(storage.file_path.ends_with("onedrive_business_token.dat"));
+    }
+
+    #[test]
+    fn test_keys_do_not_collide() {
+        let sharepoint = DpapiTokenStorage::new();
+        let onedrive = DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_BUSINESS);
+        assert_ne!(sharepoint.file_path, onedrive.file_path);
     }
 }
