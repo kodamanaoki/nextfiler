@@ -1741,6 +1741,7 @@ mod tests {
                 client_id: "dummy".to_string(),
                 tenant_id: "dummy".to_string(),
                 scopes: vec![],
+                service_type: crate::domain::auth::ServiceType::SharePoint,
             },
         ));
         auth_service.start_login(None).unwrap();
@@ -2224,6 +2225,7 @@ mod tests {
                 client_id: "dummy".to_string(),
                 tenant_id: "dummy".to_string(),
                 scopes: vec![],
+                service_type: crate::domain::auth::ServiceType::SharePoint,
             },
         ));
         // start_login を意図的に呼ばない

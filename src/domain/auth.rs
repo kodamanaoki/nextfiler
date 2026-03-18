@@ -5,12 +5,42 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// デフォルト Client ID（Nextfiler 公式）
 pub const DEFAULT_CLIENT_ID: &str = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx";
 pub const DEFAULT_TENANT_ID: &str = "common";
-pub const DEFAULT_SCOPES: &[&str] = &[
+
+/// SharePoint 用スコープ
+pub const SHAREPOINT_SCOPES: &[&str] = &[
     "Files.ReadWrite",
     "Sites.ReadWrite.All",
     "User.Read",
-    "offline_access", // リフレッシュトークン取得に必要
+    "offline_access",
 ];
+
+/// OneDrive for Business 用スコープ
+pub const ONEDRIVE_BUSINESS_SCOPES: &[&str] = &[
+    "Files.ReadWrite",
+    "Files.ReadWrite.All",
+    "User.Read",
+    "offline_access",
+];
+
+/// OneDrive Personal (MSA) 用スコープ
+pub const ONEDRIVE_PERSONAL_SCOPES: &[&str] = &[
+    "Files.ReadWrite",
+    "Files.ReadWrite.All",
+    "User.Read",
+    "offline_access",
+];
+
+/// 後方互換エイリアス
+pub const DEFAULT_SCOPES: &[&str] = SHAREPOINT_SCOPES;
+
+/// 認証サービスの種別
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ServiceType {
+    #[default]
+    SharePoint,
+    OneDriveBusiness,
+    OneDrivePersonal,
+}
 
 /// 認証設定（方式非依存）
 #[derive(Debug, Clone)]
@@ -18,10 +48,20 @@ pub struct AuthConfig {
     pub client_id: String,
     pub tenant_id: String,
     pub scopes: Vec<String>,
+    pub service_type: ServiceType,
 }
 
 impl AuthConfig {
-    /// AppConfig から AuthConfig を生成
+    /// Microsoft Identity Platform エンドポイントに使用するテナントセグメントを返す
+    /// OneDrivePersonal (MSA) の場合は "consumers"、それ以外は tenant_id
+    pub fn tenant_segment(&self) -> &str {
+        match self.service_type {
+            ServiceType::OneDrivePersonal => "consumers",
+            _ => &self.tenant_id,
+        }
+    }
+
+    /// SharePoint 用 AuthConfig を生成
     pub fn from_sharepoint_config(sp: &Option<super::config::SharePointConfig>) -> Self {
         match sp {
             Some(c) => Self {
@@ -33,9 +73,67 @@ impl AuthConfig {
                     .tenant_id
                     .clone()
                     .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
-                scopes: DEFAULT_SCOPES.iter().map(|s| s.to_string()).collect(),
+                scopes: SHAREPOINT_SCOPES.iter().map(|s| s.to_string()).collect(),
+                service_type: ServiceType::SharePoint,
             },
             None => Self::default(),
+        }
+    }
+
+    /// OneDrive for Business 用 AuthConfig を生成
+    pub fn from_onedrive_business_config(od: &Option<super::config::OneDriveConfig>) -> Self {
+        match od {
+            Some(c) => Self {
+                client_id: c
+                    .client_id
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+                tenant_id: c
+                    .tenant_id
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
+                scopes: ONEDRIVE_BUSINESS_SCOPES
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                service_type: ServiceType::OneDriveBusiness,
+            },
+            None => Self {
+                scopes: ONEDRIVE_BUSINESS_SCOPES
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                service_type: ServiceType::OneDriveBusiness,
+                ..Self::default()
+            },
+        }
+    }
+
+    /// OneDrive Personal (MSA) 用 AuthConfig を生成
+    /// MSA は tenant_id に関わらず "consumers" エンドポイントを使用する
+    pub fn from_onedrive_personal_config(od: &Option<super::config::OneDriveConfig>) -> Self {
+        match od {
+            Some(c) => Self {
+                client_id: c
+                    .client_id
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+                // MSA は OneDriveConfig の tenant_id を無視して "consumers" に固定
+                tenant_id: DEFAULT_TENANT_ID.to_string(),
+                scopes: ONEDRIVE_PERSONAL_SCOPES
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                service_type: ServiceType::OneDrivePersonal,
+            },
+            None => Self {
+                scopes: ONEDRIVE_PERSONAL_SCOPES
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                service_type: ServiceType::OneDrivePersonal,
+                ..Self::default()
+            },
         }
     }
 }
@@ -45,7 +143,8 @@ impl Default for AuthConfig {
         Self {
             client_id: DEFAULT_CLIENT_ID.to_string(),
             tenant_id: DEFAULT_TENANT_ID.to_string(),
-            scopes: DEFAULT_SCOPES.iter().map(|s| s.to_string()).collect(),
+            scopes: SHAREPOINT_SCOPES.iter().map(|s| s.to_string()).collect(),
+            service_type: ServiceType::SharePoint,
         }
     }
 }
@@ -123,5 +222,120 @@ mod system_time_serde {
     {
         let opt: Option<u64> = Option::deserialize(deserializer)?;
         Ok(opt.map(|secs| UNIX_EPOCH + Duration::from_secs(secs)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::config::{OneDriveConfig, SharePointConfig};
+
+    #[test]
+    fn test_service_type_default_is_sharepoint() {
+        assert_eq!(ServiceType::default(), ServiceType::SharePoint);
+    }
+
+    #[test]
+    fn test_auth_config_default_is_sharepoint() {
+        let config = AuthConfig::default();
+        assert_eq!(config.service_type, ServiceType::SharePoint);
+        assert!(config.scopes.iter().any(|s| s == "Sites.ReadWrite.All"));
+        assert!(!config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
+    }
+
+    #[test]
+    fn test_from_sharepoint_config_none() {
+        let config = AuthConfig::from_sharepoint_config(&None);
+        assert_eq!(config.service_type, ServiceType::SharePoint);
+        assert_eq!(config.client_id, DEFAULT_CLIENT_ID);
+    }
+
+    #[test]
+    fn test_from_sharepoint_config_some() {
+        let sp = Some(SharePointConfig {
+            client_id: Some("sp-client".to_string()),
+            tenant_id: Some("sp-tenant".to_string()),
+        });
+        let config = AuthConfig::from_sharepoint_config(&sp);
+        assert_eq!(config.service_type, ServiceType::SharePoint);
+        assert_eq!(config.client_id, "sp-client");
+        assert_eq!(config.tenant_id, "sp-tenant");
+        assert!(config.scopes.iter().any(|s| s == "Sites.ReadWrite.All"));
+        assert!(!config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
+    }
+
+    #[test]
+    fn test_from_onedrive_business_config_none() {
+        let config = AuthConfig::from_onedrive_business_config(&None);
+        assert_eq!(config.service_type, ServiceType::OneDriveBusiness);
+        assert!(config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
+        assert!(!config.scopes.iter().any(|s| s == "Sites.ReadWrite.All"));
+        assert_ne!(config.tenant_id, "consumers");
+    }
+
+    #[test]
+    fn test_from_onedrive_business_config_some() {
+        let od = Some(OneDriveConfig {
+            client_id: Some("od-client".to_string()),
+            tenant_id: Some("od-tenant".to_string()),
+        });
+        let config = AuthConfig::from_onedrive_business_config(&od);
+        assert_eq!(config.service_type, ServiceType::OneDriveBusiness);
+        assert_eq!(config.client_id, "od-client");
+        assert_eq!(config.tenant_id, "od-tenant");
+        assert!(config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
+    }
+
+    #[test]
+    fn test_from_onedrive_personal_config_none() {
+        let config = AuthConfig::from_onedrive_personal_config(&None);
+        assert_eq!(config.service_type, ServiceType::OneDrivePersonal);
+        assert!(config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
+    }
+
+    #[test]
+    fn test_from_onedrive_personal_config_ignores_tenant_id() {
+        // MSA は OneDriveConfig の tenant_id を無視して "consumers" を使う
+        let od = Some(OneDriveConfig {
+            client_id: Some("msa-client".to_string()),
+            tenant_id: Some("should-be-ignored".to_string()),
+        });
+        let config = AuthConfig::from_onedrive_personal_config(&od);
+        assert_eq!(config.service_type, ServiceType::OneDrivePersonal);
+        assert_eq!(config.client_id, "msa-client");
+        assert_ne!(config.tenant_id, "should-be-ignored");
+    }
+
+    #[test]
+    fn test_tenant_segment_sharepoint_uses_tenant_id() {
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "contoso".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::SharePoint,
+        };
+        assert_eq!(config.tenant_segment(), "contoso");
+    }
+
+    #[test]
+    fn test_tenant_segment_onedrive_business_uses_tenant_id() {
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "mybiz".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::OneDriveBusiness,
+        };
+        assert_eq!(config.tenant_segment(), "mybiz");
+    }
+
+    #[test]
+    fn test_tenant_segment_onedrive_personal_uses_consumers() {
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "anything".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::OneDrivePersonal,
+        };
+        assert_eq!(config.tenant_segment(), "consumers");
     }
 }

@@ -47,6 +47,22 @@ impl OAuthTokenProvider {
             })
     }
 
+    /// トークンエンドポイント URL を返す
+    fn token_endpoint_url(config: &AuthConfig) -> String {
+        format!(
+            "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
+            config.tenant_segment()
+        )
+    }
+
+    /// 認可エンドポイント URL を返す
+    fn auth_endpoint_url(config: &AuthConfig) -> String {
+        format!(
+            "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
+            config.tenant_segment()
+        )
+    }
+
     /// authorization_code をトークンに交換
     async fn exchange_code_for_token(
         config: &AuthConfig,
@@ -54,10 +70,7 @@ impl OAuthTokenProvider {
         code_verifier: &str,
         redirect_uri: &str,
     ) -> Result<AuthToken, AppError> {
-        let token_url = format!(
-            "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
-            config.tenant_id
-        );
+        let token_url = Self::token_endpoint_url(config);
 
         let client = reqwest::Client::new();
         let params = [
@@ -197,10 +210,7 @@ impl OAuthTokenProvider {
         config: &AuthConfig,
         refresh_token: &str,
     ) -> Result<AuthToken, AppError> {
-        let token_url = format!(
-            "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
-            config.tenant_id
-        );
+        let token_url = Self::token_endpoint_url(config);
         let client = reqwest::Client::new();
         let params = [
             ("client_id", config.client_id.as_str()),
@@ -279,10 +289,10 @@ impl AuthTokenProvider for OAuthTokenProvider {
 
             // 2. 認証URLを構築してブラウザを開く
             let auth_url = format!(
-                "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize?\
+                "{}?\
                  client_id={}&response_type=code&redirect_uri={}&scope={}\
                  &code_challenge={}&code_challenge_method=S256",
-                config.tenant_id,
+                Self::auth_endpoint_url(config),
                 config.client_id,
                 urlencoding::encode(&redirect_uri),
                 urlencoding::encode(&config.scopes.join(" ")),
@@ -413,5 +423,65 @@ mod tests {
 
         assert_eq!(name, None);
         assert_eq!(email, None);
+    }
+
+    #[test]
+    fn test_token_endpoint_url_sharepoint() {
+        use crate::domain::auth::ServiceType;
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "contoso".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::SharePoint,
+        };
+        assert_eq!(
+            OAuthTokenProvider::token_endpoint_url(&config),
+            "https://login.microsoftonline.com/contoso/oauth2/v2.0/token"
+        );
+    }
+
+    #[test]
+    fn test_token_endpoint_url_onedrive_business() {
+        use crate::domain::auth::ServiceType;
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "mybiz".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::OneDriveBusiness,
+        };
+        assert_eq!(
+            OAuthTokenProvider::token_endpoint_url(&config),
+            "https://login.microsoftonline.com/mybiz/oauth2/v2.0/token"
+        );
+    }
+
+    #[test]
+    fn test_token_endpoint_url_onedrive_personal_uses_consumers() {
+        use crate::domain::auth::ServiceType;
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "anything".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::OneDrivePersonal,
+        };
+        assert_eq!(
+            OAuthTokenProvider::token_endpoint_url(&config),
+            "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
+        );
+    }
+
+    #[test]
+    fn test_auth_endpoint_url_onedrive_personal_uses_consumers() {
+        use crate::domain::auth::ServiceType;
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "anything".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::OneDrivePersonal,
+        };
+        assert_eq!(
+            OAuthTokenProvider::auth_endpoint_url(&config),
+            "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize"
+        );
     }
 }

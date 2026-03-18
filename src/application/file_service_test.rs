@@ -688,6 +688,7 @@ mod sharepoint_copy_tests {
                 client_id: "dummy".to_string(),
                 tenant_id: "dummy".to_string(),
                 scopes: vec![],
+                service_type: crate::domain::auth::ServiceType::SharePoint,
             },
         ));
         auth_service.start_login(None).unwrap();
