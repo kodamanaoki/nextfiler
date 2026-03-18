@@ -12,6 +12,7 @@ pub struct AppConfig {
     pub theme: Option<ThemeConfig>,
     pub history: Option<HistoryConfig>,
     pub sharepoint: Option<SharePointConfig>,
+    pub onedrive: Option<OneDriveConfig>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -31,6 +32,12 @@ pub struct ThemeConfig {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct SharePointConfig {
+    pub client_id: Option<String>,
+    pub tenant_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct OneDriveConfig {
     pub client_id: Option<String>,
     pub tenant_id: Option<String>,
 }
@@ -180,6 +187,31 @@ mod tests {
         assert_eq!(history.input_history.len(), 1);
         assert_eq!(history.input_history[0], "C:\\input");
         assert_eq!(history.registered[0], "D:\\data");
+    }
+
+    #[test]
+    fn test_onedrive_config_default() {
+        let config = OneDriveConfig::default();
+        assert_eq!(config.client_id, None);
+        assert_eq!(config.tenant_id, None);
+    }
+
+    #[test]
+    fn test_app_config_with_onedrive() {
+        let config = AppConfig {
+            onedrive: Some(OneDriveConfig {
+                client_id: Some("test-client-id".to_string()),
+                tenant_id: Some("test-tenant-id".to_string()),
+            }),
+            ..Default::default()
+        };
+
+        let toml_str = toml::to_string(&config).expect("Failed to serialize");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+
+        let onedrive = loaded.onedrive.expect("OneDrive config should be present");
+        assert_eq!(onedrive.client_id, Some("test-client-id".to_string()));
+        assert_eq!(onedrive.tenant_id, Some("test-tenant-id".to_string()));
     }
 
     #[test]
