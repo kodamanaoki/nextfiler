@@ -20,7 +20,10 @@ pub unsafe fn handle(
     lparam: LPARAM,
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
-    use crate::presentation::components::menu::{IDM_NET_SP_LOGIN, IDM_NET_SP_LOGOUT};
+    use crate::presentation::components::menu::{
+        IDM_NET_ODB_LOGIN, IDM_NET_ODB_LOGOUT, IDM_NET_ODP_LOGIN, IDM_NET_ODP_LOGOUT,
+        IDM_NET_SP_LOGIN, IDM_NET_SP_LOGOUT,
+    };
     use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
     match msg {
@@ -85,6 +88,88 @@ pub unsafe fn handle(
                                     windows::core::PCWSTR(wide_text.as_ptr()),
                                 );
                             }
+                        }
+                    }
+                }
+
+                // OneDrive for Business
+                if let Some(odb_auth) = &state.services.onedrive_business_auth_service {
+                    let is_odb_auth = odb_auth.is_authenticated();
+                    let odb_login_state = unsafe {
+                        GetMenuState(hmenu, IDM_NET_ODB_LOGIN as u32, MF_BYCOMMAND)
+                    };
+                    let odb_logout_state = unsafe {
+                        GetMenuState(hmenu, IDM_NET_ODB_LOGOUT as u32, MF_BYCOMMAND)
+                    };
+
+                    if is_odb_auth {
+                        if odb_login_state != 0xFFFFFFFF {
+                            let text = crate::fl!("menu-onedrive-business-logout");
+                            let wide_text: Vec<u16> =
+                                text.encode_utf16().chain(std::iter::once(0)).collect();
+                            unsafe {
+                                let _ = ModifyMenuW(
+                                    hmenu,
+                                    IDM_NET_ODB_LOGIN as u32,
+                                    MF_BYCOMMAND | MF_STRING,
+                                    IDM_NET_ODB_LOGOUT,
+                                    windows::core::PCWSTR(wide_text.as_ptr()),
+                                );
+                            }
+                        }
+                    } else if odb_logout_state != 0xFFFFFFFF {
+                        let text = crate::fl!("menu-onedrive-business-login");
+                        let wide_text: Vec<u16> =
+                            text.encode_utf16().chain(std::iter::once(0)).collect();
+                        unsafe {
+                            let _ = ModifyMenuW(
+                                hmenu,
+                                IDM_NET_ODB_LOGOUT as u32,
+                                MF_BYCOMMAND | MF_STRING,
+                                IDM_NET_ODB_LOGIN,
+                                windows::core::PCWSTR(wide_text.as_ptr()),
+                            );
+                        }
+                    }
+                }
+
+                // OneDrive Personal
+                if let Some(odp_auth) = &state.services.onedrive_personal_auth_service {
+                    let is_odp_auth = odp_auth.is_authenticated();
+                    let odp_login_state = unsafe {
+                        GetMenuState(hmenu, IDM_NET_ODP_LOGIN as u32, MF_BYCOMMAND)
+                    };
+                    let odp_logout_state = unsafe {
+                        GetMenuState(hmenu, IDM_NET_ODP_LOGOUT as u32, MF_BYCOMMAND)
+                    };
+
+                    if is_odp_auth {
+                        if odp_login_state != 0xFFFFFFFF {
+                            let text = crate::fl!("menu-onedrive-personal-logout");
+                            let wide_text: Vec<u16> =
+                                text.encode_utf16().chain(std::iter::once(0)).collect();
+                            unsafe {
+                                let _ = ModifyMenuW(
+                                    hmenu,
+                                    IDM_NET_ODP_LOGIN as u32,
+                                    MF_BYCOMMAND | MF_STRING,
+                                    IDM_NET_ODP_LOGOUT,
+                                    windows::core::PCWSTR(wide_text.as_ptr()),
+                                );
+                            }
+                        }
+                    } else if odp_logout_state != 0xFFFFFFFF {
+                        let text = crate::fl!("menu-onedrive-personal-login");
+                        let wide_text: Vec<u16> =
+                            text.encode_utf16().chain(std::iter::once(0)).collect();
+                        unsafe {
+                            let _ = ModifyMenuW(
+                                hmenu,
+                                IDM_NET_ODP_LOGOUT as u32,
+                                MF_BYCOMMAND | MF_STRING,
+                                IDM_NET_ODP_LOGIN,
+                                windows::core::PCWSTR(wide_text.as_ptr()),
+                            );
                         }
                     }
                 }

@@ -324,11 +324,15 @@ mod tests {
             services: WindowServices {
                 file_service: None,
                 auth_service: None,
+                onedrive_business_auth_service: None,
+                onedrive_personal_auth_service: None,
                 history_manager,
                 config_repository: Some(config_store),
                 file_system: local_fs.clone(),
-                shell_fs: local_fs.clone(), // Injected shell_fs -> Used local_fs instead for test
-                sharepoint_fs: None,        // sharepoint_fs
+                shell_fs: local_fs.clone(),
+                sharepoint_fs: None,
+                onedrive_business_fs: None,
+                onedrive_personal_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),

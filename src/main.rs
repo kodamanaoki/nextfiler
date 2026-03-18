@@ -4,7 +4,9 @@ use nextfiler::domain::archive_provider::ArchiveProvider;
 use nextfiler::domain::config::ConfigStore;
 use nextfiler::infrastructure;
 use nextfiler::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl;
-use nextfiler::infrastructure::auth::dpapi_token_storage::DpapiTokenStorage;
+use nextfiler::infrastructure::auth::dpapi_token_storage::{
+    DpapiTokenStorage, STORAGE_KEY_ONEDRIVE_BUSINESS, STORAGE_KEY_ONEDRIVE_PERSONAL,
+};
 use nextfiler::infrastructure::auth::oauth_token_provider::OAuthTokenProvider;
 use nextfiler::infrastructure::config_repository::ConfigRepository;
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
@@ -44,13 +46,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         auth_config,
     ));
 
-    // Try to restore session
+    // Initialize OneDrive for Business Authentication
+    let odb_auth_config =
+        nextfiler::domain::auth::AuthConfig::from_onedrive_business_config(&config.onedrive);
+    let odb_auth_service = Arc::new(AuthService::new(
+        Arc::new(OAuthTokenProvider::new()),
+        Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_BUSINESS)),
+        odb_auth_config,
+    ));
+
+    // Initialize OneDrive Personal Authentication
+    let odp_auth_config =
+        nextfiler::domain::auth::AuthConfig::from_onedrive_personal_config(&config.onedrive);
+    let odp_auth_service = Arc::new(AuthService::new(
+        Arc::new(OAuthTokenProvider::new()),
+        Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_PERSONAL)),
+        odp_auth_config,
+    ));
+
+    // Try to restore sessions
     let mut sharepoint_fs = None;
     if let Ok(true) = auth_service.try_restore_session() {
-        log::info!("Authentication session restored");
+        log::info!("SharePoint authentication session restored");
         sharepoint_fs = Some(Arc::new(
             nextfiler::infrastructure::sharepoint_filesystem::SharePointFileSystem::new(
                 auth_service.clone(),
+            ),
+        ) as Arc<dyn nextfiler::domain::FileSystem>);
+    }
+
+    let mut onedrive_business_fs = None;
+    if let Ok(true) = odb_auth_service.try_restore_session() {
+        log::info!("OneDrive for Business authentication session restored");
+        onedrive_business_fs = Some(Arc::new(
+            nextfiler::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
+                odb_auth_service.clone(),
+                nextfiler::infrastructure::onedrive_filesystem::OneDriveType::Business,
+            ),
+        ) as Arc<dyn nextfiler::domain::FileSystem>);
+    }
+
+    let mut onedrive_personal_fs = None;
+    if let Ok(true) = odp_auth_service.try_restore_session() {
+        log::info!("OneDrive Personal authentication session restored");
+        onedrive_personal_fs = Some(Arc::new(
+            nextfiler::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
+                odp_auth_service.clone(),
+                nextfiler::infrastructure::onedrive_filesystem::OneDriveType::Personal,
             ),
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
@@ -65,6 +107,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         providers,
         auth_service,
         sharepoint_fs,
+        odb_auth_service,
+        odp_auth_service,
+        onedrive_business_fs,
+        onedrive_personal_fs,
     )?;
     window.run()?;
 

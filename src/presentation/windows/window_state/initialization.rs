@@ -46,6 +46,10 @@ impl WindowState {
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
         notifier: Arc<dyn crate::application::file_service::FileOperationNotifier>,
         auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
+        onedrive_business_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
+        onedrive_personal_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
+        onedrive_business_fs: Option<Arc<dyn FileSystem>>,
+        onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
     ) -> Self {
         // ... (existing pane initialization logic)
         let start_path = config
@@ -174,11 +178,15 @@ impl WindowState {
         let services = WindowServices {
             file_service: None,
             auth_service,
+            onedrive_business_auth_service,
+            onedrive_personal_auth_service,
             history_manager,
             config_repository: Some(config_store),
             file_system: fs,
             shell_fs,
             sharepoint_fs,
+            onedrive_business_fs,
+            onedrive_personal_fs,
             file_operation_notifier: notifier,
             archive_factory: factory,
             archive_providers: providers,

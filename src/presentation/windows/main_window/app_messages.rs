@@ -19,6 +19,8 @@ pub unsafe fn handle(
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
     use crate::presentation::constants::msg::{
+        WM_APP_OFFSET_ODB_LOGIN_ERROR, WM_APP_OFFSET_ODB_LOGIN_SUCCESS,
+        WM_APP_OFFSET_ODP_LOGIN_ERROR, WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
         WM_APP_OFFSET_SP_LOGIN_ERROR, WM_APP_OFFSET_SP_LOGIN_SUCCESS,
         WM_APP_OFFSET_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_TOKEN_REFRESHED,
     };
@@ -27,6 +29,10 @@ pub unsafe fn handle(
 
     let wm_app_sp_login_success = WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS;
     let wm_app_sp_login_error = WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR;
+    let wm_app_odb_login_success = WM_APP + WM_APP_OFFSET_ODB_LOGIN_SUCCESS;
+    let wm_app_odb_login_error = WM_APP + WM_APP_OFFSET_ODB_LOGIN_ERROR;
+    let wm_app_odp_login_success = WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS;
+    let wm_app_odp_login_error = WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR;
     let wm_app_token_refreshed = crate::presentation::windows::main_window::WM_APP_KEY_EVENT
         - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
         + WM_APP_OFFSET_TOKEN_REFRESHED;
@@ -100,11 +106,84 @@ pub unsafe fn handle(
 
     if msg == wm_app_sp_login_error {
         use crate::presentation::dialogs::dialog_helper::DialogHelper;
-        // The error message could be passed via lparam, but for now we just show a generic error
         DialogHelper::show_error_message(
             hwnd,
             "SharePoint Login Error",
             "Failed to login to SharePoint. Please try again.",
+        );
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_odb_login_success {
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            let auth_opt = state.services.onedrive_business_auth_service.clone();
+            if let Some(auth) = auth_opt {
+                use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
+                use std::sync::Arc;
+                state.services.onedrive_business_fs =
+                    Some(Arc::new(OneDriveFileSystem::new(auth.clone(), OneDriveType::Business)));
+                PaneController::update_ui_state(state);
+
+                let interval =
+                    crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                        Some(hwnd),
+                        crate::presentation::constants::timer::ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID,
+                        interval,
+                        None,
+                    )
+                };
+                log::info!("OneDrive for Business token refresh timer started after login");
+            }
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_odb_login_error {
+        use crate::presentation::dialogs::dialog_helper::DialogHelper;
+        DialogHelper::show_error_message(
+            hwnd,
+            "OneDrive for Business Login Error",
+            "Failed to login to OneDrive for Business. Please try again.",
+        );
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_odp_login_success {
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            let auth_opt = state.services.onedrive_personal_auth_service.clone();
+            if let Some(auth) = auth_opt {
+                use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
+                use std::sync::Arc;
+                state.services.onedrive_personal_fs =
+                    Some(Arc::new(OneDriveFileSystem::new(auth.clone(), OneDriveType::Personal)));
+                PaneController::update_ui_state(state);
+
+                let interval =
+                    crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                        Some(hwnd),
+                        crate::presentation::constants::timer::ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
+                        interval,
+                        None,
+                    )
+                };
+                log::info!("OneDrive Personal token refresh timer started after login");
+            }
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_odp_login_error {
+        use crate::presentation::dialogs::dialog_helper::DialogHelper;
+        DialogHelper::show_error_message(
+            hwnd,
+            "OneDrive Personal Login Error",
+            "Failed to login to OneDrive Personal. Please try again.",
         );
         return Some(LRESULT(0));
     }

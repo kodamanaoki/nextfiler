@@ -41,6 +41,10 @@ impl MainWindow {
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
         auth_service: Arc<crate::application::auth_service::AuthService>,
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
+        onedrive_business_auth_service: Arc<crate::application::auth_service::AuthService>,
+        onedrive_personal_auth_service: Arc<crate::application::auth_service::AuthService>,
+        onedrive_business_fs: Option<Arc<dyn FileSystem>>,
+        onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
     ) -> Result<Self, windows::core::Error> {
         unsafe {
             let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
@@ -76,7 +80,7 @@ impl MainWindow {
             let mut state = Box::new(WindowState::new(
                 &config,
                 fs.clone(),
-                shell_fs, // Injected shell_fs
+                shell_fs,
                 sharepoint_fs,
                 history_manager,
                 config_store.clone(),
@@ -84,6 +88,10 @@ impl MainWindow {
                 providers,
                 notifier.clone(),
                 Some(auth_service),
+                Some(onedrive_business_auth_service),
+                Some(onedrive_personal_auth_service),
+                onedrive_business_fs,
+                onedrive_personal_fs,
             ));
             state.services.config_repository = Some(config_store);
 

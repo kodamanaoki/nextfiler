@@ -56,6 +56,10 @@ pub mod msg {
     pub const WM_APP_OFFSET_SP_LOGIN_ERROR: u32 = 8;
     pub const WM_APP_OFFSET_TOKEN_REFRESHED: u32 = 9;
     pub const WM_APP_OFFSET_TOKEN_REFRESH_FAILED: u32 = 10;
+    pub const WM_APP_OFFSET_ODB_LOGIN_SUCCESS: u32 = 11;
+    pub const WM_APP_OFFSET_ODB_LOGIN_ERROR: u32 = 12;
+    pub const WM_APP_OFFSET_ODP_LOGIN_SUCCESS: u32 = 13;
+    pub const WM_APP_OFFSET_ODP_LOGIN_ERROR: u32 = 14;
 }
 
 pub mod file_op {
@@ -86,6 +90,8 @@ pub mod time {
 pub mod timer {
     pub const SEARCH_TIMER_ID: usize = 1;
     pub const TOKEN_REFRESH_TIMER_ID: usize = 2;
+    pub const ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID: usize = 3;
+    pub const ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID: usize = 4;
 }
 
 pub mod shell {

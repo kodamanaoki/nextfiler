@@ -44,6 +44,10 @@ impl TestSetup {
             providers,
             notifier,
             None, // auth_service
+            None, // onedrive_business_auth_service
+            None, // onedrive_personal_auth_service
+            None, // onedrive_business_fs
+            None, // onedrive_personal_fs
         );
 
         Self {

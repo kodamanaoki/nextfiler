@@ -43,6 +43,10 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
         providers,
         notifier.clone(),
         None, // auth_service
+        None, // onedrive_business_auth_service
+        None, // onedrive_personal_auth_service
+        None, // onedrive_business_fs
+        None, // onedrive_personal_fs
     );
     state.services.dialog_service = dialog_service.clone();
 

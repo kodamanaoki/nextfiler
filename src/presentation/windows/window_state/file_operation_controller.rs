@@ -569,11 +569,15 @@ mod tests {
         let services = WindowServices {
             file_service: None,
             auth_service: None,
+            onedrive_business_auth_service: None,
+            onedrive_personal_auth_service: None,
             history_manager: history_manager.clone(),
             config_repository: None,
             file_system: file_system.clone(),
             shell_fs: file_system.clone(),
-            sharepoint_fs: None, // Added this line
+            sharepoint_fs: None,
+            onedrive_business_fs: None,
+            onedrive_personal_fs: None,
             file_operation_notifier: Arc::new(
                 crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
             ),
