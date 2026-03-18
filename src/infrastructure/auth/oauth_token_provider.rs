@@ -1,4 +1,4 @@
-use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider};
+use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType};
 use crate::domain::error::AppError;
 use base64::Engine;
 use rand::Rng;
@@ -126,7 +126,13 @@ impl OAuthTokenProvider {
         };
 
         // ユーザー情報を取得（失敗してもトークン自体は有効なので無視する）
-        if let Ok((name, email)) = Self::fetch_user_info(&token.access_token).await {
+        // MSA (OneDrive Personal) は wl.basic スコープのため Live API を使う
+        let user_info = if config.service_type == ServiceType::OneDrivePersonal {
+            Self::fetch_user_info_msa(&token.access_token).await
+        } else {
+            Self::fetch_user_info(&token.access_token).await
+        };
+        if let Ok((name, email)) = user_info {
             token.user_display_name = name;
             token.user_email = email;
         }
@@ -139,6 +145,47 @@ impl OAuthTokenProvider {
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>), AppError> {
         Self::fetch_user_info_with_base("https://graph.microsoft.com/v1.0", access_token).await
+    }
+
+    /// MSA (OneDrive Personal) 用: Windows Live API (/me) からユーザー情報を取得
+    /// wl.basic スコープのトークンは Graph API が使えないため Live API を使用する
+    async fn fetch_user_info_msa(
+        access_token: &str,
+    ) -> Result<(Option<String>, Option<String>), AppError> {
+        Self::fetch_user_info_msa_with_base("https://apis.live.net/v5.0", access_token).await
+    }
+
+    async fn fetch_user_info_msa_with_base(
+        base_url: &str,
+        access_token: &str,
+    ) -> Result<(Option<String>, Option<String>), AppError> {
+        let client = reqwest::Client::new();
+        let url = format!("{}/me", base_url);
+        let response = client
+            .get(&url)
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            return Ok((None, None));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+
+        // Live API レスポンス: { "name": "...", "emails": { "preferred": "..." } }
+        let display_name = json.get("name").and_then(|v| v.as_str()).map(String::from);
+        let email = json
+            .get("emails")
+            .and_then(|v| v.get("preferred"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
+        Ok((display_name, email))
     }
 
     async fn fetch_user_info_with_base(
@@ -261,7 +308,13 @@ impl OAuthTokenProvider {
         };
 
         // ユーザー情報を取得
-        if let Ok((name, email)) = Self::fetch_user_info(&token.access_token).await {
+        // MSA (OneDrive Personal) は wl.basic スコープのため Live API を使う
+        let user_info = if config.service_type == ServiceType::OneDrivePersonal {
+            Self::fetch_user_info_msa(&token.access_token).await
+        } else {
+            Self::fetch_user_info(&token.access_token).await
+        };
+        if let Ok((name, email)) = user_info {
             token.user_display_name = name;
             token.user_email = email;
         }
@@ -468,6 +521,52 @@ mod tests {
             OAuthTokenProvider::token_endpoint_url(&config),
             "https://login.microsoftonline.com/consumers/oauth2/v2.0/token"
         );
+    }
+
+    #[tokio::test]
+    async fn test_fetch_user_info_msa_success() {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+
+        let _m = server
+            .mock("GET", "/me")
+            .match_header("authorization", "Bearer msa-token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "name": "MSA User",
+                "emails": { "preferred": "msa@live.com" }
+            }"#,
+            )
+            .create_async()
+            .await;
+
+        let (name, email) = OAuthTokenProvider::fetch_user_info_msa_with_base(&url, "msa-token")
+            .await
+            .unwrap();
+
+        assert_eq!(name, Some("MSA User".to_string()));
+        assert_eq!(email, Some("msa@live.com".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_fetch_user_info_msa_error_graceful() {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+
+        let _m = server
+            .mock("GET", "/me")
+            .with_status(401)
+            .create_async()
+            .await;
+
+        let (name, email) = OAuthTokenProvider::fetch_user_info_msa_with_base(&url, "bad-token")
+            .await
+            .unwrap();
+
+        assert_eq!(name, None);
+        assert_eq!(email, None);
     }
 
     #[test]

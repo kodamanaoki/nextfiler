@@ -23,12 +23,8 @@ pub const ONEDRIVE_BUSINESS_SCOPES: &[&str] = &[
 ];
 
 /// OneDrive Personal (MSA) 用スコープ
-pub const ONEDRIVE_PERSONAL_SCOPES: &[&str] = &[
-    "Files.ReadWrite",
-    "Files.ReadWrite.All",
-    "User.Read",
-    "offline_access",
-];
+/// MSA は Microsoft Account (Live SDK) スコープを使用する
+pub const ONEDRIVE_PERSONAL_SCOPES: &[&str] = &["wl.basic", "onedrive.readwrite", "offline_access"];
 
 /// 後方互換エイリアス
 pub const DEFAULT_SCOPES: &[&str] = SHAREPOINT_SCOPES;
@@ -290,7 +286,21 @@ mod tests {
     fn test_from_onedrive_personal_config_none() {
         let config = AuthConfig::from_onedrive_personal_config(&None);
         assert_eq!(config.service_type, ServiceType::OneDrivePersonal);
-        assert!(config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
+        assert!(config.scopes.iter().any(|s| s == "wl.basic"));
+        assert!(config.scopes.iter().any(|s| s == "onedrive.readwrite"));
+        assert!(!config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
+        assert!(!config.scopes.iter().any(|s| s == "User.Read"));
+    }
+
+    #[test]
+    fn test_onedrive_personal_scopes_are_msa_scopes() {
+        let config = AuthConfig::from_onedrive_personal_config(&None);
+        assert!(config.scopes.iter().any(|s| s == "wl.basic"));
+        assert!(config.scopes.iter().any(|s| s == "onedrive.readwrite"));
+        assert!(config.scopes.iter().any(|s| s == "offline_access"));
+        // Graph API スコープは含まれない
+        assert!(!config.scopes.iter().any(|s| s == "Files.ReadWrite"));
+        assert!(!config.scopes.iter().any(|s| s == "Sites.ReadWrite.All"));
     }
 
     #[test]

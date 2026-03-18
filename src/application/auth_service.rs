@@ -164,7 +164,9 @@ impl AuthService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
+    use crate::domain::auth::{
+        AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage,
+    };
     use crate::domain::error::AppError;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, SystemTime};
@@ -286,7 +288,10 @@ mod tests {
         sp_svc.start_login(None).unwrap();
 
         assert!(sp_svc.is_authenticated(), "SharePoint は認証済みであるべき");
-        assert!(!od_svc.is_authenticated(), "OneDrive は未認証のままであるべき");
+        assert!(
+            !od_svc.is_authenticated(),
+            "OneDrive は未認証のままであるべき"
+        );
     }
 
     #[test]
@@ -300,8 +305,14 @@ mod tests {
         // SharePoint のみログアウト
         sp_svc.logout().unwrap();
 
-        assert!(!sp_svc.is_authenticated(), "SharePoint はログアウト済みであるべき");
-        assert!(od_svc.is_authenticated(), "OneDrive は認証済みのままであるべき");
+        assert!(
+            !sp_svc.is_authenticated(),
+            "SharePoint はログアウト済みであるべき"
+        );
+        assert!(
+            od_svc.is_authenticated(),
+            "OneDrive は認証済みのままであるべき"
+        );
     }
 
     #[test]
@@ -317,7 +328,10 @@ mod tests {
 
         assert_eq!(sp_token, "token-sharepoint");
         assert_eq!(od_token, "token-onedrive");
-        assert_ne!(sp_token, od_token, "各インスタンスのトークンは独立しているべき");
+        assert_ne!(
+            sp_token, od_token,
+            "各インスタンスのトークンは独立しているべき"
+        );
     }
 
     #[test]
@@ -373,19 +387,19 @@ mod tests {
         sp_svc.start_login(None).unwrap();
 
         // SharePoint ストレージにのみ保存されている
-        assert!(sp_storage.load().unwrap().is_some(), "SP ストレージに保存されているべき");
-        assert!(od_storage.load().unwrap().is_none(), "OD ストレージは空のままであるべき");
+        assert!(
+            sp_storage.load().unwrap().is_some(),
+            "SP ストレージに保存されているべき"
+        );
+        assert!(
+            od_storage.load().unwrap().is_none(),
+            "OD ストレージは空のままであるべき"
+        );
 
         od_svc.start_login(None).unwrap();
 
         // 両方のストレージに独立して保存されている
-        assert_eq!(
-            sp_storage.load().unwrap().unwrap().access_token,
-            "sp-token"
-        );
-        assert_eq!(
-            od_storage.load().unwrap().unwrap().access_token,
-            "od-token"
-        );
+        assert_eq!(sp_storage.load().unwrap().unwrap().access_token, "sp-token");
+        assert_eq!(od_storage.load().unwrap().unwrap().access_token, "od-token");
     }
 }

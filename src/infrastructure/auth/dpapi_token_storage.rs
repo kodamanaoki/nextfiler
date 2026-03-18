@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 pub const STORAGE_KEY_SHAREPOINT: &str = "tokens";
 pub const STORAGE_KEY_ONEDRIVE_BUSINESS: &str = "onedrive_business_token";
+pub const STORAGE_KEY_ONEDRIVE_PERSONAL: &str = "onedrive_personal_token";
 
 #[derive(Default)]
 pub struct DpapiTokenStorage {
@@ -143,9 +144,18 @@ mod tests {
     }
 
     #[test]
+    fn test_with_key_onedrive_personal() {
+        let storage = DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_PERSONAL);
+        assert!(storage.file_path.ends_with("onedrive_personal_token.dat"));
+    }
+
+    #[test]
     fn test_keys_do_not_collide() {
         let sharepoint = DpapiTokenStorage::new();
-        let onedrive = DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_BUSINESS);
-        assert_ne!(sharepoint.file_path, onedrive.file_path);
+        let onedrive_biz = DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_BUSINESS);
+        let onedrive_personal = DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_PERSONAL);
+        assert_ne!(sharepoint.file_path, onedrive_biz.file_path);
+        assert_ne!(sharepoint.file_path, onedrive_personal.file_path);
+        assert_ne!(onedrive_biz.file_path, onedrive_personal.file_path);
     }
 }
