@@ -223,7 +223,10 @@ pub unsafe fn handle(
 
     if msg == wm_app_odb_token_refresh_failed {
         let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
-        log::error!("OneDrive for Business background token refresh failed: {}", *err_box);
+        log::error!(
+            "OneDrive for Business background token refresh failed: {}",
+            *err_box
+        );
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
             state.services.onedrive_business_fs = None;
@@ -252,7 +255,10 @@ pub unsafe fn handle(
 
     if msg == wm_app_odp_token_refresh_failed {
         let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
-        log::error!("OneDrive Personal background token refresh failed: {}", *err_box);
+        log::error!(
+            "OneDrive Personal background token refresh failed: {}",
+            *err_box
+        );
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
             state.services.onedrive_personal_fs = None;
@@ -269,7 +275,6 @@ pub unsafe fn handle(
         }
         return Some(LRESULT(0));
     }
-
 
     match msg {
         WM_APP_KEY_EVENT => {

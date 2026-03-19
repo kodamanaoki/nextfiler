@@ -355,6 +355,211 @@ mod tests {
         assert!(odp_svc.is_authenticated());
     }
 
+    // ──────────────────────────────────────────────────
+    // OneDrive Business / Personal 独立性テスト（Issue #73）
+    // ──────────────────────────────────────────────────
+
+    #[test]
+    fn test_onedrive_business_token_independent() {
+        // Business にログインしても Personal には影響しない
+        let business_svc = make_service("odb-token", ServiceType::OneDriveBusiness);
+        let personal_svc = make_service("odp-token", ServiceType::OneDrivePersonal);
+
+        business_svc.start_login(None).unwrap();
+
+        assert!(
+            business_svc.is_authenticated(),
+            "Business は認証済みであるべき"
+        );
+        assert!(
+            !personal_svc.is_authenticated(),
+            "Personal は未認証のままであるべき"
+        );
+        assert_eq!(business_svc.get_access_token().unwrap(), "odb-token");
+        assert!(
+            personal_svc.get_access_token().is_err(),
+            "Personal は未認証のためエラーが返るべき"
+        );
+    }
+
+    #[test]
+    fn test_onedrive_personal_token_independent() {
+        // Personal にログインしても Business には影響しない
+        let business_svc = make_service("odb-token", ServiceType::OneDriveBusiness);
+        let personal_svc = make_service("odp-token", ServiceType::OneDrivePersonal);
+
+        personal_svc.start_login(None).unwrap();
+
+        assert!(
+            !business_svc.is_authenticated(),
+            "Business は未認証のままであるべき"
+        );
+        assert!(
+            personal_svc.is_authenticated(),
+            "Personal は認証済みであるべき"
+        );
+        assert_eq!(personal_svc.get_access_token().unwrap(), "odp-token");
+        assert!(
+            business_svc.get_access_token().is_err(),
+            "Business は未認証のためエラーが返るべき"
+        );
+    }
+
+    #[test]
+    fn test_sharepoint_token_not_interfere_onedrive() {
+        // SharePoint にログインしても OneDrive 系には影響しない
+        let sp_svc = make_service("sp-token", ServiceType::SharePoint);
+        let odb_svc = make_service("odb-token", ServiceType::OneDriveBusiness);
+        let odp_svc = make_service("odp-token", ServiceType::OneDrivePersonal);
+
+        sp_svc.start_login(None).unwrap();
+
+        assert!(sp_svc.is_authenticated(), "SharePoint は認証済みであるべき");
+        assert!(
+            !odb_svc.is_authenticated(),
+            "OneDrive Business は未認証のままであるべき"
+        );
+        assert!(
+            !odp_svc.is_authenticated(),
+            "OneDrive Personal は未認証のままであるべき"
+        );
+    }
+
+    // ──────────────────────────────────────────────────
+    // トークンリフレッシュテスト（Issue #73）
+    // ──────────────────────────────────────────────────
+
+    /// ログイン時にリフレッシュが必要な（有効期限が近い）トークンを返し、
+    /// リフレッシュ時には新しいトークンを返すプロバイダー
+    struct MockRefreshProvider {
+        login_token: AuthToken,
+        refreshed_token: AuthToken,
+    }
+
+    impl MockRefreshProvider {
+        /// near_expiry: true の場合は有効期限を 5分後に設定（リフレッシュマージン 10分 > 5分）
+        fn new(login_at: &str, refresh_at: &str, near_expiry: bool) -> Self {
+            let login_expiry = if near_expiry {
+                Some(SystemTime::now() + Duration::from_secs(300)) // 5分後（マージン内）
+            } else {
+                Some(SystemTime::now() + Duration::from_secs(3600)) // 1時間後
+            };
+            Self {
+                login_token: AuthToken {
+                    access_token: login_at.to_string(),
+                    refresh_token: Some("rt-value".to_string()),
+                    expires_at: login_expiry,
+                    user_display_name: None,
+                    user_email: None,
+                },
+                refreshed_token: AuthToken {
+                    access_token: refresh_at.to_string(),
+                    refresh_token: Some("rt-value-new".to_string()),
+                    expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
+                    user_display_name: None,
+                    user_email: None,
+                },
+            }
+        }
+    }
+
+    impl AuthTokenProvider for MockRefreshProvider {
+        fn login(
+            &self,
+            _config: &AuthConfig,
+            _parent_window: Option<isize>,
+        ) -> Result<AuthToken, AppError> {
+            Ok(self.login_token.clone())
+        }
+
+        fn refresh(
+            &self,
+            _config: &AuthConfig,
+            _refresh_token: &str,
+        ) -> Result<AuthToken, AppError> {
+            Ok(self.refreshed_token.clone())
+        }
+    }
+
+    fn make_service_with_refresh(
+        login_token: &str,
+        refresh_token: &str,
+        service_type: ServiceType,
+    ) -> AuthService {
+        let config = AuthConfig {
+            client_id: "test-client".to_string(),
+            tenant_id: "test-tenant".to_string(),
+            scopes: vec![],
+            service_type,
+        };
+        AuthService::new(
+            Arc::new(MockRefreshProvider::new(login_token, refresh_token, true)),
+            Arc::new(MockStorage::default()),
+            config,
+        )
+    }
+
+    #[test]
+    fn test_token_refresh_business() {
+        // Business トークンが有効期限間近の場合、get_access_token() がリフレッシュを行う
+        let svc = make_service_with_refresh(
+            "initial-odb",
+            "refreshed-odb",
+            ServiceType::OneDriveBusiness,
+        );
+        svc.start_login(None).unwrap();
+
+        // ログイン後のトークンはリフレッシュマージン内（5分後に期限切れ）
+        // get_access_token() はリフレッシュを試みて新しいトークンを返す
+        let token = svc.get_access_token().unwrap();
+        assert_eq!(
+            token, "refreshed-odb",
+            "Business トークンのリフレッシュ後に新しいトークンが返されるべき"
+        );
+    }
+
+    #[test]
+    fn test_token_refresh_personal() {
+        // Personal トークンが有効期限間近の場合、get_access_token() がリフレッシュを行う
+        let svc = make_service_with_refresh(
+            "initial-odp",
+            "refreshed-odp",
+            ServiceType::OneDrivePersonal,
+        );
+        svc.start_login(None).unwrap();
+
+        let token = svc.get_access_token().unwrap();
+        assert_eq!(
+            token, "refreshed-odp",
+            "Personal トークンのリフレッシュ後に新しいトークンが返されるべき"
+        );
+    }
+
+    #[test]
+    fn test_is_authenticated_after_refresh() {
+        // try_background_refresh() 後に is_authenticated() が true を返す
+        let svc = make_service_with_refresh("initial", "refreshed", ServiceType::OneDriveBusiness);
+        svc.start_login(None).unwrap();
+
+        // リフレッシュ前も認証済み（ただしトークンはリフレッシュマージン内）
+        assert!(svc.is_authenticated(), "ログイン後は認証済みであるべき");
+
+        // バックグラウンドリフレッシュを実行
+        let refreshed = svc.try_background_refresh().unwrap();
+        assert!(refreshed, "リフレッシュが実行されるべき");
+
+        // リフレッシュ後も認証済みのまま
+        assert!(
+            svc.is_authenticated(),
+            "リフレッシュ後も is_authenticated() が true を返すべき"
+        );
+        assert_eq!(
+            svc.get_access_token().unwrap(),
+            "refreshed",
+            "リフレッシュ後は新しいトークンが返されるべき"
+        );
+    }
+
     #[test]
     fn test_storage_of_two_instances_is_separate() {
         let sp_storage = Arc::new(MockStorage::default());

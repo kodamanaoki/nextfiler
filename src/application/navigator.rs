@@ -323,6 +323,19 @@ impl Navigator {
 }
 
 #[cfg(test)]
+impl Navigator {
+    /// テスト用: OneDrive Personal の FS を直接注入する
+    fn inject_onedrive_personal_fs(&mut self, fs: Arc<dyn FileSystem>) {
+        self.onedrive_personal_fs = Some(fs);
+    }
+
+    /// テスト用: OneDrive Business の FS を直接注入する
+    fn inject_onedrive_business_fs(&mut self, fs: Arc<dyn FileSystem>) {
+        self.onedrive_business_fs = Some(fs);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -943,5 +956,183 @@ mod tests {
         nav.restore_history(vec![], 0);
 
         assert_eq!(nav.get_current_path(), &initial_path);
+    }
+
+    // ─── OneDrive ナビゲーションテスト（Issue #71）──────────────────────────
+
+    fn make_onedrive_nav() -> Navigator {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        Navigator::new(
+            fs.clone(),
+            fs.clone(),
+            None,
+            None,
+            None,
+            None,
+            Box::new(MockFactory),
+            vec![],
+            PathBuf::from("C:\\"),
+        )
+    }
+
+    #[test]
+    fn test_resolve_fs_onedrive_personal() {
+        // Consumer OneDrive URL → personal FS が解決される
+        let personal_fs = Arc::new(MockFileSystem::new(vec![]));
+        let personal_url = "https://onedrive.live.com/root";
+
+        let listing_path = PathBuf::from(personal_url);
+        use crate::domain::file_system::{FileItem, FileType};
+        personal_fs.set_directory_listing(
+            listing_path,
+            vec![FileItem::new(
+                "doc.txt".to_string(),
+                PathBuf::from(format!("{}/doc.txt", personal_url)),
+                FileType::File,
+                100,
+                None,
+                0,
+            )],
+        );
+
+        let mut nav = make_onedrive_nav();
+        nav.inject_onedrive_personal_fs(personal_fs.clone());
+
+        let path = VirtualPath::from_string(personal_url);
+        assert!(matches!(path, VirtualPath::OneDrive { .. }));
+
+        let result = nav.set_path(path);
+        assert!(
+            result.is_ok(),
+            "Consumer OneDrive への遷移が成功するべき: {:?}",
+            result
+        );
+        assert!(
+            matches!(nav.get_current_path(), VirtualPath::OneDrive { .. }),
+            "current_path が OneDrive であるべき"
+        );
+    }
+
+    #[test]
+    fn test_resolve_fs_onedrive_business() {
+        // Business OneDrive URL → business FS が解決される
+        let business_fs = Arc::new(MockFileSystem::new(vec![]));
+        let business_url = "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents";
+
+        let listing_path = PathBuf::from(business_url);
+        use crate::domain::file_system::{FileItem, FileType};
+        business_fs.set_directory_listing(
+            listing_path,
+            vec![FileItem::new(
+                "report.xlsx".to_string(),
+                PathBuf::from(format!("{}/report.xlsx", business_url)),
+                FileType::File,
+                200,
+                None,
+                0,
+            )],
+        );
+
+        let mut nav = make_onedrive_nav();
+        nav.inject_onedrive_business_fs(business_fs.clone());
+
+        let path = VirtualPath::from_string(business_url);
+        assert!(matches!(path, VirtualPath::OneDrive { .. }));
+
+        let result = nav.set_path(path);
+        assert!(
+            result.is_ok(),
+            "Business OneDrive への遷移が成功するべき: {:?}",
+            result
+        );
+        assert!(
+            matches!(nav.get_current_path(), VirtualPath::OneDrive { .. }),
+            "current_path が OneDrive であるべき"
+        );
+    }
+
+    #[test]
+    fn test_set_path_onedrive_switches_fs() {
+        // set_path(OneDrive{..}) 後に get_current_fs() が注入した OneDrive FS を返す
+        let personal_fs = Arc::new(MockFileSystem::new(vec![]));
+        let personal_url = "https://onedrive.live.com/root";
+
+        personal_fs.set_directory_listing(PathBuf::from(personal_url), vec![]);
+
+        let mut nav = make_onedrive_nav();
+        nav.inject_onedrive_personal_fs(personal_fs.clone());
+
+        nav.set_path(VirtualPath::from_string(personal_url))
+            .unwrap();
+
+        // current_fs が personal_fs と同じ TypeId（MockFileSystem）であることを確認
+        let current_fs = nav.get_current_fs();
+        assert_eq!(
+            current_fs.fs_type_id(),
+            personal_fs.fs_type_id(),
+            "set_path 後は OneDrive FS が current_fs になるべき"
+        );
+    }
+
+    #[test]
+    fn test_list_directory_onedrive() {
+        // OneDrive パスで list_current() → mock の list_directory が呼ばれてアイテムを返す
+        use crate::domain::file_system::{FileItem, FileType};
+
+        let personal_fs = Arc::new(MockFileSystem::new(vec![]));
+        let personal_url = "https://onedrive.live.com/root";
+
+        let expected_items = vec![
+            FileItem::new(
+                "photo.jpg".to_string(),
+                PathBuf::from(format!("{}/photo.jpg", personal_url)),
+                FileType::File,
+                500,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "backup".to_string(),
+                PathBuf::from(format!("{}/backup", personal_url)),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+        ];
+        personal_fs.set_directory_listing(PathBuf::from(personal_url), expected_items.clone());
+
+        let mut nav = make_onedrive_nav();
+        nav.inject_onedrive_personal_fs(personal_fs.clone());
+        nav.set_path(VirtualPath::from_string(personal_url))
+            .unwrap();
+
+        let items = nav.list_current().expect("list_current が成功するべき");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "photo.jpg");
+        assert_eq!(items[1].name, "backup");
+
+        // MockFileSystem の ListDirectory が呼ばれていることを確認
+        let calls = personal_fs.get_calls();
+        let list_calls: Vec<_> = calls
+            .iter()
+            .filter(|c| matches!(c, crate::tests::mocks::CallLog::ListDirectory(_)))
+            .collect();
+        assert!(
+            !list_calls.is_empty(),
+            "OneDrive FS の list_directory が呼ばれるべき"
+        );
+    }
+
+    #[test]
+    fn test_onedrive_not_authenticated() {
+        // OneDrive FS も auth_service も None → AppError::SharePointError が返る
+        let mut nav = make_onedrive_nav();
+
+        let result = nav.set_path(VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/root".to_string(),
+        });
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), AppError::SharePointError(_)));
     }
 }

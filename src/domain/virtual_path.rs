@@ -1260,4 +1260,78 @@ mod tests {
             panic!("normalize() must preserve VirtualPath::OneDrive variant");
         }
     }
+
+    #[test]
+    fn test_onedrive_personal_vs_business() {
+        // Consumer (個人) は onedrive.live.com を含む
+        let consumer_url = "https://onedrive.live.com/Documents/folder";
+        let consumer = VirtualPath::from_string(consumer_url);
+        assert!(matches!(consumer, VirtualPath::OneDrive { .. }));
+        if let VirtualPath::OneDrive { ref url } = consumer {
+            assert!(
+                url.contains("onedrive.live.com"),
+                "Consumer URL must contain onedrive.live.com"
+            );
+            assert!(
+                !url.contains("-my.sharepoint.com"),
+                "Consumer URL must not contain -my.sharepoint.com"
+            );
+        }
+
+        // Business は {tenant}-my.sharepoint.com/personal/ を含む
+        let business_url =
+            "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder";
+        let business = VirtualPath::from_string(business_url);
+        assert!(matches!(business, VirtualPath::OneDrive { .. }));
+        if let VirtualPath::OneDrive { ref url } = business {
+            assert!(
+                url.contains("-my.sharepoint.com"),
+                "Business URL must contain -my.sharepoint.com"
+            );
+            assert!(
+                url.contains("/personal/"),
+                "Business URL must contain /personal/"
+            );
+        }
+
+        // Consumer のルート（1セグメント）は parent() が None を返す
+        let consumer_root = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/root".to_string(),
+        };
+        assert_eq!(
+            consumer_root.parent(),
+            None,
+            "Consumer single-segment path has no parent"
+        );
+
+        // Business のルート（/personal/username/Documents まで）は parent() が None を返す
+        let business_root = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents"
+                .to_string(),
+        };
+        assert_eq!(
+            business_root.parent(),
+            None,
+            "Business 3-segment path has no parent"
+        );
+
+        // Consumer の深いパスは parent() が正常に機能する
+        let consumer_deep = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/root/sub".to_string(),
+        };
+        assert!(
+            consumer_deep.parent().is_some(),
+            "Consumer deeper path should have a parent"
+        );
+
+        // Business の深いパスは parent() が正常に機能する
+        let business_deep = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/sub"
+                .to_string(),
+        };
+        assert!(
+            business_deep.parent().is_some(),
+            "Business deeper path should have a parent"
+        );
+    }
 }
