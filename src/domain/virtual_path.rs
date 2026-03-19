@@ -31,9 +31,12 @@ impl VirtualPath {
         if path_str.starts_with("::{") || path_str.starts_with("shell:") {
             Self::Shell(path_str.to_string())
         } else if Self::is_onedrive_url(path_str) {
-            Self::OneDrive {
-                url: path_str.to_string(),
-            }
+            // ポータルURLの ?id= クエリパラメータを正規のパスに変換する
+            // 例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
+            //     → "https://tenant-my.sharepoint.com/personal/user/Documents/Folder1"
+            let url = Self::resolve_onedrive_id_query(path_str)
+                .unwrap_or_else(|| path_str.to_string());
+            Self::OneDrive { url }
         } else if Self::is_sharepoint_url(path_str) {
             Self::parse_sharepoint_from_https(path_str)
         } else {
@@ -383,6 +386,27 @@ impl VirtualPath {
                     self.clone()
                 }
             }
+        }
+    }
+
+    /// OneDrive/SharePoint ポータルURLの `?id=` クエリパラメータを解決して正規のURLを返す。
+    /// `id` パラメータにはサーバー相対パスがURLエンコードされて格納されている。
+    /// 例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1&ga=1"
+    ///     → Some("https://tenant-my.sharepoint.com/personal/user/Documents/Folder1")
+    /// `id` パラメータがない場合は None を返す。
+    fn resolve_onedrive_id_query(url_str: &str) -> Option<String> {
+        let parsed = url::Url::parse(url_str).ok()?;
+        // query_pairs() は自動的にパーセントデコードする
+        let id_value = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "id")
+            .map(|(_, v)| v.into_owned())?;
+        let host = parsed.host_str()?;
+        let path = id_value.trim_start_matches('/');
+        if path.is_empty() {
+            Some(format!("https://{}", host))
+        } else {
+            Some(format!("https://{}/{}", host, path))
         }
     }
 
@@ -1215,6 +1239,37 @@ mod tests {
             "OneDrive for Business URL must resolve to VirtualPath::OneDrive, got: {:?}",
             result
         );
+    }
+
+    #[test]
+    fn test_onedrive_portal_url_with_id_query() {
+        // ブラウザのポータルURL（?id= クエリパラメータ付き）を正規のパスに変換する
+        // 例: SharePoint のフォルダを開いたときのURLを L コマンドで貼り付けた場合
+        let url = "https://nkodamatest-my.sharepoint.com/my?id=%2Fpersonal%2Fnkodama%5Fnkodamatest%5Fonmicrosoft%5Fcom%2FDocuments%2FFolder1&ga=1";
+        let result = VirtualPath::from_string(url);
+        assert!(
+            matches!(result, VirtualPath::OneDrive { .. }),
+            "Portal URL with ?id= must resolve to VirtualPath::OneDrive, got: {:?}",
+            result
+        );
+        if let VirtualPath::OneDrive { ref url } = result {
+            // ?id= が展開されて正規のパスになっていること
+            assert_eq!(
+                url,
+                "https://nkodamatest-my.sharepoint.com/personal/nkodama_nkodamatest_onmicrosoft_com/Documents/Folder1"
+            );
+        }
+    }
+
+    #[test]
+    fn test_onedrive_portal_url_id_root() {
+        // ?id= がルートを指している場合はホストのみのURLになること
+        let url = "https://contoso-my.sharepoint.com/my?id=%2F";
+        let result = VirtualPath::from_string(url);
+        assert!(matches!(result, VirtualPath::OneDrive { .. }));
+        if let VirtualPath::OneDrive { ref url } = result {
+            assert_eq!(url, "https://contoso-my.sharepoint.com");
+        }
     }
 
     #[test]

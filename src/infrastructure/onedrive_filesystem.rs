@@ -51,6 +51,30 @@ struct GraphItem {
     folder: Option<serde_json::Value>,
     #[serde(rename = "lastModifiedDateTime")]
     last_modified: String,
+    #[serde(rename = "webUrl")]
+    web_url: Option<String>,
+}
+
+#[derive(Deserialize, Debug)]
+struct GraphDriveItem {
+    #[allow(dead_code)]
+    id: String,
+    #[allow(dead_code)]
+    name: String,
+    #[serde(rename = "webUrl")]
+    web_url: Option<String>,
+    #[serde(rename = "parentReference")]
+    #[allow(dead_code)]
+    parent_reference: Option<GraphParentReference>,
+}
+
+#[derive(Deserialize, Debug)]
+struct GraphParentReference {
+    #[serde(rename = "driveId")]
+    #[allow(dead_code)]
+    drive_id: Option<String>,
+    #[allow(dead_code)]
+    path: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -451,17 +475,40 @@ impl OneDriveFileSystem {
             if host.contains("-my.sharepoint.com")
                 && segments.first().map(|s| s.as_str()) == Some("personal")
             {
-                let url_prefix = if segments.len() >= 2 {
+                // Business OneDrive: /personal/{username}/{library}/{item...}
+                // segments[2] はドキュメントライブラリ名（"Documents"）でドライブルートに相当する。
+                // Graph API では /me/drive/root がこのライブラリルートに対応するため、
+                // url_prefix にライブラリ名まで含め、item_path はライブラリ以降のパスのみとする。
+                let url_prefix = if segments.len() >= 3 {
+                    format!(
+                        "https://{}/personal/{}/{}",
+                        host, segments[1], segments[2]
+                    )
+                } else if segments.len() >= 2 {
                     format!("https://{}/personal/{}", host, segments[1])
                 } else {
                     format!("https://{}", host)
                 };
-                let item_path = if segments.len() > 2 {
-                    segments[2..].join("/")
+                let item_path = if segments.len() > 3 {
+                    segments[3..].join("/")
                 } else {
                     String::new()
                 };
                 (url_prefix, item_path)
+            } else if host.contains("-my.sharepoint.com") {
+                // ポータル URL (例: https://tenant-my.sharepoint.com/my) の場合、
+                // /my はブラウザのポータルパスであり実際のフォルダではないためルートとして扱う。
+                let portal_segments = ["my", "_layouts", "_api"];
+                let item_path = if segments
+                    .first()
+                    .map(|s| portal_segments.contains(&s.as_str()))
+                    .unwrap_or(false)
+                {
+                    segments[1..].join("/")
+                } else {
+                    segments.join("/")
+                };
+                (format!("https://{}", host), item_path)
             } else {
                 let item_path = segments.join("/");
                 (format!("https://{}", host), item_path)
@@ -480,9 +527,149 @@ impl OneDriveFileSystem {
         }
     }
 
+    /// SharePoint 共有リンク（/:f:/g/ 等）かどうかを判定する。
+    fn is_sharing_url(url_str: &str) -> bool {
+        // 共有リンクはパスに /:X:/g/ のセグメントを含む (例: /:f:/g/, /:fl:/g/)
+        url_str.contains("/:") && url_str.contains(":/g/")
+    }
+
+    /// 共有リンクを Graph API の shares エンドポイント用に base64url エンコードする。
+    fn encode_sharing_url(url: &str) -> String {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(url.as_bytes());
+        let encoded = encoded
+            .replace('+', "-")
+            .replace('/', "_")
+            .trim_end_matches('=')
+            .to_string();
+        format!("u!{}", encoded)
+    }
+
+    /// SharePoint 共有リンクを解決してフォルダ内容を一覧する。
+    async fn list_sharing_url_async(&self, sharing_url: &str) -> Result<Vec<FileItem>, AppError> {
+        let share_id = Self::encode_sharing_url(sharing_url);
+        let token = self.get_token()?;
+
+        // 共有アイテムのメタデータ（webUrl 等）を取得する
+        let item_url = format!("{}/shares/{}/driveItem", self.base_url, share_id);
+        let response = self
+            .client
+            .get(&item_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            let err_body = response.text().await.unwrap_or_default();
+            return Err(AppError::OneDriveError(format!(
+                "Graph API error: {}",
+                err_body
+            )));
+        }
+
+        let shared_item: GraphDriveItem = response
+            .json()
+            .await
+            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+
+        // webUrl から url_prefix と item_path を導出してナビゲーション用パスを構築する
+        let (url_prefix, item_path) = if let Some(ref web_url) = shared_item.web_url {
+            let p = PathBuf::from(web_url);
+            Self::parse_onedrive_path(&p)
+        } else {
+            return Err(AppError::OneDriveError(
+                "Shared item has no webUrl".to_string(),
+            ));
+        };
+
+        let mut items = Vec::new();
+
+        // 親ディレクトリ (..) エントリを追加する
+        let parent_item_path = match item_path.rfind('/') {
+            Some(pos) => item_path[..pos].to_string(),
+            None => String::new(),
+        };
+        let parent_url = Self::build_onedrive_url(&url_prefix, &parent_item_path);
+        items.push(FileItem::new(
+            "..".to_string(),
+            PathBuf::from(parent_url),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        ));
+
+        // 子アイテムを取得する
+        let mut next_url: Option<String> = Some(format!(
+            "{}/shares/{}/driveItem/children",
+            self.base_url, share_id
+        ));
+        while let Some(url) = next_url.take() {
+            let response = self
+                .client
+                .get(&url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+
+            if !response.status().is_success() {
+                let err_body = response.text().await.unwrap_or_default();
+                return Err(AppError::OneDriveError(format!(
+                    "Graph API error: {}",
+                    err_body
+                )));
+            }
+
+            let json: GraphResponse<GraphItem> = response
+                .json()
+                .await
+                .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+
+            for gi in json.value {
+                let file_type = if gi.folder.is_some() {
+                    FileType::Directory
+                } else {
+                    FileType::File
+                };
+
+                let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
+                    .ok()
+                    .map(SystemTime::from);
+
+                // webUrl があればそれをパスとして使用し、なければ親パスから構築する
+                let child_path = if let Some(web_url) = gi.web_url {
+                    PathBuf::from(web_url)
+                } else {
+                    let new_item_path = format!("{}/{}", item_path, gi.name);
+                    PathBuf::from(Self::build_onedrive_url(&url_prefix, &new_item_path))
+                };
+
+                items.push(FileItem::new(
+                    gi.name,
+                    child_path,
+                    file_type,
+                    gi.size,
+                    last_modified,
+                    0,
+                ));
+            }
+
+            next_url = json.next_link;
+        }
+
+        Ok(items)
+    }
+
     // ─── #54: list_directory ──────────────────────────────────────────────
 
     async fn list_directory_async(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
+        let url_str = path.to_string_lossy();
+        if Self::is_sharing_url(url_str.as_ref()) {
+            return self.list_sharing_url_async(url_str.as_ref()).await;
+        }
+
         let (url_prefix, item_path) = Self::parse_onedrive_path(path);
         let token = self.get_token()?;
 
@@ -1440,16 +1627,46 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_business_onedrive_library_root() {
+        // ライブラリルート（Documents フォルダ）のみの場合
+        let path = PathBuf::from(
+            "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents",
+        );
+        let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
+        // "Documents" はドライブルートに相当するため url_prefix に含まれ、item_path は空
+        assert_eq!(
+            prefix,
+            "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents"
+        );
+        assert_eq!(item_path, "");
+    }
+
+    #[test]
     fn test_parse_business_onedrive_subfolder() {
         let path = PathBuf::from(
             "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder",
         );
         let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
+        // "Documents" はドライブルートに相当するため url_prefix に含め、item_path から除外する
         assert_eq!(
             prefix,
-            "https://contoso-my.sharepoint.com/personal/user_contoso_com"
+            "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents"
         );
-        assert_eq!(item_path, "Documents/folder");
+        assert_eq!(item_path, "folder");
+    }
+
+    #[test]
+    fn test_parse_business_onedrive_nested_subfolder() {
+        // ネストしたサブフォルダの場合
+        let path = PathBuf::from(
+            "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder/sub",
+        );
+        let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
+        assert_eq!(
+            prefix,
+            "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents"
+        );
+        assert_eq!(item_path, "folder/sub");
     }
 
     #[test]
@@ -1475,5 +1692,14 @@ mod tests {
             url,
             "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/report.xlsx"
         );
+    }
+
+    #[test]
+    fn test_parse_business_portal_url_my() {
+        // ブラウザのポータル URL (https://tenant-my.sharepoint.com/my) はルートとして扱う
+        let path = PathBuf::from("https://nkodamatest-my.sharepoint.com/my");
+        let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
+        assert_eq!(prefix, "https://nkodamatest-my.sharepoint.com");
+        assert_eq!(item_path, "");
     }
 }
