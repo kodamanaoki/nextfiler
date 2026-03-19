@@ -16,8 +16,8 @@ pub enum VirtualPath {
     /// シェルネームスペース（仮想フォルダ）
     Shell(String),
     /// SharePoint Online のパス
-    /// url は完全な https:// 形式の WebURL (デコード済み)
-    /// 例: "https://contoso.sharepoint.com/sites/Team/Shared Documents/Reports"
+    /// url は RFC 3986 準拠のパーセントエンコード済み https:// URL
+    /// 例: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports"
     SharePoint { url: String },
     /// OneDrive のパス（Consumer / Business 共通、デコード済み）
     /// Consumer 例: "https://onedrive.live.com/Documents/folder"
@@ -34,8 +34,8 @@ impl VirtualPath {
             // ポータルURLの ?id= クエリパラメータを正規のパスに変換する
             // 例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
             //     → "https://tenant-my.sharepoint.com/personal/user/Documents/Folder1"
-            let url = Self::resolve_onedrive_id_query(path_str)
-                .unwrap_or_else(|| path_str.to_string());
+            let url =
+                Self::resolve_onedrive_id_query(path_str).unwrap_or_else(|| path_str.to_string());
             Self::OneDrive { url }
         } else if Self::is_sharepoint_url(path_str) {
             Self::parse_sharepoint_from_https(path_str)
@@ -185,7 +185,14 @@ impl VirtualPath {
                     if segments.len() <= 3 {
                         None
                     } else {
-                        let parent_path = segments[..segments.len() - 1].join("/");
+                        // デコード済みセグメントを再エンコードして URL を構築する。
+                        // デコード後の値をそのまま使うと `#` や `?` が URL 構造文字として
+                        // 誤解釈されるため、セグメント単位でパーセントエンコードする。
+                        let parent_path = segments[..segments.len() - 1]
+                            .iter()
+                            .map(|s| urlencoding::encode(s).into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/");
                         Some(Self::OneDrive {
                             url: format!("https://{}/{}", host, parent_path),
                         })
@@ -196,7 +203,12 @@ impl VirtualPath {
                     if segments.len() <= 1 {
                         None
                     } else {
-                        let parent_path = segments[..segments.len() - 1].join("/");
+                        // デコード済みセグメントを再エンコードして URL を構築する。
+                        let parent_path = segments[..segments.len() - 1]
+                            .iter()
+                            .map(|s| urlencoding::encode(s).into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/");
                         Some(Self::OneDrive {
                             url: format!("https://{}/{}", host, parent_path),
                         })
@@ -223,10 +235,20 @@ impl VirtualPath {
                 Self::Shell(format!("{}\\{}", s, child))
             }
             Self::SharePoint { url } => Self::SharePoint {
-                url: format!("{}/{}", url.trim_end_matches('/'), child),
+                // SharePoint / OneDrive URL はセグメントがパーセントエンコードされた形で格納されるため、
+                // 子名（デコード済みのファイル名）を encode してから連結する。
+                url: format!(
+                    "{}/{}",
+                    url.trim_end_matches('/'),
+                    urlencoding::encode(child)
+                ),
             },
             Self::OneDrive { url } => Self::OneDrive {
-                url: format!("{}/{}", url.trim_end_matches('/'), child),
+                url: format!(
+                    "{}/{}",
+                    url.trim_end_matches('/'),
+                    urlencoding::encode(child)
+                ),
             },
         }
     }
@@ -256,16 +278,15 @@ impl VirtualPath {
                 // 正確にはCOMが必要
                 s.rsplit('\\').next().map(|n| n.to_string())
             }
-            Self::SharePoint { url } => url
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .map(|s| s.to_string()),
-            Self::OneDrive { url } => url
-                .trim_end_matches('/')
-                .rsplit('/')
-                .next()
-                .map(|s| s.to_string()),
+            Self::SharePoint { url } | Self::OneDrive { url } => {
+                url.trim_end_matches('/').rsplit('/').next().map(|s| {
+                    // SharePoint / OneDrive URL のセグメントはパーセントエンコードされているため、
+                    // 表示用に URL デコードして返す（例: "Shared%20Documents" → "Shared Documents"）。
+                    urlencoding::decode(s)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| s.to_string())
+                })
+            }
         }
     }
 
@@ -487,12 +508,22 @@ impl VirtualPath {
         }
     }
 
-    /// (site_url_without_scheme, library, item_path) から https:// URL を組み立てる
+    /// (site_url_without_scheme, library, item_path) から https:// URL を組み立てる。
+    /// library と item_path のセグメントはパーセントエンコードされた形で格納する。
+    /// - site_url: "host/sites/name" 形式（ホストと構造パスのみ、エンコード不要）
+    /// - library: デコード済みライブラリ名（エンコードして格納）
+    /// - item_path: デコード済みアイテムパス（"/" 区切り、各セグメントをエンコードして格納）
     pub fn build_sharepoint_url(site_url: &str, library: &str, item_path: &str) -> String {
+        let encoded_library = urlencoding::encode(library).into_owned();
         if item_path.is_empty() {
-            format!("https://{}/{}", site_url, library)
+            format!("https://{}/{}", site_url, encoded_library)
         } else {
-            format!("https://{}/{}/{}", site_url, library, item_path)
+            let encoded_path = item_path
+                .split('/')
+                .map(|s| urlencoding::encode(s).into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("https://{}/{}/{}", site_url, encoded_library, encoded_path)
         }
     }
 
@@ -960,36 +991,38 @@ mod tests {
 
     #[test]
     fn test_sharepoint_path_creation_and_display() {
+        // SharePoint URL はエンコード済みで格納・表示される
         let sp = VirtualPath::SharePoint {
-            url: "https://contoso.sharepoint.com/sites/team/Shared Documents/folder/file.txt"
+            url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents/folder/file.txt"
                 .to_string(),
         };
         assert!(sp.is_sharepoint());
         assert_eq!(
             sp.display_path(),
-            "https://contoso.sharepoint.com/sites/team/Shared Documents/folder/file.txt"
+            "https://contoso.sharepoint.com/sites/team/Shared%20Documents/folder/file.txt"
         );
 
         let sp_root = VirtualPath::SharePoint {
-            url: "https://contoso.sharepoint.com/sites/team/Shared Documents".to_string(),
+            url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents".to_string(),
         };
         assert_eq!(
             sp_root.display_path(),
-            "https://contoso.sharepoint.com/sites/team/Shared Documents"
+            "https://contoso.sharepoint.com/sites/team/Shared%20Documents"
         );
     }
 
     #[test]
     fn test_sharepoint_path_parent() {
-        let sp = VirtualPath::SharePoint {
-            url: "https://contoso.sharepoint.com/sites/team/Shared Documents/folder/file.txt"
-                .to_string(),
-        };
+        // SharePoint URL はエンコード済みで格納されるため、
+        // テスト用 URL も正規形（エンコード済み）で構築する。
+        let sp = VirtualPath::from_string(
+            "https://contoso.sharepoint.com/sites/team/Shared%20Documents/folder/file.txt",
+        );
         let parent = sp.parent();
         assert_eq!(
             parent,
             Some(VirtualPath::SharePoint {
-                url: "https://contoso.sharepoint.com/sites/team/Shared Documents/folder"
+                url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents/folder"
                     .to_string(),
             })
         );
@@ -998,7 +1031,7 @@ mod tests {
         assert_eq!(
             parent_of_parent,
             Some(VirtualPath::SharePoint {
-                url: "https://contoso.sharepoint.com/sites/team/Shared Documents".to_string(),
+                url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents".to_string(),
             })
         );
 
@@ -1029,20 +1062,22 @@ mod tests {
         };
         assert_eq!(sp.file_name(), Some("file.txt".to_string()));
 
+        // エンコード済みで格納された URL から file_name() はデコードして返す
         let sp_root = VirtualPath::SharePoint {
-            url: "https://contoso.sharepoint.com/sites/test/Shared Documents".to_string(),
+            url: "https://contoso.sharepoint.com/sites/test/Shared%20Documents".to_string(),
         };
         assert_eq!(sp_root.file_name(), Some("Shared Documents".to_string()));
     }
 
     #[test]
     fn test_sharepoint_from_string() {
+        // スペースを含む URL を入力しても、格納時はエンコード済み形式になる
         let path_str = "https://contoso.sharepoint.com/sites/test/Shared Documents/folder/child";
         let parsed = VirtualPath::from_string(path_str);
         assert_eq!(
             parsed,
             VirtualPath::SharePoint {
-                url: "https://contoso.sharepoint.com/sites/test/Shared Documents/folder/child"
+                url: "https://contoso.sharepoint.com/sites/test/Shared%20Documents/folder/child"
                     .to_string(),
             }
         );
@@ -1052,7 +1087,7 @@ mod tests {
         assert_eq!(
             root_parsed,
             VirtualPath::SharePoint {
-                url: "https://contoso.sharepoint.com/sites/test/Shared Documents".to_string(),
+                url: "https://contoso.sharepoint.com/sites/test/Shared%20Documents".to_string(),
             }
         );
 
@@ -1068,10 +1103,10 @@ mod tests {
         let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder1";
         let parsed = VirtualPath::from_string(url);
         if let VirtualPath::SharePoint { url: parsed_url } = parsed {
-            // URL デコードされてから格納される
+            // SharePoint URL はエンコード済みで格納される（OneDrive と同じ設計）
             assert_eq!(
                 parsed_url,
-                "https://contoso.sharepoint.com/sites/Team/Shared Documents/Folder1"
+                "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder1"
             );
         } else {
             panic!("Should be parsed as SharePoint");
@@ -1432,6 +1467,132 @@ mod tests {
         assert!(
             business_deep.parent().is_some(),
             "Business deeper path should have a parent"
+        );
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // OneDrive パス適正化テスト（特殊文字を含むフォルダ名）
+    // ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_onedrive_parent_preserves_encoding() {
+        // parent() はデコード後に再エンコードして URL を構築する。
+        // `#` 等の URL 構造文字がフラグメント区切りとして誤解釈されないことを確認する。
+
+        // Consumer: Folder#1/SubFile → parent は Folder%231
+        let consumer = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents/Folder%231/SubFile.txt".to_string(),
+        };
+        if let Some(VirtualPath::OneDrive { url: parent_url }) = consumer.parent() {
+            assert_eq!(
+                parent_url, "https://onedrive.live.com/Documents/Folder%231",
+                "Consumer parent() must preserve %23 encoding"
+            );
+        } else {
+            panic!("Consumer parent() must return Some(OneDrive)");
+        }
+
+        // Business: Documents/Folder#1/SubFile → parent は Documents/Folder%231
+        let business = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Folder%231/SubFile.txt".to_string(),
+        };
+        if let Some(VirtualPath::OneDrive { url: parent_url }) = business.parent() {
+            assert_eq!(
+                parent_url,
+                "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Folder%231",
+                "Business parent() must preserve %23 encoding"
+            );
+        } else {
+            panic!("Business parent() must return Some(OneDrive)");
+        }
+    }
+
+    #[test]
+    fn test_onedrive_file_name_decodes_percent_encoding() {
+        // file_name() はエンコードされた最終セグメントをデコードして返す（表示用）。
+
+        let path = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents/Folder%231".to_string(),
+        };
+        assert_eq!(
+            path.file_name(),
+            Some("Folder#1".to_string()),
+            "file_name() must decode %23 to #"
+        );
+
+        let path_space = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents/My%20Report.xlsx".to_string(),
+        };
+        assert_eq!(
+            path_space.file_name(),
+            Some("My Report.xlsx".to_string()),
+            "file_name() must decode %20 to space"
+        );
+    }
+
+    #[test]
+    fn test_onedrive_join_encodes_child_name() {
+        // join() は子名（デコード済みファイル名）をエンコードして URL に連結する。
+
+        let parent = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents".to_string(),
+        };
+        let joined = parent.join("Folder#1");
+        if let VirtualPath::OneDrive { url } = joined {
+            assert_eq!(
+                url, "https://onedrive.live.com/Documents/Folder%231",
+                "join() must encode # to %23"
+            );
+        } else {
+            panic!("join() must return OneDrive variant");
+        }
+
+        let parent2 = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents".to_string(),
+        };
+        let joined2 = parent2.join("My Report.xlsx");
+        if let VirtualPath::OneDrive { url } = joined2 {
+            assert_eq!(
+                url, "https://onedrive.live.com/Documents/My%20Report.xlsx",
+                "join() must encode space to %20"
+            );
+        } else {
+            panic!("join() must return OneDrive variant");
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // SharePoint URL 適正化テスト（特殊文字を含むフォルダ名）
+    // ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_sharepoint_url_with_special_chars_stored_encoded() {
+        // SharePoint URL は解析後にエンコードされた形で格納される（OneDrive と同じ設計）。
+        // # を含む URL を入力した場合でも、%23 として正しく保持されることを確認する。
+        let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder%231";
+        let result = VirtualPath::from_string(url);
+        if let VirtualPath::SharePoint { url: stored } = result {
+            assert_eq!(
+                stored, "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder%231",
+                "SharePoint URL must be stored encoded"
+            );
+        } else {
+            panic!("Must be SharePoint variant");
+        }
+    }
+
+    #[test]
+    fn test_sharepoint_file_name_is_decoded() {
+        // SharePoint URL はエンコード済みで格納されるため、
+        // file_name() はデコードして表示名を返す。
+        let sp = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder%231"
+                .to_string(),
+        };
+        assert_eq!(
+            sp.file_name(),
+            Some("Folder#1".to_string()),
+            "SharePoint file_name() must return decoded segment"
         );
     }
 }

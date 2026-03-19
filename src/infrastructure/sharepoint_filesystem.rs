@@ -508,6 +508,17 @@ impl SharePointFileSystem {
         }
     }
 
+    /// Graph API URL の `/drives/{id}/root:/{path}` 形式で使う `item_path` を
+    /// パーセントエンコードする。`parse_drive_path` がデコードした item_path を
+    /// API URL に埋め込む前に使用する。
+    fn encode_item_path_for_api(item_path: &str) -> String {
+        item_path
+            .split('/')
+            .map(|s| urlencoding::encode(s).into_owned())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
     async fn resolve_drive_id_cached(
         &self,
         site_url: &str,
@@ -560,7 +571,12 @@ impl SharePointFileSystem {
         let url = if item_path.is_empty() {
             format!("{}/drives/{}/root", self.base_url, drive_id)
         } else {
-            format!("{}/drives/{}/root:/{}", self.base_url, drive_id, item_path)
+            format!(
+                "{}/drives/{}/root:/{}",
+                self.base_url,
+                drive_id,
+                Self::encode_item_path_for_api(&item_path)
+            )
         };
 
         let response = self
@@ -600,7 +616,12 @@ impl SharePointFileSystem {
         let url = if item_path.is_empty() {
             format!("{}/drives/{}/root", self.base_url, drive_id)
         } else {
-            format!("{}/drives/{}/root:/{}", self.base_url, drive_id, item_path)
+            format!(
+                "{}/drives/{}/root:/{}",
+                self.base_url,
+                drive_id,
+                Self::encode_item_path_for_api(&item_path)
+            )
         };
 
         let response = self
@@ -669,7 +690,9 @@ impl SharePointFileSystem {
         } else {
             format!(
                 "{}/drives/{}/root:/{}:/children",
-                self.base_url, drive_id, item_path
+                self.base_url,
+                drive_id,
+                Self::encode_item_path_for_api(&item_path)
             )
         };
 
@@ -706,15 +729,19 @@ impl SharePointFileSystem {
             .await?;
         let token = self.get_token()?;
 
+        let encoded_name = urlencoding::encode(name).into_owned();
         let url = if item_path.is_empty() {
             format!(
                 "{}/drives/{}/root:/{}:/content",
-                self.base_url, drive_id, name
+                self.base_url, drive_id, encoded_name
             )
         } else {
             format!(
                 "{}/drives/{}/root:/{}/{}:/content",
-                self.base_url, drive_id, item_path, name
+                self.base_url,
+                drive_id,
+                Self::encode_item_path_for_api(&item_path),
+                encoded_name
             )
         };
 
@@ -800,7 +827,9 @@ impl SharePointFileSystem {
         // 参考: https://github.com/OneDrive/onedrive-api-docs/issues/981
         let url = format!(
             "{}/drives/{}/root:/{}:/copy?@microsoft.graph.conflictBehavior=replace",
-            self.base_url, src_drive_id, src_item_path
+            self.base_url,
+            src_drive_id,
+            Self::encode_item_path_for_api(&src_item_path)
         );
 
         let dest_item_id = self
@@ -958,7 +987,9 @@ impl SharePointFileSystem {
         let token = self.get_token()?;
         let url = format!(
             "{}/drives/{}/root:/{}",
-            self.base_url, src_drive_id, src_item_path
+            self.base_url,
+            src_drive_id,
+            Self::encode_item_path_for_api(&src_item_path)
         );
 
         let dest_item_id = self
@@ -1084,7 +1115,12 @@ impl SharePointFileSystem {
         let url = if item_path.is_empty() {
             format!("{}/drives/{}/root", self.base_url, drive_id)
         } else {
-            format!("{}/drives/{}/root:/{}", self.base_url, drive_id, item_path)
+            format!(
+                "{}/drives/{}/root:/{}",
+                self.base_url,
+                drive_id,
+                Self::encode_item_path_for_api(item_path)
+            )
         };
 
         let response = self
@@ -1126,7 +1162,9 @@ impl SharePointFileSystem {
         } else {
             format!(
                 "{}/drives/{}/root:/{}:/children",
-                self.base_url, drive_id, item_path
+                self.base_url,
+                drive_id,
+                Self::encode_item_path_for_api(&item_path)
             )
         };
 
@@ -1239,7 +1277,9 @@ impl FileSystem for SharePointFileSystem {
 
         let url = format!(
             "{}/drives/{}/root:/{}:/content",
-            self.base_url, drive_id, item_path
+            self.base_url,
+            drive_id,
+            Self::encode_item_path_for_api(&item_path)
         );
 
         // Bounded channel: at most 4 in-flight chunks to cap memory usage while
@@ -1346,7 +1386,9 @@ impl WritableFileSystem for SharePointFileSystem {
 
             let url = format!(
                 "{}/drives/{}/root:/{}:/content",
-                self.base_url, drive_id, item_path
+                self.base_url,
+                drive_id,
+                Self::encode_item_path_for_api(&item_path)
             );
 
             // Use the resumable session path when the file is known to be large or
@@ -1432,7 +1474,12 @@ impl WritableFileSystem for SharePointFileSystem {
                 .resolve_drive_id_cached(&site_url, &drive_id_or_name)
                 .await?;
 
-            let url = format!("{}/drives/{}/root:/{}", self.base_url, drive_id, item_path);
+            let url = format!(
+                "{}/drives/{}/root:/{}",
+                self.base_url,
+                drive_id,
+                Self::encode_item_path_for_api(&item_path)
+            );
             let body = serde_json::json!({
                 "name": new_name
             });
@@ -1476,7 +1523,12 @@ impl WritableFileSystem for SharePointFileSystem {
                     .resolve_drive_id_cached(&site_url, &drive_id_or_name)
                     .await?;
 
-                let url = format!("{}/drives/{}/root:/{}", self.base_url, drive_id, item_path);
+                let url = format!(
+                    "{}/drives/{}/root:/{}",
+                    self.base_url,
+                    drive_id,
+                    Self::encode_item_path_for_api(&item_path)
+                );
                 let response = self
                     .client
                     .delete(&url)

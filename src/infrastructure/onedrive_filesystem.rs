@@ -480,10 +480,7 @@ impl OneDriveFileSystem {
                 // Graph API では /me/drive/root がこのライブラリルートに対応するため、
                 // url_prefix にライブラリ名まで含め、item_path はライブラリ以降のパスのみとする。
                 let url_prefix = if segments.len() >= 3 {
-                    format!(
-                        "https://{}/personal/{}/{}",
-                        host, segments[1], segments[2]
-                    )
+                    format!("https://{}/personal/{}/{}", host, segments[1], segments[2])
                 } else if segments.len() >= 2 {
                     format!("https://{}/personal/{}", host, segments[1])
                 } else {
@@ -783,7 +780,11 @@ impl OneDriveFileSystem {
         let url = if item_path.is_empty() {
             format!("{}/me/drive/root", self.base_url)
         } else {
-            format!("{}/me/drive/root:/{}", self.base_url, Self::encode_item_path_for_api(&item_path))
+            format!(
+                "{}/me/drive/root:/{}",
+                self.base_url,
+                Self::encode_item_path_for_api(&item_path)
+            )
         };
 
         let response = self
@@ -840,7 +841,11 @@ impl OneDriveFileSystem {
         let url = if item_path.is_empty() {
             format!("{}/me/drive/root", self.base_url)
         } else {
-            format!("{}/me/drive/root:/{}", self.base_url, Self::encode_item_path_for_api(&item_path))
+            format!(
+                "{}/me/drive/root:/{}",
+                self.base_url,
+                Self::encode_item_path_for_api(&item_path)
+            )
         };
 
         let response = self
@@ -874,7 +879,11 @@ impl OneDriveFileSystem {
         let url = if item_path.is_empty() {
             format!("{}/me/drive/root", self.base_url)
         } else {
-            format!("{}/me/drive/root:/{}", self.base_url, Self::encode_item_path_for_api(item_path))
+            format!(
+                "{}/me/drive/root:/{}",
+                self.base_url,
+                Self::encode_item_path_for_api(item_path)
+            )
         };
 
         let response = self
@@ -1004,7 +1013,11 @@ impl OneDriveFileSystem {
         let url = if item_path.is_empty() {
             format!("{}/me/drive/root", self.base_url)
         } else {
-            format!("{}/me/drive/root:/{}", self.base_url, Self::encode_item_path_for_api(&item_path))
+            format!(
+                "{}/me/drive/root:/{}",
+                self.base_url,
+                Self::encode_item_path_for_api(&item_path)
+            )
         };
 
         let body = serde_json::json!({ "name": new_name });
@@ -1196,7 +1209,11 @@ impl OneDriveFileSystem {
         let url = if src_item_path.is_empty() {
             format!("{}/me/drive/root", self.base_url)
         } else {
-            format!("{}/me/drive/root:/{}", self.base_url, Self::encode_item_path_for_api(&src_item_path))
+            format!(
+                "{}/me/drive/root:/{}",
+                self.base_url,
+                Self::encode_item_path_for_api(&src_item_path)
+            )
         };
 
         let dest_item_id = self.resolve_item_id_async(&dest_item_path).await?;
@@ -1256,7 +1273,11 @@ impl FileSystem for OneDriveFileSystem {
         let url = if item_path.is_empty() {
             format!("{}/me/drive/root/content", self.base_url)
         } else {
-            format!("{}/me/drive/root:/{}:/content", self.base_url, Self::encode_item_path_for_api(&item_path))
+            format!(
+                "{}/me/drive/root:/{}:/content",
+                self.base_url,
+                Self::encode_item_path_for_api(&item_path)
+            )
         };
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(4);
@@ -1349,7 +1370,11 @@ impl WritableFileSystem for OneDriveFileSystem {
             ));
         }
 
-        let content_url = format!("{}/me/drive/root:/{}:/content", self.base_url, Self::encode_item_path_for_api(&item_path));
+        let content_url = format!(
+            "{}/me/drive/root:/{}:/content",
+            self.base_url,
+            Self::encode_item_path_for_api(&item_path)
+        );
 
         // 4 MB 以下はシンプル PUT、それ以外（またはサイズ不明）はアップロードセッション
         let use_session = size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
@@ -1434,7 +1459,11 @@ impl WritableFileSystem for OneDriveFileSystem {
                 let url = if item_path.is_empty() {
                     format!("{}/me/drive/root", self.base_url)
                 } else {
-                    format!("{}/me/drive/root:/{}", self.base_url, Self::encode_item_path_for_api(&item_path))
+                    format!(
+                        "{}/me/drive/root:/{}",
+                        self.base_url,
+                        Self::encode_item_path_for_api(&item_path)
+                    )
                 };
 
                 let response = self
@@ -1661,9 +1690,8 @@ mod tests {
     #[test]
     fn test_parse_business_onedrive_library_root() {
         // ライブラリルート（Documents フォルダ）のみの場合
-        let path = PathBuf::from(
-            "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents",
-        );
+        let path =
+            PathBuf::from("https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents");
         let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
         // "Documents" はドライブルートに相当するため url_prefix に含まれ、item_path は空
         assert_eq!(
