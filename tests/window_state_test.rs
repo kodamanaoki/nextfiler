@@ -169,6 +169,8 @@ fn test_close_last_tab_dual_pane_left() {
         fs.clone(),
         None, // sharepoint_fs
         None, // auth_service
+        None, // onedrive_business_auth_service
+        None, // onedrive_personal_auth_service
         factory.clone_box(),
         providers.clone(),
     );
@@ -209,6 +211,8 @@ fn test_close_last_tab_dual_pane_right() {
         fs.clone(),
         None, // sharepoint_fs
         None, // auth_service
+        None, // onedrive_business_auth_service
+        None, // onedrive_personal_auth_service
         factory.clone_box(),
         providers.clone(),
     );

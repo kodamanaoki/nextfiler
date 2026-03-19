@@ -396,9 +396,7 @@ impl VirtualPath {
         }
         // OneDrive for Business: -my.sharepoint.com かつ /sites/ や /teams/ を含まないもの
         // （/personal/ パスも含むが、ルートURLも OneDrive として扱う）
-        s.contains("-my.sharepoint.com")
-            && !s.contains("/sites/")
-            && !s.contains("/teams/")
+        s.contains("-my.sharepoint.com") && !s.contains("/sites/") && !s.contains("/teams/")
     }
 
     fn is_sharepoint_url(s: &str) -> bool {

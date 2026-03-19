@@ -70,6 +70,8 @@ impl WindowState {
                 shell_fs.clone(),
                 sharepoint_fs.clone(),
                 auth_service.clone(),
+                onedrive_business_auth_service.clone(),
+                onedrive_personal_auth_service.clone(),
                 factory.clone_box(),
                 providers.clone(),
             );
@@ -91,6 +93,8 @@ impl WindowState {
                 shell_fs.clone(),
                 sharepoint_fs.clone(),
                 auth_service.clone(),
+                onedrive_business_auth_service.clone(),
+                onedrive_personal_auth_service.clone(),
                 factory.clone_box(),
                 providers.clone(),
             )
@@ -117,6 +121,8 @@ impl WindowState {
                     shell_fs.clone(),
                     sharepoint_fs.clone(),
                     auth_service.clone(),
+                    onedrive_business_auth_service.clone(),
+                    onedrive_personal_auth_service.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 );
@@ -136,6 +142,8 @@ impl WindowState {
                     shell_fs.clone(),
                     sharepoint_fs.clone(),
                     auth_service.clone(),
+                    onedrive_business_auth_service.clone(),
+                    onedrive_personal_auth_service.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 )

@@ -232,6 +232,10 @@ impl PaneController {
                 let shell_fs = state.services.shell_fs.clone();
                 let sharepoint_fs = state.services.sharepoint_fs.clone();
                 let auth_service = state.services.auth_service.clone();
+                let onedrive_business_auth_service =
+                    state.services.onedrive_business_auth_service.clone();
+                let onedrive_personal_auth_service =
+                    state.services.onedrive_personal_auth_service.clone();
                 let factory = state.services.archive_factory.clone_box();
                 let providers = state.services.archive_providers.clone();
                 let mut pane = crate::presentation::components::pane::Pane::new(
@@ -240,6 +244,8 @@ impl PaneController {
                     shell_fs,
                     sharepoint_fs,
                     auth_service,
+                    onedrive_business_auth_service,
+                    onedrive_personal_auth_service,
                     factory,
                     providers,
                 );
@@ -494,6 +500,8 @@ mod tests {
             fs.clone(),
             None,
             None,
+            None,
+            None,
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -549,6 +557,8 @@ mod tests {
             PathBuf::from("C:\\"),
             fs.clone(),
             fs.clone(),
+            None,
+            None,
             None,
             None,
             archive_factory.clone_box(),

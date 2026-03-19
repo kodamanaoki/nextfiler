@@ -14,17 +14,23 @@ pub struct Pane {
     pub fs: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
     pub sharepoint_fs: Option<Arc<dyn FileSystem>>,
+    pub auth_service: Option<Arc<AuthService>>,
+    pub onedrive_business_auth_service: Option<Arc<AuthService>>,
+    pub onedrive_personal_auth_service: Option<Arc<AuthService>>,
     pub archive_factory: Arc<dyn ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 }
 
 impl Pane {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         start_path: PathBuf,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
         auth_service: Option<Arc<AuthService>>,
+        onedrive_business_auth_service: Option<Arc<AuthService>>,
+        onedrive_personal_auth_service: Option<Arc<AuthService>>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -33,7 +39,9 @@ impl Pane {
             fs.clone(),
             shell_fs.clone(),
             sharepoint_fs.clone(),
-            auth_service,
+            auth_service.clone(),
+            onedrive_business_auth_service.clone(),
+            onedrive_personal_auth_service.clone(),
             factory.clone_box(),
             providers.clone(),
         );
@@ -44,6 +52,9 @@ impl Pane {
             fs,
             shell_fs,
             sharepoint_fs,
+            auth_service,
+            onedrive_business_auth_service,
+            onedrive_personal_auth_service,
             archive_factory: Arc::from(factory),
             archive_providers: providers,
         }
@@ -123,7 +134,9 @@ impl Pane {
             self.fs.clone(),
             self.shell_fs.clone(),
             self.sharepoint_fs.clone(),
-            None, // FIXME: Pane should probably store auth_service if needed for new tabs
+            self.auth_service.clone(),
+            self.onedrive_business_auth_service.clone(),
+            self.onedrive_personal_auth_service.clone(),
             self.archive_factory.clone_box(),
             self.archive_providers.clone(),
         );
@@ -195,6 +208,8 @@ mod tests {
             fs,
             shell_fs,
             sharepoint_fs,
+            None,
+            None,
             None,
             factory,
             providers,

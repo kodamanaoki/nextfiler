@@ -304,6 +304,8 @@ mod tests {
             local_fs.clone(),
             None, // sharepoint_fs
             None, // auth_service
+            None, // onedrive_business_auth_service
+            None, // onedrive_personal_auth_service
             archive_factory.clone_box(),
             Vec::new(),
         );

@@ -595,6 +595,8 @@ mod tests {
             file_system.clone(),
             None,
             None,
+            None,
+            None,
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );
@@ -732,6 +734,8 @@ mod tests {
             PathBuf::from("C:\\"),
             state.services.file_system.clone(),
             state.services.file_system.clone(),
+            None,
+            None,
             None,
             None,
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),

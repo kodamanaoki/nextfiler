@@ -10,7 +10,11 @@ pub struct Navigator {
     local_fs: Arc<dyn FileSystem>,
     shell_fs: Arc<dyn FileSystem>,
     sharepoint_fs: Option<Arc<dyn FileSystem>>,
+    onedrive_business_fs: Option<Arc<dyn FileSystem>>,
+    onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
     auth_service: Option<Arc<AuthService>>,
+    onedrive_business_auth_service: Option<Arc<AuthService>>,
+    onedrive_personal_auth_service: Option<Arc<AuthService>>,
     current_fs: Arc<dyn FileSystem>,
     current_path: VirtualPath,
     history: Vec<VirtualPath>,
@@ -20,11 +24,14 @@ pub struct Navigator {
 }
 
 impl Navigator {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         local_fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
         auth_service: Option<Arc<AuthService>>,
+        onedrive_business_auth_service: Option<Arc<AuthService>>,
+        onedrive_personal_auth_service: Option<Arc<AuthService>>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
         start_path: PathBuf,
@@ -34,7 +41,11 @@ impl Navigator {
             local_fs: local_fs.clone(),
             shell_fs,
             sharepoint_fs,
+            onedrive_business_fs: None,
+            onedrive_personal_fs: None,
             auth_service,
+            onedrive_business_auth_service,
+            onedrive_personal_auth_service,
             current_fs: local_fs,
             current_path: initial_path.clone(),
             history: vec![initial_path],
@@ -255,26 +266,57 @@ impl Navigator {
                 })?;
                 Ok(sp_fs.clone())
             }
-            VirtualPath::OneDrive { .. } => {
-                // OneDrive for Business は SharePoint と同じ Microsoft Graph API を使用する
-                #[allow(clippy::collapsible_if)]
-                if self.sharepoint_fs.is_none() {
-                    if let Some(auth) = self.auth_service.as_ref().filter(|a| a.is_authenticated())
-                    {
-                        let sp_fs =
-                            crate::infrastructure::sharepoint_filesystem::SharePointFileSystem::new(
-                                auth.clone(),
-                            );
-                        self.sharepoint_fs = Some(Arc::new(sp_fs));
-                    }
-                }
+            VirtualPath::OneDrive { url } => {
+                // URL でビジネス / 個人を判別する
+                // 個人: onedrive.live.com
+                // ビジネス: {tenant}-my.sharepoint.com
+                let is_personal = url.contains("onedrive.live.com");
 
-                let sp_fs = self.sharepoint_fs.as_ref().ok_or_else(|| {
-                    AppError::SharePointError(
-                        "OneDrive is not configured or not logged in".to_string(),
-                    )
-                })?;
-                Ok(sp_fs.clone())
+                if is_personal {
+                    #[allow(clippy::collapsible_if)]
+                    if self.onedrive_personal_fs.is_none() {
+                        if let Some(auth) = self
+                            .onedrive_personal_auth_service
+                            .as_ref()
+                            .filter(|a| a.is_authenticated())
+                        {
+                            let odp_fs =
+                                crate::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
+                                    auth.clone(),
+                                    crate::infrastructure::onedrive_filesystem::OneDriveType::Personal,
+                                );
+                            self.onedrive_personal_fs = Some(Arc::new(odp_fs));
+                        }
+                    }
+                    let odp_fs = self.onedrive_personal_fs.as_ref().ok_or_else(|| {
+                        AppError::SharePointError(
+                            "OneDrive Personal is not configured or not logged in".to_string(),
+                        )
+                    })?;
+                    Ok(odp_fs.clone())
+                } else {
+                    #[allow(clippy::collapsible_if)]
+                    if self.onedrive_business_fs.is_none() {
+                        if let Some(auth) = self
+                            .onedrive_business_auth_service
+                            .as_ref()
+                            .filter(|a| a.is_authenticated())
+                        {
+                            let odb_fs =
+                                crate::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
+                                    auth.clone(),
+                                    crate::infrastructure::onedrive_filesystem::OneDriveType::Business,
+                                );
+                            self.onedrive_business_fs = Some(Arc::new(odb_fs));
+                        }
+                    }
+                    let odb_fs = self.onedrive_business_fs.as_ref().ok_or_else(|| {
+                        AppError::SharePointError(
+                            "OneDrive for Business is not configured or not logged in".to_string(),
+                        )
+                    })?;
+                    Ok(odb_fs.clone())
+                }
             }
         }
     }
@@ -295,6 +337,8 @@ mod tests {
             fs.clone(),
             None,
             None,
+            None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\"),
@@ -312,6 +356,8 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
+            None,
             None,
             None,
             Box::new(MockFactory),
@@ -337,6 +383,8 @@ mod tests {
             fs.clone(),
             None,
             None,
+            None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test"),
@@ -356,6 +404,8 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
+            None,
             None,
             None,
             Box::new(MockFactory),
@@ -379,6 +429,8 @@ mod tests {
             fs.clone(),
             None,
             None,
+            None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\"),
@@ -394,6 +446,8 @@ mod tests {
         let nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
+            None,
             None,
             None,
             Box::new(MockFactory),
@@ -415,6 +469,8 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
+            None,
             None,
             None,
             Box::new(MockFactory),
@@ -494,6 +550,8 @@ mod tests {
             fs.clone(),
             None,
             None,
+            None,
+            None,
             Box::new(MockFactory),
             vec![provider],
             PathBuf::from("C:\\test"),
@@ -536,6 +594,8 @@ mod tests {
             fs.clone(),
             None,
             None,
+            None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\a"),
@@ -573,6 +633,8 @@ mod tests {
             fs.clone(),
             None,
             None,
+            None,
+            None,
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
             PathBuf::from("C:\\test"),
@@ -598,6 +660,8 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
+            None,
             None,
             None,
             Box::new(MockFactory),
@@ -627,6 +691,8 @@ mod tests {
             fs.clone(),
             None,
             None,
+            None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test"),
@@ -652,6 +718,8 @@ mod tests {
             fs.clone(),
             None,
             None,
+            None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\test"),
@@ -675,6 +743,8 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
+            None,
             None,
             None,
             Box::new(MockFactory),
@@ -707,6 +777,8 @@ mod tests {
             fs.clone(),
             None,
             None,
+            None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\"),
@@ -729,6 +801,8 @@ mod tests {
             shell_fs,
             None,
             None,
+            None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\"),
@@ -748,6 +822,8 @@ mod tests {
         let mut nav = Navigator::new(
             local_fs,
             shell_fs,
+            None,
+            None,
             None,
             None,
             Box::new(MockFactory),
@@ -772,6 +848,8 @@ mod tests {
             fs.clone(),
             None,
             None,
+            None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\a"),
@@ -794,6 +872,8 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
+            None,
             None,
             None,
             Box::new(MockFactory),
@@ -822,6 +902,8 @@ mod tests {
             fs.clone(),
             None,
             None,
+            None,
+            None,
             Box::new(MockFactory),
             vec![],
             PathBuf::from("C:\\a"),
@@ -847,6 +929,8 @@ mod tests {
         let mut nav = Navigator::new(
             fs.clone(),
             fs.clone(),
+            None,
+            None,
             None,
             None,
             Box::new(MockFactory),

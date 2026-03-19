@@ -15,12 +15,15 @@ pub struct Tab {
 }
 
 impl Tab {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         start_path: PathBuf,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
         auth_service: Option<Arc<AuthService>>,
+        onedrive_business_auth_service: Option<Arc<AuthService>>,
+        onedrive_personal_auth_service: Option<Arc<AuthService>>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -29,6 +32,8 @@ impl Tab {
             shell_fs,
             sharepoint_fs,
             auth_service,
+            onedrive_business_auth_service,
+            onedrive_personal_auth_service,
             factory,
             providers,
             start_path,
