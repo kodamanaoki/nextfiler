@@ -360,6 +360,10 @@ impl VirtualPath {
                         Some(h) => h.to_string(),
                         None => return self.clone(),
                     };
+                    // パスセグメントをデコードして正規化（`.` / `..` 解決）した後、
+                    // 再度エンコードして URL を組み立てる。
+                    // デコードした値をそのまま URL に埋め込むと `#` や `?` など
+                    // URL 構造文字が誤解釈されるため、セグメント単位でエンコードする。
                     let path_segs: Vec<String> = parsed
                         .path_segments()
                         .map(|segs| {
@@ -372,14 +376,20 @@ impl VirtualPath {
                             .collect()
                         })
                         .unwrap_or_default();
-                    let normalized = normalize_url_path(&path_segs.join("/"));
-                    if normalized.is_empty() {
+                    let normalized_decoded = normalize_url_path(&path_segs.join("/"));
+                    let normalized_encoded = normalized_decoded
+                        .split('/')
+                        .filter(|s| !s.is_empty())
+                        .map(|s| urlencoding::encode(s).into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if normalized_encoded.is_empty() {
                         Self::OneDrive {
                             url: format!("https://{}", host),
                         }
                     } else {
                         Self::OneDrive {
-                            url: format!("https://{}/{}", host, normalized),
+                            url: format!("https://{}/{}", host, normalized_encoded),
                         }
                     }
                 } else {
@@ -402,11 +412,20 @@ impl VirtualPath {
             .find(|(k, _)| k == "id")
             .map(|(_, v)| v.into_owned())?;
         let host = parsed.host_str()?;
-        let path = id_value.trim_start_matches('/');
-        if path.is_empty() {
+        // デコードされたパスをセグメント単位で再エンコードして URL を組み立てる。
+        // デコードされた値をそのまま URL に埋め込むと、フォルダ名中の `#` や `?`
+        // などが URL 構造文字として誤解釈される（例: `#` → フラグメント区切り）。
+        let encoded_path = id_value
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| urlencoding::encode(s).into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if encoded_path.is_empty() {
             Some(format!("https://{}", host))
         } else {
-            Some(format!("https://{}/{}", host, path))
+            Some(format!("https://{}/{}", host, encoded_path))
         }
     }
 
@@ -1298,19 +1317,45 @@ mod tests {
 
     #[test]
     fn test_address_bar_onedrive_url_decoded() {
-        // URL エンコードされた Consumer OneDrive URL はデコードされて格納されること
-        // from_string では OneDrive の場合 URL デコードせずそのまま格納するが、
-        // normalize() でデコードされることを確認
+        // URL エンコードされた Consumer OneDrive URL は normalize() 後も
+        // パスセグメントが正しくエンコードされた形で保持されること。
+        // RFC 3986 に従い、URL 内のパスセグメントは常にパーセントエンコードされた
+        // 形で格納する（スペース → %20、# → %23 など）。
         let url = "https://onedrive.live.com/Documents/My%20Folder";
         let result = VirtualPath::from_string(url);
         assert!(
             matches!(result, VirtualPath::OneDrive { .. }),
             "URL-encoded Consumer OneDrive URL must resolve to VirtualPath::OneDrive"
         );
-        // normalize() でパスセグメントがデコードされること
         let normalized = result.normalize();
         if let VirtualPath::OneDrive { url: stored } = normalized {
-            assert_eq!(stored, "https://onedrive.live.com/Documents/My Folder");
+            assert_eq!(stored, "https://onedrive.live.com/Documents/My%20Folder");
+        } else {
+            panic!("normalize() must preserve VirtualPath::OneDrive variant");
+        }
+    }
+
+    #[test]
+    fn test_onedrive_portal_url_with_special_chars_in_folder_name() {
+        // フォルダ名に URL 構造文字（#, %, スペース等）を含む場合でも正しく処理されること
+        // # はフラグメント区切り文字として誤解釈されてはならない
+        let url = "https://nkodamatest-my.sharepoint.com/my?id=%2Fpersonal%2Fnkodama%5Fnkodamatest%5Fonmicrosoft%5Fcom%2FDocuments%2FFolder%231&viewid=8a7402a5%2Da843%2D4398%2D8f44%2Dd3d81f8da978";
+        let result = VirtualPath::from_string(url);
+        assert!(matches!(result, VirtualPath::OneDrive { .. }));
+        if let VirtualPath::OneDrive { ref url } = result {
+            assert_eq!(
+                url,
+                "https://nkodamatest-my.sharepoint.com/personal/nkodama_nkodamatest_onmicrosoft_com/Documents/Folder%231"
+            );
+        }
+        // normalize() 後も # が %23 のままであること（フラグメントとして消えないこと）
+        let normalized = result.normalize();
+        if let VirtualPath::OneDrive { url: stored } = normalized {
+            assert!(
+                stored.contains("Folder%231"),
+                "# in folder name must be preserved as %23, got: {}",
+                stored
+            );
         } else {
             panic!("normalize() must preserve VirtualPath::OneDrive variant");
         }
