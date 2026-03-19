@@ -95,12 +95,10 @@ pub unsafe fn handle(
                 // OneDrive for Business
                 if let Some(odb_auth) = &state.services.onedrive_business_auth_service {
                     let is_odb_auth = odb_auth.is_authenticated();
-                    let odb_login_state = unsafe {
-                        GetMenuState(hmenu, IDM_NET_ODB_LOGIN as u32, MF_BYCOMMAND)
-                    };
-                    let odb_logout_state = unsafe {
-                        GetMenuState(hmenu, IDM_NET_ODB_LOGOUT as u32, MF_BYCOMMAND)
-                    };
+                    let odb_login_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_ODB_LOGIN as u32, MF_BYCOMMAND) };
+                    let odb_logout_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_ODB_LOGOUT as u32, MF_BYCOMMAND) };
 
                     if is_odb_auth {
                         if odb_login_state != 0xFFFFFFFF {
@@ -136,12 +134,10 @@ pub unsafe fn handle(
                 // OneDrive Personal
                 if let Some(odp_auth) = &state.services.onedrive_personal_auth_service {
                     let is_odp_auth = odp_auth.is_authenticated();
-                    let odp_login_state = unsafe {
-                        GetMenuState(hmenu, IDM_NET_ODP_LOGIN as u32, MF_BYCOMMAND)
-                    };
-                    let odp_logout_state = unsafe {
-                        GetMenuState(hmenu, IDM_NET_ODP_LOGOUT as u32, MF_BYCOMMAND)
-                    };
+                    let odp_login_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_ODP_LOGIN as u32, MF_BYCOMMAND) };
+                    let odp_logout_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_ODP_LOGOUT as u32, MF_BYCOMMAND) };
 
                     if is_odp_auth {
                         if odp_login_state != 0xFFFFFFFF {

@@ -394,8 +394,11 @@ impl VirtualPath {
         if s.contains("onedrive.live.com") {
             return true;
         }
-        // OneDrive for Business: -my.sharepoint.com/personal/ の組み合わせ
-        s.contains("-my.sharepoint.com") && s.contains("/personal/")
+        // OneDrive for Business: -my.sharepoint.com かつ /sites/ や /teams/ を含まないもの
+        // （/personal/ パスも含むが、ルートURLも OneDrive として扱う）
+        s.contains("-my.sharepoint.com")
+            && !s.contains("/sites/")
+            && !s.contains("/teams/")
     }
 
     fn is_sharepoint_url(s: &str) -> bool {
@@ -456,13 +459,17 @@ impl VirtualPath {
     fn parse_sharepoint_from_https(url_str: &str) -> Self {
         if let Some((site_url, library, item_path)) = Self::parse_sharepoint_url_parts(url_str) {
             if library.is_empty() {
-                return Self::Physical(PathBuf::from(url_str));
+                return Self::SharePoint {
+                    url: url_str.to_string(),
+                };
             }
             Self::SharePoint {
                 url: Self::build_sharepoint_url(&site_url, &library, &item_path),
             }
         } else {
-            Self::Physical(PathBuf::from(url_str))
+            Self::SharePoint {
+                url: url_str.to_string(),
+            }
         }
     }
 }
@@ -1051,10 +1058,15 @@ mod tests {
             VirtualPath::from_string("https://contoso.sharepoint.com/sites/Team/Shared Documents"),
             VirtualPath::SharePoint { .. }
         ));
-        // -my.sharepoint.com でも /personal/ がなければ SharePoint
+        // -my.sharepoint.com でも /sites/ があれば SharePoint
         assert!(matches!(
             VirtualPath::from_string("https://contoso-my.sharepoint.com/sites/Team/Docs"),
             VirtualPath::SharePoint { .. }
+        ));
+        // -my.sharepoint.com のルートURL は OneDrive として扱う
+        assert!(matches!(
+            VirtualPath::from_string("https://contoso-my.sharepoint.com/"),
+            VirtualPath::OneDrive { .. }
         ));
     }
 
@@ -1176,5 +1188,78 @@ mod tests {
             matches!(parsed, VirtualPath::OneDrive { .. }),
             "OneDrive for Business URL should be classified as OneDrive, not SharePoint"
         );
+    }
+
+    // ─── アドレスバー入力フローのテスト（issue #66）────────────────────────
+
+    #[test]
+    fn test_address_bar_consumer_onedrive_url() {
+        // ユーザーがアドレスバーに Consumer OneDrive URL を入力した場合
+        let url = "https://onedrive.live.com/Documents/MyFolder";
+        let result = VirtualPath::from_string(url);
+        assert!(
+            matches!(result, VirtualPath::OneDrive { .. }),
+            "Consumer OneDrive URL must resolve to VirtualPath::OneDrive, got: {:?}",
+            result
+        );
+        if let VirtualPath::OneDrive { url: stored } = result {
+            assert_eq!(stored, url);
+        }
+    }
+
+    #[test]
+    fn test_address_bar_business_onedrive_url() {
+        // ユーザーがアドレスバーに OneDrive for Business URL を入力した場合
+        let url = "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder";
+        let result = VirtualPath::from_string(url);
+        assert!(
+            matches!(result, VirtualPath::OneDrive { .. }),
+            "OneDrive for Business URL must resolve to VirtualPath::OneDrive, got: {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_address_bar_sharepoint_not_classified_as_onedrive() {
+        // -my.sharepoint.com でも /personal/ がなければ SharePoint のまま
+        let url = "https://contoso-my.sharepoint.com/sites/Team/Shared Documents";
+        let result = VirtualPath::from_string(url);
+        assert!(
+            matches!(result, VirtualPath::SharePoint { .. }),
+            "SharePoint URL without /personal/ must not be OneDrive, got: {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_address_bar_regular_sharepoint_url() {
+        // 通常の SharePoint サイト URL
+        let url = "https://contoso.sharepoint.com/sites/Team/Shared Documents";
+        let result = VirtualPath::from_string(url);
+        assert!(
+            matches!(result, VirtualPath::SharePoint { .. }),
+            "Regular SharePoint URL must resolve to VirtualPath::SharePoint, got: {:?}",
+            result
+        );
+    }
+
+    #[test]
+    fn test_address_bar_onedrive_url_decoded() {
+        // URL エンコードされた Consumer OneDrive URL はデコードされて格納されること
+        // from_string では OneDrive の場合 URL デコードせずそのまま格納するが、
+        // normalize() でデコードされることを確認
+        let url = "https://onedrive.live.com/Documents/My%20Folder";
+        let result = VirtualPath::from_string(url);
+        assert!(
+            matches!(result, VirtualPath::OneDrive { .. }),
+            "URL-encoded Consumer OneDrive URL must resolve to VirtualPath::OneDrive"
+        );
+        // normalize() でパスセグメントがデコードされること
+        let normalized = result.normalize();
+        if let VirtualPath::OneDrive { url: stored } = normalized {
+            assert_eq!(stored, "https://onedrive.live.com/Documents/My Folder");
+        } else {
+            panic!("normalize() must preserve VirtualPath::OneDrive variant");
+        }
     }
 }

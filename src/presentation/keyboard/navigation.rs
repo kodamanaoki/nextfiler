@@ -166,15 +166,25 @@ impl KeyboardHandler {
                 ab.add_history(&target_path);
             }
 
-            let path_buf = PathBuf::from(&target_path);
-            let virtual_path = if path_buf.is_relative() {
-                state.ui.pane_manager.panes[active_idx]
-                    .active_tab()
-                    .navigator
-                    .get_current_path()
-                    .join(&path_buf.to_string_lossy())
-            } else {
-                crate::domain::virtual_path::VirtualPath::from_physical(path_buf)
+            let virtual_path = {
+                let candidate = crate::domain::virtual_path::VirtualPath::from_string(&target_path);
+                if matches!(
+                    candidate,
+                    crate::domain::virtual_path::VirtualPath::Physical(_)
+                ) {
+                    let path_buf = PathBuf::from(&target_path);
+                    if path_buf.is_relative() {
+                        state.ui.pane_manager.panes[active_idx]
+                            .active_tab()
+                            .navigator
+                            .get_current_path()
+                            .join(&path_buf.to_string_lossy())
+                    } else {
+                        candidate
+                    }
+                } else {
+                    candidate
+                }
             };
 
             match state.ui.pane_manager.panes[active_idx]

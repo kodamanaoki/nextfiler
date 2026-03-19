@@ -333,7 +333,11 @@ async fn background_upload_task(
                     cb(chunk_len);
                 }
                 let _ = ack_tx.send(());
-                pending = if peek.is_some() { peek } else { rx.recv().await };
+                pending = if peek.is_some() {
+                    peek
+                } else {
+                    rx.recv().await
+                };
             }
             Err(e) => {
                 upload_result = Err(e);
@@ -485,10 +489,7 @@ impl OneDriveFileSystem {
         let initial_url = if item_path.is_empty() {
             format!("{}/me/drive/root/children", self.base_url)
         } else {
-            format!(
-                "{}/me/drive/root:/{}:/children",
-                self.base_url, item_path
-            )
+            format!("{}/me/drive/root:/{}:/children", self.base_url, item_path)
         };
 
         let mut items = Vec::new();
@@ -704,10 +705,7 @@ impl OneDriveFileSystem {
         let url = if item_path.is_empty() {
             format!("{}/me/drive/root/children", self.base_url)
         } else {
-            format!(
-                "{}/me/drive/root:/{}:/children",
-                self.base_url, item_path
-            )
+            format!("{}/me/drive/root:/{}:/children", self.base_url, item_path)
         };
 
         let body = serde_json::json!({
@@ -738,11 +736,7 @@ impl OneDriveFileSystem {
 
     // ─── #60: create_file ────────────────────────────────────────────────
 
-    async fn create_file_async(
-        &self,
-        parent_path: &Path,
-        name: &str,
-    ) -> Result<PathBuf, AppError> {
+    async fn create_file_async(&self, parent_path: &Path, name: &str) -> Result<PathBuf, AppError> {
         let (url_prefix, item_path) = Self::parse_onedrive_path(parent_path);
         let token = self.get_token()?;
 
@@ -1043,10 +1037,7 @@ impl FileSystem for OneDriveFileSystem {
         let url = if item_path.is_empty() {
             format!("{}/me/drive/root/content", self.base_url)
         } else {
-            format!(
-                "{}/me/drive/root:/{}:/content",
-                self.base_url, item_path
-            )
+            format!("{}/me/drive/root:/{}:/content", self.base_url, item_path)
         };
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(4);
@@ -1139,10 +1130,7 @@ impl WritableFileSystem for OneDriveFileSystem {
             ));
         }
 
-        let content_url = format!(
-            "{}/me/drive/root:/{}:/content",
-            self.base_url, item_path
-        );
+        let content_url = format!("{}/me/drive/root:/{}:/content", self.base_url, item_path);
 
         // 4 MB 以下はシンプル PUT、それ以外（またはサイズ不明）はアップロードセッション
         let use_session = size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
@@ -1300,8 +1288,16 @@ impl WritableFileSystem for OneDriveFileSystem {
                     }
                 }
 
-                self.copy_item_async(src, dest, None, progress_callback, cancellation_token, total, i)
-                    .await?;
+                self.copy_item_async(
+                    src,
+                    dest,
+                    None,
+                    progress_callback,
+                    cancellation_token,
+                    total,
+                    i,
+                )
+                .await?;
             }
             Ok(())
         })
@@ -1434,9 +1430,7 @@ mod tests {
 
     #[test]
     fn test_parse_business_onedrive_root() {
-        let path = PathBuf::from(
-            "https://contoso-my.sharepoint.com/personal/user_contoso_com",
-        );
+        let path = PathBuf::from("https://contoso-my.sharepoint.com/personal/user_contoso_com");
         let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
         assert_eq!(
             prefix,
@@ -1466,10 +1460,8 @@ mod tests {
 
     #[test]
     fn test_build_onedrive_url_with_path() {
-        let url = OneDriveFileSystem::build_onedrive_url(
-            "https://onedrive.live.com",
-            "Documents/folder",
-        );
+        let url =
+            OneDriveFileSystem::build_onedrive_url("https://onedrive.live.com", "Documents/folder");
         assert_eq!(url, "https://onedrive.live.com/Documents/folder");
     }
 

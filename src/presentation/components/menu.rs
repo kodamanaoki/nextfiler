@@ -47,8 +47,14 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
         let mut net_menu = MenuBuilder::new_popup()?;
         net_menu = net_menu
             .add_item(IDM_NET_SP_LOGIN, &crate::fl!("menu-sharepoint-login"))
-            .add_item(IDM_NET_ODB_LOGIN, &crate::fl!("menu-onedrive-business-login"))
-            .add_item(IDM_NET_ODP_LOGIN, &crate::fl!("menu-onedrive-personal-login"));
+            .add_item(
+                IDM_NET_ODB_LOGIN,
+                &crate::fl!("menu-onedrive-business-login"),
+            )
+            .add_item(
+                IDM_NET_ODP_LOGIN,
+                &crate::fl!("menu-onedrive-personal-login"),
+            );
         builder = builder.add_submenu(net_menu, &crate::fl!("menu-network"));
 
         // 4. Edit (編集)

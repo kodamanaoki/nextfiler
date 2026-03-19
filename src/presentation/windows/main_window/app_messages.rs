@@ -119,10 +119,14 @@ pub unsafe fn handle(
             let state = unsafe { &mut *state_ptr };
             let auth_opt = state.services.onedrive_business_auth_service.clone();
             if let Some(auth) = auth_opt {
-                use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
+                use crate::infrastructure::onedrive_filesystem::{
+                    OneDriveFileSystem, OneDriveType,
+                };
                 use std::sync::Arc;
-                state.services.onedrive_business_fs =
-                    Some(Arc::new(OneDriveFileSystem::new(auth.clone(), OneDriveType::Business)));
+                state.services.onedrive_business_fs = Some(Arc::new(OneDriveFileSystem::new(
+                    auth.clone(),
+                    OneDriveType::Business,
+                )));
                 PaneController::update_ui_state(state);
 
                 let interval =
@@ -156,10 +160,14 @@ pub unsafe fn handle(
             let state = unsafe { &mut *state_ptr };
             let auth_opt = state.services.onedrive_personal_auth_service.clone();
             if let Some(auth) = auth_opt {
-                use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
+                use crate::infrastructure::onedrive_filesystem::{
+                    OneDriveFileSystem, OneDriveType,
+                };
                 use std::sync::Arc;
-                state.services.onedrive_personal_fs =
-                    Some(Arc::new(OneDriveFileSystem::new(auth.clone(), OneDriveType::Personal)));
+                state.services.onedrive_personal_fs = Some(Arc::new(OneDriveFileSystem::new(
+                    auth.clone(),
+                    OneDriveType::Personal,
+                )));
                 PaneController::update_ui_state(state);
 
                 let interval =
