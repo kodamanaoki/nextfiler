@@ -81,12 +81,15 @@ impl MainWindowLayout {
         let theme = &state.ui.theme_state.theme;
         let sb_height = theme.scale(layout::STATUS_BAR_HEIGHT);
         if let Some(sb) = &state.ui.ui_components.status_bar {
-            // 右端200pxをSharePoint接続状態表示用に確保 (全体の幅が狭い場合は適宜制限)
-            let mut pt_right = width - 250;
-            if pt_right < 100 {
-                pt_right = 100;
+            // 右端に SharePoint / OneDrive for Business / OneDrive Personal の接続状態表示用領域を確保
+            // 各 250px × 3 = 750px を右側から割り当てる
+            let mut pt0 = width - 750;
+            if pt0 < 100 {
+                pt0 = 100;
             }
-            sb.set_parts(&[pt_right, -1]);
+            let pt1 = pt0 + 250;
+            let pt2 = pt1 + 250;
+            sb.set_parts(&[pt0, pt1, pt2, -1]);
 
             *hdwp = unsafe {
                 DeferWindowPos(

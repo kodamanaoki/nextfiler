@@ -137,3 +137,15 @@ error-serialize-failed = シリアライズに失敗しました。
 error-mutex-poison-history = 履歴の共有データ(Mutex)が破損しています。
 error-mutex-poison-registered = 登録フォルダの共有データ(Mutex)が破損しています。
 error-mutex-poison-nav-history = ナビゲーション履歴の共有データ(Mutex)が破損しています。
+
+# OneDrive login error dialogs
+error-odb-login-title = OneDrive for Business ログインエラー
+error-odb-login-message = OneDrive for Business へのログインに失敗しました。もう一度お試しください。
+error-odp-login-title = OneDrive (個人) ログインエラー
+error-odp-login-message = OneDrive (個人) へのログインに失敗しました。もう一度お試しください。
+
+# OneDrive status bar
+status-odb-connected = OneDrive for Business: {$user}
+status-odb-connected-anonymous = OneDrive for Business: 接続済み
+status-odp-connected = OneDrive (個人): {$user}
+status-odp-connected-anonymous = OneDrive (個人): 接続済み

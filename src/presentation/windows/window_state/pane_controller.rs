@@ -124,6 +124,34 @@ impl PaneController {
                     sb.set_part_text(1, "");
                 }
             }
+
+            // Part 2: OneDrive for Business connection status
+            if let Some(auth) = &state.services.onedrive_business_auth_service {
+                if auth.is_authenticated() {
+                    let msg = if let Some(user_display) = auth.get_user_display() {
+                        crate::fl!("status-odb-connected", user = user_display)
+                    } else {
+                        crate::fl!("status-odb-connected-anonymous")
+                    };
+                    sb.set_part_text(2, &msg);
+                } else {
+                    sb.set_part_text(2, "");
+                }
+            }
+
+            // Part 3: OneDrive Personal connection status
+            if let Some(auth) = &state.services.onedrive_personal_auth_service {
+                if auth.is_authenticated() {
+                    let msg = if let Some(user_display) = auth.get_user_display() {
+                        crate::fl!("status-odp-connected", user = user_display)
+                    } else {
+                        crate::fl!("status-odp-connected-anonymous")
+                    };
+                    sb.set_part_text(3, &msg);
+                } else {
+                    sb.set_part_text(3, "");
+                }
+            }
         }
     }
 

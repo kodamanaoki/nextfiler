@@ -137,3 +137,15 @@ error-serialize-failed = Failed to serialize data.
 error-mutex-poison-history = History shared data (Mutex) is poisoned.
 error-mutex-poison-registered = Registered folder shared data (Mutex) is poisoned.
 error-mutex-poison-nav-history = Navigation history shared data (Mutex) is poisoned.
+
+# OneDrive login error dialogs
+error-odb-login-title = OneDrive for Business Login Error
+error-odb-login-message = Failed to login to OneDrive for Business. Please try again.
+error-odp-login-title = OneDrive Personal Login Error
+error-odp-login-message = Failed to login to OneDrive Personal. Please try again.
+
+# OneDrive status bar
+status-odb-connected = OneDrive for Business: {$user}
+status-odb-connected-anonymous = OneDrive for Business: Connected
+status-odp-connected = OneDrive (Personal): {$user}
+status-odp-connected-anonymous = OneDrive (Personal): Connected

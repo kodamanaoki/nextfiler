@@ -149,8 +149,8 @@ pub unsafe fn handle(
         use crate::presentation::dialogs::dialog_helper::DialogHelper;
         DialogHelper::show_error_message(
             hwnd,
-            "OneDrive for Business Login Error",
-            "Failed to login to OneDrive for Business. Please try again.",
+            &crate::fl!("error-odb-login-title"),
+            &crate::fl!("error-odb-login-message"),
         );
         return Some(LRESULT(0));
     }
@@ -190,8 +190,8 @@ pub unsafe fn handle(
         use crate::presentation::dialogs::dialog_helper::DialogHelper;
         DialogHelper::show_error_message(
             hwnd,
-            "OneDrive Personal Login Error",
-            "Failed to login to OneDrive Personal. Please try again.",
+            &crate::fl!("error-odp-login-title"),
+            &crate::fl!("error-odp-login-message"),
         );
         return Some(LRESULT(0));
     }
