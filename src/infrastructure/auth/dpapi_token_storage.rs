@@ -5,6 +5,8 @@ use std::path::PathBuf;
 pub const STORAGE_KEY_SHAREPOINT: &str = "tokens";
 pub const STORAGE_KEY_ONEDRIVE_BUSINESS: &str = "onedrive_business_token";
 pub const STORAGE_KEY_ONEDRIVE_PERSONAL: &str = "onedrive_personal_token";
+/// SharePoint + OneDrive for Business 統合トークン用キー
+pub const STORAGE_KEY_MICROSOFT_BUSINESS: &str = "microsoft_business_token";
 
 #[derive(Default)]
 pub struct DpapiTokenStorage {

@@ -79,10 +79,8 @@ auth-dialog-title = SharePoint Login
 auth-dialog-message = Please complete the authentication in your browser
 auth-dialog-description = A Microsoft login page will open in your default browser. Please do not close this window until the authentication is complete.
 menu-network = &Network
-menu-sharepoint-login = &SharePoint Login
-menu-sharepoint-logout = SharePoint &Logout
-menu-onedrive-business-login = OneDrive for &Business Login
-menu-onedrive-business-logout = OneDrive for Business &Logout
+menu-microsoft365-login = &Microsoft 365 Login
+menu-microsoft365-logout = Microsoft 365 &Logout
 menu-onedrive-personal-login = OneDrive (&Personal) Login
 menu-onedrive-personal-logout = OneDrive (Personal) Lo&gout
 error-archive-error = Archive error: {$message}
@@ -139,8 +137,6 @@ error-mutex-poison-registered = Registered folder shared data (Mutex) is poisone
 error-mutex-poison-nav-history = Navigation history shared data (Mutex) is poisoned.
 
 # OneDrive login error dialogs
-error-odb-login-title = OneDrive for Business Login Error
-error-odb-login-message = Failed to login to OneDrive for Business. Please try again.
 error-odp-login-title = OneDrive Personal Login Error
 error-odp-login-message = Failed to login to OneDrive Personal. Please try again.
 

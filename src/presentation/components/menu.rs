@@ -15,10 +15,8 @@ pub const IDM_VIEW_TREE: usize = 132;
 pub const IDM_SETTINGS_THEME_SYSTEM: usize = 141;
 pub const IDM_SETTINGS_THEME_LIGHT: usize = 142;
 pub const IDM_SETTINGS_THEME_DARK: usize = 143;
-pub const IDM_NET_SP_LOGIN: usize = 151;
-pub const IDM_NET_SP_LOGOUT: usize = 152;
-pub const IDM_NET_ODB_LOGIN: usize = 153;
-pub const IDM_NET_ODB_LOGOUT: usize = 154;
+pub const IDM_NET_M365_LOGIN: usize = 151;
+pub const IDM_NET_M365_LOGOUT: usize = 152;
 pub const IDM_NET_ODP_LOGIN: usize = 155;
 pub const IDM_NET_ODP_LOGOUT: usize = 156;
 pub const IDM_HELP_ABOUT: usize = 191;
@@ -46,11 +44,7 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
         // 3. Network (ネットワーク)
         let mut net_menu = MenuBuilder::new_popup()?;
         net_menu = net_menu
-            .add_item(IDM_NET_SP_LOGIN, &crate::fl!("menu-sharepoint-login"))
-            .add_item(
-                IDM_NET_ODB_LOGIN,
-                &crate::fl!("menu-onedrive-business-login"),
-            )
+            .add_item(IDM_NET_M365_LOGIN, &crate::fl!("menu-microsoft365-login"))
             .add_item(
                 IDM_NET_ODP_LOGIN,
                 &crate::fl!("menu-onedrive-personal-login"),

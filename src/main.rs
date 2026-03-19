@@ -5,7 +5,7 @@ use nextfiler::domain::config::ConfigStore;
 use nextfiler::infrastructure;
 use nextfiler::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl;
 use nextfiler::infrastructure::auth::dpapi_token_storage::{
-    DpapiTokenStorage, STORAGE_KEY_ONEDRIVE_BUSINESS, STORAGE_KEY_ONEDRIVE_PERSONAL,
+    DpapiTokenStorage, STORAGE_KEY_MICROSOFT_BUSINESS, STORAGE_KEY_ONEDRIVE_PERSONAL,
 };
 use nextfiler::infrastructure::auth::oauth_token_provider::OAuthTokenProvider;
 use nextfiler::infrastructure::config_repository::ConfigRepository;
@@ -37,25 +37,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let config_store = Arc::new(config_repo);
 
-    // Initialize Authentication
-    let auth_config =
-        nextfiler::domain::auth::AuthConfig::from_sharepoint_config(&config.sharepoint);
-    let auth_service = Arc::new(AuthService::new(
+    // Initialize Microsoft Business Authentication (SharePoint + OneDrive for Business 共通)
+    // 両サービスは同一の Azure AD テナントで認証できるため、単一の AuthService を共有する
+    let ms_business_config =
+        nextfiler::domain::auth::AuthConfig::from_microsoft_business_config(&config.sharepoint);
+    let ms_business_auth_service = Arc::new(AuthService::new(
         Arc::new(OAuthTokenProvider::new()),
-        Arc::new(DpapiTokenStorage::new()),
-        auth_config,
+        Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_MICROSOFT_BUSINESS)),
+        ms_business_config,
     ));
 
-    // Initialize OneDrive for Business Authentication
-    let odb_auth_config =
-        nextfiler::domain::auth::AuthConfig::from_onedrive_business_config(&config.onedrive);
-    let odb_auth_service = Arc::new(AuthService::new(
-        Arc::new(OAuthTokenProvider::new()),
-        Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_BUSINESS)),
-        odb_auth_config,
-    ));
-
-    // Initialize OneDrive Personal Authentication
+    // Initialize OneDrive Personal Authentication (MSA は別テナント・別スコープのため独立)
     let odp_auth_config =
         nextfiler::domain::auth::AuthConfig::from_onedrive_personal_config(&config.onedrive);
     let odp_auth_service = Arc::new(AuthService::new(
@@ -65,22 +57,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     // Try to restore sessions
+    // Microsoft Business 認証が復元できた場合は SharePoint と OneDrive Business の両方を有効化
     let mut sharepoint_fs = None;
-    if let Ok(true) = auth_service.try_restore_session() {
-        log::info!("SharePoint authentication session restored");
+    let mut onedrive_business_fs = None;
+    if let Ok(true) = ms_business_auth_service.try_restore_session() {
+        log::info!(
+            "Microsoft Business (SharePoint + OneDrive for Business) authentication session restored"
+        );
         sharepoint_fs = Some(Arc::new(
             nextfiler::infrastructure::sharepoint_filesystem::SharePointFileSystem::new(
-                auth_service.clone(),
+                ms_business_auth_service.clone(),
             ),
         ) as Arc<dyn nextfiler::domain::FileSystem>);
-    }
-
-    let mut onedrive_business_fs = None;
-    if let Ok(true) = odb_auth_service.try_restore_session() {
-        log::info!("OneDrive for Business authentication session restored");
         onedrive_business_fs = Some(Arc::new(
             nextfiler::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
-                odb_auth_service.clone(),
+                ms_business_auth_service.clone(),
                 nextfiler::infrastructure::onedrive_filesystem::OneDriveType::Business,
             ),
         ) as Arc<dyn nextfiler::domain::FileSystem>);
@@ -105,9 +96,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config_store,
         factory,
         providers,
-        auth_service,
+        ms_business_auth_service.clone(),
         sharepoint_fs,
-        odb_auth_service,
+        ms_business_auth_service, // SharePoint と同一インスタンスを共有
         odp_auth_service,
         onedrive_business_fs,
         onedrive_personal_fs,

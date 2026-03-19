@@ -79,10 +79,8 @@ auth-dialog-title = SharePoint ログイン
 auth-dialog-message = ブラウザで認証を完了してください
 auth-dialog-description = お使いのブラウザで Microsoft のログイン画面が開きます。認証が完了するまでこの画面を閉じないでください。
 menu-network = ネットワーク(&N)
-menu-sharepoint-login = SharePoint ログイン(&S)
-menu-sharepoint-logout = SharePoint ログアウト(&L)
-menu-onedrive-business-login = OneDrive for Business ログイン(&B)
-menu-onedrive-business-logout = OneDrive for Business ログアウト(&B)
+menu-microsoft365-login = Microsoft 365 ログイン(&M)
+menu-microsoft365-logout = Microsoft 365 ログアウト(&M)
 menu-onedrive-personal-login = OneDrive (個人) ログイン(&P)
 menu-onedrive-personal-logout = OneDrive (個人) ログアウト(&P)
 error-archive-error = アーカイブエラーが発生しました: {$message}
@@ -139,8 +137,6 @@ error-mutex-poison-registered = 登録フォルダの共有データ(Mutex)が�
 error-mutex-poison-nav-history = ナビゲーション履歴の共有データ(Mutex)が破損しています。
 
 # OneDrive login error dialogs
-error-odb-login-title = OneDrive for Business ログインエラー
-error-odb-login-message = OneDrive for Business へのログインに失敗しました。もう一度お試しください。
 error-odp-login-title = OneDrive (個人) ログインエラー
 error-odp-login-message = OneDrive (個人) へのログインに失敗しました。もう一度お試しください。
 

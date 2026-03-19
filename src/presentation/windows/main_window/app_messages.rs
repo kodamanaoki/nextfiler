@@ -19,7 +19,6 @@ pub unsafe fn handle(
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
     use crate::presentation::constants::msg::{
-        WM_APP_OFFSET_ODB_LOGIN_ERROR, WM_APP_OFFSET_ODB_LOGIN_SUCCESS,
         WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODB_TOKEN_REFRESHED,
         WM_APP_OFFSET_ODP_LOGIN_ERROR, WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
         WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODP_TOKEN_REFRESHED,
@@ -31,8 +30,6 @@ pub unsafe fn handle(
 
     let wm_app_sp_login_success = WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS;
     let wm_app_sp_login_error = WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR;
-    let wm_app_odb_login_success = WM_APP + WM_APP_OFFSET_ODB_LOGIN_SUCCESS;
-    let wm_app_odb_login_error = WM_APP + WM_APP_OFFSET_ODB_LOGIN_ERROR;
     let wm_app_odp_login_success = WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS;
     let wm_app_odp_login_error = WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR;
     let wm_app_token_refreshed = crate::presentation::windows::main_window::WM_APP_KEY_EVENT
@@ -72,8 +69,9 @@ pub unsafe fn handle(
 
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
-            // SharePoint ファイルシステムもクリアしてセッションを完全にリセット
+            // SharePoint と OneDrive for Business は認証を共有するため、両方クリア
             state.services.sharepoint_fs = None;
+            state.services.onedrive_business_fs = None;
             // タイマーも停止（auth_service の current_token はすでに None になっている）
             let _ = unsafe {
                 windows::Win32::UI::WindowsAndMessaging::KillTimer(
@@ -81,10 +79,11 @@ pub unsafe fn handle(
                     crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
                 )
             };
-            // ステータスバーへの「再認証が必要です」表示
+            // ステータスバーへの「再認証が必要です」表示（SP と ODB 両方）
             if let Some(sb) = &state.ui.ui_components.status_bar {
                 let msg = crate::fl!("status-reauth-required");
                 sb.set_part_text(1, &msg);
+                sb.set_part_text(2, &msg);
             }
         }
 
@@ -96,14 +95,21 @@ pub unsafe fn handle(
             let state = unsafe { &mut *state_ptr };
             let auth_opt = state.services.auth_service.clone();
             if let Some(auth) = auth_opt {
+                use crate::infrastructure::onedrive_filesystem::{
+                    OneDriveFileSystem, OneDriveType,
+                };
                 use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
                 use std::sync::Arc;
+                // SharePoint と OneDrive for Business は同一の認証を共有するため、両方を有効化
                 state.services.sharepoint_fs =
                     Some(Arc::new(SharePointFileSystem::new(auth.clone())));
-                // Update UI to reflect the new file system (e.g. drive bar, tree)
+                state.services.onedrive_business_fs = Some(Arc::new(OneDriveFileSystem::new(
+                    auth.clone(),
+                    OneDriveType::Business,
+                )));
                 PaneController::update_ui_state(state);
 
-                // Start background token refresh timer
+                // Start background token refresh timer (共有認証のため SP タイマー1本のみ)
                 let interval =
                     crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
                 let _ = unsafe {
@@ -114,7 +120,9 @@ pub unsafe fn handle(
                         None,
                     )
                 };
-                log::info!("Token refresh timer started after login");
+                log::info!(
+                    "Token refresh timer started after Microsoft Business login (via SharePoint)"
+                );
             }
         }
         return Some(LRESULT(0));
@@ -126,47 +134,6 @@ pub unsafe fn handle(
             hwnd,
             "SharePoint Login Error",
             "Failed to login to SharePoint. Please try again.",
-        );
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_odb_login_success {
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            let auth_opt = state.services.onedrive_business_auth_service.clone();
-            if let Some(auth) = auth_opt {
-                use crate::infrastructure::onedrive_filesystem::{
-                    OneDriveFileSystem, OneDriveType,
-                };
-                use std::sync::Arc;
-                state.services.onedrive_business_fs = Some(Arc::new(OneDriveFileSystem::new(
-                    auth.clone(),
-                    OneDriveType::Business,
-                )));
-                PaneController::update_ui_state(state);
-
-                let interval =
-                    crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::SetTimer(
-                        Some(hwnd),
-                        crate::presentation::constants::timer::ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID,
-                        interval,
-                        None,
-                    )
-                };
-                log::info!("OneDrive for Business token refresh timer started after login");
-            }
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_odb_login_error {
-        use crate::presentation::dialogs::dialog_helper::DialogHelper;
-        DialogHelper::show_error_message(
-            hwnd,
-            &crate::fl!("error-odb-login-title"),
-            &crate::fl!("error-odb-login-message"),
         );
         return Some(LRESULT(0));
     }

@@ -21,8 +21,7 @@ pub unsafe fn handle(
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
     use crate::presentation::components::menu::{
-        IDM_NET_ODB_LOGIN, IDM_NET_ODB_LOGOUT, IDM_NET_ODP_LOGIN, IDM_NET_ODP_LOGOUT,
-        IDM_NET_SP_LOGIN, IDM_NET_SP_LOGOUT,
+        IDM_NET_M365_LOGIN, IDM_NET_M365_LOGOUT, IDM_NET_ODP_LOGIN, IDM_NET_ODP_LOGOUT,
     };
     use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
@@ -46,85 +45,40 @@ pub unsafe fn handle(
             let hmenu = HMENU(wparam.0 as *mut _);
             if !state_ptr.is_null() {
                 let state = unsafe { &*state_ptr };
+                // Microsoft 365 (SharePoint + OneDrive for Business 統合)
                 if let Some(auth) = &state.services.auth_service {
                     let is_auth = auth.is_authenticated();
 
-                    // Check which item exists
                     let login_state =
-                        unsafe { GetMenuState(hmenu, IDM_NET_SP_LOGIN as u32, MF_BYCOMMAND) };
+                        unsafe { GetMenuState(hmenu, IDM_NET_M365_LOGIN as u32, MF_BYCOMMAND) };
                     let logout_state =
-                        unsafe { GetMenuState(hmenu, IDM_NET_SP_LOGOUT as u32, MF_BYCOMMAND) };
+                        unsafe { GetMenuState(hmenu, IDM_NET_M365_LOGOUT as u32, MF_BYCOMMAND) };
 
                     if is_auth {
-                        // Already logged in: we want Logout (152)
-                        // If Login (151) is present, swap it to Logout (152)
                         if login_state != 0xFFFFFFFF {
-                            let text = crate::fl!("menu-sharepoint-logout");
+                            let text = crate::fl!("menu-microsoft365-logout");
                             let wide_text: Vec<u16> =
                                 text.encode_utf16().chain(std::iter::once(0)).collect();
                             unsafe {
                                 let _ = ModifyMenuW(
                                     hmenu,
-                                    IDM_NET_SP_LOGIN as u32,
+                                    IDM_NET_M365_LOGIN as u32,
                                     MF_BYCOMMAND | MF_STRING,
-                                    IDM_NET_SP_LOGOUT,
+                                    IDM_NET_M365_LOGOUT,
                                     windows::core::PCWSTR(wide_text.as_ptr()),
                                 );
                             }
                         }
-                    } else {
-                        // Not logged in: we want Login (151)
-                        // If Logout (152) is present, swap it to Login (151)
-                        if logout_state != 0xFFFFFFFF {
-                            let text = crate::fl!("menu-sharepoint-login");
-                            let wide_text: Vec<u16> =
-                                text.encode_utf16().chain(std::iter::once(0)).collect();
-                            unsafe {
-                                let _ = ModifyMenuW(
-                                    hmenu,
-                                    IDM_NET_SP_LOGOUT as u32,
-                                    MF_BYCOMMAND | MF_STRING,
-                                    IDM_NET_SP_LOGIN,
-                                    windows::core::PCWSTR(wide_text.as_ptr()),
-                                );
-                            }
-                        }
-                    }
-                }
-
-                // OneDrive for Business
-                if let Some(odb_auth) = &state.services.onedrive_business_auth_service {
-                    let is_odb_auth = odb_auth.is_authenticated();
-                    let odb_login_state =
-                        unsafe { GetMenuState(hmenu, IDM_NET_ODB_LOGIN as u32, MF_BYCOMMAND) };
-                    let odb_logout_state =
-                        unsafe { GetMenuState(hmenu, IDM_NET_ODB_LOGOUT as u32, MF_BYCOMMAND) };
-
-                    if is_odb_auth {
-                        if odb_login_state != 0xFFFFFFFF {
-                            let text = crate::fl!("menu-onedrive-business-logout");
-                            let wide_text: Vec<u16> =
-                                text.encode_utf16().chain(std::iter::once(0)).collect();
-                            unsafe {
-                                let _ = ModifyMenuW(
-                                    hmenu,
-                                    IDM_NET_ODB_LOGIN as u32,
-                                    MF_BYCOMMAND | MF_STRING,
-                                    IDM_NET_ODB_LOGOUT,
-                                    windows::core::PCWSTR(wide_text.as_ptr()),
-                                );
-                            }
-                        }
-                    } else if odb_logout_state != 0xFFFFFFFF {
-                        let text = crate::fl!("menu-onedrive-business-login");
+                    } else if logout_state != 0xFFFFFFFF {
+                        let text = crate::fl!("menu-microsoft365-login");
                         let wide_text: Vec<u16> =
                             text.encode_utf16().chain(std::iter::once(0)).collect();
                         unsafe {
                             let _ = ModifyMenuW(
                                 hmenu,
-                                IDM_NET_ODB_LOGOUT as u32,
+                                IDM_NET_M365_LOGOUT as u32,
                                 MF_BYCOMMAND | MF_STRING,
-                                IDM_NET_ODB_LOGIN,
+                                IDM_NET_M365_LOGIN,
                                 windows::core::PCWSTR(wide_text.as_ptr()),
                             );
                         }

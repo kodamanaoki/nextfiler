@@ -22,12 +22,22 @@ pub const ONEDRIVE_BUSINESS_SCOPES: &[&str] = &[
     "offline_access",
 ];
 
+/// Microsoft Business (SharePoint + OneDrive for Business) 統合スコープ
+/// 同一 Azure AD テナントで両サービスを単一ログインで利用するためのスコープ
+pub const MICROSOFT_BUSINESS_SCOPES: &[&str] = &[
+    "Files.ReadWrite",
+    "Files.ReadWrite.All",
+    "Sites.ReadWrite.All",
+    "User.Read",
+    "offline_access",
+];
+
 /// OneDrive Personal (MSA) 用スコープ
 /// MSA は Microsoft Account (Live SDK) スコープを使用する
 pub const ONEDRIVE_PERSONAL_SCOPES: &[&str] = &["wl.basic", "onedrive.readwrite", "offline_access"];
 
 /// 後方互換エイリアス
-pub const DEFAULT_SCOPES: &[&str] = SHAREPOINT_SCOPES;
+pub const DEFAULT_SCOPES: &[&str] = MICROSOFT_BUSINESS_SCOPES;
 
 /// 認証サービスの種別
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -105,6 +115,35 @@ impl AuthConfig {
         }
     }
 
+    /// Microsoft Business (SharePoint + OneDrive for Business) 統合 AuthConfig を生成
+    /// SharePoint の client_id / tenant_id を使用し、両サービスのスコープをまとめてリクエストする
+    pub fn from_microsoft_business_config(sp: &Option<super::config::SharePointConfig>) -> Self {
+        match sp {
+            Some(c) => Self {
+                client_id: c
+                    .client_id
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+                tenant_id: c
+                    .tenant_id
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
+                scopes: MICROSOFT_BUSINESS_SCOPES
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                service_type: ServiceType::SharePoint,
+            },
+            None => Self {
+                scopes: MICROSOFT_BUSINESS_SCOPES
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                ..Self::default()
+            },
+        }
+    }
+
     /// OneDrive Personal (MSA) 用 AuthConfig を生成
     /// MSA は tenant_id に関わらず "consumers" エンドポイントを使用する
     pub fn from_onedrive_personal_config(od: &Option<super::config::OneDriveConfig>) -> Self {
@@ -139,7 +178,10 @@ impl Default for AuthConfig {
         Self {
             client_id: DEFAULT_CLIENT_ID.to_string(),
             tenant_id: DEFAULT_TENANT_ID.to_string(),
-            scopes: SHAREPOINT_SCOPES.iter().map(|s| s.to_string()).collect(),
+            scopes: MICROSOFT_BUSINESS_SCOPES
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             service_type: ServiceType::SharePoint,
         }
     }
@@ -235,8 +277,34 @@ mod tests {
     fn test_auth_config_default_is_sharepoint() {
         let config = AuthConfig::default();
         assert_eq!(config.service_type, ServiceType::SharePoint);
+        // デフォルトは MICROSOFT_BUSINESS_SCOPES（SharePoint + OneDrive Business 統合）
         assert!(config.scopes.iter().any(|s| s == "Sites.ReadWrite.All"));
-        assert!(!config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
+        assert!(config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
+    }
+
+    #[test]
+    fn test_from_microsoft_business_config_none() {
+        let config = AuthConfig::from_microsoft_business_config(&None);
+        assert_eq!(config.service_type, ServiceType::SharePoint);
+        assert_eq!(config.client_id, DEFAULT_CLIENT_ID);
+        // 両サービスのスコープを含む
+        assert!(config.scopes.iter().any(|s| s == "Sites.ReadWrite.All"));
+        assert!(config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
+    }
+
+    #[test]
+    fn test_from_microsoft_business_config_some() {
+        let sp = Some(SharePointConfig {
+            client_id: Some("mb-client".to_string()),
+            tenant_id: Some("mb-tenant".to_string()),
+        });
+        let config = AuthConfig::from_microsoft_business_config(&sp);
+        assert_eq!(config.service_type, ServiceType::SharePoint);
+        assert_eq!(config.client_id, "mb-client");
+        assert_eq!(config.tenant_id, "mb-tenant");
+        assert!(config.scopes.iter().any(|s| s == "Sites.ReadWrite.All"));
+        assert!(config.scopes.iter().any(|s| s == "Files.ReadWrite.All"));
+        assert!(config.scopes.iter().any(|s| s == "offline_access"));
     }
 
     #[test]
