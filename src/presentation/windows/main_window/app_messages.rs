@@ -20,7 +20,9 @@ pub unsafe fn handle(
 ) -> Option<LRESULT> {
     use crate::presentation::constants::msg::{
         WM_APP_OFFSET_ODB_LOGIN_ERROR, WM_APP_OFFSET_ODB_LOGIN_SUCCESS,
+        WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODB_TOKEN_REFRESHED,
         WM_APP_OFFSET_ODP_LOGIN_ERROR, WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
+        WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODP_TOKEN_REFRESHED,
         WM_APP_OFFSET_SP_LOGIN_ERROR, WM_APP_OFFSET_SP_LOGIN_SUCCESS,
         WM_APP_OFFSET_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_TOKEN_REFRESHED,
     };
@@ -39,6 +41,20 @@ pub unsafe fn handle(
     let wm_app_token_refresh_failed = crate::presentation::windows::main_window::WM_APP_KEY_EVENT
         - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
         + WM_APP_OFFSET_TOKEN_REFRESH_FAILED;
+    let wm_app_odb_token_refreshed = crate::presentation::windows::main_window::WM_APP_KEY_EVENT
+        - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
+        + WM_APP_OFFSET_ODB_TOKEN_REFRESHED;
+    let wm_app_odb_token_refresh_failed =
+        crate::presentation::windows::main_window::WM_APP_KEY_EVENT
+            - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
+            + WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED;
+    let wm_app_odp_token_refreshed = crate::presentation::windows::main_window::WM_APP_KEY_EVENT
+        - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
+        + WM_APP_OFFSET_ODP_TOKEN_REFRESHED;
+    let wm_app_odp_token_refresh_failed =
+        crate::presentation::windows::main_window::WM_APP_KEY_EVENT
+            - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
+            + WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED;
 
     if msg == wm_app_token_refreshed {
         log::info!("Token refreshed successfully in background");
@@ -195,6 +211,65 @@ pub unsafe fn handle(
         );
         return Some(LRESULT(0));
     }
+
+    if msg == wm_app_odb_token_refreshed {
+        log::info!("OneDrive for Business token refreshed successfully in background");
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            PaneController::update_status_bar(state);
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_odb_token_refresh_failed {
+        let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
+        log::error!("OneDrive for Business background token refresh failed: {}", *err_box);
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            state.services.onedrive_business_fs = None;
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(hwnd),
+                    crate::presentation::constants::timer::ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID,
+                )
+            };
+            if let Some(sb) = &state.ui.ui_components.status_bar {
+                let msg = crate::fl!("status-reauth-required");
+                sb.set_part_text(2, &msg);
+            }
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_odp_token_refreshed {
+        log::info!("OneDrive Personal token refreshed successfully in background");
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            PaneController::update_status_bar(state);
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_odp_token_refresh_failed {
+        let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
+        log::error!("OneDrive Personal background token refresh failed: {}", *err_box);
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            state.services.onedrive_personal_fs = None;
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(hwnd),
+                    crate::presentation::constants::timer::ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
+                )
+            };
+            if let Some(sb) = &state.ui.ui_components.status_bar {
+                let msg = crate::fl!("status-reauth-required");
+                sb.set_part_text(3, &msg);
+            }
+        }
+        return Some(LRESULT(0));
+    }
+
 
     match msg {
         WM_APP_KEY_EVENT => {

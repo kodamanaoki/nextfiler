@@ -278,7 +278,7 @@ impl NetworkHandler {
             log::info!("OneDrive for Business token refresh timer stopped on logout");
 
             if let Some(sb) = &state.ui.ui_components.status_bar {
-                sb.set_part_text(1, "");
+                sb.set_part_text(2, "");
             }
 
             state.services.onedrive_business_fs = None;
@@ -396,7 +396,7 @@ impl NetworkHandler {
             log::info!("OneDrive Personal token refresh timer stopped on logout");
 
             if let Some(sb) = &state.ui.ui_components.status_bar {
-                sb.set_part_text(1, "");
+                sb.set_part_text(3, "");
             }
 
             state.services.onedrive_personal_fs = None;
