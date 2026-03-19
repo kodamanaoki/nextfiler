@@ -26,8 +26,8 @@ menu-help-about = About(&A)
 status-processing = Processing... ({$count})
 status-preparing = Preparing...
 status-items = {$count} items
-status-sp-connected = SharePoint: {$user}
-status-sp-connected-anonymous = SharePoint: Connected
+status-m365-connected = Microsoft 365: {$user}
+status-m365-connected-anonymous = Microsoft 365: Connected
 status-reauth-required = Re-authentication required
 file-type-dir = File folder
 file-type-file = {$ext} File
@@ -140,8 +140,6 @@ error-mutex-poison-nav-history = Navigation history shared data (Mutex) is poiso
 error-odp-login-title = OneDrive Personal Login Error
 error-odp-login-message = Failed to login to OneDrive Personal. Please try again.
 
-# OneDrive status bar
-status-odb-connected = OneDrive for Business: {$user}
-status-odb-connected-anonymous = OneDrive for Business: Connected
+# OneDrive Personal status bar
 status-odp-connected = OneDrive (Personal): {$user}
 status-odp-connected-anonymous = OneDrive (Personal): Connected

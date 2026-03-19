@@ -111,13 +111,13 @@ impl PaneController {
                 sb.set_text(&text);
             }
 
-            // Part 1: SharePoint connection status
+            // Part 1: Microsoft 365 connection status (SharePoint + OneDrive for Business)
             if let Some(auth) = &state.services.auth_service {
                 if auth.is_authenticated() {
                     let msg = if let Some(user_display) = auth.get_user_display() {
-                        crate::fl!("status-sp-connected", user = user_display)
+                        crate::fl!("status-m365-connected", user = user_display)
                     } else {
-                        crate::fl!("status-sp-connected-anonymous")
+                        crate::fl!("status-m365-connected-anonymous")
                     };
                     sb.set_part_text(1, &msg);
                 } else {
@@ -125,21 +125,7 @@ impl PaneController {
                 }
             }
 
-            // Part 2: OneDrive for Business connection status
-            if let Some(auth) = &state.services.onedrive_business_auth_service {
-                if auth.is_authenticated() {
-                    let msg = if let Some(user_display) = auth.get_user_display() {
-                        crate::fl!("status-odb-connected", user = user_display)
-                    } else {
-                        crate::fl!("status-odb-connected-anonymous")
-                    };
-                    sb.set_part_text(2, &msg);
-                } else {
-                    sb.set_part_text(2, "");
-                }
-            }
-
-            // Part 3: OneDrive Personal connection status
+            // Part 2: OneDrive Personal connection status
             if let Some(auth) = &state.services.onedrive_personal_auth_service {
                 if auth.is_authenticated() {
                     let msg = if let Some(user_display) = auth.get_user_display() {
@@ -147,9 +133,9 @@ impl PaneController {
                     } else {
                         crate::fl!("status-odp-connected-anonymous")
                     };
-                    sb.set_part_text(3, &msg);
+                    sb.set_part_text(2, &msg);
                 } else {
-                    sb.set_part_text(3, "");
+                    sb.set_part_text(2, "");
                 }
             }
         }

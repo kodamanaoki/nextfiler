@@ -79,11 +79,10 @@ pub unsafe fn handle(
                     crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
                 )
             };
-            // ステータスバーへの「再認証が必要です」表示（SP と ODB 両方）
+            // ステータスバーへの「再認証が必要です」表示（Microsoft 365 統合）
             if let Some(sb) = &state.ui.ui_components.status_bar {
                 let msg = crate::fl!("status-reauth-required");
                 sb.set_part_text(1, &msg);
-                sb.set_part_text(2, &msg);
             }
         }
 
@@ -205,7 +204,7 @@ pub unsafe fn handle(
             };
             if let Some(sb) = &state.ui.ui_components.status_bar {
                 let msg = crate::fl!("status-reauth-required");
-                sb.set_part_text(2, &msg);
+                sb.set_part_text(1, &msg);
             }
         }
         return Some(LRESULT(0));
@@ -237,7 +236,7 @@ pub unsafe fn handle(
             };
             if let Some(sb) = &state.ui.ui_components.status_bar {
                 let msg = crate::fl!("status-reauth-required");
-                sb.set_part_text(3, &msg);
+                sb.set_part_text(2, &msg);
             }
         }
         return Some(LRESULT(0));

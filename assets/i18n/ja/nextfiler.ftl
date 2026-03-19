@@ -26,8 +26,8 @@ menu-help-about = バージョン情報(&A)
 status-processing = 処理中... ({$count})
 status-preparing = 準備中...
 status-items = {$count} 項目
-status-sp-connected = SharePoint: {$user}
-status-sp-connected-anonymous = SharePoint: 接続済み
+status-m365-connected = Microsoft 365: {$user}
+status-m365-connected-anonymous = Microsoft 365: 接続済み
 status-reauth-required = 再認証が必要です
 file-type-dir = ファイルフォルダー
 file-type-file = {$ext} ファイル
@@ -140,8 +140,6 @@ error-mutex-poison-nav-history = ナビゲーション履歴の共有データ(M
 error-odp-login-title = OneDrive (個人) ログインエラー
 error-odp-login-message = OneDrive (個人) へのログインに失敗しました。もう一度お試しください。
 
-# OneDrive status bar
-status-odb-connected = OneDrive for Business: {$user}
-status-odb-connected-anonymous = OneDrive for Business: 接続済み
+# OneDrive Personal status bar
 status-odp-connected = OneDrive (個人): {$user}
 status-odp-connected-anonymous = OneDrive (個人): 接続済み
