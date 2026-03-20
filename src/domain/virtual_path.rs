@@ -36,6 +36,14 @@ impl VirtualPath {
             Self::Shell(path_str.to_string())
         } else if Self::is_onedrive_url(path_str) {
             debug!("[VirtualPath::from_string] → OneDrive branch");
+            // 共有リンク（/:f:/g/ 等）は正規化をスキップしてそのまま格納する
+            // normalize_https_url_for_input が `:f:` → `%3Af%3A` に壊し is_sharing_url が検出不能になるのを防ぐ
+            if Self::is_sharepoint_sharing_url(path_str) {
+                debug!("[VirtualPath::from_string] → OneDrive sharing link (skip normalize)");
+                return Self::OneDrive {
+                    url: path_str.to_string(),
+                };
+            }
             // ポータルURLの ?id= クエリパラメータを正規のパスに変換する
             // 例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
             //     → "https://tenant-my.sharepoint.com/personal/user/Documents/Folder1"
@@ -450,6 +458,11 @@ impl VirtualPath {
                 }
             }
             Self::OneDrive { url } => {
+                // 共有リンク（/:f:/g/ 等）は normalize をスキップする
+                // normalize が `:f:` → `%3Af%3A` に壊し、かつ ?e=xxx を消去するのを防ぐ
+                if Self::is_sharepoint_sharing_url(url) {
+                    return self.clone();
+                }
                 if let Ok(parsed) = url::Url::parse(url) {
                     let host = match parsed.host_str() {
                         Some(h) => h.to_string(),

@@ -432,6 +432,8 @@ pub struct OneDriveFileSystem {
     client: reqwest::Client,
     pub drive_type: OneDriveType,
     base_url: String,
+    /// 共有リンク URL → 正規 webUrl のキャッシュ（BackSpace ナビゲーション用）
+    sharing_url_cache: std::sync::RwLock<std::collections::HashMap<String, String>>,
 }
 
 impl OneDriveFileSystem {
@@ -441,6 +443,7 @@ impl OneDriveFileSystem {
             client: reqwest::Client::new(),
             drive_type,
             base_url: "https://graph.microsoft.com/v1.0".to_string(),
+            sharing_url_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
         }
     }
 
@@ -588,13 +591,18 @@ impl OneDriveFileSystem {
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
         // webUrl から url_prefix と item_path を導出してナビゲーション用パスを構築する
-        let (url_prefix, item_path) = if let Some(ref web_url) = shared_item.web_url {
-            let p = PathBuf::from(web_url);
+        let folder_web_url = shared_item.web_url.ok_or_else(|| {
+            AppError::OneDriveError("Shared item has no webUrl".to_string())
+        })?;
+
+        // 共有リンク → 正規 URL のマッピングをキャッシュする（BackSpace ナビゲーション用）
+        if let Ok(mut cache) = self.sharing_url_cache.write() {
+            cache.insert(sharing_url.to_string(), folder_web_url.clone());
+        }
+
+        let (url_prefix, item_path) = {
+            let p = PathBuf::from(&folder_web_url);
             Self::parse_onedrive_path(&p)
-        } else {
-            return Err(AppError::OneDriveError(
-                "Shared item has no webUrl".to_string(),
-            ));
         };
 
         let mut items = Vec::new();
@@ -1258,6 +1266,19 @@ impl FileSystem for OneDriveFileSystem {
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(vec![])
+    }
+
+    /// 共有リンクを正規 URL に解決する。
+    /// `list_sharing_url_async` で取得した webUrl をキャッシュから返す。
+    fn resolve_canonical_path(&self, path: &Path) -> Option<PathBuf> {
+        let url_str = path.to_string_lossy();
+        if !Self::is_sharing_url(url_str.as_ref()) {
+            return None;
+        }
+        self.sharing_url_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(url_str.as_ref()).map(PathBuf::from))
     }
 
     /// #55: アイテムメタデータ取得

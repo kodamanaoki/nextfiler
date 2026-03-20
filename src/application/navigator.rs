@@ -117,6 +117,13 @@ impl Navigator {
         {
             path = VirtualPath::from_string(&resolved.to_string_lossy());
         }
+        // OneDrive sharing URL（/:f:/g/ 等）も同様に正規 URL へ差し替える。
+        if let VirtualPath::OneDrive { url } = &path
+            && VirtualPath::is_sharepoint_sharing_url(url)
+            && let Some(resolved) = self.current_fs.resolve_canonical_path(&PathBuf::from(url))
+        {
+            path = VirtualPath::from_string(&resolved.to_string_lossy());
+        }
 
         if self.history_index < self.history.len() - 1 {
             self.history.truncate(self.history_index + 1);
