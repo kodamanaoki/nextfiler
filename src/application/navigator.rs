@@ -166,9 +166,19 @@ impl Navigator {
             VirtualPath::SharePoint { url } => &PathBuf::from(url.as_str()),
             VirtualPath::OneDrive { url } => &PathBuf::from(url.as_str()),
         };
-        self.current_fs
+        let name = self
+            .current_fs
             .get_display_name(path)
-            .unwrap_or_else(|| self.current_path.to_string_lossy())
+            .unwrap_or_else(|| self.current_path.to_string_lossy());
+        // SharePoint/OneDrive のパス名はパーセントエンコードされているためデコードする
+        match &self.current_path {
+            VirtualPath::SharePoint { .. } | VirtualPath::OneDrive { .. } => {
+                urlencoding::decode(&name)
+                    .map(|s| s.into_owned())
+                    .unwrap_or(name)
+            }
+            _ => name,
+        }
     }
 
     pub fn list_drives(&self) -> Result<Vec<String>, AppError> {
