@@ -289,6 +289,7 @@ impl PaneController {
                     } else if let Some(ui_font) = state.ui.theme_state.ui_font {
                         boxed_tc.apply_theme(&state.ui.theme_state.theme, ui_font);
                     }
+                    boxed_tc.set_dpi(state.ui.theme_state.theme.dpi);
 
                     pane.tab_control = Some(boxed_tc);
                     pane.sync_tabs();
