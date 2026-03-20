@@ -548,19 +548,40 @@ impl VirtualPath {
         format!("https://{}{}{}", host, encoded_path, query)
     }
 
-    /// OneDrive/SharePoint ポータルURLの `?id=` クエリパラメータを解決して正規のURLを返す。
-    /// `id` パラメータにはサーバー相対パスがURLエンコードされて格納されている。
-    /// 例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1&ga=1"
-    ///     → Some("https://tenant-my.sharepoint.com/personal/user/Documents/Folder1")
-    /// `id` パラメータがない場合は None を返す。
+    /// OneDrive/SharePoint ポータルURLの `?id=` / `?viewid=` クエリパラメータを解決して正規のURLを返す。
+    ///
+    /// onedrive.live.com の場合:
+    ///   `viewid` パラメータは Graph API のアイテム ID であるため、
+    ///   `https://onedrive.live.com/items/{viewid}` 形式の URL を返す。
+    ///   `viewid` がない場合は `id` パラメータからパスを構築する（フォールバック）。
+    ///
+    /// その他の OneDrive/SharePoint URL:
+    ///   `id` パラメータのサーバー相対パスからパス形式 URL を構築する。
+    ///   例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
+    ///       → Some("https://tenant-my.sharepoint.com/personal/user/Documents/Folder1")
+    ///
+    /// `id` / `viewid` パラメータがない場合は None を返す。
     fn resolve_onedrive_id_query(url_str: &str) -> Option<String> {
         let parsed = url::Url::parse(url_str).ok()?;
+        let host = parsed.host_str()?;
+
+        // onedrive.live.com: viewid はアイテム ID → items/{id} 形式で格納する
+        if host == "onedrive.live.com" {
+            let viewid = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "viewid")
+                .map(|(_, v)| v.into_owned());
+            if let Some(vid) = viewid.filter(|v| !v.is_empty()) {
+                return Some(format!("https://onedrive.live.com/items/{}", vid));
+            }
+        }
+
+        // それ以外: id パラメータからパスを構築する
         // query_pairs() は自動的にパーセントデコードする
         let id_value = parsed
             .query_pairs()
             .find(|(k, _)| k == "id")
             .map(|(_, v)| v.into_owned())?;
-        let host = parsed.host_str()?;
         // デコードされたパスをセグメント単位で再エンコードして URL を組み立てる。
         // デコードされた値をそのまま URL に埋め込むと、フォルダ名中の `#` や `?`
         // などが URL 構造文字として誤解釈される（例: `#` → フラグメント区切り）。
@@ -586,6 +607,10 @@ impl VirtualPath {
         if s.contains("onedrive.live.com") {
             return true;
         }
+        // 個人用 OneDrive 短縮共有リンク（例: https://1drv.ms/f/c/...）
+        if s.contains("1drv.ms") {
+            return true;
+        }
         // OneDrive for Business: -my.sharepoint.com かつ /sites/ や /teams/ を含まないもの
         // （/personal/ パスも含むが、ルートURLも OneDrive として扱う）
         s.contains("-my.sharepoint.com") && !s.contains("/sites/") && !s.contains("/teams/")
@@ -595,9 +620,13 @@ impl VirtualPath {
         s.starts_with("https://") && s.contains(".sharepoint.com")
     }
 
-    /// SharePoint 共有リンク（/:f:/s/ 等）かどうかを判定する。
-    /// 共有リンクは /:X:/s/ または /:X:/g/ のパスセグメントを含む。
+    /// SharePoint / OneDrive 共有リンクかどうかを判定する。
+    /// - SharePoint: /:X:/s/ または /:X:/g/ のパスセグメントを含む
+    /// - 個人用 OneDrive 短縮リンク: 1drv.ms ドメイン
     pub fn is_sharepoint_sharing_url(s: &str) -> bool {
+        if s.contains("1drv.ms") {
+            return true;
+        }
         s.contains("/:") && (s.contains(":/s/") || s.contains(":/g/"))
     }
 
@@ -1526,6 +1555,31 @@ mod tests {
             "OneDrive for Business URL must resolve to VirtualPath::OneDrive, got: {:?}",
             result
         );
+    }
+
+    #[test]
+    fn test_onedrive_live_browser_url_uses_viewid_as_item_id() {
+        // onedrive.live.com のブラウザ URL は viewid (アイテム ID) で items/{id} 形式に変換される
+        let url = "https://onedrive.live.com/?id=%2Fpersonal%2F351b05e83ae50a44%2FDocuments%2FTemp&viewid=ac138648%2D6f91%2D469f%2D943e%2D65bdee723b46&view=0";
+        let result = VirtualPath::from_string(url);
+        assert!(matches!(result, VirtualPath::OneDrive { .. }));
+        if let VirtualPath::OneDrive { ref url } = result {
+            assert_eq!(url, "https://onedrive.live.com/items/ac138648-6f91-469f-943e-65bdee723b46");
+        }
+    }
+
+    #[test]
+    fn test_onedrive_live_browser_url_fallback_to_id_when_no_viewid() {
+        // viewid がない場合は id パラメータからパス構築（フォールバック）
+        let url = "https://onedrive.live.com/?id=%2Fpersonal%2F351b05e83ae50a44%2FDocuments%2FTemp";
+        let result = VirtualPath::from_string(url);
+        assert!(matches!(result, VirtualPath::OneDrive { .. }));
+        if let VirtualPath::OneDrive { ref url } = result {
+            assert_eq!(
+                url,
+                "https://onedrive.live.com/personal/351b05e83ae50a44/Documents/Temp"
+            );
+        }
     }
 
     #[test]

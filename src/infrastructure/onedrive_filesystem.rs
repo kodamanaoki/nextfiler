@@ -510,7 +510,16 @@ impl OneDriveFileSystem {
                 };
                 (format!("https://{}", host), item_path)
             } else {
-                let item_path = segments.join("/");
+                // Consumer OneDrive (onedrive.live.com)
+                // ブラウザの ?id= から展開されたパスは /personal/{user_id}/{items...} の形式になる。
+                // personal/{user_id} はドライブコンテナを表すため item_path から除外する。
+                let item_path = if segments.first().map(|s| s.as_str()) == Some("personal")
+                    && segments.len() >= 2
+                {
+                    segments[2..].join("/")
+                } else {
+                    segments.join("/")
+                };
                 (format!("https://{}", host), item_path)
             }
         } else {
@@ -544,9 +553,13 @@ impl OneDriveFileSystem {
             .join("/")
     }
 
-    /// SharePoint 共有リンク（/:f:/g/ 等）かどうかを判定する。
+    /// 共有リンクかどうかを判定する。
     fn is_sharing_url(url_str: &str) -> bool {
-        // 共有リンクはパスに /:X:/g/ のセグメントを含む (例: /:f:/g/, /:fl:/g/)
+        // 個人用 OneDrive 短縮共有リンク（例: https://1drv.ms/f/c/...）
+        if url_str.contains("1drv.ms") {
+            return true;
+        }
+        // OneDrive for Business 共有リンク: /:X:/g/ のセグメントを含む (例: /:f:/g/, /:fl:/g/)
         url_str.contains("/:") && url_str.contains(":/g/")
     }
 
@@ -590,18 +603,55 @@ impl OneDriveFileSystem {
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
+        let item_id = shared_item.id.clone();
+
         // webUrl から url_prefix と item_path を導出してナビゲーション用パスを構築する
         let folder_web_url = shared_item.web_url.ok_or_else(|| {
             AppError::OneDriveError("Shared item has no webUrl".to_string())
         })?;
 
+        // 個人用 OneDrive (1drv.ms) の場合:
+        // webUrl は様々な形式（?id={resid} 等）になりうるため、アイテム ID から正規パスを解決する。
+        // /shares/{id}/driveItem/children は consumer OneDrive では空リストを返す場合があるため、
+        // /me/drive/items/{id}/children を使用する。
+        let (canonical_url, children_url) = if sharing_url.contains("1drv.ms") {
+            let canonical = match self.resolve_item_id_to_canonical_path(&item_id).await {
+                Ok(path) => {
+                    // path = "Documents/SomeFolder" (ドライブルート相対)
+                    if path.is_empty() {
+                        "https://onedrive.live.com".to_string()
+                    } else {
+                        let encoded = path
+                            .split('/')
+                            .map(|s| urlencoding::encode(s).into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        format!("https://onedrive.live.com/{}", encoded)
+                    }
+                }
+                Err(_) => {
+                    // フォールバック: items/{id} 形式（BackSpace は機能しないが一覧は表示される）
+                    format!("https://onedrive.live.com/items/{}", item_id)
+                }
+            };
+            let children =
+                format!("{}/me/drive/items/{}/children", self.base_url, item_id);
+            (canonical, children)
+        } else {
+            let children = format!(
+                "{}/shares/{}/driveItem/children",
+                self.base_url, share_id
+            );
+            (folder_web_url.clone(), children)
+        };
+
         // 共有リンク → 正規 URL のマッピングをキャッシュする（BackSpace ナビゲーション用）
         if let Ok(mut cache) = self.sharing_url_cache.write() {
-            cache.insert(sharing_url.to_string(), folder_web_url.clone());
+            cache.insert(sharing_url.to_string(), canonical_url.clone());
         }
 
         let (url_prefix, item_path) = {
-            let p = PathBuf::from(&folder_web_url);
+            let p = PathBuf::from(&canonical_url);
             Self::parse_onedrive_path(&p)
         };
 
@@ -623,10 +673,7 @@ impl OneDriveFileSystem {
         ));
 
         // 子アイテムを取得する
-        let mut next_url: Option<String> = Some(format!(
-            "{}/shares/{}/driveItem/children",
-            self.base_url, share_id
-        ));
+        let mut next_url: Option<String> = Some(children_url);
         while let Some(url) = next_url.take() {
             let response = self
                 .client
@@ -684,6 +731,72 @@ impl OneDriveFileSystem {
         Ok(items)
     }
 
+    /// Graph API アイテム ID から OneDrive の正規 item_path (デコード済み) を解決する。
+    ///
+    /// `parentReference.path` の形式: "/drive/root:/Documents/Temp" または "/drive/root:" (ルート直下)
+    /// → "Documents/Temp" または "FolderName" を返す。
+    async fn resolve_item_id_to_canonical_path(&self, item_id: &str) -> Result<String, AppError> {
+        #[derive(serde::Deserialize)]
+        struct ItemMeta {
+            name: String,
+            #[serde(rename = "parentReference")]
+            parent_reference: Option<ParentRef>,
+        }
+        #[derive(serde::Deserialize)]
+        struct ParentRef {
+            path: Option<String>,
+        }
+
+        let token = self.get_token()?;
+        let url = format!("{}/me/drive/items/{}", self.base_url, item_id);
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            let err_body = response.text().await.unwrap_or_default();
+            return Err(AppError::OneDriveError(format!(
+                "Graph API error: {}",
+                err_body
+            )));
+        }
+
+        let meta: ItemMeta = response
+            .json()
+            .await
+            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+
+        // "/drive/root:/Documents/Temp" → "Documents/Temp"
+        // "/drive/root:" → "" (ルート直下)
+        let parent_path = meta
+            .parent_reference
+            .and_then(|r| r.path)
+            .unwrap_or_default();
+        let relative_parent = parent_path
+            .strip_prefix("/drive/root:")
+            .unwrap_or("")
+            .trim_start_matches('/')
+            .to_string();
+
+        // パーセントデコードしてデコード済み item_path を返す
+        let decoded_parent = urlencoding::decode(&relative_parent)
+            .map(|s| s.into_owned())
+            .unwrap_or(relative_parent);
+        let decoded_name = urlencoding::decode(&meta.name)
+            .map(|s| s.into_owned())
+            .unwrap_or(meta.name);
+
+        if decoded_parent.is_empty() {
+            Ok(decoded_name)
+        } else {
+            Ok(format!("{}/{}", decoded_parent, decoded_name))
+        }
+    }
+
     // ─── #54: list_directory ──────────────────────────────────────────────
 
     async fn list_directory_async(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
@@ -694,6 +807,15 @@ impl OneDriveFileSystem {
 
         let (url_prefix, item_path) = Self::parse_onedrive_path(path);
         let token = self.get_token()?;
+
+        // items/{id} 形式: viewid ベースのアクセス
+        // アイテム ID から正規パスを解決し、通常のパスベース処理に移行する
+        let (url_prefix, item_path) = if let Some(item_id) = item_path.strip_prefix("items/") {
+            let canonical = self.resolve_item_id_to_canonical_path(item_id).await?;
+            ("https://onedrive.live.com".to_string(), canonical)
+        } else {
+            (url_prefix, item_path)
+        };
 
         let initial_url = if item_path.is_empty() {
             format!("{}/me/drive/root/children", self.base_url)
@@ -1695,6 +1817,28 @@ mod tests {
         let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
         assert_eq!(prefix, "https://onedrive.live.com");
         assert_eq!(item_path, "Documents/folder");
+    }
+
+    #[test]
+    fn test_parse_consumer_onedrive_with_personal_user_id() {
+        // ブラウザの ?id= から展開された personal/{user_id}/{path} 形式
+        let path = PathBuf::from(
+            "https://onedrive.live.com/personal/351b05e83ae50a44/Documents/Temp",
+        );
+        let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
+        assert_eq!(prefix, "https://onedrive.live.com");
+        // personal/{user_id} はドライブコンテナのため除外し、Documents/Temp のみが item_path になる
+        assert_eq!(item_path, "Documents/Temp");
+    }
+
+    #[test]
+    fn test_parse_consumer_onedrive_personal_root() {
+        // personal/{user_id} のみ（アイテムなし）→ ドライブルート
+        let path =
+            PathBuf::from("https://onedrive.live.com/personal/351b05e83ae50a44");
+        let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
+        assert_eq!(prefix, "https://onedrive.live.com");
+        assert_eq!(item_path, "");
     }
 
     #[test]

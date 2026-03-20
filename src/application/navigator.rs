@@ -285,9 +285,10 @@ impl Navigator {
             }
             VirtualPath::OneDrive { url } => {
                 // URL でビジネス / 個人を判別する
-                // 個人: onedrive.live.com
+                // 個人: onedrive.live.com, 1drv.ms（個人用短縮共有リンク）
                 // ビジネス: {tenant}-my.sharepoint.com
-                let is_personal = url.contains("onedrive.live.com");
+                let is_personal =
+                    url.contains("onedrive.live.com") || url.contains("1drv.ms");
 
                 if is_personal {
                     #[allow(clippy::collapsible_if)]
@@ -1027,6 +1028,30 @@ mod tests {
         assert!(
             matches!(nav.get_current_path(), VirtualPath::OneDrive { .. }),
             "current_path が OneDrive であるべき"
+        );
+    }
+
+    #[test]
+    fn test_resolve_fs_onedrive_personal_1drv_ms() {
+        // 1drv.ms 短縮共有リンク → personal FS が解決される（business FS ではない）
+        let personal_fs = Arc::new(MockFileSystem::new(vec![]));
+        let sharing_url =
+            "https://1drv.ms/f/c/351b05e83ae50a44/IgBECuU66AUbIIA1mgAAAAAAAe9dUUUP2AT_UFnPFiUliZY?e=kOJj2V";
+
+        personal_fs.set_directory_listing(PathBuf::from(sharing_url), vec![]);
+
+        let mut nav = make_onedrive_nav();
+        nav.inject_onedrive_personal_fs(personal_fs.clone());
+
+        let path = VirtualPath::from_string(sharing_url);
+        assert!(matches!(path, VirtualPath::OneDrive { .. }));
+
+        // business FS は注入しない → personal FS へルーティングされれば Ok
+        let result = nav.set_path(path);
+        assert!(
+            result.is_ok(),
+            "1drv.ms 共有リンクは personal FS へルーティングされるべき: {:?}",
+            result
         );
     }
 
