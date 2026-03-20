@@ -17,7 +17,7 @@ cargo test <test_name>     # Run a specific test
 After making changes, run the following in CI order before committing:
 
 ```bash
-cargo fmt --check
+cargo fmt
 cargo check
 cargo clippy -- -D warnings
 cargo test
