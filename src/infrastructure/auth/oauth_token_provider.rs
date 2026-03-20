@@ -472,7 +472,6 @@ mod tests {
         );
     }
 
-
     #[test]
     fn test_auth_endpoint_url_onedrive_personal_uses_consumers() {
         use crate::domain::auth::ServiceType;

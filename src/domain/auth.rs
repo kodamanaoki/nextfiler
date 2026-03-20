@@ -34,8 +34,7 @@ pub const MICROSOFT_BUSINESS_SCOPES: &[&str] = &[
 
 /// OneDrive Personal (MSA) 用スコープ
 /// consumers エンドポイント経由で Graph API を使用するため Microsoft Graph スコープを指定する
-pub const ONEDRIVE_PERSONAL_SCOPES: &[&str] =
-    &["Files.ReadWrite", "User.Read", "offline_access"];
+pub const ONEDRIVE_PERSONAL_SCOPES: &[&str] = &["Files.ReadWrite", "User.Read", "offline_access"];
 
 /// 後方互換エイリアス
 pub const DEFAULT_SCOPES: &[&str] = MICROSOFT_BUSINESS_SCOPES;

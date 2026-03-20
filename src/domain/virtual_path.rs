@@ -1564,7 +1564,10 @@ mod tests {
         let result = VirtualPath::from_string(url);
         assert!(matches!(result, VirtualPath::OneDrive { .. }));
         if let VirtualPath::OneDrive { ref url } = result {
-            assert_eq!(url, "https://onedrive.live.com/items/ac138648-6f91-469f-943e-65bdee723b46");
+            assert_eq!(
+                url,
+                "https://onedrive.live.com/items/ac138648-6f91-469f-943e-65bdee723b46"
+            );
         }
     }
 

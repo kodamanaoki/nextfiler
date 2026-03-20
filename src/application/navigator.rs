@@ -287,8 +287,7 @@ impl Navigator {
                 // URL でビジネス / 個人を判別する
                 // 個人: onedrive.live.com, 1drv.ms（個人用短縮共有リンク）
                 // ビジネス: {tenant}-my.sharepoint.com
-                let is_personal =
-                    url.contains("onedrive.live.com") || url.contains("1drv.ms");
+                let is_personal = url.contains("onedrive.live.com") || url.contains("1drv.ms");
 
                 if is_personal {
                     #[allow(clippy::collapsible_if)]
@@ -307,7 +306,7 @@ impl Navigator {
                         }
                     }
                     let odp_fs = self.onedrive_personal_fs.as_ref().ok_or_else(|| {
-                        AppError::SharePointError(
+                        AppError::OneDriveError(
                             "OneDrive Personal is not configured or not logged in".to_string(),
                         )
                     })?;
@@ -329,7 +328,7 @@ impl Navigator {
                         }
                     }
                     let odb_fs = self.onedrive_business_fs.as_ref().ok_or_else(|| {
-                        AppError::SharePointError(
+                        AppError::OneDriveError(
                             "OneDrive for Business is not configured or not logged in".to_string(),
                         )
                     })?;
@@ -1035,8 +1034,7 @@ mod tests {
     fn test_resolve_fs_onedrive_personal_1drv_ms() {
         // 1drv.ms 短縮共有リンク → personal FS が解決される（business FS ではない）
         let personal_fs = Arc::new(MockFileSystem::new(vec![]));
-        let sharing_url =
-            "https://1drv.ms/f/c/351b05e83ae50a44/IgBECuU66AUbIIA1mgAAAAAAAe9dUUUP2AT_UFnPFiUliZY?e=kOJj2V";
+        let sharing_url = "https://1drv.ms/f/c/351b05e83ae50a44/IgBECuU66AUbIIA1mgAAAAAAAe9dUUUP2AT_UFnPFiUliZY?e=kOJj2V";
 
         personal_fs.set_directory_listing(PathBuf::from(sharing_url), vec![]);
 
@@ -1168,13 +1166,13 @@ mod tests {
 
     #[test]
     fn test_onedrive_not_authenticated() {
-        // OneDrive FS も auth_service も None → AppError::SharePointError が返る
+        // OneDrive FS も auth_service も None → AppError::OneDriveError が返る
         let mut nav = make_onedrive_nav();
 
         let result = nav.set_path(VirtualPath::OneDrive {
             url: "https://onedrive.live.com/root".to_string(),
         });
         assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), AppError::SharePointError(_)));
+        assert!(matches!(result.unwrap_err(), AppError::OneDriveError(_)));
     }
 }

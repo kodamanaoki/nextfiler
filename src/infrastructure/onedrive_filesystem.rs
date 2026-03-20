@@ -606,9 +606,9 @@ impl OneDriveFileSystem {
         let item_id = shared_item.id.clone();
 
         // webUrl から url_prefix と item_path を導出してナビゲーション用パスを構築する
-        let folder_web_url = shared_item.web_url.ok_or_else(|| {
-            AppError::OneDriveError("Shared item has no webUrl".to_string())
-        })?;
+        let folder_web_url = shared_item
+            .web_url
+            .ok_or_else(|| AppError::OneDriveError("Shared item has no webUrl".to_string()))?;
 
         // 個人用 OneDrive (1drv.ms) の場合:
         // webUrl は様々な形式（?id={resid} 等）になりうるため、アイテム ID から正規パスを解決する。
@@ -634,14 +634,10 @@ impl OneDriveFileSystem {
                     format!("https://onedrive.live.com/items/{}", item_id)
                 }
             };
-            let children =
-                format!("{}/me/drive/items/{}/children", self.base_url, item_id);
+            let children = format!("{}/me/drive/items/{}/children", self.base_url, item_id);
             (canonical, children)
         } else {
-            let children = format!(
-                "{}/shares/{}/driveItem/children",
-                self.base_url, share_id
-            );
+            let children = format!("{}/shares/{}/driveItem/children", self.base_url, share_id);
             (folder_web_url.clone(), children)
         };
 
@@ -1822,9 +1818,8 @@ mod tests {
     #[test]
     fn test_parse_consumer_onedrive_with_personal_user_id() {
         // ブラウザの ?id= から展開された personal/{user_id}/{path} 形式
-        let path = PathBuf::from(
-            "https://onedrive.live.com/personal/351b05e83ae50a44/Documents/Temp",
-        );
+        let path =
+            PathBuf::from("https://onedrive.live.com/personal/351b05e83ae50a44/Documents/Temp");
         let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
         assert_eq!(prefix, "https://onedrive.live.com");
         // personal/{user_id} はドライブコンテナのため除外し、Documents/Temp のみが item_path になる
@@ -1834,8 +1829,7 @@ mod tests {
     #[test]
     fn test_parse_consumer_onedrive_personal_root() {
         // personal/{user_id} のみ（アイテムなし）→ ドライブルート
-        let path =
-            PathBuf::from("https://onedrive.live.com/personal/351b05e83ae50a44");
+        let path = PathBuf::from("https://onedrive.live.com/personal/351b05e83ae50a44");
         let (prefix, item_path) = OneDriveFileSystem::parse_onedrive_path(&path);
         assert_eq!(prefix, "https://onedrive.live.com");
         assert_eq!(item_path, "");
