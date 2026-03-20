@@ -29,7 +29,7 @@ impl ControlEventHandler {
                         .active_tab()
                         .navigator
                         .get_current_path()
-                        .display_path();
+                        .address_bar_path();
 
                     state
                         .services

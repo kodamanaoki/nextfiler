@@ -27,6 +27,7 @@ pub enum VirtualPath {
 
 impl VirtualPath {
     /// 文字列から生成（ShellのParsing nameか判断する）
+    /// ユーザー入力のエンコード済み・未エンコードのどちらの https:// URL も受け入れる。
     pub fn from_string(path_str: &str) -> Self {
         if path_str.starts_with("::{") || path_str.starts_with("shell:") {
             Self::Shell(path_str.to_string())
@@ -34,11 +35,13 @@ impl VirtualPath {
             // ポータルURLの ?id= クエリパラメータを正規のパスに変換する
             // 例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
             //     → "https://tenant-my.sharepoint.com/personal/user/Documents/Folder1"
-            let url =
-                Self::resolve_onedrive_id_query(path_str).unwrap_or_else(|| path_str.to_string());
+            // まずパスセグメントを正規化（decode→encode の冪等変換）してからクエリを解決する
+            let normalized = Self::normalize_https_url_for_input(path_str);
+            let url = Self::resolve_onedrive_id_query(&normalized).unwrap_or(normalized);
             Self::OneDrive { url }
         } else if Self::is_sharepoint_url(path_str) {
-            Self::parse_sharepoint_from_https(path_str)
+            let normalized = Self::normalize_https_url_for_input(path_str);
+            Self::parse_sharepoint_from_https(&normalized)
         } else {
             Self::Physical(PathBuf::from(path_str))
         }
@@ -62,8 +65,9 @@ impl VirtualPath {
         Self::Shell(parsing_name)
     }
 
-    /// 文字列化されたパスを取得（表示用）
+    /// 文字列化されたパスを取得（内部表示用）
     /// 圧縮ファイル内のパスは "path/to/archive.zip/internal/path" のように連結される
+    /// SharePoint / OneDrive の URL はパーセントエンコード済み形式で返す
     pub fn display_path(&self) -> String {
         match self {
             Self::Physical(p) => p.to_string_lossy().to_string(),
@@ -83,6 +87,44 @@ impl VirtualPath {
             Self::Shell(s) => s.clone(),
             Self::SharePoint { url } => url.clone(),
             Self::OneDrive { url } => url.clone(),
+        }
+    }
+
+    /// アドレスバー表示用のパス文字列を返す。
+    /// SharePoint / OneDrive URL のパスセグメントをデコードして人が読みやすい形式にする。
+    /// 例: "https://tenant.sharepoint.com/sites/Team/Shared%20Documents"
+    ///    → "https://tenant.sharepoint.com/sites/Team/Shared Documents"
+    pub fn address_bar_path(&self) -> String {
+        match self {
+            Self::SharePoint { url } | Self::OneDrive { url } => {
+                if let Ok(parsed) = url::Url::parse(url) {
+                    let host = match parsed.host_str() {
+                        Some(h) => h.to_string(),
+                        None => return url.clone(),
+                    };
+                    let decoded_path = parsed
+                        .path_segments()
+                        .map(|segs| {
+                            segs.map(|s| {
+                                urlencoding::decode(s)
+                                    .map(|c| c.into_owned())
+                                    .unwrap_or_else(|_| s.to_string())
+                            })
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                        })
+                        .unwrap_or_default();
+                    if decoded_path.is_empty() {
+                        format!("https://{}", host)
+                    } else {
+                        format!("https://{}/{}", host, decoded_path)
+                    }
+                } else {
+                    url.clone()
+                }
+            }
+            _ => self.display_path(),
         }
     }
 
@@ -418,6 +460,47 @@ impl VirtualPath {
                 }
             }
         }
+    }
+
+    /// ユーザー入力の https:// URL を正規化する。
+    /// エンコード済み・未エンコードのどちらの入力も受け入れ、
+    /// 各パスセグメントをデコードしてから再エンコードする（冪等性を保つ）。
+    /// クエリ文字列 (? 以降) はそのまま保持する。
+    /// `#` はパス内のフォルダ名の一部として扱い、`%23` にエンコードする。
+    fn normalize_https_url_for_input(url_str: &str) -> String {
+        let rest = match url_str.strip_prefix("https://") {
+            Some(r) => r,
+            None => return url_str.to_string(),
+        };
+        // host と path_and_rest を分離（最初の '/' で区切る）
+        let (host, path_and_rest) = if let Some(pos) = rest.find('/') {
+            (&rest[..pos], &rest[pos..])
+        } else {
+            // パスなし（ホストのみ）
+            return url_str.to_string();
+        };
+        // path と query を分離（`#` はパスの一部として扱い分割しない）
+        let (path_str, query) = if let Some(pos) = path_and_rest.find('?') {
+            (&path_and_rest[..pos], &path_and_rest[pos..])
+        } else {
+            (path_and_rest, "")
+        };
+        // パスセグメントをデコードして再エンコード（decode→encode で冪等になる）
+        let encoded_path = path_str
+            .split('/')
+            .map(|seg| {
+                if seg.is_empty() {
+                    String::new()
+                } else {
+                    let decoded = urlencoding::decode(seg)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| seg.to_string());
+                    urlencoding::encode(&decoded).into_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("https://{}{}{}", host, encoded_path, query)
     }
 
     /// OneDrive/SharePoint ポータルURLの `?id=` クエリパラメータを解決して正規のURLを返す。
@@ -1008,6 +1091,105 @@ mod tests {
         assert_eq!(
             sp_root.display_path(),
             "https://contoso.sharepoint.com/sites/team/Shared%20Documents"
+        );
+    }
+
+    #[test]
+    fn test_address_bar_path_decodes_url() {
+        // SharePoint: パーセントエンコードされたセグメントがデコードされる
+        let sp = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents/folder%23name"
+                .to_string(),
+        };
+        assert_eq!(
+            sp.address_bar_path(),
+            "https://contoso.sharepoint.com/sites/team/Shared Documents/folder#name"
+        );
+
+        // OneDrive: 同様にデコードされる
+        let od = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user/Documents/My%20Folder"
+                .to_string(),
+        };
+        assert_eq!(
+            od.address_bar_path(),
+            "https://contoso-my.sharepoint.com/personal/user/Documents/My Folder"
+        );
+
+        // 物理パスはそのまま
+        let phys = VirtualPath::Physical(PathBuf::from("C:\\foo\\bar"));
+        assert_eq!(phys.address_bar_path(), "C:\\foo\\bar");
+
+        // エンコードなしのURLはそのまま返る（冪等）
+        let sp_plain = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/team/Library".to_string(),
+        };
+        assert_eq!(
+            sp_plain.address_bar_path(),
+            "https://contoso.sharepoint.com/sites/team/Library"
+        );
+    }
+
+    #[test]
+    fn test_normalize_https_url_for_input() {
+        // 未エンコードのスペースをエンコードする
+        let result = VirtualPath::normalize_https_url_for_input(
+            "https://contoso.sharepoint.com/sites/Team/Shared Documents",
+        );
+        assert_eq!(
+            result,
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents"
+        );
+
+        // エンコード済みはそのまま（冪等）
+        let result2 = VirtualPath::normalize_https_url_for_input(
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
+        );
+        assert_eq!(
+            result2,
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents"
+        );
+
+        // # をパス内のフォルダ名として扱い %23 にエンコード
+        let result3 = VirtualPath::normalize_https_url_for_input(
+            "https://contoso.sharepoint.com/sites/Team/Docs/Q#A",
+        );
+        assert_eq!(
+            result3,
+            "https://contoso.sharepoint.com/sites/Team/Docs/Q%23A"
+        );
+
+        // クエリ文字列は保持される（OneDrive ポータル URL 用）
+        let result4 = VirtualPath::normalize_https_url_for_input(
+            "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments",
+        );
+        assert_eq!(
+            result4,
+            "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments"
+        );
+    }
+
+    #[test]
+    fn test_from_string_decoded_url() {
+        // 未エンコード入力 → 内部はエンコード済み形式
+        let sp = VirtualPath::from_string(
+            "https://contoso.sharepoint.com/sites/Team/Shared Documents/My Folder",
+        );
+        assert_eq!(
+            sp,
+            VirtualPath::SharePoint {
+                url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/My%20Folder"
+                    .to_string(),
+            }
+        );
+
+        // # を含む入力 → %23 にエンコード
+        let sp2 = VirtualPath::from_string("https://contoso.sharepoint.com/sites/Team/Docs/Q#A");
+        assert_eq!(
+            sp2,
+            VirtualPath::SharePoint {
+                url: "https://contoso.sharepoint.com/sites/Team/Docs/Q%23A".to_string(),
+            }
         );
     }
 

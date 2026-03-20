@@ -60,7 +60,7 @@ impl KeyboardHandler {
                         .active_tab()
                         .navigator
                         .get_current_path()
-                        .display_path();
+                        .address_bar_path();
 
                     if let Some(ab) = &state.ui.ui_components.address_bar {
                         ab.add_history(&normalized_path);
@@ -197,7 +197,7 @@ impl KeyboardHandler {
                         .active_tab()
                         .navigator
                         .get_current_path()
-                        .display_path();
+                        .address_bar_path();
 
                     state
                         .services

@@ -75,7 +75,7 @@ impl PaneController {
                         .get_display_name(&std::path::PathBuf::from(s))
                         .unwrap_or_else(|| path.to_string_lossy())
                 } else {
-                    path.to_string_lossy()
+                    path.address_bar_path()
                 };
 
                 ab.set_path(&display_name);
