@@ -127,7 +127,7 @@ pub unsafe fn handle(
                 pane.active_tab_index = (pane.active_tab_index + 1) % tab_count;
             }
 
-            if let Some(tc) = &pane.tab_control {
+            if let Some(tc) = pane.tab_control.as_mut() {
                 tc.set_current_sel(pane.active_tab_index);
             }
 

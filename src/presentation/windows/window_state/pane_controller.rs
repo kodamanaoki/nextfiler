@@ -319,21 +319,7 @@ impl PaneController {
         tab_identifier: LPARAM,
     ) {
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
-            let tab_index = if tab_identifier.0 > 1000 {
-                // LPARAM is likely an HWND relative pointer
-                let button_hwnd = HWND(tab_identifier.0 as *mut _);
-                if let Some(tc) = &pane.tab_control {
-                    tc.get_tab_index_from_close_button(button_hwnd)
-                } else {
-                    None
-                }
-            } else {
-                Some(tab_identifier.0 as usize)
-            };
-
-            let Some(tab_idx) = tab_index else {
-                return;
-            };
+            let tab_idx = tab_identifier.0 as usize;
 
             if pane.tabs.len() > 1 {
                 // RAIIによりTabがドロップされる際にListViewも自動破棄される

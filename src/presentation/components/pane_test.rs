@@ -33,7 +33,6 @@ mod tests {
         let calls = calls.lock().unwrap();
         // Initial tab is created in Pane::new
         assert!(calls.iter().any(|c| c.starts_with("insert_tab(0")));
-        assert!(calls.iter().any(|c| c.contains("add_close_button(0)")));
         assert!(calls.iter().any(|c| c.contains("set_current_sel(0)")));
     }
 
@@ -49,7 +48,6 @@ mod tests {
         let calls = calls.lock().unwrap();
         // Index 1 (second tab)
         assert!(calls.iter().any(|c| c.starts_with("insert_tab(1")));
-        assert!(calls.iter().any(|c| c.contains("add_close_button(1)")));
     }
 
     #[test]
@@ -71,7 +69,6 @@ mod tests {
 
         let calls = calls.lock().unwrap();
         assert!(calls.iter().any(|c| c.contains("delete_tab(0)")));
-        assert!(calls.iter().any(|c| c.contains("remove_close_button(0)")));
         // Should update selection
         assert!(calls.iter().any(|c| c.contains("set_current_sel")));
     }
@@ -88,11 +85,6 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert!(calls.iter().any(|c| c.starts_with("set_item_text(0")));
         assert!(calls.iter().any(|c| c.contains("set_current_sel(0)")));
-        assert!(
-            calls
-                .iter()
-                .any(|c| c.contains("update_close_button_positions"))
-        );
     }
 
     #[test]

@@ -43,23 +43,18 @@ pub trait TabControlOperation {
     fn set_focus(&self);
     fn invalidate(&self);
     fn resize(&self, x: i32, y: i32, width: i32, height: i32);
-    /// タブを挿入する。`icon` が `Some` の場合はイメージリストに追加してアイコンを表示する。
+    /// タブを挿入する。`icon` が `Some` の場合はアイコンを表示する。
     /// `icon` の所有権はこのメソッドに移り、内部で `DestroyIcon` が呼ばれる。
-    fn insert_tab(&self, index: usize, text: &str, icon: Option<HICON>);
-    fn delete_tab(&self, index: usize);
-    fn set_item_text(&self, index: usize, text: &str);
+    fn insert_tab(&mut self, index: usize, text: &str, icon: Option<HICON>);
+    fn delete_tab(&mut self, index: usize);
+    fn set_item_text(&mut self, index: usize, text: &str);
     /// タブのアイコンを更新する。将来のフォルダ固有アイコン表示向け拡張ポイント。
     /// `icon` の所有権はこのメソッドに移り、内部で `DestroyIcon` が呼ばれる。
     fn set_tab_icon(&mut self, tab_index: usize, icon: HICON);
     fn get_current_sel(&self) -> Option<usize>;
-    fn set_current_sel(&self, index: usize);
-    fn apply_font(&self, font: HFONT);
+    fn set_current_sel(&mut self, index: usize);
+    fn apply_font(&mut self, font: HFONT);
     fn apply_theme(&mut self, theme: &Theme, font: HFONT);
-    fn set_padding(&self, horizontal: i32, vertical: i32);
-    fn remove_close_button(&mut self, tab_index: usize);
-    fn update_close_button_positions(&self);
-    fn add_close_button(&mut self, tab_index: usize);
-    fn get_tab_index_from_close_button(&self, button_handle: HWND) -> Option<usize>;
     fn hit_test(&self, pt: POINT) -> Option<usize>;
 }
 

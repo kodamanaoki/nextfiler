@@ -209,7 +209,7 @@ impl TabControlOperation for MockTabControl {
             .unwrap()
             .push(format!("resize({}, {}, {}, {})", x, y, width, height));
     }
-    fn insert_tab(&self, index: usize, text: &str, _icon: Option<HICON>) {
+    fn insert_tab(&mut self, index: usize, text: &str, _icon: Option<HICON>) {
         self.calls
             .lock()
             .unwrap()
@@ -217,7 +217,7 @@ impl TabControlOperation for MockTabControl {
         self.tabs.lock().unwrap().insert(index, text.to_string());
     }
     fn set_tab_icon(&mut self, _tab_index: usize, _icon: HICON) {}
-    fn delete_tab(&self, index: usize) {
+    fn delete_tab(&mut self, index: usize) {
         self.calls
             .lock()
             .unwrap()
@@ -227,7 +227,7 @@ impl TabControlOperation for MockTabControl {
             tabs.remove(index);
         }
     }
-    fn set_item_text(&self, index: usize, text: &str) {
+    fn set_item_text(&mut self, index: usize, text: &str) {
         self.calls
             .lock()
             .unwrap()
@@ -240,37 +240,15 @@ impl TabControlOperation for MockTabControl {
     fn get_current_sel(&self) -> Option<usize> {
         Some(*self.current_sel.lock().unwrap())
     }
-    fn set_current_sel(&self, index: usize) {
+    fn set_current_sel(&mut self, index: usize) {
         self.calls
             .lock()
             .unwrap()
             .push(format!("set_current_sel({})", index));
         *self.current_sel.lock().unwrap() = index;
     }
-    fn apply_font(&self, _font: HFONT) {}
+    fn apply_font(&mut self, _font: HFONT) {}
     fn apply_theme(&mut self, _theme: &Theme, _font: HFONT) {}
-    fn set_padding(&self, _h: i32, _v: i32) {}
-    fn remove_close_button(&mut self, idx: usize) {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("remove_close_button({})", idx));
-    }
-    fn update_close_button_positions(&self) {
-        self.calls
-            .lock()
-            .unwrap()
-            .push("update_close_button_positions".to_string());
-    }
-    fn add_close_button(&mut self, idx: usize) {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("add_close_button({})", idx));
-    }
-    fn get_tab_index_from_close_button(&self, _handle: HWND) -> Option<usize> {
-        None
-    }
     fn hit_test(&self, _pt: POINT) -> Option<usize> {
         None
     }

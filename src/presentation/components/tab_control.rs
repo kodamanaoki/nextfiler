@@ -478,67 +478,7 @@ impl TabControlOperation for TabControl {
         self.invalidate();
     }
 
-    fn insert_tab(&self, _index: usize, _text: &str, _icon: Option<HICON>) {
-        // &mut self が必要なため insert_tab_mut を使うこと
-    }
-
-    fn delete_tab(&self, _index: usize) {}
-
-    fn set_item_text(&self, _index: usize, _text: &str) {}
-
-    fn set_tab_icon(&mut self, tab_index: usize, icon: HICON) {
-        if let Some(item) = self.state.items.get_mut(tab_index) {
-            if let Some(old) = item.icon.take() {
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(old);
-                }
-            }
-            item.icon = Some(icon);
-            self.recompute_layout();
-            self.invalidate();
-        }
-    }
-
-    fn get_current_sel(&self) -> Option<usize> {
-        self.state.selected_index
-    }
-
-    fn set_current_sel(&self, _index: usize) {
-        self.invalidate();
-    }
-
-    fn apply_font(&self, _font: HFONT) {}
-
-    fn apply_theme(&mut self, theme: &Theme, font: HFONT) {
-        self.state.font = font;
-        self.state.colors = theme.tab_colors();
-        self.recompute_layout();
-        self.invalidate();
-    }
-
-    fn set_padding(&self, _horizontal: i32, _vertical: i32) {}
-
-    fn remove_close_button(&mut self, _tab_index: usize) {}
-
-    fn update_close_button_positions(&self) {}
-
-    fn add_close_button(&mut self, _tab_index: usize) {}
-
-    fn get_tab_index_from_close_button(&self, _button_handle: HWND) -> Option<usize> {
-        None
-    }
-
-    fn hit_test(&self, pt: POINT) -> Option<usize> {
-        self.state
-            .layouts
-            .iter()
-            .position(|l| unsafe { PtInRect(&l.tab_rect, pt).as_bool() })
-    }
-}
-
-// &mut self が必要な操作を直接呼び出すための拡張メソッド群
-impl TabControl {
-    pub fn insert_tab_mut(&mut self, index: usize, text: &str, icon: Option<HICON>) {
+    fn insert_tab(&mut self, index: usize, text: &str, icon: Option<HICON>) {
         let insert_at = index.min(self.state.items.len());
         self.state.items.insert(
             insert_at,
@@ -547,7 +487,6 @@ impl TabControl {
                 icon,
             },
         );
-        // selected_index を挿入位置より後ろにずらす
         if let Some(sel) = self.state.selected_index
             && insert_at <= sel
         {
@@ -557,7 +496,7 @@ impl TabControl {
         self.invalidate();
     }
 
-    pub fn delete_tab_mut(&mut self, index: usize) {
+    fn delete_tab(&mut self, index: usize) {
         if index >= self.state.items.len() {
             return;
         }
@@ -582,7 +521,7 @@ impl TabControl {
         self.invalidate();
     }
 
-    pub fn set_item_text_mut(&mut self, index: usize, text: &str) {
+    fn set_item_text(&mut self, index: usize, text: &str) {
         if let Some(item) = self.state.items.get_mut(index) {
             item.caption = text.to_owned();
             self.recompute_layout();
@@ -590,31 +529,54 @@ impl TabControl {
         }
     }
 
-    pub fn set_current_sel_mut(&mut self, index: usize) {
+    fn set_tab_icon(&mut self, tab_index: usize, icon: HICON) {
+        if let Some(item) = self.state.items.get_mut(tab_index) {
+            if let Some(old) = item.icon.take() {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(old);
+                }
+            }
+            item.icon = Some(icon);
+            self.recompute_layout();
+            self.invalidate();
+        }
+    }
+
+    fn get_current_sel(&self) -> Option<usize> {
+        self.state.selected_index
+    }
+
+    fn set_current_sel(&mut self, index: usize) {
         if index < self.state.items.len() {
             self.state.selected_index = Some(index);
             self.invalidate();
         }
     }
 
-    pub fn set_dpi(&mut self, dpi: u32) {
-        self.state.dpi = dpi;
+    fn apply_font(&mut self, font: HFONT) {
+        self.state.font = font;
         self.recompute_layout();
         self.invalidate();
     }
 
-    pub fn resize_mut(&mut self, x: i32, y: i32, width: i32, height: i32) {
-        unsafe {
-            let _ = SetWindowPos(
-                self.handle,
-                Some(HWND(std::ptr::null_mut())),
-                x,
-                y,
-                width,
-                height,
-                SWP_NOZORDER,
-            );
-        }
+    fn apply_theme(&mut self, theme: &Theme, font: HFONT) {
+        self.state.font = font;
+        self.state.colors = theme.tab_colors();
+        self.recompute_layout();
+        self.invalidate();
+    }
+
+    fn hit_test(&self, pt: POINT) -> Option<usize> {
+        self.state
+            .layouts
+            .iter()
+            .position(|l| unsafe { PtInRect(&l.tab_rect, pt).as_bool() })
+    }
+}
+
+impl TabControl {
+    pub fn set_dpi(&mut self, dpi: u32) {
+        self.state.dpi = dpi;
         self.recompute_layout();
         self.invalidate();
     }
@@ -787,7 +749,7 @@ mod tests {
     #[test]
     fn test_insert_and_layout_single_tab() {
         let mut tc = make_tab_control();
-        tc.insert_tab_mut(0, "Test", None);
+        tc.insert_tab(0, "Test", None);
 
         assert_eq!(tc.state.layouts.len(), 1);
         let layout = &tc.state.layouts[0];
@@ -825,7 +787,7 @@ mod tests {
     fn test_tab_min_width_enforced() {
         let mut tc = make_tab_control();
         // 空文字列タブ → text_width ≒ 0 → min_width が適用されるはず
-        tc.insert_tab_mut(0, "", None);
+        tc.insert_tab(0, "", None);
 
         let layout = &tc.state.layouts[0];
         let tab_w = layout.tab_rect.right - layout.tab_rect.left;
@@ -838,8 +800,8 @@ mod tests {
     #[test]
     fn test_multiple_tabs_adjacent() {
         let mut tc = make_tab_control();
-        tc.insert_tab_mut(0, "Tab1", None);
-        tc.insert_tab_mut(1, "Tab2", None);
+        tc.insert_tab(0, "Tab1", None);
+        tc.insert_tab(1, "Tab2", None);
 
         assert_eq!(tc.state.layouts.len(), 2);
         // 2枚目の left = 1枚目の right
@@ -852,13 +814,13 @@ mod tests {
     #[test]
     fn test_delete_tab_adjusts_selected_index() {
         let mut tc = make_tab_control();
-        tc.insert_tab_mut(0, "A", None);
-        tc.insert_tab_mut(1, "B", None);
-        tc.insert_tab_mut(2, "C", None);
-        tc.set_current_sel_mut(2);
+        tc.insert_tab(0, "A", None);
+        tc.insert_tab(1, "B", None);
+        tc.insert_tab(2, "C", None);
+        tc.set_current_sel(2);
 
         // index=1 を削除 → selected が 2→1 にずれる
-        tc.delete_tab_mut(1);
+        tc.delete_tab(1);
         assert_eq!(tc.state.selected_index, Some(1));
         assert_eq!(tc.state.layouts.len(), 2);
     }
@@ -866,20 +828,20 @@ mod tests {
     #[test]
     fn test_delete_selected_tab_falls_back() {
         let mut tc = make_tab_control();
-        tc.insert_tab_mut(0, "A", None);
-        tc.insert_tab_mut(1, "B", None);
-        tc.set_current_sel_mut(1);
+        tc.insert_tab(0, "A", None);
+        tc.insert_tab(1, "B", None);
+        tc.set_current_sel(1);
 
         // 選択中タブを削除 → 前のタブ(0)へ
-        tc.delete_tab_mut(1);
+        tc.delete_tab(1);
         assert_eq!(tc.state.selected_index, Some(0));
     }
 
     #[test]
     fn test_hit_test_correct_index() {
         let mut tc = make_tab_control();
-        tc.insert_tab_mut(0, "Tab1", None);
-        tc.insert_tab_mut(1, "Tab2", None);
+        tc.insert_tab(0, "Tab1", None);
+        tc.insert_tab(1, "Tab2", None);
 
         let right_of_first = tc.state.layouts[0].tab_rect.right;
         // 1枚目タブ内の点
@@ -907,10 +869,10 @@ mod tests {
     #[test]
     fn test_set_item_text_recomputes_layout() {
         let mut tc = make_tab_control();
-        tc.insert_tab_mut(0, "A", None);
+        tc.insert_tab(0, "A", None);
         let old_w = tc.state.layouts[0].tab_rect.right - tc.state.layouts[0].tab_rect.left;
 
-        tc.set_item_text_mut(0, "Very Long Caption Text");
+        tc.set_item_text(0, "Very Long Caption Text");
         let new_w = tc.state.layouts[0].tab_rect.right - tc.state.layouts[0].tab_rect.left;
 
         assert!(new_w > old_w, "longer caption should widen the tab");
@@ -919,7 +881,7 @@ mod tests {
     #[test]
     fn test_icon_rect_vertically_centered() {
         let mut tc = make_tab_control();
-        tc.insert_tab_mut(0, "Tab", None);
+        tc.insert_tab(0, "Tab", None);
         let l = &tc.state.layouts[0];
         let icon_h = l.icon_rect.bottom - l.icon_rect.top;
         assert_eq!(icon_h, TAB_ICON_SIZE);
@@ -931,7 +893,7 @@ mod tests {
     #[test]
     fn test_close_btn_rect_vertically_centered() {
         let mut tc = make_tab_control();
-        tc.insert_tab_mut(0, "Tab", None);
+        tc.insert_tab(0, "Tab", None);
         let l = &tc.state.layouts[0];
         let btn_h = l.close_btn_rect.bottom - l.close_btn_rect.top;
         assert_eq!(btn_h, TAB_CLOSE_BUTTON_SIZE);
@@ -942,11 +904,11 @@ mod tests {
     #[test]
     fn test_insert_before_selected_shifts_index() {
         let mut tc = make_tab_control();
-        tc.insert_tab_mut(0, "A", None);
-        tc.set_current_sel_mut(0);
+        tc.insert_tab(0, "A", None);
+        tc.set_current_sel(0);
 
         // 選択中タブ(0) の前に挿入 → selected が 1 にずれる
-        tc.insert_tab_mut(0, "B", None);
+        tc.insert_tab(0, "B", None);
         assert_eq!(tc.state.selected_index, Some(1));
     }
 }

@@ -115,18 +115,17 @@ impl Pane {
             for (i, tab) in self.tabs.iter().enumerate() {
                 let icon = icon_helper::get_tab_icon(tab.navigator.get_current_path());
                 tc.insert_tab(i, &tab.get_name(), Some(icon));
-                tc.add_close_button(i);
             }
             tc.set_current_sel(self.active_tab_index);
         }
     }
 
-    pub fn update_active_tab_text(&self) {
-        if let Some(tc) = &self.tab_control {
-            tc.set_item_text(self.active_tab_index, &self.active_tab().get_name());
-            tc.set_current_sel(self.active_tab_index);
-            // テキスト幅の変化でタブ矩形が変わる可能性があるため、ボタン位置を更新
-            tc.update_close_button_positions();
+    pub fn update_active_tab_text(&mut self) {
+        let index = self.active_tab_index;
+        let name = self.active_tab().get_name();
+        if let Some(tc) = self.tab_control.as_mut() {
+            tc.set_item_text(index, &name);
+            tc.set_current_sel(index);
         }
     }
 
@@ -145,10 +144,9 @@ impl Pane {
         self.tabs.push(new_tab);
         let new_index = self.tabs.len() - 1;
 
-        if let Some(tc) = &mut self.tab_control {
+        if let Some(tc) = self.tab_control.as_mut() {
             let icon = icon_helper::get_tab_icon(self.tabs[new_index].navigator.get_current_path());
             tc.insert_tab(new_index, &self.tabs[new_index].get_name(), Some(icon));
-            tc.add_close_button(new_index);
         }
         new_index
     }
@@ -159,16 +157,15 @@ impl Pane {
         }
 
         self.tabs.remove(index);
-        if let Some(tc) = &mut self.tab_control {
+        if let Some(tc) = self.tab_control.as_mut() {
             tc.delete_tab(index);
-            tc.remove_close_button(index);
         }
 
         if self.active_tab_index >= self.tabs.len() {
             self.active_tab_index = self.tabs.len() - 1;
         }
 
-        if let Some(tc) = &self.tab_control {
+        if let Some(tc) = self.tab_control.as_mut() {
             tc.set_current_sel(self.active_tab_index);
         }
         true
@@ -177,7 +174,7 @@ impl Pane {
     pub fn switch_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
             self.active_tab_index = index;
-            if let Some(tc) = &self.tab_control {
+            if let Some(tc) = self.tab_control.as_mut() {
                 tc.set_current_sel(self.active_tab_index);
             }
         }
@@ -234,11 +231,6 @@ mod tests {
         assert!(
             calls
                 .iter()
-                .any(|c: &String| c.contains("add_close_button(0)"))
-        );
-        assert!(
-            calls
-                .iter()
                 .any(|c: &String| c.contains("set_current_sel(0)"))
         );
     }
@@ -257,11 +249,6 @@ mod tests {
         let calls = calls.lock().unwrap();
         // Index 1 (second tab)
         assert!(calls.iter().any(|c: &String| c.starts_with("insert_tab(1")));
-        assert!(
-            calls
-                .iter()
-                .any(|c: &String| c.contains("add_close_button(1)"))
-        );
     }
 
     #[test]
@@ -284,11 +271,6 @@ mod tests {
 
         let calls = calls.lock().unwrap();
         assert!(calls.iter().any(|c: &String| c.contains("delete_tab(0)")));
-        assert!(
-            calls
-                .iter()
-                .any(|c: &String| c.contains("remove_close_button(0)"))
-        );
         // Should update selection
         assert!(calls.iter().any(|c: &String| c.contains("set_current_sel")));
     }
@@ -312,11 +294,6 @@ mod tests {
             calls
                 .iter()
                 .any(|c: &String| c.contains("set_current_sel(0)"))
-        );
-        assert!(
-            calls
-                .iter()
-                .any(|c: &String| c.contains("update_close_button_positions"))
         );
     }
 
