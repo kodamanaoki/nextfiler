@@ -1,4 +1,4 @@
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{COLORREF, HWND};
 use windows::Win32::Graphics::Gdi::CreateFontIndirectW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
@@ -7,6 +7,57 @@ use windows::Win32::UI::WindowsAndMessaging::{
     NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SystemParametersInfoW,
 };
 use windows::core::{PCWSTR, w};
+
+/// タブバー描画用カラーセット
+#[derive(Debug, Clone, Copy)]
+pub struct TabColors {
+    /// 選択中タブの背景色
+    pub tab_selected_bg: COLORREF,
+    /// 非選択タブの背景色
+    pub tab_normal_bg: COLORREF,
+    /// ホバー中タブの背景色
+    pub tab_hover_bg: COLORREF,
+    /// タブテキスト色
+    pub tab_text_color: COLORREF,
+    /// クローズボタン通常色
+    pub tab_close_normal_color: COLORREF,
+    /// クローズボタンホバー色
+    pub tab_close_hover_color: COLORREF,
+    /// 非選択タブの下辺区切り線色
+    pub tab_separator_color: COLORREF,
+}
+
+impl Default for TabColors {
+    fn default() -> Self {
+        Self::light()
+    }
+}
+
+impl TabColors {
+    pub fn light() -> Self {
+        Self {
+            tab_selected_bg: COLORREF(0x00FFFFFF),
+            tab_normal_bg: COLORREF(0x00F0F0F0),
+            tab_hover_bg: COLORREF(0x00E4E4E4),
+            tab_text_color: COLORREF(0x00000000),
+            tab_close_normal_color: COLORREF(0x00767676),
+            tab_close_hover_color: COLORREF(0x001C2BC4),
+            tab_separator_color: COLORREF(0x00C8C8C8),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            tab_selected_bg: COLORREF(0x001E1E1E),
+            tab_normal_bg: COLORREF(0x002D2D2D),
+            tab_hover_bg: COLORREF(0x003C3C3C),
+            tab_text_color: COLORREF(0x00E0E0E0),
+            tab_close_normal_color: COLORREF(0x009E9E9E),
+            tab_close_hover_color: COLORREF(0x00FFFFFF),
+            tab_separator_color: COLORREF(0x00555555),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -125,6 +176,14 @@ impl Theme {
             }
 
             Ok(CreateFontIndirectW(&logfont))
+        }
+    }
+
+    /// 現在のテーマモードに応じたタブカラーを返す
+    pub fn tab_colors(&self) -> TabColors {
+        match self.get_current_mode() {
+            ThemeMode::Dark => TabColors::dark(),
+            _ => TabColors::light(),
         }
     }
 

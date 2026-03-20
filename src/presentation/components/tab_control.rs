@@ -5,15 +5,24 @@ use crate::presentation::constants::layout::{
     TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_GAP, TAB_CONTROL_HEIGHT, TAB_ICON_GAP, TAB_ICON_SIZE,
     TAB_LEFT_PADDING, TAB_MIN_WIDTH, TAB_RIGHT_PADDING,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use crate::presentation::theme::{TabColors, Theme};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, GetDC, GetTextExtentPoint32W, HBRUSH, HFONT, PtInRect, ReleaseDC, SelectObject,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
+    DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FillRect, GetDC, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, LineTo, MoveToEx, PAINTSTRUCT,
+    PS_SOLID, PtInRect, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, HICON, HMENU,
-    IDC_ARROW, LoadCursorW, RegisterClassExW, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyWindow, DrawIconEx,
+    GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HICON, HMENU, IDC_ARROW, LoadCursorW,
+    RegisterClassExW, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ERASEBKGND, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -30,13 +39,23 @@ struct TabLayout {
     close_btn_rect: RECT,
 }
 
-pub struct TabControl {
-    handle: HWND,
-    dpi: u32,
-    font: HFONT,
+/// `wnd_proc` から参照するタブバーの状態。
+/// `Box<TabState>` として heap に確保し、生ポインタを `GWLP_USERDATA` に格納する。
+struct TabState {
     items: Vec<TabItem>,
     layouts: Vec<TabLayout>,
     selected_index: Option<usize>,
+    hovered_tab_index: Option<usize>,
+    hovered_close_index: Option<usize>,
+    font: HFONT,
+    dpi: u32,
+    colors: TabColors,
+    tracking_mouse: bool,
+}
+
+pub struct TabControl {
+    handle: HWND,
+    state: Box<TabState>,
 }
 
 impl TabControl {
@@ -50,7 +69,8 @@ impl TabControl {
                 lpfnWndProc: Some(Self::wnd_proc),
                 hInstance: h_instance.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW)?,
-                hbrBackground: HBRUSH((COLOR_BTNFACE.0 + 1) as *mut _),
+                // WM_ERASEBKGND で自前描画するため背景ブラシは null にする
+                hbrBackground: HBRUSH(std::ptr::null_mut()),
                 lpszClassName: w!("NextfilerTabBar"),
                 ..Default::default()
             };
@@ -71,14 +91,26 @@ impl TabControl {
                 None,
             )?;
 
-            Ok(Self {
-                handle,
-                dpi: 96,
-                font: HFONT::default(),
+            let mut state = Box::new(TabState {
                 items: Vec::new(),
                 layouts: Vec::new(),
                 selected_index: None,
-            })
+                hovered_tab_index: None,
+                hovered_close_index: None,
+                font: HFONT::default(),
+                dpi: 96,
+                colors: TabColors::default(),
+                tracking_mouse: false,
+            });
+
+            // 状態への生ポインタを GWLP_USERDATA に格納
+            SetWindowLongPtrW(
+                handle,
+                GWLP_USERDATA,
+                state.as_mut() as *mut TabState as isize,
+            );
+
+            Ok(Self { handle, state })
         }
     }
 
@@ -88,17 +120,141 @@ impl TabControl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        unsafe {
+            let state_ptr = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut TabState;
+            if state_ptr.is_null() {
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
+
+            match message {
+                WM_ERASEBKGND => {
+                    // システム側の背景消去を抑止してちらつきを防ぐ
+                    LRESULT(1)
+                }
+                WM_PAINT => {
+                    let state = &*state_ptr;
+
+                    let mut client_rect = RECT::default();
+                    let _ = GetClientRect(window, &mut client_rect);
+                    let width = client_rect.right;
+                    let height = client_rect.bottom;
+
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(window, &mut ps);
+
+                    // ダブルバッファリング（ちらつき防止）
+                    let mem_dc = CreateCompatibleDC(Some(hdc));
+                    let bmp = CreateCompatibleBitmap(hdc, width, height);
+                    let old_bmp = SelectObject(mem_dc, bmp.into());
+
+                    // 全体背景塗りつぶし
+                    let bg_brush = CreateSolidBrush(state.colors.tab_normal_bg);
+                    let _ = FillRect(mem_dc, &client_rect, bg_brush);
+                    let _ = DeleteObject(bg_brush.into());
+
+                    // 各タブ描画
+                    for (i, layout) in state.layouts.iter().enumerate() {
+                        if let Some(item) = state.items.get(i) {
+                            let is_selected = state.selected_index == Some(i);
+                            let is_hovered = state.hovered_tab_index == Some(i);
+                            let is_close_hovered = state.hovered_close_index == Some(i);
+                            draw_tab(
+                                mem_dc,
+                                layout,
+                                item,
+                                is_selected,
+                                is_hovered,
+                                is_close_hovered,
+                                &state.colors,
+                                state.font,
+                                state.dpi,
+                            );
+                        }
+                    }
+
+                    // mem_dc → hdc にコピー
+                    let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
+                    SelectObject(mem_dc, old_bmp);
+                    let _ = DeleteObject(bmp.into());
+                    let _ = DeleteDC(mem_dc);
+                    let _ = EndPaint(window, &ps);
+                    LRESULT(0)
+                }
+                WM_MOUSEMOVE => {
+                    let state = &mut *state_ptr;
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let pt = POINT { x, y };
+
+                    // ホバー中タブを特定
+                    let new_tab = state
+                        .layouts
+                        .iter()
+                        .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
+
+                    // ×ボタン上にカーソルがあるか確認
+                    let new_close = new_tab.and_then(|i| {
+                        if PtInRect(&state.layouts[i].close_btn_rect, pt).as_bool() {
+                            Some(i)
+                        } else {
+                            None
+                        }
+                    });
+
+                    let changed = state.hovered_tab_index != new_tab
+                        || state.hovered_close_index != new_close;
+
+                    if changed {
+                        state.hovered_tab_index = new_tab;
+                        state.hovered_close_index = new_close;
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                            Some(window),
+                            None,
+                            false,
+                        );
+                    }
+
+                    // WM_MOUSELEAVE を受け取るためにトラッキング登録
+                    if !state.tracking_mouse {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: window,
+                            dwHoverTime: 0,
+                        };
+                        let _ = TrackMouseEvent(&mut tme);
+                        state.tracking_mouse = true;
+                    }
+
+                    DefWindowProcW(window, message, wparam, lparam)
+                }
+                WM_MOUSELEAVE => {
+                    let state = &mut *state_ptr;
+                    if state.hovered_tab_index.is_some() || state.hovered_close_index.is_some() {
+                        state.hovered_tab_index = None;
+                        state.hovered_close_index = None;
+                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                            Some(window),
+                            None,
+                            false,
+                        );
+                    }
+                    state.tracking_mouse = false;
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(window, message, wparam, lparam),
+            }
+        }
     }
 
     fn scale(&self, px: i32) -> i32 {
-        px * self.dpi as i32 / 96
+        px * self.state.dpi as i32 / 96
     }
 
     /// キャプション文字列のピクセル幅を計測する。
     /// フォントが未設定の場合は文字数 × 8px の近似値を返す。
     fn measure_text_width(&self, text: &str) -> i32 {
-        if self.font.is_invalid() || text.is_empty() {
+        if self.state.font.is_invalid() || text.is_empty() {
             return text.chars().count() as i32 * 8;
         }
         unsafe {
@@ -106,9 +262,9 @@ impl TabControl {
             if dc.is_invalid() {
                 return text.chars().count() as i32 * 8;
             }
-            let old_obj = SelectObject(dc, self.font.into());
+            let old_obj = SelectObject(dc, self.state.font.into());
             let wide: Vec<u16> = text.encode_utf16().collect();
-            let mut size = windows::Win32::Foundation::SIZE::default();
+            let mut size = SIZE::default();
             let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
             SelectObject(dc, old_obj);
             let _ = ReleaseDC(Some(self.handle), dc);
@@ -118,7 +274,7 @@ impl TabControl {
 
     /// 全タブのレイアウトを再計算する。
     fn recompute_layout(&mut self) {
-        self.layouts.clear();
+        self.state.layouts.clear();
 
         let tab_h = self.scale(TAB_CONTROL_HEIGHT);
         let left_pad = self.scale(TAB_LEFT_PADDING);
@@ -131,7 +287,7 @@ impl TabControl {
 
         let mut cursor_x = 0i32;
 
-        for item in &self.items {
+        for item in &self.state.items {
             let text_w = self.measure_text_width(&item.caption);
             let tab_w =
                 (left_pad + icon_size + icon_gap + text_w + close_gap + close_size + right_pad)
@@ -170,7 +326,7 @@ impl TabControl {
                 bottom: tab_h,
             };
 
-            self.layouts.push(TabLayout {
+            self.state.layouts.push(TabLayout {
                 tab_rect,
                 icon_rect,
                 text_rect,
@@ -183,7 +339,7 @@ impl TabControl {
 
     fn invalidate(&self) {
         unsafe {
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, true);
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, false);
         }
     }
 }
@@ -195,7 +351,7 @@ impl TabControlOperation for TabControl {
 
     fn set_focus(&self) {
         unsafe {
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.handle));
+            let _ = SetFocus(Some(self.handle));
         }
     }
 
@@ -215,18 +371,11 @@ impl TabControlOperation for TabControl {
                 SWP_NOZORDER,
             );
         }
-        // レイアウト再計算は &mut self が必要なため、resize 後は呼び出し元が
-        // set_current_sel 等でトリガーするか、WM_SIZE で self_mut を取得して行う。
-        // 現 trait シグネチャは &self のため、ここでは InvalidateRect のみ行う。
         self.invalidate();
     }
 
     fn insert_tab(&self, _index: usize, _text: &str, _icon: Option<HICON>) {
-        // &mut self が必要な操作のため、TabControl を内部可変にする必要がある。
-        // 現フェーズでは trait が &self を要求するため、
-        // 呼び出し元は Box<dyn TabControlOperation> ではなく TabControl を直接保持して
-        // insert_tab_mut を使うか、後のフェーズで trait を &mut self に変更する。
-        // → Issue#80 では内部可変性 (UnsafeCell / RefCell) を使って対処する。
+        // &mut self が必要なため insert_tab_mut を使うこと
     }
 
     fn delete_tab(&self, _index: usize) {}
@@ -234,7 +383,7 @@ impl TabControlOperation for TabControl {
     fn set_item_text(&self, _index: usize, _text: &str) {}
 
     fn set_tab_icon(&mut self, tab_index: usize, icon: HICON) {
-        if let Some(item) = self.items.get_mut(tab_index) {
+        if let Some(item) = self.state.items.get_mut(tab_index) {
             if let Some(old) = item.icon.take() {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(old);
@@ -247,20 +396,18 @@ impl TabControlOperation for TabControl {
     }
 
     fn get_current_sel(&self) -> Option<usize> {
-        self.selected_index
+        self.state.selected_index
     }
 
     fn set_current_sel(&self, _index: usize) {
-        // &self のため直接書き込めない。後フェーズで対処。
         self.invalidate();
     }
 
-    fn apply_font(&self, _font: HFONT) {
-        // &self のため直接書き込めない。後フェーズで対処。
-    }
+    fn apply_font(&self, _font: HFONT) {}
 
-    fn apply_theme(&mut self, _theme: &crate::presentation::theme::Theme, font: HFONT) {
-        self.font = font;
+    fn apply_theme(&mut self, theme: &Theme, font: HFONT) {
+        self.state.font = font;
+        self.state.colors = theme.tab_colors();
         self.recompute_layout();
         self.invalidate();
     }
@@ -278,18 +425,18 @@ impl TabControlOperation for TabControl {
     }
 
     fn hit_test(&self, pt: POINT) -> Option<usize> {
-        self.layouts
+        self.state
+            .layouts
             .iter()
             .position(|l| unsafe { PtInRect(&l.tab_rect, pt).as_bool() })
     }
 }
 
-// &mut self が必要な操作を直接呼び出すための拡張メソッド群。
-// trait シグネチャが &self の場合の回避策として提供する。
+// &mut self が必要な操作を直接呼び出すための拡張メソッド群
 impl TabControl {
     pub fn insert_tab_mut(&mut self, index: usize, text: &str, icon: Option<HICON>) {
-        let insert_at = index.min(self.items.len());
-        self.items.insert(
+        let insert_at = index.min(self.state.items.len());
+        self.state.items.insert(
             insert_at,
             TabItem {
                 caption: text.to_owned(),
@@ -297,28 +444,28 @@ impl TabControl {
             },
         );
         // selected_index を挿入位置より後ろにずらす
-        if let Some(sel) = self.selected_index
+        if let Some(sel) = self.state.selected_index
             && insert_at <= sel
         {
-            self.selected_index = Some(sel + 1);
+            self.state.selected_index = Some(sel + 1);
         }
         self.recompute_layout();
         self.invalidate();
     }
 
     pub fn delete_tab_mut(&mut self, index: usize) {
-        if index >= self.items.len() {
+        if index >= self.state.items.len() {
             return;
         }
-        if let Some(icon) = self.items[index].icon.take() {
+        if let Some(icon) = self.state.items[index].icon.take() {
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
             }
         }
-        self.items.remove(index);
-        self.selected_index = match self.selected_index {
+        self.state.items.remove(index);
+        self.state.selected_index = match self.state.selected_index {
             Some(sel) if sel == index => {
-                if self.items.is_empty() {
+                if self.state.items.is_empty() {
                     None
                 } else {
                     Some(sel.saturating_sub(1))
@@ -332,7 +479,7 @@ impl TabControl {
     }
 
     pub fn set_item_text_mut(&mut self, index: usize, text: &str) {
-        if let Some(item) = self.items.get_mut(index) {
+        if let Some(item) = self.state.items.get_mut(index) {
             item.caption = text.to_owned();
             self.recompute_layout();
             self.invalidate();
@@ -340,14 +487,14 @@ impl TabControl {
     }
 
     pub fn set_current_sel_mut(&mut self, index: usize) {
-        if index < self.items.len() {
-            self.selected_index = Some(index);
+        if index < self.state.items.len() {
+            self.state.selected_index = Some(index);
             self.invalidate();
         }
     }
 
     pub fn set_dpi(&mut self, dpi: u32) {
-        self.dpi = dpi;
+        self.state.dpi = dpi;
         self.recompute_layout();
         self.invalidate();
     }
@@ -371,7 +518,7 @@ impl TabControl {
     /// テスト向け: layouts への読み取りアクセスを提供する。
     #[cfg(test)]
     fn layouts(&self) -> &[TabLayout] {
-        &self.layouts
+        &self.state.layouts
     }
 
     /// テスト向け: measure_text_width の公開ラッパー。
@@ -383,8 +530,12 @@ impl TabControl {
 
 impl Drop for TabControl {
     fn drop(&mut self) {
+        // GWLP_USERDATA をクリアして、ウィンドウが破棄後に dangling pointer が参照されないようにする
+        unsafe {
+            SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
+        }
         // アイコンを解放
-        for item in &mut self.items {
+        for item in &mut self.state.items {
             if let Some(icon) = item.icon.take() {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(icon);
@@ -396,6 +547,109 @@ impl Drop for TabControl {
                 let _ = DestroyWindow(self.handle);
             }
         }
+    }
+}
+
+/// タブ一枚を GDI で描画する。
+///
+/// - `is_selected`: 選択中タブ（下辺区切り線を描画しない）
+/// - `is_hovered`: ホバー中タブ（背景色を変える）
+/// - `is_close_hovered`: ×ボタン上にカーソルあり（ホバー色で描画）
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_tab(
+    hdc: HDC,
+    layout: &TabLayout,
+    item: &TabItem,
+    is_selected: bool,
+    is_hovered: bool,
+    is_close_hovered: bool,
+    colors: &TabColors,
+    font: HFONT,
+    dpi: u32,
+) {
+    unsafe {
+        // タブ背景
+        let bg_color = if is_selected {
+            colors.tab_selected_bg
+        } else if is_hovered {
+            colors.tab_hover_bg
+        } else {
+            colors.tab_normal_bg
+        };
+        let bg_brush = CreateSolidBrush(bg_color);
+        let _ = FillRect(hdc, &layout.tab_rect, bg_brush);
+        let _ = DeleteObject(bg_brush.into());
+
+        // 下辺区切り線（選択中タブには描画しない）
+        if !is_selected {
+            let sep_pen = CreatePen(PS_SOLID, 1, colors.tab_separator_color);
+            let old_pen = SelectObject(hdc, sep_pen.into());
+            let _ = MoveToEx(hdc, layout.tab_rect.left, layout.tab_rect.bottom - 1, None);
+            let _ = LineTo(hdc, layout.tab_rect.right, layout.tab_rect.bottom - 1);
+            SelectObject(hdc, old_pen);
+            let _ = DeleteObject(sep_pen.into());
+        }
+
+        // アイコン描画（#75 で設定されたアイコンがあれば）
+        if let Some(icon) = item.icon
+            && !icon.is_invalid()
+        {
+            let icon_w = layout.icon_rect.right - layout.icon_rect.left;
+            let icon_h = layout.icon_rect.bottom - layout.icon_rect.top;
+            let _ = DrawIconEx(
+                hdc,
+                layout.icon_rect.left,
+                layout.icon_rect.top,
+                icon,
+                icon_w,
+                icon_h,
+                0,
+                None,
+                DI_NORMAL,
+            );
+        }
+
+        // テキスト描画
+        if !font.is_invalid() {
+            SelectObject(hdc, font.into());
+        }
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, colors.tab_text_color);
+        let mut caption_wide: Vec<u16> = item.caption.encode_utf16().collect();
+        let mut text_rect = layout.text_rect;
+        let _ = DrawTextW(
+            hdc,
+            &mut caption_wide,
+            &mut text_rect,
+            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // ×ボタン描画
+        let close_color = if is_close_hovered {
+            colors.tab_close_hover_color
+        } else {
+            colors.tab_close_normal_color
+        };
+        draw_close_button(hdc, &layout.close_btn_rect, close_color, dpi);
+    }
+}
+
+/// ×ボタンを 2 本の斜め線で描画する。
+unsafe fn draw_close_button(hdc: HDC, rect: &RECT, color: COLORREF, dpi: u32) {
+    unsafe {
+        // ペン幅: 96dpi で約 1.5px 相当
+        let pen_width = ((dpi as i32 * 15) / (96 * 10)).max(1);
+        let pen = CreatePen(PS_SOLID, pen_width, color);
+        let old_pen = SelectObject(hdc, pen.into());
+
+        let m = (rect.right - rect.left) / 4;
+        let _ = MoveToEx(hdc, rect.left + m, rect.top + m, None);
+        let _ = LineTo(hdc, rect.right - m, rect.bottom - m);
+        let _ = MoveToEx(hdc, rect.left + m, rect.bottom - m, None);
+        let _ = LineTo(hdc, rect.right - m, rect.top + m);
+
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(pen.into());
     }
 }
 
@@ -411,11 +665,17 @@ mod tests {
     fn make_tab_control() -> TabControl {
         TabControl {
             handle: HWND(std::ptr::null_mut()),
-            dpi: 96,
-            font: HFONT::default(),
-            items: Vec::new(),
-            layouts: Vec::new(),
-            selected_index: None,
+            state: Box::new(TabState {
+                items: Vec::new(),
+                layouts: Vec::new(),
+                selected_index: None,
+                hovered_tab_index: None,
+                hovered_close_index: None,
+                font: HFONT::default(),
+                dpi: 96,
+                colors: TabColors::default(),
+                tracking_mouse: false,
+            }),
         }
     }
 
@@ -424,8 +684,8 @@ mod tests {
         let mut tc = make_tab_control();
         tc.insert_tab_mut(0, "Test", None);
 
-        assert_eq!(tc.layouts.len(), 1);
-        let layout = &tc.layouts[0];
+        assert_eq!(tc.state.layouts.len(), 1);
+        let layout = &tc.state.layouts[0];
 
         // タブ左端は 0 から始まる
         assert_eq!(layout.tab_rect.left, 0);
@@ -462,7 +722,7 @@ mod tests {
         // 空文字列タブ → text_width ≒ 0 → min_width が適用されるはず
         tc.insert_tab_mut(0, "", None);
 
-        let layout = &tc.layouts[0];
+        let layout = &tc.state.layouts[0];
         let tab_w = layout.tab_rect.right - layout.tab_rect.left;
         assert!(
             tab_w >= TAB_MIN_WIDTH,
@@ -476,9 +736,12 @@ mod tests {
         tc.insert_tab_mut(0, "Tab1", None);
         tc.insert_tab_mut(1, "Tab2", None);
 
-        assert_eq!(tc.layouts.len(), 2);
+        assert_eq!(tc.state.layouts.len(), 2);
         // 2枚目の left = 1枚目の right
-        assert_eq!(tc.layouts[1].tab_rect.left, tc.layouts[0].tab_rect.right);
+        assert_eq!(
+            tc.state.layouts[1].tab_rect.left,
+            tc.state.layouts[0].tab_rect.right
+        );
     }
 
     #[test]
@@ -491,8 +754,8 @@ mod tests {
 
         // index=1 を削除 → selected が 2→1 にずれる
         tc.delete_tab_mut(1);
-        assert_eq!(tc.selected_index, Some(1));
-        assert_eq!(tc.layouts.len(), 2);
+        assert_eq!(tc.state.selected_index, Some(1));
+        assert_eq!(tc.state.layouts.len(), 2);
     }
 
     #[test]
@@ -504,7 +767,7 @@ mod tests {
 
         // 選択中タブを削除 → 前のタブ(0)へ
         tc.delete_tab_mut(1);
-        assert_eq!(tc.selected_index, Some(0));
+        assert_eq!(tc.state.selected_index, Some(0));
     }
 
     #[test]
@@ -513,7 +776,7 @@ mod tests {
         tc.insert_tab_mut(0, "Tab1", None);
         tc.insert_tab_mut(1, "Tab2", None);
 
-        let right_of_first = tc.layouts[0].tab_rect.right;
+        let right_of_first = tc.state.layouts[0].tab_rect.right;
         // 1枚目タブ内の点
         let pt1 = POINT {
             x: right_of_first - 1,
@@ -530,7 +793,7 @@ mod tests {
 
         // タブ外
         let pt_out = POINT {
-            x: tc.layouts[1].tab_rect.right + 10,
+            x: tc.state.layouts[1].tab_rect.right + 10,
             y: 1,
         };
         assert_eq!(tc.hit_test(pt_out), None);
@@ -540,10 +803,10 @@ mod tests {
     fn test_set_item_text_recomputes_layout() {
         let mut tc = make_tab_control();
         tc.insert_tab_mut(0, "A", None);
-        let old_w = tc.layouts[0].tab_rect.right - tc.layouts[0].tab_rect.left;
+        let old_w = tc.state.layouts[0].tab_rect.right - tc.state.layouts[0].tab_rect.left;
 
         tc.set_item_text_mut(0, "Very Long Caption Text");
-        let new_w = tc.layouts[0].tab_rect.right - tc.layouts[0].tab_rect.left;
+        let new_w = tc.state.layouts[0].tab_rect.right - tc.state.layouts[0].tab_rect.left;
 
         assert!(new_w > old_w, "longer caption should widen the tab");
     }
@@ -552,7 +815,7 @@ mod tests {
     fn test_icon_rect_vertically_centered() {
         let mut tc = make_tab_control();
         tc.insert_tab_mut(0, "Tab", None);
-        let l = &tc.layouts[0];
+        let l = &tc.state.layouts[0];
         let icon_h = l.icon_rect.bottom - l.icon_rect.top;
         assert_eq!(icon_h, TAB_ICON_SIZE);
         // 縦中央揃え: top と bottom が tab_rect 内で対称
@@ -564,7 +827,7 @@ mod tests {
     fn test_close_btn_rect_vertically_centered() {
         let mut tc = make_tab_control();
         tc.insert_tab_mut(0, "Tab", None);
-        let l = &tc.layouts[0];
+        let l = &tc.state.layouts[0];
         let btn_h = l.close_btn_rect.bottom - l.close_btn_rect.top;
         assert_eq!(btn_h, TAB_CLOSE_BUTTON_SIZE);
         let expected_top = (TAB_CONTROL_HEIGHT - TAB_CLOSE_BUTTON_SIZE) / 2;
@@ -579,6 +842,6 @@ mod tests {
 
         // 選択中タブ(0) の前に挿入 → selected が 1 にずれる
         tc.insert_tab_mut(0, "B", None);
-        assert_eq!(tc.selected_index, Some(1));
+        assert_eq!(tc.state.selected_index, Some(1));
     }
 }
