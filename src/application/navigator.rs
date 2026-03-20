@@ -108,6 +108,16 @@ impl Navigator {
 
         // 成功した場合のみ状態を更新
         self.current_fs = next_fs;
+
+        // 共有リンク（/:f:/s/ 等）でナビゲートした場合、解決済みの正規 URL に差し替える。
+        // 共有リンクのまま current_path に格納すると parent() が誤解析してしまうため。
+        if let VirtualPath::SharePoint { url } = &path
+            && VirtualPath::is_sharepoint_sharing_url(url)
+            && let Some(resolved) = self.current_fs.resolve_canonical_path(&PathBuf::from(url))
+        {
+            path = VirtualPath::from_string(&resolved.to_string_lossy());
+        }
+
         if self.history_index < self.history.len() - 1 {
             self.history.truncate(self.history_index + 1);
         }

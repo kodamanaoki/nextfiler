@@ -458,6 +458,8 @@ pub struct SharePointFileSystem {
     auth_service: Arc<AuthService>,
     client: reqwest::Client,
     drive_id_cache: RwLock<HashMap<(String, String), String>>,
+    /// 共有リンク URL → 解決済み folder_web_url のキャッシュ
+    sharing_url_cache: RwLock<HashMap<String, String>>,
     base_url: String,
 }
 
@@ -467,6 +469,7 @@ impl SharePointFileSystem {
             auth_service,
             client: reqwest::Client::new(),
             drive_id_cache: RwLock::new(HashMap::new()),
+            sharing_url_cache: RwLock::new(HashMap::new()),
             base_url: "https://graph.microsoft.com/v1.0".to_string(),
         }
     }
@@ -500,7 +503,10 @@ impl SharePointFileSystem {
 
     /// SharePoint 共有リンクを解決してフォルダ内容を一覧する。
     async fn list_sharing_url_async(&self, sharing_url: &str) -> Result<Vec<FileItem>, AppError> {
-        log::debug!("[SharePoint::list_sharing_url_async] sharing_url: {:?}", sharing_url);
+        log::debug!(
+            "[SharePoint::list_sharing_url_async] sharing_url: {:?}",
+            sharing_url
+        );
         let share_id = Self::encode_sharing_url(sharing_url);
         let token = self.get_token()?;
 
@@ -533,10 +539,18 @@ impl SharePointFileSystem {
             .await
             .map_err(|e| AppError::SharePointError(e.to_string()))?;
 
-        let folder_web_url = shared_item.web_url.ok_or_else(|| {
-            AppError::SharePointError("Shared item has no webUrl".to_string())
-        })?;
-        log::debug!("[SharePoint::list_sharing_url_async] folder_web_url: {:?}", folder_web_url);
+        let folder_web_url = shared_item
+            .web_url
+            .ok_or_else(|| AppError::SharePointError("Shared item has no webUrl".to_string()))?;
+        log::debug!(
+            "[SharePoint::list_sharing_url_async] folder_web_url: {:?}",
+            folder_web_url
+        );
+
+        // 共有リンク → 解決済み URL をキャッシュに保存する（BackSpace による go_up 時に使用）
+        if let Ok(mut cache) = self.sharing_url_cache.write() {
+            cache.insert(sharing_url.to_string(), folder_web_url.clone());
+        }
 
         // 親ディレクトリ URL: SharePoint URL のパスの末尾セグメントを除去する
         let parent_url = {
@@ -623,7 +637,12 @@ impl SharePointFileSystem {
             && let Some((site_url, library, item_path)) =
                 crate::domain::virtual_path::VirtualPath::parse_sharepoint_url_parts(&path_str)
         {
-            log::debug!("[SharePoint::parse_drive_path] parsed → site_url={:?}, library={:?}, item_path={:?}", site_url, library, item_path);
+            log::debug!(
+                "[SharePoint::parse_drive_path] parsed → site_url={:?}, library={:?}, item_path={:?}",
+                site_url,
+                library,
+                item_path
+            );
             return (site_url, library, item_path);
         }
 
@@ -1291,7 +1310,12 @@ impl SharePointFileSystem {
             return self.list_sharing_url_async(url_str.as_ref()).await;
         }
         let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(path);
-        log::debug!("[SharePoint::list_directory_async] site_url={:?}, drive_id_or_name={:?}, item_path={:?}", site_url, drive_id_or_name, item_path);
+        log::debug!(
+            "[SharePoint::list_directory_async] site_url={:?}, drive_id_or_name={:?}, item_path={:?}",
+            site_url,
+            drive_id_or_name,
+            item_path
+        );
         let drive_id = self
             .resolve_drive_id_cached(&site_url, &drive_id_or_name)
             .await?;
@@ -1481,6 +1505,16 @@ impl FileSystem for SharePointFileSystem {
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         Some(self)
+    }
+
+    fn resolve_canonical_path(&self, path: &Path) -> Option<PathBuf> {
+        let url_str = path.to_string_lossy();
+        if Self::is_sharing_url(url_str.as_ref()) {
+            let cache = self.sharing_url_cache.read().ok()?;
+            cache.get(url_str.as_ref()).map(PathBuf::from)
+        } else {
+            None
+        }
     }
 
     fn fs_type_id(&self) -> std::any::TypeId {

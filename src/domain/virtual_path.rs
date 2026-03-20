@@ -1,5 +1,5 @@
-use std::path::{Component, Path, PathBuf};
 use log::debug;
+use std::path::{Component, Path, PathBuf};
 
 /// 仮想パスを表す列挙型
 /// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う
@@ -41,7 +41,10 @@ impl VirtualPath {
             //     → "https://tenant-my.sharepoint.com/personal/user/Documents/Folder1"
             // まずパスセグメントを正規化（decode→encode の冪等変換）してからクエリを解決する
             let normalized = Self::normalize_https_url_for_input(path_str);
-            debug!("[VirtualPath::from_string] normalized (OneDrive): {:?}", normalized);
+            debug!(
+                "[VirtualPath::from_string] normalized (OneDrive): {:?}",
+                normalized
+            );
             let url = Self::resolve_onedrive_id_query(&normalized).unwrap_or(normalized);
             debug!("[VirtualPath::from_string] stored OneDrive url: {:?}", url);
             Self::OneDrive { url }
@@ -56,7 +59,10 @@ impl VirtualPath {
             } else {
                 debug!("[VirtualPath::from_string] → SharePoint branch");
                 let normalized = Self::normalize_https_url_for_input(path_str);
-                debug!("[VirtualPath::from_string] normalized (SharePoint): {:?}", normalized);
+                debug!(
+                    "[VirtualPath::from_string] normalized (SharePoint): {:?}",
+                    normalized
+                );
                 let result = Self::parse_sharepoint_from_https(&normalized);
                 debug!("[VirtualPath::from_string] stored SharePoint: {:?}", result);
                 result
@@ -578,7 +584,7 @@ impl VirtualPath {
 
     /// SharePoint 共有リンク（/:f:/s/ 等）かどうかを判定する。
     /// 共有リンクは /:X:/s/ または /:X:/g/ のパスセグメントを含む。
-    fn is_sharepoint_sharing_url(s: &str) -> bool {
+    pub fn is_sharepoint_sharing_url(s: &str) -> bool {
         s.contains("/:") && (s.contains(":/s/") || s.contains(":/g/"))
     }
 

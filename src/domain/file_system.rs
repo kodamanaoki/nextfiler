@@ -111,6 +111,12 @@ pub trait FileSystem: Send + Sync {
             })
     }
 
+    /// 共有リンク等を正規 URL に解決する。解決不要な場合は None を返す。
+    /// SharePoint の共有リンク（/:f:/s/ 等）を実際のフォルダー URL に変換するために使う。
+    fn resolve_canonical_path(&self, _path: &Path) -> Option<PathBuf> {
+        None
+    }
+
     /// Open a path for reading bytes
     fn open_read(&self, _path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         Err(AppError::Io(std::io::Error::new(
