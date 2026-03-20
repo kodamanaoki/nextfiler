@@ -249,6 +249,7 @@ impl TabControlOperation for MockTabControl {
     }
     fn apply_font(&mut self, _font: HFONT) {}
     fn apply_theme(&mut self, _theme: &Theme, _font: HFONT) {}
+    fn set_dpi(&mut self, _dpi: u32) {}
     fn hit_test(&self, _pt: POINT) -> Option<usize> {
         None
     }

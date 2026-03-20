@@ -566,6 +566,12 @@ impl TabControlOperation for TabControl {
         self.invalidate();
     }
 
+    fn set_dpi(&mut self, dpi: u32) {
+        self.state.dpi = dpi;
+        self.recompute_layout();
+        self.invalidate();
+    }
+
     fn hit_test(&self, pt: POINT) -> Option<usize> {
         self.state
             .layouts
@@ -575,12 +581,6 @@ impl TabControlOperation for TabControl {
 }
 
 impl TabControl {
-    pub fn set_dpi(&mut self, dpi: u32) {
-        self.state.dpi = dpi;
-        self.recompute_layout();
-        self.invalidate();
-    }
-
     /// テスト向け: layouts への読み取りアクセスを提供する。
     #[cfg(test)]
     fn layouts(&self) -> &[TabLayout] {

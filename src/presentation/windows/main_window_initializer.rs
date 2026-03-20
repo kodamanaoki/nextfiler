@@ -101,9 +101,11 @@ impl MainWindowInitializer {
             }
 
             // Initialize TabControl
-            if let Ok(tc) =
+            if let Ok(mut tc) =
                 crate::presentation::components::tab_control::TabControl::new(window, tc_id)
             {
+                use crate::presentation::components::specs::TabControlOperation;
+                tc.set_dpi(state.ui.theme_state.theme.dpi);
                 pane.tab_control = Some(Box::new(tc));
                 pane.sync_tabs();
             }

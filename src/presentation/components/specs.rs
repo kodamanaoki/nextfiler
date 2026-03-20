@@ -55,6 +55,7 @@ pub trait TabControlOperation {
     fn set_current_sel(&mut self, index: usize);
     fn apply_font(&mut self, font: HFONT);
     fn apply_theme(&mut self, theme: &Theme, font: HFONT);
+    fn set_dpi(&mut self, dpi: u32);
     fn hit_test(&self, pt: POINT) -> Option<usize>;
 }
 
