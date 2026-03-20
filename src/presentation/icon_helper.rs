@@ -1,8 +1,13 @@
+use crate::domain::virtual_path::VirtualPath;
 use std::path::Path;
-use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::UI::Controls::HIMAGELIST;
 use windows::Win32::UI::Shell::{
-    SHFILEINFOW, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_SYSICONINDEX, SHGetFileInfoW,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CopyIcon, HICON, IDI_APPLICATION, IDI_WINLOGO, LoadIconW,
 };
 use windows::core::PCWSTR;
 
@@ -27,6 +32,86 @@ pub fn get_system_image_list(small: bool) -> HIMAGELIST {
 
         // The return value of SHGetFileInfo is the handle to the system image list
         HIMAGELIST(result as isize)
+    }
+}
+
+/// タブ表示用アイコンを取得する。
+///
+/// 戻り値は呼び出し元が所有する `HICON`。
+/// ImageList に追加した後は `DestroyIcon` で解放すること。
+///
+/// # 将来の拡張
+/// `Physical` パスについては現在は汎用フォルダアイコンを返すが、
+/// 将来は `path` が指す実際のフォルダアイコンを返す実装に切り替えられる。
+pub fn get_tab_icon(path: &VirtualPath) -> HICON {
+    unsafe {
+        match path {
+            VirtualPath::Physical(_) => {
+                // SHGFI_USEFILEATTRIBUTES でファイルシステムアクセスなしに汎用フォルダアイコンを取得
+                let mut shfi: SHFILEINFOW = std::mem::zeroed();
+                let result = SHGetFileInfoW(
+                    windows::core::w!("C:\\"),
+                    FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_DIRECTORY.0),
+                    Some(&mut shfi),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+                );
+                if result != 0 && !shfi.hIcon.is_invalid() {
+                    return shfi.hIcon;
+                }
+                load_icon_copy(IDI_WINLOGO)
+            }
+            VirtualPath::Archive { archive_path, .. } => {
+                let path_str = archive_path.to_string_lossy().to_string();
+                let path_hstring = windows::core::HSTRING::from(&path_str);
+                let mut shfi: SHFILEINFOW = std::mem::zeroed();
+                let result = SHGetFileInfoW(
+                    PCWSTR(path_hstring.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    Some(&mut shfi),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_ICON | SHGFI_SMALLICON,
+                );
+                if result != 0 && !shfi.hIcon.is_invalid() {
+                    return shfi.hIcon;
+                }
+                // TODO: windows 0.62 に IDI_COMPUTER がないため IDI_WINLOGO で代替。
+                load_icon_copy(IDI_WINLOGO)
+            }
+            VirtualPath::Shell(shell_str) => {
+                let hstring = windows::core::HSTRING::from(shell_str.as_str());
+                let mut shfi: SHFILEINFOW = std::mem::zeroed();
+                let result = SHGetFileInfoW(
+                    PCWSTR(hstring.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    Some(&mut shfi),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_ICON | SHGFI_SMALLICON,
+                );
+                if result != 0 && !shfi.hIcon.is_invalid() {
+                    return shfi.hIcon;
+                }
+                // TODO: windows 0.62 に IDI_COMPUTER がないため IDI_WINLOGO で代替。
+                // 将来は shell32.dll からコンピュータアイコンを取得する。
+                load_icon_copy(IDI_WINLOGO)
+            }
+            VirtualPath::SharePoint { .. } | VirtualPath::OneDrive { .. } => {
+                // TODO: windows 0.62 に IDI_NETWORK がないため IDI_APPLICATION で代替。
+                // 将来は shell32.dll / imageres.dll からネットワークアイコンを取得する。
+                load_icon_copy(IDI_APPLICATION)
+            }
+        }
+    }
+}
+
+/// `LoadIconW` で取得した共有アイコンを `CopyIcon` で複製して返す。
+/// 戻り値は `DestroyIcon` で解放可能な所有済み `HICON`。
+unsafe fn load_icon_copy(icon_name: PCWSTR) -> HICON {
+    unsafe {
+        LoadIconW(None, icon_name)
+            .ok()
+            .and_then(|shared| CopyIcon(shared).ok())
+            .unwrap_or(HICON(std::ptr::null_mut()))
     }
 }
 

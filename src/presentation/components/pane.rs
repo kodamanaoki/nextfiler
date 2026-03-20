@@ -3,6 +3,7 @@ use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::TabControlOperation;
+use crate::presentation::icon_helper;
 use crate::presentation::windows::window_state::tab::Tab;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -112,7 +113,8 @@ impl Pane {
     pub fn sync_tabs(&mut self) {
         if let Some(tc) = &mut self.tab_control {
             for (i, tab) in self.tabs.iter().enumerate() {
-                tc.insert_tab(i, &tab.get_name());
+                let icon = icon_helper::get_tab_icon(tab.navigator.get_current_path());
+                tc.insert_tab(i, &tab.get_name(), Some(icon));
                 tc.add_close_button(i);
             }
             tc.set_current_sel(self.active_tab_index);
@@ -144,7 +146,8 @@ impl Pane {
         let new_index = self.tabs.len() - 1;
 
         if let Some(tc) = &mut self.tab_control {
-            tc.insert_tab(new_index, &self.tabs[new_index].get_name());
+            let icon = icon_helper::get_tab_icon(self.tabs[new_index].navigator.get_current_path());
+            tc.insert_tab(new_index, &self.tabs[new_index].get_name(), Some(icon));
             tc.add_close_button(new_index);
         }
         new_index

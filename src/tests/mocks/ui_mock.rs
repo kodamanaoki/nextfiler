@@ -8,6 +8,7 @@ use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 
 pub struct MockListView {
     pub handle: HWND,
@@ -208,13 +209,14 @@ impl TabControlOperation for MockTabControl {
             .unwrap()
             .push(format!("resize({}, {}, {}, {})", x, y, width, height));
     }
-    fn insert_tab(&self, index: usize, text: &str) {
+    fn insert_tab(&self, index: usize, text: &str, _icon: Option<HICON>) {
         self.calls
             .lock()
             .unwrap()
             .push(format!("insert_tab({}, {})", index, text));
         self.tabs.lock().unwrap().insert(index, text.to_string());
     }
+    fn set_tab_icon(&mut self, _tab_index: usize, _icon: HICON) {}
     fn delete_tab(&self, index: usize) {
         self.calls
             .lock()

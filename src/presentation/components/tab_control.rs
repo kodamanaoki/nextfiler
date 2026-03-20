@@ -5,12 +5,14 @@ use crate::presentation::components::tab_control::close_button::TabCloseButtonMa
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TCIF_TEXT,
-    TCITEMW, TCM_DELETEITEM, TCM_INSERTITEMW, TCM_SETCURSEL, TCM_SETPADDING, WC_TABCONTROLW,
+    DRAWITEMSTRUCT, HIMAGELIST, ICC_TAB_CLASSES, ILC_COLOR32, ILC_MASK, INITCOMMONCONTROLSEX,
+    ImageList_Create, ImageList_Destroy, ImageList_ReplaceIcon, InitCommonControlsEx, TCIF_IMAGE,
+    TCIF_TEXT, TCITEMW, TCM_DELETEITEM, TCM_GETITEMW, TCM_INSERTITEMW, TCM_SETCURSEL,
+    TCM_SETIMAGELIST, TCM_SETPADDING, WC_TABCONTROLW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_DRAWITEM, WM_SETFONT, WS_BORDER, WS_CHILD, WS_VISIBLE,
+    CreateWindowExW, DestroyIcon, DestroyWindow, HICON, HMENU, SendMessageW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_DRAWITEM, WM_SETFONT, WS_BORDER, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -18,6 +20,8 @@ pub struct TabControl {
     handle: HWND,
     close_button_manager: TabCloseButtonManager,
     dpi: u32,
+    /// タブアイコン用の動的イメージリスト。タブ追加のたびにスロットを末尾に追加する。
+    image_list: HIMAGELIST,
 }
 
 impl TabControl {
@@ -58,10 +62,16 @@ impl TabControl {
             use windows::Win32::UI::WindowsAndMessaging::GWLP_USERDATA;
             SetWindowLongPtrW(handle, GWLP_USERDATA, old_proc);
 
+            // 動的イメージリストを作成（16x16、初期容量0、8枠ずつ拡張）
+            let image_list = ImageList_Create(16, 16, ILC_COLOR32 | ILC_MASK, 0, 8);
+            // タブコントロールにイメージリストを紐付け
+            SendMessageW(handle, TCM_SETIMAGELIST, None, Some(LPARAM(image_list.0)));
+
             let tc = Self {
                 handle,
                 close_button_manager: TabCloseButtonManager::new(),
                 dpi: 96, // 暫定、後で適用される
+                image_list,
             };
 
             // パディングを設定して、閉じるボタン用のスペースを確保（バグ4修正）
@@ -227,12 +237,24 @@ impl super::specs::TabControlOperation for TabControl {
         }
     }
 
-    fn insert_tab(&self, index: usize, text: &str) {
+    fn insert_tab(&self, index: usize, text: &str, icon: Option<HICON>) {
         unsafe {
+            let (mask, iimage) = match icon {
+                Some(hicon) if !hicon.is_invalid() => {
+                    // 動的イメージリストの末尾にアイコンを追加（-1 = 末尾アペンド）
+                    let slot = ImageList_ReplaceIcon(self.image_list, -1, hicon);
+                    // ImageList がコピーを保持するので元の HICON を解放
+                    let _ = DestroyIcon(hicon);
+                    (TCIF_TEXT | TCIF_IMAGE, slot)
+                }
+                _ => (TCIF_TEXT, -1),
+            };
+
             let mut text_vec: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
             let item = TCITEMW {
-                mask: TCIF_TEXT,
+                mask,
                 pszText: windows::core::PWSTR(text_vec.as_mut_ptr()),
+                iImage: iimage,
                 ..Default::default()
             };
 
@@ -266,6 +288,50 @@ impl super::specs::TabControlOperation for TabControl {
                 Some(WPARAM(index)),
                 Some(LPARAM(&item as *const _ as isize)),
             );
+        }
+    }
+
+    fn set_tab_icon(&mut self, tab_index: usize, icon: HICON) {
+        // 将来のフォルダ固有アイコン表示向け拡張ポイント。
+        // タブの現在の iImage スロットを取得し、そのスロットを新しいアイコンで上書きする。
+        // スロットがなければ末尾に追加してタブに紐付ける。
+        unsafe {
+            if icon.is_invalid() {
+                return;
+            }
+            let mut item = TCITEMW {
+                mask: TCIF_IMAGE,
+                iImage: -1,
+                ..Default::default()
+            };
+            SendMessageW(
+                self.handle,
+                TCM_GETITEMW,
+                Some(WPARAM(tab_index)),
+                Some(LPARAM(&mut item as *mut _ as isize)),
+            );
+            let slot = if item.iImage >= 0 {
+                // 既存スロットを上書き
+                ImageList_ReplaceIcon(self.image_list, item.iImage, icon)
+            } else {
+                // 新規スロットに追加してタブに紐付け
+                let new_slot = ImageList_ReplaceIcon(self.image_list, -1, icon);
+                item.iImage = new_slot;
+                item.mask = TCIF_IMAGE;
+                SendMessageW(
+                    self.handle,
+                    windows::Win32::UI::Controls::TCM_SETITEMW,
+                    Some(WPARAM(tab_index)),
+                    Some(LPARAM(&item as *const _ as isize)),
+                );
+                new_slot
+            };
+            let _ = DestroyIcon(icon);
+            // スロット更新後に再描画
+            if slot >= 0 {
+                let _ =
+                    windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, true);
+            }
         }
     }
 
@@ -379,6 +445,9 @@ impl Drop for TabControl {
     fn drop(&mut self) {
         unsafe {
             self.close_button_manager.destroy_all();
+            if self.image_list.0 != 0 {
+                let _ = ImageList_Destroy(Some(self.image_list));
+            }
             if !self.handle.0.is_null() {
                 let _ = DestroyWindow(self.handle);
             }

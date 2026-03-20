@@ -1,6 +1,7 @@
 use crate::presentation::theme::Theme;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 
 /// ListView操作の抽象インターフェース
 pub trait ListViewOperation {
@@ -42,9 +43,14 @@ pub trait TabControlOperation {
     fn set_focus(&self);
     fn invalidate(&self);
     fn resize(&self, x: i32, y: i32, width: i32, height: i32);
-    fn insert_tab(&self, index: usize, text: &str);
+    /// タブを挿入する。`icon` が `Some` の場合はイメージリストに追加してアイコンを表示する。
+    /// `icon` の所有権はこのメソッドに移り、内部で `DestroyIcon` が呼ばれる。
+    fn insert_tab(&self, index: usize, text: &str, icon: Option<HICON>);
     fn delete_tab(&self, index: usize);
     fn set_item_text(&self, index: usize, text: &str);
+    /// タブのアイコンを更新する。将来のフォルダ固有アイコン表示向け拡張ポイント。
+    /// `icon` の所有権はこのメソッドに移り、内部で `DestroyIcon` が呼ばれる。
+    fn set_tab_icon(&mut self, tab_index: usize, icon: HICON);
     fn get_current_sel(&self) -> Option<usize>;
     fn set_current_sel(&self, index: usize);
     fn apply_font(&self, font: HFONT);
