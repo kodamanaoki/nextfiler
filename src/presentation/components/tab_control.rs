@@ -16,13 +16,14 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyWindow, DrawIconEx,
-    GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HICON, HMENU, IDC_ARROW, LoadCursorW,
-    RegisterClassExW, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_ERASEBKGND, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
+    GWLP_ID, GWLP_USERDATA, GetClientRect, GetParent, GetWindowLongPtrW, HICON, HMENU, IDC_ARROW,
+    LoadCursorW, RegisterClassExW, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -47,6 +48,7 @@ struct TabState {
     selected_index: Option<usize>,
     hovered_tab_index: Option<usize>,
     hovered_close_index: Option<usize>,
+    pressed_tab_index: Option<usize>,
     font: HFONT,
     dpi: u32,
     colors: TabColors,
@@ -97,6 +99,7 @@ impl TabControl {
                 selected_index: None,
                 hovered_tab_index: None,
                 hovered_close_index: None,
+                pressed_tab_index: None,
                 font: HFONT::default(),
                 dpi: 96,
                 colors: TabColors::default(),
@@ -240,6 +243,107 @@ impl TabControl {
                         );
                     }
                     state.tracking_mouse = false;
+                    LRESULT(0)
+                }
+                WM_LBUTTONDOWN => {
+                    let state = &mut *state_ptr;
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let pt = POINT { x, y };
+                    state.pressed_tab_index = state
+                        .layouts
+                        .iter()
+                        .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
+                    SetCapture(window);
+                    LRESULT(0)
+                }
+                WM_LBUTTONUP => {
+                    let _ = ReleaseCapture();
+                    let state = &mut *state_ptr;
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let pt = POINT { x, y };
+                    let released_on = state
+                        .layouts
+                        .iter()
+                        .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
+
+                    if let (Some(pressed), Some(released)) = (state.pressed_tab_index, released_on)
+                        && pressed == released
+                    {
+                        if PtInRect(&state.layouts[pressed].close_btn_rect, pt).as_bool() {
+                            // ×ボタンクリック → 親に閉じるメッセージを送信
+                            if let Ok(parent) = GetParent(window) {
+                                let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
+                                let pane_idx = if ctrl_id
+                                    == crate::presentation::constants::id::TAB_CONTROL_1
+                                {
+                                    0usize
+                                } else {
+                                    1usize
+                                };
+                                let _ = SendMessageW(
+                                    parent,
+                                    crate::presentation::windows::main_window::WM_APP_CLOSE_TAB,
+                                    Some(WPARAM(pane_idx)),
+                                    Some(LPARAM(pressed as isize)),
+                                );
+                            }
+                        } else {
+                            // タブ選択
+                            state.selected_index = Some(pressed);
+                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                                Some(window),
+                                None,
+                                false,
+                            );
+                            if let Ok(parent) = GetParent(window) {
+                                let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
+                                let pane_idx = if ctrl_id
+                                    == crate::presentation::constants::id::TAB_CONTROL_1
+                                {
+                                    0usize
+                                } else {
+                                    1usize
+                                };
+                                let _ = SendMessageW(
+                                    parent,
+                                    crate::presentation::windows::main_window::WM_APP_TAB_SELECTED,
+                                    Some(WPARAM(pane_idx)),
+                                    Some(LPARAM(pressed as isize)),
+                                );
+                            }
+                        }
+                    }
+                    state.pressed_tab_index = None;
+                    LRESULT(0)
+                }
+                WM_MBUTTONUP => {
+                    let state = &*state_ptr;
+                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let pt = POINT { x, y };
+                    let tab_idx = state
+                        .layouts
+                        .iter()
+                        .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
+                    if let Some(idx) = tab_idx
+                        && let Ok(parent) = GetParent(window)
+                    {
+                        let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
+                        let pane_idx =
+                            if ctrl_id == crate::presentation::constants::id::TAB_CONTROL_1 {
+                                0usize
+                            } else {
+                                1usize
+                            };
+                        let _ = SendMessageW(
+                            parent,
+                            crate::presentation::windows::main_window::WM_APP_CLOSE_TAB,
+                            Some(WPARAM(pane_idx)),
+                            Some(LPARAM(idx as isize)),
+                        );
+                    }
                     LRESULT(0)
                 }
                 _ => DefWindowProcW(window, message, wparam, lparam),
@@ -671,6 +775,7 @@ mod tests {
                 selected_index: None,
                 hovered_tab_index: None,
                 hovered_close_index: None,
+                pressed_tab_index: None,
                 font: HFONT::default(),
                 dpi: 96,
                 colors: TabColors::default(),

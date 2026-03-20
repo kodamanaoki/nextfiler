@@ -25,7 +25,9 @@ pub unsafe fn handle(
         WM_APP_OFFSET_SP_LOGIN_ERROR, WM_APP_OFFSET_SP_LOGIN_SUCCESS,
         WM_APP_OFFSET_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_TOKEN_REFRESHED,
     };
-    use crate::presentation::windows::main_window::{WM_APP_CLOSE_TAB, WM_APP_SYNC_TREE};
+    use crate::presentation::windows::main_window::{
+        WM_APP_CLOSE_TAB, WM_APP_SYNC_TREE, WM_APP_TAB_SELECTED,
+    };
     use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
     let wm_app_sp_login_success = WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS;
@@ -306,6 +308,55 @@ pub unsafe fn handle(
             let tab_identifier = lparam;
             unsafe {
                 PaneController::close_tab(&mut *state_ptr, hwnd, pane_idx, tab_identifier);
+            }
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == WM_APP_TAB_SELECTED {
+        if !state_ptr.is_null() {
+            let pane_idx = wparam.0;
+            let new_tab_index = lparam.0 as usize;
+            let state = unsafe { &mut *state_ptr };
+
+            if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_idx) {
+                let active_tab_index = pane.active_tab_index;
+                if new_tab_index < pane.tabs.len() && new_tab_index != active_tab_index {
+                    if let Some(lv) = &pane.active_tab().list_view {
+                        lv.set_visible(false);
+                    }
+                    pane.active_tab_index = new_tab_index;
+                    if let Some(lv) = &pane.active_tab().list_view {
+                        lv.set_visible(true);
+                    }
+
+                    state.ui.pane_manager.active_pane_index = pane_idx;
+
+                    if let Err(e) = PaneController::refresh_pane(state, pane_idx, None) {
+                        log::error!("Failed to refresh pane {}: {}", pane_idx, e);
+                    }
+
+                    unsafe {
+                        use crate::presentation::windows::window_state::LayoutController;
+                        LayoutController::restore_active_pane_focus(state);
+
+                        let mut rect = windows::Win32::Foundation::RECT::default();
+                        let _ =
+                            windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
+                        crate::presentation::windows::main_window_layout::MainWindowLayout::layout(
+                            hwnd,
+                            state,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                        );
+                    }
+                } else if pane_idx != state.ui.pane_manager.active_pane_index {
+                    // 別ペインのタブをクリックしたときはアクティブペインだけ切り替える
+                    state.ui.pane_manager.active_pane_index = pane_idx;
+                    PaneController::update_ui_state(state);
+                    use crate::presentation::windows::window_state::LayoutController;
+                    LayoutController::restore_active_pane_focus(state);
+                }
             }
         }
         return Some(LRESULT(0));
