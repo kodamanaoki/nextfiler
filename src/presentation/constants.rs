@@ -18,6 +18,9 @@ pub mod layout {
     pub const TAB_CLOSE_BUTTON_SIZE: i32 = 16;
     pub const TAB_CLOSE_BUTTON_MARGIN: i32 = 2;
 
+    // Tab Corner
+    pub const TAB_CORNER_RADIUS: i32 = 4;
+
     // Tab Layout
     pub const TAB_MIN_WIDTH: i32 = 60;
     pub const TAB_LEFT_PADDING: i32 = 8;

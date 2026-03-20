@@ -2,16 +2,17 @@ pub mod close_button;
 
 use crate::presentation::components::specs::TabControlOperation;
 use crate::presentation::constants::layout::{
-    TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_GAP, TAB_CONTROL_HEIGHT, TAB_ICON_GAP, TAB_ICON_SIZE,
-    TAB_LEFT_PADDING, TAB_MIN_WIDTH, TAB_RIGHT_PADDING,
+    TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_GAP, TAB_CONTROL_HEIGHT, TAB_CORNER_RADIUS, TAB_ICON_GAP,
+    TAB_ICON_SIZE, TAB_LEFT_PADDING, TAB_MIN_WIDTH, TAB_RIGHT_PADDING,
 };
 use crate::presentation::theme::{TabColors, Theme};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush,
-    DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetDC, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, LineTo, MoveToEx, PAINTSTRUCT,
-    PS_SOLID, PtInRect, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, BitBlt, CombineRgn, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
+    CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DT_END_ELLIPSIS, DT_SINGLELINE,
+    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FillRgn, GetDC,
+    GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HRGN, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID,
+    PtInRect, RGN_OR, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -643,7 +644,28 @@ unsafe fn draw_tab(
             colors.tab_normal_bg
         };
         let bg_brush = CreateSolidBrush(bg_color);
-        let _ = FillRect(hdc, &layout.tab_rect, bg_brush);
+        if is_selected || is_hovered {
+            // 上辺のみ角丸: 角丸リージョン + 下部矩形を OR 合成
+            let radius = TAB_CORNER_RADIUS * dpi as i32 / 96;
+            let diameter = radius * 2;
+            let r = &layout.tab_rect;
+            let round_rgn: HRGN =
+                CreateRoundRectRgn(r.left, r.top, r.right, r.bottom, diameter, diameter);
+            let bottom_rgn: HRGN = CreateRectRgn(r.left, r.bottom - radius, r.right, r.bottom);
+            let combined_rgn: HRGN = CreateRectRgn(0, 0, 0, 0);
+            let _ = CombineRgn(
+                Some(combined_rgn),
+                Some(round_rgn),
+                Some(bottom_rgn),
+                RGN_OR,
+            );
+            let _ = FillRgn(hdc, combined_rgn, bg_brush);
+            let _ = DeleteObject(round_rgn.into());
+            let _ = DeleteObject(bottom_rgn.into());
+            let _ = DeleteObject(combined_rgn.into());
+        } else {
+            let _ = FillRect(hdc, &layout.tab_rect, bg_brush);
+        }
         let _ = DeleteObject(bg_brush.into());
 
         // 下辺区切り線（選択中タブには描画しない）
