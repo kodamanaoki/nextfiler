@@ -48,6 +48,8 @@ struct GraphItem {
     folder: Option<serde_json::Value>,
     #[serde(rename = "lastModifiedDateTime")]
     last_modified: String,
+    #[serde(rename = "webUrl")]
+    web_url: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -478,18 +480,150 @@ impl SharePointFileSystem {
         self.auth_service.get_access_token()
     }
 
+    /// SharePoint 共有リンク（/:f:/s/ 等）かどうかを判定する。
+    fn is_sharing_url(url_str: &str) -> bool {
+        // 共有リンクはパスに /:X:/s/ または /:X:/g/ のセグメントを含む
+        url_str.contains("/:") && (url_str.contains(":/s/") || url_str.contains(":/g/"))
+    }
+
+    /// 共有リンクを Graph API の shares エンドポイント用に base64url エンコードする。
+    fn encode_sharing_url(url: &str) -> String {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(url.as_bytes());
+        let encoded = encoded
+            .replace('+', "-")
+            .replace('/', "_")
+            .trim_end_matches('=')
+            .to_string();
+        format!("u!{}", encoded)
+    }
+
+    /// SharePoint 共有リンクを解決してフォルダ内容を一覧する。
+    async fn list_sharing_url_async(&self, sharing_url: &str) -> Result<Vec<FileItem>, AppError> {
+        log::debug!("[SharePoint::list_sharing_url_async] sharing_url: {:?}", sharing_url);
+        let share_id = Self::encode_sharing_url(sharing_url);
+        let token = self.get_token()?;
+
+        // 共有アイテムのメタデータ（webUrl）を取得する
+        #[derive(serde::Deserialize)]
+        struct SharedItem {
+            #[serde(rename = "webUrl")]
+            web_url: Option<String>,
+        }
+
+        let item_url = format!("{}/shares/{}/driveItem", self.base_url, share_id);
+        let response = self
+            .client
+            .get(&item_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| AppError::SharePointError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            let err_body = response.text().await.unwrap_or_default();
+            return Err(AppError::SharePointError(format!(
+                "Graph API error (driveItem): {}",
+                err_body
+            )));
+        }
+
+        let shared_item: SharedItem = response
+            .json()
+            .await
+            .map_err(|e| AppError::SharePointError(e.to_string()))?;
+
+        let folder_web_url = shared_item.web_url.ok_or_else(|| {
+            AppError::SharePointError("Shared item has no webUrl".to_string())
+        })?;
+        log::debug!("[SharePoint::list_sharing_url_async] folder_web_url: {:?}", folder_web_url);
+
+        // 親ディレクトリ URL: SharePoint URL のパスの末尾セグメントを除去する
+        let parent_url = {
+            let vp = VirtualPath::from_string(&folder_web_url);
+            vp.parent()
+                .map(|p| p.display_path())
+                .unwrap_or_else(|| folder_web_url.clone())
+        };
+
+        let mut items = Vec::new();
+        items.push(FileItem::new(
+            "..".to_string(),
+            PathBuf::from(parent_url),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        ));
+
+        // 子アイテムを取得する
+        let children_url = format!("{}/shares/{}/driveItem/children", self.base_url, share_id);
+        let response = self
+            .client
+            .get(&children_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| AppError::SharePointError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            let err_body = response.text().await.unwrap_or_default();
+            return Err(AppError::SharePointError(format!(
+                "Graph API error (children): {}",
+                err_body
+            )));
+        }
+
+        let json: GraphResponse<GraphItem> = response
+            .json()
+            .await
+            .map_err(|e| AppError::SharePointError(e.to_string()))?;
+
+        for gi in json.value {
+            let file_type = if gi.folder.is_some() {
+                FileType::Directory
+            } else {
+                FileType::File
+            };
+
+            let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
+                .ok()
+                .map(SystemTime::from);
+
+            // webUrl があればそれをパスとして使用し、なければ親パスから構築する
+            let child_path = if let Some(web_url) = gi.web_url {
+                PathBuf::from(web_url)
+            } else {
+                PathBuf::from(format!("{}/{}", folder_web_url, gi.name))
+            };
+
+            items.push(FileItem::new(
+                gi.name,
+                child_path,
+                file_type,
+                gi.size,
+                last_modified,
+                0,
+            ));
+        }
+
+        Ok(items)
+    }
+
     /// パス文字列を (site_url, library_name_or_drive_id, item_path) に分割
     ///
     /// 新形式: https:// URL → VirtualPath::parse_sharepoint_url_parts() で分割
     /// 旧形式 (後方互換): site_url|drive_id|item_path のパイプ区切り
     fn parse_drive_path(path: &Path) -> (String, String, String) {
         let path_str = path.to_string_lossy();
+        log::debug!("[SharePoint::parse_drive_path] input path: {:?}", path_str);
 
         // https:// 形式の SharePoint URL
         if path_str.starts_with("https://")
             && let Some((site_url, library, item_path)) =
                 crate::domain::virtual_path::VirtualPath::parse_sharepoint_url_parts(&path_str)
         {
+            log::debug!("[SharePoint::parse_drive_path] parsed → site_url={:?}, library={:?}, item_path={:?}", site_url, library, item_path);
             return (site_url, library, item_path);
         }
 
@@ -1151,7 +1285,13 @@ impl SharePointFileSystem {
     }
 
     async fn list_directory_async(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
+        log::debug!("[SharePoint::list_directory_async] path: {:?}", path);
+        let url_str = path.to_string_lossy();
+        if Self::is_sharing_url(url_str.as_ref()) {
+            return self.list_sharing_url_async(url_str.as_ref()).await;
+        }
         let (site_url, drive_id_or_name, item_path) = Self::parse_drive_path(path);
+        log::debug!("[SharePoint::list_directory_async] site_url={:?}, drive_id_or_name={:?}, item_path={:?}", site_url, drive_id_or_name, item_path);
         let drive_id = self
             .resolve_drive_id_cached(&site_url, &drive_id_or_name)
             .await?;
