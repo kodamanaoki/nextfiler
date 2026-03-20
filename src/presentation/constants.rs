@@ -18,6 +18,14 @@ pub mod layout {
     pub const TAB_CLOSE_BUTTON_SIZE: i32 = 16;
     pub const TAB_CLOSE_BUTTON_MARGIN: i32 = 2;
 
+    // Tab Layout
+    pub const TAB_MIN_WIDTH: i32 = 60;
+    pub const TAB_LEFT_PADDING: i32 = 8;
+    pub const TAB_RIGHT_PADDING: i32 = 4;
+    pub const TAB_ICON_SIZE: i32 = 16;
+    pub const TAB_ICON_GAP: i32 = 4;
+    pub const TAB_CLOSE_GAP: i32 = 4;
+
     // Tree View
     pub const MAX_PATH_BUFFER_SIZE: usize = windows::Win32::Foundation::MAX_PATH as usize;
 }
