@@ -422,6 +422,11 @@ impl TabControl {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, false);
         }
     }
+
+    fn update_layout(&mut self) {
+        self.recompute_layout();
+        self.invalidate();
+    }
 }
 
 impl TabControlOperation for TabControl {
@@ -468,8 +473,7 @@ impl TabControlOperation for TabControl {
         {
             self.state.selected_index = Some(sel + 1);
         }
-        self.recompute_layout();
-        self.invalidate();
+        self.update_layout();
     }
 
     fn delete_tab(&mut self, index: usize) {
@@ -493,15 +497,13 @@ impl TabControlOperation for TabControl {
             Some(sel) if sel > index => Some(sel - 1),
             other => other,
         };
-        self.recompute_layout();
-        self.invalidate();
+        self.update_layout();
     }
 
     fn set_item_text(&mut self, index: usize, text: &str) {
         if let Some(item) = self.state.items.get_mut(index) {
             item.caption = text.to_owned();
-            self.recompute_layout();
-            self.invalidate();
+            self.update_layout();
         }
     }
 
@@ -513,8 +515,7 @@ impl TabControlOperation for TabControl {
                 }
             }
             item.icon = Some(icon);
-            self.recompute_layout();
-            self.invalidate();
+            self.update_layout();
         }
     }
 
@@ -532,14 +533,12 @@ impl TabControlOperation for TabControl {
     fn apply_theme(&mut self, theme: &Theme, font: HFONT) {
         self.state.font = font;
         self.state.colors = theme.tab_colors();
-        self.recompute_layout();
-        self.invalidate();
+        self.update_layout();
     }
 
     fn set_dpi(&mut self, dpi: u32) {
         self.state.dpi = dpi;
-        self.recompute_layout();
-        self.invalidate();
+        self.update_layout();
     }
 
     fn hit_test(&self, pt: POINT) -> Option<usize> {
