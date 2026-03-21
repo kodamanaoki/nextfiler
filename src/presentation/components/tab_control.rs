@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, S
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CombineRgn, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
     CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DT_END_ELLIPSIS, DT_SINGLELINE,
-    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FillRgn, GetDC,
+    DT_NOPREFIX, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FillRgn, GetDC,
     GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HRGN, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID,
     PtInRect, RGN_OR, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
@@ -709,7 +709,7 @@ unsafe fn draw_tab(
             hdc,
             &mut caption_wide,
             &mut text_rect,
-            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
 
         // ×ボタン描画
