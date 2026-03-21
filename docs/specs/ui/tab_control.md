@@ -17,7 +17,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 すべて 96dpi 基準の論理ピクセル値です。実際の描画時は DPI に応じてスケールされます。
 
 | 定数名 | 値 (px) | 説明 |
-|---|---|---|
+| --- | --- | --- |
 | `TAB_CONTROL_HEIGHT` | 30 | タブバー全体の高さ |
 | `TAB_MIN_WIDTH` | 60 | タブ 1 枚の最小幅 |
 | `TAB_LEFT_PADDING` | 8 | タブ左端〜アイコン左端の余白 |
@@ -37,7 +37,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 各タブは内部の `TabItem` 構造体として管理されます。
 
 | フィールド | 型 | 説明 |
-|---|---|---|
+| --- | --- | --- |
 | `caption` | `String` | タブに表示するテキスト |
 | `icon` | `Option<HICON>` | タブアイコン（省略可） |
 
@@ -50,7 +50,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 `TabState` が `GWLP_USERDATA` に生ポインタとして格納され、`wnd_proc` から参照されます。
 
 | フィールド | 型 | 説明 |
-|---|---|---|
+| --- | --- | --- |
 | `items` | `Vec<TabItem>` | タブアイテムの一覧 |
 | `layouts` | `Vec<TabLayout>` | 各タブの矩形（`recompute_layout` で再計算） |
 | `selected_index` | `Option<usize>` | 選択中タブのインデックス |
@@ -68,7 +68,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 
 `recompute_layout()` が各タブの矩形を左から順に計算します。
 
-```
+```text
 [left_pad][icon(16px)][icon_gap][  text  ][close_gap][×(16px)][right_pad]
  ←————————————————— tab_w (≥ TAB_MIN_WIDTH) —————————————————→
 ```
@@ -81,7 +81,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 `TabLayout` が保持する矩形:
 
 | フィールド | 説明 |
-|---|---|
+| --- | --- |
 | `tab_rect` | タブ全体の矩形 |
 | `icon_rect` | アイコン描画領域 |
 | `text_rect` | テキスト描画領域 |
@@ -101,7 +101,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 選択状態・ホバー状態に応じて背景色を切り替えます。
 
 | 状態 | 使用色 |
-|---|---|
+| --- | --- |
 | 選択中 | `tab_selected_bg` |
 | ホバー中（非選択） | `tab_hover_bg` |
 | 通常 | `tab_normal_bg` |
@@ -130,7 +130,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 2 本の斜め線を `BeginPath / StrokePath` で描画します。
 
 | 状態 | 使用色 |
-|---|---|
+| --- | --- |
 | 通常 | `tab_close_normal_color` |
 | ホバー中 | `tab_close_hover_color` |
 
@@ -143,7 +143,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 `TabColors` 構造体で管理し、`apply_theme` 経由でテーマから設定されます。
 
 | フィールド | ライト | ダーク | 説明 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `tab_selected_bg` | `#FFFFFF` | `#1E1E1E` | 選択中タブの背景色 |
 | `tab_normal_bg` | `#F0F0F0` | `#2D2D2D` | 非選択タブの背景色 |
 | `tab_hover_bg` | `#E4E4E4` | `#3C3C3C` | ホバー中タブの背景色 |
@@ -183,7 +183,7 @@ OS 標準の `SysTabControl32` は使用せず、GDI で全描画します。
 `SendMessageW` で親ウィンドウ（メインウィンドウ）に非同期通知します。
 
 | メッセージ | WPARAM | LPARAM | タイミング |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | `WM_APP_TAB_SELECTED` | `pane_idx` | `tab_idx` | タブがクリックで選択された |
 | `WM_APP_CLOSE_TAB` | `pane_idx` | `tab_idx` | ×クリックまたは中クリックで閉じた |
 
@@ -206,7 +206,7 @@ DPI の更新は `set_dpi(dpi)` を呼び出すと `recompute_layout` + 再描�
 ## 11. `TabControlOperation` トレイト（公開 API）
 
 | メソッド | 説明 |
-|---|---|
+| --- | --- |
 | `get_handle()` | ウィンドウハンドル (`HWND`) を返す |
 | `set_focus()` | フォーカスを移す |
 | `invalidate()` | 再描画をスケジュールする |

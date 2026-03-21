@@ -36,7 +36,7 @@ Windows の `PathBuf` で表現する。セパレータはバックスラッシ�
 
 ### 2.2 Archive（圧縮ファイル内パス）
 
-```
+```text
 archive_path: C:\data.zip
 internal_path: images\pic.jpg
 ```
@@ -59,7 +59,7 @@ Windows シェルの仮想フォルダを CLSID またはシェルパス文字�
 
 `https://` URL をパーセントエンコードした形式で格納する。
 
-```
+```text
 https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports
 ```
 
@@ -67,7 +67,7 @@ https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports
 
 **内部分解**: `parse_sharepoint_url_parts()` でオンデマンドに `(site_url, library_name, item_path)` に分割する。
 
-```
+```text
 site_url:    "contoso.sharepoint.com/sites/Team"
 library:     "Shared Documents"   (URLデコード済み)
 item_path:   "Reports"            (URLデコード済み、/ 区切り)
@@ -85,7 +85,7 @@ item_path:   "Reports"            (URLデコード済み、/ 区切り)
 
 OneDrive Business のパス構造:
 
-```
+```text
 https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Folder
 segments: ["personal", "user_contoso_com", "Documents", "Folder"]
 ```
@@ -123,7 +123,7 @@ OneDrive / SharePoint の URL は、エンコード済み・未エンコード�
 
 `.`（カレントディレクトリ）の除去と `..`（親ディレクトリ）の解決を行う。
 
-```
+```text
 C:\a\b\..\c  →  C:\a\c
 C:\.\foo     →  C:\foo
 ```
@@ -142,7 +142,7 @@ C:\.\foo     →  C:\foo
 
 エンコード済み・未エンコードのどちらの入力も受け入れ、各パスセグメントを `decode → encode` の冪等変換で統一する。
 
-```
+```text
 入力: "https://tenant.sharepoint.com/sites/Team/Shared Documents/Reports"
 出力: "https://tenant.sharepoint.com/sites/Team/Shared%20Documents/Reports"
 
@@ -157,7 +157,7 @@ C:\.\foo     →  C:\foo
 
 SharePoint / OneDrive URL の item_path 部分に対して `.` と `..` を解決する。
 
-```
+```text
 "Reports/./Q1"   →  "Reports/Q1"
 "a/b/../c"       →  "a/c"
 ```
@@ -166,7 +166,7 @@ SharePoint / OneDrive URL の item_path 部分に対して `.` と `..` を解�
 
 OneDrive ポータルの `?id=` / `?viewid=` クエリパラメータを正規のパス形式 URL に変換する。
 
-```
+```text
 入力: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
 出力: "https://tenant-my.sharepoint.com/personal/user/Documents/Folder1"
 ```
@@ -180,10 +180,12 @@ OneDrive ポータルの `?id=` / `?viewid=` クエリパラメータを正規�
 SharePoint / OneDrive の共有リンクは通常の URL と構造が異なるため、特別扱いする。
 
 **共有リンクの判定** — `is_sharepoint_sharing_url()`:
+
 - `1drv.ms` ドメインを含む
 - `/:X:/s/` または `/:X:/g/` のパスパターンを含む
 
 **特別扱いの内容**:
+
 - `from_string()` での URL 正規化（`normalize_https_url_for_input`）をスキップ。
 - `normalize()` での `.`/`..` 解決をスキップ。
 - クエリ文字列（`?e=xxx`）を保持する。
@@ -205,7 +207,7 @@ SharePoint / OneDrive の共有リンクは通常の URL と構造が異なる�
 | `normalize()` | `.` / `..` を解決して正規化した新インスタンスを返す |
 | `is_sharepoint()` / `is_onedrive()` / `is_in_archive()` / `is_shell()` | 種別判定 |
 | `as_physical_path()` | `Physical` の場合のみ `&PathBuf` を返す。それ以外は `None` |
-| `to_path_buf()` | `PathBuf` への変換（SharePoint/OneDrive は `display_path()` 経由のロッシー変換）|
+| `to_path_buf()` | `PathBuf` への変換（SharePoint/OneDrive は `display_path()` 経由のロッシー変換） |
 
 > [!WARNING]
 > `to_path_buf()` は SharePoint / OneDrive パスに対してはロッシーな変換となる。FileSystem 操作で物理パスが必要な場合は `as_physical_path()` を使い、`None` の場合は適切にエラー処理すること。
