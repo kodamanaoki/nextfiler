@@ -731,10 +731,15 @@ unsafe fn draw_close_button(hdc: HDC, rect: &RECT, color: COLORREF, dpi: u32) {
         let old_pen = SelectObject(hdc, pen.into());
 
         let m = (rect.right - rect.left) / 4;
+        // LineTo は終点 exclusive のため補正が必要だが、n px ペンは最後の論理ピクセルが
+        // 視覚的に floor(n/2) px 延長されるため、補正量はペン幅を考慮する必要がある。
+        //   correction = 1 - pen_width / 2  （整数除算）
+        //   pen_width=1 → +1、pen_width=2 → 0、pen_width=3 → 0 ...
+        let c = 1 - pen_width / 2;
         let _ = MoveToEx(hdc, rect.left + m, rect.top + m, None);
-        let _ = LineTo(hdc, rect.right - m, rect.bottom - m);
+        let _ = LineTo(hdc, rect.right - m + c, rect.bottom - m + c);
         let _ = MoveToEx(hdc, rect.left + m, rect.bottom - m, None);
-        let _ = LineTo(hdc, rect.right - m, rect.top + m);
+        let _ = LineTo(hdc, rect.right - m + c, rect.top + m - c);
 
         SelectObject(hdc, old_pen);
         let _ = DeleteObject(pen.into());
