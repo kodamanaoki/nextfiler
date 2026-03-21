@@ -1,0 +1,464 @@
+# OneDrive アクセス機能 詳細仕様
+
+NextFiler における OneDrive（個人用 / OneDrive for Business）ファイルシステムへのアクセス機能の詳細仕様。
+
+---
+
+## 1. ファイルシステムの構成要素
+
+### 1.1 OneDrive の種別
+
+NextFiler は2種類の OneDrive を `OneDriveType` enum で区別する。実装は `OneDriveFileSystem` として共通化されており、内部的に種別を参照して挙動を切り替える。
+
+| 種別 | enum 値 | ホスト | 説明 |
+| --- | --- | --- | --- |
+| **個人用 OneDrive** | `OneDriveType::Personal` | `onedrive.live.com` | Microsoft アカウントに紐付いた個人ストレージ |
+| **OneDrive for Business** | `OneDriveType::Business` | `{tenant}-my.sharepoint.com` | 組織の Microsoft 365 アカウントに紐付いたストレージ |
+
+> [!NOTE]
+> OneDrive for Business は物理的には SharePoint の `-my.sharepoint.com` ホスト上に存在するが、Graph API のアクセス方法（`/me/drive/root`）が通常の SharePoint（`/sites/{siteId}/drives`）と根本的に異なるため、`SharePointFileSystem` とは独立した実装になっている。
+
+### 1.2 リソース階層
+
+**個人用 OneDrive**:
+
+```text
+ドライブ (onedrive.live.com)
+└── フォルダー ("Documents", "Pictures" など)
+    └── サブフォルダー
+        └── ファイル
+```
+
+**OneDrive for Business**:
+
+```text
+ドライブ ({tenant}-my.sharepoint.com/personal/{username}/Documents)
+└── フォルダー
+    └── サブフォルダー
+        └── ファイル
+```
+
+Business では `/personal/{username}` がユーザーコンテナ、その下の `Documents`（または組織設定のライブラリ名）がドライブルートに相当する。
+
+### 1.3 ドメインモデル
+
+`src/infrastructure/onedrive_filesystem.rs` に定義される主要型:
+
+| 型 | 用途 |
+| --- | --- |
+| `OneDriveFileSystem` | `FileSystem` / `WritableFileSystem` トレイトの実装本体 |
+| `OneDriveType` | Personal / Business の種別を保持する enum |
+| `OneDriveWriter` | アップロード処理の Write 実装（SimplePut / UploadSession を内包） |
+| `OneDriveStreamingReader` | ダウンロードのストリーミング Read 実装 |
+
+Graph API レスポンスのデシリアライズに使用する内部 serde 型:
+
+| 型 | 用途 |
+| --- | --- |
+| `GraphResponse<T>` | `{ "value": [...], "@odata.nextLink": "..." }` の汎用ラッパー |
+| `GraphItem` | ファイル/フォルダーのメタデータ |
+| `GraphDriveItem` | 共有アイテムのメタデータ（`webUrl`, `parentReference` を含む） |
+| `GraphMonitorResponse` | コピー非同期操作の進捗監視レスポンス |
+
+---
+
+## 2. VirtualPath::OneDrive
+
+### 2.1 パス表現
+
+`src/domain/virtual_path.rs` に定義される OneDrive パス表現:
+
+```rust
+VirtualPath::OneDrive {
+    url: String,  // デコード済み https:// WebURL
+}
+```
+
+**Personal 例**:
+
+```text
+https://onedrive.live.com
+https://onedrive.live.com/Documents/Reports/Q1.xlsx
+```
+
+**Business 例**:
+
+```text
+https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents
+https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Reports/Q1.xlsx
+```
+
+SharePoint (`VirtualPath::SharePoint`) との違い: SharePoint はパーセントエンコード済み URL を格納するのに対し、OneDrive はデコード済み（生の文字列）URL を格納する。`build_onedrive_url` / `encode_item_path_for_api` でエンコードは API 呼び出し直前に行う。
+
+### 2.2 URL 判定ロジック（`is_onedrive_url`）
+
+以下のいずれかに該当する場合に `VirtualPath::OneDrive` として扱われる:
+
+- `onedrive.live.com` を含む
+- `{tenant}-my.sharepoint.com` を含む（`-my.sharepoint.com` パターン）
+
+`.sharepoint.com` を含んでも `-my.` でない場合は `VirtualPath::SharePoint` として扱われる。
+
+### 2.3 入力時の正規化フロー
+
+アドレスバーへの URL 入力は `VirtualPath::from_string` で以下のように処理される:
+
+```text
+1. is_sharepoint_sharing_url(path_str) が真 (/:X:/g/ 形式の共有リンク)?
+   → 正規化をスキップして OneDrive { url: path_str } をそのまま格納
+     （normalize_https_url_for_input が /:X:/ を %3AX%3A に壊すのを防ぐ）
+2. normalize_https_url_for_input(path_str)
+     パスセグメントを decode → encode の冪等変換で正規化
+3. resolve_onedrive_id_query(normalized)
+     ?id={resid} クエリを解決してパスベース URL に変換 (失敗時はそのまま)
+4. OneDrive { url } として格納
+```
+
+### 2.4 parse_onedrive_path による分解
+
+`OneDriveFileSystem::parse_onedrive_path(path)` は URL を `(url_prefix, item_path)` に分解する。`item_path` は Graph API の `/me/drive/root:/{item_path}` に使う相対パス（デコード済み）。
+
+| ホスト形式 | url_prefix | item_path |
+| --- | --- | --- |
+| `onedrive.live.com` （通常） | `https://onedrive.live.com` | `Documents/folder` |
+| `onedrive.live.com/personal/{user_id}/...` （ブラウザの ?id= 展開後） | `https://onedrive.live.com` | ユーザーID以降のパス |
+| `{tenant}-my.sharepoint.com/personal/{user}/Documents/...` | `https://{host}/personal/{user}/Documents` | ライブラリ名以降のパス |
+| `{tenant}-my.sharepoint.com/my` （ポータル URL） | `https://{host}` | `""` （ルート扱い） |
+
+**Business の重要な特殊処理**: `Documents`（または3番目のパスセグメント）はドライブルートに相当するため `url_prefix` に含め、`item_path` から除外する。これにより `/me/drive/root` がライブラリルートに対応する。
+
+### 2.5 パス操作
+
+| 操作 | 動作 |
+| --- | --- |
+| `display_path()` | `url` フィールドをそのまま返す |
+| `address_bar_path()` | URL のパスセグメントをデコードして人が読みやすい形式にする |
+| `parent()` | URL の末尾セグメントを除去。`url_prefix` と一致したらドライブルートの親として `None` を返す |
+| `join(child)` | `child` をパーセントエンコードして URL 末尾に `/{encoded_child}` を追加 |
+| `file_name()` | URL の最後のパスセグメント（デコード済み）を返す |
+
+---
+
+## 3. アクセス方法
+
+### 3.1 WebURL の直接入力
+
+アドレスバーに OneDrive の Web URL を入力してアクセスする。
+
+**個人用**:
+
+```text
+https://onedrive.live.com
+https://onedrive.live.com/Documents/Reports
+```
+
+**Business**:
+
+```text
+https://contoso-my.sharepoint.com/my
+https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents
+https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Reports
+```
+
+**判定条件** (`is_onedrive_url`): `onedrive.live.com` または `{tenant}-my.sharepoint.com` を含む文字列。
+
+**内部表現**: パスセグメントを正規化（decode→encode）してから `VirtualPath::OneDrive { url }` として格納。
+
+### 3.2 共有リンクへのアクセス
+
+#### 3.2.1 個人用 OneDrive の短縮共有リンク（`1drv.ms`）
+
+`https://1drv.ms/f/c/...` 形式の短縮リンクを貼り付けてアクセスできる。
+
+**判定条件** (`is_sharing_url`): `1drv.ms` を含む文字列。
+
+**解決フロー**:
+
+1. 共有リンクを base64url エンコード (`u!{base64}` 形式) して `shares` エンドポイントに渡す
+2. `GET /shares/{shareId}/driveItem` でアイテム ID と `webUrl` を取得
+3. `GET /me/drive/items/{id}` でアイテムの `parentReference.path` を取得し、`/drive/root:/Documents/Temp` 形式から `Documents/Temp` に変換して正規パスを構築
+   - 失敗時は `https://onedrive.live.com/items/{id}` にフォールバック（BackSpace は機能しないが一覧は表示される）
+4. 子アイテムは `/me/drive/items/{id}/children` で取得
+   - `/shares/{shareId}/driveItem/children` は consumer OneDrive で空リストを返す場合があるため使用しない
+5. 共有リンク → 正規 URL のマッピングを `sharing_url_cache` にキャッシュ（BackSpace ナビゲーション用）
+
+#### 3.2.2 OneDrive for Business の共有リンク（`/:X:/g/` 形式）
+
+SharePoint 上の OneDrive for Business フォルダーの「リンクのコピー」で生成される共有リンク（`/:f:/g/`, `/:fl:/g/` 等）をアドレスバーに貼り付けてアクセスできる。
+
+**判定条件** (`is_sharing_url`): `/:` と `:/g/` を含む文字列。
+
+**解決フロー**:
+
+1. 共有リンクを base64url エンコードして `shares` エンドポイントに渡す
+2. `GET /shares/{shareId}/driveItem` で `webUrl` を取得
+3. `webUrl` をそのまま正規 URL として使用
+4. 子アイテムは `/shares/{shareId}/driveItem/children` で取得
+5. 共有リンク → 正規 URL のマッピングを `sharing_url_cache` にキャッシュ
+
+### 3.3 認証済みセッション
+
+- メニュー「ネットワーク → OneDrive ログイン」または「OneDrive for Business ログイン」で OAuth 2.0 認証を実行
+- 認証成功後、`AuthService` がアクセストークンを保持
+- `Navigator` は `VirtualPath::OneDrive` の遷移時に `OneDriveFileSystem` を動的に構築
+
+### 3.4 共有リンクの正規パス解決（BackSpace ナビゲーション）
+
+`resolve_canonical_path()` は `sharing_url_cache` を参照し、共有リンク URL に対応する解決済み WebURL を返す。これにより `BackSpace`（`go_up`）時に共有リンクを通常の親フォルダーパスに変換できる。
+
+---
+
+## 4. ファイルシステムのブラウズ
+
+### 4.1 フォルダー/ファイル一覧の取得
+
+**Graph API エンドポイント**:
+
+| ケース | API |
+| --- | --- |
+| ドライブルート直下 | `GET /me/drive/root/children` |
+| サブフォルダー内 | `GET /me/drive/root:/{item_path}:/children` |
+| アイテム ID 指定（フォールバック） | `GET /me/drive/items/{id}/children` |
+| 個人用共有リンク | `GET /me/drive/items/{id}/children` |
+| Business 共有リンク | `GET /shares/{shareId}/driveItem/children` |
+
+**レスポンスのマッピング**:
+
+| Graph API フィールド | `FileItem` フィールド | 備考 |
+| --- | --- | --- |
+| `name` | `name` | ファイル/フォルダー名 |
+| `size` | `size` | バイト数 |
+| `folder`（存在有無） | `file_type` | `Some` → `Directory`, `None` → `File` |
+| `lastModifiedDateTime` | `last_modified` | ISO 8601 → `SystemTime` 変換 |
+| `webUrl` | `path` (PathBuf) | 子アイテムのパス。`None` の場合は `url_prefix + "/" + item_path + "/" + name` で構築 |
+
+**`..` アイテムの生成**: `item_path` が空（ドライブルート）でない場合、一覧の先頭に `FileType::ParentDir` の `..` アイテムを自動追加する。
+
+### 4.2 ページネーション
+
+Graph API の `@odata.nextLink` による追加ページ取得に対応している。`next_link` が返ってくる間はループでリクエストを続け、すべてのアイテムを収集してから返す。
+
+### 4.3 アイテム ID からの正規パス解決
+
+`items/{id}` 形式の URL（ブラウザの `?id=` クエリから展開された場合など）が `item_path` として渡された場合:
+
+```text
+1. /me/drive/items/{id} で parentReference.path を取得
+   → "/drive/root:/Documents/Temp" → "Documents/Temp" に変換
+2. url_prefix = "https://onedrive.live.com" に変換して通常のパスベース処理に移行
+```
+
+---
+
+## 5. ファイル操作
+
+`OneDriveFileSystem` は `FileSystem` トレイトと `WritableFileSystem` トレイトを実装する。
+
+### 5.1 実装状況
+
+| 操作 | メソッド | 状態 | Graph API |
+| --- | --- | --- | --- |
+| 一覧取得 | `list_directory` | ✅ 実装済 | `GET /me/drive/root/children` 等 |
+| 存在確認 | `exists` | ✅ 実装済 | `GET /me/drive/root:/{path}` |
+| アイテム取得 | `get_item` | ✅ 実装済 | `GET /me/drive/root:/{path}` |
+| ダウンロード | `open_read` | ✅ 実装済 | `GET /me/drive/root:/{path}:/content` |
+| アップロード | `open_write` | ✅ 実装済 | `PUT` (≤4 MB) / Upload Session (>4 MB) |
+| リネーム | `rename` | ✅ 実装済 | `PATCH /me/drive/root:/{path}` |
+| 削除 | `delete_items` | ✅ 実装済 | `DELETE /me/drive/root:/{path}` |
+| コピー | `copy_items` | ✅ 実装済 | `POST /me/drive/root:/{path}:/copy` |
+| 移動 | `move_items` | ✅ 実装済 | `PATCH /me/drive/root:/{path}` |
+| 複製 | `duplicate_item` | ✅ 実装済 | `POST /me/drive/root:/{path}:/copy` |
+| フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /me/drive/root:/{path}:/children` |
+| ファイル作成 | `create_file` | ✅ 実装済 | `PUT /me/drive/root:/{path}:/content` |
+| タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
+| 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
+
+### 5.2 ファイルのダウンロード（`open_read`）
+
+ダウンロードはバックグラウンドスレッドでストリーミング実行される:
+
+1. `GET /me/drive/root:/{path}:/content` リクエストを送信
+2. バックグラウンドスレッドに専用のシングルスレッド Tokio ランタイムを生成
+3. `response.chunk()` で逐次受信
+4. 受信チャンクを `sync_channel(4)` 経由で `OneDriveStreamingReader` に送信
+5. 呼び出し元は `Read::read()` でチャンクを消費し、実際のネットワーク速度に律速される
+
+これにより `cross_fs_copy_items` がリアルなダウンロード進捗を報告できる。
+
+### 5.3 ファイルのアップロード（`open_write`）
+
+`OneDriveWriter` はファイルサイズに応じて2つのアップロード戦略を切り替える:
+
+| サイズ | 戦略 | 定数 |
+| --- | --- | --- |
+| ≤ 4 MB | **Simple PUT** | `SIMPLE_UPLOAD_LIMIT = 4 MiB` |
+| > 4 MB / 不明 | **Upload Session（再開可能）** | チャンク = 1.25 MiB (4 × 320 KiB) |
+
+**Simple PUT**:
+
+- `write()` 呼び出しでバッファに積算
+- `flush()` 時に `PUT /me/drive/root:/{path}:/content` を 1 リクエストで送信
+
+**Upload Session** (`createUploadSession` → チャンク PUT):
+
+1. `open_write()` 時に `POST .../root:/{path}:/createUploadSession` でセッション URL を取得
+   - `conflictBehavior: "replace"` はセッション作成ボディの `item` オブジェクト内で指定
+2. バックグラウンド Tokio タスクがチャンク（`SESSION_CHUNK_SIZE` 単位）を `Content-Range` ヘッダ付きで順次 PUT
+3. `write()` は `tx.blocking_send()` 後に `ack_rx.recv()` でブロックし、実アップロード速度に律速
+4. チャンク失敗時は最大 `MAX_CHUNK_RETRIES = 3` 回リトライ（指数バックオフ: 500ms × 試行回数）
+5. キャンセル要求（`AtomicBool`）はチャンク送信前に確認
+
+### 5.4 コピー操作（`copy_items`）
+
+Graph API を使用したサーバーサイドコピー:
+
+```text
+POST /me/drive/root:/{srcPath}:/copy?@microsoft.graph.conflictBehavior=replace
+{
+    "parentReference": { "id": "{destFolderId}" },
+    "name": "コピーされたファイル.docx"   // new_name が指定された場合のみ
+}
+```
+
+- 宛先フォルダーの item ID は `resolve_item_id_async` で事前に解決する
+- `conflictBehavior` は URL クエリパラメータとして渡す（リクエストボディでは無効）
+
+**進捗監視**: Graph API が `202 Accepted` を返した場合、`Location` ヘッダの URL を最大 1.5 秒間隔でポーリングして `percentageComplete` を取得し、`total_bytes=100` を固定スケールとした百分率として `ProgressInfo` に変換する。
+
+**競合処理**: 複数アイテムのコピー時に宛先に同名ファイルが存在する場合、ダイアログで上書き/スキップを確認する。
+
+### 5.5 移動操作（`move_items`）
+
+Graph API を使用した移動:
+
+```text
+PATCH /me/drive/root:/{srcPath}
+{
+    "parentReference": { "id": "{destFolderId}" }
+}
+```
+
+- 宛先フォルダーの item ID を `resolve_item_id_async` で解決してから実行
+- 競合処理はコピーと同様のダイアログを使用
+
+### 5.6 複製操作（`duplicate_item`）
+
+同一フォルダー内でのコピー（ファイル名変更あり）: `copy_item_async` を `dest_parent = src.parent()` で呼び出す。
+
+### 5.7 削除操作（`delete_items`）
+
+```text
+DELETE /me/drive/root:/{itemPath}
+```
+
+- 複数アイテムの一括削除: ループで逐次実行
+- 個別アイテムの削除失敗時は `log::error!` を出力して次のアイテムに進む（処理は継続）
+
+### 5.8 リネーム操作（`rename`）
+
+```json
+PATCH /me/drive/root:/{itemPath}
+{ "name": "新しい名前.docx" }
+```
+
+### 5.9 フォルダー作成（`create_dir`）
+
+```json
+POST /me/drive/root:/{parentPath}:/children
+{ "name": "{name}", "folder": {}, "@microsoft.graph.conflictBehavior": "fail" }
+```
+
+### 5.10 ファイル作成（`create_file`）
+
+空ファイルを作成する:
+
+```text
+PUT /me/drive/root:/{parentPath}/{name}:/content
+(body: 空)
+```
+
+成功時は新規アイテムの `VirtualPath::OneDrive` URL を `PathBuf` で返す。
+
+### 5.11 ローカル ↔ OneDrive 間の操作
+
+`open_read` / `open_write` を通じてローカルと OneDrive 間のクロス FS コピーが可能。`FileService.cross_fs_copy_items` がソース側 `open_read`・デスティネーション側 `open_write` を組み合わせてストリーミング転送する。
+
+> [!IMPORTANT]
+> クロス FS の移動（Move）はサポートされない。移動先が異なる FS の場合は `FileSystem` トレイトの `move_items` は呼べず、コピー＋削除の二段階での対応が必要。
+
+---
+
+## 6. 非同期とスレッドの設計
+
+### 6.1 `block_on_async` ヘルパー
+
+`FileSystem` / `WritableFileSystem` トレイトのメソッドは同期シグネチャのため、内部の非同期実装を `block_on_async` でラップして呼び出す:
+
+```rust
+fn block_on_async<F, R>(future: F) -> R { ... }
+```
+
+- Tokio コンテキストが存在する場合: 新しいスレッドをスコープしてその中で `rt.block_on()` を実行（デッドロック回避）
+- Tokio コンテキストが存在しない場合: `new_current_thread` で新規ランタイムを生成して実行
+
+### 6.2 ダウンロードのスレッドモデル
+
+`open_read` はシングルスレッド Tokio ランタイムを持つ専用のバックグラウンドスレッドを起動し、`sync_channel(4)` でチャンクをストリーミング転送する。
+
+### 6.3 アップロードセッションのランタイム管理
+
+`open_write` (Upload Session) では Tokio ランタイムの有無に応じて挙動が異なる:
+
+- Tokio コンテキストが存在する場合: 既存のランタイムで `handle.spawn()` する（ランタイム所有権は `None`）
+- Tokio コンテキストが存在しない場合: `new_multi_thread` でランタイムを生成し `OneDriveWriter` に所有させる
+
+`OneDriveWriter` がドロップされる際にランタイムも同時に解放される。
+
+---
+
+## 7. エラーハンドリング
+
+### 7.1 エラー型
+
+`AppError::OneDriveError(String)` — OneDrive 関連の全エラーを包括。
+
+### 7.2 エラーの種類
+
+| エラー場面 | 原因 | メッセージ例 |
+| --- | --- | --- |
+| 認証未完了 | `onedrive_fs` が `None` | `"OneDrive is not configured or not logged in"` |
+| 共有リンク解決失敗 | 無効なリンク / 権限不足 | `"Graph API error: {details}"` |
+| webUrl 未取得 | 共有アイテムに `webUrl` なし | `"Shared item has no webUrl"` |
+| アイテム ID 解決失敗 | 存在しないパス | `"Failed to resolve item ID: {details}"` |
+| API エラー | ネットワーク / サーバーエラー | `"Graph API error: {details}"` |
+| コピー失敗 | 権限不足 | `"Failed to copy item: {details}"` |
+| 移動失敗 | 権限不足 | `"Failed to move item: {details}"` |
+| リネーム失敗 | 権限不足 / 名前重複 | `"Failed to rename: {details}"` |
+| アップロード失敗 | セッション作成 / チャンク失敗 | `"Failed to upload to OneDrive: {details}"` |
+| ドライブルートへの書き込み | item_path が空 | `"Cannot write file content to drive root"` |
+| キャンセル | ユーザー操作 | `AppError::OperationCancelled` |
+
+### 7.3 非サポート操作
+
+`AppError::Unsupported` — OneDrive では実行できない操作（タイムスタンプ変更、属性変更）に使用。
+
+---
+
+## Appendix: Graph API エンドポイント一覧
+
+| 操作 | メソッド | エンドポイント |
+| --- | --- | --- |
+| ルート子要素 | GET | `/v1.0/me/drive/root/children` |
+| パス指定子要素 | GET | `/v1.0/me/drive/root:/{path}:/children` |
+| アイテム ID 指定子要素 | GET | `/v1.0/me/drive/items/{id}/children` |
+| アイテム取得（パス指定） | GET | `/v1.0/me/drive/root:/{path}` |
+| アイテム取得（ID 指定） | GET | `/v1.0/me/drive/items/{id}` |
+| アイテム更新 | PATCH | `/v1.0/me/drive/root:/{path}` |
+| アイテム削除 | DELETE | `/v1.0/me/drive/root:/{path}` |
+| アイテムコピー | POST | `/v1.0/me/drive/root:/{path}:/copy` |
+| コンテンツ取得 | GET | `/v1.0/me/drive/root:/{path}:/content` |
+| ファイルアップロード (PUT) | PUT | `/v1.0/me/drive/root:/{path}:/content` |
+| アップロードセッション作成 | POST | `/v1.0/me/drive/root:/{path}:/createUploadSession` |
+| フォルダー作成 | POST | `/v1.0/me/drive/root:/{path}:/children` |
+| 共有アイテム取得 | GET | `/v1.0/shares/{shareId}/driveItem` |
+| 共有アイテム子要素 | GET | `/v1.0/shares/{shareId}/driveItem/children` |
