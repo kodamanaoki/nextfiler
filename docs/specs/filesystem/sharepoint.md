@@ -10,7 +10,7 @@ SharePoint Online のリソース階層を NextFiler のファイルシステム
 
 ### 1.1 リソース階層
 
-```
+```text
 テナント (contoso.sharepoint.com)
 └── サイト (/sites/TeamSite, /teams/ProjectX)
     └── ドキュメントライブラリ（ドライブ）("Documents", "Shared Documents" など)
@@ -20,23 +20,23 @@ SharePoint Online のリソース階層を NextFiler のファイルシステム
 
 ### 1.2 各構成要素の定義
 
-| 構成要素       | Graph API リソース         | 説明                                                     |
-| -------------- | -------------------------- | -------------------------------------------------------- |
-| **テナント**   | —                          | 組織の SharePoint ホスト (`contoso.sharepoint.com`)      |
-| **サイト**     | `/sites/{siteId}`          | SharePoint サイト。`site_url` (`host/sites/name`) で識別 |
-| **ドライブ**   | `/drives/{driveId}`        | ドキュメントライブラリ。既定は "Documents"               |
-| **フォルダー** | `/items/{itemId}` (folder) | ドライブ内のフォルダー。`folder` プロパティを持つ        |
-| **ファイル**   | `/items/{itemId}` (file)   | ドライブ内のファイル。`folder` プロパティを持たない      |
+| 構成要素 | Graph API リソース | 説明 |
+| --- | --- | --- |
+| **テナント** | — | 組織の SharePoint ホスト (`contoso.sharepoint.com`) |
+| **サイト** | `/sites/{siteId}` | SharePoint サイト。`site_url` (`host/sites/name`) で識別 |
+| **ドライブ** | `/drives/{driveId}` | ドキュメントライブラリ。既定は "Documents" |
+| **フォルダー** | `/items/{itemId}` (folder) | ドライブ内のフォルダー。`folder` プロパティを持つ |
+| **ファイル** | `/items/{itemId}` (file) | ドライブ内のファイル。`folder` プロパティを持たない |
 
 ### 1.3 ドメインモデル
 
 `src/domain/sharepoint_models.rs` で定義される構造体:
 
-| 構造体            | フィールド                                                    | 用途                            |
-| ----------------- | ------------------------------------------------------------- | ------------------------------- |
-| `SharePointSite`  | `id`, `display_name`, `web_url`                               | サイト情報の保持                |
-| `SharePointDrive` | `id`, `name`, `drive_type`                                    | ドライブ情報の保持              |
-| `SharePointItem`  | `id`, `name`, `size`, `is_folder`, `last_modified`, `web_url` | ファイル/フォルダーのメタデータ |
+| 構造体 | フィールド | 用途 |
+| --- | --- | --- |
+| `SharePointSite` | `id`, `display_name`, `web_url` | サイト情報の保持 |
+| `SharePointDrive` | `id`, `name`, `drive_type` | ドライブ情報の保持 |
+| `SharePointItem` | `id`, `name`, `size`, `is_folder`, `last_modified`, `web_url: Option<String>` | ファイル/フォルダーのメタデータ |
 
 ---
 
@@ -46,18 +46,18 @@ SharePoint Online のリソース階層を NextFiler のファイルシステム
 
 アドレスバーに SharePoint の Web URL を入力してアクセスする。
 
-```
+```text
 https://contoso.sharepoint.com/sites/TeamSite/Shared Documents/Reports/2024
 ```
 
 **URL 解析ルール** (`VirtualPath::parse_sharepoint_url_parts`):
 
-| URL パスセグメント                                       | マッピング                            |
-| -------------------------------------------------------- | ------------------------------------- |
-| ホスト部分                                               | テナント識別子                        |
+| URL パスセグメント | マッピング |
+| --- | --- |
+| ホスト部分 | テナント識別子 |
 | `/sites/{name}` or `/teams/{name}` or `/personal/{name}` | `site_url` = `{host}/{prefix}/{name}` |
-| 3番目のセグメント                                        | ドキュメントライブラリ名              |
-| 4番目以降                                                | `item_path`（フォルダー/ファイルパス） |
+| 3番目のセグメント | ドキュメントライブラリ名 |
+| 4番目以降 | `item_path`（フォルダー/ファイルパス） |
 
 **判定条件**: `https://` で始まり `.sharepoint.com` を含む文字列。
 
@@ -67,18 +67,32 @@ https://contoso.sharepoint.com/sites/TeamSite/Shared Documents/Reports/2024
 > [!NOTE]
 > 旧スキーム `sp://` は非サポートになりました。`sp://` で始まる文字列は Physical パスとして扱われます。
 
-### 2.2 認証済みセッションからのアクセス
+### 2.2 共有リンクへのアクセス
+
+SharePoint の「リンクのコピー」で生成される共有リンク（`/:f:/s/` や `/:g:/s/` 等を含む URL）をアドレスバーに貼り付けることでアクセスできる。
+
+**判定条件** (`SharePointFileSystem::is_sharing_url`): `/:` と `:/s/` または `:/g/` を含む文字列。
+
+**解決フロー**:
+
+1. 共有リンクを base64url エンコード (`u!{base64}` 形式) して `shares` エンドポイントに渡す
+2. `GET /shares/{shareId}/driveItem` で `webUrl` を取得し、通常の SharePoint URL に変換
+3. 変換結果を `sharing_url_cache` にキャッシュ（`BackSpace` による `go_up` で再利用）
+4. `GET /shares/{shareId}/driveItem/children` で子アイテム一覧を取得
+
+### 2.3 認証済みセッションからのアクセス
 
 - メニュー「ネットワーク → SharePoint ログイン」で OAuth 2.0 認証を実行
 - 認証成功後、`AuthService` がアクセストークンを保持
 - `Navigator` は `VirtualPath::SharePoint` の遷移時に `SharePointFileSystem` を動的に構築
 
-### 2.3 事前登録サイト/ドライブの参照
+### 2.4 事前登録サイト/ドライブの参照
 
 > [!NOTE]
 > この機能は未実装。将来的に `config.toml` でブックマーク的に登録したサイト/ドライブへのクイックアクセスを提供予定。
 
 **想定される設定例**:
+
 ```toml
 [[sharepoint.bookmarks]]
 name = "チームサイト"
@@ -111,26 +125,40 @@ VirtualPath::parse_sharepoint_url_parts(&url)
 
 ### 3.2 パス操作
 
-| 操作             | 動作                                                          |
-| ---------------- | ------------------------------------------------------------- |
-| `display_path()` | url フィールドをそのまま返す                                  |
-| `parent()`       | ライブラリルートなら `None`、それ以外は URL の末尾セグメントを除去 |
-| `join(child)`    | URL 末尾に `/{child}` を追加                                  |
-| `file_name()`    | URL の最後のパスセグメントを返す                              |
-| `normalize()`    | URL 内の item_path 部分の `.` / `..` を解決                   |
+| 操作 | 動作 |
+| --- | --- |
+| `display_path()` | url フィールドをそのまま返す |
+| `parent()` | ライブラリルートなら `None`、それ以外は URL の末尾セグメントを除去 |
+| `join(child)` | URL 末尾に `/{child}` を追加 |
+| `file_name()` | URL の最後のパスセグメントを返す |
+| `normalize()` | URL 内の item_path 部分の `.` / `..` を解決 |
 
 ### 3.3 drive_id の解決フロー
 
-`VirtualPath::SharePoint` は drive_id を保持しない。Graph API 呼び出し時に `SharePointFileSystem` がライブラリ名から都度解決し、キャッシュする:
+`VirtualPath::SharePoint` は drive_id を保持しない。Graph API 呼び出し時に `SharePointFileSystem` がライブラリ名から都度解決し、`(site_url, library_name)` をキーとして `drive_id_cache` にキャッシュする:
 
 ```text
 1. parse_sharepoint_url_parts(url) → (site_url, library_name, item_path)
-2. SharePointFileSystem.resolve_site_id(site_url) → site_id
-3. SharePointFileSystem.resolve_drive_id(site_id, library_name) → drive_id (キャッシュ)
-4. Graph API 呼び出し: /drives/{drive_id}/root:/{item_path}:/children
+2. SharePointFileSystem.resolve_drive_id_cached(site_url, library_name)
+   └── キャッシュヒット時はそのまま返す
+   └── キャッシュミス時:
+       a. resolve_site_id(site_url) → site_id
+          GET /sites/{host}:/{serverRelativePath}
+       b. resolve_drive_id(site_id, library_name) → drive_id
+          GET /sites/{siteId}/drives  (drive.name または drive.webUrl の末尾で照合)
+       c. drive_id_cache に保存
+3. Graph API 呼び出し: /drives/{drive_id}/root:/{item_path}:/children
 ```
 
-### 3.4 パス変換（Navigator との連携）
+**`resolve_drive_id` の照合ロジック**: ドライブ名の一致判定はパーセントデコード後に行う。ドライブ名が一致しない場合は `webUrl` の末尾が `/{library_name}` に一致するかでフォールバック照合する。
+
+**ID 形式の検出**: `drive_id_or_name` が `b!xxx` 形式（`!` を含む）や UUID 形式（`-` を含む 36 文字）の場合はライブラリ名解決をスキップして直接 ID として使用する。
+
+### 3.4 item_path のエンコード
+
+Graph API の URL に埋め込む `item_path` は `encode_item_path_for_api()` でスラッシュ区切りを保持しつつセグメントごとにパーセントエンコードする。`parse_drive_path()` がデコード済み URL から取り出した生の `item_path` を API URL に埋め込む前に必ず適用する。
+
+### 3.5 パス変換（Navigator との連携）
 
 `Navigator.list_current()` では `VirtualPath::SharePoint { url }` の URL を `PathBuf` に変換して `SharePointFileSystem.list_directory()` に渡す:
 
@@ -142,6 +170,10 @@ VirtualPath::SharePoint { url } => {
 
 `SharePointFileSystem.parse_drive_path()` が `https://` URL を検出して `parse_sharepoint_url_parts()` に委譲し、`(site_url, library_name, item_path)` タプルを返す。
 
+### 3.6 共有リンクの正規パス解決
+
+`resolve_canonical_path()` は `sharing_url_cache` を参照し、共有リンク URL に対応する解決済み SharePoint WebURL を返す。これにより `BackSpace`（`go_up`）時に共有リンクを通常の親フォルダーパスに変換できる。
+
 ---
 
 ## 4. ファイルシステムのブラウズ
@@ -150,32 +182,37 @@ VirtualPath::SharePoint { url } => {
 
 **Graph API エンドポイント**:
 
-| ケース             | API                                            |
-| ------------------ | ---------------------------------------------- |
-| ドライブルート直下 | `GET /drives/{driveId}/root/children`          |
-| サブフォルダー内   | `GET /drives/{driveId}/root:/{path}:/children` |
+| ケース | API |
+| --- | --- |
+| ドライブルート直下 | `GET /drives/{driveId}/root/children` |
+| サブフォルダー内 | `GET /drives/{driveId}/root:/{path}:/children` |
+| 共有リンク | `GET /shares/{shareId}/driveItem/children` |
 
 **レスポンスのマッピング**:
 
-| Graph API フィールド   | `FileItem` フィールド | 備考                                  |
-| ---------------------- | --------------------- | ------------------------------------- |
-| `name`                 | `name`                | ファイル/フォルダー名                 |
-| `size`                 | `size`                | バイト数                              |
-| `folder` (存在有無)    | `file_type`           | `Some` → `Directory`, `None` → `File` |
-| `lastModifiedDateTime` | `last_modified`       | ISO 8601 → `SystemTime` 変換          |
-| `id`                   | —                     | アイテム識別子（パス構築に使用）      |
+| Graph API フィールド | `FileItem` フィールド | 備考 |
+| --- | --- | --- |
+| `name` | `name` | ファイル/フォルダー名 |
+| `size` | `size` | バイト数 |
+| `folder` (存在有無) | `file_type` | `Some` → `Directory`, `None` → `File` |
+| `lastModifiedDateTime` | `last_modified` | ISO 8601 → `SystemTime` 変換 |
+| `webUrl` | `path` (PathBuf) | 子アイテムのパスとして使用。`None` の場合は親パス + `/{name}` で構築 |
+| `id` | — | アイテム識別子（コピー/移動の宛先解決に使用） |
+
+**`..` アイテムの生成**: `item_path` が空（ライブラリルート）でない場合、一覧の先頭に `FileType::ParentDir` の `..` アイテムを自動追加する。
 
 ### 4.2 ドライブ一覧の表示
 
 **Graph API エンドポイント**: `GET /sites/{siteId}/drives`
 
 > [!NOTE]
-> 現在の `list_drives()` 実装は空のベクタを返す。サイト内のドキュメントライブラリ一覧を表示するためには、サイト選択 UI との連携が必要。
+> 現在の `list_drives()` 実装は空のベクタを返す（SP-004 対応予定）。サイト内のドキュメントライブラリ一覧を表示するためには、サイト選択 UI との連携が必要。
 
 ### 4.3 サイト一覧の表示
 
 > [!NOTE]
 > 未実装。将来的にユーザーがアクセス可能なサイトの検索・一覧表示機能を提供予定。
+>
 > - `GET /sites?search={query}` — サイト検索
 > - `GET /users/{user}/followedSites` — フォロー中のサイト
 
@@ -193,117 +230,209 @@ VirtualPath::SharePoint { url } => {
 
 ### 5.1 実装状況
 
-| 操作               | メソッド            | 状態                   | Graph API                                             |
-| ------------------ | ------------------- | ---------------------- | ----------------------------------------------------- |
-| 一覧取得           | `list_directory`    | ✅ 実装済               | `GET /drives/{id}/root/children`                      |
-| 存在確認           | `exists`            | ⚠️ スタブ (常に `true`) | `GET /drives/{id}/items/{itemId}`                     |
-| アイテム取得       | `get_item`          | ❌ 未実装               | `GET /drives/{id}/items/{itemId}`                     |
-| リネーム           | `rename`            | ✅ 実装済               | `PATCH /drives/{id}/items/{itemId}`                   |
-| 削除               | `delete_items`      | ✅ 実装済               | `DELETE /drives/{id}/items/{itemId}`                  |
-| コピー             | `copy_items`        | ❌ 未実装               | `POST /drives/{id}/items/{itemId}/copy`               |
-| 移動               | `move_items`        | ❌ 未実装               | `PATCH /drives/{id}/items/{itemId}` (parentReference) |
-| 複製               | `duplicate_item`    | ❌ 未実装               | `POST /drives/{id}/items/{itemId}/copy`               |
-| フォルダー作成     | `create_dir`        | ❌ 未実装               | `POST /drives/{id}/items/{parentId}/children`         |
-| ファイル作成       | `create_file`       | ❌ 未実装               | `PUT /drives/{id}/items/{parentId}:/{name}:/content`  |
-| タイムスタンプ変更 | `update_timestamps` | ❌ 未実装               | (非サポート)                                          |
-| 属性変更           | `set_attributes`    | ❌ 未実装               | (非サポート)                                          |
+| 操作 | メソッド | 状態 | Graph API |
+| --- | --- | --- | --- |
+| 一覧取得 | `list_directory` | ✅ 実装済 | `GET /drives/{id}/root/children` |
+| 存在確認 | `exists` | ✅ 実装済 | `GET /drives/{id}/root:/{path}` |
+| アイテム取得 | `get_item` | ✅ 実装済 | `GET /drives/{id}/root:/{path}` |
+| ダウンロード | `open_read` | ✅ 実装済 | `GET /drives/{id}/root:/{path}:/content` |
+| アップロード | `open_write` | ✅ 実装済 | `PUT` (≤4 MB) / Upload Session (>4 MB) |
+| リネーム | `rename` | ✅ 実装済 | `PATCH /drives/{id}/root:/{path}` |
+| 削除 | `delete_items` | ✅ 実装済 | `DELETE /drives/{id}/root:/{path}` |
+| コピー | `copy_items` | ✅ 実装済 | `POST /drives/{id}/root:/{path}:/copy` |
+| 移動 | `move_items` | ✅ 実装済 | `PATCH /drives/{id}/root:/{path}` |
+| 複製 | `duplicate_item` | ✅ 実装済 | `POST /drives/{id}/root:/{path}:/copy` |
+| フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /drives/{id}/items/{parentId}/children` |
+| ファイル作成 | `create_file` | ✅ 実装済 | `PUT /drives/{id}/root:/{path}:/content` |
+| タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | (Graph API 非サポート) |
+| 属性変更 | `set_attributes` | ❌ 非サポート | (Graph API 非サポート) |
 
-### 5.2 ファイルを開く
+### 5.2 ファイルのダウンロード（`open_read`）
 
-> [!NOTE]
-> 未実装。ファイルを開く操作には以下の2つのアプローチが考えられる:
-> 1. **ダウンロード → ローカルで開く**: `GET /drives/{id}/items/{itemId}/content` でダウンロード後、ローカルアプリで開く
-> 2. **ブラウザで開く**: `web_url` を使用してブラウザで開く（Office Online 連携）
+ダウンロードはバックグラウンドスレッドでストリーミング実行される:
 
-### 5.3 コピー操作
+1. メタデータ解決（`drive_id` キャッシュ検索）を同期的に実行
+2. バックグラウンドスレッドに専用のシングルスレッド Tokio ランタイムを生成
+3. `GET /drives/{driveId}/root:/{path}:/content` から `response.chunk()` で逐次受信
+4. 受信チャンクを `sync_channel(4)` 経由で `SharePointStreamingReader` に送信
+5. 呼び出し元は `Read::read()` でチャンクを消費し、実際のネットワーク速度に律速される
 
-Graph API を使用した SharePoint 内コピー:
+これにより `cross_fs_copy_items` がリアルなダウンロード進捗を報告できる。
 
-```
-POST /drives/{driveId}/items/{itemId}/copy
+### 5.3 ファイルのアップロード（`open_write`）
+
+`SharePointWriter` はファイルサイズに応じて2つのアップロード戦略を切り替える:
+
+| サイズ | 戦略 | 定数 |
+| --- | --- | --- |
+| ≤ 4 MB | **Simple PUT** | `SIMPLE_UPLOAD_LIMIT = 4 MiB` |
+| > 4 MB / 不明 | **Upload Session (再開可能)** | チャンク = 1.25 MiB (4 × 320 KiB) |
+
+**Simple PUT**:
+
+- `write()` 呼び出しでバッファに積算
+- `flush()` 時に `PUT /drives/{id}/root:/{path}:/content` を 1 リクエストで送信
+
+**Upload Session** (`createUploadSession` → チャンク PUT):
+
+1. `open_write()` 時に `POST .../root:/{path}:/createUploadSession` でセッション URL を取得
+2. バックグラウンド Tokio タスクがチャンク (`SESSION_CHUNK_SIZE` 単位) を `Content-Range` ヘッダ付きで順次 PUT
+3. `write()` は `tx.blocking_send()` 後に `ack_rx.recv()` でブロックし、実アップロード速度に律速
+4. チャンク失敗時は最大 `MAX_CHUNK_RETRIES = 3` 回リトライ
+5. キャンセル要求 (`AtomicBool`) はチャンク送信前に確認
+
+`conflictBehavior = "replace"` はセッション作成時のボディで指定する。
+
+### 5.4 コピー操作（`copy_items`）
+
+Graph API を使用した SharePoint 内サーバーサイドコピー:
+
+```text
+POST /drives/{driveId}/root:/{srcPath}:/copy?@microsoft.graph.conflictBehavior=replace
 {
     "parentReference": { "driveId": "{destDriveId}", "id": "{destFolderId}" },
-    "name": "コピーされたファイル.docx"
+    "name": "コピーされたファイル.docx"   // new_name が指定された場合のみ
 }
 ```
 
-- 非同期操作: レスポンスヘッダの `Location` URL で進捗を監視
-- クロスサイトコピーはサポートされない場合がある
+> [!IMPORTANT]
+> `conflictBehavior` は URL クエリパラメータとして渡す必要がある。リクエストボディに含めると SharePoint に無視され `nameAlreadyExists` エラーになる。
 
-### 5.4 移動操作
+**進捗監視**: Graph API が `202 Accepted` を返した場合、`Location` ヘッダの URL を最大 1.5 秒間隔でポーリングして `percentageComplete` を取得し、`total_bytes=100` を固定スケールとした百分率として `ProgressInfo` に変換する。
+
+**制約**:
+
+- 同一ドライブ内のみ対応。クロスドライブコピーは `"Cross-drive copy is not supported"` エラー
+- 複数アイテム選択時に競合（同名ファイルが宛先に存在）した場合はダイアログで確認
+
+### 5.5 移動操作（`move_items`）
 
 Graph API を使用した SharePoint 内移動:
 
-```
-PATCH /drives/{driveId}/items/{itemId}
+```text
+PATCH /drives/{driveId}/root:/{srcPath}
 {
-    "parentReference": { "id": "{newParentId}" },
-    "name": "移動後のファイル名.docx"  // リネームも同時に可能
+    "parentReference": { "driveId": "{destDriveId}", "id": "{destFolderId}" }
 }
 ```
 
-### 5.5 削除操作（実装済）
+**制約**: 同一ドライブ内のみ対応。クロスドライブ移動は `"Cross-drive move is not supported"` エラー。競合チェックはコピーと同様のダイアログを使用。
 
-```
-DELETE /drives/{driveId}/items/{itemId}
+### 5.6 複製操作（`duplicate_item`）
+
+同一フォルダー内でのコピー（ファイル名変更あり）: `copy_item_async` を `dest_parent = src.parent()` で呼び出す。
+
+### 5.7 削除操作（`delete_items`）
+
+```text
+DELETE /drives/{driveId}/root:/{itemPath}
 ```
 
 - 複数アイテムの一括削除: ループで逐次実行
-- 削除失敗時はログ出力して次のアイテムに進む（エラーを握りつぶす設計）
+- 個別アイテムの削除失敗時は `log::error!` を出力して次のアイテムに進む（処理は継続）
 
-### 5.6 リネーム操作（実装済）
+### 5.8 リネーム操作（`rename`）
 
-```
-PATCH /drives/{driveId}/items/{itemId}
+```json
+PATCH /drives/{driveId}/root:/{itemPath}
 { "name": "新しい名前.docx" }
 ```
 
-### 5.7 ローカル ↔ SharePoint 間の操作
+### 5.9 フォルダー作成（`create_dir`）
+
+```json
+POST /drives/{driveId}/root:/{parentPath}:/children
+{ "name": "{name}", "folder": {}, "@microsoft.graph.conflictBehavior": "fail" }
+```
+
+### 5.10 ファイル作成（`create_file`）
+
+空ファイルを作成する:
+
+```text
+PUT /drives/{driveId}/root:/{parentPath}/{name}:/content
+(body: 空)
+```
+
+成功時は新規アイテムの `VirtualPath::SharePoint` URL を `PathBuf` で返す。
+
+### 5.11 ローカル ↔ SharePoint 間の操作
+
+`open_read` / `open_write` を通じてローカルと SharePoint 間のクロス FS コピーが可能。`FileService.cross_fs_copy_items` がソース側 `open_read`・デスティネーション側 `open_write` を組み合わせてストリーミング転送する。
 
 > [!IMPORTANT]
-> ローカルファイルシステムと SharePoint 間のコピー/移動は、現在の `FileSystem` トレイト設計ではサポートされない。異なる FileSystem インスタンス間の転送を仲介する新しいメカニズムが必要。
-
-考えられるアプローチ:
-1. ダウンロード/アップロードを `FileService` レベルで仲介
-2. `TransferBridge` トレイトを新設
-3. クリップボード経由のコピー＆ペースト
+> クロス FS の移動（Move）はサポートされない。移動先が異なる FS の場合は `FileSystem` トレイトの `move_items` は呼べず、コピー＋削除の二段階で対応が必要。
 
 ---
 
-## 6. エラーハンドリング
+## 6. 非同期とスレッドの設計
 
-### 6.1 エラー型
+### 6.1 `block_on_async` ヘルパー
+
+`FileSystem` / `WritableFileSystem` トレイトのメソッドは同期シグネチャのため、内部の非同期実装を `block_on_async` でラップして呼び出す:
+
+```rust
+fn block_on_async<F, R>(future: F) -> R { ... }
+```
+
+- Tokio コンテキストが存在する場合: 新しいスレッドをスコープしてその中で `rt.block_on()` を実行（デッドロック回避）
+- Tokio コンテキストが存在しない場合: `new_current_thread` で新規ランタイムを生成して実行
+
+### 6.2 内部デシリアライズ型
+
+Graph API レスポンスのデシリアライズに使用する内部 `serde` 構造体:
+
+| 型 | 用途 |
+| --- | --- |
+| `GraphResponse<T>` | `{ "value": [...] }` の汎用ラッパー |
+| `GraphItem` | ファイル/フォルダーのメタデータ |
+| `GraphDrive` | ドライブのメタデータ |
+| `GraphMonitorResponse` | コピー非同期操作の進捗監視レスポンス |
+
+---
+
+## 7. エラーハンドリング
+
+### 7.1 エラー型
 
 `AppError::SharePointError(String)` — SharePoint 関連の全エラーを包括。
 
-### 6.2 エラーの種類
+### 7.2 エラーの種類
 
-| エラー場面     | 原因                          | ユーザー通知                                      |
-| -------------- | ----------------------------- | ------------------------------------------------- |
-| 認証未完了     | `sharepoint_fs` が `None`     | `"SharePoint is not configured or not logged in"` |
-| サイト解決失敗 | 無効な URL / 権限不足         | `"Failed to resolve site: {details}"`             |
-| ドライブ未発見 | 存在しないライブラリ名        | `"Drive not found: {name}"`                       |
-| API エラー     | ネットワーク / サーバーエラー | `"Graph API error: {details}"`                    |
-| 操作失敗       | リネーム / 削除の失敗         | `"Failed to rename/delete: {details}"`            |
+| エラー場面 | 原因 | ユーザー通知 |
+| --- | --- | --- |
+| 認証未完了 | `sharepoint_fs` が `None` | `"SharePoint is not configured or not logged in"` |
+| サイト解決失敗 | 無効な URL / 権限不足 | `"Failed to resolve site: {details}"` |
+| ドライブ未発見 | 存在しないライブラリ名 | `"Drive not found: {name}"` |
+| アイテム ID 解決失敗 | 存在しないパス | `"Failed to resolve item ID: {details}"` |
+| API エラー | ネットワーク / サーバーエラー | `"Graph API error: {details}"` |
+| コピー失敗 | クロスドライブ / 権限不足 | `"Failed to copy item: {details}"` |
+| 移動失敗 | クロスドライブ / 権限不足 | `"Failed to move item: {details}"` |
+| リネーム失敗 | 権限不足 / 名前重複 | `"Failed to rename: {details}"` |
+| アップロード失敗 | セッション作成 / チャンク失敗 | `"Failed to upload to SharePoint: {details}"` |
+| キャンセル | ユーザー操作 | `AppError::OperationCancelled` |
 
-### 6.3 未サポート操作
+### 7.3 非サポート操作
 
-`AppError::Unsupported` — SharePoint では実行できない操作（タイムスタンプ変更、属性変更など）に使用。
+`AppError::Unsupported` — SharePoint では実行できない操作（タイムスタンプ変更、属性変更）に使用。
 
 ---
 
 ## Appendix: Graph API エンドポイント一覧
 
-| 操作                 | メソッド | エンドポイント                                             |
-| -------------------- | -------- | ---------------------------------------------------------- |
-| サイト取得           | GET      | `/v1.0/sites/{host}:/{serverRelativePath}`                 |
-| ドライブ一覧         | GET      | `/v1.0/sites/{siteId}/drives`                              |
-| ルート子要素         | GET      | `/v1.0/drives/{driveId}/root/children`                     |
-| パス指定子要素       | GET      | `/v1.0/drives/{driveId}/root:/{path}:/children`            |
-| アイテム取得         | GET      | `/v1.0/drives/{driveId}/items/{itemId}`                    |
-| アイテム更新         | PATCH    | `/v1.0/drives/{driveId}/items/{itemId}`                    |
-| アイテム削除         | DELETE   | `/v1.0/drives/{driveId}/items/{itemId}`                    |
-| アイテムコピー       | POST     | `/v1.0/drives/{driveId}/items/{itemId}/copy`               |
-| コンテンツ取得       | GET      | `/v1.0/drives/{driveId}/items/{itemId}/content`            |
-| ファイルアップロード | PUT      | `/v1.0/drives/{driveId}/items/{parentId}:/{name}:/content` |
-| フォルダー作成       | POST     | `/v1.0/drives/{driveId}/items/{parentId}/children`         |
+| 操作 | メソッド | エンドポイント |
+| --- | --- | --- |
+| サイト取得 | GET | `/v1.0/sites/{host}:/{serverRelativePath}` |
+| ドライブ一覧 | GET | `/v1.0/sites/{siteId}/drives` |
+| ルート子要素 | GET | `/v1.0/drives/{driveId}/root/children` |
+| パス指定子要素 | GET | `/v1.0/drives/{driveId}/root:/{path}:/children` |
+| アイテム取得（パス指定） | GET | `/v1.0/drives/{driveId}/root:/{path}` |
+| アイテム更新 | PATCH | `/v1.0/drives/{driveId}/root:/{path}` |
+| アイテム削除 | DELETE | `/v1.0/drives/{driveId}/root:/{path}` |
+| アイテムコピー | POST | `/v1.0/drives/{driveId}/root:/{path}:/copy` |
+| コンテンツ取得 | GET | `/v1.0/drives/{driveId}/root:/{path}:/content` |
+| ファイルアップロード (PUT) | PUT | `/v1.0/drives/{driveId}/root:/{path}:/content` |
+| アップロードセッション作成 | POST | `/v1.0/drives/{driveId}/root:/{path}:/createUploadSession` |
+| フォルダー作成 | POST | `/v1.0/drives/{driveId}/root:/{parentPath}:/children` |
+| 共有アイテム取得 | GET | `/v1.0/shares/{shareId}/driveItem` |
+| 共有アイテム子要素 | GET | `/v1.0/shares/{shareId}/driveItem/children` |
