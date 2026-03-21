@@ -8,6 +8,38 @@ use crate::presentation::windows::window_state::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
+/// トークンリフレッシュ失敗時の共通処理。
+/// `log_prefix`: ログに出力するサービス名プレフィックス
+/// `timer_id`: 停止するタイマーの ID
+/// `status_bar_part`: 「再認証が必要」を表示するステータスバーのパート番号
+/// `clear_fs`: サービスの fs フィールドをクリアするクロージャ
+///
+/// # Safety
+/// Win32 API と生ポインタを使用するため unsafe。
+unsafe fn handle_token_refresh_failed(
+    hwnd: HWND,
+    lparam: LPARAM,
+    state_ptr: *mut WindowState,
+    log_prefix: &str,
+    timer_id: usize,
+    status_bar_part: usize,
+    clear_fs: impl FnOnce(&mut WindowState),
+) -> LRESULT {
+    let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
+    log::error!("{}: {}", log_prefix, *err_box);
+
+    if !state_ptr.is_null() {
+        let state = unsafe { &mut *state_ptr };
+        clear_fs(state);
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), timer_id) };
+        if let Some(sb) = &state.ui.ui_components.status_bar {
+            let msg = crate::fl!("status-reauth-required");
+            sb.set_part_text(status_bar_part, &msg);
+        }
+    }
+    LRESULT(0)
+}
+
 /// # Safety
 ///
 /// This function is unsafe because it handles Win32 application messages and raw pointer operations.
@@ -65,30 +97,21 @@ pub unsafe fn handle(
     }
 
     if msg == wm_app_token_refresh_failed {
-        // LPARAMに入っているエラーメッセージを取り出す
-        let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
-        log::error!("Background token refresh failed: {}", *err_box);
-
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            // SharePoint と OneDrive for Business は認証を共有するため、両方クリア
-            state.services.sharepoint_fs = None;
-            state.services.onedrive_business_fs = None;
-            // タイマーも停止（auth_service の current_token はすでに None になっている）
-            let _ = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(hwnd),
-                    crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
-                )
-            };
-            // ステータスバーへの「再認証が必要です」表示（Microsoft 365 統合）
-            if let Some(sb) = &state.ui.ui_components.status_bar {
-                let msg = crate::fl!("status-reauth-required");
-                sb.set_part_text(1, &msg);
-            }
-        }
-
-        return Some(LRESULT(0));
+        // SharePoint と OneDrive for Business は認証を共有するため、両方クリア
+        return Some(unsafe {
+            handle_token_refresh_failed(
+                hwnd,
+                lparam,
+                state_ptr,
+                "Background token refresh failed",
+                crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
+                1,
+                |state| {
+                    state.services.sharepoint_fs = None;
+                    state.services.onedrive_business_fs = None;
+                },
+            )
+        });
     }
 
     if msg == wm_app_sp_login_success {
@@ -190,26 +213,19 @@ pub unsafe fn handle(
     }
 
     if msg == wm_app_odb_token_refresh_failed {
-        let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
-        log::error!(
-            "OneDrive for Business background token refresh failed: {}",
-            *err_box
-        );
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            state.services.onedrive_business_fs = None;
-            let _ = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(hwnd),
-                    crate::presentation::constants::timer::ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID,
-                )
-            };
-            if let Some(sb) = &state.ui.ui_components.status_bar {
-                let msg = crate::fl!("status-reauth-required");
-                sb.set_part_text(1, &msg);
-            }
-        }
-        return Some(LRESULT(0));
+        return Some(unsafe {
+            handle_token_refresh_failed(
+                hwnd,
+                lparam,
+                state_ptr,
+                "OneDrive for Business background token refresh failed",
+                crate::presentation::constants::timer::ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID,
+                1,
+                |state| {
+                    state.services.onedrive_business_fs = None;
+                },
+            )
+        });
     }
 
     if msg == wm_app_odp_token_refreshed {
@@ -222,26 +238,19 @@ pub unsafe fn handle(
     }
 
     if msg == wm_app_odp_token_refresh_failed {
-        let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
-        log::error!(
-            "OneDrive Personal background token refresh failed: {}",
-            *err_box
-        );
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            state.services.onedrive_personal_fs = None;
-            let _ = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::KillTimer(
-                    Some(hwnd),
-                    crate::presentation::constants::timer::ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
-                )
-            };
-            if let Some(sb) = &state.ui.ui_components.status_bar {
-                let msg = crate::fl!("status-reauth-required");
-                sb.set_part_text(2, &msg);
-            }
-        }
-        return Some(LRESULT(0));
+        return Some(unsafe {
+            handle_token_refresh_failed(
+                hwnd,
+                lparam,
+                state_ptr,
+                "OneDrive Personal background token refresh failed",
+                crate::presentation::constants::timer::ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
+                2,
+                |state| {
+                    state.services.onedrive_personal_fs = None;
+                },
+            )
+        });
     }
 
     match msg {
