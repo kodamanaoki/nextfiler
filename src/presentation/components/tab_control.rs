@@ -357,15 +357,15 @@ impl TabControl {
     }
 
     /// キャプション文字列のピクセル幅を計測する。
-    /// フォントが未設定の場合は文字数 × 8px の近似値を返す。
+    /// フォントが未設定の場合は文字数 × 8px (96dpi 基準) を DPI スケールした近似値を返す。
     fn measure_text_width(&self, text: &str) -> i32 {
         if self.state.font.is_invalid() || text.is_empty() {
-            return text.chars().count() as i32 * 8;
+            return self.scale(text.chars().count() as i32 * 8);
         }
         unsafe {
             let dc = GetDC(Some(self.handle));
             if dc.is_invalid() {
-                return text.chars().count() as i32 * 8;
+                return self.scale(text.chars().count() as i32 * 8);
             }
             let old_obj = SelectObject(dc, self.state.font.into());
             let wide: Vec<u16> = text.encode_utf16().collect();
@@ -937,5 +937,63 @@ mod tests {
 
         tc.set_item_text(0, "C&D");
         assert_eq!(tc.state.items[0].caption, "C&D");
+    }
+
+    #[test]
+    fn test_layout_scales_with_dpi() {
+        let mut tc = make_tab_control();
+        tc.insert_tab(0, "Tab", None);
+        let w_96 = tc.state.layouts[0].tab_rect.right;
+
+        tc.set_dpi(192); // 200% DPI
+        let w_192 = tc.state.layouts[0].tab_rect.right;
+
+        assert_eq!(w_192, w_96 * 2, "200% DPI should double all pixel values");
+    }
+
+    #[test]
+    fn test_delete_selected_first_tab_promotes_next() {
+        let mut tc = make_tab_control();
+        tc.insert_tab(0, "A", None);
+        tc.insert_tab(1, "B", None);
+        tc.insert_tab(2, "C", None);
+        tc.set_current_sel(0); // A を選択
+
+        // 先頭 A を削除 → B が index=0 に繰り上がり、selected は Some(0) のまま
+        tc.delete_tab(0);
+        assert_eq!(tc.state.selected_index, Some(0));
+        assert_eq!(tc.state.items[0].caption, "B");
+    }
+
+    #[test]
+    fn test_delete_last_tab_clears_selected() {
+        let mut tc = make_tab_control();
+        tc.insert_tab(0, "Only", None);
+        tc.set_current_sel(0);
+        tc.delete_tab(0);
+
+        assert_eq!(tc.state.selected_index, None);
+        assert_eq!(tc.state.layouts.len(), 0);
+        assert_eq!(tc.state.items.len(), 0);
+    }
+
+    #[test]
+    fn test_hit_test_uses_updated_layout_after_dpi_change() {
+        let mut tc = make_tab_control();
+        tc.insert_tab(0, "Tab", None);
+
+        let old_right = tc.state.layouts[0].tab_rect.right;
+        tc.set_dpi(192); // 200% DPI
+        let new_right = tc.state.layouts[0].tab_rect.right;
+
+        // DPI 2x → タブ幅も 2x のはず
+        assert!(new_right > old_right);
+
+        // 旧レイアウト外の点が新レイアウトではタブ内に入る
+        let pt = POINT {
+            x: old_right + 1,
+            y: 1,
+        };
+        assert_eq!(tc.hit_test(pt), Some(0));
     }
 }
