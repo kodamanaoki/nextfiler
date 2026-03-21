@@ -49,6 +49,10 @@ impl FileSystem for LocalFileSystem {
         query::get_item(path)
     }
 
+    fn canonicalize_path(&self, path: &Path) -> PathBuf {
+        query::get_long_path_name(path)
+    }
+
     fn get_display_name(&self, path: &Path) -> Option<String> {
         if let Some(name) = path.file_name() {
             Some(name.to_string_lossy().to_string())

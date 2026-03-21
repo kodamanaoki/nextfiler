@@ -109,6 +109,13 @@ impl Navigator {
         // 成功した場合のみ状態を更新
         self.current_fs = next_fs;
 
+        // Physical パスをファイルシステム上の実際の表記（大文字小文字含む）に正規化する。
+        // 例: ユーザーが "c:\home" と入力しても "C:\home" として格納される。
+        if let VirtualPath::Physical(p) = &path {
+            let normalized = self.current_fs.canonicalize_path(p);
+            path = VirtualPath::Physical(normalized);
+        }
+
         // 共有リンク（/:f:/s/ 等）でナビゲートした場合、解決済みの正規 URL に差し替える。
         // 共有リンクのまま current_path に格納すると parent() が誤解析してしまうため。
         if let VirtualPath::SharePoint { url } = &path

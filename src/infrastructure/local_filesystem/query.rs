@@ -2,13 +2,53 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use crate::infrastructure::local_filesystem::validation;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FindClose, FindFirstFileW, FindNextFileW, GetLogicalDrives,
-    WIN32_FIND_DATAW,
+    GetLongPathNameW, WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
+
+/// Win32 の GetLongPathNameW を使ってファイルシステム上の実際のパス表記に正規化する。
+/// GetLongPathNameW はフォルダー名のケーシングを実際のファイルシステム情報で正規化するが、
+/// ドライブレターのケーシングは変更しない仕様のため、別途大文字化する。
+/// パスが存在しない場合など失敗時は入力をそのまま返す。
+pub fn get_long_path_name(path: &Path) -> PathBuf {
+    let path_str = path.to_string_lossy();
+    let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let result_str = unsafe {
+        // None を渡すと必要なバッファサイズ（null 終端含む）を返す
+        let needed = GetLongPathNameW(PCWSTR(path_wide.as_ptr()), None);
+        if needed == 0 {
+            return path.to_path_buf();
+        }
+        let mut buf = vec![0u16; needed as usize];
+        let written = GetLongPathNameW(PCWSTR(path_wide.as_ptr()), Some(&mut buf));
+        if written == 0 || written >= needed {
+            return path.to_path_buf();
+        }
+        String::from_utf16_lossy(&buf[..written as usize]).to_string()
+    };
+    // GetLongPathNameW はドライブレターのケーシングを変更しないため、
+    // "X:\" 形式のパス先頭を大文字に正規化する。
+    let normalized = uppercase_drive_letter(&result_str);
+    PathBuf::from(normalized)
+}
+
+fn uppercase_drive_letter(path: &str) -> String {
+    let mut chars = path.chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), Some(':')) if letter.is_ascii_alphabetic() => {
+            let mut result = String::with_capacity(path.len());
+            result.push(letter.to_ascii_uppercase());
+            result.push(':');
+            result.push_str(chars.as_str());
+            result
+        }
+        _ => path.to_string(),
+    }
+}
 
 pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
     // パスの各コンポーネントを検証

@@ -117,6 +117,12 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// パスをファイルシステム上の実際の表記（大文字小文字含む）に正規化して返す。
+    /// 対応していないファイルシステムでは入力をそのまま返す。
+    fn canonicalize_path(&self, path: &Path) -> PathBuf {
+        path.to_path_buf()
+    }
+
     /// Open a path for reading bytes
     fn open_read(&self, _path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         Err(AppError::Io(std::io::Error::new(
