@@ -270,13 +270,7 @@ impl TabControl {
                             // ×ボタンクリック → 親に閉じるメッセージを送信
                             if let Ok(parent) = GetParent(window) {
                                 let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
-                                let pane_idx = if ctrl_id
-                                    == crate::presentation::constants::id::TAB_CONTROL_1
-                                {
-                                    0usize
-                                } else {
-                                    1usize
-                                };
+                                let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
                                 let _ = SendMessageW(
                                     parent,
                                     crate::presentation::windows::main_window::WM_APP_CLOSE_TAB,
@@ -294,13 +288,7 @@ impl TabControl {
                             );
                             if let Ok(parent) = GetParent(window) {
                                 let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
-                                let pane_idx = if ctrl_id
-                                    == crate::presentation::constants::id::TAB_CONTROL_1
-                                {
-                                    0usize
-                                } else {
-                                    1usize
-                                };
+                                let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
                                 let _ = SendMessageW(
                                     parent,
                                     crate::presentation::windows::main_window::WM_APP_TAB_SELECTED,
@@ -324,12 +312,7 @@ impl TabControl {
                         && let Ok(parent) = GetParent(window)
                     {
                         let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
-                        let pane_idx =
-                            if ctrl_id == crate::presentation::constants::id::TAB_CONTROL_1 {
-                                0usize
-                            } else {
-                                1usize
-                            };
+                        let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
                         let _ = SendMessageW(
                             parent,
                             crate::presentation::windows::main_window::WM_APP_CLOSE_TAB,
@@ -725,6 +708,14 @@ unsafe fn draw_close_button(hdc: HDC, rect: &RECT, color: COLORREF, dpi: u32) {
 
         SelectObject(hdc, old_pen);
         let _ = DeleteObject(pen.into());
+    }
+}
+
+fn ctrl_id_to_pane_idx(ctrl_id: i32) -> usize {
+    if ctrl_id == crate::presentation::constants::id::TAB_CONTROL_1 {
+        0
+    } else {
+        1
     }
 }
 
