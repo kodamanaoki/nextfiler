@@ -47,7 +47,8 @@ impl KeyboardHandler {
             }
         }
 
-        if let Some(path_str) = path_to_navigate {
+        if let Some(raw_path) = path_to_navigate {
+            let path_str = Self::normalize_drive_letter_input(&raw_path);
             let active_idx = state.ui.pane_manager.active_pane_index;
             let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
             match state.ui.pane_manager.panes[active_idx]
@@ -135,6 +136,30 @@ impl KeyboardHandler {
         Some(LRESULT(0))
     }
 
+    fn normalize_drive_letter_input(input: &str) -> String {
+        let trimmed = input.trim();
+        // "C" または "c" -> "C:\"
+        if trimmed.len() == 1
+            && trimmed
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphabetic())
+                .unwrap_or(false)
+        {
+            return format!("{}:\\", trimmed.to_uppercase());
+        }
+        // "C:" または "c:" -> "C:\"
+        if trimmed.len() == 2 {
+            let mut chars = trimmed.chars();
+            let letter = chars.next().unwrap();
+            let colon = chars.next().unwrap();
+            if letter.is_ascii_alphabetic() && colon == ':' {
+                return format!("{}:\\", letter.to_uppercase());
+            }
+        }
+        input.to_string()
+    }
+
     fn handle_l_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
         let active_idx = state.ui.pane_manager.active_pane_index;
         let current_path_str = state.ui.pane_manager.panes[active_idx]
@@ -146,7 +171,7 @@ impl KeyboardHandler {
             window,
             state.services.history_manager.clone(),
         );
-        if let Some(target_path) = dialog
+        if let Some(raw_path) = dialog
             .show(
                 "Go to Location",
                 &current_path_str,
@@ -158,6 +183,7 @@ impl KeyboardHandler {
                 None
             })
         {
+            let target_path = Self::normalize_drive_letter_input(&raw_path);
             state
                 .services
                 .history_manager
