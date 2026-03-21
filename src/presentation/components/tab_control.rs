@@ -1,5 +1,3 @@
-pub mod close_button;
-
 use crate::presentation::components::specs::TabControlOperation;
 use crate::presentation::constants::layout::{
     TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_GAP, TAB_CONTROL_HEIGHT, TAB_CORNER_RADIUS, TAB_ICON_GAP,
@@ -554,12 +552,6 @@ impl TabControlOperation for TabControl {
             self.state.selected_index = Some(index);
             self.invalidate();
         }
-    }
-
-    fn apply_font(&mut self, font: HFONT) {
-        self.state.font = font;
-        self.recompute_layout();
-        self.invalidate();
     }
 
     fn apply_theme(&mut self, theme: &Theme, font: HFONT) {

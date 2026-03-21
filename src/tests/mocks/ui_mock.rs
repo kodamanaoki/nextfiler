@@ -247,7 +247,6 @@ impl TabControlOperation for MockTabControl {
             .push(format!("set_current_sel({})", index));
         *self.current_sel.lock().unwrap() = index;
     }
-    fn apply_font(&mut self, _font: HFONT) {}
     fn apply_theme(&mut self, _theme: &Theme, _font: HFONT) {}
     fn set_dpi(&mut self, _dpi: u32) {}
     fn hit_test(&self, _pt: POINT) -> Option<usize> {
