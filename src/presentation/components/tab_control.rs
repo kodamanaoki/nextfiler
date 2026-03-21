@@ -928,4 +928,14 @@ mod tests {
         tc.insert_tab(0, "B", None);
         assert_eq!(tc.state.selected_index, Some(1));
     }
+
+    #[test]
+    fn test_ampersand_in_tab_name_is_stored_as_is() {
+        let mut tc = make_tab_control();
+        tc.insert_tab(0, "A&B Project", None);
+        assert_eq!(tc.state.items[0].caption, "A&B Project");
+
+        tc.set_item_text(0, "C&D");
+        assert_eq!(tc.state.items[0].caption, "C&D");
+    }
 }
