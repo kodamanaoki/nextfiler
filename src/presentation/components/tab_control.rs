@@ -575,20 +575,6 @@ impl TabControlOperation for TabControl {
     }
 }
 
-impl TabControl {
-    /// テスト向け: layouts への読み取りアクセスを提供する。
-    #[cfg(test)]
-    fn layouts(&self) -> &[TabLayout] {
-        &self.state.layouts
-    }
-
-    /// テスト向け: measure_text_width の公開ラッパー。
-    #[cfg(test)]
-    fn measure_text_width_pub(&self, text: &str) -> i32 {
-        self.measure_text_width(text)
-    }
-}
-
 impl Drop for TabControl {
     fn drop(&mut self) {
         // GWLP_USERDATA をクリアして、ウィンドウが破棄後に dangling pointer が参照されないようにする
