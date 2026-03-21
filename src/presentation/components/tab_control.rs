@@ -186,9 +186,7 @@ impl TabControl {
                 }
                 WM_MOUSEMOVE => {
                     let state = &mut *state_ptr;
-                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    let pt = POINT { x, y };
+                    let pt = lparam_to_point(lparam);
 
                     // ホバー中タブを特定
                     let new_tab = state
@@ -248,9 +246,7 @@ impl TabControl {
                 }
                 WM_LBUTTONDOWN => {
                     let state = &mut *state_ptr;
-                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    let pt = POINT { x, y };
+                    let pt = lparam_to_point(lparam);
                     state.pressed_tab_index = state
                         .layouts
                         .iter()
@@ -261,9 +257,7 @@ impl TabControl {
                 WM_LBUTTONUP => {
                     let _ = ReleaseCapture();
                     let state = &mut *state_ptr;
-                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    let pt = POINT { x, y };
+                    let pt = lparam_to_point(lparam);
                     let released_on = state
                         .layouts
                         .iter()
@@ -321,9 +315,7 @@ impl TabControl {
                 }
                 WM_MBUTTONUP => {
                     let state = &*state_ptr;
-                    let x = (lparam.0 & 0xFFFF) as i16 as i32;
-                    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                    let pt = POINT { x, y };
+                    let pt = lparam_to_point(lparam);
                     let tab_idx = state
                         .layouts
                         .iter()
@@ -733,6 +725,13 @@ unsafe fn draw_close_button(hdc: HDC, rect: &RECT, color: COLORREF, dpi: u32) {
 
         SelectObject(hdc, old_pen);
         let _ = DeleteObject(pen.into());
+    }
+}
+
+fn lparam_to_point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: (lparam.0 & 0xFFFF) as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
     }
 }
 
