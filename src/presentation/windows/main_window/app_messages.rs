@@ -51,11 +51,12 @@ pub unsafe fn handle(
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
     use crate::presentation::constants::msg::{
-        WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODB_TOKEN_REFRESHED,
-        WM_APP_OFFSET_ODP_LOGIN_ERROR, WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
-        WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODP_TOKEN_REFRESHED,
-        WM_APP_OFFSET_SP_LOGIN_ERROR, WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-        WM_APP_OFFSET_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_TOKEN_REFRESHED,
+        WM_APP_OFFSET_KEY_EVENT, WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED,
+        WM_APP_OFFSET_ODB_TOKEN_REFRESHED, WM_APP_OFFSET_ODP_LOGIN_ERROR,
+        WM_APP_OFFSET_ODP_LOGIN_SUCCESS, WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED,
+        WM_APP_OFFSET_ODP_TOKEN_REFRESHED, WM_APP_OFFSET_SP_LOGIN_ERROR,
+        WM_APP_OFFSET_SP_LOGIN_SUCCESS, WM_APP_OFFSET_TOKEN_REFRESH_FAILED,
+        WM_APP_OFFSET_TOKEN_REFRESHED,
     };
     use crate::presentation::windows::main_window::{
         WM_APP_CLOSE_TAB, WM_APP_SYNC_TREE, WM_APP_TAB_SELECTED,
@@ -66,26 +67,13 @@ pub unsafe fn handle(
     let wm_app_sp_login_error = WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR;
     let wm_app_odp_login_success = WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS;
     let wm_app_odp_login_error = WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR;
-    let wm_app_token_refreshed = crate::presentation::windows::main_window::WM_APP_KEY_EVENT
-        - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
-        + WM_APP_OFFSET_TOKEN_REFRESHED;
-    let wm_app_token_refresh_failed = crate::presentation::windows::main_window::WM_APP_KEY_EVENT
-        - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
-        + WM_APP_OFFSET_TOKEN_REFRESH_FAILED;
-    let wm_app_odb_token_refreshed = crate::presentation::windows::main_window::WM_APP_KEY_EVENT
-        - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
-        + WM_APP_OFFSET_ODB_TOKEN_REFRESHED;
-    let wm_app_odb_token_refresh_failed =
-        crate::presentation::windows::main_window::WM_APP_KEY_EVENT
-            - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
-            + WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED;
-    let wm_app_odp_token_refreshed = crate::presentation::windows::main_window::WM_APP_KEY_EVENT
-        - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
-        + WM_APP_OFFSET_ODP_TOKEN_REFRESHED;
-    let wm_app_odp_token_refresh_failed =
-        crate::presentation::windows::main_window::WM_APP_KEY_EVENT
-            - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT
-            + WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED;
+    let wm_app_base = WM_APP_KEY_EVENT - WM_APP_OFFSET_KEY_EVENT;
+    let wm_app_token_refreshed = wm_app_base + WM_APP_OFFSET_TOKEN_REFRESHED;
+    let wm_app_token_refresh_failed = wm_app_base + WM_APP_OFFSET_TOKEN_REFRESH_FAILED;
+    let wm_app_odb_token_refreshed = wm_app_base + WM_APP_OFFSET_ODB_TOKEN_REFRESHED;
+    let wm_app_odb_token_refresh_failed = wm_app_base + WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED;
+    let wm_app_odp_token_refreshed = wm_app_base + WM_APP_OFFSET_ODP_TOKEN_REFRESHED;
+    let wm_app_odp_token_refresh_failed = wm_app_base + WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED;
 
     if msg == wm_app_token_refreshed {
         log::info!("Token refreshed successfully in background");
