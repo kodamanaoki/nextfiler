@@ -8,11 +8,13 @@ use crate::presentation::constants::layout::{
 use crate::presentation::theme::{TabColors, Theme};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CombineRgn, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
-    CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush, DT_END_ELLIPSIS, DT_SINGLELINE,
-    DT_NOPREFIX, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FillRgn, GetDC,
-    GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HRGN, LineTo, MoveToEx, PAINTSTRUCT, PS_SOLID,
-    PtInRect, RGN_OR, ReleaseDC, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BS_SOLID, BeginPaint, BeginPath, BitBlt, CombineRgn, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush,
+    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
+    EndPaint, EndPath, ExtCreatePen, FillRect, FillRgn, GetDC, GetTextExtentPoint32W, HBRUSH, HDC,
+    HFONT, HRGN, LOGBRUSH, LineTo, MoveToEx, PAINTSTRUCT, PS_ENDCAP_SQUARE, PS_GEOMETRIC,
+    PS_JOIN_MITER, PS_SOLID, PtInRect, RGN_OR, ReleaseDC, SRCCOPY, SelectObject, SetBkMode,
+    SetTextColor, StrokePath, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -725,21 +727,31 @@ unsafe fn draw_tab(
 /// ×ボタンを 2 本の斜め線で描画する。
 unsafe fn draw_close_button(hdc: HDC, rect: &RECT, color: COLORREF, dpi: u32) {
     unsafe {
-        // ペン幅: 96dpi で約 1.5px 相当
-        let pen_width = ((dpi as i32 * 15) / (96 * 10)).max(1);
-        let pen = CreatePen(PS_SOLID, pen_width, color);
+        // ペン幅: 96dpi で 2px、DPI に比例してスケール
+        let pen_width = (dpi as i32 * 2 / 96).max(2);
+        let lb = LOGBRUSH {
+            lbStyle: BS_SOLID,
+            lbColor: color,
+            lbHatch: 0,
+        };
+        let pen = ExtCreatePen(
+            PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_SQUARE | PS_JOIN_MITER,
+            pen_width as u32,
+            &lb,
+            None,
+        );
         let old_pen = SelectObject(hdc, pen.into());
 
         let m = (rect.right - rect.left) / 4;
-        // LineTo は終点 exclusive のため補正が必要だが、n px ペンは最後の論理ピクセルが
-        // 視覚的に floor(n/2) px 延長されるため、補正量はペン幅を考慮する必要がある。
-        //   correction = 1 - pen_width / 2  （整数除算）
-        //   pen_width=1 → +1、pen_width=2 → 0、pen_width=3 → 0 ...
-        let c = 1 - pen_width / 2;
+        // BeginPath + StrokePath でパスを定義してから一括描画する。
+        // StrokePath は両端を対称に扱うため LineTo exclusive の非対称問題が生じない。
+        let _ = BeginPath(hdc);
         let _ = MoveToEx(hdc, rect.left + m, rect.top + m, None);
-        let _ = LineTo(hdc, rect.right - m + c, rect.bottom - m + c);
+        let _ = LineTo(hdc, rect.right - m, rect.bottom - m);
         let _ = MoveToEx(hdc, rect.left + m, rect.bottom - m, None);
-        let _ = LineTo(hdc, rect.right - m + c, rect.top + m - c);
+        let _ = LineTo(hdc, rect.right - m, rect.top + m);
+        let _ = EndPath(hdc);
+        let _ = StrokePath(hdc);
 
         SelectObject(hdc, old_pen);
         let _ = DeleteObject(pen.into());
