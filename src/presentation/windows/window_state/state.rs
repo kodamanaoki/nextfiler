@@ -7,6 +7,7 @@ use super::ui_components::UIComponents;
 use crate::application::auth_service::AuthService;
 use crate::application::file_service::{FileOperationNotifier, FileService};
 use crate::application::history_manager::HistoryManager;
+use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
 use crate::domain::config::ConfigStore;
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
@@ -24,6 +25,7 @@ pub struct WindowServices {
     pub onedrive_business_auth_service: Option<Arc<AuthService>>,
     pub onedrive_personal_auth_service: Option<Arc<AuthService>>,
     pub history_manager: Arc<HistoryManager>,
+    pub registered_folder_manager: Arc<RegisteredFolderManager>,
     pub config_repository: Option<Arc<dyn ConfigStore>>,
     pub file_system: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,

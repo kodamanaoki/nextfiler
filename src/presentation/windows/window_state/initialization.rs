@@ -6,6 +6,7 @@ use super::theme_state::ThemeState;
 use super::tree_view_state::TreeViewState;
 use super::ui_components::UIComponents;
 use crate::application::history_manager::HistoryManager;
+use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
 use crate::domain::config::AppConfig;
 
@@ -41,6 +42,7 @@ impl WindowState {
         shell_fs: Arc<dyn FileSystem>,
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
         history_manager: Arc<HistoryManager>,
+        registered_folder_manager: Arc<RegisteredFolderManager>,
         config_store: Arc<dyn crate::domain::config::ConfigStore>,
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
@@ -189,6 +191,7 @@ impl WindowState {
             onedrive_business_auth_service,
             onedrive_personal_auth_service,
             history_manager,
+            registered_folder_manager,
             config_repository: Some(config_store),
             file_system: fs,
             shell_fs,

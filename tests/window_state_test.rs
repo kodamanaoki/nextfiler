@@ -1,5 +1,6 @@
 ﻿use nextfiler::application::file_service::FileService;
 use nextfiler::application::history_manager::HistoryManager;
+use nextfiler::application::registered_folder_manager::RegisteredFolderManager;
 use nextfiler::domain::archive_provider::ArchiveFileSystemFactory;
 use nextfiler::domain::config::AppConfig;
 use nextfiler::presentation::constants::file_op;
@@ -24,6 +25,7 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
     let config = AppConfig::default();
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
     let history_manager = Arc::new(HistoryManager::new());
+    let registered_folder_manager = Arc::new(RegisteredFolderManager::new());
     let factory = Box::new(MockFactory);
     let providers = vec![];
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
@@ -38,6 +40,7 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
         fs.clone(), // shell_fs
         None,       // sharepoint_fs
         history_manager,
+        registered_folder_manager,
         config_store,
         factory,
         providers,

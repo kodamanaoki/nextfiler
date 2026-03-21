@@ -62,9 +62,9 @@ impl MainWindowInitializer {
             for h in history {
                 ab.add_history(&h);
             }
-            let registered = state.services.history_manager.get_registered();
+            let registered = state.services.registered_folder_manager.get();
             for r in registered {
-                ab.add_history(&r);
+                ab.add_history(&r.path);
             }
             state.ui.ui_components.address_bar = Some(ab);
         }

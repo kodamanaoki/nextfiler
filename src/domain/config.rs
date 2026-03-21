@@ -5,6 +5,30 @@ pub trait ConfigStore: Send + Sync {
     fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>>;
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct RegisteredFolder {
+    pub path: String,
+    pub label: Option<String>,
+}
+
+impl RegisteredFolder {
+    pub fn new(path: String) -> Self {
+        Self { path, label: None }
+    }
+
+    /// UI表示に使う文字列を返す。label が None の場合はパスの末尾コンポーネントを使う。
+    pub fn display_label(&self) -> &str {
+        if let Some(label) = &self.label {
+            label
+        } else {
+            self.path
+                .rsplit(['\\', '/'])
+                .find(|s| !s.is_empty())
+                .unwrap_or(&self.path)
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize, Debug, Clone)]
 pub struct AppConfig {
     pub window: WindowConfig,
@@ -13,6 +37,7 @@ pub struct AppConfig {
     pub history: Option<HistoryConfig>,
     pub sharepoint: Option<SharePointConfig>,
     pub onedrive: Option<OneDriveConfig>,
+    pub registered_folders: Option<Vec<RegisteredFolder>>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -20,7 +45,6 @@ pub struct HistoryConfig {
     pub history: Vec<String>,
     pub current_index: usize,
     pub input_history: Vec<String>,
-    pub registered: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -163,7 +187,6 @@ mod tests {
     fn test_history_config_default() {
         let config = HistoryConfig::default();
         assert!(config.history.is_empty());
-        assert!(config.registered.is_empty());
     }
 
     #[test]
@@ -173,9 +196,9 @@ mod tests {
             history: vec!["C:\\test1".to_string(), "C:\\test2".to_string()],
             current_index: 1,
             input_history: vec!["C:\\input".to_string()],
-            registered: vec!["D:\\data".to_string()],
         };
         config.history = Some(history_config);
+        config.registered_folders = Some(vec![RegisteredFolder::new("D:\\data".to_string())]);
 
         let toml_str = toml::to_string(&config).expect("Failed to serialize");
         let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
@@ -186,7 +209,29 @@ mod tests {
         assert_eq!(history.current_index, 1);
         assert_eq!(history.input_history.len(), 1);
         assert_eq!(history.input_history[0], "C:\\input");
-        assert_eq!(history.registered[0], "D:\\data");
+        let folders = loaded
+            .registered_folders
+            .expect("registered_folders should be present");
+        assert_eq!(folders[0].path, "D:\\data");
+    }
+
+    #[test]
+    fn test_registered_folder_display_label_with_label() {
+        let mut f = RegisteredFolder::new("C:\\Projects\\foo".to_string());
+        f.label = Some("プロジェクト".to_string());
+        assert_eq!(f.display_label(), "プロジェクト");
+    }
+
+    #[test]
+    fn test_registered_folder_display_label_no_label() {
+        let f = RegisteredFolder::new("C:\\Projects\\foo".to_string());
+        assert_eq!(f.display_label(), "foo");
+    }
+
+    #[test]
+    fn test_registered_folder_display_label_no_label_forward_slash() {
+        let f = RegisteredFolder::new("sharepoint://sites/data".to_string());
+        assert_eq!(f.display_label(), "data");
     }
 
     #[test]

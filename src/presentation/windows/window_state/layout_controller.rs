@@ -224,6 +224,14 @@ impl LayoutController {
             // Save history
             config.history = Some(state.services.history_manager.to_config());
 
+            // Save registered folders
+            let folders = state.services.registered_folder_manager.to_vec();
+            config.registered_folders = if folders.is_empty() {
+                None
+            } else {
+                Some(folders)
+            };
+
             if let Err(e) = repo.save(&config) {
                 log::error!("Failed to save config: {:?}", e);
             }

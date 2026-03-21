@@ -23,6 +23,8 @@ impl TestSetup {
         ]));
         let config = AppConfig::default();
         let history_manager = Arc::new(crate::application::history_manager::HistoryManager::new());
+        let registered_folder_manager =
+            Arc::new(crate::application::registered_folder_manager::RegisteredFolderManager::new());
         let factory = Box::new(MockFactory);
         let providers = vec![];
         let notifier = Arc::new(crate::tests::mocks::CapturingFileOperationNotifier::new());
@@ -39,6 +41,7 @@ impl TestSetup {
             fs.clone(), // shell_fs
             None,       // sharepoint_fs
             history_manager,
+            registered_folder_manager,
             config_store,
             factory,
             providers,

@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests {
     use nextfiler::application::history_manager::HistoryManager;
+    use nextfiler::application::registered_folder_manager::RegisteredFolderManager;
     use nextfiler::domain::config::HistoryConfig;
 
     #[test]
@@ -27,8 +28,6 @@ mod tests {
         new_manager.load_state(&config);
 
         // 4. Verify restored state logic
-        // HistoryManager itself doesn't expose get_navigation_history publicly directly in a way intended for this test usually,
-        // but we can check if to_config returns the same state.
         let restored_config = new_manager.to_config();
         assert_eq!(restored_config.history, history);
         assert_eq!(restored_config.current_index, index);
@@ -36,53 +35,65 @@ mod tests {
 
     #[test]
     fn test_input_history_and_registered_persistence() {
-        // add_history / add_registered API で積んだ状態が to_config → load_state を経て正確に復元される
-        let manager = HistoryManager::new();
-        manager.add_history("C:\\Work".to_string());
-        manager.add_history("C:\\Projects".to_string());
-        manager.add_history("C:\\Temp".to_string());
-        manager.add_registered("D:\\Shared".to_string());
-        manager.add_registered("E:\\Backup".to_string());
+        // add_history / add API で積んだ状態が to_config → load_state を経て正確に復元される
+        let history_manager = HistoryManager::new();
+        history_manager.add_history("C:\\Work".to_string());
+        history_manager.add_history("C:\\Projects".to_string());
+        history_manager.add_history("C:\\Temp".to_string());
 
-        let config = manager.to_config();
+        let folder_manager = RegisteredFolderManager::new();
+        folder_manager.add("D:\\Shared".to_string());
+        folder_manager.add("E:\\Backup".to_string());
+
+        let config = history_manager.to_config();
+        let folders = folder_manager.to_vec();
 
         // 新しいマネージャーにリストア
-        let restored = HistoryManager::new();
-        restored.load_state(&config);
+        let restored_history = HistoryManager::new();
+        restored_history.load_state(&config);
+        let restored_folders = RegisteredFolderManager::new();
+        restored_folders.load_state(&folders);
 
-        let input = restored.get_history();
+        let input = restored_history.get_history();
         assert_eq!(input.len(), 3);
         // add_history は最後に追加したものが先頭
         assert_eq!(input[0], "C:\\Temp");
         assert_eq!(input[1], "C:\\Projects");
         assert_eq!(input[2], "C:\\Work");
 
-        let reg = restored.get_registered();
+        let reg = restored_folders.get();
         assert_eq!(reg.len(), 2);
-        assert_eq!(reg[0], "D:\\Shared");
-        assert_eq!(reg[1], "E:\\Backup");
+        assert_eq!(reg[0].path, "D:\\Shared");
+        assert_eq!(reg[1].path, "E:\\Backup");
     }
 
     #[test]
     fn test_all_history_types_persist_together() {
         // ナビ履歴・入力履歴・登録フォルダの3種類が同時に正しく永続化される
-        let manager = HistoryManager::new();
-        manager.save_navigation_history(vec!["C:\\a".to_string(), "C:\\b".to_string()], 1);
-        manager.add_history("C:\\input1".to_string());
-        manager.add_registered("C:\\fav1".to_string());
+        let history_manager = HistoryManager::new();
+        history_manager.save_navigation_history(vec!["C:\\a".to_string(), "C:\\b".to_string()], 1);
+        history_manager.add_history("C:\\input1".to_string());
 
-        let config = manager.to_config();
-        let restored = HistoryManager::new();
-        restored.load_state(&config);
+        let folder_manager = RegisteredFolderManager::new();
+        folder_manager.add("C:\\fav1".to_string());
 
-        let (nav, idx) = restored.get_navigation_history();
+        let config = history_manager.to_config();
+        let folders = folder_manager.to_vec();
+
+        let restored_history = HistoryManager::new();
+        restored_history.load_state(&config);
+        let restored_folders = RegisteredFolderManager::new();
+        restored_folders.load_state(&folders);
+
+        let (nav, idx) = restored_history.get_navigation_history();
         assert_eq!(nav, vec!["C:\\a", "C:\\b"]);
         assert_eq!(idx, 1);
 
-        let input = restored.get_history();
+        let input = restored_history.get_history();
         assert_eq!(input, vec!["C:\\input1"]);
 
-        let reg = restored.get_registered();
-        assert_eq!(reg, vec!["C:\\fav1"]);
+        let reg = restored_folders.get();
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg[0].path, "C:\\fav1");
     }
 }

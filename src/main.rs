@@ -1,5 +1,6 @@
 use nextfiler::application::auth_service::AuthService;
 use nextfiler::application::history_manager::HistoryManager;
+use nextfiler::application::registered_folder_manager::RegisteredFolderManager;
 use nextfiler::domain::archive_provider::ArchiveProvider;
 use nextfiler::domain::config::ConfigStore;
 use nextfiler::infrastructure;
@@ -30,6 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fs = Arc::new(LocalFileSystem);
     let shell_fs = Arc::new(nextfiler::infrastructure::shell_filesystem::ShellFileSystem::new());
     let history_manager = Arc::new(HistoryManager::new());
+    let registered_folder_manager = Arc::new(RegisteredFolderManager::new());
 
     let factory = Box::new(ArchiveFileSystemFactoryImpl);
     let zip_provider = Arc::new(ZipArchiveProvider);
@@ -93,6 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs,
         shell_fs,
         history_manager,
+        registered_folder_manager,
         config_store,
         factory,
         providers,

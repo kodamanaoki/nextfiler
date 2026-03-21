@@ -8,7 +8,6 @@ const MAX_HISTORY: usize = 10;
 pub struct HistoryManager {
     input_history: Mutex<VecDeque<String>>, // Past entries for input (e.g. dialogs)
     navigation_history: Mutex<(Vec<String>, usize)>, // Navigation stack for main window
-    registered: Mutex<Vec<String>>,         // Favorites (registered folders)
 }
 
 impl Default for HistoryManager {
@@ -22,7 +21,6 @@ impl HistoryManager {
         Self {
             input_history: Mutex::new(VecDeque::new()),
             navigation_history: Mutex::new((Vec::new(), 0)),
-            registered: Mutex::new(Vec::new()),
         }
     }
 
@@ -47,24 +45,6 @@ impl HistoryManager {
             .lock()
             .expect(&crate::fl!("error-mutex-poison-history"));
         hist.iter().cloned().collect()
-    }
-
-    pub fn add_registered(&self, path: String) {
-        let mut reg = self
-            .registered
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
-        if !reg.contains(&path) {
-            reg.push(path);
-        }
-    }
-
-    pub fn get_registered(&self) -> Vec<String> {
-        let reg = self
-            .registered
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
-        reg.clone()
     }
 
     pub fn save_navigation_history(&self, history: Vec<String>, current_index: usize) {
@@ -106,17 +86,6 @@ impl HistoryManager {
                 .expect(&crate::fl!("error-mutex-poison-nav-history"));
             *nav_hist = (config.history.clone(), config.current_index);
         }
-
-        {
-            let mut reg = self
-                .registered
-                .lock()
-                .expect(&crate::fl!("error-mutex-poison-registered"));
-            reg.clear();
-            for item in &config.registered {
-                reg.push(item.clone());
-            }
-        }
     }
 
     pub fn to_config(&self) -> HistoryConfig {
@@ -128,16 +97,11 @@ impl HistoryManager {
             .navigation_history
             .lock()
             .expect(&crate::fl!("error-mutex-poison-nav-history"));
-        let reg = self
-            .registered
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
 
         HistoryConfig {
             history: nav_hist.0.clone(),
             current_index: nav_hist.1,
             input_history: input_hist.iter().cloned().collect(),
-            registered: reg.clone(),
         }
     }
 }
@@ -172,30 +136,11 @@ mod tests {
     }
 
     #[test]
-    fn test_registered_duplication() {
-        let manager = HistoryManager::new();
-        manager.add_registered("path/a".to_string());
-        manager.add_registered("path/a".to_string());
-
-        let registered = manager.get_registered();
-        assert_eq!(registered.len(), 1);
-        assert_eq!(registered[0], "path/a");
-    }
-
-    #[test]
     fn test_history_empty_initially() {
         // 初期状態では履歴が空であることを確認
         let manager = HistoryManager::new();
         let history = manager.get_history();
         assert!(history.is_empty());
-    }
-
-    #[test]
-    fn test_registered_empty_initially() {
-        // 初期状態では登録フォルダが空であることを確認
-        let manager = HistoryManager::new();
-        let registered = manager.get_registered();
-        assert!(registered.is_empty());
     }
 
     #[test]
@@ -215,26 +160,12 @@ mod tests {
     }
 
     #[test]
-    fn test_registered_order_preserved() {
-        let manager = HistoryManager::new();
-        // Add a, then b.
-        // Expect: a, b (Insertion order)
-        manager.add_registered("path/a".to_string());
-        manager.add_registered("path/b".to_string());
-
-        let registered = manager.get_registered();
-        assert_eq!(registered.len(), 2);
-        assert_eq!(registered[0], "path/a");
-        assert_eq!(registered[1], "path/b");
-    }
-    #[test]
     fn test_load_and_export_state() {
         let manager = HistoryManager::new();
         let config = HistoryConfig {
             input_history: vec!["path/1".to_string(), "path/2".to_string()],
             history: vec!["nav/1".to_string()],
             current_index: 0,
-            registered: vec!["reg/1".to_string()],
         };
 
         manager.load_state(&config);
@@ -244,15 +175,10 @@ mod tests {
         assert_eq!(history[0], "path/1");
         assert_eq!(history[1], "path/2");
 
-        let registered = manager.get_registered();
-        assert_eq!(registered.len(), 1);
-        assert_eq!(registered[0], "reg/1");
-
         let exported = manager.to_config();
         assert_eq!(exported.input_history.len(), 2);
         assert_eq!(exported.history.len(), 1);
         assert_eq!(exported.history[0], "nav/1");
-        assert_eq!(exported.registered.len(), 1);
     }
 
     #[test]
@@ -264,7 +190,6 @@ mod tests {
             input_history: vec!["old/1".to_string(), "old/2".to_string()],
             history: vec!["nav/old".to_string()],
             current_index: 0,
-            registered: vec!["reg/old".to_string()],
         };
         manager.load_state(&first);
 
@@ -272,17 +197,12 @@ mod tests {
             input_history: vec!["new/1".to_string()],
             history: vec!["nav/new".to_string()],
             current_index: 0,
-            registered: vec!["reg/new".to_string()],
         };
         manager.load_state(&second);
 
         let history = manager.get_history();
         assert_eq!(history.len(), 1, "2回目のload_stateで1件になるはず");
         assert_eq!(history[0], "new/1");
-
-        let registered = manager.get_registered();
-        assert_eq!(registered.len(), 1);
-        assert_eq!(registered[0], "reg/new");
     }
 
     #[test]
@@ -297,7 +217,6 @@ mod tests {
             ],
             history: vec![],
             current_index: 0,
-            registered: vec![],
         };
         manager.load_state(&config);
 

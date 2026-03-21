@@ -572,6 +572,9 @@ mod tests {
             onedrive_business_auth_service: None,
             onedrive_personal_auth_service: None,
             history_manager: history_manager.clone(),
+            registered_folder_manager: Arc::new(
+                crate::application::registered_folder_manager::RegisteredFolderManager::new(),
+            ),
             config_repository: None,
             file_system: file_system.clone(),
             shell_fs: file_system.clone(),

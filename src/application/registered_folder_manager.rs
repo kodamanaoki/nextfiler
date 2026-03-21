@@ -1,0 +1,205 @@
+use std::sync::Mutex;
+
+use crate::domain::config::RegisteredFolder;
+
+pub struct RegisteredFolderManager {
+    folders: Mutex<Vec<RegisteredFolder>>,
+}
+
+impl Default for RegisteredFolderManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RegisteredFolderManager {
+    pub fn new() -> Self {
+        Self {
+            folders: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 登録フォルダーを追加する。同一パスが既にある場合は追加しない。
+    pub fn add(&self, path: String) {
+        let mut folders = self
+            .folders
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"));
+        if !folders.iter().any(|f| f.path == path) {
+            folders.push(RegisteredFolder::new(path));
+        }
+    }
+
+    /// 登録フォルダーの一覧を返す。
+    pub fn get(&self) -> Vec<RegisteredFolder> {
+        self.folders
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"))
+            .clone()
+    }
+
+    /// 指定パスの登録フォルダーを削除する。存在しない場合は何もしない。
+    pub fn remove(&self, path: &str) {
+        let mut folders = self
+            .folders
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"));
+        folders.retain(|f| f.path != path);
+    }
+
+    /// 指定パスの登録フォルダーのラベルを設定する。None を渡すとラベルをクリアする。
+    /// パスが見つからない場合は何もしない。
+    pub fn rename(&self, path: &str, label: Option<String>) {
+        let mut folders = self
+            .folders
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"));
+        if let Some(folder) = folders.iter_mut().find(|f| f.path == path) {
+            folder.label = label;
+        }
+    }
+
+    /// 設定から状態を読み込む。既存の内容を置き換える。
+    pub fn load_state(&self, folders: &[RegisteredFolder]) {
+        let mut guard = self
+            .folders
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"));
+        guard.clear();
+        for f in folders {
+            guard.push(f.clone());
+        }
+    }
+
+    /// 現在の状態を Vec<RegisteredFolder> として返す（設定保存用）。
+    pub fn to_vec(&self) -> Vec<RegisteredFolder> {
+        self.folders
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"))
+            .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_add_and_get() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\Projects".to_string());
+        manager.add("D:\\Data".to_string());
+
+        let folders = manager.get();
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].path, "C:\\Projects");
+        assert_eq!(folders[1].path, "D:\\Data");
+    }
+
+    #[test]
+    fn test_add_deduplication() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\Projects".to_string());
+        manager.add("C:\\Projects".to_string());
+
+        let folders = manager.get();
+        assert_eq!(folders.len(), 1);
+    }
+
+    #[test]
+    fn test_empty_initially() {
+        let manager = RegisteredFolderManager::new();
+        assert!(manager.get().is_empty());
+    }
+
+    #[test]
+    fn test_remove() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\a".to_string());
+        manager.add("C:\\b".to_string());
+        manager.remove("C:\\a");
+
+        let folders = manager.get();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].path, "C:\\b");
+    }
+
+    #[test]
+    fn test_remove_nonexistent_is_noop() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\a".to_string());
+        manager.remove("C:\\nonexistent");
+
+        assert_eq!(manager.get().len(), 1);
+    }
+
+    #[test]
+    fn test_rename_sets_label() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\Projects".to_string());
+        manager.rename("C:\\Projects", Some("仕事".to_string()));
+
+        let folders = manager.get();
+        assert_eq!(folders[0].label, Some("仕事".to_string()));
+    }
+
+    #[test]
+    fn test_rename_clears_label() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\Projects".to_string());
+        manager.rename("C:\\Projects", Some("仕事".to_string()));
+        manager.rename("C:\\Projects", None);
+
+        let folders = manager.get();
+        assert_eq!(folders[0].label, None);
+    }
+
+    #[test]
+    fn test_rename_nonexistent_is_noop() {
+        let manager = RegisteredFolderManager::new();
+        manager.rename("C:\\nonexistent", Some("test".to_string()));
+        assert!(manager.get().is_empty());
+    }
+
+    #[test]
+    fn test_load_state_replaces_existing() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\old".to_string());
+
+        let new_folders = vec![
+            RegisteredFolder::new("C:\\new1".to_string()),
+            RegisteredFolder::new("C:\\new2".to_string()),
+        ];
+        manager.load_state(&new_folders);
+
+        let folders = manager.get();
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].path, "C:\\new1");
+        assert_eq!(folders[1].path, "C:\\new2");
+    }
+
+    #[test]
+    fn test_to_vec_roundtrip() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\Projects".to_string());
+        manager.rename("C:\\Projects", Some("プロジェクト".to_string()));
+
+        let vec = manager.to_vec();
+        assert_eq!(vec.len(), 1);
+        assert_eq!(vec[0].path, "C:\\Projects");
+        assert_eq!(vec[0].label, Some("プロジェクト".to_string()));
+    }
+
+    #[test]
+    fn test_order_preserved() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\a".to_string());
+        manager.add("C:\\b".to_string());
+        manager.add("C:\\c".to_string());
+
+        let folders = manager.get();
+        assert_eq!(folders[0].path, "C:\\a");
+        assert_eq!(folders[1].path, "C:\\b");
+        assert_eq!(folders[2].path, "C:\\c");
+    }
+}

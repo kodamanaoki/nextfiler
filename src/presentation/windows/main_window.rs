@@ -4,6 +4,7 @@ pub mod layout;
 pub mod lifecycle;
 
 use crate::application::history_manager::HistoryManager;
+use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
 use crate::domain::config::ConfigStore;
 use crate::presentation::windows::window_state::{
@@ -38,6 +39,7 @@ impl MainWindow {
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         history_manager: Arc<HistoryManager>,
+        registered_folder_manager: Arc<RegisteredFolderManager>,
         config_store: Arc<dyn ConfigStore>,
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
@@ -72,6 +74,11 @@ impl MainWindow {
                 history_manager.load_state(history_config);
             }
 
+            // Load registered folders state
+            if let Some(folders) = &config.registered_folders {
+                registered_folder_manager.load_state(folders);
+            }
+
             // Create FileService using FileOperationWindowsNotifier with dummy handle
             let notifier = Arc::new(
                 crate::presentation::windows::file_operation_notifier::FileOperationWindowsNotifier::new(
@@ -85,6 +92,7 @@ impl MainWindow {
                 shell_fs,
                 sharepoint_fs,
                 history_manager,
+                registered_folder_manager,
                 config_store.clone(),
                 factory,
                 providers,
