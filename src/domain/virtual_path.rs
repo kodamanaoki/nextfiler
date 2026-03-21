@@ -1885,4 +1885,57 @@ mod tests {
             "SharePoint file_name() must return decoded segment"
         );
     }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // display_path → from_string 往復変換テスト
+    // RegisteredFolder の保存・復元で使われるシリアライズ経路を保証する
+    // ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_roundtrip_physical() {
+        let vp = VirtualPath::Physical(std::path::PathBuf::from("C:\\Users\\foo\\Documents"));
+        assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    }
+
+    #[test]
+    fn test_roundtrip_sharepoint_normal() {
+        let vp = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports".to_string(),
+        };
+        assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    }
+
+    #[test]
+    fn test_roundtrip_sharepoint_root() {
+        let vp = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team".to_string(),
+        };
+        assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    }
+
+    #[test]
+    fn test_roundtrip_sharepoint_sharing_link() {
+        // /:f:/s/ 形式の共有リンクは正規化をスキップして格納される
+        let vp = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx".to_string(),
+        };
+        assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    }
+
+    #[test]
+    fn test_roundtrip_onedrive_consumer() {
+        let vp = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents/folder".to_string(),
+        };
+        assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    }
+
+    #[test]
+    fn test_roundtrip_onedrive_business() {
+        let vp = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
+                .to_string(),
+        };
+        assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    }
 }

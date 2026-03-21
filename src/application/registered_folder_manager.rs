@@ -202,4 +202,77 @@ mod tests {
         assert_eq!(folders[1].path, "C:\\b");
         assert_eq!(folders[2].path, "C:\\c");
     }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // VirtualPath 往復テスト
+    // load_state → to_vec → VirtualPath::from_string で正しく復元できることを確認する
+    // ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_load_state_roundtrip_sharepoint() {
+        use crate::domain::virtual_path::VirtualPath;
+        let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents";
+        let manager = RegisteredFolderManager::new();
+        manager.load_state(&[RegisteredFolder::new(url.to_string())]);
+
+        let folders = manager.to_vec();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(
+            VirtualPath::from_string(&folders[0].path),
+            VirtualPath::SharePoint {
+                url: url.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn test_load_state_roundtrip_onedrive() {
+        use crate::domain::virtual_path::VirtualPath;
+        let url = "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder";
+        let manager = RegisteredFolderManager::new();
+        manager.load_state(&[RegisteredFolder::new(url.to_string())]);
+
+        let folders = manager.to_vec();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(
+            VirtualPath::from_string(&folders[0].path),
+            VirtualPath::OneDrive {
+                url: url.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn test_load_state_roundtrip_mixed_paths() {
+        // ローカル・SharePoint・OneDrive が混在しても全て正しく復元される
+        use crate::domain::virtual_path::VirtualPath;
+        let local = "C:\\Users\\foo\\Documents";
+        let sp = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents";
+        let od = "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents";
+        let manager = RegisteredFolderManager::new();
+        manager.load_state(&[
+            RegisteredFolder::new(local.to_string()),
+            RegisteredFolder::new(sp.to_string()),
+            RegisteredFolder::new(od.to_string()),
+        ]);
+
+        let folders = manager.to_vec();
+        assert_eq!(folders.len(), 3);
+        assert_eq!(
+            VirtualPath::from_string(&folders[0].path),
+            VirtualPath::Physical(std::path::PathBuf::from(local))
+        );
+        assert_eq!(
+            VirtualPath::from_string(&folders[1].path),
+            VirtualPath::SharePoint {
+                url: sp.to_string()
+            }
+        );
+        assert_eq!(
+            VirtualPath::from_string(&folders[2].path),
+            VirtualPath::OneDrive {
+                url: od.to_string()
+            }
+        );
+    }
 }

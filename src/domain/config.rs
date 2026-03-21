@@ -260,6 +260,81 @@ mod tests {
     }
 
     #[test]
+    fn test_registered_folder_toml_roundtrip_sharepoint() {
+        // SharePoint https:// URL が TOML で正しく往復できることを確認する
+        use crate::domain::virtual_path::VirtualPath;
+        let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents";
+        let config = AppConfig {
+            registered_folders: Some(vec![RegisteredFolder::new(url.to_string())]),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("Failed to serialize");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+
+        let folders = loaded
+            .registered_folders
+            .expect("registered_folders should be present");
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].path, url);
+        // VirtualPath として復元できることも確認
+        assert_eq!(
+            VirtualPath::from_string(&folders[0].path),
+            VirtualPath::SharePoint {
+                url: url.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn test_registered_folder_toml_roundtrip_onedrive() {
+        // OneDrive https:// URL が TOML で正しく往復できることを確認する
+        use crate::domain::virtual_path::VirtualPath;
+        let url = "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder";
+        let config = AppConfig {
+            registered_folders: Some(vec![RegisteredFolder::new(url.to_string())]),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("Failed to serialize");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+
+        let folders = loaded
+            .registered_folders
+            .expect("registered_folders should be present");
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].path, url);
+        // VirtualPath として復元できることも確認
+        assert_eq!(
+            VirtualPath::from_string(&folders[0].path),
+            VirtualPath::OneDrive {
+                url: url.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn test_registered_folder_toml_roundtrip_local() {
+        // ローカルパスが TOML で正しく往復できることを確認する
+        use crate::domain::virtual_path::VirtualPath;
+        let path = "C:\\Users\\foo\\Documents";
+        let config = AppConfig {
+            registered_folders: Some(vec![RegisteredFolder::new(path.to_string())]),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("Failed to serialize");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+
+        let folders = loaded
+            .registered_folders
+            .expect("registered_folders should be present");
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].path, path);
+        assert_eq!(
+            VirtualPath::from_string(&folders[0].path),
+            VirtualPath::Physical(std::path::PathBuf::from(path))
+        );
+    }
+
+    #[test]
     fn test_window_config_with_tabs() {
         let mut config = AppConfig::default();
         config.window.left_tabs = Some(vec!["C:\\".to_string(), "D:\\".to_string()]);
