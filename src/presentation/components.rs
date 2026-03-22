@@ -8,6 +8,7 @@ pub mod pane;
 pub mod specs;
 pub mod status_bar;
 pub mod tab_control;
+pub mod toast_notification;
 pub mod toolbar;
 pub mod treeview;
 pub mod view_factory;

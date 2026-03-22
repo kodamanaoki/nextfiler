@@ -97,6 +97,11 @@ pub unsafe fn handle(
                 let _ = tb.update_icons(dpi);
             }
 
+            // 5b. Update toast manager DPI
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.update_dpi(dpi);
+            }
+
             // 6. Re-layout
             let mut client_rect = RECT::default();
             unsafe {

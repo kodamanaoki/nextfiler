@@ -1,6 +1,8 @@
 menu-file = ファイル(&F)
 menu-register-folder = 登録フォルダーに追加(&B)
 menu-unregister-folder = 登録フォルダーから削除(&B)
+toast-folder-registered = 登録フォルダーに追加しました
+toast-folder-unregistered = 登録フォルダーから削除しました
 menu-file-exit = 終了(&X)
 menu-file-open = 開く(&O)
 menu-file-properties = 属性の変更(&A)

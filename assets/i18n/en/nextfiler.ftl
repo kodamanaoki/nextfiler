@@ -1,6 +1,8 @@
 menu-file = File(&F)
 menu-register-folder = Add to Bookmarks(&B)
 menu-unregister-folder = Remove from Bookmarks(&B)
+toast-folder-registered = Added to bookmarks
+toast-folder-unregistered = Removed from bookmarks
 menu-file-exit = Exit(&X)
 menu-file-open = Open(&O)
 menu-file-properties = Properties(&A)

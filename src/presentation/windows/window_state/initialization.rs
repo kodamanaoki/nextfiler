@@ -183,6 +183,7 @@ impl WindowState {
             processing_tasks_count: 0,
             progress_dialog: None,
             last_focused_hwnd: None,
+            toast_manager: None,
         };
 
         let services = WindowServices {

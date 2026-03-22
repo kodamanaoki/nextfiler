@@ -54,6 +54,9 @@ pub struct UIState {
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
     /// Tabキー等での復帰に使用する。
     pub last_focused_hwnd: Option<windows::Win32::Foundation::HWND>,
+
+    /// トースト通知マネージャー。メインウィンドウ生成後に初期化される。
+    pub toast_manager: Option<crate::presentation::components::toast_notification::ToastManager>,
 }
 
 pub struct WindowState {

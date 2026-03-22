@@ -518,6 +518,7 @@ mod tests {
                 processing_tasks_count: 0,
                 progress_dialog: None,
                 last_focused_hwnd: None,
+                toast_manager: None,
             },
             services: WindowServices {
                 file_service: None,
@@ -580,6 +581,7 @@ mod tests {
                 processing_tasks_count: 0,
                 progress_dialog: None,
                 last_focused_hwnd: None,
+                toast_manager: None,
             },
             services: WindowServices {
                 file_service: None,

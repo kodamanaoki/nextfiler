@@ -561,10 +561,19 @@ impl FileOperationController {
             .iter()
             .any(|f| f.path == path_str);
 
+        use crate::presentation::components::toast_notification::ToastOptions;
         if already_registered {
             state.services.registered_folder_manager.remove(&path_str);
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::success(crate::fl!(
+                    "toast-folder-unregistered"
+                )));
+            }
         } else {
             state.services.registered_folder_manager.add(path_str);
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::success(crate::fl!("toast-folder-registered")));
+            }
         }
 
         LayoutController::restore_focus(state);
@@ -642,6 +651,7 @@ mod tests {
             processing_tasks_count: 0,
             progress_dialog: None,
             last_focused_hwnd: None,
+            toast_manager: None,
         };
 
         (WindowState { ui, services }, dialog_service, file_system)

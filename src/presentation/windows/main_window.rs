@@ -162,6 +162,14 @@ impl MainWindow {
                     client_rect.bottom - client_rect.top,
                 );
                 PaneController::update_status_bar(state);
+
+                // トースト通知マネージャーを初期化（HWND が確定してから）
+                state.ui.toast_manager = Some(
+                    crate::presentation::components::toast_notification::ToastManager::new(
+                        handle,
+                        crate::presentation::constants::layout::STATUS_BAR_HEIGHT,
+                    ),
+                );
             }
 
             notifier.set_hwnd(handle);
