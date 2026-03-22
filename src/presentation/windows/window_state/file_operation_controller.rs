@@ -541,6 +541,34 @@ impl FileOperationController {
             fs.request_cancel();
         }
     }
+
+    /// `Q` キー: アクティブペインのカレントフォルダーを登録フォルダーにトグル追加/削除する。
+    /// Shell パスは登録不可のため何もしない。
+    pub fn handle_toggle_registered_folder(state: &mut WindowState, _window: HWND) {
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let current_path = state.ui.pane_manager.panes[active_idx].get_current_path();
+
+        if current_path.is_shell() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        let path_str = current_path.display_path();
+        let already_registered = state
+            .services
+            .registered_folder_manager
+            .get()
+            .iter()
+            .any(|f| f.path == path_str);
+
+        if already_registered {
+            state.services.registered_folder_manager.remove(&path_str);
+        } else {
+            state.services.registered_folder_manager.add(path_str);
+        }
+
+        LayoutController::restore_focus(state);
+    }
 }
 
 #[cfg(test)]
@@ -774,5 +802,39 @@ mod tests {
 
         // Verify NO tasks started (early exit)
         assert_eq!(state.ui.processing_tasks_count, 0);
+    }
+
+    #[test]
+    fn test_handle_toggle_registered_folder_add() {
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // 初期状態: 登録なし
+        assert!(state.services.registered_folder_manager.get().is_empty());
+
+        // Q キーでカレントフォルダー（C:\）を登録
+        FileOperationController::handle_toggle_registered_folder(&mut state, window);
+
+        let folders = state.services.registered_folder_manager.get();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].path, "C:\\");
+    }
+
+    #[test]
+    fn test_handle_toggle_registered_folder_remove() {
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // 事前に C:\ を登録しておく
+        state
+            .services
+            .registered_folder_manager
+            .add("C:\\".to_string());
+        assert_eq!(state.services.registered_folder_manager.get().len(), 1);
+
+        // 再度 Q キーで登録解除
+        FileOperationController::handle_toggle_registered_folder(&mut state, window);
+
+        assert!(state.services.registered_folder_manager.get().is_empty());
     }
 }

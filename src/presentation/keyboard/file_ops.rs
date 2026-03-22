@@ -40,6 +40,8 @@ impl KeyboardHandler {
             FileOperationController::handle_rename_path(state, window);
         } else if vkey == KEY_A {
             FilePropertiesController::handle_show_properties(state, active_idx, window);
+        } else if vkey == KEY_Q {
+            FileOperationController::handle_toggle_registered_folder(state, window);
         } else {
             return None;
         }

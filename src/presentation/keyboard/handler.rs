@@ -126,5 +126,6 @@ pub fn is_command_key(vkey: u16) -> bool {
             | KEY_X
             | KEY_P
             | KEY_U
+            | KEY_Q
     )
 }

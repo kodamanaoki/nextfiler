@@ -55,6 +55,7 @@ pub fn should_handle_in_list_view(
         || vkey == KEY_A
         || vkey == KEY_R
         || vkey == KEY_X
+        || vkey == KEY_Q
         || vkey == KEY_INSERT
         || vkey == KEY_F4
         || vkey == KEY_PAGEUP
@@ -124,5 +125,13 @@ mod tests {
 
         // Normal alpha input (not command, not search mode)
         assert!(!should_handle_in_list_view(KEY_F, false, true, false));
+    }
+
+    #[test]
+    fn test_should_handle_in_list_view_key_q() {
+        // Q は修飾なしでも常にコマンドとして処理される
+        assert!(should_handle_in_list_view(KEY_Q, false, true, false));
+        // 検索モード中でも同様
+        assert!(should_handle_in_list_view(KEY_Q, false, true, true));
     }
 }
