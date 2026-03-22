@@ -2,7 +2,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_RETURN, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC, GetPropW,
     GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetPropW,
@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::application::history_manager::HistoryManager;
+use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use std::cell::RefCell;
@@ -21,6 +22,13 @@ use std::sync::Arc;
 
 pub struct FileOperationDialog {
     parent: HWND,
+    registered_folder_manager: Arc<RegisteredFolderManager>,
+}
+
+enum DialogMode {
+    Normal,
+    History { cursor: usize, saved_text: String },
+    RegisteredFolder { cursor: usize, saved_text: String },
 }
 
 struct DialogState {
@@ -29,15 +37,38 @@ struct DialogState {
     edit_old_proc: Option<isize>,
     result_path: Option<String>,
     history: Vec<String>,
-    history_index: isize,
-    temp_input: String,
+    mode: DialogMode,
     initial_input: String,
     h_font: HFONT,
+    registered_folder_manager: Arc<RegisteredFolderManager>,
 }
 
 impl DialogState {
     unsafe fn get_state_ptr(window: HWND) -> *const RefCell<DialogState> {
         unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *const RefCell<DialogState> }
+    }
+
+    fn get_edit_text(edit_handle: HWND) -> String {
+        unsafe {
+            let len = GetWindowTextLengthW(edit_handle);
+            let mut buffer = vec![0u16; (len + 1) as usize];
+            let _ = GetWindowTextW(edit_handle, &mut buffer);
+            String::from_utf16_lossy(&buffer[..len as usize])
+        }
+    }
+
+    fn set_edit_text(edit_handle: HWND, text: &str) {
+        let text_wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
+            let len = text.encode_utf16().count();
+            let _ = SendMessageW(
+                edit_handle,
+                EM_SETSEL,
+                Some(WPARAM(len)),
+                Some(LPARAM(len as isize)),
+            );
+        }
     }
 
     unsafe extern "system" fn edit_subclass_proc(
@@ -72,55 +103,133 @@ impl DialogState {
                 return LRESULT(0);
             }
 
+            if vk == VK_ESCAPE.0
+                && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
+            {
+                let edit_handle = state.edit_handle;
+                let saved = match &state.mode {
+                    DialogMode::Normal => None,
+                    DialogMode::History { saved_text, .. } => Some(saved_text.clone()),
+                    DialogMode::RegisteredFolder { saved_text, .. } => Some(saved_text.clone()),
+                };
+                if let Some(text) = saved {
+                    state.mode = DialogMode::Normal;
+                    drop(state);
+                    Self::set_edit_text(edit_handle, &text);
+                    return LRESULT(0);
+                }
+            }
+
             if (vk == VK_UP.0 || vk == VK_DOWN.0)
                 && let Ok(mut state) = unsafe { (*state_ptr).try_borrow_mut() }
             {
                 let edit_handle = state.edit_handle;
-                if vk == VK_DOWN.0 && state.history_index == -1 {
-                    unsafe {
-                        let len = GetWindowTextLengthW(edit_handle);
-                        let mut buffer = vec![0u16; (len + 1) as usize];
-                        let _ = GetWindowTextW(edit_handle, &mut buffer);
-                        let temp_text = String::from_utf16_lossy(&buffer[..len as usize]);
-                        state.temp_input = temp_text;
+
+                match &state.mode {
+                    DialogMode::Normal => {
+                        if vk == VK_UP.0 {
+                            // 履歴モードへ遷移
+                            if state.history.is_empty() {
+                                return LRESULT(0);
+                            }
+                            let saved_text = Self::get_edit_text(edit_handle);
+                            let first = state.history[0].clone();
+                            state.mode = DialogMode::History {
+                                cursor: 0,
+                                saved_text,
+                            };
+                            drop(state);
+                            Self::set_edit_text(edit_handle, &first);
+                        } else {
+                            // 登録フォルダーモードへ遷移
+                            let folders = state.registered_folder_manager.get();
+                            if folders.is_empty() {
+                                return LRESULT(0);
+                            }
+                            let saved_text = Self::get_edit_text(edit_handle);
+                            let first = folders[0].path.clone();
+                            state.mode = DialogMode::RegisteredFolder {
+                                cursor: 0,
+                                saved_text,
+                            };
+                            drop(state);
+                            Self::set_edit_text(edit_handle, &first);
+                        }
+                    }
+
+                    DialogMode::History { cursor, saved_text } => {
+                        let cursor = *cursor;
+                        let saved_text = saved_text.clone();
+                        let history_len = state.history.len();
+
+                        if vk == VK_UP.0 {
+                            // 古い履歴へ（末尾で停止）
+                            if cursor + 1 < history_len {
+                                let new_cursor = cursor + 1;
+                                let path = state.history[new_cursor].clone();
+                                state.mode = DialogMode::History {
+                                    cursor: new_cursor,
+                                    saved_text,
+                                };
+                                drop(state);
+                                Self::set_edit_text(edit_handle, &path);
+                            }
+                        } else {
+                            // 新しい履歴へ、または Normal に戻る
+                            if cursor == 0 {
+                                state.mode = DialogMode::Normal;
+                                drop(state);
+                                Self::set_edit_text(edit_handle, &saved_text);
+                            } else {
+                                let new_cursor = cursor - 1;
+                                let path = state.history[new_cursor].clone();
+                                state.mode = DialogMode::History {
+                                    cursor: new_cursor,
+                                    saved_text,
+                                };
+                                drop(state);
+                                Self::set_edit_text(edit_handle, &path);
+                            }
+                        }
+                    }
+
+                    DialogMode::RegisteredFolder { cursor, saved_text } => {
+                        let cursor = *cursor;
+                        let saved_text = saved_text.clone();
+                        let folders = state.registered_folder_manager.get();
+
+                        if vk == VK_DOWN.0 {
+                            // 次の登録フォルダーへ（末尾で停止）
+                            if cursor + 1 < folders.len() {
+                                let new_cursor = cursor + 1;
+                                let path = folders[new_cursor].path.clone();
+                                state.mode = DialogMode::RegisteredFolder {
+                                    cursor: new_cursor,
+                                    saved_text,
+                                };
+                                drop(state);
+                                Self::set_edit_text(edit_handle, &path);
+                            }
+                        } else {
+                            // 前の登録フォルダーへ、または Normal に戻る
+                            if cursor == 0 {
+                                state.mode = DialogMode::Normal;
+                                drop(state);
+                                Self::set_edit_text(edit_handle, &saved_text);
+                            } else {
+                                let new_cursor = cursor - 1;
+                                let path = folders[new_cursor].path.clone();
+                                state.mode = DialogMode::RegisteredFolder {
+                                    cursor: new_cursor,
+                                    saved_text,
+                                };
+                                drop(state);
+                                Self::set_edit_text(edit_handle, &path);
+                            }
+                        }
                     }
                 }
 
-                let history_len = state.history.len() as isize;
-                let text_to_set = if vk == VK_DOWN.0 {
-                    if state.history_index < history_len - 1 {
-                        state.history_index += 1;
-                        state.history.get(state.history_index as usize).cloned()
-                    } else {
-                        None
-                    }
-                } else if state.history_index > -1 {
-                    state.history_index -= 1;
-                    if state.history_index == -1 {
-                        Some(state.temp_input.clone())
-                    } else {
-                        state.history.get(state.history_index as usize).cloned()
-                    }
-                } else if !state.history.is_empty() {
-                    state.history_index = history_len - 1;
-                    state.history.get(state.history_index as usize).cloned()
-                } else {
-                    None
-                };
-
-                if let Some(text) = text_to_set {
-                    let text_wide: Vec<u16> =
-                        text.encode_utf16().chain(std::iter::once(0)).collect();
-                    unsafe {
-                        let _ = SetWindowTextW(edit_handle, PCWSTR(text_wide.as_ptr()));
-                        let _ = SendMessageW(
-                            edit_handle,
-                            EM_SETSEL,
-                            Some(WPARAM(text.encode_utf16().count())),
-                            Some(LPARAM(text.encode_utf16().count() as isize)),
-                        );
-                    }
-                }
                 return LRESULT(0);
             }
         }
@@ -274,8 +383,15 @@ impl DialogHandler for DialogState {
 }
 
 impl FileOperationDialog {
-    pub fn new(parent: HWND, _history_manager: Arc<HistoryManager>) -> Self {
-        Self { parent }
+    pub fn new(
+        parent: HWND,
+        _history_manager: Arc<HistoryManager>,
+        registered_folder_manager: Arc<RegisteredFolderManager>,
+    ) -> Self {
+        Self {
+            parent,
+            registered_folder_manager,
+        }
     }
 
     pub fn show(
@@ -294,10 +410,10 @@ impl FileOperationDialog {
             edit_old_proc: None,
             result_path: None,
             history,
-            history_index: -1,
-            temp_input: initial_path.to_string(),
+            mode: DialogMode::Normal,
             initial_input: initial_path.to_string(),
             h_font,
+            registered_folder_manager: self.registered_folder_manager.clone(),
         }));
 
         // Raw pointer to pass to CreateWindow

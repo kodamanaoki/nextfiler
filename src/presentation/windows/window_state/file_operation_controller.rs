@@ -124,8 +124,17 @@ impl FileOperationController {
         };
 
         let dialog_service = state.services.dialog_service.clone();
+        let registered_folder_manager = state.services.registered_folder_manager.clone();
         if let Some(new_name) = dialog_service
-            .show_input_dialog(window, &title, "", history, font, history_manager)
+            .show_input_dialog(
+                window,
+                &title,
+                "",
+                history,
+                font,
+                history_manager,
+                registered_folder_manager,
+            )
             .unwrap_or_else(|e| {
                 log::error!("show_input_dialog failed: {}", e);
                 None
@@ -206,6 +215,7 @@ impl FileOperationController {
         };
 
         let dialog_service = state.services.dialog_service.clone();
+        let registered_folder_manager = state.services.registered_folder_manager.clone();
         let history = history_manager.get_history();
 
         if let Some(new_name) = dialog_service
@@ -215,6 +225,7 @@ impl FileOperationController {
                 history,
                 font,
                 history_manager.clone(),
+                registered_folder_manager,
             )
             .unwrap_or_else(|e| {
                 log::error!("show_rename_dialog failed: {}", e);
@@ -273,6 +284,7 @@ impl FileOperationController {
             };
 
             let dialog_service = state.services.dialog_service.clone();
+            let registered_folder_manager = state.services.registered_folder_manager.clone();
             if let Some(dest_path_str) = dialog_service
                 .show_input_dialog(
                     window,
@@ -281,6 +293,7 @@ impl FileOperationController {
                     history,
                     font,
                     history_manager,
+                    registered_folder_manager,
                 )
                 .unwrap_or_else(|e| {
                     log::error!("show_input_dialog failed: {}", e);
@@ -379,6 +392,7 @@ impl FileOperationController {
         };
 
         let dialog_service = state.services.dialog_service.clone();
+        let registered_folder_manager = state.services.registered_folder_manager.clone();
         if let Some(new_name) = dialog_service
             .show_input_dialog(
                 window,
@@ -387,6 +401,7 @@ impl FileOperationController {
                 history,
                 font,
                 history_manager,
+                registered_folder_manager,
             )
             .unwrap_or_else(|e| {
                 log::error!("show_input_dialog failed: {}", e);
@@ -438,6 +453,7 @@ impl FileOperationController {
         } + ".zip";
 
         let dialog_service = state.services.dialog_service.clone();
+        let registered_folder_manager = state.services.registered_folder_manager.clone();
         if let Some(archive_name) = dialog_service
             .show_input_dialog(
                 window,
@@ -446,6 +462,7 @@ impl FileOperationController {
                 history,
                 font,
                 history_manager,
+                registered_folder_manager,
             )
             .unwrap_or_else(|e| {
                 log::error!("show_input_dialog failed: {}", e);
@@ -491,6 +508,7 @@ impl FileOperationController {
 
         let active_idx = state.ui.pane_manager.active_pane_index;
         let dialog_service = state.services.dialog_service.clone();
+        let registered_folder_manager = state.services.registered_folder_manager.clone();
         if let Some(dest_path_str) = dialog_service
             .show_input_dialog(
                 window,
@@ -499,6 +517,7 @@ impl FileOperationController {
                 history,
                 font,
                 history_manager,
+                registered_folder_manager,
             )
             .unwrap_or_else(|e| {
                 log::error!("show_input_dialog failed: {}", e);

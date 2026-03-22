@@ -170,6 +170,7 @@ impl KeyboardHandler {
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             window,
             state.services.history_manager.clone(),
+            state.services.registered_folder_manager.clone(),
         );
         if let Some(raw_path) = dialog
             .show(

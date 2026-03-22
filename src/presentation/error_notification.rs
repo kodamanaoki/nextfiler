@@ -119,6 +119,9 @@ mod tests {
             _history: Vec<String>,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
             _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+            _registered_folder_manager: std::sync::Arc<
+                crate::application::registered_folder_manager::RegisteredFolderManager,
+            >,
         ) -> anyhow::Result<Option<String>> {
             Ok(None)
         }
@@ -138,6 +141,9 @@ mod tests {
             _history: Vec<String>,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
             _history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+            _registered_folder_manager: std::sync::Arc<
+                crate::application::registered_folder_manager::RegisteredFolderManager,
+            >,
         ) -> anyhow::Result<Option<String>> {
             Ok(None)
         }

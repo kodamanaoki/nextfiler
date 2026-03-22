@@ -20,6 +20,7 @@ pub trait DialogService: Send + Sync {
     fn show_confirm_dialog(&self, parent: Option<HWND>, title: &str, message: &str) -> bool;
 
     /// 入力ダイアログを表示する
+    #[allow(clippy::too_many_arguments)]
     fn show_input_dialog(
         &self,
         parent: HWND,
@@ -28,6 +29,9 @@ pub trait DialogService: Send + Sync {
         history: Vec<String>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
     ) -> anyhow::Result<Option<String>>;
 
     /// プログレスダイアログを作成する（total_items == 1 のとき単ファイル用ダイアログを返す）
@@ -41,6 +45,9 @@ pub trait DialogService: Send + Sync {
         history: Vec<String>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
     ) -> anyhow::Result<Option<String>>;
 
     /// 削除確認ダイアログを表示する（1件はシンプルなメッセージ、複数件はカスタムダイアログ）
@@ -97,10 +104,14 @@ impl DialogService for WindowsDialogService {
         history: Vec<String>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
     ) -> anyhow::Result<Option<String>> {
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             parent,
             history_manager,
+            registered_folder_manager,
         );
         dialog.show(title, initial_value, history, h_font)
     }
@@ -128,6 +139,9 @@ impl DialogService for WindowsDialogService {
         history: Vec<String>,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
         history_manager: std::sync::Arc<crate::application::history_manager::HistoryManager>,
+        registered_folder_manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
     ) -> anyhow::Result<Option<String>> {
         let title = crate::fl!("toolbar-rename");
         self.show_input_dialog(
@@ -137,6 +151,7 @@ impl DialogService for WindowsDialogService {
             history,
             h_font,
             history_manager,
+            registered_folder_manager,
         )
     }
 
