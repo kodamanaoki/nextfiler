@@ -1,6 +1,7 @@
 menu-file = File(&F)
 menu-register-folder = Add to Bookmarks(&B)
 menu-unregister-folder = Remove from Bookmarks(&B)
+menu-show-registered-folders = Bookmarks(&L)
 toast-folder-registered = Added to bookmarks
 toast-folder-unregistered = Removed from bookmarks
 menu-file-exit = Exit(&X)
@@ -51,6 +52,13 @@ common-ok = OK
 common-cancel = Cancel
 
 dialog-timestamp-title = Change Timestamp
+
+dialog-registered-folders-title = Bookmarks
+dialog-registered-folders-btn-go = Go
+dialog-registered-folders-btn-delete = Delete
+dialog-registered-folders-btn-up = ↑
+dialog-registered-folders-btn-down = ↓
+dialog-registered-folders-btn-close = Close
 
 toolbar-up = Up
 toolbar-copy = Copy

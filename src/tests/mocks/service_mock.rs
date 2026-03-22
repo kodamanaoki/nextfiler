@@ -187,4 +187,15 @@ impl DialogService for MockDialogService {
                 crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice::Overwrite,
             )
     }
+
+    fn show_registered_folder_dialog(
+        &self,
+        _parent: HWND,
+        _manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+        _h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> (Option<String>, bool) {
+        (None, false)
+    }
 }

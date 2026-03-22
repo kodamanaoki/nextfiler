@@ -1,6 +1,7 @@
 menu-file = ファイル(&F)
 menu-register-folder = 登録フォルダーに追加(&B)
 menu-unregister-folder = 登録フォルダーから削除(&B)
+menu-show-registered-folders = 登録フォルダー一覧(&L)
 toast-folder-registered = 登録フォルダーに追加しました
 toast-folder-unregistered = 登録フォルダーから削除しました
 menu-file-exit = 終了(&X)
@@ -51,6 +52,13 @@ common-ok = OK
 common-cancel = キャンセル
 
 dialog-timestamp-title = タイムスタンプ変更
+
+dialog-registered-folders-title = 登録フォルダー
+dialog-registered-folders-btn-go = 移動
+dialog-registered-folders-btn-delete = 削除
+dialog-registered-folders-btn-up = ↑
+dialog-registered-folders-btn-down = ↓
+dialog-registered-folders-btn-close = 閉じる
 
 toolbar-up = 上へ
 toolbar-copy = コピー

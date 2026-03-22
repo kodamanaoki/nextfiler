@@ -1,0 +1,319 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, GetDlgItem, HMENU, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
+    SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::application::registered_folder_manager::RegisteredFolderManager;
+use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+
+const ID_LISTBOX: i32 = 101;
+const ID_BTN_GO: i32 = 102;
+const ID_BTN_DELETE: i32 = 103;
+const ID_BTN_CLOSE: i32 = 104;
+
+pub struct RegisteredFolderDialog {
+    parent: HWND,
+}
+
+struct DialogState {
+    result: Option<String>,
+    changed: bool,
+    manager: Arc<RegisteredFolderManager>,
+    h_font: HFONT,
+}
+
+impl DialogState {
+    unsafe fn create_controls(
+        window: HWND,
+        manager: &RegisteredFolderManager,
+        h_font: HFONT,
+    ) -> anyhow::Result<()> {
+        let instance = unsafe {
+            GetModuleHandleW(None).map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-get-module-handle-failed",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        // ListBox
+        let listbox = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0),
+                w!("LISTBOX"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(0x0100), // LBS_NOTIFY
+                12,
+                12,
+                416,
+                200,
+                Some(window),
+                Some(HMENU(ID_LISTBOX as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-failed-to-create",
+                    name = "listbox",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        // Populate listbox
+        Self::populate_listbox(listbox, manager);
+
+        // ボタン: 移動
+        let go_label = crate::fl!("dialog-registered-folders-btn-go");
+        let go_wide: Vec<u16> = go_label.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(go_wide.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                12,
+                224,
+                84,
+                28,
+                Some(window),
+                Some(HMENU(ID_BTN_GO as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-failed-to-create",
+                    name = "go button",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        // ボタン: 削除
+        let delete_label = crate::fl!("dialog-registered-folders-btn-delete");
+        let delete_wide: Vec<u16> = delete_label
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(delete_wide.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                104,
+                224,
+                84,
+                28,
+                Some(window),
+                Some(HMENU(ID_BTN_DELETE as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-failed-to-create",
+                    name = "delete button",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        // ボタン: 閉じる
+        let close_label = crate::fl!("dialog-registered-folders-btn-close");
+        let close_wide: Vec<u16> = close_label
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(close_wide.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                344,
+                224,
+                84,
+                28,
+                Some(window),
+                Some(HMENU(ID_BTN_CLOSE as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-failed-to-create",
+                    name = "close button",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        DialogHelper::apply_font_to_controls(
+            window,
+            &[ID_LISTBOX, ID_BTN_GO, ID_BTN_DELETE, ID_BTN_CLOSE],
+            h_font,
+        );
+
+        Ok(())
+    }
+
+    fn populate_listbox(listbox: HWND, manager: &RegisteredFolderManager) {
+        unsafe {
+            let _ = SendMessageW(listbox, LB_RESETCONTENT, None, None);
+        }
+        for folder in manager.get() {
+            let display = folder.label.unwrap_or(folder.path);
+            let wide: Vec<u16> = display.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                let _ = SendMessageW(
+                    listbox,
+                    LB_ADDSTRING,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(wide.as_ptr() as isize)),
+                );
+            }
+        }
+    }
+
+    fn get_listbox(window: HWND) -> Option<HWND> {
+        unsafe { GetDlgItem(Some(window), ID_LISTBOX).ok() }
+    }
+
+    fn get_selected_index(window: HWND) -> Option<usize> {
+        let listbox = Self::get_listbox(window)?;
+        let idx = unsafe { SendMessageW(listbox, LB_GETCURSEL, None, None).0 };
+        if idx < 0 { None } else { Some(idx as usize) }
+    }
+}
+
+impl DialogHandler for DialogState {
+    fn on_create(&mut self, window: HWND) -> LRESULT {
+        if let Err(e) = unsafe { Self::create_controls(window, self.manager.as_ref(), self.h_font) }
+        {
+            log::error!(
+                "{}",
+                crate::fl!("error-dialog-show-failed", message = e.to_string())
+            );
+            return LRESULT(-1);
+        }
+        LRESULT(0)
+    }
+
+    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+        match id {
+            ID_BTN_GO => {
+                if let Some(idx) = Self::get_selected_index(window) {
+                    let folders = self.manager.get();
+                    if let Some(folder) = folders.get(idx) {
+                        self.result = Some(folder.path.clone());
+                    }
+                }
+                DialogHelper::restore_parent_and_close(window);
+            }
+            ID_BTN_DELETE => {
+                if let Some(idx) = Self::get_selected_index(window) {
+                    let folders = self.manager.get();
+                    if let Some(folder) = folders.get(idx) {
+                        self.manager.remove(&folder.path.clone());
+                        self.changed = true;
+
+                        if let Some(listbox) = Self::get_listbox(window) {
+                            Self::populate_listbox(listbox, &self.manager);
+                            let new_count = self.manager.get().len();
+                            if new_count > 0 {
+                                let new_sel = if idx < new_count { idx } else { new_count - 1 };
+                                unsafe {
+                                    let _ = SendMessageW(
+                                        listbox,
+                                        LB_SETCURSEL,
+                                        Some(WPARAM(new_sel)),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ID_BTN_CLOSE => {
+                DialogHelper::restore_parent_and_close(window);
+            }
+            _ => {}
+        }
+        LRESULT(0)
+    }
+}
+
+impl RegisteredFolderDialog {
+    pub fn new(parent: HWND) -> Self {
+        Self { parent }
+    }
+
+    /// ダイアログを表示する。
+    /// 戻り値: (移動先パス or None, 変更があったか)
+    pub fn show(
+        &self,
+        manager: Arc<RegisteredFolderManager>,
+        h_font: HFONT,
+    ) -> (Option<String>, bool) {
+        let class_name = w!("NextFilerRegisteredFolderDialog");
+
+        let state = Rc::new(RefCell::new(DialogState {
+            result: None,
+            changed: false,
+            manager,
+            h_font,
+        }));
+
+        let state_ptr = Rc::into_raw(state.clone());
+
+        let title = crate::fl!("dialog-registered-folders-title");
+        let handle = DialogHelper::register_and_create_window(
+            crate::presentation::dialogs::dialog_helper::WindowCreateParams {
+                parent: self.parent,
+                class_name,
+                title: &title,
+                width: 440,
+                height: 268,
+                style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
+                ex_style: WINDOW_EX_STYLE::default(),
+                wnd_proc: dialog_wnd_proc::<DialogState>,
+                state_ptr: state_ptr as *mut _,
+            },
+        )
+        .inspect_err(|_e| unsafe {
+            let _ = Rc::from_raw(state_ptr);
+        });
+
+        let handle = match handle {
+            Ok(h) => h,
+            Err(e) => {
+                log::error!(
+                    "{}",
+                    crate::fl!("error-dialog-show-failed", message = e.to_string())
+                );
+                return (None, false);
+            }
+        };
+
+        DialogHelper::run_modal_loop(self.parent, handle);
+
+        let state = unsafe { Rc::from_raw(state_ptr) };
+        let state = state.borrow();
+        (state.result.clone(), state.changed)
+    }
+}

@@ -58,6 +58,17 @@ pub trait DialogService: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> bool;
 
+    /// 登録フォルダー一覧ダイアログを表示する。
+    /// 戻り値: (移動先パス or None, 変更があったか)
+    fn show_registered_folder_dialog(
+        &self,
+        parent: HWND,
+        manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> (Option<String>, bool);
+
     /// 上書き確認ダイアログを表示する（クロスFS コピー・移動用）
     fn show_overwrite_confirm_dialog(
         &self,
@@ -176,6 +187,21 @@ impl DialogService for WindowsDialogService {
                 dialog.show(items, h_font)
             }
         }
+    }
+
+    fn show_registered_folder_dialog(
+        &self,
+        parent: HWND,
+        manager: std::sync::Arc<
+            crate::application::registered_folder_manager::RegisteredFolderManager,
+        >,
+        h_font: windows::Win32::Graphics::Gdi::HFONT,
+    ) -> (Option<String>, bool) {
+        let dialog =
+            crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderDialog::new(
+                parent,
+            );
+        dialog.show(manager, h_font)
     }
 
     fn show_overwrite_confirm_dialog(

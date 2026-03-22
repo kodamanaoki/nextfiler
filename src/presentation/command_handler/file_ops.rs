@@ -4,7 +4,8 @@ use crate::presentation::keyboard::constants::{KEY_C, KEY_K, KEY_M};
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::{
     WindowState, file_operation_controller::FileOperationController,
-    file_ops_properties::FilePropertiesController,
+    file_ops_properties::FilePropertiesController, layout_controller::LayoutController,
+    pane_controller::PaneController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE;
@@ -82,6 +83,43 @@ impl FileOpsHandler {
 
         if id_val == menu::IDM_TOGGLE_REGISTERED_FOLDER {
             FileOperationController::handle_toggle_registered_folder(state, window);
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG {
+            let manager = state.services.registered_folder_manager.clone();
+            let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+            let (nav_path, changed) = state
+                .services
+                .dialog_service
+                .show_registered_folder_dialog(window, manager, h_font);
+
+            if changed {
+                LayoutController::save_config(state, None);
+            }
+
+            if let Some(path_str) = nav_path {
+                let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
+                let active_idx = state.ui.pane_manager.active_pane_index;
+                match state.ui.pane_manager.panes[active_idx]
+                    .active_tab_mut()
+                    .navigator
+                    .set_path(path)
+                {
+                    Ok(_) => {
+                        let _ = PaneController::refresh_active_pane(state, Some(""));
+                    }
+                    Err(e) => {
+                        crate::presentation::error_notification::ErrorPresenter::show_error(
+                            state.services.dialog_service.as_ref(),
+                            Some(window),
+                            &crate::fl!("error-path-not-found-title"),
+                            &e,
+                        );
+                    }
+                }
+            }
+
             return Some(LRESULT(0));
         }
 

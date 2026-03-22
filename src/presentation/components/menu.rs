@@ -6,6 +6,7 @@ pub const IDM_FILE_OPEN: usize = 100;
 pub const IDM_FILE_EXIT: usize = 101;
 pub const IDM_DIR_NEW: usize = 111;
 pub const IDM_TOGGLE_REGISTERED_FOLDER: usize = 112;
+pub const IDM_SHOW_REGISTERED_FOLDER_DIALOG: usize = 113;
 pub const IDM_EDIT_COPY: usize = 121;
 pub const IDM_EDIT_MOVE: usize = 122;
 pub const IDM_EDIT_DELETE: usize = 123;
@@ -45,6 +46,10 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
             .add_item(
                 IDM_TOGGLE_REGISTERED_FOLDER,
                 &crate::fl!("menu-register-folder"),
+            )
+            .add_item(
+                IDM_SHOW_REGISTERED_FOLDER_DIALOG,
+                &crate::fl!("menu-show-registered-folders"),
             );
         builder = builder.add_submenu(dir_menu, &crate::fl!("menu-dir"));
 
