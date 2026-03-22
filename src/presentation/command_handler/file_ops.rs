@@ -80,6 +80,11 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_TOGGLE_REGISTERED_FOLDER {
+            FileOperationController::handle_toggle_registered_folder(state, window);
+            return Some(LRESULT(0));
+        }
+
         None
     }
 }

@@ -5,6 +5,7 @@ use windows::Win32::UI::WindowsAndMessaging::SetMenu;
 pub const IDM_FILE_OPEN: usize = 100;
 pub const IDM_FILE_EXIT: usize = 101;
 pub const IDM_DIR_NEW: usize = 111;
+pub const IDM_TOGGLE_REGISTERED_FOLDER: usize = 112;
 pub const IDM_EDIT_COPY: usize = 121;
 pub const IDM_EDIT_MOVE: usize = 122;
 pub const IDM_EDIT_DELETE: usize = 123;
@@ -38,7 +39,13 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
 
         // 2. Directory (ディレクトリ)
         let mut dir_menu = MenuBuilder::new_popup()?;
-        dir_menu = dir_menu.add_item(IDM_DIR_NEW, &crate::fl!("menu-dir-new"));
+        dir_menu = dir_menu
+            .add_item(IDM_DIR_NEW, &crate::fl!("menu-dir-new"))
+            .add_separator()
+            .add_item(
+                IDM_TOGGLE_REGISTERED_FOLDER,
+                &crate::fl!("menu-register-folder"),
+            );
         builder = builder.add_submenu(dir_menu, &crate::fl!("menu-dir"));
 
         // 3. Network (ネットワーク)

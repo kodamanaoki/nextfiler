@@ -1,4 +1,6 @@
 menu-file = ファイル(&F)
+menu-register-folder = 登録フォルダーに追加(&B)
+menu-unregister-folder = 登録フォルダーから削除(&B)
 menu-file-exit = 終了(&X)
 menu-file-open = 開く(&O)
 menu-file-properties = 属性の変更(&A)

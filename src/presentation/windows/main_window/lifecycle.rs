@@ -4,10 +4,10 @@ use crate::presentation::windows::window_state::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, GWLP_USERDATA, GetMenuState, MF_BYCOMMAND, MF_STRING, ModifyMenuW,
-    PostQuitMessage, SetWindowLongPtrW, WA_ACTIVE, WA_CLICKACTIVE, WM_ACTIVATE, WM_CLOSE,
-    WM_CREATE, WM_DESTROY, WM_ENDSESSION, WM_INITMENUPOPUP, WM_NCCREATE, WM_NCDESTROY,
-    WM_QUERYENDSESSION,
+    CREATESTRUCTW, EnableMenuItem, GWLP_USERDATA, GetMenuState, MENU_ITEM_FLAGS, MF_BYCOMMAND,
+    MF_DISABLED, MF_ENABLED, MF_GRAYED, MF_STRING, ModifyMenuW, PostQuitMessage, SetWindowLongPtrW,
+    WA_ACTIVE, WA_CLICKACTIVE, WM_ACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ENDSESSION,
+    WM_INITMENUPOPUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION,
 };
 
 /// # Safety
@@ -22,6 +22,7 @@ pub unsafe fn handle(
 ) -> Option<LRESULT> {
     use crate::presentation::components::menu::{
         IDM_NET_M365_LOGIN, IDM_NET_M365_LOGOUT, IDM_NET_ODP_LOGIN, IDM_NET_ODP_LOGOUT,
+        IDM_TOGGLE_REGISTERED_FOLDER,
     };
     use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
@@ -118,6 +119,55 @@ pub unsafe fn handle(
                                 IDM_NET_ODP_LOGOUT as u32,
                                 MF_BYCOMMAND | MF_STRING,
                                 IDM_NET_ODP_LOGIN,
+                                windows::core::PCWSTR(wide_text.as_ptr()),
+                            );
+                        }
+                    }
+                }
+
+                // 登録フォルダートグル項目のテキスト・有効状態を更新
+                let toggle_state = unsafe {
+                    GetMenuState(hmenu, IDM_TOGGLE_REGISTERED_FOLDER as u32, MF_BYCOMMAND)
+                };
+                if toggle_state != 0xFFFFFFFF {
+                    let active_idx = state.ui.pane_manager.active_pane_index;
+                    let current_path = state.ui.pane_manager.panes[active_idx].get_current_path();
+                    if current_path.is_shell() {
+                        unsafe {
+                            let _ = EnableMenuItem(
+                                hmenu,
+                                IDM_TOGGLE_REGISTERED_FOLDER as u32,
+                                MENU_ITEM_FLAGS(MF_BYCOMMAND.0 | MF_GRAYED.0 | MF_DISABLED.0),
+                            );
+                        }
+                    } else {
+                        unsafe {
+                            let _ = EnableMenuItem(
+                                hmenu,
+                                IDM_TOGGLE_REGISTERED_FOLDER as u32,
+                                MENU_ITEM_FLAGS(MF_BYCOMMAND.0 | MF_ENABLED.0),
+                            );
+                        }
+                        let path_str = current_path.display_path();
+                        let already_registered = state
+                            .services
+                            .registered_folder_manager
+                            .get()
+                            .iter()
+                            .any(|f| f.path == path_str);
+                        let text = if already_registered {
+                            crate::fl!("menu-unregister-folder")
+                        } else {
+                            crate::fl!("menu-register-folder")
+                        };
+                        let wide_text: Vec<u16> =
+                            text.encode_utf16().chain(std::iter::once(0)).collect();
+                        unsafe {
+                            let _ = ModifyMenuW(
+                                hmenu,
+                                IDM_TOGGLE_REGISTERED_FOLDER as u32,
+                                MF_BYCOMMAND | MF_STRING,
+                                IDM_TOGGLE_REGISTERED_FOLDER,
                                 windows::core::PCWSTR(wide_text.as_ptr()),
                             );
                         }
