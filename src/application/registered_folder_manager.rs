@@ -4,6 +4,7 @@ use crate::domain::config::RegisteredFolder;
 
 pub struct RegisteredFolderManager {
     folders: Mutex<Vec<RegisteredFolder>>,
+    registered_cursor: Mutex<usize>,
 }
 
 impl Default for RegisteredFolderManager {
@@ -16,6 +17,7 @@ impl RegisteredFolderManager {
     pub fn new() -> Self {
         Self {
             folders: Mutex::new(Vec::new()),
+            registered_cursor: Mutex::new(0),
         }
     }
 
@@ -69,6 +71,40 @@ impl RegisteredFolderManager {
         for f in folders {
             guard.push(f.clone());
         }
+    }
+
+    /// カーソルを1つ進め、対応するフォルダーのパスを返す。末尾で先頭に戻る循環。登録0件は None。
+    pub fn next_registered(&self) -> Option<String> {
+        let folders = self
+            .folders
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"));
+        if folders.is_empty() {
+            return None;
+        }
+        let mut cursor = self
+            .registered_cursor
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"));
+        *cursor = (*cursor + 1) % folders.len();
+        Some(folders[*cursor].path.clone())
+    }
+
+    /// カーソルを1つ戻し、対応するフォルダーのパスを返す。先頭で末尾に戻る循環。登録0件は None。
+    pub fn prev_registered(&self) -> Option<String> {
+        let folders = self
+            .folders
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"));
+        if folders.is_empty() {
+            return None;
+        }
+        let mut cursor = self
+            .registered_cursor
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"));
+        *cursor = cursor.checked_sub(1).unwrap_or(folders.len() - 1);
+        Some(folders[*cursor].path.clone())
     }
 
     /// 現在の状態を Vec<RegisteredFolder> として返す（設定保存用）。
@@ -201,6 +237,79 @@ mod tests {
         assert_eq!(folders[0].path, "C:\\a");
         assert_eq!(folders[1].path, "C:\\b");
         assert_eq!(folders[2].path, "C:\\c");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // next_registered / prev_registered テスト
+    // ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_next_registered_empty_returns_none() {
+        let manager = RegisteredFolderManager::new();
+        assert_eq!(manager.next_registered(), None);
+    }
+
+    #[test]
+    fn test_prev_registered_empty_returns_none() {
+        let manager = RegisteredFolderManager::new();
+        assert_eq!(manager.prev_registered(), None);
+    }
+
+    #[test]
+    fn test_next_registered_cycles() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\a".to_string());
+        manager.add("C:\\b".to_string());
+        manager.add("C:\\c".to_string());
+
+        assert_eq!(manager.next_registered(), Some("C:\\b".to_string()));
+        assert_eq!(manager.next_registered(), Some("C:\\c".to_string()));
+        assert_eq!(manager.next_registered(), Some("C:\\a".to_string()));
+        assert_eq!(manager.next_registered(), Some("C:\\b".to_string()));
+    }
+
+    #[test]
+    fn test_prev_registered_cycles() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\a".to_string());
+        manager.add("C:\\b".to_string());
+        manager.add("C:\\c".to_string());
+
+        assert_eq!(manager.prev_registered(), Some("C:\\c".to_string()));
+        assert_eq!(manager.prev_registered(), Some("C:\\b".to_string()));
+        assert_eq!(manager.prev_registered(), Some("C:\\a".to_string()));
+        assert_eq!(manager.prev_registered(), Some("C:\\c".to_string()));
+    }
+
+    #[test]
+    fn test_next_then_prev_returns_to_origin() {
+        // next でカーソルを進め、prev で元の位置に戻ることを確認する
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\a".to_string());
+        manager.add("C:\\b".to_string());
+        manager.add("C:\\c".to_string());
+
+        // 初期カーソルは 0 (C:\\a)
+        assert_eq!(manager.next_registered(), Some("C:\\b".to_string())); // cursor → 1
+        assert_eq!(manager.prev_registered(), Some("C:\\a".to_string())); // cursor → 0
+    }
+
+    #[test]
+    fn test_next_registered_single_item() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\only".to_string());
+
+        assert_eq!(manager.next_registered(), Some("C:\\only".to_string()));
+        assert_eq!(manager.next_registered(), Some("C:\\only".to_string()));
+    }
+
+    #[test]
+    fn test_prev_registered_single_item() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\only".to_string());
+
+        assert_eq!(manager.prev_registered(), Some("C:\\only".to_string()));
+        assert_eq!(manager.prev_registered(), Some("C:\\only".to_string()));
     }
 
     // ─────────────────────────────────────────────────────────────────────
