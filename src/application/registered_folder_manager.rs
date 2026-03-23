@@ -107,6 +107,31 @@ impl RegisteredFolderManager {
         Some(folders[*cursor].path.clone())
     }
 
+    /// 指定インデックスの要素を1つ前に移動する。0番目では何もしない。
+    pub fn move_up(&self, index: usize) {
+        if index == 0 {
+            return;
+        }
+        let mut folders = self
+            .folders
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"));
+        if index < folders.len() {
+            folders.swap(index - 1, index);
+        }
+    }
+
+    /// 指定インデックスの要素を1つ後ろに移動する。末尾では何もしない。
+    pub fn move_down(&self, index: usize) {
+        let mut folders = self
+            .folders
+            .lock()
+            .expect(&crate::fl!("error-mutex-poison-registered"));
+        if index + 1 < folders.len() {
+            folders.swap(index, index + 1);
+        }
+    }
+
     /// 現在の状態を Vec<RegisteredFolder> として返す（設定保存用）。
     pub fn to_vec(&self) -> Vec<RegisteredFolder> {
         self.folders
@@ -237,6 +262,86 @@ mod tests {
         assert_eq!(folders[0].path, "C:\\a");
         assert_eq!(folders[1].path, "C:\\b");
         assert_eq!(folders[2].path, "C:\\c");
+    }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // move_up / move_down テスト
+    // ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_move_down_swaps_with_next() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\a".to_string());
+        manager.add("C:\\b".to_string());
+        manager.add("C:\\c".to_string());
+
+        manager.move_down(0);
+
+        let folders = manager.get();
+        assert_eq!(folders[0].path, "C:\\b");
+        assert_eq!(folders[1].path, "C:\\a");
+        assert_eq!(folders[2].path, "C:\\c");
+    }
+
+    #[test]
+    fn test_move_up_swaps_with_prev() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\a".to_string());
+        manager.add("C:\\b".to_string());
+        manager.add("C:\\c".to_string());
+
+        manager.move_up(2);
+
+        let folders = manager.get();
+        assert_eq!(folders[0].path, "C:\\a");
+        assert_eq!(folders[1].path, "C:\\c");
+        assert_eq!(folders[2].path, "C:\\b");
+    }
+
+    #[test]
+    fn test_move_up_at_first_is_noop() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\a".to_string());
+        manager.add("C:\\b".to_string());
+
+        manager.move_up(0);
+
+        let folders = manager.get();
+        assert_eq!(folders[0].path, "C:\\a");
+        assert_eq!(folders[1].path, "C:\\b");
+    }
+
+    #[test]
+    fn test_move_down_at_last_is_noop() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\a".to_string());
+        manager.add("C:\\b".to_string());
+
+        manager.move_down(1);
+
+        let folders = manager.get();
+        assert_eq!(folders[0].path, "C:\\a");
+        assert_eq!(folders[1].path, "C:\\b");
+    }
+
+    #[test]
+    fn test_move_down_out_of_bounds_is_noop() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\a".to_string());
+
+        manager.move_down(5);
+
+        assert_eq!(manager.get()[0].path, "C:\\a");
+    }
+
+    #[test]
+    fn test_move_up_out_of_bounds_is_noop() {
+        let manager = RegisteredFolderManager::new();
+        manager.add("C:\\a".to_string());
+
+        manager.move_up(5);
+
+        assert_eq!(manager.get()[0].path, "C:\\a");
     }
 
     // ─────────────────────────────────────────────────────────────────────
