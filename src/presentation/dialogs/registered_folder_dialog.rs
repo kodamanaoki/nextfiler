@@ -7,8 +7,8 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetDlgItem, HMENU, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
-    SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -241,8 +241,13 @@ impl DialogState {
         unsafe {
             let _ = SendMessageW(listbox, LB_RESETCONTENT, None, None);
         }
-        for folder in manager.get() {
-            let display = folder.label.unwrap_or(folder.path);
+        for (i, folder) in manager.get().iter().enumerate() {
+            let name = folder.label.clone().unwrap_or_else(|| folder.path.clone());
+            let display = if i < 9 {
+                format!("{}  {}", i + 1, name)
+            } else {
+                format!("   {}", name)
+            };
             let wide: Vec<u16> = display.encode_utf16().chain(std::iter::once(0)).collect();
             unsafe {
                 let _ = SendMessageW(
@@ -267,6 +272,28 @@ impl DialogState {
 }
 
 impl DialogHandler for DialogState {
+    fn on_message(
+        &mut self,
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        if message == WM_KEYDOWN {
+            let vkey = wparam.0;
+            if (0x31..=0x39).contains(&vkey) {
+                let idx = vkey - 0x31;
+                let folders = self.manager.get();
+                if let Some(folder) = folders.get(idx) {
+                    self.result = Some(folder.path.clone());
+                    DialogHelper::restore_parent_and_close(window);
+                    return Some(LRESULT(0));
+                }
+            }
+        }
+        None
+    }
+
     fn on_create(&mut self, window: HWND) -> LRESULT {
         if let Err(e) = unsafe { Self::create_controls(window, self.manager.as_ref(), self.h_font) }
         {
