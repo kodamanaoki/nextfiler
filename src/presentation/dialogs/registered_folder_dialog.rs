@@ -303,6 +303,13 @@ impl DialogHandler for DialogState {
             );
             return LRESULT(-1);
         }
+        if !self.manager.get().is_empty()
+            && let Some(listbox) = Self::get_listbox(window)
+        {
+            unsafe {
+                let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(0)), None);
+            }
+        }
         LRESULT(0)
     }
 
