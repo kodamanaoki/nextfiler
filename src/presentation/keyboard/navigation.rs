@@ -11,7 +11,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{GetParent, IsChild};
 
 impl KeyboardHandler {
-    pub fn handle_navigation(state: &mut WindowState, window: HWND, vkey: u16) -> Option<LRESULT> {
+    pub fn handle_navigation(
+        state: &mut WindowState,
+        window: HWND,
+        vkey: u16,
+        shift_pressed: bool,
+    ) -> Option<LRESULT> {
         if vkey == VK_RETURN.0 {
             return Self::handle_return_key(state, window);
         } else if vkey == VK_SPACE.0 {
@@ -19,6 +24,9 @@ impl KeyboardHandler {
         } else if vkey == VK_HOME.0 {
             return Self::handle_home_key(state);
         } else if vkey == KEY_L {
+            if shift_pressed {
+                return Self::handle_shift_l_key(state, window);
+            }
             return Self::handle_l_key(state, window);
         } else if vkey == KEY_BACKSLASH {
             return Self::handle_backslash_key(state, window);
@@ -253,6 +261,43 @@ impl KeyboardHandler {
             }
         }
         LayoutController::restore_active_pane_focus(state);
+        Some(LRESULT(0))
+    }
+
+    fn handle_shift_l_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
+        let manager = state.services.registered_folder_manager.clone();
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        let (nav_path, changed) = state
+            .services
+            .dialog_service
+            .show_registered_folder_dialog(window, manager, h_font);
+
+        if changed {
+            crate::presentation::windows::window_state::LayoutController::save_config(state, None);
+        }
+
+        if let Some(path_str) = nav_path {
+            let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            match state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .navigator
+                .set_path(path)
+            {
+                Ok(_) => {
+                    let _ = PaneController::refresh_active_pane(state, Some(""));
+                }
+                Err(e) => {
+                    crate::presentation::error_notification::ErrorPresenter::show_error(
+                        state.services.dialog_service.as_ref(),
+                        Some(window),
+                        &crate::fl!("error-path-not-found-title"),
+                        &e,
+                    );
+                }
+            }
+        }
+
         Some(LRESULT(0))
     }
 
