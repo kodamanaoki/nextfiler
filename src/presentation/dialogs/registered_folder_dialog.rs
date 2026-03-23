@@ -6,7 +6,9 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_RETURN, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, HMENU,
     LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SendMessageW, SetPropW,
@@ -289,6 +291,38 @@ impl DialogState {
         {
             unsafe {
                 let _ = SendMessageW(parent, WM_KEYDOWN, Some(wparam), Some(lparam));
+            }
+            return LRESULT(0);
+        }
+
+        if message == WM_KEYDOWN
+            && wparam.0 == VK_UP.0 as usize
+            && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
+            && let Ok(parent) = unsafe { GetParent(window) }
+        {
+            unsafe {
+                let _ = SendMessageW(
+                    parent,
+                    WM_COMMAND,
+                    Some(WPARAM(ID_BTN_MOVE_UP as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            return LRESULT(0);
+        }
+
+        if message == WM_KEYDOWN
+            && wparam.0 == VK_DOWN.0 as usize
+            && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
+            && let Ok(parent) = unsafe { GetParent(window) }
+        {
+            unsafe {
+                let _ = SendMessageW(
+                    parent,
+                    WM_COMMAND,
+                    Some(WPARAM(ID_BTN_MOVE_DOWN as usize)),
+                    Some(LPARAM(0)),
+                );
             }
             return LRESULT(0);
         }
