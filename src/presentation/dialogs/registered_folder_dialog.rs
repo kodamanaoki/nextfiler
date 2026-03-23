@@ -5,10 +5,13 @@ use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetDlgItem, HMENU, LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
-    SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    CallWindowProcW, CreateWindowExW, GetDlgItem, GetParent, GetPropW, GWLP_WNDPROC, HMENU,
+    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SendMessageW, SetPropW,
+    SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -269,6 +272,39 @@ impl DialogState {
         let idx = unsafe { SendMessageW(listbox, LB_GETCURSEL, None, None).0 };
         if idx < 0 { None } else { Some(idx as usize) }
     }
+
+    /// リストボックスをサブクラス化して 1〜9 キーを親ダイアログへ転送する
+    unsafe extern "system" fn listbox_subclass_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let old_proc = unsafe { GetPropW(window, w!("listbox_old_proc")).0 as isize };
+
+        if message == WM_KEYDOWN
+            && (0x31..=0x39).contains(&wparam.0)
+            && let Ok(parent) = unsafe { GetParent(window) }
+        {
+            unsafe {
+                let _ = SendMessageW(parent, WM_KEYDOWN, Some(wparam), Some(lparam));
+            }
+            return LRESULT(0);
+        }
+
+        unsafe {
+            CallWindowProcW(
+                Some(std::mem::transmute::<
+                    isize,
+                    unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                >(old_proc)),
+                window,
+                message,
+                wparam,
+                lparam,
+            )
+        }
+    }
 }
 
 impl DialogHandler for DialogState {
@@ -303,11 +339,27 @@ impl DialogHandler for DialogState {
             );
             return LRESULT(-1);
         }
-        if !self.manager.get().is_empty()
-            && let Some(listbox) = Self::get_listbox(window)
-        {
+        if let Some(listbox) = Self::get_listbox(window) {
+            // リストボックスをサブクラス化して 1〜9 キーを親ダイアログへ転送する
+            let old_proc = unsafe {
+                SetWindowLongPtrW(
+                    listbox,
+                    GWLP_WNDPROC,
+                    Self::listbox_subclass_proc as *const () as usize as isize,
+                )
+            };
             unsafe {
-                let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(0)), None);
+                let _ = SetPropW(
+                    listbox,
+                    w!("listbox_old_proc"),
+                    Some(HANDLE(old_proc as *mut _)),
+                );
+            }
+            if !self.manager.get().is_empty() {
+                unsafe {
+                    let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(0)), None);
+                    let _ = SetFocus(Some(listbox));
+                }
             }
         }
         LRESULT(0)
