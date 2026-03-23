@@ -6,12 +6,13 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, HMENU,
     LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SendMessageW, SetPropW,
-    SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_KEYDOWN, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -292,6 +293,21 @@ impl DialogState {
             return LRESULT(0);
         }
 
+        if (message == WM_LBUTTONDBLCLK
+            || (message == WM_KEYDOWN && wparam.0 == VK_RETURN.0 as usize))
+            && let Ok(parent) = unsafe { GetParent(window) }
+        {
+            unsafe {
+                let _ = SendMessageW(
+                    parent,
+                    WM_COMMAND,
+                    Some(WPARAM(ID_BTN_GO as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            return LRESULT(0);
+        }
+
         unsafe {
             CallWindowProcW(
                 Some(std::mem::transmute::<
@@ -319,6 +335,16 @@ impl DialogHandler for DialogState {
             let vkey = wparam.0;
             if (0x31..=0x39).contains(&vkey) {
                 let idx = vkey - 0x31;
+                let folders = self.manager.get();
+                if let Some(folder) = folders.get(idx) {
+                    self.result = Some(folder.path.clone());
+                    DialogHelper::restore_parent_and_close(window);
+                    return Some(LRESULT(0));
+                }
+            }
+            if vkey == VK_RETURN.0 as usize
+                && let Some(idx) = Self::get_selected_index(window)
+            {
                 let folders = self.manager.get();
                 if let Some(folder) = folders.get(idx) {
                     self.result = Some(folder.path.clone());
