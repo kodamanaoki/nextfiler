@@ -120,6 +120,7 @@ impl FileOpsHandler {
                 }
             }
 
+            LayoutController::restore_active_pane_focus(state);
             return Some(LRESULT(0));
         }
 

@@ -298,6 +298,7 @@ impl KeyboardHandler {
             }
         }
 
+        LayoutController::restore_active_pane_focus(state);
         Some(LRESULT(0))
     }
 
