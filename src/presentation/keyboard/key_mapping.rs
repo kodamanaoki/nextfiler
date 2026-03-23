@@ -38,6 +38,7 @@ pub fn should_handle_in_list_view(
         || vkey == KEY_1
         || vkey == KEY_2
         || vkey == KEY_3
+        || vkey == KEY_4
         || vkey == VK_HOME.0
         || vkey == KEY_K
         || vkey == KEY_C

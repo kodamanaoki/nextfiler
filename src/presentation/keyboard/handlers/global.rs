@@ -35,8 +35,8 @@ impl KeyHandler for GlobalKeyHandler {
             return true;
         }
 
-        // 1, 2, 3 キーによるタブ直接選択 (リストビューフォーカス時のみ)
-        if vkey == 0x31 || vkey == 0x32 || vkey == 0x33 {
+        // 1, 2, 3, 4 キーによるビュー操作 (リストビューフォーカス時のみ)
+        if vkey == 0x31 || vkey == 0x32 || vkey == 0x33 || vkey == 0x34 {
             let mut active_list_views = Vec::new();
             for pane in &state.ui.pane_manager.panes {
                 if let Some(lv) = &pane.active_tab().list_view {

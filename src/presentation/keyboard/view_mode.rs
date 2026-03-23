@@ -1,6 +1,7 @@
 use super::KeyboardHandler;
 use super::constants::*;
 use crate::presentation::components::menu;
+use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::windows::window_state::{PaneController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
@@ -58,6 +59,12 @@ impl KeyboardHandler {
                     Some(WPARAM(menu::IDM_VIEW_TREE)),
                     Some(LPARAM(0)),
                 );
+            }
+            return Some(LRESULT(0));
+        } else if vkey == KEY_4 {
+            if let Some(ab) = &state.ui.ui_components.address_bar {
+                ab.set_focus();
+                ab.select_all();
             }
             return Some(LRESULT(0));
         }

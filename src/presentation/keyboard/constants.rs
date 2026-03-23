@@ -18,6 +18,7 @@ pub const KEY_A: u16 = 0x41;
 pub const KEY_1: u16 = 0x31;
 pub const KEY_2: u16 = 0x32;
 pub const KEY_3: u16 = 0x33;
+pub const KEY_4: u16 = 0x34;
 pub const KEY_X: u16 = 0x58;
 pub const KEY_P: u16 = 0x50;
 pub const KEY_U: u16 = 0x55;
