@@ -197,6 +197,9 @@ impl DialogService for WindowsDialogService {
         >,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> (Option<String>, bool) {
+        if manager.get().is_empty() {
+            return (None, false);
+        }
         let dialog =
             crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderDialog::new(
                 parent,
