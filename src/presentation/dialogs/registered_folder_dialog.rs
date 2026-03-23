@@ -20,6 +20,8 @@ const ID_LISTBOX: i32 = 101;
 const ID_BTN_GO: i32 = 102;
 const ID_BTN_DELETE: i32 = 103;
 const ID_BTN_CLOSE: i32 = 104;
+const ID_BTN_MOVE_UP: i32 = 105;
+const ID_BTN_MOVE_DOWN: i32 = 106;
 
 pub struct RegisteredFolderDialog {
     parent: HWND,
@@ -132,6 +134,63 @@ impl DialogState {
             })?
         };
 
+        // ボタン: 上へ
+        let up_label = crate::fl!("dialog-registered-folders-btn-up");
+        let up_wide: Vec<u16> = up_label.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(up_wide.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                200,
+                224,
+                40,
+                28,
+                Some(window),
+                Some(HMENU(ID_BTN_MOVE_UP as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-failed-to-create",
+                    name = "move up button",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        // ボタン: 下へ
+        let down_label = crate::fl!("dialog-registered-folders-btn-down");
+        let down_wide: Vec<u16> = down_label
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(down_wide.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                248,
+                224,
+                40,
+                28,
+                Some(window),
+                Some(HMENU(ID_BTN_MOVE_DOWN as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-failed-to-create",
+                    name = "move down button",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
         // ボタン: 閉じる
         let close_label = crate::fl!("dialog-registered-folders-btn-close");
         let close_wide: Vec<u16> = close_label
@@ -164,7 +223,14 @@ impl DialogState {
 
         DialogHelper::apply_font_to_controls(
             window,
-            &[ID_LISTBOX, ID_BTN_GO, ID_BTN_DELETE, ID_BTN_CLOSE],
+            &[
+                ID_LISTBOX,
+                ID_BTN_GO,
+                ID_BTN_DELETE,
+                ID_BTN_MOVE_UP,
+                ID_BTN_MOVE_DOWN,
+                ID_BTN_CLOSE,
+            ],
             h_font,
         );
 
@@ -245,6 +311,36 @@ impl DialogHandler for DialogState {
                                     );
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            ID_BTN_MOVE_UP => {
+                if let Some(idx) = Self::get_selected_index(window)
+                    && idx > 0
+                {
+                    self.manager.move_up(idx);
+                    self.changed = true;
+                    if let Some(listbox) = Self::get_listbox(window) {
+                        Self::populate_listbox(listbox, &self.manager);
+                        unsafe {
+                            let _ =
+                                SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(idx - 1)), None);
+                        }
+                    }
+                }
+            }
+            ID_BTN_MOVE_DOWN => {
+                if let Some(idx) = Self::get_selected_index(window)
+                    && idx + 1 < self.manager.get().len()
+                {
+                    self.manager.move_down(idx);
+                    self.changed = true;
+                    if let Some(listbox) = Self::get_listbox(window) {
+                        Self::populate_listbox(listbox, &self.manager);
+                        unsafe {
+                            let _ =
+                                SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(idx + 1)), None);
                         }
                     }
                 }
