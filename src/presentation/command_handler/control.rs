@@ -1,12 +1,14 @@
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
-use crate::presentation::windows::window_state::{WindowState, pane_controller::PaneController};
+use crate::presentation::windows::window_state::{
+    WindowState, pane_controller::PaneController, search_controller::SearchController,
+};
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::WindowsAndMessaging::{CBN_SELCHANGE, CBN_SETFOCUS};
 
 pub struct ControlEventHandler;
 
 impl ControlEventHandler {
-    pub fn handle(_window: HWND, state: &mut WindowState, id: u32, code: u32) -> Option<LRESULT> {
+    pub fn handle(window: HWND, state: &mut WindowState, id: u32, code: u32) -> Option<LRESULT> {
         // AddressBar ID (1), DriveBar ID (2) - constants::id に合わせる
         const ID_ADDRESSBAR: u32 = 1;
         const ID_DRIVEBAR: u32 = 2;
@@ -25,6 +27,9 @@ impl ControlEventHandler {
                     .set_path(vpath)
                     .is_ok()
                 {
+                    if state.ui.search_state.is_searching {
+                        SearchController::end_search(state, window);
+                    }
                     let normalized_path = state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .navigator
@@ -67,6 +72,9 @@ impl ControlEventHandler {
                         .set_path(vpath)
                         .is_ok()
                     {
+                        if state.ui.search_state.is_searching {
+                            SearchController::end_search(state, window);
+                        }
                         let _ = PaneController::refresh_active_pane(state, None);
                         if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                             .active_tab()

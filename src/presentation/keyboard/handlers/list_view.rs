@@ -62,6 +62,13 @@ impl KeyHandler for ListViewKeyHandler {
             );
             return true;
         }
+
+        // A-Z キーは WM_CHAR を生成させないために消費する
+        // （ListView の組み込みタイプアヘッドを抑制する）
+        if is_alpha {
+            return true;
+        }
+
         false
     }
 }

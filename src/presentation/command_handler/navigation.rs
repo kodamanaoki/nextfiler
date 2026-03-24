@@ -1,6 +1,7 @@
 use crate::presentation::components::menu;
 use crate::presentation::windows::window_state::{
     WindowState, file_execute_controller::FileExecuteController, pane_controller::PaneController,
+    search_controller::SearchController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
 
@@ -50,6 +51,9 @@ impl NavigationHandler {
                     .set_path(path)
                 {
                     Ok(_) => {
+                        if state.ui.search_state.is_searching {
+                            SearchController::end_search(state, window);
+                        }
                         let _ = PaneController::refresh_active_pane(state, Some(""));
                     }
                     Err(e) => {

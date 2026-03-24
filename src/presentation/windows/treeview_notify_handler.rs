@@ -1,6 +1,8 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::TreeViewOperation;
-use crate::presentation::windows::window_state::{PaneController, TreeController, WindowState};
+use crate::presentation::windows::window_state::{
+    PaneController, SearchController, TreeController, WindowState,
+};
 use windows::Win32::Foundation::{LPARAM, LRESULT};
 use windows::Win32::UI::Controls::{
     NM_SETFOCUS, NMHDR, NMTREEVIEWW, TVE_EXPAND, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
@@ -12,7 +14,7 @@ use windows::Win32::UI::Controls::{
 /// This function is unsafe because it handles Win32 notifications and raw pointer operations.
 pub unsafe fn handle(
     state: &mut WindowState,
-    _window: windows::Win32::Foundation::HWND,
+    window: windows::Win32::Foundation::HWND,
     lparam: LPARAM,
     _nmhdr: *const NMHDR,
     code: u32,
@@ -34,6 +36,9 @@ pub unsafe fn handle(
                     .set_path(VirtualPath::from_physical(path))
                     .is_ok()
                 {
+                    if state.ui.search_state.is_searching {
+                        SearchController::end_search(state, window);
+                    }
                     let _ = PaneController::refresh_active_pane(state, None);
                 }
             }

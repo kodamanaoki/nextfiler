@@ -1,9 +1,10 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::constants::id;
+use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::keyboard::constants::KEY_R;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
-use crate::presentation::windows::window_state::{PaneController, WindowState};
+use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::{
@@ -39,19 +40,31 @@ pub unsafe fn handle(
                     );
                 }
             } else if vkey == VK_BACK.0 {
-                // Backspace - Go up
-                let active_idx = state.ui.pane_manager.active_pane_index;
-                let current_path = state.ui.pane_manager.panes[active_idx]
-                    .active_tab()
-                    .navigator
-                    .get_current_path()
-                    .clone();
-                // 遷移前のフォルダ名を取得（フォーカス復帰用）
-                let target_name = current_path.file_name();
+                if state.ui.search_state.is_searching {
+                    // 検索中: クエリ末尾1文字削除、1文字なら検索終了
+                    if state.ui.search_state.query.len() > 1 {
+                        state.ui.search_state.query.pop();
+                        state.ui.search_state.last_match_index = None;
+                        KeyboardHandler::perform_search_and_jump(state, false);
+                    } else {
+                        SearchController::end_search(state, window);
+                        PaneController::update_ui_state(state);
+                    }
+                } else {
+                    // Backspace - Go up
+                    let active_idx = state.ui.pane_manager.active_pane_index;
+                    let current_path = state.ui.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .navigator
+                        .get_current_path()
+                        .clone();
+                    // 遷移前のフォルダ名を取得（フォーカス復帰用）
+                    let target_name = current_path.file_name();
 
-                if PaneController::go_up(state, active_idx).is_ok() {
-                    let _ = PaneController::refresh_active_pane(state, target_name.as_deref());
-                    TreeController::sync_tree_with_current_path(state);
+                    if PaneController::go_up(state, active_idx).is_ok() {
+                        let _ = PaneController::refresh_active_pane(state, target_name.as_deref());
+                        TreeController::sync_tree_with_current_path(state);
+                    }
                 }
             }
         }
@@ -60,6 +73,10 @@ pub unsafe fn handle(
         let nmhdr = lparam.0 as *const NMHDR;
         let id_from = unsafe { (*nmhdr).idFrom } as i32;
         if id_from == id::LIST_VIEW || id_from == id::LIST_VIEW_2 {
+            if state.ui.search_state.is_searching {
+                SearchController::end_search(state, window);
+                PaneController::update_ui_state(state);
+            }
             let active_idx = state.ui.pane_manager.active_pane_index;
             let mut target_select_name = Some("".to_string()); // Default to reset to top
 
