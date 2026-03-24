@@ -48,8 +48,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 
 ## 3. インクリメンタルサーチ
 
-- `Ctrl + A-Z` キーでサーチを開始
-- 現在表示中のリスト内をリアルタイムに絞り込む
+詳細仕様: [incremental_search.md](operations/incremental_search.md)
 
 ---
 
