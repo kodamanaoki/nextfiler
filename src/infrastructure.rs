@@ -7,5 +7,6 @@ pub mod local_filesystem;
 pub mod onedrive_filesystem;
 pub mod sharepoint_filesystem;
 pub mod shell_filesystem;
+pub mod smb_filesystem;
 pub mod zip_provider;
 pub mod zip_utils;
