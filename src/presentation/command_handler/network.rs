@@ -1,6 +1,9 @@
 use crate::domain::auth::AuthToken;
 use crate::domain::error::AppError;
+use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::menu;
+use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LRESULT};
 
@@ -9,6 +12,11 @@ pub struct NetworkHandler;
 impl NetworkHandler {
     pub fn handle(window: HWND, state: &mut WindowState, id: u32) -> Option<LRESULT> {
         let id_val = id as usize;
+
+        if id_val == menu::IDM_NET_SMB_CONNECT {
+            Self::handle_smb_connect(window, state);
+            return Some(LRESULT(0));
+        }
 
         if id_val == menu::IDM_NET_M365_LOGIN {
             Self::handle_m365_login(window, state);
@@ -269,6 +277,36 @@ impl NetworkHandler {
                     log::info!("OneDrive Personal login cancelled or timed out");
                 }
             });
+        }
+    }
+
+    fn handle_smb_connect(window: HWND, state: &mut WindowState) {
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        let Some(result) = SmbConnectDialog::show(window, h_font) else {
+            return;
+        };
+
+        match SmbConnectionManager::connect(
+            &result.server,
+            &result.share,
+            result.credential.as_ref(),
+        ) {
+            Ok(()) => {
+                let unc = format!(r"\\{}\{}", result.server, result.share);
+                log::info!("SMB connected: {}", unc);
+                // TODO #135: save_credentials が true の場合に DPAPI で永続化
+                // TODO #136: アドレスバー対応後に UNCパスへナビゲート
+            }
+            Err(e) => {
+                DialogHelper::show_error_message(
+                    window,
+                    &crate::fl!("smb-connect-dialog-title"),
+                    &crate::fl!(
+                        "smb-connect-dialog-error-connect-failed",
+                        message = e.to_string()
+                    ),
+                );
+            }
         }
     }
 

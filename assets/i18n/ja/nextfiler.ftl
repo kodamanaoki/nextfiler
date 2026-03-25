@@ -155,3 +155,20 @@ error-odp-login-message = OneDrive (個人) へのログインに失敗しまし
 # OneDrive Personal status bar
 status-odp-connected = OneDrive (個人): {$user}
 status-odp-connected-anonymous = OneDrive (個人): 接続済み
+
+# SMB接続ダイアログ
+menu-smb-connect = SMB共有に接続(&S)...
+smb-connect-dialog-title = SMB共有フォルダーへの接続
+smb-connect-dialog-server = サーバー:
+smb-connect-dialog-share = 共有名:
+smb-connect-dialog-use-credentials = 認証情報を指定する
+smb-connect-dialog-username = ユーザー名:
+smb-connect-dialog-password = パスワード:
+smb-connect-dialog-domain = ドメイン: (省略可)
+smb-connect-dialog-save-credentials = 認証情報を保存する
+smb-connect-dialog-connect = 接続
+smb-connect-dialog-error-empty-server = サーバー名を入力してください
+smb-connect-dialog-error-empty-share = 共有名を入力してください
+smb-connect-dialog-error-empty-username = ユーザー名を入力してください
+smb-connect-dialog-error-empty-password = パスワードを入力してください
+smb-connect-dialog-error-connect-failed = 接続に失敗しました: { $message }

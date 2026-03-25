@@ -8,4 +8,5 @@ pub mod overwrite_confirm_dialog;
 pub mod property_dialog;
 pub mod registered_folder_dialog;
 pub mod service;
+pub mod smb_connect_dialog;
 pub mod timestamp_dialog;

@@ -155,3 +155,20 @@ error-odp-login-message = Failed to login to OneDrive Personal. Please try again
 # OneDrive Personal status bar
 status-odp-connected = OneDrive (Personal): {$user}
 status-odp-connected-anonymous = OneDrive (Personal): Connected
+
+# SMB Connect Dialog
+menu-smb-connect = Connect to SMB Share(&S)...
+smb-connect-dialog-title = Connect to SMB Share
+smb-connect-dialog-server = Server:
+smb-connect-dialog-share = Share:
+smb-connect-dialog-use-credentials = Specify credentials
+smb-connect-dialog-username = Username:
+smb-connect-dialog-password = Password:
+smb-connect-dialog-domain = Domain: (optional)
+smb-connect-dialog-save-credentials = Save credentials
+smb-connect-dialog-connect = Connect
+smb-connect-dialog-error-empty-server = Please enter a server name
+smb-connect-dialog-error-empty-share = Please enter a share name
+smb-connect-dialog-error-empty-username = Please enter a username
+smb-connect-dialog-error-empty-password = Please enter a password
+smb-connect-dialog-error-connect-failed = Failed to connect: { $message }
