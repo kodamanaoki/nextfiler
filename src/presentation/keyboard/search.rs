@@ -19,9 +19,7 @@ impl KeyboardHandler {
         // Ctrlキー押下時: 常に検索入力として処理（新規開始または追加）
         if ctrl_pressed {
             let c_lower = c.to_ascii_lowercase();
-            if state.ui.search_state.is_searching
-                && state.ui.search_state.query.len() == 1
-                && state.ui.search_state.query.starts_with(c_lower)
+            if state.ui.search_state.is_searching && state.ui.search_state.query.ends_with(c_lower)
             {
                 state.ui.search_state.last_input = std::time::Instant::now();
                 Self::perform_search_and_jump(state, true);
@@ -118,24 +116,19 @@ impl KeyboardHandler {
             );
         }
 
-        if current_query.len() == 1 && current_query.starts_with(c_lower) {
-            state.ui.search_state.last_input = std::time::Instant::now();
-            Self::perform_search_and_jump(state, true);
-        } else {
-            let combined_query = format!("{}{}", current_query, c_lower);
-            state.ui.search_state.query = combined_query.clone();
+        let combined_query = format!("{}{}", current_query, c_lower);
+        state.ui.search_state.query = combined_query.clone();
 
-            if SearchController::find_matching_item_from(state, None).is_some() {
-                state.ui.search_state.last_input = std::time::Instant::now();
-                state.ui.search_state.last_match_index = None;
-                Self::perform_search_and_jump(state, false);
-            } else {
-                state.ui.search_state.query.clear();
-                state.ui.search_state.query.push(c_lower);
-                state.ui.search_state.last_input = std::time::Instant::now();
-                state.ui.search_state.last_match_index = None;
-                Self::perform_search_and_jump(state, false);
-            }
+        if SearchController::find_matching_item_from(state, None).is_some() {
+            state.ui.search_state.last_input = std::time::Instant::now();
+            state.ui.search_state.last_match_index = None;
+            Self::perform_search_and_jump(state, false);
+        } else {
+            state.ui.search_state.query.clear();
+            state.ui.search_state.query.push(c_lower);
+            state.ui.search_state.last_input = std::time::Instant::now();
+            state.ui.search_state.last_match_index = None;
+            Self::perform_search_and_jump(state, false);
         }
     }
 }
