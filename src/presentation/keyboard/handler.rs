@@ -36,7 +36,7 @@ impl KeyboardHandler {
             .map(|tv| focus_hwnd == tv.get_handle())
             .unwrap_or(false);
 
-        if let Some(res) = Self::handle_search(state, window, vkey, ctrl_pressed) {
+        if let Some(res) = Self::handle_search(state, window, vkey, ctrl_pressed, shift_pressed) {
             return res;
         } else {
             // 検索キー以外が入力された場合、検索中であればキャンセルする

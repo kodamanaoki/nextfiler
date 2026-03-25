@@ -8,6 +8,7 @@ impl KeyboardHandler {
         window: windows::Win32::Foundation::HWND,
         vkey: u16,
         ctrl_pressed: bool,
+        shift_pressed: bool,
     ) -> Option<LRESULT> {
         // A-Z 以外は検索対象外 -> None -> handler.rs で検索終了処理へ
         if !(0x41..=0x5A).contains(&vkey) {
@@ -15,6 +16,43 @@ impl KeyboardHandler {
         }
 
         let c = (vkey as u8) as char;
+
+        // Shift+Ctrl: 逆方向サーチ
+        if shift_pressed && ctrl_pressed {
+            let c_lower = c.to_ascii_lowercase();
+            if state.ui.search_state.is_searching && state.ui.search_state.query.ends_with(c_lower)
+            {
+                // 前項目サーチ: 現在位置より前のマッチへ移動
+                state.ui.search_state.last_input = std::time::Instant::now();
+                Self::perform_search_and_jump_backward(state, true);
+                use crate::presentation::constants::{time, timer};
+                use windows::Win32::UI::WindowsAndMessaging::SetTimer;
+                unsafe {
+                    let _ = SetTimer(
+                        Some(window),
+                        timer::SEARCH_TIMER_ID,
+                        time::SEARCH_RESET_TIMEOUT.as_millis() as u32,
+                        None,
+                    );
+                }
+            } else {
+                // 新規逆方向検索: 現在カーソル位置の1つ前から逆順に検索
+                let current_focused_index = {
+                    let active_pane =
+                        &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index];
+                    active_pane
+                        .active_tab()
+                        .list_view
+                        .as_ref()
+                        .and_then(|lv| lv.get_focused_item_index())
+                };
+
+                SearchController::start_search(state, window, c);
+                state.ui.search_state.last_match_index = current_focused_index;
+                Self::perform_search_and_jump_backward(state, true);
+            }
+            return Some(LRESULT(0));
+        }
 
         // Ctrlキー押下時: 常に検索入力として処理（新規開始または追加）
         if ctrl_pressed {
@@ -70,6 +108,30 @@ impl KeyboardHandler {
         }
 
         None
+    }
+
+    pub fn perform_search_and_jump_backward(state: &mut WindowState, find_prev: bool) {
+        let start_from = if find_prev {
+            state.ui.search_state.last_match_index
+        } else {
+            None
+        };
+
+        if let Some(index) = SearchController::find_matching_item_before(state, start_from) {
+            if let Some(lv) = &state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
+                .active_tab()
+                .list_view
+            {
+                lv.clear_all_selection_and_focus();
+                lv.set_selected_item(index);
+                lv.ensure_visible(index);
+            }
+            state.ui.search_state.last_match_index = Some(index);
+        }
+
+        if let Some(sb) = &state.ui.ui_components.status_bar {
+            sb.set_text(&format!("Search: {}", state.ui.search_state.query));
+        }
     }
 
     pub fn perform_search_and_jump(state: &mut WindowState, find_next: bool) {

@@ -78,4 +78,41 @@ impl SearchController {
         }
         None
     }
+
+    /// アクティブペインで前方一致するアイテムのインデックスを逆方向に返す
+    /// start_before: このインデックスの1つ前から逆順に検索を開始 (Noneなら末尾から)
+    pub fn find_matching_item_before(
+        state: &WindowState,
+        start_before: Option<i32>,
+    ) -> Option<i32> {
+        let pane = state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)?;
+        let query_lower = state.ui.search_state.query.to_lowercase();
+        let item_count = pane.active_tab().current_items.len() as i32;
+
+        if item_count == 0 {
+            return None;
+        }
+
+        let start_idx = match start_before {
+            Some(idx) => (idx - 1 + item_count) % item_count,
+            None => item_count - 1,
+        };
+
+        // start_idxから末尾に折り返して逆順に一周検索
+        for offset in 0..item_count {
+            let i = ((start_idx - offset + item_count) % item_count) as usize;
+            if pane.active_tab().current_items[i]
+                .name
+                .to_lowercase()
+                .starts_with(&query_lower)
+            {
+                return Some(i as i32);
+            }
+        }
+        None
+    }
 }
