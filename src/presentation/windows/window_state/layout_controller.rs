@@ -240,11 +240,14 @@ impl LayoutController {
 }
 
 /// ローカル (Physical) パスのみを残すフィルタ。
-/// SharePoint / Shell / Archive パスは除外される。
+/// SharePoint / Shell / Archive / SMB(UNC) パスは除外される。
 fn filter_local_tabs(tab_paths: &[String]) -> Vec<String> {
     tab_paths
         .iter()
-        .filter(|p| matches!(VirtualPath::from_string(p), VirtualPath::Physical(_)))
+        .filter(|p| {
+            let vp = VirtualPath::from_string(p);
+            matches!(vp, VirtualPath::Physical(_)) && !vp.is_smb()
+        })
         .cloned()
         .collect()
 }

@@ -394,6 +394,21 @@ impl VirtualPath {
         matches!(self, Self::OneDrive { .. })
     }
 
+    /// SMB/UNCパス（\\server\share 形式）かどうかを返す
+    pub fn is_smb(&self) -> bool {
+        match self {
+            VirtualPath::Physical(p) => {
+                use std::path::{Component, Prefix};
+                matches!(
+                    p.components().next(),
+                    Some(Component::Prefix(prefix))
+                    if matches!(prefix.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))
+                )
+            }
+            _ => false,
+        }
+    }
+
     /// 物理パスとして取得できる場合は取得
     pub fn as_physical_path(&self) -> Option<&PathBuf> {
         match self {
@@ -1945,5 +1960,32 @@ mod tests {
                 .to_string(),
         };
         assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    }
+
+    #[test]
+    fn test_is_smb() {
+        // UNCパスは is_smb() == true
+        let unc = VirtualPath::Physical(PathBuf::from("\\\\server\\share"));
+        assert!(unc.is_smb());
+
+        let unc_sub = VirtualPath::Physical(PathBuf::from("\\\\server\\share\\folder"));
+        assert!(unc_sub.is_smb());
+
+        // ローカルパスは false
+        let local = VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"));
+        assert!(!local.is_smb());
+
+        // ローカルルートは false
+        let root = VirtualPath::Physical(PathBuf::from("C:\\"));
+        assert!(!root.is_smb());
+
+        // Physical 以外は false
+        let shell = VirtualPath::Shell("::{GUID}".to_string());
+        assert!(!shell.is_smb());
+
+        let sp = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team".to_string(),
+        };
+        assert!(!sp.is_smb());
     }
 }
