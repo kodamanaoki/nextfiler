@@ -315,7 +315,7 @@ async fn background_upload_task(
                 .await;
 
             match resp {
-                Err(e) if attempt < MAX_CHUNK_RETRIES => {
+                Err(_e) if attempt < MAX_CHUNK_RETRIES => {
                     tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
                 }
                 Err(e) => break Err(std::io::Error::other(e.to_string())),
