@@ -4,6 +4,7 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BS_AUTOCHECKBOX, CreateWindowExW, ES_PASSWORD, GetDlgItem, GetWindowTextLengthW,
@@ -47,10 +48,13 @@ pub struct SmbConnectResult {
 struct DialogState {
     result: Option<SmbConnectResult>,
     h_font: HFONT,
+    dpi: u32,
 }
 
 impl DialogState {
-    fn create_controls(window: HWND, h_font: HFONT) -> anyhow::Result<()> {
+    fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
+        // DPIスケーリング: 全座標・サイズを 96 DPI 基準値から変換する
+        let scale = |v: i32| -> i32 { v * dpi as i32 / 96 };
         let instance = unsafe {
             GetModuleHandleW(None).map_err(|e| {
                 anyhow::anyhow!(crate::fl!(
@@ -69,10 +73,10 @@ impl DialogState {
                         w!("STATIC"),
                         PCWSTR(text_wide.as_ptr()),
                         WS_CHILD | WS_VISIBLE,
-                        $x,
-                        $y,
-                        $w,
-                        $h,
+                        scale($x),
+                        scale($y),
+                        scale($w),
+                        scale($h),
                         Some(window),
                         Some(HMENU($id as isize as *mut _)),
                         Some(instance.into()),
@@ -97,10 +101,10 @@ impl DialogState {
                         w!("EDIT"),
                         w!(""),
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | $extra_style,
-                        $x,
-                        $y,
-                        $w,
-                        $h,
+                        scale($x),
+                        scale($y),
+                        scale($w),
+                        scale($h),
                         Some(window),
                         Some(HMENU($id as isize as *mut _)),
                         Some(instance.into()),
@@ -126,10 +130,10 @@ impl DialogState {
                         w!("BUTTON"),
                         PCWSTR(text_wide.as_ptr()),
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                        $x,
-                        $y,
-                        $w,
-                        $h,
+                        scale($x),
+                        scale($y),
+                        scale($w),
+                        scale($h),
                         Some(window),
                         Some(HMENU($id as isize as *mut _)),
                         Some(instance.into()),
@@ -146,7 +150,7 @@ impl DialogState {
             }};
         }
 
-        // サーバー行 (y=20)
+        // サーバー行 (96 DPI 基準: y=20)
         create_static!(
             crate::fl!("smb-connect-dialog-server"),
             20,
@@ -157,7 +161,7 @@ impl DialogState {
         );
         create_edit!(130, 20, 240, 22, ID_SERVER_EDIT, WINDOW_STYLE(0));
 
-        // 共有名行 (y=55)
+        // 共有名行 (96 DPI 基準: y=55)
         create_static!(
             crate::fl!("smb-connect-dialog-share"),
             20,
@@ -168,7 +172,7 @@ impl DialogState {
         );
         create_edit!(130, 55, 240, 22, ID_SHARE_EDIT, WINDOW_STYLE(0));
 
-        // 「認証情報を指定する」チェックボックス (y=90)
+        // 「認証情報を指定する」チェックボックス (96 DPI 基準: y=90)
         create_checkbox!(
             crate::fl!("smb-connect-dialog-use-credentials"),
             20,
@@ -178,7 +182,7 @@ impl DialogState {
             ID_USE_CREDS
         );
 
-        // 認証情報フィールド (y=122, 152, 182) — 初期状態は無効
+        // 認証情報フィールド (96 DPI 基準: y=122, 152, 182) — 初期状態は無効
         create_static!(
             crate::fl!("smb-connect-dialog-username"),
             40,
@@ -216,7 +220,7 @@ impl DialogState {
         );
         create_edit!(130, 186, 240, 22, ID_DOMAIN_EDIT, WINDOW_STYLE(0));
 
-        // 「認証情報を保存する」チェックボックス (y=220)
+        // 「認証情報を保存する」チェックボックス (96 DPI 基準: y=220)
         create_checkbox!(
             crate::fl!("smb-connect-dialog-save-credentials"),
             20,
@@ -226,7 +230,7 @@ impl DialogState {
             ID_SAVE_CREDS
         );
 
-        // 接続ボタン / キャンセルボタン (y=255)
+        // 接続ボタン / キャンセルボタン (96 DPI 基準: y=255)
         let connect_label = crate::fl!("smb-connect-dialog-connect");
         let connect_wide: Vec<u16> = connect_label
             .encode_utf16()
@@ -239,10 +243,10 @@ impl DialogState {
                 w!("BUTTON"),
                 PCWSTR(connect_wide.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                175,
-                255,
-                96,
-                30,
+                scale(175),
+                scale(255),
+                scale(96),
+                scale(30),
                 Some(window),
                 Some(HMENU(ID_CONNECT as isize as *mut _)),
                 Some(instance.into()),
@@ -266,10 +270,10 @@ impl DialogState {
                 w!("BUTTON"),
                 PCWSTR(cancel_wide.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                280,
-                255,
-                96,
-                30,
+                scale(280),
+                scale(255),
+                scale(96),
+                scale(30),
                 Some(window),
                 Some(HMENU(ID_CANCEL_BTN as isize as *mut _)),
                 Some(instance.into()),
@@ -448,7 +452,7 @@ impl DialogHandler for DialogState {
     }
 
     fn on_create(&mut self, window: HWND) -> LRESULT {
-        if let Err(e) = Self::create_controls(window, self.h_font) {
+        if let Err(e) = Self::create_controls(window, self.h_font, self.dpi) {
             log::error!("SmbConnectDialog: failed to create controls: {}", e);
             DialogHelper::restore_parent_and_close(window);
         }
@@ -492,9 +496,15 @@ impl SmbConnectDialog {
     /// モーダルダイアログを表示する。
     /// OKが押されて検証に成功すれば `Some(result)`、それ以外は `None`。
     pub fn show(parent: HWND, h_font: HFONT) -> Option<SmbConnectResult> {
+        // 親ウィンドウのDPIを取得し、コントロールとウィンドウサイズをスケーリングする
+        let dpi = unsafe { GetDpiForWindow(parent) };
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        let scale = |v: i32| -> i32 { v * dpi as i32 / 96 };
+
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
             h_font,
+            dpi,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -504,8 +514,8 @@ impl SmbConnectDialog {
             parent,
             class_name: w!("NextFilerSmbConnectDialog"),
             title: &title,
-            width: 400,
-            height: 300,
+            width: scale(400),
+            height: scale(300),
             style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
             ex_style: WINDOW_EX_STYLE::default(),
             wnd_proc: dialog_wnd_proc::<DialogState>,
