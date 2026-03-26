@@ -1,5 +1,6 @@
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, IsWindow, MSG,
@@ -21,6 +22,9 @@ pub struct WindowCreateParams<'a> {
     pub wnd_proc:
         unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> windows::Win32::Foundation::LRESULT,
     pub state_ptr: *mut core::ffi::c_void,
+    /// DPIスケーリング対応のウィンドウサイズ計算に使用するDPI。
+    /// 0の場合はDPI非対応の `AdjustWindowRectEx` を使用する（後方互換）。
+    pub dpi: u32,
 }
 
 impl DialogHelper {
@@ -39,12 +43,14 @@ impl DialogHelper {
         )
     }
 
-    /// ウィンドウのスタイルと拡張スタイルに基づいて、クライアント領域を確保するためのウィンドウサイズを計算する
+    /// ウィンドウのスタイルと拡張スタイルに基づいて、クライアント領域を確保するためのウィンドウサイズを計算する。
+    /// `dpi` が 0 の場合は DPI 非対応の `AdjustWindowRectEx` を使用する。
     pub fn calculate_window_size(
         client_width: i32,
         client_height: i32,
         style: WINDOW_STYLE,
         ex_style: WINDOW_EX_STYLE,
+        dpi: u32,
     ) -> (i32, i32) {
         let mut rect = RECT {
             left: 0,
@@ -53,7 +59,11 @@ impl DialogHelper {
             bottom: client_height,
         };
         unsafe {
-            let _ = AdjustWindowRectEx(&mut rect, style, false, ex_style);
+            if dpi > 0 {
+                let _ = AdjustWindowRectExForDpi(&mut rect, style, false, ex_style, dpi);
+            } else {
+                let _ = AdjustWindowRectEx(&mut rect, style, false, ex_style);
+            }
         }
         (rect.right - rect.left, rect.bottom - rect.top)
     }
@@ -97,6 +107,7 @@ impl DialogHelper {
                 params.height,
                 params.style,
                 params.ex_style,
+                params.dpi,
             );
             let (x, y) = Self::center_in_parent(params.parent, real_width, real_height);
 

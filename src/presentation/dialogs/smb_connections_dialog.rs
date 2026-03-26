@@ -11,6 +11,7 @@ use windows::Win32::UI::Controls::{
     LVM_SETITEMW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
     WC_LISTVIEWW,
 };
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetDlgItem, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY,
@@ -34,10 +35,12 @@ const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
 
 struct DialogState {
     h_font: HFONT,
+    dpi: u32,
 }
 
 impl DialogState {
-    fn create_controls(window: HWND, h_font: HFONT) -> anyhow::Result<()> {
+    fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
+        let scale = |v: i32| -> i32 { v * dpi as i32 / 96 };
         let instance = unsafe {
             GetModuleHandleW(None).map_err(|e| {
                 anyhow::anyhow!(crate::fl!(
@@ -65,10 +68,10 @@ impl DialogState {
                 WC_LISTVIEWW,
                 w!(""),
                 lv_style,
-                12,
-                12,
-                468,
-                190,
+                scale(12),
+                scale(12),
+                scale(468),
+                scale(190),
                 Some(window),
                 Some(HMENU(ID_LISTVIEW as isize as *mut _)),
                 Some(instance.into()),
@@ -99,9 +102,9 @@ impl DialogState {
 
         // カラム追加
         let col_defs: &[(&str, i32)] = &[
-            (&crate::fl!("smb-connections-dialog-col-server"), 160),
-            (&crate::fl!("smb-connections-dialog-col-share"), 160),
-            (&crate::fl!("smb-connections-dialog-col-status"), 120),
+            (&crate::fl!("smb-connections-dialog-col-server"), scale(160)),
+            (&crate::fl!("smb-connections-dialog-col-share"), scale(160)),
+            (&crate::fl!("smb-connections-dialog-col-status"), scale(120)),
         ];
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
@@ -134,10 +137,10 @@ impl DialogState {
                         w!("BUTTON"),
                         PCWSTR(text_wide.as_ptr()),
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                        $x,
-                        $y,
-                        $w,
-                        $h,
+                        scale($x),
+                        scale($y),
+                        scale($w),
+                        scale($h),
                         Some(window),
                         Some(HMENU($id as isize as *mut _)),
                         Some(instance.into()),
@@ -305,7 +308,7 @@ impl DialogHandler for DialogState {
     }
 
     fn on_create(&mut self, window: HWND) -> LRESULT {
-        if let Err(e) = Self::create_controls(window, self.h_font) {
+        if let Err(e) = Self::create_controls(window, self.h_font, self.dpi) {
             log::error!("SmbConnectionsDialog: failed to create controls: {}", e);
             DialogHelper::restore_parent_and_close(window);
             return LRESULT(0);
@@ -412,7 +415,11 @@ pub struct SmbConnectionsDialog;
 impl SmbConnectionsDialog {
     /// 管理ダイアログをモーダルで表示する。
     pub fn show(parent: HWND, h_font: HFONT) {
-        let state = Rc::new(RefCell::new(DialogState { h_font }));
+        let dpi = unsafe { GetDpiForWindow(parent) };
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        let scale = |v: i32| -> i32 { v * dpi as i32 / 96 };
+
+        let state = Rc::new(RefCell::new(DialogState { h_font, dpi }));
         let state_ptr = Rc::into_raw(state.clone());
         let title = crate::fl!("smb-connections-dialog-title");
 
@@ -420,12 +427,13 @@ impl SmbConnectionsDialog {
             parent,
             class_name: w!("NextFilerSmbConnectionsDialog"),
             title: &title,
-            width: 500,
-            height: 260,
+            width: scale(500),
+            height: scale(254),
             style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
             ex_style: WINDOW_EX_STYLE::default(),
             wnd_proc: dialog_wnd_proc::<DialogState>,
             state_ptr: state_ptr as *mut _,
+            dpi,
         });
 
         match handle {

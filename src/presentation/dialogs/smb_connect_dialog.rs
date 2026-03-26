@@ -520,6 +520,7 @@ impl SmbConnectDialog {
             ex_style: WINDOW_EX_STYLE::default(),
             wnd_proc: dialog_wnd_proc::<DialogState>,
             state_ptr: state_ptr as *mut _,
+            dpi,
         });
 
         match handle {
