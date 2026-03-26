@@ -1,6 +1,10 @@
 use super::KeyboardHandler;
 use super::constants::*;
+use crate::application::smb_connection_service::SmbConnectionService;
+use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
+use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
 use std::path::PathBuf;
@@ -57,6 +61,53 @@ impl KeyboardHandler {
 
         if let Some(raw_path) = path_to_navigate {
             let path_str = Self::normalize_drive_letter_input(&raw_path);
+
+            // UNCパス（\\server\share）の場合は SMB 接続チェックを行う
+            if path_str.starts_with(r"\\") || path_str.starts_with("//") {
+                let normalized = path_str.replace('/', "\\");
+                let pb = PathBuf::from(&normalized);
+                match SmbConnectionManager::parse_unc(&pb) {
+                    None => {
+                        // \\server のみで共有名なし
+                        DialogHelper::show_error_message(
+                            window,
+                            &crate::fl!("unc-path-missing-share-title"),
+                            &crate::fl!("unc-path-missing-share"),
+                        );
+                        return Some(LRESULT(0));
+                    }
+                    Some((server, share)) => {
+                        if !SmbConnectionManager::is_connected(&server, &share) {
+                            // 未接続 → 接続ダイアログを表示
+                            let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+                            let Some(connect_result) = SmbConnectDialog::show(window, h_font)
+                            else {
+                                return Some(LRESULT(0));
+                            };
+                            match SmbConnectionManager::connect(
+                                &connect_result.server,
+                                &connect_result.share,
+                                connect_result.credential.as_ref(),
+                            ) {
+                                Ok(()) => {
+                                    if let Err(e) = SmbConnectionService::add(&connect_result) {
+                                        log::error!("Failed to persist SMB connection: {}", e);
+                                    }
+                                }
+                                Err(e) => {
+                                    DialogHelper::show_error_message(
+                                        window,
+                                        &crate::fl!("smb-connect-dialog-title"),
+                                        &crate::fl!("unc-connect-failed", message = e.to_string()),
+                                    );
+                                    return Some(LRESULT(0));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             let active_idx = state.ui.pane_manager.active_pane_index;
             let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
             match state.ui.pane_manager.panes[active_idx]

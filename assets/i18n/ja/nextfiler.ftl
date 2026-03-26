@@ -187,3 +187,6 @@ smb-connections-dialog-btn-reconnect = 再接続
 smb-connections-dialog-btn-remove = 切断・削除
 smb-connections-dialog-error-reconnect-failed = 再接続に失敗しました: { $message }
 smb-connections-dialog-error-remove-failed = 削除に失敗しました: { $message }
+unc-path-missing-share-title = パスが不正です
+unc-path-missing-share = 共有名を含めて入力してください（例: \\server\share）
+unc-connect-failed = SMB接続に失敗しました: { $message }

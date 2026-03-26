@@ -187,3 +187,6 @@ smb-connections-dialog-btn-reconnect = Reconnect
 smb-connections-dialog-btn-remove = Disconnect & Remove
 smb-connections-dialog-error-reconnect-failed = Reconnect failed: { $message }
 smb-connections-dialog-error-remove-failed = Failed to remove: { $message }
+unc-path-missing-share-title = Invalid Path
+unc-path-missing-share = Please include a share name (e.g. \\server\share)
+unc-connect-failed = SMB connection failed: { $message }

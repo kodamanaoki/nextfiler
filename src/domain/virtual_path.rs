@@ -75,6 +75,14 @@ impl VirtualPath {
                 debug!("[VirtualPath::from_string] stored SharePoint: {:?}", result);
                 result
             }
+        } else if path_str.starts_with("//") && !path_str.starts_with("///") {
+            // //server/share 形式を \\server\share に正規化する
+            let normalized = path_str.replace('/', "\\");
+            debug!(
+                "[VirtualPath::from_string] → UNC (normalized): {:?}",
+                normalized
+            );
+            Self::Physical(PathBuf::from(normalized))
         } else {
             debug!("[VirtualPath::from_string] → Physical");
             Self::Physical(PathBuf::from(path_str))

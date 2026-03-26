@@ -3,10 +3,11 @@ use crate::domain::auth::AuthToken;
 use crate::domain::error::AppError;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::menu;
+use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
-use crate::presentation::windows::window_state::WindowState;
+use crate::presentation::windows::window_state::{PaneController, WindowState};
 use windows::Win32::Foundation::{HWND, LRESULT};
 
 pub struct NetworkHandler;
@@ -304,7 +305,27 @@ impl NetworkHandler {
                 if let Err(e) = SmbConnectionService::add(&result) {
                     log::error!("Failed to persist SMB connection: {}", e);
                 }
-                // TODO #136: アドレスバー対応後に UNCパスへナビゲート
+                // 接続した UNC パスへナビゲートする
+                let vpath = crate::domain::virtual_path::VirtualPath::from_string(&unc);
+                let active_idx = state.ui.pane_manager.active_pane_index;
+                if state.ui.pane_manager.panes[active_idx]
+                    .active_tab_mut()
+                    .navigator
+                    .set_path(vpath)
+                    .is_ok()
+                {
+                    let normalized = state.ui.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .navigator
+                        .get_current_path()
+                        .address_bar_path();
+                    if let Some(ab) = &state.ui.ui_components.address_bar {
+                        ab.set_path(&normalized);
+                        ab.add_history(&normalized);
+                    }
+                    state.services.history_manager.add_history(normalized);
+                    let _ = PaneController::refresh_active_pane(state, None);
+                }
             }
             Err(e) => {
                 DialogHelper::show_error_message(
