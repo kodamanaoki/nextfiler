@@ -7,6 +7,7 @@ pub const IDM_FILE_EXIT: usize = 101;
 pub const IDM_DIR_NEW: usize = 111;
 pub const IDM_TOGGLE_REGISTERED_FOLDER: usize = 112;
 pub const IDM_SHOW_REGISTERED_FOLDER_DIALOG: usize = 113;
+pub const IDM_TOGGLE_REGISTERED_FOLDER_ITEM: usize = 114;
 pub const IDM_EDIT_COPY: usize = 121;
 pub const IDM_EDIT_MOVE: usize = 122;
 pub const IDM_EDIT_DELETE: usize = 123;

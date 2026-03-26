@@ -49,11 +49,31 @@ impl MainWindowActions {
 
                 // 選択状態を確認
                 let mut has_selection = false;
+                let mut selected_is_dir = false;
+                let mut selected_is_registered = false;
                 if let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view
                     && let Some(index) = lv.get_focused_item_index()
                     && index >= 0
                 {
                     has_selection = true;
+                    if let Some(item) = state.ui.pane_manager.panes[idx]
+                        .active_tab()
+                        .current_items
+                        .get(index as usize)
+                        && item.file_type == crate::domain::FileType::Directory
+                    {
+                        selected_is_dir = true;
+                        let item_path = state.ui.pane_manager.panes[idx]
+                            .get_current_path()
+                            .join(&item.name)
+                            .display_path();
+                        selected_is_registered = state
+                            .services
+                            .registered_folder_manager
+                            .get()
+                            .iter()
+                            .any(|f| f.path == item_path);
+                    }
                 }
 
                 // ポップアップメニューを作成
@@ -61,7 +81,7 @@ impl MainWindowActions {
                 if let Ok(builder) = MenuBuilder::new_popup() {
                     let builder = if has_selection {
                         // 選択あり: ファイル操作メニュー
-                        builder
+                        let builder = builder
                             .add_item(menu::IDM_FILE_OPEN, &crate::fl!("menu-file-open"))
                             .add_separator()
                             .add_item(menu::IDM_EDIT_COPY, &crate::fl!("menu-edit-copy"))
@@ -73,7 +93,19 @@ impl MainWindowActions {
                             .add_item(
                                 menu::IDM_FILE_PROPERTIES,
                                 &crate::fl!("menu-file-properties"),
-                            )
+                            );
+                        if selected_is_dir {
+                            let label = if selected_is_registered {
+                                crate::fl!("menu-unregister-folder")
+                            } else {
+                                crate::fl!("menu-register-folder")
+                            };
+                            builder
+                                .add_separator()
+                                .add_item(menu::IDM_TOGGLE_REGISTERED_FOLDER_ITEM, &label)
+                        } else {
+                            builder
+                        }
                     } else {
                         // 選択なし: 新規作成・更新メニュー
                         builder

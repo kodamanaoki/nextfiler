@@ -86,6 +86,11 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_TOGGLE_REGISTERED_FOLDER_ITEM {
+            FileOperationController::handle_toggle_registered_folder_item(state, window);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG {
             let manager = state.services.registered_folder_manager.clone();
             let h_font = state.ui.theme_state.h_font.unwrap_or_default();

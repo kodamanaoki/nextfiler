@@ -335,6 +335,27 @@ mod tests {
     }
 
     #[test]
+    fn test_registered_folder_toml_roundtrip_unc() {
+        // UNCパス（\\server\share）が TOML で正しく往復できることを確認する
+        use crate::domain::virtual_path::VirtualPath;
+        let path = r"\\server\share\folder";
+        let config = AppConfig {
+            registered_folders: Some(vec![RegisteredFolder::new(path.to_string())]),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("Failed to serialize");
+        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+
+        let folders = loaded
+            .registered_folders
+            .expect("registered_folders should be present");
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].path, path);
+        let vpath = VirtualPath::from_string(&folders[0].path);
+        assert!(vpath.is_smb(), "UNC path should be recognized as SMB");
+    }
+
+    #[test]
     fn test_window_config_with_tabs() {
         let mut config = AppConfig::default();
         config.window.left_tabs = Some(vec!["C:\\".to_string(), "D:\\".to_string()]);
