@@ -3,8 +3,18 @@ pub mod connection;
 use crate::domain::error::AppError;
 use std::path::Path;
 
+/// 永続化される SMB 接続設定（パスワードは DPAPI で別途暗号化して保存）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SmbConnectionConfig {
+    pub server: String,
+    pub share: String,
+    pub display_name: Option<String>,
+    pub username: Option<String>,
+    pub domain: Option<String>,
+}
+
 /// SMB接続に使用する資格情報。
-/// メモリ上にのみ保持し、永続化は #134 で実装する。
+/// メモリ上にのみ保持し、永続化は #135 で実装する。
 #[derive(Debug, Clone)]
 pub struct SmbCredential {
     pub username: String,

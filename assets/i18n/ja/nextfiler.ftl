@@ -50,6 +50,7 @@ dialog-property-system = システム
 dialog-property-archive = アーカイブ
 common-ok = OK
 common-cancel = キャンセル
+common-close = 閉じる
 
 dialog-timestamp-title = タイムスタンプ変更
 
@@ -172,3 +173,17 @@ smb-connect-dialog-error-empty-share = 共有名を入力してください
 smb-connect-dialog-error-empty-username = ユーザー名を入力してください
 smb-connect-dialog-error-empty-password = パスワードを入力してください
 smb-connect-dialog-error-connect-failed = 接続に失敗しました: { $message }
+
+# SMB接続管理ダイアログ
+menu-smb-connections = 接続済みSMB共有の管理(&M)...
+smb-connections-dialog-title = SMB共有の管理
+smb-connections-dialog-col-server = サーバー
+smb-connections-dialog-col-share = 共有名
+smb-connections-dialog-col-status = 状態
+smb-connections-dialog-status-connected = 接続中
+smb-connections-dialog-status-disconnected = 切断
+smb-connections-dialog-btn-new = 新しい接続...
+smb-connections-dialog-btn-reconnect = 再接続
+smb-connections-dialog-btn-remove = 切断・削除
+smb-connections-dialog-error-reconnect-failed = 再接続に失敗しました: { $message }
+smb-connections-dialog-error-remove-failed = 削除に失敗しました: { $message }

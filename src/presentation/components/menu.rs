@@ -22,6 +22,7 @@ pub const IDM_NET_M365_LOGOUT: usize = 152;
 pub const IDM_NET_ODP_LOGIN: usize = 155;
 pub const IDM_NET_ODP_LOGOUT: usize = 156;
 pub const IDM_NET_SMB_CONNECT: usize = 157;
+pub const IDM_NET_SMB_CONNECTIONS: usize = 158;
 pub const IDM_HELP_ABOUT: usize = 191;
 
 // Context Menu Specific IDs
@@ -58,6 +59,7 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
         let mut net_menu = MenuBuilder::new_popup()?;
         net_menu = net_menu
             .add_item(IDM_NET_SMB_CONNECT, &crate::fl!("menu-smb-connect"))
+            .add_item(IDM_NET_SMB_CONNECTIONS, &crate::fl!("menu-smb-connections"))
             .add_separator()
             .add_item(IDM_NET_M365_LOGIN, &crate::fl!("menu-microsoft365-login"))
             .add_item(

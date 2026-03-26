@@ -1,9 +1,11 @@
+use crate::application::smb_connection_service::SmbConnectionService;
 use crate::domain::auth::AuthToken;
 use crate::domain::error::AppError;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::menu;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
+use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LRESULT};
 
@@ -15,6 +17,11 @@ impl NetworkHandler {
 
         if id_val == menu::IDM_NET_SMB_CONNECT {
             Self::handle_smb_connect(window, state);
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_NET_SMB_CONNECTIONS {
+            Self::handle_smb_connections(window, state);
             return Some(LRESULT(0));
         }
 
@@ -294,7 +301,9 @@ impl NetworkHandler {
             Ok(()) => {
                 let unc = format!(r"\\{}\{}", result.server, result.share);
                 log::info!("SMB connected: {}", unc);
-                // TODO #135: save_credentials が true の場合に DPAPI で永続化
+                if let Err(e) = SmbConnectionService::add(&result) {
+                    log::error!("Failed to persist SMB connection: {}", e);
+                }
                 // TODO #136: アドレスバー対応後に UNCパスへナビゲート
             }
             Err(e) => {
@@ -308,6 +317,11 @@ impl NetworkHandler {
                 );
             }
         }
+    }
+
+    fn handle_smb_connections(window: HWND, state: &mut WindowState) {
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        SmbConnectionsDialog::show(window, h_font);
     }
 
     fn handle_odp_logout(window: HWND, state: &mut WindowState) {

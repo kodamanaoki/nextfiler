@@ -50,6 +50,7 @@ dialog-property-system = System
 dialog-property-archive = Archive
 common-ok = OK
 common-cancel = Cancel
+common-close = Close
 
 dialog-timestamp-title = Change Timestamp
 
@@ -172,3 +173,17 @@ smb-connect-dialog-error-empty-share = Please enter a share name
 smb-connect-dialog-error-empty-username = Please enter a username
 smb-connect-dialog-error-empty-password = Please enter a password
 smb-connect-dialog-error-connect-failed = Failed to connect: { $message }
+
+# SMB Connections Management Dialog
+menu-smb-connections = Manage SMB Connections(&M)...
+smb-connections-dialog-title = Manage SMB Shares
+smb-connections-dialog-col-server = Server
+smb-connections-dialog-col-share = Share
+smb-connections-dialog-col-status = Status
+smb-connections-dialog-status-connected = Connected
+smb-connections-dialog-status-disconnected = Disconnected
+smb-connections-dialog-btn-new = New Connection...
+smb-connections-dialog-btn-reconnect = Reconnect
+smb-connections-dialog-btn-remove = Disconnect & Remove
+smb-connections-dialog-error-reconnect-failed = Reconnect failed: { $message }
+smb-connections-dialog-error-remove-failed = Failed to remove: { $message }

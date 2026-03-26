@@ -1,0 +1,443 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::{
+    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_FMT, LVCF_TEXT,
+    LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETITEMCOUNT,
+    LVM_GETSELECTIONMARK, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
+    WC_LISTVIEWW,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, GetDlgItem, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
+};
+use windows::core::{PCWSTR, w};
+
+use crate::application::smb_connection_service::SmbConnectionService;
+use crate::presentation::constants::id;
+use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
+use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
+
+// コントロール ID
+const ID_LISTVIEW: i32 = 101;
+const ID_BTN_NEW: i32 = 102;
+const ID_BTN_RECONNECT: i32 = 103;
+const ID_BTN_REMOVE: i32 = 104;
+const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
+
+struct DialogState {
+    h_font: HFONT,
+}
+
+impl DialogState {
+    fn create_controls(window: HWND, h_font: HFONT) -> anyhow::Result<()> {
+        let instance = unsafe {
+            GetModuleHandleW(None).map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-get-module-handle-failed",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        // CommonControls 初期化
+        unsafe {
+            let icce = INITCOMMONCONTROLSEX {
+                dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+                dwICC: ICC_LISTVIEW_CLASSES,
+            };
+            let _ = InitCommonControlsEx(&icce);
+        }
+
+        // ListView
+        let lv_style =
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS);
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0),
+                WC_LISTVIEWW,
+                w!(""),
+                lv_style,
+                12,
+                12,
+                468,
+                190,
+                Some(window),
+                Some(HMENU(ID_LISTVIEW as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-failed-to-create",
+                    name = "listview",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        // ListView 拡張スタイル
+        unsafe {
+            if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
+                SendMessageW(
+                    lv,
+                    LVM_SETEXTENDEDLISTVIEWSTYLE,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(
+                        (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize,
+                    )),
+                );
+            }
+        }
+
+        // カラム追加
+        let col_defs: &[(&str, i32)] = &[
+            (&crate::fl!("smb-connections-dialog-col-server"), 160),
+            (&crate::fl!("smb-connections-dialog-col-share"), 160),
+            (&crate::fl!("smb-connections-dialog-col-status"), 120),
+        ];
+        unsafe {
+            if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
+                for (i, (text, width)) in col_defs.iter().enumerate() {
+                    let mut text_wide: Vec<u16> =
+                        text.encode_utf16().chain(std::iter::once(0)).collect();
+                    let mut col = LVCOLUMNW {
+                        mask: LVCF_TEXT | LVCF_WIDTH | LVCF_FMT,
+                        cx: *width,
+                        pszText: windows::core::PWSTR(text_wide.as_mut_ptr()),
+                        ..Default::default()
+                    };
+                    SendMessageW(
+                        lv,
+                        LVM_INSERTCOLUMNW,
+                        Some(WPARAM(i)),
+                        Some(LPARAM(&mut col as *mut _ as isize)),
+                    );
+                }
+            }
+        }
+
+        // ボタン
+        macro_rules! create_button {
+            ($text:expr, $x:expr, $y:expr, $w:expr, $h:expr, $id:expr) => {{
+                let text_wide: Vec<u16> = $text.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        w!("BUTTON"),
+                        PCWSTR(text_wide.as_ptr()),
+                        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                        $x,
+                        $y,
+                        $w,
+                        $h,
+                        Some(window),
+                        Some(HMENU($id as isize as *mut _)),
+                        Some(instance.into()),
+                        None,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!(crate::fl!(
+                            "error-failed-to-create",
+                            name = "button",
+                            message = e.to_string()
+                        ))
+                    })?
+                }
+            }};
+        }
+
+        create_button!(
+            crate::fl!("smb-connections-dialog-btn-new"),
+            12,
+            214,
+            130,
+            28,
+            ID_BTN_NEW
+        );
+        create_button!(
+            crate::fl!("smb-connections-dialog-btn-reconnect"),
+            154,
+            214,
+            110,
+            28,
+            ID_BTN_RECONNECT
+        );
+        create_button!(
+            crate::fl!("smb-connections-dialog-btn-remove"),
+            276,
+            214,
+            130,
+            28,
+            ID_BTN_REMOVE
+        );
+        create_button!(crate::fl!("common-close"), 418, 214, 62, 28, ID_BTN_CLOSE);
+
+        // フォント適用
+        let all_ids = [
+            ID_LISTVIEW,
+            ID_BTN_NEW,
+            ID_BTN_RECONNECT,
+            ID_BTN_REMOVE,
+            ID_BTN_CLOSE,
+        ];
+        DialogHelper::apply_font_to_controls(window, &all_ids, h_font);
+
+        Ok(())
+    }
+
+    /// ListView に接続一覧を再描画する。
+    fn refresh_list(window: HWND) {
+        unsafe {
+            let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
+                return;
+            };
+            SendMessageW(lv, LVM_DELETEALLITEMS, None, None);
+
+            let configs = SmbConnectionService::list();
+            for (i, cfg) in configs.iter().enumerate() {
+                let status = if SmbConnectionService::is_connected(&cfg.server, &cfg.share) {
+                    crate::fl!("smb-connections-dialog-status-connected")
+                } else {
+                    crate::fl!("smb-connections-dialog-status-disconnected")
+                };
+
+                let mut server_wide: Vec<u16> = cfg
+                    .server
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let mut item = LVITEMW {
+                    mask: LVIF_TEXT,
+                    iItem: i as i32,
+                    iSubItem: 0,
+                    pszText: windows::core::PWSTR(server_wide.as_mut_ptr()),
+                    cchTextMax: server_wide.len() as i32,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    lv,
+                    LVM_INSERTITEMW,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut item as *mut _ as isize)),
+                );
+
+                // share 列
+                let mut share_wide: Vec<u16> =
+                    cfg.share.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut sub1 = LVITEMW {
+                    mask: LVIF_TEXT,
+                    iItem: i as i32,
+                    iSubItem: 1,
+                    pszText: windows::core::PWSTR(share_wide.as_mut_ptr()),
+                    cchTextMax: share_wide.len() as i32,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    lv,
+                    LVM_SETITEMW,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut sub1 as *mut _ as isize)),
+                );
+
+                // status 列
+                let mut status_wide: Vec<u16> =
+                    status.encode_utf16().chain(std::iter::once(0)).collect();
+                let mut sub2 = LVITEMW {
+                    mask: LVIF_TEXT,
+                    iItem: i as i32,
+                    iSubItem: 2,
+                    pszText: windows::core::PWSTR(status_wide.as_mut_ptr()),
+                    cchTextMax: status_wide.len() as i32,
+                    ..Default::default()
+                };
+                SendMessageW(
+                    lv,
+                    LVM_SETITEMW,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut sub2 as *mut _ as isize)),
+                );
+            }
+        }
+        Self::update_button_states(window);
+    }
+
+    /// 選択行有無に応じてボタンの有効・無効を切り替える。
+    fn update_button_states(window: HWND) {
+        unsafe {
+            let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
+                return;
+            };
+            let count = SendMessageW(lv, LVM_GETITEMCOUNT, None, None).0;
+            let sel = SendMessageW(lv, LVM_GETSELECTIONMARK, None, None).0;
+            let has_sel = count > 0 && sel >= 0;
+
+            for id in [ID_BTN_RECONNECT, ID_BTN_REMOVE] {
+                if let Ok(btn) = GetDlgItem(Some(window), id) {
+                    let _ = EnableWindow(btn, has_sel);
+                }
+            }
+        }
+    }
+
+    /// 選択されている行のインデックスを返す。
+    fn selected_index(window: HWND) -> Option<i32> {
+        unsafe {
+            let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
+                return None;
+            };
+            let sel = SendMessageW(lv, LVM_GETSELECTIONMARK, None, None).0;
+            if sel < 0 { None } else { Some(sel as i32) }
+        }
+    }
+}
+
+impl DialogHandler for DialogState {
+    fn is_modal(&self) -> bool {
+        true
+    }
+
+    fn on_create(&mut self, window: HWND) -> LRESULT {
+        if let Err(e) = Self::create_controls(window, self.h_font) {
+            log::error!("SmbConnectionsDialog: failed to create controls: {}", e);
+            DialogHelper::restore_parent_and_close(window);
+            return LRESULT(0);
+        }
+        Self::refresh_list(window);
+        LRESULT(0)
+    }
+
+    fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
+        match id {
+            ID_BTN_NEW => {
+                let result = SmbConnectDialog::show(window, self.h_font);
+                if let Some(r) = result {
+                    use crate::infrastructure::smb_filesystem::SmbConnectionManager;
+                    match SmbConnectionManager::connect(&r.server, &r.share, r.credential.as_ref())
+                    {
+                        Ok(()) => {
+                            if let Err(e) = SmbConnectionService::add(&r) {
+                                log::error!("SmbConnectionService::add failed: {}", e);
+                            }
+                            Self::refresh_list(window);
+                        }
+                        Err(e) => {
+                            DialogHelper::show_error_message(
+                                window,
+                                &crate::fl!("smb-connections-dialog-title"),
+                                &crate::fl!(
+                                    "smb-connect-dialog-error-connect-failed",
+                                    message = e.to_string()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            ID_BTN_RECONNECT => {
+                if let Some(idx) = Self::selected_index(window) {
+                    let configs = SmbConnectionService::list();
+                    if let Some(cfg) = configs.get(idx as usize) {
+                        let server = cfg.server.clone();
+                        let share = cfg.share.clone();
+                        match SmbConnectionService::reconnect(&server, &share) {
+                            Ok(()) => {
+                                Self::refresh_list(window);
+                            }
+                            Err(e) => {
+                                DialogHelper::show_error_message(
+                                    window,
+                                    &crate::fl!("smb-connections-dialog-title"),
+                                    &crate::fl!(
+                                        "smb-connections-dialog-error-reconnect-failed",
+                                        message = e.to_string()
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            ID_BTN_REMOVE => {
+                if let Some(idx) = Self::selected_index(window) {
+                    let configs = SmbConnectionService::list();
+                    if let Some(cfg) = configs.get(idx as usize) {
+                        let server = cfg.server.clone();
+                        let share = cfg.share.clone();
+                        if let Err(e) = SmbConnectionService::remove(&server, &share) {
+                            DialogHelper::show_error_message(
+                                window,
+                                &crate::fl!("smb-connections-dialog-title"),
+                                &crate::fl!(
+                                    "smb-connections-dialog-error-remove-failed",
+                                    message = e.to_string()
+                                ),
+                            );
+                        }
+                        Self::refresh_list(window);
+                    }
+                }
+            }
+            ID_BTN_CLOSE => {
+                DialogHelper::restore_parent_and_close(window);
+            }
+            _ => {}
+        }
+        LRESULT(0)
+    }
+
+    fn on_message(
+        &mut self,
+        window: HWND,
+        message: u32,
+        _wparam: WPARAM,
+        _lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        if message == WM_NOTIFY {
+            Self::update_button_states(window);
+        }
+        None
+    }
+}
+
+pub struct SmbConnectionsDialog;
+
+impl SmbConnectionsDialog {
+    /// 管理ダイアログをモーダルで表示する。
+    pub fn show(parent: HWND, h_font: HFONT) {
+        let state = Rc::new(RefCell::new(DialogState { h_font }));
+        let state_ptr = Rc::into_raw(state.clone());
+        let title = crate::fl!("smb-connections-dialog-title");
+
+        let handle = DialogHelper::register_and_create_window(WindowCreateParams {
+            parent,
+            class_name: w!("NextFilerSmbConnectionsDialog"),
+            title: &title,
+            width: 500,
+            height: 260,
+            style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
+            ex_style: WINDOW_EX_STYLE::default(),
+            wnd_proc: dialog_wnd_proc::<DialogState>,
+            state_ptr: state_ptr as *mut _,
+        });
+
+        match handle {
+            Ok(hwnd) => {
+                DialogHelper::run_modal_loop(parent, hwnd);
+            }
+            Err(e) => {
+                log::error!("SmbConnectionsDialog: failed to create window: {}", e);
+                unsafe {
+                    let _ = Rc::from_raw(state_ptr);
+                }
+            }
+        }
+    }
+}
