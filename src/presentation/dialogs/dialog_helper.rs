@@ -3,9 +3,9 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect, IsWindow, MSG,
-    SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD,
-    WS_VISIBLE,
+    AdjustWindowRectEx, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
+    IsDialogMessageW, IsWindow, MSG, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_SETFONT, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -245,22 +245,17 @@ impl DialogHelper {
 
     /// モーダルメッセージループを実行する
     pub fn run_modal_loop(parent: HWND, handle: HWND) {
-        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
         unsafe {
             // 親ウィンドウを無効化
             let _ = EnableWindow(parent, false);
 
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).into() {
-                // ESCキーで閉じる
-                if message.message == windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN
-                    && message.wParam.0 == VK_ESCAPE.0 as usize
-                {
-                    let _ = DestroyWindow(handle);
+                // IsDialogMessage でTAB/Shift+TABフォーカス移動・ESC・Enterを処理する
+                if !IsDialogMessageW(handle, &message).as_bool() {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
                 }
-
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
 
                 // ウィンドウが破棄されたらループを抜ける
                 if !IsWindow(Some(handle)).as_bool() {
