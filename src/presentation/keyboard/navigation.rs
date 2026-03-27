@@ -209,8 +209,12 @@ impl KeyboardHandler {
             | Err(crate::domain::error::AppError::SmbConnectionError {
                 win32_code: Some(5),
                 ..
+            })
+            | Err(crate::domain::error::AppError::SmbConnectionError {
+                win32_code: Some(67),
+                ..
             }) => {
-                // 認証が必要 → 接続ダイアログへフォールスルー
+                // 認証が必要、または共有名が誤っている → 接続ダイアログへフォールスルー
                 log::info!(
                     "SMB auto-connect requires credentials: \\\\{}\\{}",
                     server,
