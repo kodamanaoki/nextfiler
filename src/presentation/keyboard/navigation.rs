@@ -77,32 +77,8 @@ impl KeyboardHandler {
                         return Some(LRESULT(0));
                     }
                     Some((server, share)) => {
-                        if !SmbConnectionManager::is_connected(&server, &share) {
-                            // 未接続 → 接続ダイアログを表示
-                            let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-                            let Some(connect_result) = SmbConnectDialog::show(window, h_font)
-                            else {
-                                return Some(LRESULT(0));
-                            };
-                            match SmbConnectionManager::connect(
-                                &connect_result.server,
-                                &connect_result.share,
-                                connect_result.credential.as_ref(),
-                            ) {
-                                Ok(()) => {
-                                    if let Err(e) = SmbConnectionService::add(&connect_result) {
-                                        log::error!("Failed to persist SMB connection: {}", e);
-                                    }
-                                }
-                                Err(e) => {
-                                    DialogHelper::show_error_message(
-                                        window,
-                                        &crate::fl!("smb-connect-dialog-title"),
-                                        &crate::fl!("unc-connect-failed", message = e.to_string()),
-                                    );
-                                    return Some(LRESULT(0));
-                                }
-                            }
+                        if Self::ensure_smb_connected(window, state, &server, &share).is_err() {
+                            return Some(LRESULT(0));
                         }
                     }
                 }
@@ -195,6 +171,90 @@ impl KeyboardHandler {
         Some(LRESULT(0))
     }
 
+    /// UNCパスへの接続を保証する。
+    /// 未接続の場合、まず認証情報なしで自動接続を試みる。
+    /// 認証エラー（ERROR_LOGON_FAILURE / ERROR_ACCESS_DENIED）の場合は接続ダイアログを表示する。
+    /// 接続済みまたは接続成功時は `Ok(())`、接続不可またはキャンセル時は `Err(())` を返す。
+    fn ensure_smb_connected(
+        window: HWND,
+        state: &mut WindowState,
+        server: &str,
+        share: &str,
+    ) -> Result<(), ()> {
+        if SmbConnectionManager::is_connected(server, share) {
+            return Ok(());
+        }
+
+        // 認証情報なしで自動接続を試みる
+        log::info!(
+            "SMB auto-connect attempt (no credentials): \\\\{}\\{}",
+            server,
+            share
+        );
+        match SmbConnectionManager::connect(server, share, None) {
+            Ok(()) => {
+                log::info!("SMB auto-connect succeeded: \\\\{}\\{}", server, share);
+                let result = crate::presentation::dialogs::smb_connect_dialog::SmbConnectResult {
+                    server: server.to_string(),
+                    share: share.to_string(),
+                    credential: None,
+                    save_credentials: false,
+                };
+                if let Err(e) = SmbConnectionService::add(&result) {
+                    log::error!("Failed to persist SMB connection: {}", e);
+                }
+                return Ok(());
+            }
+            Err(crate::domain::error::AppError::SmbAuthError { .. })
+            | Err(crate::domain::error::AppError::SmbConnectionError {
+                win32_code: Some(5),
+                ..
+            }) => {
+                // 認証が必要 → 接続ダイアログへフォールスルー
+                log::info!(
+                    "SMB auto-connect requires credentials: \\\\{}\\{}",
+                    server,
+                    share
+                );
+            }
+            Err(e) => {
+                // ネットワーク到達不可・タイムアウト等、認証以外のエラー
+                DialogHelper::show_error_message(
+                    window,
+                    &crate::fl!("smb-connect-dialog-title"),
+                    &crate::fl!("unc-connect-failed", message = e.to_string()),
+                );
+                return Err(());
+            }
+        }
+
+        // 接続ダイアログを表示
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        let Some(connect_result) = SmbConnectDialog::show(window, h_font) else {
+            return Err(());
+        };
+        match SmbConnectionManager::connect(
+            &connect_result.server,
+            &connect_result.share,
+            connect_result.credential.as_ref(),
+        ) {
+            Ok(()) => {
+                if let Err(e) = SmbConnectionService::add(&connect_result) {
+                    log::error!("Failed to persist SMB connection: {}", e);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                DialogHelper::show_error_message(
+                    window,
+                    &crate::fl!("smb-connect-dialog-title"),
+                    &crate::fl!("unc-connect-failed", message = e.to_string()),
+                );
+                Err(())
+            }
+        }
+    }
+
     fn normalize_drive_letter_input(input: &str) -> String {
         let trimmed = input.trim();
         // "C" または "c" -> "C:\"
@@ -244,6 +304,30 @@ impl KeyboardHandler {
             })
         {
             let target_path = Self::normalize_drive_letter_input(&raw_path);
+
+            // UNCパス（\\server\share）の場合は SMB 接続チェックを行う
+            if target_path.starts_with(r"\\") || target_path.starts_with("//") {
+                let normalized = target_path.replace('/', "\\");
+                let pb = PathBuf::from(&normalized);
+                match SmbConnectionManager::parse_unc(&pb) {
+                    None => {
+                        DialogHelper::show_error_message(
+                            window,
+                            &crate::fl!("unc-path-missing-share-title"),
+                            &crate::fl!("unc-path-missing-share"),
+                        );
+                        LayoutController::restore_active_pane_focus(state);
+                        return Some(LRESULT(0));
+                    }
+                    Some((server, share)) => {
+                        if Self::ensure_smb_connected(window, state, &server, &share).is_err() {
+                            LayoutController::restore_active_pane_focus(state);
+                            return Some(LRESULT(0));
+                        }
+                    }
+                }
+            }
+
             state
                 .services
                 .history_manager
