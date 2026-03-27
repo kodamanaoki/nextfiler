@@ -290,7 +290,7 @@ impl NetworkHandler {
 
     fn handle_smb_connect(window: HWND, state: &mut WindowState) {
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let Some(result) = SmbConnectDialog::show(window, h_font) else {
+        let Some(result) = SmbConnectDialog::show(window, h_font, None, None) else {
             return;
         };
 

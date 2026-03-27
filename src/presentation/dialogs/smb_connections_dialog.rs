@@ -320,7 +320,7 @@ impl DialogHandler for DialogState {
     fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
         match id {
             ID_BTN_NEW => {
-                let result = SmbConnectDialog::show(window, self.h_font);
+                let result = SmbConnectDialog::show(window, self.h_font, None, None);
                 if let Some(r) = result {
                     use crate::infrastructure::smb_filesystem::SmbConnectionManager;
                     match SmbConnectionManager::connect(&r.server, &r.share, r.credential.as_ref())

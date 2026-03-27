@@ -230,7 +230,9 @@ impl KeyboardHandler {
 
         // 接続ダイアログを表示
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let Some(connect_result) = SmbConnectDialog::show(window, h_font) else {
+        let Some(connect_result) =
+            SmbConnectDialog::show(window, h_font, Some(server), Some(share))
+        else {
             return Err(());
         };
         match SmbConnectionManager::connect(

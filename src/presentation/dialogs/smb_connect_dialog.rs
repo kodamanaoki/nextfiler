@@ -8,8 +8,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BS_AUTOCHECKBOX, CreateWindowExW, ES_PASSWORD, GetDlgItem, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetWindowTextW, HMENU, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 /// BST_CHECKED: チェックされた状態
@@ -49,6 +49,8 @@ struct DialogState {
     result: Option<SmbConnectResult>,
     h_font: HFONT,
     dpi: u32,
+    initial_server: String,
+    initial_share: String,
 }
 
 impl DialogState {
@@ -455,6 +457,30 @@ impl DialogHandler for DialogState {
         if let Err(e) = Self::create_controls(window, self.h_font, self.dpi) {
             log::error!("SmbConnectDialog: failed to create controls: {}", e);
             DialogHelper::restore_parent_and_close(window);
+            return LRESULT(0);
+        }
+        // 初期値をエディットコントロールに設定する
+        unsafe {
+            if !self.initial_server.is_empty()
+                && let Ok(ctrl) = GetDlgItem(Some(window), ID_SERVER_EDIT)
+            {
+                let wide: Vec<u16> = self
+                    .initial_server
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(wide.as_ptr()));
+            }
+            if !self.initial_share.is_empty()
+                && let Ok(ctrl) = GetDlgItem(Some(window), ID_SHARE_EDIT)
+            {
+                let wide: Vec<u16> = self
+                    .initial_share
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(wide.as_ptr()));
+            }
         }
         LRESULT(0)
     }
@@ -495,7 +521,13 @@ pub struct SmbConnectDialog;
 impl SmbConnectDialog {
     /// モーダルダイアログを表示する。
     /// OKが押されて検証に成功すれば `Some(result)`、それ以外は `None`。
-    pub fn show(parent: HWND, h_font: HFONT) -> Option<SmbConnectResult> {
+    /// `initial_server` / `initial_share` を指定すると対応フィールドに初期値が入力される。
+    pub fn show(
+        parent: HWND,
+        h_font: HFONT,
+        initial_server: Option<&str>,
+        initial_share: Option<&str>,
+    ) -> Option<SmbConnectResult> {
         // 親ウィンドウのDPIを取得し、コントロールとウィンドウサイズをスケーリングする
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
@@ -505,6 +537,8 @@ impl SmbConnectDialog {
             result: None,
             h_font,
             dpi,
+            initial_server: initial_server.unwrap_or("").to_string(),
+            initial_share: initial_share.unwrap_or("").to_string(),
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
