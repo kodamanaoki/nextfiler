@@ -159,29 +159,29 @@ impl DialogState {
 
         create_button!(
             crate::fl!("smb-connections-dialog-btn-new"),
-            12,
+            72,
             214,
-            130,
-            28,
+            96,
+            30,
             ID_BTN_NEW
         );
         create_button!(
             crate::fl!("smb-connections-dialog-btn-reconnect"),
-            154,
+            176,
             214,
-            110,
-            28,
+            96,
+            30,
             ID_BTN_RECONNECT
         );
         create_button!(
             crate::fl!("smb-connections-dialog-btn-remove"),
-            276,
+            280,
             214,
-            130,
-            28,
+            96,
+            30,
             ID_BTN_REMOVE
         );
-        create_button!(crate::fl!("common-close"), 418, 214, 62, 28, ID_BTN_CLOSE);
+        create_button!(crate::fl!("common-close"), 384, 214, 96, 30, ID_BTN_CLOSE);
 
         // フォント適用
         let all_ids = [
@@ -428,7 +428,7 @@ impl SmbConnectionsDialog {
             class_name: w!("NextFilerSmbConnectionsDialog"),
             title: &title,
             width: scale(500),
-            height: scale(254),
+            height: scale(256),
             style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
             ex_style: WINDOW_EX_STYLE::default(),
             wnd_proc: dialog_wnd_proc::<DialogState>,
