@@ -89,6 +89,42 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn test_smb_credentials_serialization() {
+        let config = SmbConnectionConfig {
+            server: "my-server".to_string(),
+            share: "shared".to_string(),
+            display_name: Some("My Share".to_string()),
+            username: Some("user1".to_string()),
+            domain: Some("DOMAIN".to_string()),
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let restored: SmbConnectionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.server, config.server);
+        assert_eq!(restored.share, config.share);
+        assert_eq!(restored.display_name, config.display_name);
+        assert_eq!(restored.username, config.username);
+        assert_eq!(restored.domain, config.domain);
+    }
+
+    #[test]
+    fn test_smb_credentials_serialization_optional_fields_none() {
+        let config = SmbConnectionConfig {
+            server: "server".to_string(),
+            share: "share".to_string(),
+            display_name: None,
+            username: None,
+            domain: None,
+        };
+        let json = serde_json::to_string(&config).unwrap();
+        let restored: SmbConnectionConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.server, config.server);
+        assert_eq!(restored.share, config.share);
+        assert!(restored.display_name.is_none());
+        assert!(restored.username.is_none());
+        assert!(restored.domain.is_none());
+    }
+
+    #[test]
     fn test_parse_unc_valid() {
         let path = Path::new(r"\\server\share\subdir");
         let result = SmbConnectionManager::parse_unc(path);

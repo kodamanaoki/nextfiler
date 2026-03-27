@@ -150,7 +150,7 @@ pub(super) fn is_share_connected(unc_path: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub(super) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
+pub(crate) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
     match error.0 {
         // ERROR_ACCESS_DENIED
         5 => AppError::SmbConnectionError {
@@ -189,5 +189,95 @@ pub(super) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
             message: format!("SMBエラー (Win32={}) : {}", code, context),
             win32_code: Some(code),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_smb_error_mapping_access_denied() {
+        let err = map_wnet_error(WIN32_ERROR(5), r"\\server\share");
+        assert!(matches!(
+            err,
+            AppError::SmbConnectionError {
+                win32_code: Some(5),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_smb_error_mapping_bad_netpath() {
+        let err = map_wnet_error(WIN32_ERROR(53), r"\\server\share");
+        assert!(matches!(
+            err,
+            AppError::SmbConnectionError {
+                win32_code: Some(53),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_smb_error_mapping_netname_deleted() {
+        let err = map_wnet_error(WIN32_ERROR(64), r"\\server\share");
+        assert!(matches!(
+            err,
+            AppError::SmbConnectionError {
+                win32_code: Some(64),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_smb_error_mapping_bad_net_name() {
+        let err = map_wnet_error(WIN32_ERROR(67), r"\\server\share");
+        assert!(matches!(
+            err,
+            AppError::SmbConnectionError {
+                win32_code: Some(67),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_smb_error_mapping_timeout() {
+        let err = map_wnet_error(WIN32_ERROR(121), r"\\server\share");
+        assert!(matches!(err, AppError::SmbTimeout { .. }));
+    }
+
+    #[test]
+    fn test_smb_auth_failure() {
+        // ERROR_LOGON_FAILURE (1326) → SmbAuthError
+        let err = map_wnet_error(WIN32_ERROR(1326), r"\\server\share");
+        assert!(matches!(err, AppError::SmbAuthError { .. }));
+    }
+
+    #[test]
+    fn test_smb_error_mapping_network_unreachable() {
+        let err = map_wnet_error(WIN32_ERROR(1231), r"\\server\share");
+        assert!(matches!(
+            err,
+            AppError::SmbConnectionError {
+                win32_code: Some(1231),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_smb_error_mapping_unknown_code() {
+        let err = map_wnet_error(WIN32_ERROR(9999), r"\\server\share");
+        assert!(matches!(
+            err,
+            AppError::SmbConnectionError {
+                win32_code: Some(9999),
+                ..
+            }
+        ));
     }
 }
