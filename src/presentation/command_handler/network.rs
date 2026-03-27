@@ -327,6 +327,21 @@ impl NetworkHandler {
                     let _ = PaneController::refresh_active_pane(state, None);
                 }
             }
+            Err(crate::domain::error::AppError::SmbAuthError { .. }) => {
+                DialogHelper::show_error_message(
+                    window,
+                    &crate::fl!("error-smb-auth-title"),
+                    &crate::fl!(
+                        "smb-connect-dialog-error-connect-failed",
+                        message = crate::fl!(
+                            "error-smb-auth",
+                            server = format!(r"\\{}\{}", result.server, result.share)
+                        )
+                    ),
+                );
+                // 認証エラー時はダイアログを再度表示して再入力を促す
+                Self::handle_smb_connect(window, state);
+            }
             Err(e) => {
                 DialogHelper::show_error_message(
                     window,

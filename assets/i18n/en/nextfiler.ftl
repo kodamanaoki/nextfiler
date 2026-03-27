@@ -104,6 +104,12 @@ error-unknown = Unknown error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
 error-title-default = Error
 error-unsupported = Unsupported operation.
+error-smb-connection = SMB connection error: {$message}
+error-smb-connection-title = SMB Connection Error
+error-smb-auth = Authentication failed: {$server}
+error-smb-auth-title = SMB Authentication Error
+error-smb-timeout = Connection timed out: {$server}
+error-smb-timeout-title = SMB Timeout
 
 # Dialogs
 confirmation-title = Confirmation

@@ -33,6 +33,15 @@ impl ErrorPresenter {
             AppError::AuthenticationCancelled => crate::fl!("error-auth-cancelled"),
             AppError::OperationCancelled => crate::fl!("error-operation-cancelled"),
             AppError::Unsupported => crate::fl!("error-unsupported"),
+            AppError::SmbConnectionError { message, .. } => {
+                crate::fl!("error-smb-connection", message = message.clone())
+            }
+            AppError::SmbAuthError { server } => {
+                crate::fl!("error-smb-auth", server = server.clone())
+            }
+            AppError::SmbTimeout { server } => {
+                crate::fl!("error-smb-timeout", server = server.clone())
+            }
         };
 
         dialog_service.show_error_message(parent, title, &message);

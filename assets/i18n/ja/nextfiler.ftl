@@ -104,6 +104,12 @@ error-unknown = 不明なエラーが発生しました: {$message}
 error-invalid-file-name = 無効なファイル名です: {$name}
 error-title-default = エラー
 error-unsupported = サポートされていない操作です。
+error-smb-connection = SMB接続エラー: {$message}
+error-smb-connection-title = SMB接続エラー
+error-smb-auth = 認証に失敗しました: {$server}
+error-smb-auth-title = SMB認証エラー
+error-smb-timeout = 接続がタイムアウトしました: {$server}
+error-smb-timeout-title = SMBタイムアウト
 
 # Dialogs
 confirmation-title = 確認

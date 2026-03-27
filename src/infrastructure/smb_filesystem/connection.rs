@@ -1,5 +1,5 @@
 use crate::domain::error::AppError;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{NO_ERROR, WIN32_ERROR};
 use windows::Win32::NetworkManagement::WNet::{
@@ -9,9 +9,20 @@ use windows::Win32::NetworkManagement::WNet::{
 use windows::core::PCWSTR;
 
 static CONNECTED_SHARES: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static STORED_CREDENTIALS: OnceLock<Mutex<HashMap<String, StoredCredential>>> = OnceLock::new();
 
 fn connected_shares() -> &'static Mutex<HashSet<String>> {
     CONNECTED_SHARES.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn stored_credentials() -> &'static Mutex<HashMap<String, StoredCredential>> {
+    STORED_CREDENTIALS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct StoredCredential {
+    username: Option<String>,
+    password: Option<String>,
+    domain: Option<String>,
 }
 
 /// UNCパス（\\server\share 形式）への接続を確立する。
@@ -71,8 +82,46 @@ pub(super) fn connect_share(
     if let Ok(mut shares) = connected_shares().lock() {
         shares.insert(unc_path.to_string());
     }
+    if let Ok(mut creds) = stored_credentials().lock() {
+        creds.insert(
+            unc_path.to_string(),
+            StoredCredential {
+                username: user_str,
+                password: password.map(str::to_string),
+                domain: domain.map(str::to_string),
+            },
+        );
+    }
 
     Ok(())
+}
+
+/// ERROR_NETNAME_DELETED (64) 発生時に1回だけ自動再接続を試みる。
+/// 保存済みの資格情報が存在する場合のみ再接続する。
+/// 成功時は `Ok(true)`、資格情報なし・再接続失敗時は状況に応じた `Err` または `Ok(false)` を返す。
+pub(super) fn try_reconnect_share(unc_path: &str) -> Result<bool, AppError> {
+    let cred = {
+        let Ok(guard) = stored_credentials().lock() else {
+            return Ok(false);
+        };
+        guard.get(unc_path).map(|c| StoredCredential {
+            username: c.username.clone(),
+            password: c.password.clone(),
+            domain: c.domain.clone(),
+        })
+    };
+
+    let Some(cred) = cred else {
+        return Ok(false);
+    };
+
+    connect_share(
+        unc_path,
+        cred.username.as_deref(),
+        cred.password.as_deref(),
+        cred.domain.as_deref(),
+    )?;
+    Ok(true)
 }
 
 /// UNCパスへの接続を切断する。
@@ -101,22 +150,44 @@ pub(super) fn is_share_connected(unc_path: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
+pub(super) fn map_wnet_error(error: WIN32_ERROR, context: &str) -> AppError {
     match error.0 {
         // ERROR_ACCESS_DENIED
-        5 => AppError::PermissionDenied(format!("Access denied: {}", context)),
-        // ERROR_LOGON_FAILURE
-        1326 => AppError::AuthenticationError(format!(
-            "Logon failure (invalid credentials): {}",
-            context
-        )),
+        5 => AppError::SmbConnectionError {
+            message: format!("アクセス権がありません: {}", context),
+            win32_code: Some(5),
+        },
         // ERROR_BAD_NETPATH
-        53 => AppError::PathNotFound(format!("Network path not found: {}", context)),
+        53 => AppError::SmbConnectionError {
+            message: format!("サーバーに接続できません: {}", context),
+            win32_code: Some(53),
+        },
+        // ERROR_NETNAME_DELETED
+        64 => AppError::SmbConnectionError {
+            message: format!("セッションが切断されました: {}", context),
+            win32_code: Some(64),
+        },
+        // ERROR_BAD_NET_NAME
+        67 => AppError::SmbConnectionError {
+            message: format!("共有名が見つかりません: {}", context),
+            win32_code: Some(67),
+        },
+        // ERROR_SEM_TIMEOUT
+        121 => AppError::SmbTimeout {
+            server: context.to_string(),
+        },
+        // ERROR_LOGON_FAILURE
+        1326 => AppError::SmbAuthError {
+            server: context.to_string(),
+        },
         // ERROR_NETWORK_UNREACHABLE
-        1231 => AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("Network unreachable: {}", context),
-        )),
-        code => AppError::Io(std::io::Error::from_raw_os_error(code as i32)),
+        1231 => AppError::SmbConnectionError {
+            message: format!("ネットワークに到達できません: {}", context),
+            win32_code: Some(1231),
+        },
+        code => AppError::SmbConnectionError {
+            message: format!("SMBエラー (Win32={}) : {}", code, context),
+            win32_code: Some(code),
+        },
     }
 }

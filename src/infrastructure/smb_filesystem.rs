@@ -59,6 +59,13 @@ impl SmbConnectionManager {
         connection::is_share_connected(&unc_path)
     }
 
+    /// ERROR_NETNAME_DELETED (セッション切断) 発生時に1回だけ自動再接続を試みる。
+    /// 再接続成功時は `Ok(true)`、資格情報なし時は `Ok(false)`、再接続失敗時は `Err`。
+    pub fn try_reconnect(server: &str, share: &str) -> Result<bool, AppError> {
+        let unc_path = format!(r"\\{}\{}", server, share);
+        connection::try_reconnect_share(&unc_path)
+    }
+
     /// パスが UNCパスであれば `(server, share)` を返す。
     pub fn parse_unc(path: &Path) -> Option<(String, String)> {
         use std::path::Component;

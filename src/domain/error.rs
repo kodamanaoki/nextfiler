@@ -44,6 +44,18 @@ pub enum AppError {
     OneDriveError(String),
     #[error("Unsupported operation")]
     Unsupported,
+
+    #[error("SMB connection error: {message}")]
+    SmbConnectionError {
+        message: String,
+        win32_code: Option<u32>,
+    },
+
+    #[error("SMB authentication error: {server}")]
+    SmbAuthError { server: String },
+
+    #[error("SMB timeout: {server}")]
+    SmbTimeout { server: String },
 }
 
 impl AppError {
@@ -65,6 +77,9 @@ impl AppError {
             AppError::SharePointError(_) => "error-sharepoint",
             AppError::OneDriveError(_) => "error-onedrive",
             AppError::Unsupported => "error-unsupported",
+            AppError::SmbConnectionError { .. } => "error-smb-connection",
+            AppError::SmbAuthError { .. } => "error-smb-auth",
+            AppError::SmbTimeout { .. } => "error-smb-timeout",
         }
     }
 }
