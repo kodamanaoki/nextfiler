@@ -1,14 +1,15 @@
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC, GetPropW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, SendMessageW, SetPropW,
-    SetWindowLongPtrW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN,
-    WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
-    WS_VISIBLE,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem,
+    GetPropW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW,
+    SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_COMMAND, WM_KEYDOWN, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -19,6 +20,26 @@ use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
+
+// レイアウト定数（96 DPI 基準）
+const DIALOG_WIDTH: i32 = 480;
+const DIALOG_MARGIN_X: i32 = 12;
+const EDIT_Y: i32 = 15;
+const EDIT_H: i32 = 24;
+const SEPARATOR_GAP: i32 = 12;
+const BUTTON_TOP_MARGIN: i32 = 12;
+const BUTTON_HEIGHT: i32 = 30;
+const BUTTON_BOTTOM_MARGIN: i32 = 12;
+
+// 導出定数
+// EDIT_BOTTOM = EDIT_Y + EDIT_H = 39
+// button_area_top = EDIT_BOTTOM + SEPARATOR_GAP = 51
+// BUTTON_Y = button_area_top + BUTTON_TOP_MARGIN = 63
+// DIALOG_HEIGHT = button_area_top + BUTTON_TOP_MARGIN + BUTTON_HEIGHT + BUTTON_BOTTOM_MARGIN = 105
+const BUTTON_AREA_TOP_96: i32 = EDIT_Y + EDIT_H + SEPARATOR_GAP; // 51
+const BUTTON_Y_96: i32 = BUTTON_AREA_TOP_96 + BUTTON_TOP_MARGIN; // 63
+const DIALOG_HEIGHT: i32 =
+    BUTTON_AREA_TOP_96 + BUTTON_TOP_MARGIN + BUTTON_HEIGHT + BUTTON_BOTTOM_MARGIN; // 105
 
 pub struct FileOperationDialog {
     parent: HWND,
@@ -40,6 +61,8 @@ struct DialogState {
     mode: DialogMode,
     initial_input: String,
     h_font: HFONT,
+    owned_font: Option<HFONT>,
+    dpi: u32,
     registered_folder_manager: Arc<RegisteredFolderManager>,
 }
 
@@ -248,7 +271,9 @@ impl DialogState {
         }
     }
 
-    unsafe fn create_controls(window: HWND, h_font: HFONT) -> anyhow::Result<HWND> {
+    unsafe fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<HWND> {
+        let s = |v: i32| v * dpi as i32 / 96;
+
         let instance = unsafe {
             GetModuleHandleW(None).map_err(|e| {
                 anyhow::anyhow!(crate::fl!(
@@ -267,10 +292,10 @@ impl DialogState {
                 WS_CHILD
                     | WS_VISIBLE
                     | WINDOW_STYLE(windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32),
-                30,
-                20,
-                520,
-                30,
+                s(DIALOG_MARGIN_X),
+                s(EDIT_Y),
+                s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) * 2,
+                s(EDIT_H),
                 Some(window),
                 None,
                 Some(instance.into()),
@@ -295,6 +320,20 @@ impl DialogState {
         }
 
         use crate::presentation::constants::id;
+
+        // OK/Cancel Buttons（右揃え）
+        let x_positions = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH), 2, dpi);
+        let button_y = s(BUTTON_Y_96);
+        DialogHelper::create_ok_cancel_buttons(
+            window,
+            x_positions[0],
+            button_y,
+            x_positions[1],
+            button_y,
+            h_font,
+            dpi,
+        )?;
+
         DialogHelper::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
         Ok(edit_h)
     }
@@ -302,9 +341,9 @@ impl DialogState {
 
 impl DialogHandler for DialogState {
     fn on_create(&mut self, window: HWND) -> LRESULT {
-        let (h_font, initial_input) = (self.h_font, self.initial_input.clone());
+        let (h_font, initial_input, dpi) = (self.h_font, self.initial_input.clone(), self.dpi);
 
-        let edit_h_res = unsafe { Self::create_controls(window, h_font) };
+        let edit_h_res = unsafe { Self::create_controls(window, h_font, dpi) };
         let edit_h = match edit_h_res {
             Ok(h) => h,
             Err(e) => {
@@ -337,13 +376,6 @@ impl DialogHandler for DialogState {
             SetWindowLongPtrW(edit_h, GWLP_USERDATA, window.0 as isize);
         }
 
-        // OK/Cancel Buttons
-        if let Err(e) = DialogHelper::create_ok_cancel_buttons(window, 348, 65, 454, 65, h_font, 96)
-        {
-            log::error!("create_ok_cancel_buttons failed: {}", e);
-            return LRESULT(-1);
-        }
-
         let edit_handle = edit_h;
 
         let text_wide: Vec<u16> = initial_input
@@ -356,6 +388,84 @@ impl DialogHandler for DialogState {
             let _ = SetFocus(Some(edit_handle));
         }
 
+        LRESULT(0)
+    }
+
+    fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
+        self.dpi = new_dpi;
+        let s = |v: i32| v * new_dpi as i32 / 96;
+
+        unsafe {
+            use crate::presentation::constants::id as const_id;
+
+            // ダイアログ本体を推奨サイズ・位置へ移動
+            let _ = SetWindowPos(
+                window,
+                None,
+                suggested_rect.left,
+                suggested_rect.top,
+                suggested_rect.right - suggested_rect.left,
+                suggested_rect.bottom - suggested_rect.top,
+                windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(
+                    0x0004 | 0x0010, // SWP_NOZORDER | SWP_NOACTIVATE
+                ),
+            );
+
+            // フォントを新 DPI サイズで再生成して全コントロールへ適用
+            if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
+                if let Some(old) = self.owned_font.take() {
+                    let _ = DeleteObject(old.into());
+                }
+                self.owned_font = Some(new_font);
+                self.h_font = new_font;
+                DialogHelper::apply_font_to_controls(
+                    window,
+                    &[const_id::ID_OK, const_id::ID_CANCEL],
+                    new_font,
+                );
+                // EditBox にもフォントを適用する
+                let _ = SendMessageW(
+                    self.edit_handle,
+                    WM_SETFONT,
+                    Some(WPARAM(new_font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+
+            // EditBox を再配置（GWLP_USERDATA には親 HWND が格納されているので触らない）
+            let _ = MoveWindow(
+                self.edit_handle,
+                s(DIALOG_MARGIN_X),
+                s(EDIT_Y),
+                s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) * 2,
+                s(EDIT_H),
+                true,
+            );
+
+            // OK/Cancel ボタンを再配置
+            let button_y = s(BUTTON_Y_96);
+            let btn_w = new_dpi as i32; // dialog_helper::BUTTON_WIDTH (96) * new_dpi / 96
+            let btn_h = s(BUTTON_HEIGHT);
+            let x_positions = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH), 2, new_dpi);
+
+            if let Ok(ok_btn) = GetDlgItem(Some(window), const_id::ID_OK) {
+                let _ = MoveWindow(ok_btn, x_positions[0], button_y, btn_w, btn_h, true);
+            }
+            if let Ok(cancel_btn) = GetDlgItem(Some(window), const_id::ID_CANCEL) {
+                let _ = MoveWindow(cancel_btn, x_positions[1], button_y, btn_w, btn_h, true);
+            }
+
+            let _ = InvalidateRect(Some(window), None, true);
+        }
+        LRESULT(0)
+    }
+
+    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+        if let Some(font) = self.owned_font.take() {
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
+        }
         LRESULT(0)
     }
 
@@ -381,6 +491,11 @@ impl DialogHandler for DialogState {
         }
         LRESULT(0)
     }
+
+    fn button_area_top(&self) -> Option<i32> {
+        let s = |v: i32| v * self.dpi as i32 / 96;
+        Some(s(BUTTON_AREA_TOP_96)) // s(51)
+    }
 }
 
 impl FileOperationDialog {
@@ -404,6 +519,12 @@ impl FileOperationDialog {
     ) -> anyhow::Result<Option<String>> {
         let class_name = w!("NextFilerFileOperationDialog");
 
+        let dpi = unsafe {
+            let d = GetDpiForWindow(self.parent);
+            if d == 0 { 96 } else { d }
+        };
+        let scale = |v: i32| v * dpi as i32 / 96;
+
         // Create state
         let state = Rc::new(RefCell::new(DialogState {
             window: HWND(std::ptr::null_mut()),
@@ -414,6 +535,8 @@ impl FileOperationDialog {
             mode: DialogMode::Normal,
             initial_input: initial_path.to_string(),
             h_font,
+            owned_font: None,
+            dpi,
             registered_folder_manager: self.registered_folder_manager.clone(),
         }));
 
@@ -425,13 +548,13 @@ impl FileOperationDialog {
                 parent: self.parent,
                 class_name,
                 title,
-                width: 580,
-                height: 115,
+                width: scale(DIALOG_WIDTH),
+                height: scale(DIALOG_HEIGHT),
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
                 wnd_proc: dialog_wnd_proc::<DialogState>,
                 state_ptr: state_ptr as *mut _,
-                dpi: 0,
+                dpi,
             },
         )
         .inspect_err(|_e| unsafe {
