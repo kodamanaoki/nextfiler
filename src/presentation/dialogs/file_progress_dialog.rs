@@ -37,13 +37,13 @@ const BUTTON_AREA_TOP_MARGIN: i32 = 12; // ボタンエリア上端〜ボタン�
 // 1ファイル用ダイアログのレイアウト定数（ファイル数バーなし、96 DPI 基準）
 // ギャップ: op_label→item_text=8px, item_text→bar=8px, bar→separator=12px, separator→button=12px
 const SINGLE_FILE_BYTES_BAR_Y: i32 = 71; // ITEM_TEXT_Y(43) + ITEM_TEXT_H(20) + 8
-const SINGLE_FILE_CANCEL_Y: i32 = 115;   // SINGLE_FILE_BYTES_BAR_Y(71) + PROGRESS_BAR_H(20) + 12 + 12
+const SINGLE_FILE_CANCEL_Y: i32 = 115; // SINGLE_FILE_BYTES_BAR_Y(71) + PROGRESS_BAR_H(20) + 12 + 12
 const SINGLE_FILE_DIALOG_HEIGHT: i32 = 157; // SINGLE_FILE_CANCEL_Y(115) + CANCEL_BUTTON_H(30) + 12
 
 // 複数ファイル用ダイアログのレイアウト定数（ファイル数バー + バイトバー、96 DPI 基準）
-const MULTI_FILE_COUNT_BAR_Y: i32 = 71;  // ITEM_TEXT_Y(43) + ITEM_TEXT_H(20) + 8
-const MULTI_FILE_BYTES_BAR_Y: i32 = 99;  // MULTI_FILE_COUNT_BAR_Y(71) + PROGRESS_BAR_H(20) + 8
-const MULTI_FILE_CANCEL_Y: i32 = 143;    // MULTI_FILE_BYTES_BAR_Y(99) + PROGRESS_BAR_H(20) + 12 + 12
+const MULTI_FILE_COUNT_BAR_Y: i32 = 71; // ITEM_TEXT_Y(43) + ITEM_TEXT_H(20) + 8
+const MULTI_FILE_BYTES_BAR_Y: i32 = 99; // MULTI_FILE_COUNT_BAR_Y(71) + PROGRESS_BAR_H(20) + 8
+const MULTI_FILE_CANCEL_Y: i32 = 143; // MULTI_FILE_BYTES_BAR_Y(99) + PROGRESS_BAR_H(20) + 12 + 12
 const MULTI_FILE_DIALOG_HEIGHT: i32 = 185; // MULTI_FILE_CANCEL_Y(143) + CANCEL_BUTTON_H(30) + 12
 
 // ── 共通ヘルパー ─────────────────────────────────────────────────────────────
@@ -237,6 +237,7 @@ struct SingleFileDialogState {
     _cancel_button: HWND,
     parent: HWND,
     h_font: HFONT,
+    owned_font: Option<HFONT>,
     operation: String,
     dpi: u32,
 }
@@ -274,6 +275,113 @@ impl DialogHandler for SingleFileDialogState {
 
     fn button_area_top(&self) -> Option<i32> {
         Some(s(SINGLE_FILE_CANCEL_Y, self.dpi) - s(BUTTON_AREA_TOP_MARGIN, self.dpi))
+    }
+
+    fn on_dpi_changed(
+        &mut self,
+        window: HWND,
+        new_dpi: u32,
+        suggested_rect: &windows::Win32::Foundation::RECT,
+    ) -> LRESULT {
+        use windows::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        };
+
+        self.dpi = new_dpi;
+
+        // フォントを新しい DPI 用に再生成して適用する
+        if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
+            DialogHelper::apply_font_to_controls(
+                window,
+                &[100, 101, 103, CANCEL_BUTTON_ID],
+                new_font,
+            );
+            if let Some(old) = self.owned_font.replace(new_font) {
+                unsafe {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+        }
+
+        // ウィンドウを Windows 推奨サイズ・位置に移動する
+        unsafe {
+            let _ = SetWindowPos(
+                window,
+                None,
+                suggested_rect.left,
+                suggested_rect.top,
+                suggested_rect.right - suggested_rect.left,
+                suggested_rect.bottom - suggested_rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        // 子コントロールを新しい DPI に合わせて再配置する
+        let dpi = new_dpi;
+        let ctrl_w = s(DIALOG_WIDTH, dpi) - s(DIALOG_MARGIN_X, dpi) - s(MARGIN_RIGHT, dpi);
+        let mx = s(DIALOG_MARGIN_X, dpi);
+        let x_cancel = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 1, dpi)[0];
+
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), 100) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    mx,
+                    s(OPERATION_LABEL_Y, dpi),
+                    ctrl_w,
+                    s(OPERATION_LABEL_H, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Ok(ctrl) = GetDlgItem(Some(window), 101) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    mx,
+                    s(ITEM_TEXT_Y, dpi),
+                    ctrl_w,
+                    s(ITEM_TEXT_H, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Ok(ctrl) = GetDlgItem(Some(window), 103) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    mx,
+                    s(SINGLE_FILE_BYTES_BAR_Y, dpi),
+                    ctrl_w,
+                    s(PROGRESS_BAR_H, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Ok(ctrl) = GetDlgItem(Some(window), CANCEL_BUTTON_ID) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    x_cancel,
+                    s(SINGLE_FILE_CANCEL_Y, dpi),
+                    s(CANCEL_BUTTON_W, dpi),
+                    s(CANCEL_BUTTON_H, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = InvalidateRect(Some(window), None, true);
+        }
+
+        LRESULT(0)
+    }
+
+    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+        use windows::Win32::Graphics::Gdi::DeleteObject;
+        if let Some(font) = self.owned_font.take() {
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
+        }
+        LRESULT(0)
     }
 
     fn on_message(
@@ -321,6 +429,7 @@ impl SingleFileProgressDialog {
             _cancel_button: HWND::default(),
             parent: self.parent,
             h_font,
+            owned_font: None,
             operation: operation.to_string(),
             dpi,
         }));
@@ -402,6 +511,7 @@ struct MultiFileDialogState {
     _cancel_button: HWND,
     parent: HWND,
     h_font: HFONT,
+    owned_font: Option<HFONT>,
     operation: String,
     dpi: u32,
 }
@@ -441,6 +551,124 @@ impl DialogHandler for MultiFileDialogState {
 
     fn button_area_top(&self) -> Option<i32> {
         Some(s(MULTI_FILE_CANCEL_Y, self.dpi) - s(BUTTON_AREA_TOP_MARGIN, self.dpi))
+    }
+
+    fn on_dpi_changed(
+        &mut self,
+        window: HWND,
+        new_dpi: u32,
+        suggested_rect: &windows::Win32::Foundation::RECT,
+    ) -> LRESULT {
+        use windows::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        };
+
+        self.dpi = new_dpi;
+
+        // フォントを新しい DPI 用に再生成して適用する
+        if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
+            DialogHelper::apply_font_to_controls(
+                window,
+                &[100, 101, 102, 103, CANCEL_BUTTON_ID],
+                new_font,
+            );
+            if let Some(old) = self.owned_font.replace(new_font) {
+                unsafe {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+        }
+
+        // ウィンドウを Windows 推奨サイズ・位置に移動する
+        unsafe {
+            let _ = SetWindowPos(
+                window,
+                None,
+                suggested_rect.left,
+                suggested_rect.top,
+                suggested_rect.right - suggested_rect.left,
+                suggested_rect.bottom - suggested_rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        // 子コントロールを新しい DPI に合わせて再配置する
+        let dpi = new_dpi;
+        let ctrl_w = s(DIALOG_WIDTH, dpi) - s(DIALOG_MARGIN_X, dpi) - s(MARGIN_RIGHT, dpi);
+        let mx = s(DIALOG_MARGIN_X, dpi);
+        let x_cancel = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 1, dpi)[0];
+
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(window), 100) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    mx,
+                    s(OPERATION_LABEL_Y, dpi),
+                    ctrl_w,
+                    s(OPERATION_LABEL_H, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Ok(ctrl) = GetDlgItem(Some(window), 101) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    mx,
+                    s(ITEM_TEXT_Y, dpi),
+                    ctrl_w,
+                    s(ITEM_TEXT_H, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Ok(ctrl) = GetDlgItem(Some(window), 102) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    mx,
+                    s(MULTI_FILE_COUNT_BAR_Y, dpi),
+                    ctrl_w,
+                    s(PROGRESS_BAR_H, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Ok(ctrl) = GetDlgItem(Some(window), 103) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    mx,
+                    s(MULTI_FILE_BYTES_BAR_Y, dpi),
+                    ctrl_w,
+                    s(PROGRESS_BAR_H, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Ok(ctrl) = GetDlgItem(Some(window), CANCEL_BUTTON_ID) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    x_cancel,
+                    s(MULTI_FILE_CANCEL_Y, dpi),
+                    s(CANCEL_BUTTON_W, dpi),
+                    s(CANCEL_BUTTON_H, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = InvalidateRect(Some(window), None, true);
+        }
+
+        LRESULT(0)
+    }
+
+    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+        use windows::Win32::Graphics::Gdi::DeleteObject;
+        if let Some(font) = self.owned_font.take() {
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
+        }
+        LRESULT(0)
     }
 
     fn on_message(
@@ -489,6 +717,7 @@ impl MultiFileProgressDialog {
             _cancel_button: HWND::default(),
             parent: self.parent,
             h_font,
+            owned_font: None,
             operation: operation.to_string(),
             dpi,
         }));
