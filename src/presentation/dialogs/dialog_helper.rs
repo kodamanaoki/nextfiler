@@ -4,8 +4,8 @@ use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
-    IsDialogMessageW, IsWindow, LoadIconW, MSG, STM_SETICON, SendMessageW, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_VISIBLE,
+    IsDialogMessageW, IsWindow, MSG, STM_SETICON, SendMessageW, TranslateMessage, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -159,11 +159,21 @@ impl DialogHelper {
     /// システムアイコンを表示するSTATICコントロールを作成する
     ///
     /// `icon_id` には `IDI_WARNING` / `IDI_QUESTION` 等のシステムアイコン識別子を渡す。
-    /// コントロールはダイアログの左上（x=10, y=10, 32×32）に配置される。
-    pub fn create_icon_control(window: HWND, icon_id: PCWSTR) -> anyhow::Result<HWND> {
+    /// コントロールはダイアログの左上（x=12, y=12 を dpi スケール済み）に配置される。
+    /// アイコンサイズは `GetSystemMetricsForDpi(SM_CXICON, dpi)` に基づく。
+    /// 戻り値は (コントロールHWND, アイコンサイズpx)。
+    pub fn create_icon_control(
+        window: HWND,
+        icon_id: PCWSTR,
+        dpi: u32,
+    ) -> anyhow::Result<(HWND, i32)> {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::System::SystemServices::SS_ICON;
-        use windows::Win32::UI::WindowsAndMessaging::CreateWindowExW;
+        use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CopyImage, CreateWindowExW, HICON, IMAGE_ICON, LR_COPYDELETEORG, LR_SHARED, LoadImageW,
+            SM_CXICON,
+        };
         use windows::core::w;
 
         unsafe {
@@ -174,22 +184,51 @@ impl DialogHelper {
                 ))
             })?;
 
-            let icon = LoadIconW(None, icon_id).map_err(|e| {
+            let icon_size = GetSystemMetricsForDpi(SM_CXICON, dpi);
+            let pos = 12 * dpi as i32 / 96;
+            log::debug!(
+                "[create_icon_control] dpi={} icon_size(SM_CXICON)={} pos={}",
+                dpi,
+                icon_size,
+                pos,
+            );
+
+            // LoadImageW でアイコンを現在のモニターの DPI に合わせた明示的なサイズで読み込む。
+            // LoadIconW はシステム DPI（プライマリモニター）固定のサイズを返すため、
+            // マルチモニター環境で DPI が異なるとアイコンサイズがレイアウトと一致しない。
+            // LR_SHARED でシステムアイコンをロード（サイズはシステムデフォルト）
+            let shared_handle =
+                LoadImageW(None, icon_id, IMAGE_ICON, 0, 0, LR_SHARED).map_err(|e| {
+                    anyhow::anyhow!(crate::fl!(
+                        "error-load-icon-failed",
+                        message = e.to_string()
+                    ))
+                })?;
+            // CopyImage で指定サイズにリサイズ（LR_COPYDELETEORG で元ハンドルを解放）
+            let icon_handle = CopyImage(
+                shared_handle,
+                IMAGE_ICON,
+                icon_size,
+                icon_size,
+                LR_COPYDELETEORG,
+            )
+            .map_err(|e| {
                 anyhow::anyhow!(crate::fl!(
                     "error-load-icon-failed",
                     message = e.to_string()
                 ))
             })?;
+            let hicon = HICON(icon_handle.0);
 
             let ctrl = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("STATIC"),
                 PCWSTR::null(),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_ICON.0),
-                10,
-                10,
-                32,
-                32,
+                pos,
+                pos,
+                icon_size,
+                icon_size,
                 Some(window),
                 None,
                 Some(instance.into()),
@@ -202,26 +241,55 @@ impl DialogHelper {
                 ))
             })?;
 
-            SendMessageW(ctrl, STM_SETICON, Some(WPARAM(icon.0 as usize)), None);
+            SendMessageW(ctrl, STM_SETICON, Some(WPARAM(hicon.0 as usize)), None);
 
-            Ok(ctrl)
+            // ロードされたアイコンの実際のビットマップサイズを確認
+            {
+                use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW};
+                use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+                let mut info = ICONINFO::default();
+                if GetIconInfo(hicon, &mut info).is_ok() {
+                    let mut bmp = BITMAP::default();
+                    GetObjectW(
+                        info.hbmMask.into(),
+                        std::mem::size_of::<BITMAP>() as i32,
+                        Some(&mut bmp as *mut _ as *mut _),
+                    );
+                    log::debug!(
+                        "[create_icon_control] actual bitmap: {}x{} (requested {}x{})",
+                        bmp.bmWidth,
+                        bmp.bmHeight,
+                        icon_size,
+                        icon_size,
+                    );
+                    let _ = DeleteObject(info.hbmMask.into());
+                    if !info.hbmColor.is_invalid() {
+                        let _ = DeleteObject(info.hbmColor.into());
+                    }
+                }
+            }
+
+            Ok((ctrl, icon_size))
         }
     }
 
     /// ダイアログ幅とボタン数から右揃えのボタンX座標リストを計算する
     ///
     /// 戻り値は左端ボタンから順に各ボタンの左上X座標を格納したVec。
-    /// ボタン幅・ギャップ・右マージンにはモジュール定数を使用する。
-    pub fn calc_right_aligned_buttons(dialog_width: i32, button_count: i32) -> Vec<i32> {
+    /// ボタン幅・ギャップ・右マージンは `dpi` でスケーリングされる（96 を渡すとスケーリングなし）。
+    pub fn calc_right_aligned_buttons(dialog_width: i32, button_count: i32, dpi: u32) -> Vec<i32> {
+        let s = |v: i32| v * dpi as i32 / 96;
         (0..button_count)
             .map(|i| {
                 let k = button_count - i; // 右端からの順位（1=最右）
-                dialog_width - MARGIN_RIGHT - k * BUTTON_WIDTH - (k - 1) * BUTTON_GAP
+                dialog_width - s(MARGIN_RIGHT) - k * s(BUTTON_WIDTH) - (k - 1) * s(BUTTON_GAP)
             })
             .collect()
     }
 
     /// OK/Cancelボタンを作成する
+    ///
+    /// ボタン幅・高さは `dpi` でスケーリングされる（96 を渡すとスケーリングなし）。
     pub fn create_ok_cancel_buttons(
         window: HWND,
         ok_x: i32,
@@ -229,6 +297,7 @@ impl DialogHelper {
         cancel_x: i32,
         cancel_y: i32,
         h_font: HFONT,
+        dpi: u32,
     ) -> anyhow::Result<()> {
         use crate::presentation::constants::id;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -243,6 +312,9 @@ impl DialogHelper {
                 ))
             })?;
 
+            let btn_w = BUTTON_WIDTH * dpi as i32 / 96;
+            let btn_h = BUTTON_HEIGHT * dpi as i32 / 96;
+
             // OK Button
             let _ = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -251,8 +323,8 @@ impl DialogHelper {
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                 ok_x,
                 ok_y,
-                BUTTON_WIDTH,
-                BUTTON_HEIGHT,
+                btn_w,
+                btn_h,
                 Some(window),
                 Some(HMENU(id::ID_OK as isize as *mut _)),
                 Some(instance.into()),
@@ -274,8 +346,8 @@ impl DialogHelper {
                 WS_CHILD | WS_VISIBLE,
                 cancel_x,
                 cancel_y,
-                BUTTON_WIDTH,
-                BUTTON_HEIGHT,
+                btn_w,
+                btn_h,
                 Some(window),
                 Some(HMENU(id::ID_CANCEL as isize as *mut _)),
                 Some(instance.into()),

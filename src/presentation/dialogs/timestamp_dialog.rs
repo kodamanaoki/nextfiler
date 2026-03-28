@@ -62,7 +62,7 @@ impl DialogHandler for DialogState {
             60,  // OK Y
             178, // Cancel X
             60,  // Cancel Y
-            h_font,
+            h_font, 96,
         ) {
             log::error!("{}", e);
             return LRESULT(-1);

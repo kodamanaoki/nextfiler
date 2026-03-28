@@ -172,21 +172,12 @@ impl DialogService for WindowsDialogService {
         items: &[String],
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> bool {
-        match items {
-            [] => false,
-            [single] => {
-                let title = crate::fl!("confirmation-title");
-                let message = crate::fl!("confirmation-delete-single", name = single.as_str());
-                self.show_confirm_dialog(Some(parent), &title, &message)
-            }
-            _ => {
-                let dialog =
-                    crate::presentation::dialogs::delete_confirm_dialog::DeleteConfirmDialog::new(
-                        parent,
-                    );
-                dialog.show(items, h_font)
-            }
+        if items.is_empty() {
+            return false;
         }
+        let dialog =
+            crate::presentation::dialogs::delete_confirm_dialog::DeleteConfirmDialog::new(parent);
+        dialog.show(items, h_font)
     }
 
     fn show_registered_folder_dialog(

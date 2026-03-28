@@ -338,7 +338,8 @@ impl DialogHandler for DialogState {
         }
 
         // OK/Cancel Buttons
-        if let Err(e) = DialogHelper::create_ok_cancel_buttons(window, 348, 65, 454, 65, h_font) {
+        if let Err(e) = DialogHelper::create_ok_cancel_buttons(window, 348, 65, 454, 65, h_font, 96)
+        {
             log::error!("create_ok_cancel_buttons failed: {}", e);
             return LRESULT(-1);
         }

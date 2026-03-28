@@ -149,7 +149,9 @@ impl DialogState {
                 .map_err(|e| anyhow::anyhow!("Failed to create skip button: {}", e))?
             };
 
-            DialogHelper::create_ok_cancel_buttons(window, ok_x, btn_y, cancel_x, btn_y, h_font)?;
+            DialogHelper::create_ok_cancel_buttons(
+                window, ok_x, btn_y, cancel_x, btn_y, h_font, 96,
+            )?;
             DialogHelper::apply_font_to_controls(
                 window,
                 &[ID_LABEL, ID_APPLY_ALL, ID_SKIP],
@@ -160,7 +162,9 @@ impl DialogState {
             let ok_x = 380 - (2 * btn_w + gap); // 178
             let cancel_x = ok_x + btn_w + gap; // 284
 
-            DialogHelper::create_ok_cancel_buttons(window, ok_x, btn_y, cancel_x, btn_y, h_font)?;
+            DialogHelper::create_ok_cancel_buttons(
+                window, ok_x, btn_y, cancel_x, btn_y, h_font, 96,
+            )?;
             DialogHelper::apply_font_to_controls(window, &[ID_LABEL], h_font);
         }
 
