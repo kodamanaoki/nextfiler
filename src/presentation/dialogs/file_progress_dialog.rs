@@ -6,9 +6,10 @@ use crate::presentation::dialogs::service::ProgressDialog;
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{HFONT, UpdateWindow};
+use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GWLP_ID, KillTimer, PostMessageW, SW_SHOW, SendMessageW, SetTimer,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
@@ -17,45 +18,53 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 const TIMER_ID: usize = 1;
+
+// レイアウト定数（96 DPI 基準）
 const DIALOG_WIDTH: i32 = 400;
-const DIALOG_MARGIN_X: i32 = 18;
-const CONTROL_WIDTH: i32 = 370; // DIALOG_WIDTH - DIALOG_MARGIN_X - MARGIN_RIGHT(12)
+const DIALOG_MARGIN_X: i32 = 12;
+const MARGIN_RIGHT: i32 = 12;
 const OPERATION_LABEL_Y: i32 = 15;
 const OPERATION_LABEL_H: i32 = 20;
 const LAYOUT_SHIFT: i32 = 28; // OPERATION_LABEL_H(20) + margin(8)
 const ITEM_TEXT_Y: i32 = OPERATION_LABEL_Y + LAYOUT_SHIFT; // 43
-const ITEM_TEXT_H: i32 = 30;
+const ITEM_TEXT_H: i32 = 20;
 const PROGRESS_BAR_H: i32 = 20;
 const CANCEL_BUTTON_W: i32 = 96;
 const CANCEL_BUTTON_H: i32 = 30;
 const CANCEL_BUTTON_ID: i32 = 2; // IDCANCEL
 const BUTTON_AREA_TOP_MARGIN: i32 = 12; // ボタンエリア上端〜ボタン上端
 
-// 1ファイル用ダイアログのレイアウト定数（ファイル数バーなし）
-const SINGLE_FILE_DIALOG_HEIGHT: i32 = 160; // SINGLE_FILE_CANCEL_Y + CANCEL_BUTTON_H + 12
-const SINGLE_FILE_BYTES_BAR_Y: i32 = 83;
-const SINGLE_FILE_CANCEL_Y: i32 = 118;
+// 1ファイル用ダイアログのレイアウト定数（ファイル数バーなし、96 DPI 基準）
+// ギャップ: op_label→item_text=8px, item_text→bar=8px, bar→separator=12px, separator→button=12px
+const SINGLE_FILE_BYTES_BAR_Y: i32 = 71; // ITEM_TEXT_Y(43) + ITEM_TEXT_H(20) + 8
+const SINGLE_FILE_CANCEL_Y: i32 = 115;   // SINGLE_FILE_BYTES_BAR_Y(71) + PROGRESS_BAR_H(20) + 12 + 12
+const SINGLE_FILE_DIALOG_HEIGHT: i32 = 157; // SINGLE_FILE_CANCEL_Y(115) + CANCEL_BUTTON_H(30) + 12
 
-// 複数ファイル用ダイアログのレイアウト定数（ファイル数バー + バイトバー）
-const MULTI_FILE_DIALOG_HEIGHT: i32 = 190; // MULTI_FILE_CANCEL_Y + CANCEL_BUTTON_H + 12
-const MULTI_FILE_COUNT_BAR_Y: i32 = 83;
-const MULTI_FILE_BYTES_BAR_Y: i32 = 113;
-const MULTI_FILE_CANCEL_Y: i32 = 148;
+// 複数ファイル用ダイアログのレイアウト定数（ファイル数バー + バイトバー、96 DPI 基準）
+const MULTI_FILE_COUNT_BAR_Y: i32 = 71;  // ITEM_TEXT_Y(43) + ITEM_TEXT_H(20) + 8
+const MULTI_FILE_BYTES_BAR_Y: i32 = 99;  // MULTI_FILE_COUNT_BAR_Y(71) + PROGRESS_BAR_H(20) + 8
+const MULTI_FILE_CANCEL_Y: i32 = 143;    // MULTI_FILE_BYTES_BAR_Y(99) + PROGRESS_BAR_H(20) + 12 + 12
+const MULTI_FILE_DIALOG_HEIGHT: i32 = 185; // MULTI_FILE_CANCEL_Y(143) + CANCEL_BUTTON_H(30) + 12
 
 // ── 共通ヘルパー ─────────────────────────────────────────────────────────────
 
-fn create_operation_label(window: HWND, instance: HMODULE, text: &str) -> HWND {
+fn s(v: i32, dpi: u32) -> i32 {
+    v * dpi as i32 / 96
+}
+
+fn create_operation_label(window: HWND, instance: HMODULE, text: &str, dpi: u32) -> HWND {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let control_width = s(DIALOG_WIDTH, dpi) - s(DIALOG_MARGIN_X, dpi) - s(MARGIN_RIGHT, dpi);
     let h = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("STATIC"),
             PCWSTR(wide.as_ptr()),
             WS_CHILD | WS_VISIBLE,
-            DIALOG_MARGIN_X,
-            OPERATION_LABEL_Y,
-            CONTROL_WIDTH,
-            OPERATION_LABEL_H,
+            s(DIALOG_MARGIN_X, dpi),
+            s(OPERATION_LABEL_Y, dpi),
+            control_width,
+            s(OPERATION_LABEL_H, dpi),
             Some(window),
             None,
             Some(instance.into()),
@@ -69,18 +78,19 @@ fn create_operation_label(window: HWND, instance: HMODULE, text: &str) -> HWND {
     h
 }
 
-fn create_item_text(window: HWND, instance: HMODULE) -> HWND {
+fn create_item_text(window: HWND, instance: HMODULE, dpi: u32) -> HWND {
     let ss_pathellipsis = 0x00008000u32;
+    let control_width = s(DIALOG_WIDTH, dpi) - s(DIALOG_MARGIN_X, dpi) - s(MARGIN_RIGHT, dpi);
     let h = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("STATIC"),
             w!(""),
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ss_pathellipsis),
-            DIALOG_MARGIN_X,
-            ITEM_TEXT_Y,
-            CONTROL_WIDTH,
-            ITEM_TEXT_H,
+            s(DIALOG_MARGIN_X, dpi),
+            s(ITEM_TEXT_Y, dpi),
+            control_width,
+            s(ITEM_TEXT_H, dpi),
             Some(window),
             None,
             Some(instance.into()),
@@ -94,17 +104,24 @@ fn create_item_text(window: HWND, instance: HMODULE) -> HWND {
     h
 }
 
-fn create_progress_bar_control(window: HWND, instance: HMODULE, id: i32, y: i32) -> HWND {
+fn create_progress_bar_control(
+    window: HWND,
+    instance: HMODULE,
+    id: i32,
+    y_base: i32,
+    dpi: u32,
+) -> HWND {
+    let control_width = s(DIALOG_WIDTH, dpi) - s(DIALOG_MARGIN_X, dpi) - s(MARGIN_RIGHT, dpi);
     unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("msctls_progress32"),
             w!(""),
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(1), // PBS_SMOOTH
-            DIALOG_MARGIN_X,
-            y,
-            CONTROL_WIDTH,
-            PROGRESS_BAR_H,
+            s(DIALOG_MARGIN_X, dpi),
+            s(y_base, dpi),
+            control_width,
+            s(PROGRESS_BAR_H, dpi),
             Some(window),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _)),
             Some(instance.into()),
@@ -114,13 +131,13 @@ fn create_progress_bar_control(window: HWND, instance: HMODULE, id: i32, y: i32)
     }
 }
 
-fn create_cancel_button(window: HWND, instance: HMODULE, y: i32) -> HWND {
+fn create_cancel_button(window: HWND, instance: HMODULE, y_base: i32, dpi: u32) -> HWND {
     let cancel_text = crate::fl!("common-cancel");
     let cancel_text_wide: Vec<u16> = cancel_text
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let x = DialogHelper::calc_right_aligned_buttons(DIALOG_WIDTH, 1, 96)[0];
+    let x = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 1, dpi)[0];
     unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -128,9 +145,9 @@ fn create_cancel_button(window: HWND, instance: HMODULE, y: i32) -> HWND {
             PCWSTR(cancel_text_wide.as_ptr()),
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0), // BS_PUSHBUTTON
             x,
-            y,
-            CANCEL_BUTTON_W,
-            CANCEL_BUTTON_H,
+            s(y_base, dpi),
+            s(CANCEL_BUTTON_W, dpi),
+            s(CANCEL_BUTTON_H, dpi),
             Some(window),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
                 CANCEL_BUTTON_ID as *mut _,
@@ -156,7 +173,10 @@ fn handle_timer_show(window: HWND, wparam: WPARAM) -> Option<LRESULT> {
         unsafe {
             let _ = KillTimer(Some(window), TIMER_ID);
             let _ = ShowWindow(window, SW_SHOW);
-            let _ = UpdateWindow(window);
+            // UpdateWindow は呼ばない: on_message 内で呼ぶと state が borrow 中のまま
+            // WM_PAINT が同期送信され try_borrow_mut() が失敗して区切り線が描画されない。
+            // ShowWindow が更新領域をスケジュールするため、borrow 解放後のメッセージループで
+            // WM_PAINT が正しく処理される。
         }
         Some(LRESULT(0))
     } else {
@@ -218,6 +238,7 @@ struct SingleFileDialogState {
     parent: HWND,
     h_font: HFONT,
     operation: String,
+    dpi: u32,
 }
 
 impl DialogHandler for SingleFileDialogState {
@@ -228,12 +249,13 @@ impl DialogHandler for SingleFileDialogState {
     fn on_create(&mut self, window: HWND) -> LRESULT {
         self.window = window;
         let instance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let dpi = self.dpi;
 
-        self._operation_label = create_operation_label(window, instance, &self.operation);
-        self.item_text = create_item_text(window, instance);
+        self._operation_label = create_operation_label(window, instance, &self.operation, dpi);
+        self.item_text = create_item_text(window, instance, dpi);
         self.bytes_progress_bar =
-            create_progress_bar_control(window, instance, 103, SINGLE_FILE_BYTES_BAR_Y);
-        self._cancel_button = create_cancel_button(window, instance, SINGLE_FILE_CANCEL_Y);
+            create_progress_bar_control(window, instance, 103, SINGLE_FILE_BYTES_BAR_Y, dpi);
+        self._cancel_button = create_cancel_button(window, instance, SINGLE_FILE_CANCEL_Y, dpi);
 
         DialogHelper::apply_font_to_controls(
             window,
@@ -251,7 +273,7 @@ impl DialogHandler for SingleFileDialogState {
     }
 
     fn button_area_top(&self) -> Option<i32> {
-        Some(SINGLE_FILE_CANCEL_Y - BUTTON_AREA_TOP_MARGIN)
+        Some(s(SINGLE_FILE_CANCEL_Y, self.dpi) - s(BUTTON_AREA_TOP_MARGIN, self.dpi))
     }
 
     fn on_message(
@@ -286,6 +308,11 @@ impl SingleFileProgressDialog {
     pub fn show(&mut self, title: &str, operation: &str, h_font: HFONT) -> anyhow::Result<()> {
         let class_name = w!("NextFilerSingleFileProgressDialog");
 
+        let dpi = unsafe {
+            let d = GetDpiForWindow(self.parent);
+            if d == 0 { 96 } else { d }
+        };
+
         let state = Rc::new(RefCell::new(SingleFileDialogState {
             window: HWND::default(),
             bytes_progress_bar: HWND::default(),
@@ -295,6 +322,7 @@ impl SingleFileProgressDialog {
             parent: self.parent,
             h_font,
             operation: operation.to_string(),
+            dpi,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -304,13 +332,13 @@ impl SingleFileProgressDialog {
                 parent: self.parent,
                 class_name,
                 title,
-                width: DIALOG_WIDTH,
-                height: SINGLE_FILE_DIALOG_HEIGHT,
+                width: s(DIALOG_WIDTH, dpi),
+                height: s(SINGLE_FILE_DIALOG_HEIGHT, dpi),
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
                 wnd_proc: dialog_wnd_proc::<SingleFileDialogState>,
                 state_ptr: state_ptr as *mut _,
-                dpi: 0,
+                dpi,
             },
         )
         .inspect_err(|_e| unsafe {
@@ -375,6 +403,7 @@ struct MultiFileDialogState {
     parent: HWND,
     h_font: HFONT,
     operation: String,
+    dpi: u32,
 }
 
 impl DialogHandler for MultiFileDialogState {
@@ -385,14 +414,15 @@ impl DialogHandler for MultiFileDialogState {
     fn on_create(&mut self, window: HWND) -> LRESULT {
         self.window = window;
         let instance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+        let dpi = self.dpi;
 
-        self._operation_label = create_operation_label(window, instance, &self.operation);
-        self.item_text = create_item_text(window, instance);
+        self._operation_label = create_operation_label(window, instance, &self.operation, dpi);
+        self.item_text = create_item_text(window, instance, dpi);
         self.count_progress_bar =
-            create_progress_bar_control(window, instance, 102, MULTI_FILE_COUNT_BAR_Y);
+            create_progress_bar_control(window, instance, 102, MULTI_FILE_COUNT_BAR_Y, dpi);
         self.bytes_progress_bar =
-            create_progress_bar_control(window, instance, 103, MULTI_FILE_BYTES_BAR_Y);
-        self._cancel_button = create_cancel_button(window, instance, MULTI_FILE_CANCEL_Y);
+            create_progress_bar_control(window, instance, 103, MULTI_FILE_BYTES_BAR_Y, dpi);
+        self._cancel_button = create_cancel_button(window, instance, MULTI_FILE_CANCEL_Y, dpi);
 
         DialogHelper::apply_font_to_controls(
             window,
@@ -410,7 +440,7 @@ impl DialogHandler for MultiFileDialogState {
     }
 
     fn button_area_top(&self) -> Option<i32> {
-        Some(MULTI_FILE_CANCEL_Y - BUTTON_AREA_TOP_MARGIN)
+        Some(s(MULTI_FILE_CANCEL_Y, self.dpi) - s(BUTTON_AREA_TOP_MARGIN, self.dpi))
     }
 
     fn on_message(
@@ -445,6 +475,11 @@ impl MultiFileProgressDialog {
     pub fn show(&mut self, title: &str, operation: &str, h_font: HFONT) -> anyhow::Result<()> {
         let class_name = w!("NextFilerMultiFileProgressDialog");
 
+        let dpi = unsafe {
+            let d = GetDpiForWindow(self.parent);
+            if d == 0 { 96 } else { d }
+        };
+
         let state = Rc::new(RefCell::new(MultiFileDialogState {
             window: HWND::default(),
             count_progress_bar: HWND::default(),
@@ -455,6 +490,7 @@ impl MultiFileProgressDialog {
             parent: self.parent,
             h_font,
             operation: operation.to_string(),
+            dpi,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -464,13 +500,13 @@ impl MultiFileProgressDialog {
                 parent: self.parent,
                 class_name,
                 title,
-                width: DIALOG_WIDTH,
-                height: MULTI_FILE_DIALOG_HEIGHT,
+                width: s(DIALOG_WIDTH, dpi),
+                height: s(MULTI_FILE_DIALOG_HEIGHT, dpi),
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
                 wnd_proc: dialog_wnd_proc::<MultiFileDialogState>,
                 state_ptr: state_ptr as *mut _,
-                dpi: 0,
+                dpi,
             },
         )
         .inspect_err(|_e| unsafe {
