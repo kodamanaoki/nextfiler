@@ -1,10 +1,12 @@
-use windows::Win32::Foundation::{HWND, LRESULT};
-use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, DeleteObject, HFONT};
+use windows::Win32::Foundation::{HWND, LRESULT, RECT};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetDlgItem, HMENU, NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SystemParametersInfoW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    CopyImage, CreateWindowExW, GetDlgItem, HICON, HMENU, IDI_WARNING, IMAGE_ICON,
+    LR_COPYDELETEORG, LR_SHARED, LoadImageW, MoveWindow, SM_CXICON, STM_SETICON, SendMessageW,
+    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
+    WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -32,12 +34,64 @@ const BM_GETCHECK: u32 = 0x00F0;
 /// BST_CHECKED: チェックされた状態
 const BST_CHECKED: isize = 1;
 
+// レイアウト定数（96 DPI 基準）
+const DIALOG_WIDTH: i32 = 400;
+const ICON_X: i32 = 12;
+const ICON_Y: i32 = 12;
+const ICON_LABEL_GAP: i32 = 16; // アイコン右端〜ラベル左端の間隔
+const LABEL_HEIGHT: i32 = 36; // 2行対応
+const LABEL_RIGHT_MARGIN: i32 = 12;
+const CONTENT_BUTTON_MARGIN: i32 = 12; // コンテンツ下端〜ボタンエリア上端（単一）
+const CHECKBOX_TOP_MARGIN: i32 = 12; // コンテンツ下端〜チェックボックス上端（複数）
+const CHECKBOX_HEIGHT: i32 = 20;
+const CHECKBOX_BUTTON_MARGIN: i32 = 12; // チェックボックス下端〜ボタンエリア上端（複数）
+const BUTTON_TOP_MARGIN: i32 = 12; // ボタンエリア上端〜ボタン上端
+const BUTTON_WIDTH: i32 = 96;
+const BUTTON_HEIGHT: i32 = 30;
+const BUTTON_BOTTOM_MARGIN: i32 = 12;
+
+fn calc_label_x(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
+    scale(ICON_X) + icon_size + scale(ICON_LABEL_GAP)
+}
+
+fn calc_label_width(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
+    scale(DIALOG_WIDTH) - calc_label_x(icon_size, scale) - scale(LABEL_RIGHT_MARGIN)
+}
+
+fn calc_content_bottom(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
+    let icon_bottom = scale(ICON_Y) + icon_size;
+    let label_bottom = scale(ICON_Y) + scale(LABEL_HEIGHT);
+    icon_bottom.max(label_bottom)
+}
+
+fn calc_checkbox_y(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
+    calc_content_bottom(icon_size, scale) + scale(CHECKBOX_TOP_MARGIN)
+}
+
+fn calc_button_area_top(icon_size: i32, multi: bool, scale: &impl Fn(i32) -> i32) -> i32 {
+    if multi {
+        calc_checkbox_y(icon_size, scale) + scale(CHECKBOX_HEIGHT) + scale(CHECKBOX_BUTTON_MARGIN)
+    } else {
+        calc_content_bottom(icon_size, scale) + scale(CONTENT_BUTTON_MARGIN)
+    }
+}
+
+fn calc_dialog_height(icon_size: i32, multi: bool, scale: &impl Fn(i32) -> i32) -> i32 {
+    calc_button_area_top(icon_size, multi, scale)
+        + scale(BUTTON_TOP_MARGIN)
+        + scale(BUTTON_HEIGHT)
+        + scale(BUTTON_BOTTOM_MARGIN)
+}
+
 struct DialogState {
     result: OverwriteChoice,
     file_name: String,
     h_font: HFONT,
-    /// 複数ファイル操作中は true（「以降に適用」チェックボックスを表示）
+    owned_font: Option<HFONT>, // DPI変更時に生成したフォント（on_destroyで解放）
     show_checkbox: bool,
+    icon_size: i32,
+    icon_hwnd: HWND,
+    dpi: u32,
 }
 
 impl DialogState {
@@ -46,7 +100,10 @@ impl DialogState {
         file_name: &str,
         h_font: HFONT,
         show_checkbox: bool,
-    ) -> anyhow::Result<()> {
+        dpi: u32,
+    ) -> anyhow::Result<(i32, HWND)> {
+        let scale = |v: i32| v * dpi as i32 / 96;
+
         let instance = unsafe {
             GetModuleHandleW(None).map_err(|e| {
                 anyhow::anyhow!(crate::fl!(
@@ -56,8 +113,10 @@ impl DialogState {
             })?
         };
 
-        // メッセージラベル
-        // SS_EDITCONTROL (0x2000): \n を改行として扱う
+        // 警告アイコン
+        let (icon_ctrl, icon_size) = DialogHelper::create_icon_control(window, IDI_WARNING, dpi)?;
+
+        // メッセージラベル（アイコン右横、SS_EDITCONTROL で \n を改行として扱う）
         let label_text = crate::fl!("confirmation-overwrite-message", name = file_name);
         let label_wide: Vec<u16> = label_text
             .encode_utf16()
@@ -69,10 +128,10 @@ impl DialogState {
                 w!("STATIC"),
                 PCWSTR(label_wide.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x2000),
-                20,
-                15,
-                360,
-                52,
+                calc_label_x(icon_size, &scale),
+                scale(ICON_Y),
+                calc_label_width(icon_size, &scale),
+                scale(LABEL_HEIGHT),
                 Some(window),
                 Some(HMENU(ID_LABEL as isize as *mut _)),
                 Some(instance.into()),
@@ -87,8 +146,7 @@ impl DialogState {
             })?
         };
 
-        // 「以降に適用」チェックボックス（複数ファイル操作時のみ）
-        // BS_AUTOCHECKBOX = 3
+        // 「以降に適用」チェックボックス（複数ファイル操作時のみ、BS_AUTOCHECKBOX = 3）
         if show_checkbox {
             let cb_text = crate::fl!("confirmation-overwrite-apply-to-all");
             let cb_wide: Vec<u16> = cb_text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -98,10 +156,10 @@ impl DialogState {
                     w!("BUTTON"),
                     PCWSTR(cb_wide.as_ptr()),
                     WS_CHILD | WS_VISIBLE | WINDOW_STYLE(3),
-                    20,
-                    75,
-                    360,
-                    20,
+                    calc_label_x(icon_size, &scale),
+                    calc_checkbox_y(icon_size, &scale),
+                    calc_label_width(icon_size, &scale),
+                    scale(CHECKBOX_HEIGHT),
                     Some(window),
                     Some(HMENU(ID_APPLY_ALL as isize as *mut _)),
                     Some(instance.into()),
@@ -117,17 +175,14 @@ impl DialogState {
             };
         }
 
-        // 複数ファイル時: [OK] [スキップ] [キャンセル]、右端=380
-        // 単ファイル時:   [OK] [キャンセル]、右端=380（スキップ≡キャンセルのため省略）
-        let btn_y = if show_checkbox { 110 } else { 85 };
-        let btn_w = 96;
-        let gap = 10;
+        let button_area_top = calc_button_area_top(icon_size, show_checkbox, &scale);
+        let button_y = button_area_top + scale(BUTTON_TOP_MARGIN);
 
         if show_checkbox {
-            // 3ボタン: OK=72, Skip=178, Cancel=284
-            let ok_x = 380 - (3 * btn_w + 2 * gap); // 72
-            let skip_x = ok_x + btn_w + gap; // 178
-            let cancel_x = skip_x + btn_w + gap; // 284
+            // 3ボタン: OK / Skip / Cancel（右揃え）
+            let x_positions = DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 3, dpi);
+            let btn_w = scale(BUTTON_WIDTH);
+            let btn_h = scale(BUTTON_HEIGHT);
 
             let skip_text = crate::fl!("confirmation-overwrite-skip");
             let skip_wide: Vec<u16> = skip_text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -137,10 +192,10 @@ impl DialogState {
                     w!("BUTTON"),
                     PCWSTR(skip_wide.as_ptr()),
                     WS_CHILD | WS_VISIBLE,
-                    skip_x,
-                    btn_y,
+                    x_positions[1],
+                    button_y,
                     btn_w,
-                    30,
+                    btn_h,
                     Some(window),
                     Some(HMENU(ID_SKIP as isize as *mut _)),
                     Some(instance.into()),
@@ -150,7 +205,13 @@ impl DialogState {
             };
 
             DialogHelper::create_ok_cancel_buttons(
-                window, ok_x, btn_y, cancel_x, btn_y, h_font, 96,
+                window,
+                x_positions[0],
+                button_y,
+                x_positions[2],
+                button_y,
+                h_font,
+                dpi,
             )?;
             DialogHelper::apply_font_to_controls(
                 window,
@@ -158,17 +219,21 @@ impl DialogState {
                 h_font,
             );
         } else {
-            // 2ボタン: OK=178, Cancel=284
-            let ok_x = 380 - (2 * btn_w + gap); // 178
-            let cancel_x = ok_x + btn_w + gap; // 284
-
+            // 2ボタン: OK / Cancel（右揃え）
+            let x_positions = DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 2, dpi);
             DialogHelper::create_ok_cancel_buttons(
-                window, ok_x, btn_y, cancel_x, btn_y, h_font, 96,
+                window,
+                x_positions[0],
+                button_y,
+                x_positions[1],
+                button_y,
+                h_font,
+                dpi,
             )?;
             DialogHelper::apply_font_to_controls(window, &[ID_LABEL], h_font);
         }
 
-        Ok(())
+        Ok((icon_size, icon_ctrl))
     }
 
     fn is_apply_all_checked(window: HWND) -> bool {
@@ -190,15 +255,159 @@ impl DialogState {
 
 impl DialogHandler for DialogState {
     fn on_create(&mut self, window: HWND) -> LRESULT {
-        let (file_name, h_font, show_checkbox) =
-            (self.file_name.clone(), self.h_font, self.show_checkbox);
-        if let Err(e) = unsafe { Self::create_controls(window, &file_name, h_font, show_checkbox) }
-        {
-            log::error!(
-                "{}",
-                crate::fl!("error-dialog-show-failed", message = e.to_string())
+        let (file_name, h_font, show_checkbox, dpi) = (
+            self.file_name.clone(),
+            self.h_font,
+            self.show_checkbox,
+            self.dpi,
+        );
+        match unsafe { Self::create_controls(window, &file_name, h_font, show_checkbox, dpi) } {
+            Ok((icon_size, icon_hwnd)) => {
+                self.icon_size = icon_size;
+                self.icon_hwnd = icon_hwnd;
+                LRESULT(0)
+            }
+            Err(e) => {
+                log::error!(
+                    "{}",
+                    crate::fl!("error-dialog-show-failed", message = e.to_string())
+                );
+                LRESULT(-1)
+            }
+        }
+    }
+
+    fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
+        self.dpi = new_dpi;
+        let scale = |v: i32| v * new_dpi as i32 / 96;
+        let new_icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, new_dpi) };
+        self.icon_size = new_icon_size;
+
+        unsafe {
+            use crate::presentation::constants::id as const_id;
+
+            // ダイアログ本体を推奨サイズ・位置へ移動
+            let _ = SetWindowPos(
+                window,
+                None,
+                suggested_rect.left,
+                suggested_rect.top,
+                suggested_rect.right - suggested_rect.left,
+                suggested_rect.bottom - suggested_rect.top,
+                windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(
+                    0x0004 | 0x0010, // SWP_NOZORDER | SWP_NOACTIVATE
+                ),
             );
-            return LRESULT(-1);
+
+            // フォントを新 DPI サイズで再生成して全コントロールへ適用
+            if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
+                if let Some(old) = self.owned_font.take() {
+                    let _ = DeleteObject(old.into());
+                }
+                self.owned_font = Some(new_font);
+                self.h_font = new_font;
+                let mut ids = vec![ID_LABEL, const_id::ID_OK, const_id::ID_CANCEL];
+                if self.show_checkbox {
+                    ids.push(ID_APPLY_ALL);
+                    ids.push(ID_SKIP);
+                }
+                DialogHelper::apply_font_to_controls(window, &ids, new_font);
+            }
+
+            // アイコンを新 DPI サイズでロードして差し替え
+            if let Ok(shared) = LoadImageW(None, IDI_WARNING, IMAGE_ICON, 0, 0, LR_SHARED)
+                && let Ok(resized) = CopyImage(
+                    shared,
+                    IMAGE_ICON,
+                    new_icon_size,
+                    new_icon_size,
+                    LR_COPYDELETEORG,
+                )
+            {
+                SendMessageW(
+                    self.icon_hwnd,
+                    STM_SETICON,
+                    Some(windows::Win32::Foundation::WPARAM(
+                        HICON(resized.0).0 as usize,
+                    )),
+                    None,
+                );
+            }
+            // アイコンコントロールを再配置
+            let _ = MoveWindow(
+                self.icon_hwnd,
+                scale(ICON_X),
+                scale(ICON_Y),
+                new_icon_size,
+                new_icon_size,
+                true,
+            );
+
+            // ラベルを再配置
+            if let Ok(label) = GetDlgItem(Some(window), ID_LABEL) {
+                let _ = MoveWindow(
+                    label,
+                    calc_label_x(new_icon_size, &scale),
+                    scale(ICON_Y),
+                    calc_label_width(new_icon_size, &scale),
+                    scale(LABEL_HEIGHT),
+                    true,
+                );
+            }
+
+            // チェックボックスを再配置
+            if self.show_checkbox
+                && let Ok(cb) = GetDlgItem(Some(window), ID_APPLY_ALL)
+            {
+                let _ = MoveWindow(
+                    cb,
+                    calc_label_x(new_icon_size, &scale),
+                    calc_checkbox_y(new_icon_size, &scale),
+                    calc_label_width(new_icon_size, &scale),
+                    scale(CHECKBOX_HEIGHT),
+                    true,
+                );
+            }
+
+            // ボタンを再配置
+            let button_area_top = calc_button_area_top(new_icon_size, self.show_checkbox, &scale);
+            let button_y = button_area_top + scale(BUTTON_TOP_MARGIN);
+            let btn_w = scale(BUTTON_WIDTH);
+            let btn_h = scale(BUTTON_HEIGHT);
+
+            if self.show_checkbox {
+                let x_positions =
+                    DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 3, new_dpi);
+                if let Ok(ok_btn) = GetDlgItem(Some(window), const_id::ID_OK) {
+                    let _ = MoveWindow(ok_btn, x_positions[0], button_y, btn_w, btn_h, true);
+                }
+                if let Ok(skip_btn) = GetDlgItem(Some(window), ID_SKIP) {
+                    let _ = MoveWindow(skip_btn, x_positions[1], button_y, btn_w, btn_h, true);
+                }
+                if let Ok(cancel_btn) = GetDlgItem(Some(window), const_id::ID_CANCEL) {
+                    let _ = MoveWindow(cancel_btn, x_positions[2], button_y, btn_w, btn_h, true);
+                }
+            } else {
+                let x_positions =
+                    DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 2, new_dpi);
+                if let Ok(ok_btn) = GetDlgItem(Some(window), const_id::ID_OK) {
+                    let _ = MoveWindow(ok_btn, x_positions[0], button_y, btn_w, btn_h, true);
+                }
+                if let Ok(cancel_btn) = GetDlgItem(Some(window), const_id::ID_CANCEL) {
+                    let _ = MoveWindow(cancel_btn, x_positions[1], button_y, btn_w, btn_h, true);
+                }
+            }
+
+            let _ = InvalidateRect(Some(window), None, true);
+        }
+        LRESULT(0)
+    }
+
+    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+        if let Some(font) = self.owned_font.take() {
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
         }
         LRESULT(0)
     }
@@ -230,23 +439,14 @@ impl DialogHandler for DialogState {
         DialogHelper::restore_parent_and_close(window);
         LRESULT(0)
     }
-}
 
-/// h_font が null の場合にシステムメニューフォントを作成する
-fn create_system_menu_font() -> Option<HFONT> {
-    unsafe {
-        let mut ncm = NONCLIENTMETRICSW {
-            cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
-            ..Default::default()
-        };
-        SystemParametersInfoW(
-            SPI_GETNONCLIENTMETRICS,
-            ncm.cbSize,
-            Some(&mut ncm as *mut _ as *mut _),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        )
-        .ok()?;
-        Some(CreateFontIndirectW(&ncm.lfMenuFont))
+    fn button_area_top(&self) -> Option<i32> {
+        let scale = |v: i32| v * self.dpi as i32 / 96;
+        Some(calc_button_area_top(
+            self.icon_size,
+            self.show_checkbox,
+            &scale,
+        ))
     }
 }
 
@@ -266,25 +466,39 @@ impl OverwriteConfirmDialog {
     pub fn show(&self, file_name: &str, h_font: HFONT, show_all_buttons: bool) -> OverwriteChoice {
         let class_name = w!("NextFilerOverwriteConfirmDialog");
 
-        // h_font が null の場合はシステムフォントを作成する
-        let fallback_font = if h_font.0.is_null() {
-            create_system_menu_font()
+        let dpi = unsafe {
+            let d = GetDpiForWindow(self.parent);
+            if d == 0 { 96 } else { d }
+        };
+        let scale = |v: i32| v * dpi as i32 / 96;
+        let icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) };
+        let dialog_height = calc_dialog_height(icon_size, show_all_buttons, &scale);
+
+        // h_font が null なら Segoe UI 9pt を生成して他のダイアログと統一する
+        let initial_font = if h_font.0.is_null() {
+            DialogHelper::create_dialog_font(dpi)
         } else {
             None
         };
-        let effective_font = fallback_font.unwrap_or(h_font);
+        let effective_font: HFONT = if let Some(f) = &initial_font {
+            *f
+        } else {
+            h_font
+        };
 
         let show_checkbox = show_all_buttons;
         let state = Rc::new(RefCell::new(DialogState {
             result: OverwriteChoice::Cancel,
             file_name: file_name.to_string(),
             h_font: effective_font,
+            owned_font: None, // DPI変更時に生成したフォントのみここで管理
             show_checkbox,
+            icon_size: 0,               // on_create で更新される
+            icon_hwnd: HWND::default(), // on_create で更新される
+            dpi,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
-
-        let dialog_height = if show_checkbox { 160 } else { 140 };
 
         let title = crate::fl!("confirmation-overwrite-title");
         let handle = DialogHelper::register_and_create_window(
@@ -292,13 +506,13 @@ impl OverwriteConfirmDialog {
                 parent: self.parent,
                 class_name,
                 title: &title,
-                width: 400,
+                width: scale(DIALOG_WIDTH),
                 height: dialog_height,
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
                 wnd_proc: dialog_wnd_proc::<DialogState>,
                 state_ptr: state_ptr as *mut _,
-                dpi: 0,
+                dpi,
             },
         )
         .inspect_err(|_e| unsafe {
@@ -312,14 +526,19 @@ impl OverwriteConfirmDialog {
                     "{}",
                     crate::fl!("error-dialog-show-failed", message = e.to_string())
                 );
+                if let Some(f) = initial_font {
+                    unsafe {
+                        let _ = DeleteObject(f.into());
+                    }
+                }
                 return OverwriteChoice::Cancel;
             }
         };
 
         DialogHelper::run_modal_loop(self.parent, handle);
 
-        // フォールバックフォントを解放する
-        if let Some(f) = fallback_font {
+        // show() で生成した初期フォントを解放する
+        if let Some(f) = initial_font {
             unsafe {
                 let _ = DeleteObject(f.into());
             }
