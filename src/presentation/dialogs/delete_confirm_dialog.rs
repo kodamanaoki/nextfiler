@@ -39,7 +39,7 @@ const BUTTON_HEIGHT: i32 = 30;
 const BUTTON_WIDTH: i32 = 96;
 
 // ボタン下の余白（96 DPI 基準）
-const BUTTON_BOTTOM_MARGIN: i32 = 10;
+const BUTTON_BOTTOM_MARGIN: i32 = 12;
 
 fn calc_label_x(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
     scale(ICON_X) + icon_size + scale(ICON_LABEL_GAP)
