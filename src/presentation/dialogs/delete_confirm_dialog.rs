@@ -258,20 +258,7 @@ impl DeleteConfirmDialog {
         };
         let scale = |v: i32| v * dpi as i32 / 96;
         let icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) };
-        let sm_cxsmicon = unsafe {
-            GetSystemMetricsForDpi(windows::Win32::UI::WindowsAndMessaging::SM_CXSMICON, dpi)
-        };
         let dialog_height = calc_dialog_height(icon_size, items.len() > 1, &scale);
-        log::debug!(
-            "[DeleteConfirmDialog::show] parent={:?} dpi={} icon_size(SM_CXICON)={} sm_cxsmicon={} multi={} dialog_width_scaled={} dialog_height={}",
-            self.parent,
-            dpi,
-            icon_size,
-            sm_cxsmicon,
-            items.len() > 1,
-            scale(DIALOG_WIDTH),
-            dialog_height,
-        );
 
         let state = Rc::new(RefCell::new(DialogState {
             result: false,

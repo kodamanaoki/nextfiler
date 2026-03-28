@@ -186,12 +186,6 @@ impl DialogHelper {
 
             let icon_size = GetSystemMetricsForDpi(SM_CXICON, dpi);
             let pos = 12 * dpi as i32 / 96;
-            log::debug!(
-                "[create_icon_control] dpi={} icon_size(SM_CXICON)={} pos={}",
-                dpi,
-                icon_size,
-                pos,
-            );
 
             // LoadImageW でアイコンを現在のモニターの DPI に合わせた明示的なサイズで読み込む。
             // LoadIconW はシステム DPI（プライマリモニター）固定のサイズを返すため、
@@ -242,32 +236,6 @@ impl DialogHelper {
             })?;
 
             SendMessageW(ctrl, STM_SETICON, Some(WPARAM(hicon.0 as usize)), None);
-
-            // ロードされたアイコンの実際のビットマップサイズを確認
-            {
-                use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW};
-                use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
-                let mut info = ICONINFO::default();
-                if GetIconInfo(hicon, &mut info).is_ok() {
-                    let mut bmp = BITMAP::default();
-                    GetObjectW(
-                        info.hbmMask.into(),
-                        std::mem::size_of::<BITMAP>() as i32,
-                        Some(&mut bmp as *mut _ as *mut _),
-                    );
-                    log::debug!(
-                        "[create_icon_control] actual bitmap: {}x{} (requested {}x{})",
-                        bmp.bmWidth,
-                        bmp.bmHeight,
-                        icon_size,
-                        icon_size,
-                    );
-                    let _ = DeleteObject(info.hbmMask.into());
-                    if !info.hbmColor.is_invalid() {
-                        let _ = DeleteObject(info.hbmColor.into());
-                    }
-                }
-            }
 
             Ok((ctrl, icon_size))
         }
