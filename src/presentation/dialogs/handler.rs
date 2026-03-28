@@ -1,6 +1,8 @@
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use std::rc::Rc;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+
+const WM_DPICHANGED: u32 = 0x02E0;
 
 pub trait DialogHandler: Sized {
     fn on_create(&mut self, _window: HWND) -> LRESULT {
@@ -31,6 +33,10 @@ pub trait DialogHandler: Sized {
     /// during `WM_DESTROY`.
     fn is_modal(&self) -> bool {
         true
+    }
+
+    fn on_dpi_changed(&mut self, _window: HWND, _new_dpi: u32, _suggested_rect: &RECT) -> LRESULT {
+        LRESULT(0)
     }
 
     /// Returns the top y-coordinate of the button area.
@@ -89,6 +95,12 @@ pub unsafe extern "system" fn dialog_wnd_proc<T: DialogHandler>(
     {
         if let Some(res) = state.on_message(window, message, wparam, lparam) {
             return res;
+        }
+
+        if message == WM_DPICHANGED {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let suggested = unsafe { &*(lparam.0 as *const RECT) };
+            return state.on_dpi_changed(window, new_dpi, suggested);
         }
 
         match message {

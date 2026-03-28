@@ -396,6 +396,37 @@ impl DialogHelper {
         }
     }
 
+    /// 指定 DPI に対応したダイアログ用フォントを生成する（9pt Segoe UI）
+    ///
+    /// 呼び出し元は不要になったフォントを `DeleteObject` で解放する責任を持つ。
+    pub fn create_dialog_font(dpi: u32) -> Option<HFONT> {
+        use windows::Win32::Graphics::Gdi::{
+            CreateFontW, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
+            FW_NORMAL,
+        };
+        use windows::core::w;
+        let height = -((9 * dpi as i32) / 72);
+        let font = unsafe {
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                FONT_CHARSET(0),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(1),
+                0,
+                w!("Segoe UI"),
+            )
+        };
+        if font.is_invalid() { None } else { Some(font) }
+    }
+
     /// エラーメッセージボックスを表示する
     pub fn show_error_message(parent: HWND, title: &str, message: &str) {
         use crate::utils::windows::to_pcwstr;

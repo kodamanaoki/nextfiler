@@ -1,11 +1,12 @@
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{HFONT, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, IDI_WARNING, LB_ADDSTRING, SM_CXICON, SendMessageW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU,
-    WS_VISIBLE, WS_VSCROLL,
+    CopyImage, CreateWindowExW, GetDlgItem, HICON, HMENU, IDI_WARNING, IMAGE_ICON, LB_ADDSTRING,
+    LR_COPYDELETEORG, LR_SHARED, LoadImageW, MoveWindow, SM_CXICON, STM_SETICON, SendMessageW,
+    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -33,8 +34,9 @@ const ICON_LISTBOX_MARGIN: i32 = ICON_Y; // アイコン下端〜リストボッ
 const ICON_BUTTON_MARGIN: i32 = ICON_Y; // アイコン下端〜ボタンエリア上端（1件時）
 const LISTBOX_BUTTON_MARGIN: i32 = 7; // リストボックス下端〜ボタンエリア上端（96 DPI 基準）
 
-// ボタン高さ（dialog_helper::BUTTON_HEIGHT と同値）
+// ボタン高さ・幅（dialog_helper の定数と同値）
 const BUTTON_HEIGHT: i32 = 30;
+const BUTTON_WIDTH: i32 = 96;
 
 // ボタン下の余白（96 DPI 基準）
 const BUTTON_BOTTOM_MARGIN: i32 = 10;
@@ -84,7 +86,9 @@ struct DialogState {
     result: bool,
     items: Vec<String>,
     h_font: HFONT,
+    owned_font: Option<HFONT>, // DPI変更時に自前で生成したフォント（on_destroyで解放）
     icon_size: i32,
+    icon_hwnd: HWND,
     dpi: u32,
 }
 
@@ -94,7 +98,7 @@ impl DialogState {
         items: &[String],
         h_font: HFONT,
         dpi: u32,
-    ) -> anyhow::Result<i32> {
+    ) -> anyhow::Result<(i32, HWND)> {
         let scale = |v: i32| v * dpi as i32 / 96;
 
         let instance = unsafe {
@@ -107,7 +111,7 @@ impl DialogState {
         };
 
         // 警告アイコン（アイコンサイズは GetSystemMetricsForDpi(SM_CXICON, dpi) に基づく）
-        let (_icon_ctrl, icon_size) = DialogHelper::create_icon_control(window, IDI_WARNING, dpi)?;
+        let (icon_ctrl, icon_size) = DialogHelper::create_icon_control(window, IDI_WARNING, dpi)?;
 
         // ラベル（アイコンと垂直センター揃え）
         let label_text = if items.len() == 1 {
@@ -203,7 +207,7 @@ impl DialogState {
             dpi,
         )?;
 
-        Ok(icon_size)
+        Ok((icon_size, icon_ctrl))
     }
 }
 
@@ -211,8 +215,9 @@ impl DialogHandler for DialogState {
     fn on_create(&mut self, window: HWND) -> LRESULT {
         let (items, h_font, dpi) = (self.items.clone(), self.h_font, self.dpi);
         match unsafe { Self::create_controls(window, &items, h_font, dpi) } {
-            Ok(icon_size) => {
+            Ok((icon_size, icon_hwnd)) => {
                 self.icon_size = icon_size;
+                self.icon_hwnd = icon_hwnd;
                 LRESULT(0)
             }
             Err(e) => {
@@ -223,6 +228,117 @@ impl DialogHandler for DialogState {
                 LRESULT(-1)
             }
         }
+    }
+
+    fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
+        self.dpi = new_dpi;
+        let scale = |v: i32| v * new_dpi as i32 / 96;
+        let new_icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, new_dpi) };
+        self.icon_size = new_icon_size;
+
+        unsafe {
+            // ダイアログ本体を推奨サイズ・位置へ移動
+            let _ = SetWindowPos(
+                window,
+                None,
+                suggested_rect.left,
+                suggested_rect.top,
+                suggested_rect.right - suggested_rect.left,
+                suggested_rect.bottom - suggested_rect.top,
+                windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(
+                    0x0004 | 0x0010, // SWP_NOZORDER | SWP_NOACTIVATE
+                ),
+            );
+
+            // アイコンを新 DPI サイズでロードして差し替え
+            if let Ok(shared) = LoadImageW(None, IDI_WARNING, IMAGE_ICON, 0, 0, LR_SHARED)
+                && let Ok(resized) =
+                    CopyImage(shared, IMAGE_ICON, new_icon_size, new_icon_size, LR_COPYDELETEORG)
+            {
+                SendMessageW(
+                    self.icon_hwnd,
+                    STM_SETICON,
+                    Some(WPARAM(HICON(resized.0).0 as usize)),
+                    None,
+                );
+            }
+            // アイコンコントロールを再配置
+            let _ = MoveWindow(
+                self.icon_hwnd,
+                scale(ICON_X),
+                scale(ICON_Y),
+                new_icon_size,
+                new_icon_size,
+                true,
+            );
+
+            // ラベルを再配置
+            if let Ok(label) = GetDlgItem(Some(window), ID_LABEL) {
+                let _ = MoveWindow(
+                    label,
+                    calc_label_x(new_icon_size, &scale),
+                    calc_label_y(new_icon_size, &scale),
+                    calc_label_width(new_icon_size, &scale),
+                    scale(LABEL_HEIGHT),
+                    true,
+                );
+            }
+
+            // リストボックスを再配置
+            if let Ok(listbox) = GetDlgItem(Some(window), ID_LISTBOX) {
+                let _ = MoveWindow(
+                    listbox,
+                    scale(20),
+                    calc_listbox_y(new_icon_size, &scale),
+                    scale(360),
+                    scale(LISTBOX_HEIGHT),
+                    true,
+                );
+            }
+
+            // OK / Cancel ボタンを再配置
+            let multi = self.items.len() > 1;
+            let button_area_top = calc_button_area_top(new_icon_size, multi, &scale);
+            let x_positions =
+                DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 2, new_dpi);
+            let button_y = button_area_top + scale(BUTTON_TOP_MARGIN);
+            let btn_w = scale(BUTTON_WIDTH);
+            let btn_h = scale(BUTTON_HEIGHT);
+            use crate::presentation::constants::id as const_id;
+            if let Ok(ok_btn) = GetDlgItem(Some(window), const_id::ID_OK) {
+                let _ = MoveWindow(ok_btn, x_positions[0], button_y, btn_w, btn_h, true);
+            }
+            if let Ok(cancel_btn) = GetDlgItem(Some(window), const_id::ID_CANCEL) {
+                let _ = MoveWindow(cancel_btn, x_positions[1], button_y, btn_w, btn_h, true);
+            }
+
+            // フォントを新 DPI サイズで再生成して全コントロールへ適用
+            if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
+                // 前回の DPI 変更で生成したフォントを解放
+                if let Some(old) = self.owned_font.take() {
+                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(old.into());
+                }
+                self.owned_font = Some(new_font);
+                self.h_font = new_font;
+                DialogHelper::apply_font_to_controls(
+                    window,
+                    &[ID_LABEL, ID_LISTBOX, const_id::ID_OK, const_id::ID_CANCEL],
+                    new_font,
+                );
+            }
+
+            let _ = InvalidateRect(Some(window), None, true);
+        }
+        LRESULT(0)
+    }
+
+    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+        if let Some(font) = self.owned_font.take() {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::DeleteObject(font.into());
+            }
+        }
+        LRESULT(0)
     }
 
     fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
@@ -264,7 +380,9 @@ impl DeleteConfirmDialog {
             result: false,
             items: items.to_vec(),
             h_font,
-            icon_size: 0, // on_create で更新される
+            owned_font: None,
+            icon_size: 0,               // on_create で更新される
+            icon_hwnd: HWND::default(), // on_create で更新される
             dpi,
         }));
 
