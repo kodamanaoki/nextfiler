@@ -84,6 +84,7 @@ mod tests {
         fn show(
             &mut self,
             _title: &str,
+            _operation: &str,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
         ) -> anyhow::Result<()> {
             Ok(())

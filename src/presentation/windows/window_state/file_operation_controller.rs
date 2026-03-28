@@ -71,6 +71,7 @@ impl FileOperationController {
         if let Some(mut dialog) = state.ui.progress_dialog.take() {
             dialog.close();
         }
+        state.ui.current_op_label = None;
     }
 
     fn refresh_ui_after_op(state: &mut WindowState) {
@@ -93,7 +94,8 @@ impl FileOperationController {
                 .dialog_service
                 .create_progress_dialog(window, info.total_items);
             let title = crate::fl!("progress-dialog-title-default");
-            let _ = dialog.show(&title, state.ui.theme_state.h_font.unwrap_or_default());
+            let op = state.ui.current_op_label.as_deref().unwrap_or("");
+            let _ = dialog.show(&title, op, state.ui.theme_state.h_font.unwrap_or_default());
             state.ui.progress_dialog = Some(dialog);
         }
 
@@ -187,6 +189,7 @@ impl FileOperationController {
             return;
         }
 
+        state.ui.current_op_label = Some(crate::fl!("progress-operation-delete"));
         Self::with_file_service(state, |fs| {
             fs.request_delete_items(paths, active_fs, Some(window));
         });
@@ -340,6 +343,11 @@ impl FileOperationController {
                 return;
             }
 
+            state.ui.current_op_label = Some(if is_move {
+                crate::fl!("progress-operation-move")
+            } else {
+                crate::fl!("progress-operation-copy")
+            });
             Self::with_file_service(state, |fs| {
                 if is_move {
                     fs.request_move_items(paths, active_fs, target_dir, dest_fs, Some(window));
@@ -409,6 +417,7 @@ impl FileOperationController {
             })
             .filter(|name| name != &file_name && !name.is_empty())
         {
+            state.ui.current_op_label = Some(crate::fl!("progress-operation-copy"));
             Self::with_file_service(state, |fs| {
                 fs.request_duplicate_item(path, new_name, active_fs, Some(window));
             });
@@ -720,6 +729,7 @@ mod tests {
             search_state: SearchState::default(),
             processing_tasks_count: 0,
             progress_dialog: None,
+            current_op_label: None,
             last_focused_hwnd: None,
             toast_manager: None,
         };

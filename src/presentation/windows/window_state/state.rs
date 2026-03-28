@@ -50,6 +50,7 @@ pub struct UIState {
     // File Operation Status
     pub processing_tasks_count: usize,
     pub progress_dialog: Option<Box<dyn ProgressDialog>>,
+    pub current_op_label: Option<String>,
 
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
     /// Tabキー等での復帰に使用する。

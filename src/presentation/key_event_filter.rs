@@ -321,6 +321,7 @@ mod tests {
                 search_state: SearchState::default(),
                 processing_tasks_count: 0,
                 progress_dialog: None,
+                current_op_label: None,
                 last_focused_hwnd: None,
                 toast_manager: None,
             },

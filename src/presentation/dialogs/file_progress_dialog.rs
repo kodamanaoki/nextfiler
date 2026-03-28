@@ -20,7 +20,10 @@ const TIMER_ID: usize = 1;
 const DIALOG_WIDTH: i32 = 400;
 const DIALOG_MARGIN_X: i32 = 18;
 const CONTROL_WIDTH: i32 = 370; // DIALOG_WIDTH - DIALOG_MARGIN_X - MARGIN_RIGHT(12)
-const ITEM_TEXT_Y: i32 = 15;
+const OPERATION_LABEL_Y: i32 = 15;
+const OPERATION_LABEL_H: i32 = 20;
+const LAYOUT_SHIFT: i32 = 28; // OPERATION_LABEL_H(20) + margin(8)
+const ITEM_TEXT_Y: i32 = OPERATION_LABEL_Y + LAYOUT_SHIFT; // 43
 const ITEM_TEXT_H: i32 = 30;
 const PROGRESS_BAR_H: i32 = 20;
 const CANCEL_BUTTON_W: i32 = 96;
@@ -29,17 +32,42 @@ const CANCEL_BUTTON_ID: i32 = 2; // IDCANCEL
 const BUTTON_AREA_TOP_MARGIN: i32 = 12; // ボタンエリア上端〜ボタン上端
 
 // 1ファイル用ダイアログのレイアウト定数（ファイル数バーなし）
-const SINGLE_FILE_DIALOG_HEIGHT: i32 = 132; // SINGLE_FILE_CANCEL_Y + CANCEL_BUTTON_H + 12
-const SINGLE_FILE_BYTES_BAR_Y: i32 = 55;
-const SINGLE_FILE_CANCEL_Y: i32 = 90;
+const SINGLE_FILE_DIALOG_HEIGHT: i32 = 160; // SINGLE_FILE_CANCEL_Y + CANCEL_BUTTON_H + 12
+const SINGLE_FILE_BYTES_BAR_Y: i32 = 83;
+const SINGLE_FILE_CANCEL_Y: i32 = 118;
 
 // 複数ファイル用ダイアログのレイアウト定数（ファイル数バー + バイトバー）
-const MULTI_FILE_DIALOG_HEIGHT: i32 = 162; // MULTI_FILE_CANCEL_Y + CANCEL_BUTTON_H + 12
-const MULTI_FILE_COUNT_BAR_Y: i32 = 55;
-const MULTI_FILE_BYTES_BAR_Y: i32 = 85;
-const MULTI_FILE_CANCEL_Y: i32 = 120;
+const MULTI_FILE_DIALOG_HEIGHT: i32 = 190; // MULTI_FILE_CANCEL_Y + CANCEL_BUTTON_H + 12
+const MULTI_FILE_COUNT_BAR_Y: i32 = 83;
+const MULTI_FILE_BYTES_BAR_Y: i32 = 113;
+const MULTI_FILE_CANCEL_Y: i32 = 148;
 
 // ── 共通ヘルパー ─────────────────────────────────────────────────────────────
+
+fn create_operation_label(window: HWND, instance: HMODULE, text: &str) -> HWND {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let h = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("STATIC"),
+            PCWSTR(wide.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            DIALOG_MARGIN_X,
+            OPERATION_LABEL_Y,
+            CONTROL_WIDTH,
+            OPERATION_LABEL_H,
+            Some(window),
+            None,
+            Some(instance.into()),
+            None,
+        )
+        .unwrap_or_default()
+    };
+    unsafe {
+        let _ = SetWindowLongPtrW(h, GWLP_ID, 100);
+    }
+    h
+}
 
 fn create_item_text(window: HWND, instance: HMODULE) -> HWND {
     let ss_pathellipsis = 0x00008000u32;
@@ -185,9 +213,11 @@ struct SingleFileDialogState {
     window: HWND,
     bytes_progress_bar: HWND,
     item_text: HWND,
+    _operation_label: HWND,
     _cancel_button: HWND,
     parent: HWND,
     h_font: HFONT,
+    operation: String,
 }
 
 impl DialogHandler for SingleFileDialogState {
@@ -199,12 +229,17 @@ impl DialogHandler for SingleFileDialogState {
         self.window = window;
         let instance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
 
+        self._operation_label = create_operation_label(window, instance, &self.operation);
         self.item_text = create_item_text(window, instance);
         self.bytes_progress_bar =
             create_progress_bar_control(window, instance, 103, SINGLE_FILE_BYTES_BAR_Y);
         self._cancel_button = create_cancel_button(window, instance, SINGLE_FILE_CANCEL_Y);
 
-        DialogHelper::apply_font_to_controls(window, &[101, 103, CANCEL_BUTTON_ID], self.h_font);
+        DialogHelper::apply_font_to_controls(
+            window,
+            &[100, 101, 103, CANCEL_BUTTON_ID],
+            self.h_font,
+        );
         LRESULT(0)
     }
 
@@ -248,16 +283,18 @@ impl SingleFileProgressDialog {
         }
     }
 
-    pub fn show(&mut self, title: &str, h_font: HFONT) -> anyhow::Result<()> {
+    pub fn show(&mut self, title: &str, operation: &str, h_font: HFONT) -> anyhow::Result<()> {
         let class_name = w!("NextFilerSingleFileProgressDialog");
 
         let state = Rc::new(RefCell::new(SingleFileDialogState {
             window: HWND::default(),
             bytes_progress_bar: HWND::default(),
             item_text: HWND::default(),
+            _operation_label: HWND::default(),
             _cancel_button: HWND::default(),
             parent: self.parent,
             h_font,
+            operation: operation.to_string(),
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -312,8 +349,8 @@ impl SingleFileProgressDialog {
 }
 
 impl ProgressDialog for SingleFileProgressDialog {
-    fn show(&mut self, title: &str, h_font: HFONT) -> anyhow::Result<()> {
-        self.show(title, h_font)
+    fn show(&mut self, title: &str, operation: &str, h_font: HFONT) -> anyhow::Result<()> {
+        self.show(title, operation, h_font)
     }
     fn set_progress(&self, info: &ProgressInfo) {
         self.set_progress(info)
@@ -333,9 +370,11 @@ struct MultiFileDialogState {
     count_progress_bar: HWND,
     bytes_progress_bar: HWND,
     item_text: HWND,
+    _operation_label: HWND,
     _cancel_button: HWND,
     parent: HWND,
     h_font: HFONT,
+    operation: String,
 }
 
 impl DialogHandler for MultiFileDialogState {
@@ -347,6 +386,7 @@ impl DialogHandler for MultiFileDialogState {
         self.window = window;
         let instance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
 
+        self._operation_label = create_operation_label(window, instance, &self.operation);
         self.item_text = create_item_text(window, instance);
         self.count_progress_bar =
             create_progress_bar_control(window, instance, 102, MULTI_FILE_COUNT_BAR_Y);
@@ -356,7 +396,7 @@ impl DialogHandler for MultiFileDialogState {
 
         DialogHelper::apply_font_to_controls(
             window,
-            &[101, 102, 103, CANCEL_BUTTON_ID],
+            &[100, 101, 102, 103, CANCEL_BUTTON_ID],
             self.h_font,
         );
         LRESULT(0)
@@ -402,7 +442,7 @@ impl MultiFileProgressDialog {
         }
     }
 
-    pub fn show(&mut self, title: &str, h_font: HFONT) -> anyhow::Result<()> {
+    pub fn show(&mut self, title: &str, operation: &str, h_font: HFONT) -> anyhow::Result<()> {
         let class_name = w!("NextFilerMultiFileProgressDialog");
 
         let state = Rc::new(RefCell::new(MultiFileDialogState {
@@ -410,9 +450,11 @@ impl MultiFileProgressDialog {
             count_progress_bar: HWND::default(),
             bytes_progress_bar: HWND::default(),
             item_text: HWND::default(),
+            _operation_label: HWND::default(),
             _cancel_button: HWND::default(),
             parent: self.parent,
             h_font,
+            operation: operation.to_string(),
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -468,8 +510,8 @@ impl MultiFileProgressDialog {
 }
 
 impl ProgressDialog for MultiFileProgressDialog {
-    fn show(&mut self, title: &str, h_font: HFONT) -> anyhow::Result<()> {
-        self.show(title, h_font)
+    fn show(&mut self, title: &str, operation: &str, h_font: HFONT) -> anyhow::Result<()> {
+        self.show(title, operation, h_font)
     }
     fn set_progress(&self, info: &ProgressInfo) {
         self.set_progress(info)
