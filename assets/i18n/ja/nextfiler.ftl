@@ -136,6 +136,7 @@ error-property-change-title = 属性変更エラー
 error-failed-to-create = {$name}の作成に失敗しました: {$message}
 error-get-module-handle-failed = GetModuleHandleWに失敗しました: {$message}
 error-load-cursor-failed = LoadCursorWに失敗しました: {$message}
+error-load-icon-failed = LoadIconWに失敗しました: {$message}
 error-create-window-failed = CreateWindowExWに失敗しました: {$message}
 label-ok-button = OKボタン
 label-cancel-button = キャンセルボタン

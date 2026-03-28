@@ -4,10 +4,15 @@ use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, DestroyWindow, DispatchMessageW, GetMessageW, GetWindowRect,
-    IsDialogMessageW, IsWindow, MSG, SendMessageW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_SETFONT, WS_CHILD, WS_VISIBLE,
+    IsDialogMessageW, IsWindow, LoadIconW, MSG, STM_SETICON, SendMessageW, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_CHILD, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
+
+const BUTTON_WIDTH: i32 = 96;
+const BUTTON_HEIGHT: i32 = 30;
+const BUTTON_GAP: i32 = 12;
+const MARGIN_RIGHT: i32 = 12;
 
 pub struct DialogHelper;
 
@@ -151,6 +156,71 @@ impl DialogHelper {
         }
     }
 
+    /// システムアイコンを表示するSTATICコントロールを作成する
+    ///
+    /// `icon_id` には `IDI_WARNING` / `IDI_QUESTION` 等のシステムアイコン識別子を渡す。
+    /// コントロールはダイアログの左上（x=10, y=10, 32×32）に配置される。
+    pub fn create_icon_control(window: HWND, icon_id: PCWSTR) -> anyhow::Result<HWND> {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::System::SystemServices::SS_ICON;
+        use windows::Win32::UI::WindowsAndMessaging::CreateWindowExW;
+        use windows::core::w;
+
+        unsafe {
+            let instance = GetModuleHandleW(None).map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-get-module-handle-failed",
+                    message = e.to_string()
+                ))
+            })?;
+
+            let icon = LoadIconW(None, icon_id).map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-load-icon-failed",
+                    message = e.to_string()
+                ))
+            })?;
+
+            let ctrl = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_ICON.0),
+                10,
+                10,
+                32,
+                32,
+                Some(window),
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?;
+
+            SendMessageW(ctrl, STM_SETICON, Some(WPARAM(icon.0 as usize)), None);
+
+            Ok(ctrl)
+        }
+    }
+
+    /// ダイアログ幅とボタン数から右揃えのボタンX座標リストを計算する
+    ///
+    /// 戻り値は左端ボタンから順に各ボタンの左上X座標を格納したVec。
+    /// ボタン幅・ギャップ・右マージンにはモジュール定数を使用する。
+    pub fn calc_right_aligned_buttons(dialog_width: i32, button_count: i32) -> Vec<i32> {
+        (0..button_count)
+            .map(|i| {
+                let k = button_count - i; // 右端からの順位（1=最右）
+                dialog_width - MARGIN_RIGHT - k * BUTTON_WIDTH - (k - 1) * BUTTON_GAP
+            })
+            .collect()
+    }
+
     /// OK/Cancelボタンを作成する
     pub fn create_ok_cancel_buttons(
         window: HWND,
@@ -181,8 +251,8 @@ impl DialogHelper {
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
                 ok_x,
                 ok_y,
-                96,
-                30,
+                BUTTON_WIDTH,
+                BUTTON_HEIGHT,
                 Some(window),
                 Some(HMENU(id::ID_OK as isize as *mut _)),
                 Some(instance.into()),
@@ -204,8 +274,8 @@ impl DialogHelper {
                 WS_CHILD | WS_VISIBLE,
                 cancel_x,
                 cancel_y,
-                96,
-                30,
+                BUTTON_WIDTH,
+                BUTTON_HEIGHT,
                 Some(window),
                 Some(HMENU(id::ID_CANCEL as isize as *mut _)),
                 Some(instance.into()),

@@ -136,6 +136,7 @@ error-property-change-title = Property Change Error
 error-failed-to-create = Failed to create {$name}: {$message}
 error-get-module-handle-failed = GetModuleHandleW failed: {$message}
 error-load-cursor-failed = LoadCursorW failed: {$message}
+error-load-icon-failed = LoadIconW failed: {$message}
 error-create-window-failed = CreateWindowExW failed: {$message}
 label-ok-button = OK button
 label-cancel-button = Cancel button
