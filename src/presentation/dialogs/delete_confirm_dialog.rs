@@ -17,7 +17,7 @@ const ID_LISTBOX: i32 = 102;
 const DIALOG_WIDTH: i32 = 400;
 
 // リストボックス高さ（96 DPI 基準）
-const LISTBOX_HEIGHT: i32 = 163;
+const LISTBOX_HEIGHT: i32 = 148;
 
 // ボタンエリア内の上余白（96 DPI 基準）
 const BUTTON_TOP_MARGIN: i32 = 12;
@@ -32,7 +32,7 @@ const LABEL_RIGHT_MARGIN: i32 = 12;
 // 余白定数（96 DPI 基準、アイコン下の余白はアイコン上 ICON_Y と同値で統一）
 const ICON_LISTBOX_MARGIN: i32 = ICON_Y; // アイコン下端〜リストボックス上端
 const ICON_BUTTON_MARGIN: i32 = ICON_Y; // アイコン下端〜ボタンエリア上端（1件時）
-const LISTBOX_BUTTON_MARGIN: i32 = 7; // リストボックス下端〜ボタンエリア上端（96 DPI 基準）
+const LISTBOX_BUTTON_MARGIN: i32 = 12; // リストボックス下端〜ボタンエリア上端（96 DPI 基準）
 
 // ボタン高さ・幅（dialog_helper の定数と同値）
 const BUTTON_HEIGHT: i32 = 30;
@@ -193,6 +193,20 @@ impl DialogState {
         // Apply font to controls
         DialogHelper::apply_font_to_controls(window, &[ID_LABEL, ID_LISTBOX], h_font);
 
+        // フォント適用後にリストボックスを再配置する。
+        // LBS_NOSEL の LISTBOX はフォント変更後のアイテム高さで整数倍に高さを自動丸めするため、
+        // WM_SETFONT の後で MoveWindow を再呼び出しして正しいアイテム高さが使われるようにする。
+        unsafe {
+            let _ = MoveWindow(
+                listbox,
+                scale(20),
+                calc_listbox_y(icon_size, &scale),
+                scale(360),
+                scale(LISTBOX_HEIGHT),
+                false,
+            );
+        }
+
         // OK / Cancel ボタン（右揃え）
         let button_area_top = calc_button_area_top(icon_size, items.len() > 1, &scale);
         let x_positions = DialogHelper::calc_right_aligned_buttons(scale(DIALOG_WIDTH), 2, dpi);
@@ -237,6 +251,8 @@ impl DialogHandler for DialogState {
         self.icon_size = new_icon_size;
 
         unsafe {
+            use crate::presentation::constants::id as const_id;
+
             // ダイアログ本体を推奨サイズ・位置へ移動
             let _ = SetWindowPos(
                 window,
@@ -250,10 +266,32 @@ impl DialogHandler for DialogState {
                 ),
             );
 
+            // フォントを新 DPI サイズで再生成して全コントロールへ先に適用する。
+            // LBS_NOSEL の LISTBOX は MoveWindow 時点のアイテム高さを使って整数倍に高さを自動丸めする。
+            // フォント適用を MoveWindow より前に行うことで、正しい new_dpi のアイテム高さが使われる。
+            if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
+                // 前回の DPI 変更で生成したフォントを解放
+                if let Some(old) = self.owned_font.take() {
+                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(old.into());
+                }
+                self.owned_font = Some(new_font);
+                self.h_font = new_font;
+                DialogHelper::apply_font_to_controls(
+                    window,
+                    &[ID_LABEL, ID_LISTBOX, const_id::ID_OK, const_id::ID_CANCEL],
+                    new_font,
+                );
+            }
+
             // アイコンを新 DPI サイズでロードして差し替え
             if let Ok(shared) = LoadImageW(None, IDI_WARNING, IMAGE_ICON, 0, 0, LR_SHARED)
-                && let Ok(resized) =
-                    CopyImage(shared, IMAGE_ICON, new_icon_size, new_icon_size, LR_COPYDELETEORG)
+                && let Ok(resized) = CopyImage(
+                    shared,
+                    IMAGE_ICON,
+                    new_icon_size,
+                    new_icon_size,
+                    LR_COPYDELETEORG,
+                )
             {
                 SendMessageW(
                     self.icon_hwnd,
@@ -284,7 +322,7 @@ impl DialogHandler for DialogState {
                 );
             }
 
-            // リストボックスを再配置
+            // リストボックスを再配置（フォント適用済みのため正しい new_dpi アイテム高さで自動丸め）
             if let Ok(listbox) = GetDlgItem(Some(window), ID_LISTBOX) {
                 let _ = MoveWindow(
                     listbox,
@@ -304,27 +342,11 @@ impl DialogHandler for DialogState {
             let button_y = button_area_top + scale(BUTTON_TOP_MARGIN);
             let btn_w = scale(BUTTON_WIDTH);
             let btn_h = scale(BUTTON_HEIGHT);
-            use crate::presentation::constants::id as const_id;
             if let Ok(ok_btn) = GetDlgItem(Some(window), const_id::ID_OK) {
                 let _ = MoveWindow(ok_btn, x_positions[0], button_y, btn_w, btn_h, true);
             }
             if let Ok(cancel_btn) = GetDlgItem(Some(window), const_id::ID_CANCEL) {
                 let _ = MoveWindow(cancel_btn, x_positions[1], button_y, btn_w, btn_h, true);
-            }
-
-            // フォントを新 DPI サイズで再生成して全コントロールへ適用
-            if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
-                // 前回の DPI 変更で生成したフォントを解放
-                if let Some(old) = self.owned_font.take() {
-                    let _ = windows::Win32::Graphics::Gdi::DeleteObject(old.into());
-                }
-                self.owned_font = Some(new_font);
-                self.h_font = new_font;
-                DialogHelper::apply_font_to_controls(
-                    window,
-                    &[ID_LABEL, ID_LISTBOX, const_id::ID_OK, const_id::ID_CANCEL],
-                    new_font,
-                );
             }
 
             let _ = InvalidateRect(Some(window), None, true);
