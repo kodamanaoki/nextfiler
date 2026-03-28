@@ -6,36 +6,35 @@ use crate::presentation::dialogs::service::ProgressDialog;
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, GetSysColorBrush, HDC, HFONT, SetBkMode, TRANSPARENT, UpdateWindow,
-};
+use windows::Win32::Graphics::Gdi::{HFONT, UpdateWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GWLP_ID, KillTimer, PostMessageW, SW_SHOW, SendMessageW, SetTimer,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_CTLCOLORSTATIC, WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 const TIMER_ID: usize = 1;
 const DIALOG_WIDTH: i32 = 400;
-const DIALOG_MARGIN_X: i32 = 30;
-const CONTROL_WIDTH: i32 = 340; // DIALOG_WIDTH - 2 * DIALOG_MARGIN_X
+const DIALOG_MARGIN_X: i32 = 18;
+const CONTROL_WIDTH: i32 = 370; // DIALOG_WIDTH - DIALOG_MARGIN_X - MARGIN_RIGHT(12)
 const ITEM_TEXT_Y: i32 = 15;
 const ITEM_TEXT_H: i32 = 30;
 const PROGRESS_BAR_H: i32 = 20;
-const CANCEL_BUTTON_W: i32 = 100;
+const CANCEL_BUTTON_W: i32 = 96;
 const CANCEL_BUTTON_H: i32 = 30;
 const CANCEL_BUTTON_ID: i32 = 2; // IDCANCEL
+const BUTTON_AREA_TOP_MARGIN: i32 = 12; // ボタンエリア上端〜ボタン上端
 
 // 1ファイル用ダイアログのレイアウト定数（ファイル数バーなし）
-const SINGLE_FILE_DIALOG_HEIGHT: i32 = 145;
+const SINGLE_FILE_DIALOG_HEIGHT: i32 = 132; // SINGLE_FILE_CANCEL_Y + CANCEL_BUTTON_H + 12
 const SINGLE_FILE_BYTES_BAR_Y: i32 = 55;
 const SINGLE_FILE_CANCEL_Y: i32 = 90;
 
 // 複数ファイル用ダイアログのレイアウト定数（ファイル数バー + バイトバー）
-const MULTI_FILE_DIALOG_HEIGHT: i32 = 175;
+const MULTI_FILE_DIALOG_HEIGHT: i32 = 162; // MULTI_FILE_CANCEL_Y + CANCEL_BUTTON_H + 12
 const MULTI_FILE_COUNT_BAR_Y: i32 = 55;
 const MULTI_FILE_BYTES_BAR_Y: i32 = 85;
 const MULTI_FILE_CANCEL_Y: i32 = 120;
@@ -93,7 +92,7 @@ fn create_cancel_button(window: HWND, instance: HMODULE, y: i32) -> HWND {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let x = DIALOG_WIDTH - DIALOG_MARGIN_X - CANCEL_BUTTON_W;
+    let x = DialogHelper::calc_right_aligned_buttons(DIALOG_WIDTH, 1, 96)[0];
     unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -134,15 +133,6 @@ fn handle_timer_show(window: HWND, wparam: WPARAM) -> Option<LRESULT> {
         Some(LRESULT(0))
     } else {
         None
-    }
-}
-
-fn handle_ctlcolorstatic(wparam: WPARAM) -> LRESULT {
-    let hdc = HDC(wparam.0 as _);
-    unsafe {
-        SetBkMode(hdc, TRANSPARENT);
-        let hbrush = GetSysColorBrush(COLOR_WINDOW);
-        LRESULT(hbrush.0 as isize)
     }
 }
 
@@ -225,6 +215,10 @@ impl DialogHandler for SingleFileDialogState {
         LRESULT(0)
     }
 
+    fn button_area_top(&self) -> Option<i32> {
+        Some(SINGLE_FILE_CANCEL_Y - BUTTON_AREA_TOP_MARGIN)
+    }
+
     fn on_message(
         &mut self,
         window: HWND,
@@ -234,7 +228,6 @@ impl DialogHandler for SingleFileDialogState {
     ) -> Option<LRESULT> {
         match message {
             WM_TIMER => handle_timer_show(window, wparam),
-            WM_CTLCOLORSTATIC => Some(handle_ctlcolorstatic(wparam)),
             _ => None,
         }
     }
@@ -376,6 +369,10 @@ impl DialogHandler for MultiFileDialogState {
         LRESULT(0)
     }
 
+    fn button_area_top(&self) -> Option<i32> {
+        Some(MULTI_FILE_CANCEL_Y - BUTTON_AREA_TOP_MARGIN)
+    }
+
     fn on_message(
         &mut self,
         window: HWND,
@@ -385,7 +382,6 @@ impl DialogHandler for MultiFileDialogState {
     ) -> Option<LRESULT> {
         match message {
             WM_TIMER => handle_timer_show(window, wparam),
-            WM_CTLCOLORSTATIC => Some(handle_ctlcolorstatic(wparam)),
             _ => None,
         }
     }
