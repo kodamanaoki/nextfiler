@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_FMT, LVCF_TEXT,
-    LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETITEMCOUNT,
+    LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETSELECTEDCOUNT,
     LVM_GETSELECTIONMARK, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
     LVS_REPORT, LVS_SHOWSELALWAYS, WC_LISTVIEWW,
@@ -291,9 +291,8 @@ impl DialogState {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
                 return;
             };
-            let count = SendMessageW(lv, LVM_GETITEMCOUNT, None, None).0;
-            let sel = SendMessageW(lv, LVM_GETSELECTIONMARK, None, None).0;
-            let has_sel = count > 0 && sel >= 0;
+            let sel_count = SendMessageW(lv, LVM_GETSELECTEDCOUNT, None, None).0;
+            let has_sel = sel_count > 0;
 
             for id in [ID_BTN_RECONNECT, ID_BTN_REMOVE] {
                 if let Ok(btn) = GetDlgItem(Some(window), id) {
@@ -309,6 +308,10 @@ impl DialogState {
             let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
                 return None;
             };
+            let sel_count = SendMessageW(lv, LVM_GETSELECTEDCOUNT, None, None).0;
+            if sel_count == 0 {
+                return None;
+            }
             let sel = SendMessageW(lv, LVM_GETSELECTIONMARK, None, None).0;
             if sel < 0 { None } else { Some(sel as i32) }
         }
