@@ -3,9 +3,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_RETURN, VK_UP,
 };
@@ -29,6 +30,33 @@ const ID_BTN_CLOSE: i32 = 104;
 const ID_BTN_MOVE_UP: i32 = 105;
 const ID_BTN_MOVE_DOWN: i32 = 106;
 
+// レイアウト定数（96 DPI 基準）
+const DIALOG_CLIENT_W: i32 = 440;
+const MARGIN: i32 = 12;
+const LISTBOX_X: i32 = MARGIN;
+const LISTBOX_Y: i32 = MARGIN;
+const LISTBOX_W: i32 = DIALOG_CLIENT_W - MARGIN * 2; // 416
+const LISTBOX_H: i32 = 202;
+const BTN_W: i32 = 96; // 移動・削除・閉じるボタン幅（他ダイアログと統一）
+const BTN_H: i32 = 30; // ボタン高さ（他ダイアログと統一）
+const ARROW_W: i32 = 40; // 上下ボタンの幅は変更しない
+const BTN_GAP: i32 = 8;
+const LISTBOX_SEPARATOR_GAP: i32 = 12; // リストボックス下端と区切り線の間のマージン
+const BUTTON_AREA_TOP: i32 = LISTBOX_Y + LISTBOX_H + LISTBOX_SEPARATOR_GAP; // 224
+const BUTTON_AREA_TOP_MARGIN: i32 = MARGIN; // 区切り線とボタンの間のマージン
+const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN; // 236
+const BTN_GO_X: i32 = LISTBOX_X; // 12
+const BTN_DELETE_X: i32 = BTN_GO_X + BTN_W + BTN_GAP; // 116
+const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + BTN_GAP; // 220
+const BTN_DOWN_X: i32 = BTN_UP_X + ARROW_W + BTN_GAP; // 268
+// 閉じるボタン右端をリストボックス右端に揃える
+const BTN_CLOSE_X: i32 = LISTBOX_X + LISTBOX_W - BTN_W; // 332
+const DIALOG_CLIENT_H: i32 = BUTTON_Y + BTN_H + MARGIN; // 278
+
+fn s(v: i32, dpi: u32) -> i32 {
+    v * dpi as i32 / 96
+}
+
 pub struct RegisteredFolderDialog {
     parent: HWND,
 }
@@ -38,6 +66,8 @@ struct DialogState {
     changed: bool,
     manager: Arc<RegisteredFolderManager>,
     h_font: HFONT,
+    owned_font: Option<HFONT>,
+    dpi: u32,
 }
 
 impl DialogState {
@@ -45,6 +75,7 @@ impl DialogState {
         window: HWND,
         manager: &RegisteredFolderManager,
         h_font: HFONT,
+        dpi: u32,
     ) -> anyhow::Result<()> {
         let instance = unsafe {
             GetModuleHandleW(None).map_err(|e| {
@@ -62,10 +93,10 @@ impl DialogState {
                 w!("LISTBOX"),
                 w!(""),
                 WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(0x0100), // LBS_NOTIFY
-                12,
-                12,
-                416,
-                200,
+                s(LISTBOX_X, dpi),
+                s(LISTBOX_Y, dpi),
+                s(LISTBOX_W, dpi),
+                s(LISTBOX_H, dpi),
                 Some(window),
                 Some(HMENU(ID_LISTBOX as isize as *mut _)),
                 Some(instance.into()),
@@ -83,149 +114,75 @@ impl DialogState {
         // Populate listbox
         Self::populate_listbox(listbox, manager);
 
-        // ボタン: 移動
-        let go_label = crate::fl!("dialog-registered-folders-btn-go");
-        let go_wide: Vec<u16> = go_label.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(go_wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE,
-                12,
-                224,
-                84,
-                28,
-                Some(window),
-                Some(HMENU(ID_BTN_GO as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = "go button",
-                    message = e.to_string()
-                ))
-            })?
-        };
+        macro_rules! create_btn {
+            ($label:expr, $x:expr, $y:expr, $w:expr, $h:expr, $id:expr) => {{
+                let wide: Vec<u16> = $label.encode_utf16().chain(std::iter::once(0)).collect();
+                unsafe {
+                    CreateWindowExW(
+                        WINDOW_EX_STYLE::default(),
+                        w!("BUTTON"),
+                        PCWSTR(wide.as_ptr()),
+                        WS_CHILD | WS_VISIBLE,
+                        s($x, dpi),
+                        s($y, dpi),
+                        s($w, dpi),
+                        s($h, dpi),
+                        Some(window),
+                        Some(HMENU($id as isize as *mut _)),
+                        Some(instance.into()),
+                        None,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!(crate::fl!(
+                            "error-failed-to-create",
+                            name = "button",
+                            message = e.to_string()
+                        ))
+                    })?
+                }
+            }};
+        }
 
-        // ボタン: 削除
-        let delete_label = crate::fl!("dialog-registered-folders-btn-delete");
-        let delete_wide: Vec<u16> = delete_label
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(delete_wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE,
-                104,
-                224,
-                84,
-                28,
-                Some(window),
-                Some(HMENU(ID_BTN_DELETE as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = "delete button",
-                    message = e.to_string()
-                ))
-            })?
-        };
-
-        // ボタン: 上へ
-        let up_label = crate::fl!("dialog-registered-folders-btn-up");
-        let up_wide: Vec<u16> = up_label.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(up_wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE,
-                200,
-                224,
-                40,
-                28,
-                Some(window),
-                Some(HMENU(ID_BTN_MOVE_UP as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = "move up button",
-                    message = e.to_string()
-                ))
-            })?
-        };
-
-        // ボタン: 下へ
-        let down_label = crate::fl!("dialog-registered-folders-btn-down");
-        let down_wide: Vec<u16> = down_label
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(down_wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE,
-                248,
-                224,
-                40,
-                28,
-                Some(window),
-                Some(HMENU(ID_BTN_MOVE_DOWN as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = "move down button",
-                    message = e.to_string()
-                ))
-            })?
-        };
-
-        // ボタン: 閉じる
-        let close_label = crate::fl!("dialog-registered-folders-btn-close");
-        let close_wide: Vec<u16> = close_label
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(close_wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE,
-                344,
-                224,
-                84,
-                28,
-                Some(window),
-                Some(HMENU(ID_BTN_CLOSE as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = "close button",
-                    message = e.to_string()
-                ))
-            })?
-        };
+        create_btn!(
+            crate::fl!("dialog-registered-folders-btn-go"),
+            BTN_GO_X,
+            BUTTON_Y,
+            BTN_W,
+            BTN_H,
+            ID_BTN_GO
+        );
+        create_btn!(
+            crate::fl!("dialog-registered-folders-btn-delete"),
+            BTN_DELETE_X,
+            BUTTON_Y,
+            BTN_W,
+            BTN_H,
+            ID_BTN_DELETE
+        );
+        create_btn!(
+            crate::fl!("dialog-registered-folders-btn-up"),
+            BTN_UP_X,
+            BUTTON_Y,
+            ARROW_W,
+            BTN_H,
+            ID_BTN_MOVE_UP
+        );
+        create_btn!(
+            crate::fl!("dialog-registered-folders-btn-down"),
+            BTN_DOWN_X,
+            BUTTON_Y,
+            ARROW_W,
+            BTN_H,
+            ID_BTN_MOVE_DOWN
+        );
+        create_btn!(
+            crate::fl!("dialog-registered-folders-btn-close"),
+            BTN_CLOSE_X,
+            BUTTON_Y,
+            BTN_W,
+            BTN_H,
+            ID_BTN_CLOSE
+        );
 
         DialogHelper::apply_font_to_controls(
             window,
@@ -358,6 +315,10 @@ impl DialogState {
 }
 
 impl DialogHandler for DialogState {
+    fn button_area_top(&self) -> Option<i32> {
+        Some(s(BUTTON_AREA_TOP, self.dpi))
+    }
+
     fn on_message(
         &mut self,
         window: HWND,
@@ -391,7 +352,8 @@ impl DialogHandler for DialogState {
     }
 
     fn on_create(&mut self, window: HWND) -> LRESULT {
-        if let Err(e) = unsafe { Self::create_controls(window, self.manager.as_ref(), self.h_font) }
+        if let Err(e) =
+            unsafe { Self::create_controls(window, self.manager.as_ref(), self.h_font, self.dpi) }
         {
             log::error!(
                 "{}",
@@ -498,6 +460,114 @@ impl DialogHandler for DialogState {
         }
         LRESULT(0)
     }
+
+    fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
+        use windows::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect};
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+
+        self.dpi = new_dpi;
+        let dpi = new_dpi;
+
+        // フォントを新しい DPI 用に再生成して適用する
+        if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
+            DialogHelper::apply_font_to_controls(
+                window,
+                &[
+                    ID_LISTBOX,
+                    ID_BTN_GO,
+                    ID_BTN_DELETE,
+                    ID_BTN_MOVE_UP,
+                    ID_BTN_MOVE_DOWN,
+                    ID_BTN_CLOSE,
+                ],
+                new_font,
+            );
+            if let Some(old) = self.owned_font.replace(new_font) {
+                unsafe {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+        }
+
+        // ウィンドウを Windows 推奨サイズ・位置に移動する
+        unsafe {
+            let _ = SetWindowPos(
+                window,
+                None,
+                suggested_rect.left,
+                suggested_rect.top,
+                suggested_rect.right - suggested_rect.left,
+                suggested_rect.bottom - suggested_rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        // 子コントロールを新しい DPI に合わせて再配置する
+        let repos = [
+            (
+                ID_LISTBOX,
+                s(LISTBOX_X, dpi),
+                s(LISTBOX_Y, dpi),
+                s(LISTBOX_W, dpi),
+                s(LISTBOX_H, dpi),
+            ),
+            (
+                ID_BTN_GO,
+                s(BTN_GO_X, dpi),
+                s(BUTTON_Y, dpi),
+                s(BTN_W, dpi),
+                s(BTN_H, dpi),
+            ),
+            (
+                ID_BTN_DELETE,
+                s(BTN_DELETE_X, dpi),
+                s(BUTTON_Y, dpi),
+                s(BTN_W, dpi),
+                s(BTN_H, dpi),
+            ),
+            (
+                ID_BTN_MOVE_UP,
+                s(BTN_UP_X, dpi),
+                s(BUTTON_Y, dpi),
+                s(ARROW_W, dpi),
+                s(BTN_H, dpi),
+            ),
+            (
+                ID_BTN_MOVE_DOWN,
+                s(BTN_DOWN_X, dpi),
+                s(BUTTON_Y, dpi),
+                s(ARROW_W, dpi),
+                s(BTN_H, dpi),
+            ),
+            (
+                ID_BTN_CLOSE,
+                s(BTN_CLOSE_X, dpi),
+                s(BUTTON_Y, dpi),
+                s(BTN_W, dpi),
+                s(BTN_H, dpi),
+            ),
+        ];
+        unsafe {
+            for (id, x, y, w, h) in repos {
+                if let Ok(ctrl) = GetDlgItem(Some(window), id) {
+                    let _ = SetWindowPos(ctrl, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                }
+            }
+            let _ = InvalidateRect(Some(window), None, true);
+        }
+
+        LRESULT(0)
+    }
+
+    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+        use windows::Win32::Graphics::Gdi::DeleteObject;
+        if let Some(font) = self.owned_font.take() {
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
+        }
+        LRESULT(0)
+    }
 }
 
 impl RegisteredFolderDialog {
@@ -514,11 +584,18 @@ impl RegisteredFolderDialog {
     ) -> (Option<String>, bool) {
         let class_name = w!("NextFilerRegisteredFolderDialog");
 
+        let dpi = unsafe {
+            let d = GetDpiForWindow(self.parent);
+            if d == 0 { 96 } else { d }
+        };
+
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
             changed: false,
             manager,
             h_font,
+            owned_font: None,
+            dpi,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
@@ -529,13 +606,13 @@ impl RegisteredFolderDialog {
                 parent: self.parent,
                 class_name,
                 title: &title,
-                width: 440,
-                height: 268,
+                width: s(DIALOG_CLIENT_W, dpi),
+                height: s(DIALOG_CLIENT_H, dpi),
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
                 wnd_proc: dialog_wnd_proc::<DialogState>,
                 state_ptr: state_ptr as *mut _,
-                dpi: 0,
+                dpi,
             },
         )
         .inspect_err(|_e| unsafe {
