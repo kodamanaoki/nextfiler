@@ -1,22 +1,22 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_FMT, LVCF_TEXT,
     LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETITEMCOUNT,
-    LVM_GETSELECTIONMARK, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
-    WC_LISTVIEWW,
+    LVM_GETSELECTIONMARK, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_REPORT, LVS_SHOWSELALWAYS, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetDlgItem, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    CreateWindowExW, GetDlgItem, HMENU, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -33,14 +33,40 @@ const ID_BTN_RECONNECT: i32 = 103;
 const ID_BTN_REMOVE: i32 = 104;
 const ID_BTN_CLOSE: i32 = id::ID_CANCEL;
 
+// レイアウト定数（96 DPI 基準）
+const DIALOG_CLIENT_WIDTH: i32 = 492;
+const MARGIN_H: i32 = 12; // 左右マージン（= dialog_helper の MARGIN_RIGHT と一致）
+const LISTVIEW_X: i32 = MARGIN_H; // 12
+const LISTVIEW_Y: i32 = 12;
+const LISTVIEW_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2; // 468
+const LISTVIEW_HEIGHT: i32 = 190;
+const LISTVIEW_COL_WIDTHS: [i32; 3] = [160, 160, 120]; // 各カラム幅（96 DPI 基準）
+const LISTVIEW_SEPARATOR_GAP: i32 = 12; // リストビュー下端と区切り線の間のマージン
+const BUTTON_AREA_TOP_Y: i32 = LISTVIEW_Y + LISTVIEW_HEIGHT + LISTVIEW_SEPARATOR_GAP; // 214
+const BUTTON_Y: i32 = BUTTON_AREA_TOP_Y + 12; // 226  (グレーエリア内の上パディング)
+const BUTTON_H: i32 = 30;
+const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12; // 268
+
+fn s(v: i32, dpi: u32) -> i32 {
+    v * dpi as i32 / 96
+}
+
+const ALL_CONTROL_IDS: [i32; 5] = [
+    ID_LISTVIEW,
+    ID_BTN_NEW,
+    ID_BTN_RECONNECT,
+    ID_BTN_REMOVE,
+    ID_BTN_CLOSE,
+];
+
 struct DialogState {
     h_font: HFONT,
+    owned_font: Option<HFONT>,
     dpi: u32,
 }
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        let scale = |v: i32| -> i32 { v * dpi as i32 / 96 };
         let instance = unsafe {
             GetModuleHandleW(None).map_err(|e| {
                 anyhow::anyhow!(crate::fl!(
@@ -64,14 +90,14 @@ impl DialogState {
             WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS);
         unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0),
+                WINDOW_EX_STYLE::default(),
                 WC_LISTVIEWW,
                 w!(""),
                 lv_style,
-                scale(12),
-                scale(12),
-                scale(468),
-                scale(190),
+                s(LISTVIEW_X, dpi),
+                s(LISTVIEW_Y, dpi),
+                s(LISTVIEW_WIDTH, dpi),
+                s(LISTVIEW_HEIGHT, dpi),
                 Some(window),
                 Some(HMENU(ID_LISTVIEW as isize as *mut _)),
                 Some(instance.into()),
@@ -102,9 +128,18 @@ impl DialogState {
 
         // カラム追加
         let col_defs: &[(&str, i32)] = &[
-            (&crate::fl!("smb-connections-dialog-col-server"), scale(160)),
-            (&crate::fl!("smb-connections-dialog-col-share"), scale(160)),
-            (&crate::fl!("smb-connections-dialog-col-status"), scale(120)),
+            (
+                &crate::fl!("smb-connections-dialog-col-server"),
+                s(LISTVIEW_COL_WIDTHS[0], dpi),
+            ),
+            (
+                &crate::fl!("smb-connections-dialog-col-share"),
+                s(LISTVIEW_COL_WIDTHS[1], dpi),
+            ),
+            (
+                &crate::fl!("smb-connections-dialog-col-status"),
+                s(LISTVIEW_COL_WIDTHS[2], dpi),
+            ),
         ];
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
@@ -127,71 +162,49 @@ impl DialogState {
             }
         }
 
-        // ボタン
-        macro_rules! create_button {
-            ($text:expr, $x:expr, $y:expr, $w:expr, $h:expr, $id:expr) => {{
-                let text_wide: Vec<u16> = $text.encode_utf16().chain(std::iter::once(0)).collect();
-                unsafe {
-                    CreateWindowExW(
-                        WINDOW_EX_STYLE::default(),
-                        w!("BUTTON"),
-                        PCWSTR(text_wide.as_ptr()),
-                        WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                        scale($x),
-                        scale($y),
-                        scale($w),
-                        scale($h),
-                        Some(window),
-                        Some(HMENU($id as isize as *mut _)),
-                        Some(instance.into()),
-                        None,
-                    )
-                    .map_err(|e| {
-                        anyhow::anyhow!(crate::fl!(
-                            "error-failed-to-create",
-                            name = "button",
-                            message = e.to_string()
-                        ))
-                    })?
-                }
-            }};
+        // ボタン（右揃え: New / Reconnect / Remove / Close の順）
+        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 4, dpi);
+        let btn_labels = [
+            (crate::fl!("smb-connections-dialog-btn-new"), ID_BTN_NEW),
+            (
+                crate::fl!("smb-connections-dialog-btn-reconnect"),
+                ID_BTN_RECONNECT,
+            ),
+            (
+                crate::fl!("smb-connections-dialog-btn-remove"),
+                ID_BTN_REMOVE,
+            ),
+            (crate::fl!("common-close"), ID_BTN_CLOSE),
+        ];
+        for ((label, ctrl_id), x) in btn_labels.iter().zip(btn_xs.iter()) {
+            let text_wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE::default(),
+                    w!("BUTTON"),
+                    PCWSTR(text_wide.as_ptr()),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                    *x,
+                    s(BUTTON_Y, dpi),
+                    s(96, dpi),
+                    s(BUTTON_H, dpi),
+                    Some(window),
+                    Some(HMENU(*ctrl_id as isize as *mut _)),
+                    Some(instance.into()),
+                    None,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(crate::fl!(
+                        "error-failed-to-create",
+                        name = "button",
+                        message = e.to_string()
+                    ))
+                })?;
+            }
         }
 
-        create_button!(
-            crate::fl!("smb-connections-dialog-btn-new"),
-            72,
-            214,
-            96,
-            30,
-            ID_BTN_NEW
-        );
-        create_button!(
-            crate::fl!("smb-connections-dialog-btn-reconnect"),
-            176,
-            214,
-            96,
-            30,
-            ID_BTN_RECONNECT
-        );
-        create_button!(
-            crate::fl!("smb-connections-dialog-btn-remove"),
-            280,
-            214,
-            96,
-            30,
-            ID_BTN_REMOVE
-        );
-        create_button!(crate::fl!("common-close"), 384, 214, 96, 30, ID_BTN_CLOSE);
-
         // フォント適用
-        let all_ids = [
-            ID_LISTVIEW,
-            ID_BTN_NEW,
-            ID_BTN_RECONNECT,
-            ID_BTN_REMOVE,
-            ID_BTN_CLOSE,
-        ];
-        DialogHelper::apply_font_to_controls(window, &all_ids, h_font);
+        DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, h_font);
 
         Ok(())
     }
@@ -307,6 +320,10 @@ impl DialogHandler for DialogState {
         true
     }
 
+    fn button_area_top(&self) -> Option<i32> {
+        Some(s(BUTTON_AREA_TOP_Y, self.dpi))
+    }
+
     fn on_create(&mut self, window: HWND) -> LRESULT {
         if let Err(e) = Self::create_controls(window, self.h_font, self.dpi) {
             log::error!("SmbConnectionsDialog: failed to create controls: {}", e);
@@ -396,6 +413,88 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
+    fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
+        self.dpi = new_dpi;
+
+        // フォントを新しい DPI 用に再生成して適用する
+        if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
+            DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, new_font);
+            if let Some(old) = self.owned_font.replace(new_font) {
+                unsafe {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+        }
+
+        // ウィンドウを Windows 推奨サイズ・位置に移動する
+        unsafe {
+            let _ = SetWindowPos(
+                window,
+                None,
+                suggested_rect.left,
+                suggested_rect.top,
+                suggested_rect.right - suggested_rect.left,
+                suggested_rect.bottom - suggested_rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        // 全子コントロールを新しい DPI に合わせて再配置する
+        let dpi = new_dpi;
+        unsafe {
+            if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
+                let _ = SetWindowPos(
+                    lv,
+                    None,
+                    s(LISTVIEW_X, dpi),
+                    s(LISTVIEW_Y, dpi),
+                    s(LISTVIEW_WIDTH, dpi),
+                    s(LISTVIEW_HEIGHT, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                // カラム幅を新しい DPI に合わせて更新する
+                for (i, &w) in LISTVIEW_COL_WIDTHS.iter().enumerate() {
+                    SendMessageW(
+                        lv,
+                        LVM_SETCOLUMNWIDTH,
+                        Some(WPARAM(i)),
+                        Some(LPARAM(s(w, dpi) as isize)),
+                    );
+                }
+            }
+
+            let btn_xs =
+                DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 4, dpi);
+            let btn_ids = [ID_BTN_NEW, ID_BTN_RECONNECT, ID_BTN_REMOVE, ID_BTN_CLOSE];
+            for (ctrl_id, x) in btn_ids.iter().zip(btn_xs.iter()) {
+                if let Ok(btn) = GetDlgItem(Some(window), *ctrl_id) {
+                    let _ = SetWindowPos(
+                        btn,
+                        None,
+                        *x,
+                        s(BUTTON_Y, dpi),
+                        s(96, dpi),
+                        s(BUTTON_H, dpi),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+
+            let _ = InvalidateRect(Some(window), None, true);
+        }
+
+        LRESULT(0)
+    }
+
+    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+        if let Some(font) = self.owned_font.take() {
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
+        }
+        LRESULT(0)
+    }
+
     fn on_message(
         &mut self,
         window: HWND,
@@ -417,9 +516,12 @@ impl SmbConnectionsDialog {
     pub fn show(parent: HWND, h_font: HFONT) {
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
-        let scale = |v: i32| -> i32 { v * dpi as i32 / 96 };
 
-        let state = Rc::new(RefCell::new(DialogState { h_font, dpi }));
+        let state = Rc::new(RefCell::new(DialogState {
+            h_font,
+            owned_font: None,
+            dpi,
+        }));
         let state_ptr = Rc::into_raw(state.clone());
         let title = crate::fl!("smb-connections-dialog-title");
 
@@ -427,8 +529,8 @@ impl SmbConnectionsDialog {
             parent,
             class_name: w!("NextFilerSmbConnectionsDialog"),
             title: &title,
-            width: scale(500),
-            height: scale(256),
+            width: s(DIALOG_CLIENT_WIDTH, dpi),
+            height: s(DIALOG_CLIENT_HEIGHT, dpi),
             style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
             ex_style: WINDOW_EX_STYLE::default(),
             wnd_proc: dialog_wnd_proc::<DialogState>,
