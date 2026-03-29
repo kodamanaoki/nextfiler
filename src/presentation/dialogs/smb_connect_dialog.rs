@@ -1,15 +1,16 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BS_AUTOCHECKBOX, CreateWindowExW, ES_PASSWORD, GetDlgItem, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CreateWindowExW, ES_PASSWORD, GetDlgItem,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 /// BST_CHECKED: チェックされた状態
@@ -37,6 +38,48 @@ const ID_SAVE_CREDS: i32 = 112;
 const ID_CONNECT: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
+// レイアウト定数（96 DPI 基準）
+const DIALOG_CLIENT_WIDTH: i32 = 400;
+const MARGIN_LEFT: i32 = 20;
+const MARGIN_LEFT_CRED: i32 = 40; // 認証情報ラベルのインデント
+const LABEL_WIDTH: i32 = 100;
+const EDIT_X: i32 = 130;
+const EDIT_WIDTH: i32 = DIALOG_CLIENT_WIDTH - 12 - EDIT_X; // 258: エディット右端 = ボタン右端
+const EDIT_HEIGHT: i32 = 22;
+const CHECKBOX_WIDTH: i32 = DIALOG_CLIENT_WIDTH - 12 - MARGIN_LEFT; // 368
+const SERVER_Y: i32 = 20;
+const SHARE_Y: i32 = 55;
+const USE_CREDS_Y: i32 = 90;
+const USER_Y: i32 = 124; // USE_CREDS_Y(90) + EDIT_HEIGHT(22) + 12
+const PASS_Y: i32 = 156; // USER_Y(124) + EDIT_HEIGHT(22) + 10
+const DOMAIN_Y: i32 = 188; // PASS_Y(156) + EDIT_HEIGHT(22) + 10
+const SAVE_CREDS_Y: i32 = 222; // DOMAIN_Y(188) + EDIT_HEIGHT(22) + 12
+const BUTTON_Y: i32 = 268; // SAVE_CREDS_Y(222) + EDIT_HEIGHT(22) + 12 + BUTTON_AREA_TOP_MARGIN(12)
+const BUTTON_AREA_TOP_MARGIN: i32 = 12;
+const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN; // 256
+const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12; // 310
+
+fn s(v: i32, dpi: u32) -> i32 {
+    v * dpi as i32 / 96
+}
+
+const ALL_CONTROL_IDS: [i32; 14] = [
+    ID_SERVER_LABEL,
+    ID_SERVER_EDIT,
+    ID_SHARE_LABEL,
+    ID_SHARE_EDIT,
+    ID_USE_CREDS,
+    ID_USER_LABEL,
+    ID_USER_EDIT,
+    ID_PASS_LABEL,
+    ID_PASS_EDIT,
+    ID_DOMAIN_LABEL,
+    ID_DOMAIN_EDIT,
+    ID_SAVE_CREDS,
+    ID_CONNECT,
+    ID_CANCEL_BTN,
+];
+
 /// ダイアログの結果。
 pub struct SmbConnectResult {
     pub server: String,
@@ -48,6 +91,7 @@ pub struct SmbConnectResult {
 struct DialogState {
     result: Option<SmbConnectResult>,
     h_font: HFONT,
+    owned_font: Option<HFONT>,
     dpi: u32,
     initial_server: String,
     initial_share: String,
@@ -55,8 +99,6 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        // DPIスケーリング: 全座標・サイズを 96 DPI 基準値から変換する
-        let scale = |v: i32| -> i32 { v * dpi as i32 / 96 };
         let instance = unsafe {
             GetModuleHandleW(None).map_err(|e| {
                 anyhow::anyhow!(crate::fl!(
@@ -75,10 +117,10 @@ impl DialogState {
                         w!("STATIC"),
                         PCWSTR(text_wide.as_ptr()),
                         WS_CHILD | WS_VISIBLE,
-                        scale($x),
-                        scale($y),
-                        scale($w),
-                        scale($h),
+                        s($x, dpi),
+                        s($y, dpi),
+                        s($w, dpi),
+                        s($h, dpi),
                         Some(window),
                         Some(HMENU($id as isize as *mut _)),
                         Some(instance.into()),
@@ -103,10 +145,10 @@ impl DialogState {
                         w!("EDIT"),
                         w!(""),
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | $extra_style,
-                        scale($x),
-                        scale($y),
-                        scale($w),
-                        scale($h),
+                        s($x, dpi),
+                        s($y, dpi),
+                        s($w, dpi),
+                        s($h, dpi),
                         Some(window),
                         Some(HMENU($id as isize as *mut _)),
                         Some(instance.into()),
@@ -132,10 +174,10 @@ impl DialogState {
                         w!("BUTTON"),
                         PCWSTR(text_wide.as_ptr()),
                         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                        scale($x),
-                        scale($y),
-                        scale($w),
-                        scale($h),
+                        s($x, dpi),
+                        s($y, dpi),
+                        s($w, dpi),
+                        s($h, dpi),
                         Some(window),
                         Some(HMENU($id as isize as *mut _)),
                         Some(instance.into()),
@@ -152,103 +194,133 @@ impl DialogState {
             }};
         }
 
-        // サーバー行 (96 DPI 基準: y=20)
+        // サーバー行
         create_static!(
             crate::fl!("smb-connect-dialog-server"),
-            20,
-            22,
-            100,
+            MARGIN_LEFT,
+            SERVER_Y + 2,
+            LABEL_WIDTH,
             20,
             ID_SERVER_LABEL
         );
-        create_edit!(130, 20, 240, 22, ID_SERVER_EDIT, WINDOW_STYLE(0));
+        create_edit!(
+            EDIT_X,
+            SERVER_Y,
+            EDIT_WIDTH,
+            EDIT_HEIGHT,
+            ID_SERVER_EDIT,
+            WINDOW_STYLE(0)
+        );
 
-        // 共有名行 (96 DPI 基準: y=55)
+        // 共有名行
         create_static!(
             crate::fl!("smb-connect-dialog-share"),
-            20,
-            57,
-            100,
+            MARGIN_LEFT,
+            SHARE_Y + 2,
+            LABEL_WIDTH,
             20,
             ID_SHARE_LABEL
         );
-        create_edit!(130, 55, 240, 22, ID_SHARE_EDIT, WINDOW_STYLE(0));
+        create_edit!(
+            EDIT_X,
+            SHARE_Y,
+            EDIT_WIDTH,
+            EDIT_HEIGHT,
+            ID_SHARE_EDIT,
+            WINDOW_STYLE(0)
+        );
 
-        // 「認証情報を指定する」チェックボックス (96 DPI 基準: y=90)
+        // 「認証情報を指定する」チェックボックス
         create_checkbox!(
             crate::fl!("smb-connect-dialog-use-credentials"),
-            20,
-            90,
-            350,
-            22,
+            MARGIN_LEFT,
+            USE_CREDS_Y,
+            CHECKBOX_WIDTH,
+            EDIT_HEIGHT,
             ID_USE_CREDS
         );
 
-        // 認証情報フィールド (96 DPI 基準: y=122, 152, 182) — 初期状態は無効
+        // 認証情報フィールド — 初期状態は無効
         create_static!(
             crate::fl!("smb-connect-dialog-username"),
-            40,
-            124,
+            MARGIN_LEFT_CRED,
+            USER_Y + 2,
             80,
             20,
             ID_USER_LABEL
         );
-        create_edit!(130, 122, 240, 22, ID_USER_EDIT, WINDOW_STYLE(0));
+        create_edit!(
+            EDIT_X,
+            USER_Y,
+            EDIT_WIDTH,
+            EDIT_HEIGHT,
+            ID_USER_EDIT,
+            WINDOW_STYLE(0)
+        );
 
         create_static!(
             crate::fl!("smb-connect-dialog-password"),
-            40,
-            156,
+            MARGIN_LEFT_CRED,
+            PASS_Y + 2,
             80,
             20,
             ID_PASS_LABEL
         );
         create_edit!(
-            130,
-            154,
-            240,
-            22,
+            EDIT_X,
+            PASS_Y,
+            EDIT_WIDTH,
+            EDIT_HEIGHT,
             ID_PASS_EDIT,
             WINDOW_STYLE(ES_PASSWORD as u32)
         );
 
         create_static!(
             crate::fl!("smb-connect-dialog-domain"),
-            40,
-            188,
+            MARGIN_LEFT_CRED,
+            DOMAIN_Y + 2,
             80,
             20,
             ID_DOMAIN_LABEL
         );
-        create_edit!(130, 186, 240, 22, ID_DOMAIN_EDIT, WINDOW_STYLE(0));
+        create_edit!(
+            EDIT_X,
+            DOMAIN_Y,
+            EDIT_WIDTH,
+            EDIT_HEIGHT,
+            ID_DOMAIN_EDIT,
+            WINDOW_STYLE(0)
+        );
 
-        // 「認証情報を保存する」チェックボックス (96 DPI 基準: y=220)
+        // 「認証情報を保存する」チェックボックス
         create_checkbox!(
             crate::fl!("smb-connect-dialog-save-credentials"),
-            20,
-            220,
-            350,
-            22,
+            MARGIN_LEFT,
+            SAVE_CREDS_Y,
+            CHECKBOX_WIDTH,
+            EDIT_HEIGHT,
             ID_SAVE_CREDS
         );
 
-        // 接続ボタン / キャンセルボタン (96 DPI 基準: y=255)
+        // 接続ボタン / キャンセルボタン（右端マージン 12px に揃える）
+        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        let (x_connect, x_cancel) = (btn_xs[0], btn_xs[1]);
+
         let connect_label = crate::fl!("smb-connect-dialog-connect");
         let connect_wide: Vec<u16> = connect_label
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
         unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::BS_DEFPUSHBUTTON;
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
                 w!("BUTTON"),
                 PCWSTR(connect_wide.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                scale(175),
-                scale(255),
-                scale(96),
-                scale(30),
+                x_connect,
+                s(BUTTON_Y, dpi),
+                s(96, dpi),
+                s(30, dpi),
                 Some(window),
                 Some(HMENU(ID_CONNECT as isize as *mut _)),
                 Some(instance.into()),
@@ -272,10 +344,10 @@ impl DialogState {
                 w!("BUTTON"),
                 PCWSTR(cancel_wide.as_ptr()),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                scale(280),
-                scale(255),
-                scale(96),
-                scale(30),
+                x_cancel,
+                s(BUTTON_Y, dpi),
+                s(96, dpi),
+                s(30, dpi),
                 Some(window),
                 Some(HMENU(ID_CANCEL_BTN as isize as *mut _)),
                 Some(instance.into()),
@@ -291,23 +363,7 @@ impl DialogState {
         }
 
         // フォント適用
-        let all_ids = [
-            ID_SERVER_LABEL,
-            ID_SERVER_EDIT,
-            ID_SHARE_LABEL,
-            ID_SHARE_EDIT,
-            ID_USE_CREDS,
-            ID_USER_LABEL,
-            ID_USER_EDIT,
-            ID_PASS_LABEL,
-            ID_PASS_EDIT,
-            ID_DOMAIN_LABEL,
-            ID_DOMAIN_EDIT,
-            ID_SAVE_CREDS,
-            ID_CONNECT,
-            ID_CANCEL_BTN,
-        ];
-        DialogHelper::apply_font_to_controls(window, &all_ids, h_font);
+        DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, h_font);
 
         // 認証フィールドを初期無効化
         Self::set_cred_fields_enabled(window, false);
@@ -505,6 +561,120 @@ impl DialogHandler for DialogState {
         LRESULT(0)
     }
 
+    fn button_area_top(&self) -> Option<i32> {
+        Some(s(BUTTON_AREA_TOP, self.dpi))
+    }
+
+    fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
+        self.dpi = new_dpi;
+
+        // フォントを新しい DPI 用に再生成して適用する
+        if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
+            DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, new_font);
+            if let Some(old) = self.owned_font.replace(new_font) {
+                unsafe {
+                    let _ = DeleteObject(old.into());
+                }
+            }
+        }
+
+        // ウィンドウを Windows 推奨サイズ・位置に移動する
+        unsafe {
+            let _ = SetWindowPos(
+                window,
+                None,
+                suggested_rect.left,
+                suggested_rect.top,
+                suggested_rect.right - suggested_rect.left,
+                suggested_rect.bottom - suggested_rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        // 全子コントロールを新しい DPI に合わせて再配置する
+        let dpi = new_dpi;
+        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        let (x_connect, x_cancel) = (btn_xs[0], btn_xs[1]);
+
+        let controls: &[(i32, i32, i32, i32, i32)] = &[
+            (ID_SERVER_LABEL, MARGIN_LEFT, SERVER_Y + 2, LABEL_WIDTH, 20),
+            (ID_SERVER_EDIT, EDIT_X, SERVER_Y, EDIT_WIDTH, EDIT_HEIGHT),
+            (ID_SHARE_LABEL, MARGIN_LEFT, SHARE_Y + 2, LABEL_WIDTH, 20),
+            (ID_SHARE_EDIT, EDIT_X, SHARE_Y, EDIT_WIDTH, EDIT_HEIGHT),
+            (
+                ID_USE_CREDS,
+                MARGIN_LEFT,
+                USE_CREDS_Y,
+                CHECKBOX_WIDTH,
+                EDIT_HEIGHT,
+            ),
+            (ID_USER_LABEL, MARGIN_LEFT_CRED, USER_Y + 2, 80, 20),
+            (ID_USER_EDIT, EDIT_X, USER_Y, EDIT_WIDTH, EDIT_HEIGHT),
+            (ID_PASS_LABEL, MARGIN_LEFT_CRED, PASS_Y + 2, 80, 20),
+            (ID_PASS_EDIT, EDIT_X, PASS_Y, EDIT_WIDTH, EDIT_HEIGHT),
+            (ID_DOMAIN_LABEL, MARGIN_LEFT_CRED, DOMAIN_Y + 2, 80, 20),
+            (ID_DOMAIN_EDIT, EDIT_X, DOMAIN_Y, EDIT_WIDTH, EDIT_HEIGHT),
+            (
+                ID_SAVE_CREDS,
+                MARGIN_LEFT,
+                SAVE_CREDS_Y,
+                CHECKBOX_WIDTH,
+                EDIT_HEIGHT,
+            ),
+        ];
+
+        unsafe {
+            for &(id, x, y, w, h) in controls {
+                if let Ok(ctrl) = GetDlgItem(Some(window), id) {
+                    let _ = SetWindowPos(
+                        ctrl,
+                        None,
+                        s(x, dpi),
+                        s(y, dpi),
+                        s(w, dpi),
+                        s(h, dpi),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            // ボタンは calc_right_aligned_buttons の値を使う
+            if let Ok(ctrl) = GetDlgItem(Some(window), ID_CONNECT) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    x_connect,
+                    s(BUTTON_Y, dpi),
+                    s(96, dpi),
+                    s(30, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if let Ok(ctrl) = GetDlgItem(Some(window), ID_CANCEL_BTN) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    x_cancel,
+                    s(BUTTON_Y, dpi),
+                    s(96, dpi),
+                    s(30, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = InvalidateRect(Some(window), None, true);
+        }
+
+        LRESULT(0)
+    }
+
+    fn on_destroy(&mut self, _window: HWND) -> LRESULT {
+        if let Some(font) = self.owned_font.take() {
+            unsafe {
+                let _ = DeleteObject(font.into());
+            }
+        }
+        LRESULT(0)
+    }
+
     fn on_message(
         &mut self,
         _window: HWND,
@@ -531,11 +701,11 @@ impl SmbConnectDialog {
         // 親ウィンドウのDPIを取得し、コントロールとウィンドウサイズをスケーリングする
         let dpi = unsafe { GetDpiForWindow(parent) };
         let dpi = if dpi == 0 { 96 } else { dpi };
-        let scale = |v: i32| -> i32 { v * dpi as i32 / 96 };
 
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
             h_font,
+            owned_font: None,
             dpi,
             initial_server: initial_server.unwrap_or("").to_string(),
             initial_share: initial_share.unwrap_or("").to_string(),
@@ -548,8 +718,8 @@ impl SmbConnectDialog {
             parent,
             class_name: w!("NextFilerSmbConnectDialog"),
             title: &title,
-            width: scale(400),
-            height: scale(300),
+            width: s(DIALOG_CLIENT_WIDTH, dpi),
+            height: s(DIALOG_CLIENT_HEIGHT, dpi),
             style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
             ex_style: WINDOW_EX_STYLE::default(),
             wnd_proc: dialog_wnd_proc::<DialogState>,
