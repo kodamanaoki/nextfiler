@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_DPICHANGED,
-    WM_GETMINMAXINFO, WM_PAINT, WM_SIZE,
+    WM_GETMINMAXINFO, WM_PAINT, WM_SETTINGCHANGE, WM_SIZE,
 };
 
 /// # Safety
@@ -115,6 +115,28 @@ pub unsafe fn handle(
             }
 
             Some(LRESULT(0))
+        }
+        WM_SETTINGCHANGE => {
+            if state_ptr.is_null() {
+                return None;
+            }
+            // lparam が "ImmersiveColorSet" を指す場合のみダークモード変更として処理する
+            let is_immersive_color_set = if lparam.0 != 0 {
+                let ptr = lparam.0 as *const u16;
+                let mut len = 0usize;
+                while unsafe { *ptr.add(len) } != 0 {
+                    len += 1;
+                }
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                String::from_utf16_lossy(slice) == "ImmersiveColorSet"
+            } else {
+                false
+            };
+            if is_immersive_color_set {
+                let state = unsafe { &mut *state_ptr };
+                LayoutController::apply_theme_all(state, hwnd);
+            }
+            None
         }
         WM_GETMINMAXINFO => {
             let minmax = lparam.0 as *mut MINMAXINFO;
