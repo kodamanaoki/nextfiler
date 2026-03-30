@@ -76,6 +76,7 @@ pub mod msg {
     pub const WM_APP_OFFSET_ODP_TOKEN_REFRESHED: u32 = 17;
     pub const WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED: u32 = 18;
     pub const WM_APP_OFFSET_TAB_SELECTED: u32 = 19;
+    pub const WM_APP_OFFSET_APPLY_THEME: u32 = 20;
 }
 
 pub mod file_op {

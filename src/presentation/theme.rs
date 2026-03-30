@@ -189,7 +189,9 @@ impl Theme {
 
     pub fn apply_dark_mode_to_window(&self, hwnd: HWND) {
         let mode = self.get_current_mode();
-        if mode == ThemeMode::Dark {
+        let is_dark = mode == ThemeMode::Dark;
+        crate::presentation::dark_mode::allow_dark_mode_for_window(hwnd, is_dark);
+        if is_dark {
             unsafe {
                 let _ = windows::Win32::UI::Controls::SetWindowTheme(
                     hwnd,
@@ -205,6 +207,20 @@ impl Theme {
                     PCWSTR::null(),
                 );
             }
+        }
+    }
+
+    /// メインウィンドウのタイトルバーにダークモードを適用する（DWM 属性）
+    pub fn apply_dark_titlebar(&self, hwnd: HWND) {
+        let is_dark = self.get_current_mode() == ThemeMode::Dark;
+        let value: u32 = if is_dark { 1 } else { 0 };
+        unsafe {
+            let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                hwnd,
+                windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &value as *const u32 as *const std::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
         }
     }
 

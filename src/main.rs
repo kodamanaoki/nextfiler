@@ -28,6 +28,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     infrastructure::i18n::init(config.language.clone());
 
+    // ダークモード対応: uxtheme.dll の非公開 API でアプリ全体のモードを設定する
+    // (Win10 1903+ / Win11。APIが存在しない環境では何もしない)
+    {
+        use nextfiler::presentation::dark_mode::{self, app_mode};
+        use nextfiler::presentation::theme::ThemeMode;
+        let mode_str = config
+            .theme
+            .as_ref()
+            .map(|t| t.mode.as_str())
+            .unwrap_or("system");
+        let preferred = match ThemeMode::from(mode_str) {
+            ThemeMode::Dark => app_mode::FORCE_DARK,
+            ThemeMode::Light => app_mode::FORCE_LIGHT,
+            ThemeMode::System => app_mode::ALLOW_DARK,
+        };
+        dark_mode::set_preferred_app_mode(preferred);
+    }
+
     let fs = Arc::new(LocalFileSystem);
     let shell_fs = Arc::new(nextfiler::infrastructure::shell_filesystem::ShellFileSystem::new());
     let history_manager = Arc::new(HistoryManager::new());

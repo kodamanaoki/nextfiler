@@ -1,11 +1,12 @@
 use crate::presentation::icon_helper;
 use crate::presentation::theme::Theme;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, HFONT};
 use windows::Win32::UI::Controls::{
     ICC_DATE_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVSIL_SMALL, WC_LISTVIEWW,
+    LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETTEXTBKCOLOR,
+    LVM_SETTEXTCOLOR, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT,
+    LVS_SHOWSELALWAYS, LVSIL_SMALL, WC_LISTVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
@@ -508,15 +509,91 @@ impl super::specs::ListViewOperation for ListView {
 
             // テーマ（ダークモード等）の適用
             let mode = theme.get_current_mode();
-            let sub_class = match mode {
-                crate::presentation::theme::ThemeMode::Dark => w!("DarkMode_Explorer"),
-                _ => w!("Explorer"),
+            let is_dark = mode == crate::presentation::theme::ThemeMode::Dark;
+            log::debug!("[listview] apply_theme: is_dark={is_dark}");
+            let sub_class = if is_dark {
+                w!("DarkMode_Explorer")
+            } else {
+                w!("Explorer")
             };
 
-            let _ = windows::Win32::UI::Controls::SetWindowTheme(
+            // AllowDarkModeForWindow を SetWindowTheme より先に呼ぶ
+            crate::presentation::dark_mode::allow_dark_mode_for_window(self.handle, is_dark);
+            let theme_result = windows::Win32::UI::Controls::SetWindowTheme(
                 self.handle,
                 sub_class,
                 PCWSTR::null(),
+            );
+            log::debug!("[listview] SetWindowTheme(body): {:?}", theme_result);
+
+            // ヘッダーコントロール（SysHeader32）にも個別にダークモードを適用する
+            // LVM_GETHEADER = LVM_FIRST (0x1000) + 31 = 0x101F
+            const LVM_GETHEADER: u32 = 0x101F;
+            let header_result = SendMessageW(self.handle, LVM_GETHEADER, None, None);
+            let header_hwnd =
+                windows::Win32::Foundation::HWND(header_result.0 as *mut std::ffi::c_void);
+            if !header_hwnd.0.is_null() {
+                log::debug!("[listview] header hwnd found: {:?}", header_hwnd.0);
+                let header_sub = if is_dark {
+                    w!("DarkMode_ItemsView")
+                } else {
+                    w!("ItemsView")
+                };
+                crate::presentation::dark_mode::allow_dark_mode_for_window(header_hwnd, is_dark);
+                let header_theme_result = windows::Win32::UI::Controls::SetWindowTheme(
+                    header_hwnd,
+                    header_sub,
+                    PCWSTR::null(),
+                );
+                log::debug!(
+                    "[listview] SetWindowTheme(header): {:?}",
+                    header_theme_result
+                );
+                // テーマ変更を通知してヘッダーを再描画させる
+                const WM_THEMECHANGED: u32 = 0x031A;
+                SendMessageW(header_hwnd, WM_THEMECHANGED, None, None);
+            } else {
+                log::warn!("[listview] LVM_GETHEADER returned null — header not found");
+            }
+
+            // ListView 本体のテーマ変更も通知
+            const WM_THEMECHANGED: u32 = 0x031A;
+            SendMessageW(self.handle, WM_THEMECHANGED, None, None);
+
+            // アイテム背景色・テキスト色を明示設定する
+            // SetWindowTheme だけではアイテム行の色は変わらないため、別途 LVM_SET* が必要。
+            // LVM_SETTEXTBKCOLOR は CLR_NONE (0xFFFFFFFF) にして OS 標準の選択ハイライトを維持する。
+            let (bg, text) = if is_dark {
+                (COLORREF(0x00_1E1E1E), COLORREF(0x00_E0E0E0))
+            } else {
+                (
+                    COLORREF(GetSysColor(COLOR_WINDOW)),
+                    COLORREF(GetSysColor(COLOR_WINDOWTEXT)),
+                )
+            };
+            SendMessageW(
+                self.handle,
+                LVM_SETBKCOLOR,
+                None,
+                Some(LPARAM(bg.0 as isize)),
+            );
+            SendMessageW(
+                self.handle,
+                LVM_SETTEXTCOLOR,
+                None,
+                Some(LPARAM(text.0 as isize)),
+            );
+            // CLR_NONE = 0xFFFFFFFF: テキスト背景を透過にし選択ハイライトを壊さない
+            SendMessageW(
+                self.handle,
+                LVM_SETTEXTBKCOLOR,
+                None,
+                Some(LPARAM(0xFFFF_FFFFu32 as isize)),
+            );
+            log::debug!(
+                "[listview] color set: bg={:#08x} text={:#08x}",
+                bg.0,
+                text.0
             );
         }
     }

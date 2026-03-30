@@ -181,6 +181,20 @@ impl MainWindow {
                 );
             }
 
+            // メッセージループ開始後に apply_theme_all を確実に実行する。
+            // WM_CREATE 内では AllowDarkModeForWindow がまだ false のためダークテーマが
+            // 適用されないケースがある。PostMessage でキューに積むことで、メッセージループ
+            // 開始後の最初のディスパッチで apply_theme_all が呼ばれることを保証する。
+            use crate::presentation::constants::msg::WM_APP_OFFSET_APPLY_THEME;
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+            let _ = PostMessageW(
+                Some(handle),
+                WM_APP + WM_APP_OFFSET_APPLY_THEME,
+                WPARAM(0),
+                LPARAM(0),
+            );
+
             Ok(Self { handle })
         }
     }

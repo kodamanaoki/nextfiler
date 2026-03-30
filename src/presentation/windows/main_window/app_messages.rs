@@ -51,7 +51,7 @@ pub unsafe fn handle(
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
     use crate::presentation::constants::msg::{
-        WM_APP_OFFSET_KEY_EVENT, WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED,
+        WM_APP_OFFSET_APPLY_THEME, WM_APP_OFFSET_KEY_EVENT, WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED,
         WM_APP_OFFSET_ODB_TOKEN_REFRESHED, WM_APP_OFFSET_ODP_LOGIN_ERROR,
         WM_APP_OFFSET_ODP_LOGIN_SUCCESS, WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED,
         WM_APP_OFFSET_ODP_TOKEN_REFRESHED, WM_APP_OFFSET_SP_LOGIN_ERROR,
@@ -74,6 +74,7 @@ pub unsafe fn handle(
     let wm_app_odb_token_refresh_failed = wm_app_base + WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED;
     let wm_app_odp_token_refreshed = wm_app_base + WM_APP_OFFSET_ODP_TOKEN_REFRESHED;
     let wm_app_odp_token_refresh_failed = wm_app_base + WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED;
+    let wm_app_apply_theme = wm_app_base + WM_APP_OFFSET_APPLY_THEME;
 
     if msg == wm_app_token_refreshed {
         log::info!("Token refreshed successfully in background");
@@ -355,6 +356,15 @@ pub unsafe fn handle(
                     LayoutController::restore_active_pane_focus(state);
                 }
             }
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_apply_theme {
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            use crate::presentation::windows::window_state::LayoutController;
+            LayoutController::apply_theme_all(state, hwnd);
         }
         return Some(LRESULT(0));
     }

@@ -1,6 +1,7 @@
 pub mod command_handler;
 pub mod components;
 pub mod constants;
+pub mod dark_mode;
 pub mod dialogs;
 pub mod error_notification;
 pub mod icon_helper;

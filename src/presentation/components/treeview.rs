@@ -1,18 +1,20 @@
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
     ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TVE_EXPAND, TVGN_CARET,
     TVGN_CHILD, TVGN_ROOT, TVI_LAST, TVI_ROOT, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE,
     TVIF_TEXT, TVINSERTSTRUCTW, TVITEMW, TVM_DELETEITEM, TVM_EXPAND, TVM_GETNEXTITEM,
-    TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETEXTENDEDSTYLE, TVM_SETIMAGELIST, TVS_EX_DOUBLEBUFFER,
-    TVS_HASBUTTONS, TVS_LINESATROOT, TVS_SHOWSELALWAYS, TVSIL_NORMAL, WC_TREEVIEWW,
+    TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETBKCOLOR, TVM_SETEXTENDEDSTYLE, TVM_SETIMAGELIST,
+    TVM_SETTEXTCOLOR, TVS_EX_DOUBLEBUFFER, TVS_HASBUTTONS, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
+    TVSIL_NORMAL, WC_TREEVIEWW,
 };
 
 use crate::presentation::icon_helper;
 use crate::presentation::theme::Theme;
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER,
-    WS_CHILD, WS_VISIBLE,
+    CreateWindowExW, HMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_CHILD,
+    WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -302,15 +304,63 @@ impl crate::presentation::components::specs::TreeViewOperation for TreeView {
 
             // テーマ（ダークモード等）の適用
             let mode = theme.get_current_mode();
-            let sub_class = match mode {
-                crate::presentation::theme::ThemeMode::Dark => w!("DarkMode_Explorer"),
-                _ => w!("Explorer"),
+            let is_dark = mode == crate::presentation::theme::ThemeMode::Dark;
+            log::debug!("[treeview] apply_theme: is_dark={is_dark}");
+            let sub_class = if is_dark {
+                w!("DarkMode_Explorer")
+            } else {
+                w!("Explorer")
             };
 
-            let _ = windows::Win32::UI::Controls::SetWindowTheme(
+            // AllowDarkModeForWindow を SetWindowTheme より先に呼ぶ
+            crate::presentation::dark_mode::allow_dark_mode_for_window(self.handle, is_dark);
+            let theme_result = windows::Win32::UI::Controls::SetWindowTheme(
                 self.handle,
                 sub_class,
                 windows::core::PCWSTR::null(),
+            );
+            log::debug!("[treeview] SetWindowTheme: {:?}", theme_result);
+
+            // テーマ変更を通知して再描画させる
+            const WM_THEMECHANGED: u32 = 0x031A;
+            SendMessageW(self.handle, WM_THEMECHANGED, None, None);
+
+            // SWP_FRAMECHANGED で WM_NCCALCSIZE → WM_NCPAINT を発行し、
+            // スクロールバー（非クライアント領域）をダークテーマで再描画する
+            let _ = SetWindowPos(
+                self.handle,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+
+            // アイテム背景色・テキスト色を明示設定する
+            // -1 (= 0xFFFFFFFF) を渡すと既定色（システムテーマ）に戻る。
+            let (bg, text) = if is_dark {
+                (COLORREF(0x00_1E1E1E), COLORREF(0x00_E0E0E0))
+            } else {
+                // TreeView の「既定に戻す」は -1i32 as u32 = 0xFFFFFFFF
+                (COLORREF(0xFFFF_FFFFu32), COLORREF(0xFFFF_FFFFu32))
+            };
+            SendMessageW(
+                self.handle,
+                TVM_SETBKCOLOR,
+                None,
+                Some(LPARAM(bg.0 as isize)),
+            );
+            SendMessageW(
+                self.handle,
+                TVM_SETTEXTCOLOR,
+                None,
+                Some(LPARAM(text.0 as isize)),
+            );
+            log::debug!(
+                "[treeview] color set: bg={:#08x} text={:#08x}",
+                bg.0,
+                text.0
             );
         }
     }

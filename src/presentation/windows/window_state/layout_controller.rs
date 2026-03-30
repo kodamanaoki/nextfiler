@@ -11,7 +11,12 @@ pub struct LayoutController;
 
 impl LayoutController {
     /// 全コントロールに現在のテーマとフォントを適用する
-    pub fn apply_theme_all(state: &mut WindowState, _window: HWND) {
+    pub fn apply_theme_all(state: &mut WindowState, window: HWND) {
+        // メインウィンドウのタイトルバーにダークモードを適用（DWM）
+        if !window.0.is_null() {
+            state.ui.theme_state.theme.apply_dark_titlebar(window);
+        }
+
         state.ui.theme_state.h_font = state.ui.theme_state.theme.create_font().ok();
 
         // UIフォントの更新 (システムメニューフォント)
