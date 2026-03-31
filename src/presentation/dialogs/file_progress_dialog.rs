@@ -11,13 +11,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GWLP_ID, KillTimer, PostMessageW, SW_SHOW, SendMessageW, SetTimer,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_TIMER, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    CreateWindowExW, GWLP_ID, PostMessageW, SW_SHOW, SendMessageW, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
-
-const TIMER_ID: usize = 1;
 
 // レイアウト定数（96 DPI 基準）
 const DIALOG_WIDTH: i32 = 400;
@@ -165,22 +163,6 @@ fn handle_cancel_click(item_text: HWND, parent: HWND) {
         let text = crate::fl!("progress-dialog-cancelling");
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let _ = SetWindowTextW(item_text, PCWSTR(wide.as_ptr()));
-    }
-}
-
-fn handle_timer_show(window: HWND, wparam: WPARAM) -> Option<LRESULT> {
-    if wparam.0 == TIMER_ID {
-        unsafe {
-            let _ = KillTimer(Some(window), TIMER_ID);
-            let _ = ShowWindow(window, SW_SHOW);
-            // UpdateWindow は呼ばない: on_message 内で呼ぶと state が borrow 中のまま
-            // WM_PAINT が同期送信され try_borrow_mut() が失敗して区切り線が描画されない。
-            // ShowWindow が更新領域をスケジュールするため、borrow 解放後のメッセージループで
-            // WM_PAINT が正しく処理される。
-        }
-        Some(LRESULT(0))
-    } else {
-        None
     }
 }
 
@@ -386,15 +368,12 @@ impl DialogHandler for SingleFileDialogState {
 
     fn on_message(
         &mut self,
-        window: HWND,
-        message: u32,
-        wparam: WPARAM,
+        _window: HWND,
+        _message: u32,
+        _wparam: WPARAM,
         _lparam: LPARAM,
     ) -> Option<LRESULT> {
-        match message {
-            WM_TIMER => handle_timer_show(window, wparam),
-            _ => None,
-        }
+        None
     }
 }
 
@@ -456,10 +435,6 @@ impl SingleFileProgressDialog {
 
         self.hwnd = handle;
         self.state_ptr = state_ptr;
-
-        unsafe {
-            let _ = SetTimer(Some(handle), TIMER_ID, 500, None);
-        }
         Ok(())
     }
 
@@ -473,6 +448,14 @@ impl SingleFileProgressDialog {
         }
         update_bytes_bar(state.bytes_progress_bar, info);
         set_item_text(state.item_text, &info.current_item_name);
+    }
+
+    pub fn reveal(&self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+        }
     }
 
     pub fn close(&mut self) {
@@ -491,6 +474,9 @@ impl ProgressDialog for SingleFileProgressDialog {
     }
     fn set_progress(&self, info: &ProgressInfo) {
         self.set_progress(info)
+    }
+    fn reveal(&self) {
+        self.reveal()
     }
     fn close(&mut self) {
         self.close()
@@ -673,15 +659,12 @@ impl DialogHandler for MultiFileDialogState {
 
     fn on_message(
         &mut self,
-        window: HWND,
-        message: u32,
-        wparam: WPARAM,
+        _window: HWND,
+        _message: u32,
+        _wparam: WPARAM,
         _lparam: LPARAM,
     ) -> Option<LRESULT> {
-        match message {
-            WM_TIMER => handle_timer_show(window, wparam),
-            _ => None,
-        }
+        None
     }
 }
 
@@ -744,10 +727,6 @@ impl MultiFileProgressDialog {
 
         self.hwnd = handle;
         self.state_ptr = state_ptr;
-
-        unsafe {
-            let _ = SetTimer(Some(handle), TIMER_ID, 500, None);
-        }
         Ok(())
     }
 
@@ -762,6 +741,14 @@ impl MultiFileProgressDialog {
         update_count_bar(state.count_progress_bar, info);
         update_bytes_bar(state.bytes_progress_bar, info);
         set_item_text(state.item_text, &info.current_item_name);
+    }
+
+    pub fn reveal(&self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
+            }
+        }
     }
 
     pub fn close(&mut self) {
@@ -780,6 +767,9 @@ impl ProgressDialog for MultiFileProgressDialog {
     }
     fn set_progress(&self, info: &ProgressInfo) {
         self.set_progress(info)
+    }
+    fn reveal(&self) {
+        self.reveal()
     }
     fn close(&mut self) {
         self.close()

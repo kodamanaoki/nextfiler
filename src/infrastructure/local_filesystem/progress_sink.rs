@@ -98,10 +98,12 @@ impl ProgressSink {
 
 impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn StartOperations(&self) -> Result<()> {
+        log::debug!("[SINK] StartOperations");
         self.check_cancel()
     }
 
     fn FinishOperations(&self, _hrresult: HRESULT) -> Result<()> {
+        log::debug!("[SINK] FinishOperations");
         Ok(())
     }
 
@@ -163,12 +165,14 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         _psznewname: &PCWSTR,
     ) -> Result<()> {
         self.check_cancel()?;
+        let name = ProgressSink::get_item_name(psiitem.ok());
+        log::debug!("[SINK] PreCopyItem: item={name}");
         self.notify_progress(ProgressInfo {
             total_items: 0,
             processed_items: 0,
             total_bytes: 0,
             processed_bytes: 0,
-            current_item_name: ProgressSink::get_item_name(psiitem.ok()),
+            current_item_name: name,
         });
         Ok(())
     }
@@ -182,6 +186,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         _hrcopy: HRESULT,
         _psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
+        log::debug!("[SINK] PostCopyItem");
         self.check_cancel()
     }
 
@@ -230,7 +235,15 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     }
 
     fn UpdateProgress(&self, iworktotal: u32, iworksofar: u32) -> Result<()> {
+        log::debug!("[SINK] UpdateProgress: total={iworktotal}, sofar={iworksofar}");
         self.check_cancel()?;
+        // IFileOperation は PerformOperations() 開始直後に UpdateProgress(0,0) を発火する。
+        // この通知は「スキャン完了前」を表す初期化コールであり、実際の進捗情報を持たない。
+        // ここで PostMessage すると 100ms スロットルが更新され、直後の UpdateProgress(N,0) が
+        // スロットルで破棄されてしまうため、(0,0) の場合はスキップする。
+        if iworktotal == 0 && iworksofar == 0 {
+            return Ok(());
+        }
         self.notify_progress(ProgressInfo {
             total_items: iworktotal as usize,
             processed_items: iworksofar as usize,

@@ -50,6 +50,8 @@ pub struct UIState {
     // File Operation Status
     pub processing_tasks_count: usize,
     pub progress_dialog: Option<Box<dyn ProgressDialog>>,
+    /// progress_dialog が ShowWindow(SW_SHOW) 済みかどうか
+    pub progress_dialog_shown: bool,
     pub current_op_label: Option<String>,
 
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。

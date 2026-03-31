@@ -90,6 +90,7 @@ mod tests {
             Ok(())
         }
         fn set_progress(&self, _info: &crate::domain::file_system::ProgressInfo) {}
+        fn reveal(&self) {}
         fn close(&mut self) {}
     }
     unsafe impl Send for MockProgressDialog {}

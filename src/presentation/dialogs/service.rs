@@ -10,6 +10,8 @@ pub trait ProgressDialog: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> anyhow::Result<()>;
     fn set_progress(&self, info: &crate::domain::file_system::ProgressInfo);
+    /// ダイアログを実際に表示する（最初の進捗が届いたときに呼ぶ）
+    fn reveal(&self);
     fn close(&mut self);
 }
 

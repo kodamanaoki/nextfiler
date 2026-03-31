@@ -71,6 +71,7 @@ impl FileOperationController {
         if let Some(mut dialog) = state.ui.progress_dialog.take() {
             dialog.close();
         }
+        state.ui.progress_dialog_shown = false;
         state.ui.current_op_label = None;
     }
 
@@ -88,7 +89,15 @@ impl FileOperationController {
         let info =
             unsafe { Box::from_raw(info_ptr as *mut crate::domain::file_system::ProgressInfo) };
 
-        if state.ui.progress_dialog.is_none() {
+        log::debug!(
+            "[CTRL] handle_file_op_progress: total={}, processed={}, dialog={}",
+            info.total_items,
+            info.processed_items,
+            state.ui.progress_dialog.is_some()
+        );
+
+        // total_items == 0 は IFileOperation の初期化通知（スキャン前）なので無視する
+        if state.ui.progress_dialog.is_none() && info.total_items > 0 {
             let mut dialog = state
                 .services
                 .dialog_service
@@ -97,6 +106,18 @@ impl FileOperationController {
             let op = state.ui.current_op_label.as_deref().unwrap_or("");
             let _ = dialog.show(&title, op, state.ui.theme_state.h_font.unwrap_or_default());
             state.ui.progress_dialog = Some(dialog);
+        }
+
+        // 実際の処理が始まったとき（processed > 0）に初めてダイアログを表示する。
+        // これにより、上書き確認ダイアログが先に出ている間は進捗ダイアログを非表示にできる。
+        if info.processed_items > 0
+            && !state.ui.progress_dialog_shown
+            && state.ui.progress_dialog.is_some()
+        {
+            if let Some(dialog) = &state.ui.progress_dialog {
+                dialog.reveal();
+            }
+            state.ui.progress_dialog_shown = true;
         }
 
         if let Some(dialog) = &state.ui.progress_dialog {
@@ -729,6 +750,7 @@ mod tests {
             search_state: SearchState::default(),
             processing_tasks_count: 0,
             progress_dialog: None,
+            progress_dialog_shown: false,
             current_op_label: None,
             last_focused_hwnd: None,
             toast_manager: None,
