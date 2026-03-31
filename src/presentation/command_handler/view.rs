@@ -1,5 +1,6 @@
 use crate::presentation::components::menu;
 use crate::presentation::components::toolbar;
+use crate::presentation::dialogs::settings_dialog::SettingsDialog;
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::{
     WindowState, layout_controller::LayoutController, pane_controller::PaneController,
@@ -14,6 +15,13 @@ pub struct ViewHandler;
 impl ViewHandler {
     pub fn handle(window: HWND, state: &mut WindowState, id: u32) -> Option<LRESULT> {
         let id_val = id as usize;
+
+        if id_val == menu::IDM_SETTINGS_OPEN {
+            let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+            let dialog = SettingsDialog::new(window);
+            let _ = dialog.show(h_font);
+            return Some(LRESULT(0));
+        }
 
         if id_val == menu::IDM_VIEW_REFRESH {
             let _ = PaneController::refresh_active_pane(state, None);

@@ -15,6 +15,7 @@ pub const IDM_EDIT_RENAME: usize = 124;
 pub const IDM_EDIT_SELECT_ALL: usize = 125;
 pub const IDM_VIEW_REFRESH: usize = 131;
 pub const IDM_VIEW_TREE: usize = 132;
+pub const IDM_SETTINGS_OPEN: usize = 161;
 pub const IDM_SETTINGS_THEME_SYSTEM: usize = 141;
 pub const IDM_SETTINGS_THEME_LIGHT: usize = 142;
 pub const IDM_SETTINGS_THEME_DARK: usize = 143;
@@ -108,7 +109,10 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
                 &crate::fl!("menu-settings-theme-dark"),
             );
 
-        settings_menu = settings_menu.add_submenu(theme_menu, &crate::fl!("menu-settings-theme"));
+        settings_menu = settings_menu
+            .add_item(IDM_SETTINGS_OPEN, &crate::fl!("menu-settings-open"))
+            .add_separator()
+            .add_submenu(theme_menu, &crate::fl!("menu-settings-theme"));
         builder = builder.add_submenu(settings_menu, &crate::fl!("menu-settings"));
 
         // 7. Help (ヘルプ)
