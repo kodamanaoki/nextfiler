@@ -200,3 +200,13 @@ smb-connections-dialog-error-remove-failed = Failed to remove: { $message }
 unc-path-missing-share-title = Invalid Path
 unc-path-missing-share = Please include a share name (e.g. \\server\share)
 unc-connect-failed = SMB connection failed: { $message }
+
+# Settings Dialog
+dialog-settings-title = Settings
+dialog-settings-category-general = General
+dialog-settings-category-language = Language
+dialog-settings-category-display = Display
+dialog-settings-category-appearance = Appearance
+dialog-settings-category-theme = Theme
+dialog-settings-category-font = Font
+dialog-settings-category-bookmarks = Bookmarks

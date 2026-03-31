@@ -200,3 +200,13 @@ smb-connections-dialog-error-remove-failed = 削除に失敗しました: { $mes
 unc-path-missing-share-title = パスが不正です
 unc-path-missing-share = 共有名を含めて入力してください（例: \\server\share）
 unc-connect-failed = SMB接続に失敗しました: { $message }
+
+# 設定ダイアログ
+dialog-settings-title = 設定
+dialog-settings-category-general = 一般
+dialog-settings-category-language = 言語
+dialog-settings-category-display = 表示
+dialog-settings-category-appearance = 外観
+dialog-settings-category-theme = テーマ
+dialog-settings-category-font = フォント
+dialog-settings-category-bookmarks = 登録フォルダ
