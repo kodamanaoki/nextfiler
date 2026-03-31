@@ -89,13 +89,6 @@ impl FileOperationController {
         let info =
             unsafe { Box::from_raw(info_ptr as *mut crate::domain::file_system::ProgressInfo) };
 
-        log::debug!(
-            "[CTRL] handle_file_op_progress: total={}, processed={}, dialog={}",
-            info.total_items,
-            info.processed_items,
-            state.ui.progress_dialog.is_some()
-        );
-
         // total_items == 0 は IFileOperation の初期化通知（スキャン前）なので無視する
         if state.ui.progress_dialog.is_none() && info.total_items > 0 {
             let mut dialog = state

@@ -510,7 +510,6 @@ impl super::specs::ListViewOperation for ListView {
             // テーマ（ダークモード等）の適用
             let mode = theme.get_current_mode();
             let is_dark = mode == crate::presentation::theme::ThemeMode::Dark;
-            log::debug!("[listview] apply_theme: is_dark={is_dark}");
             let sub_class = if is_dark {
                 w!("DarkMode_Explorer")
             } else {
@@ -519,12 +518,11 @@ impl super::specs::ListViewOperation for ListView {
 
             // AllowDarkModeForWindow を SetWindowTheme より先に呼ぶ
             crate::presentation::dark_mode::allow_dark_mode_for_window(self.handle, is_dark);
-            let theme_result = windows::Win32::UI::Controls::SetWindowTheme(
+            let _ = windows::Win32::UI::Controls::SetWindowTheme(
                 self.handle,
                 sub_class,
                 PCWSTR::null(),
             );
-            log::debug!("[listview] SetWindowTheme(body): {:?}", theme_result);
 
             // ヘッダーコントロール（SysHeader32）にも個別にダークモードを適用する
             // LVM_GETHEADER = LVM_FIRST (0x1000) + 31 = 0x101F
@@ -533,21 +531,16 @@ impl super::specs::ListViewOperation for ListView {
             let header_hwnd =
                 windows::Win32::Foundation::HWND(header_result.0 as *mut std::ffi::c_void);
             if !header_hwnd.0.is_null() {
-                log::debug!("[listview] header hwnd found: {:?}", header_hwnd.0);
                 let header_sub = if is_dark {
                     w!("DarkMode_ItemsView")
                 } else {
                     w!("ItemsView")
                 };
                 crate::presentation::dark_mode::allow_dark_mode_for_window(header_hwnd, is_dark);
-                let header_theme_result = windows::Win32::UI::Controls::SetWindowTheme(
+                let _ = windows::Win32::UI::Controls::SetWindowTheme(
                     header_hwnd,
                     header_sub,
                     PCWSTR::null(),
-                );
-                log::debug!(
-                    "[listview] SetWindowTheme(header): {:?}",
-                    header_theme_result
                 );
                 // テーマ変更を通知してヘッダーを再描画させる
                 const WM_THEMECHANGED: u32 = 0x031A;
@@ -589,11 +582,6 @@ impl super::specs::ListViewOperation for ListView {
                 LVM_SETTEXTBKCOLOR,
                 None,
                 Some(LPARAM(0xFFFF_FFFFu32 as isize)),
-            );
-            log::debug!(
-                "[listview] color set: bg={:#08x} text={:#08x}",
-                bg.0,
-                text.0
             );
         }
     }

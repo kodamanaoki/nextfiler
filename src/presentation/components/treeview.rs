@@ -305,7 +305,6 @@ impl crate::presentation::components::specs::TreeViewOperation for TreeView {
             // テーマ（ダークモード等）の適用
             let mode = theme.get_current_mode();
             let is_dark = mode == crate::presentation::theme::ThemeMode::Dark;
-            log::debug!("[treeview] apply_theme: is_dark={is_dark}");
             let sub_class = if is_dark {
                 w!("DarkMode_Explorer")
             } else {
@@ -314,12 +313,11 @@ impl crate::presentation::components::specs::TreeViewOperation for TreeView {
 
             // AllowDarkModeForWindow を SetWindowTheme より先に呼ぶ
             crate::presentation::dark_mode::allow_dark_mode_for_window(self.handle, is_dark);
-            let theme_result = windows::Win32::UI::Controls::SetWindowTheme(
+            let _ = windows::Win32::UI::Controls::SetWindowTheme(
                 self.handle,
                 sub_class,
                 windows::core::PCWSTR::null(),
             );
-            log::debug!("[treeview] SetWindowTheme: {:?}", theme_result);
 
             // テーマ変更を通知して再描画させる
             const WM_THEMECHANGED: u32 = 0x031A;
@@ -356,11 +354,6 @@ impl crate::presentation::components::specs::TreeViewOperation for TreeView {
                 TVM_SETTEXTCOLOR,
                 None,
                 Some(LPARAM(text.0 as isize)),
-            );
-            log::debug!(
-                "[treeview] color set: bg={:#08x} text={:#08x}",
-                bg.0,
-                text.0
             );
         }
     }

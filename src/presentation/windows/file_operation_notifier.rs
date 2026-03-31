@@ -39,20 +39,10 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
             if let Some(time) = *last_time
                 && now.duration_since(time) < std::time::Duration::from_millis(100)
             {
-                log::debug!(
-                    "[NOTIFIER] throttled: total={}, processed={}",
-                    info.total_items,
-                    info.processed_items
-                );
                 return;
             }
             *last_time = Some(now);
         }
-        log::debug!(
-            "[NOTIFIER] posting: total={}, processed={}",
-            info.total_items,
-            info.processed_items
-        );
 
         let info_box = Box::new(info);
         let ptr = Box::into_raw(info_box);

@@ -209,10 +209,6 @@ fn test_copy_items_to_nonexistent_dest() {
         None,
     );
 
-    // エラー詳細を出力
-    if let Err(e) = &result {
-        println!("Error: {:?}", e);
-    }
     result.expect("Failed to copy items to nonexistent dest");
 
     assert!(file_path.exists());
@@ -241,9 +237,6 @@ fn test_copy_items_to_nonexistent_dest_with_trailing_slash() {
         None,
     );
 
-    if let Err(e) = &result {
-        println!("Error with trailing slash: {:?}", e);
-    }
     result.expect("Failed to copy items to nonexistent dest with trailing slash");
 }
 
