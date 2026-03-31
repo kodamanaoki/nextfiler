@@ -1,5 +1,7 @@
 use std::cell::RefCell;
+use std::ptr::null_mut;
 use std::rc::Rc;
+use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -17,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+use crate::domain::config::ConfigStore;
 use crate::presentation::constants::id as const_id;
 use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
@@ -32,6 +35,25 @@ const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_MARGIN; // 458
 
 const ID_SETTINGS_TREE: i32 = 100;
 const ID_PANEL_BASE: i32 = 200;
+
+// 言語パネルのコントロールID
+const ID_LANG_LABEL: i32 = 301;
+const ID_LANG_COMBO: i32 = 300;
+
+// 表示パネルのコントロールID
+const ID_CHECK_DUAL_PANE: i32 = 400;
+const ID_CHECK_TREE_VIEW: i32 = 401;
+
+// コンボボックス/チェックボックス用 Win32 定数
+const CBS_DROPDOWNLIST: u32 = 0x0003;
+const CB_ADDSTRING: u32 = 0x0143;
+const CB_SETCURSEL: u32 = 0x014E;
+const CB_GETCURSEL: u32 = 0x0147;
+const BS_AUTOCHECKBOX: u32 = 0x0003;
+const BM_SETCHECK: u32 = 0x00F1;
+const BM_GETCHECK: u32 = 0x00F0;
+const BST_CHECKED: usize = 1;
+const BST_UNCHECKED: usize = 0;
 
 /// カテゴリパネルの総数（カテゴリ一覧のエントリ数と一致）
 const PANEL_COUNT: usize = 7;
@@ -58,6 +80,10 @@ struct DialogState {
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
+    config_store: Arc<dyn ConfigStore>,
+    hwnd_language_combo: HWND,
+    hwnd_dual_pane_check: HWND,
+    hwnd_tree_view_check: HWND,
 }
 
 impl DialogState {
@@ -96,7 +122,8 @@ impl DialogState {
         window: HWND,
         h_font: HFONT,
         dpi: u32,
-    ) -> anyhow::Result<(HWND, [HWND; PANEL_COUNT])> {
+        config_store: &Arc<dyn ConfigStore>,
+    ) -> anyhow::Result<(HWND, [HWND; PANEL_COUNT], HWND, HWND, HWND)> {
         // TreeView クラスを初期化
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
@@ -267,6 +294,197 @@ impl DialogState {
             );
         }
 
+        // 設定を読み込む
+        let config = config_store.load();
+
+        // --- 言語パネル (idx=1) の子コントロール ---
+        let lang_panel = hwnd_panels[1];
+
+        // ラベル
+        let label_text: Vec<u16> = crate::fl!("settings-language-label")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR(label_text.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                s(16, dpi),
+                s(16, dpi),
+                s(80, dpi),
+                s(20, dpi),
+                Some(lang_panel),
+                Some(HMENU(ID_LANG_LABEL as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?;
+        }
+
+        // コンボボックス（高さ200でドロップダウン部分込み）
+        let combo_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(CBS_DROPDOWNLIST);
+        let hwnd_language_combo = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("COMBOBOX"),
+                PCWSTR::null(),
+                combo_style,
+                s(16, dpi),
+                s(40, dpi),
+                s(200, dpi),
+                s(200, dpi),
+                Some(lang_panel),
+                Some(HMENU(ID_LANG_COMBO as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        // コンボボックスにアイテムを追加
+        let ja_text: Vec<u16> = crate::fl!("settings-language-japanese")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let en_text: Vec<u16> = crate::fl!("settings-language-english")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            SendMessageW(
+                hwnd_language_combo,
+                CB_ADDSTRING,
+                Some(WPARAM(0)),
+                Some(LPARAM(ja_text.as_ptr() as isize)),
+            );
+            SendMessageW(
+                hwnd_language_combo,
+                CB_ADDSTRING,
+                Some(WPARAM(0)),
+                Some(LPARAM(en_text.as_ptr() as isize)),
+            );
+            // 初期選択
+            let sel = if config.language.as_deref() == Some("ja") {
+                0usize
+            } else {
+                1usize
+            };
+            SendMessageW(
+                hwnd_language_combo,
+                CB_SETCURSEL,
+                Some(WPARAM(sel)),
+                Some(LPARAM(0)),
+            );
+        }
+
+        // フォント適用
+        DialogHelper::apply_font_to_controls(lang_panel, &[ID_LANG_LABEL, ID_LANG_COMBO], h_font);
+
+        // --- 表示パネル (idx=2) の子コントロール ---
+        let disp_panel = hwnd_panels[2];
+
+        let check_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX);
+
+        let dual_pane_text: Vec<u16> = crate::fl!("settings-display-dual-pane")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd_dual_pane_check = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(dual_pane_text.as_ptr()),
+                check_style,
+                s(16, dpi),
+                s(16, dpi),
+                s(220, dpi),
+                s(24, dpi),
+                Some(disp_panel),
+                Some(HMENU(ID_CHECK_DUAL_PANE as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        let tree_view_text: Vec<u16> = crate::fl!("settings-display-tree-view")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd_tree_view_check = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(tree_view_text.as_ptr()),
+                check_style,
+                s(16, dpi),
+                s(48, dpi),
+                s(220, dpi),
+                s(24, dpi),
+                Some(disp_panel),
+                Some(HMENU(ID_CHECK_TREE_VIEW as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        // チェックボックスの初期状態を設定
+        unsafe {
+            let dual_check = if config.window.is_dual_pane {
+                BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            };
+            SendMessageW(
+                hwnd_dual_pane_check,
+                BM_SETCHECK,
+                Some(WPARAM(dual_check)),
+                Some(LPARAM(0)),
+            );
+
+            let tree_check = if config.window.show_tree_view {
+                BST_CHECKED
+            } else {
+                BST_UNCHECKED
+            };
+            SendMessageW(
+                hwnd_tree_view_check,
+                BM_SETCHECK,
+                Some(WPARAM(tree_check)),
+                Some(LPARAM(0)),
+            );
+        }
+
+        // フォント適用
+        DialogHelper::apply_font_to_controls(
+            disp_panel,
+            &[ID_CHECK_DUAL_PANE, ID_CHECK_TREE_VIEW],
+            h_font,
+        );
+
         // OK / キャンセルボタン（右揃え）
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         DialogHelper::create_ok_cancel_buttons(
@@ -279,7 +497,13 @@ impl DialogState {
             dpi,
         )?;
 
-        Ok((hwnd_tree, hwnd_panels))
+        Ok((
+            hwnd_tree,
+            hwnd_panels,
+            hwnd_language_combo,
+            hwnd_dual_pane_check,
+            hwnd_tree_view_check,
+        ))
     }
 
     /// 現在のパネルを非表示にして `new_idx` のパネルを表示する
@@ -297,10 +521,19 @@ impl DialogState {
 
 impl DialogHandler for DialogState {
     fn on_create(&mut self, window: HWND) -> LRESULT {
-        match Self::create_controls(window, self.h_font, self.dpi) {
-            Ok((hwnd_tree, hwnd_panels)) => {
+        match Self::create_controls(window, self.h_font, self.dpi, &self.config_store.clone()) {
+            Ok((
+                hwnd_tree,
+                hwnd_panels,
+                hwnd_language_combo,
+                hwnd_dual_pane_check,
+                hwnd_tree_view_check,
+            )) => {
                 self.hwnd_tree = hwnd_tree;
                 self.hwnd_panels = hwnd_panels;
+                self.hwnd_language_combo = hwnd_language_combo;
+                self.hwnd_dual_pane_check = hwnd_dual_pane_check;
+                self.hwnd_tree_view_check = hwnd_tree_view_check;
             }
             Err(e) => {
                 log::error!("{}", e);
@@ -336,7 +569,56 @@ impl DialogHandler for DialogState {
     }
 
     fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
-        if id == const_id::ID_OK || id == const_id::ID_CANCEL {
+        if id == const_id::ID_OK {
+            // config を再ロードしてベースにする
+            let mut config = self.config_store.load();
+
+            // 言語コンボボックスの選択値を読み取る
+            let lang_idx = unsafe {
+                SendMessageW(
+                    self.hwnd_language_combo,
+                    CB_GETCURSEL,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0)),
+                )
+                .0
+            };
+            config.language = Some(if lang_idx == 0 {
+                "ja".to_string()
+            } else {
+                "en".to_string()
+            });
+
+            // チェックボックスの状態を読み取る
+            let dual_pane_state = unsafe {
+                SendMessageW(
+                    self.hwnd_dual_pane_check,
+                    BM_GETCHECK,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0)),
+                )
+                .0 as usize
+            };
+            config.window.is_dual_pane = dual_pane_state == BST_CHECKED;
+
+            let tree_view_state = unsafe {
+                SendMessageW(
+                    self.hwnd_tree_view_check,
+                    BM_GETCHECK,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0)),
+                )
+                .0 as usize
+            };
+            config.window.show_tree_view = tree_view_state == BST_CHECKED;
+
+            // 保存
+            if let Err(e) = self.config_store.save(&config) {
+                log::error!("Failed to save config: {}", e);
+            }
+
+            DialogHelper::restore_parent_and_close(window);
+        } else if id == const_id::ID_CANCEL {
             DialogHelper::restore_parent_and_close(window);
         }
         LRESULT(0)
@@ -355,6 +637,20 @@ impl DialogHandler for DialogState {
             DialogHelper::apply_font_to_controls(
                 window,
                 &[ID_SETTINGS_TREE, const_id::ID_OK, const_id::ID_CANCEL],
+                new_font,
+            );
+            // 言語パネルのコントロール
+            let lang_panel = self.hwnd_panels[1];
+            DialogHelper::apply_font_to_controls(
+                lang_panel,
+                &[ID_LANG_LABEL, ID_LANG_COMBO],
+                new_font,
+            );
+            // 表示パネルのコントロール
+            let disp_panel = self.hwnd_panels[2];
+            DialogHelper::apply_font_to_controls(
+                disp_panel,
+                &[ID_CHECK_DUAL_PANE, ID_CHECK_TREE_VIEW],
                 new_font,
             );
             if let Some(old) = self.owned_font.replace(new_font) {
@@ -408,6 +704,57 @@ impl DialogHandler for DialogState {
             }
         }
 
+        // 言語コンボボックスを再配置
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd_language_combo,
+                None,
+                s(16, dpi),
+                s(40, dpi),
+                s(200, dpi),
+                s(200, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        // 言語ラベルを再配置
+        let lang_panel = self.hwnd_panels[1];
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(lang_panel), ID_LANG_LABEL) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    s(16, dpi),
+                    s(16, dpi),
+                    s(80, dpi),
+                    s(20, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+
+        // チェックボックスを再配置
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd_dual_pane_check,
+                None,
+                s(16, dpi),
+                s(16, dpi),
+                s(220, dpi),
+                s(24, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.hwnd_tree_view_check,
+                None,
+                s(16, dpi),
+                s(48, dpi),
+                s(220, dpi),
+                s(24, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
         // OK / キャンセルボタンを再配置
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         unsafe {
@@ -445,11 +792,15 @@ impl DialogHandler for DialogState {
 
 pub struct SettingsDialog {
     parent: HWND,
+    config_store: Arc<dyn ConfigStore>,
 }
 
 impl SettingsDialog {
-    pub fn new(parent: HWND) -> Self {
-        Self { parent }
+    pub fn new(parent: HWND, config_store: Arc<dyn ConfigStore>) -> Self {
+        Self {
+            parent,
+            config_store,
+        }
     }
 
     pub fn show(&self, h_font: HFONT) -> anyhow::Result<()> {
@@ -460,12 +811,16 @@ impl SettingsDialog {
         let dpi = if dpi == 0 { 96 } else { dpi };
 
         let state = Rc::new(RefCell::new(DialogState {
-            hwnd_tree: HWND(std::ptr::null_mut()),
-            hwnd_panels: [HWND(std::ptr::null_mut()); PANEL_COUNT],
+            hwnd_tree: HWND(null_mut()),
+            hwnd_panels: [HWND(null_mut()); PANEL_COUNT],
             current_panel: 0,
             h_font,
             owned_font: None,
             dpi,
+            config_store: self.config_store.clone(),
+            hwnd_language_combo: HWND(null_mut()),
+            hwnd_dual_pane_check: HWND(null_mut()),
+            hwnd_tree_view_check: HWND(null_mut()),
         }));
 
         let state_ptr = Rc::into_raw(state.clone());

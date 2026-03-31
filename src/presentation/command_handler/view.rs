@@ -18,8 +18,10 @@ impl ViewHandler {
 
         if id_val == menu::IDM_SETTINGS_OPEN {
             let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-            let dialog = SettingsDialog::new(window);
-            let _ = dialog.show(h_font);
+            if let Some(repo) = &state.services.config_repository {
+                let dialog = SettingsDialog::new(window, repo.clone());
+                let _ = dialog.show(h_font);
+            }
             return Some(LRESULT(0));
         }
 
