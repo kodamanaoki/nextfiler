@@ -222,3 +222,4 @@ settings-theme-light = ライト
 settings-theme-dark = ダーク
 settings-font-family-label = フォント名
 settings-font-size-label = フォントサイズ
+settings-bookmarks-btn-add = 追加

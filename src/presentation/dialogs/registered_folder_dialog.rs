@@ -7,9 +7,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_RETURN, VK_UP,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, HMENU,
     LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SendMessageW, SetPropW,
@@ -25,10 +23,7 @@ use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
 const ID_LISTBOX: i32 = 101;
 const ID_BTN_GO: i32 = 102;
-const ID_BTN_DELETE: i32 = 103;
 const ID_BTN_CLOSE: i32 = 104;
-const ID_BTN_MOVE_UP: i32 = 105;
-const ID_BTN_MOVE_DOWN: i32 = 106;
 
 // レイアウト定数（96 DPI 基準）
 const DIALOG_CLIENT_W: i32 = 440;
@@ -37,18 +32,13 @@ const LISTBOX_X: i32 = MARGIN;
 const LISTBOX_Y: i32 = MARGIN;
 const LISTBOX_W: i32 = DIALOG_CLIENT_W - MARGIN * 2; // 416
 const LISTBOX_H: i32 = 202;
-const BTN_W: i32 = 96; // 移動・削除・閉じるボタン幅（他ダイアログと統一）
+const BTN_W: i32 = 96; // ボタン幅（他ダイアログと統一）
 const BTN_H: i32 = 30; // ボタン高さ（他ダイアログと統一）
-const ARROW_W: i32 = 40; // 上下ボタンの幅は変更しない
-const BTN_GAP: i32 = 8;
 const LISTBOX_SEPARATOR_GAP: i32 = 12; // リストボックス下端と区切り線の間のマージン
 const BUTTON_AREA_TOP: i32 = LISTBOX_Y + LISTBOX_H + LISTBOX_SEPARATOR_GAP; // 224
 const BUTTON_AREA_TOP_MARGIN: i32 = MARGIN; // 区切り線とボタンの間のマージン
 const BUTTON_Y: i32 = BUTTON_AREA_TOP + BUTTON_AREA_TOP_MARGIN; // 236
 const BTN_GO_X: i32 = LISTBOX_X; // 12
-const BTN_DELETE_X: i32 = BTN_GO_X + BTN_W + BTN_GAP; // 116
-const BTN_UP_X: i32 = BTN_DELETE_X + BTN_W + BTN_GAP; // 220
-const BTN_DOWN_X: i32 = BTN_UP_X + ARROW_W + BTN_GAP; // 268
 // 閉じるボタン右端をリストボックス右端に揃える
 const BTN_CLOSE_X: i32 = LISTBOX_X + LISTBOX_W - BTN_W; // 332
 const DIALOG_CLIENT_H: i32 = BUTTON_Y + BTN_H + MARGIN; // 278
@@ -152,30 +142,6 @@ impl DialogState {
             ID_BTN_GO
         );
         create_btn!(
-            crate::fl!("dialog-registered-folders-btn-delete"),
-            BTN_DELETE_X,
-            BUTTON_Y,
-            BTN_W,
-            BTN_H,
-            ID_BTN_DELETE
-        );
-        create_btn!(
-            crate::fl!("dialog-registered-folders-btn-up"),
-            BTN_UP_X,
-            BUTTON_Y,
-            ARROW_W,
-            BTN_H,
-            ID_BTN_MOVE_UP
-        );
-        create_btn!(
-            crate::fl!("dialog-registered-folders-btn-down"),
-            BTN_DOWN_X,
-            BUTTON_Y,
-            ARROW_W,
-            BTN_H,
-            ID_BTN_MOVE_DOWN
-        );
-        create_btn!(
             crate::fl!("dialog-registered-folders-btn-close"),
             BTN_CLOSE_X,
             BUTTON_Y,
@@ -186,14 +152,7 @@ impl DialogState {
 
         DialogHelper::apply_font_to_controls(
             window,
-            &[
-                ID_LISTBOX,
-                ID_BTN_GO,
-                ID_BTN_DELETE,
-                ID_BTN_MOVE_UP,
-                ID_BTN_MOVE_DOWN,
-                ID_BTN_CLOSE,
-            ],
+            &[ID_LISTBOX, ID_BTN_GO, ID_BTN_CLOSE],
             h_font,
         );
 
@@ -248,38 +207,6 @@ impl DialogState {
         {
             unsafe {
                 let _ = SendMessageW(parent, WM_KEYDOWN, Some(wparam), Some(lparam));
-            }
-            return LRESULT(0);
-        }
-
-        if message == WM_KEYDOWN
-            && wparam.0 == VK_UP.0 as usize
-            && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
-            && let Ok(parent) = unsafe { GetParent(window) }
-        {
-            unsafe {
-                let _ = SendMessageW(
-                    parent,
-                    WM_COMMAND,
-                    Some(WPARAM(ID_BTN_MOVE_UP as usize)),
-                    Some(LPARAM(0)),
-                );
-            }
-            return LRESULT(0);
-        }
-
-        if message == WM_KEYDOWN
-            && wparam.0 == VK_DOWN.0 as usize
-            && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0
-            && let Ok(parent) = unsafe { GetParent(window) }
-        {
-            unsafe {
-                let _ = SendMessageW(
-                    parent,
-                    WM_COMMAND,
-                    Some(WPARAM(ID_BTN_MOVE_DOWN as usize)),
-                    Some(LPARAM(0)),
-                );
             }
             return LRESULT(0);
         }
@@ -398,61 +325,6 @@ impl DialogHandler for DialogState {
                 }
                 DialogHelper::restore_parent_and_close(window);
             }
-            ID_BTN_DELETE => {
-                if let Some(idx) = Self::get_selected_index(window) {
-                    let folders = self.manager.get();
-                    if let Some(folder) = folders.get(idx) {
-                        self.manager.remove(&folder.path.clone());
-                        self.changed = true;
-
-                        if let Some(listbox) = Self::get_listbox(window) {
-                            Self::populate_listbox(listbox, &self.manager);
-                            let new_count = self.manager.get().len();
-                            if new_count > 0 {
-                                let new_sel = if idx < new_count { idx } else { new_count - 1 };
-                                unsafe {
-                                    let _ = SendMessageW(
-                                        listbox,
-                                        LB_SETCURSEL,
-                                        Some(WPARAM(new_sel)),
-                                        None,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            ID_BTN_MOVE_UP => {
-                if let Some(idx) = Self::get_selected_index(window)
-                    && idx > 0
-                {
-                    self.manager.move_up(idx);
-                    self.changed = true;
-                    if let Some(listbox) = Self::get_listbox(window) {
-                        Self::populate_listbox(listbox, &self.manager);
-                        unsafe {
-                            let _ =
-                                SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(idx - 1)), None);
-                        }
-                    }
-                }
-            }
-            ID_BTN_MOVE_DOWN => {
-                if let Some(idx) = Self::get_selected_index(window)
-                    && idx + 1 < self.manager.get().len()
-                {
-                    self.manager.move_down(idx);
-                    self.changed = true;
-                    if let Some(listbox) = Self::get_listbox(window) {
-                        Self::populate_listbox(listbox, &self.manager);
-                        unsafe {
-                            let _ =
-                                SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(idx + 1)), None);
-                        }
-                    }
-                }
-            }
             ID_BTN_CLOSE => {
                 DialogHelper::restore_parent_and_close(window);
             }
@@ -472,14 +344,7 @@ impl DialogHandler for DialogState {
         if let Some(new_font) = DialogHelper::create_dialog_font(new_dpi) {
             DialogHelper::apply_font_to_controls(
                 window,
-                &[
-                    ID_LISTBOX,
-                    ID_BTN_GO,
-                    ID_BTN_DELETE,
-                    ID_BTN_MOVE_UP,
-                    ID_BTN_MOVE_DOWN,
-                    ID_BTN_CLOSE,
-                ],
+                &[ID_LISTBOX, ID_BTN_GO, ID_BTN_CLOSE],
                 new_font,
             );
             if let Some(old) = self.owned_font.replace(new_font) {
@@ -516,27 +381,6 @@ impl DialogHandler for DialogState {
                 s(BTN_GO_X, dpi),
                 s(BUTTON_Y, dpi),
                 s(BTN_W, dpi),
-                s(BTN_H, dpi),
-            ),
-            (
-                ID_BTN_DELETE,
-                s(BTN_DELETE_X, dpi),
-                s(BUTTON_Y, dpi),
-                s(BTN_W, dpi),
-                s(BTN_H, dpi),
-            ),
-            (
-                ID_BTN_MOVE_UP,
-                s(BTN_UP_X, dpi),
-                s(BUTTON_Y, dpi),
-                s(ARROW_W, dpi),
-                s(BTN_H, dpi),
-            ),
-            (
-                ID_BTN_MOVE_DOWN,
-                s(BTN_DOWN_X, dpi),
-                s(BUTTON_Y, dpi),
-                s(ARROW_W, dpi),
                 s(BTN_H, dpi),
             ),
             (

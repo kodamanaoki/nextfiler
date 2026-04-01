@@ -222,3 +222,4 @@ settings-theme-light = Light
 settings-theme-dark = Dark
 settings-font-family-label = Font Family
 settings-font-size-label = Font Size
+settings-bookmarks-btn-add = Add
