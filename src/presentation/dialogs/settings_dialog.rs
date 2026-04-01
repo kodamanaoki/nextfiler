@@ -6,16 +6,18 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    HTREEITEM, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR,
-    NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVI_LAST, TVI_ROOT, TVIF_PARAM, TVIF_TEXT,
+    HTREEITEM, ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    NMHDR, NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVI_LAST, TVI_ROOT, TVIF_PARAM, TVIF_TEXT,
     TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVITEMW, TVM_EXPAND, TVM_INSERTITEMW, TVM_SELECTITEM,
-    TVN_SELCHANGEDW, TVS_HASBUTTONS, TVS_LINESATROOT, TVS_SHOWSELALWAYS, WC_TREEVIEWW,
+    TVN_SELCHANGEDW, TVS_HASBUTTONS, TVS_LINESATROOT, TVS_SHOWSELALWAYS, UPDOWN_CLASS,
+    WC_TREEVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetDlgItem, HMENU, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SendMessageW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    CreateWindowExW, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, HMENU, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_GROUP, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -50,10 +52,28 @@ const CB_ADDSTRING: u32 = 0x0143;
 const CB_SETCURSEL: u32 = 0x014E;
 const CB_GETCURSEL: u32 = 0x0147;
 const BS_AUTOCHECKBOX: u32 = 0x0003;
+const BS_AUTORADIOBUTTON: u32 = 0x0009;
 const BM_SETCHECK: u32 = 0x00F1;
 const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
+// スピンボックス用 Win32 定数
+const UDS_SETBUDDYINT: u32 = 0x0002;
+const UDS_AUTOBUDDY: u32 = 0x0010;
+const UDS_ARROWKEYS: u32 = 0x0020;
+const UDM_SETRANGE32: u32 = 0x046F; // WM_USER + 111
+const UDM_SETPOS32: u32 = 0x0471; // WM_USER + 113
+const UDM_GETPOS32: u32 = 0x0472; // WM_USER + 114
+// テーマパネルのコントロールID
+const ID_RADIO_THEME_SYSTEM: i32 = 500;
+const ID_RADIO_THEME_LIGHT: i32 = 501;
+const ID_RADIO_THEME_DARK: i32 = 502;
+// フォントパネルのコントロールID
+const ID_FONT_FAMILY_LABEL: i32 = 600;
+const ID_FONT_FAMILY_EDIT: i32 = 601;
+const ID_FONT_SIZE_LABEL: i32 = 602;
+const ID_FONT_SIZE_EDIT: i32 = 603;
+const ID_FONT_SIZE_SPIN: i32 = 604;
 
 /// カテゴリパネルの総数（カテゴリ一覧のエントリ数と一致）
 const PANEL_COUNT: usize = 7;
@@ -84,6 +104,12 @@ struct DialogState {
     hwnd_language_combo: HWND,
     hwnd_dual_pane_check: HWND,
     hwnd_tree_view_check: HWND,
+    hwnd_theme_radio_system: HWND,
+    hwnd_theme_radio_light: HWND,
+    hwnd_theme_radio_dark: HWND,
+    hwnd_font_family_edit: HWND,
+    hwnd_font_size_edit: HWND,
+    hwnd_font_size_spin: HWND,
 }
 
 impl DialogState {
@@ -118,17 +144,30 @@ impl DialogState {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn create_controls(
         window: HWND,
         h_font: HFONT,
         dpi: u32,
         config_store: &Arc<dyn ConfigStore>,
-    ) -> anyhow::Result<(HWND, [HWND; PANEL_COUNT], HWND, HWND, HWND)> {
+    ) -> anyhow::Result<(
+        HWND,
+        [HWND; PANEL_COUNT],
+        HWND,
+        HWND,
+        HWND,
+        HWND,
+        HWND,
+        HWND,
+        HWND,
+        HWND,
+        HWND,
+    )> {
         // TreeView クラスを初期化
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-                dwICC: ICC_TREEVIEW_CLASSES,
+                dwICC: ICC_TREEVIEW_CLASSES | ICC_UPDOWN_CLASS,
             };
             let _ = InitCommonControlsEx(&icce);
         }
@@ -485,6 +524,322 @@ impl DialogState {
             h_font,
         );
 
+        // --- テーマパネル (idx=4) の子コントロール ---
+        let theme_panel = hwnd_panels[4];
+        let theme_config = config.theme.clone().unwrap_or_default();
+
+        let theme_label_text: Vec<u16> = crate::fl!("settings-theme-label")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR(theme_label_text.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                s(16, dpi),
+                s(16, dpi),
+                s(120, dpi),
+                s(20, dpi),
+                Some(theme_panel),
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?;
+        }
+
+        // ラジオボタン「システム」（グループ先頭: WS_GROUP | WS_TABSTOP）
+        let radio_system_text: Vec<u16> = crate::fl!("settings-theme-system")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd_theme_radio_system = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(radio_system_text.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON),
+                s(16, dpi),
+                s(44, dpi),
+                s(160, dpi),
+                s(24, dpi),
+                Some(theme_panel),
+                Some(HMENU(ID_RADIO_THEME_SYSTEM as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        let radio_light_text: Vec<u16> = crate::fl!("settings-theme-light")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd_theme_radio_light = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(radio_light_text.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON),
+                s(16, dpi),
+                s(72, dpi),
+                s(160, dpi),
+                s(24, dpi),
+                Some(theme_panel),
+                Some(HMENU(ID_RADIO_THEME_LIGHT as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        let radio_dark_text: Vec<u16> = crate::fl!("settings-theme-dark")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd_theme_radio_dark = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("BUTTON"),
+                PCWSTR(radio_dark_text.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON),
+                s(16, dpi),
+                s(100, dpi),
+                s(160, dpi),
+                s(24, dpi),
+                Some(theme_panel),
+                Some(HMENU(ID_RADIO_THEME_DARK as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        // ラジオボタンの初期選択
+        unsafe {
+            let (sys_chk, light_chk, dark_chk) = match theme_config.mode.as_str() {
+                "light" => (BST_UNCHECKED, BST_CHECKED, BST_UNCHECKED),
+                "dark" => (BST_UNCHECKED, BST_UNCHECKED, BST_CHECKED),
+                _ => (BST_CHECKED, BST_UNCHECKED, BST_UNCHECKED), // "system" またはデフォルト
+            };
+            SendMessageW(
+                hwnd_theme_radio_system,
+                BM_SETCHECK,
+                Some(WPARAM(sys_chk)),
+                Some(LPARAM(0)),
+            );
+            SendMessageW(
+                hwnd_theme_radio_light,
+                BM_SETCHECK,
+                Some(WPARAM(light_chk)),
+                Some(LPARAM(0)),
+            );
+            SendMessageW(
+                hwnd_theme_radio_dark,
+                BM_SETCHECK,
+                Some(WPARAM(dark_chk)),
+                Some(LPARAM(0)),
+            );
+        }
+
+        DialogHelper::apply_font_to_controls(
+            theme_panel,
+            &[
+                ID_RADIO_THEME_SYSTEM,
+                ID_RADIO_THEME_LIGHT,
+                ID_RADIO_THEME_DARK,
+            ],
+            h_font,
+        );
+
+        // --- フォントパネル (idx=5) の子コントロール ---
+        let font_panel = hwnd_panels[5];
+
+        let font_family_label_text: Vec<u16> = crate::fl!("settings-font-family-label")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR(font_family_label_text.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                s(16, dpi),
+                s(16, dpi),
+                s(100, dpi),
+                s(20, dpi),
+                Some(font_panel),
+                Some(HMENU(ID_FONT_FAMILY_LABEL as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?;
+        }
+
+        // フォント名テキスト入力
+        let font_family_init: Vec<u16> = theme_config
+            .font_family
+            .clone()
+            .unwrap_or_default()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let hwnd_font_family_edit = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("EDIT"),
+                PCWSTR(font_family_init.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP,
+                s(16, dpi),
+                s(40, dpi),
+                s(240, dpi),
+                s(24, dpi),
+                Some(font_panel),
+                Some(HMENU(ID_FONT_FAMILY_EDIT as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        let font_size_label_text: Vec<u16> = crate::fl!("settings-font-size-label")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR(font_size_label_text.as_ptr()),
+                WS_CHILD | WS_VISIBLE,
+                s(16, dpi),
+                s(76, dpi),
+                s(100, dpi),
+                s(20, dpi),
+                Some(font_panel),
+                Some(HMENU(ID_FONT_SIZE_LABEL as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?;
+        }
+
+        // フォントサイズ エディット（スピンボックスのバディ）
+        let hwnd_font_size_edit = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP,
+                s(16, dpi),
+                s(100, dpi),
+                s(60, dpi),
+                s(24, dpi),
+                Some(font_panel),
+                Some(HMENU(ID_FONT_SIZE_EDIT as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        // スピンボックス（UDS_AUTOBUDDY で直前のエディットにバインド）
+        let hwnd_font_size_spin = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                UPDOWN_CLASS,
+                w!(""),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WINDOW_STYLE(UDS_AUTOBUDDY | UDS_SETBUDDYINT | UDS_ARROWKEYS),
+                0,
+                0,
+                0,
+                0,
+                Some(font_panel),
+                Some(HMENU(ID_FONT_SIZE_SPIN as isize as *mut _)),
+                Some(instance.into()),
+                None,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(crate::fl!(
+                    "error-create-window-failed",
+                    message = e.to_string()
+                ))
+            })?
+        };
+
+        // スピンの範囲 (6〜72) と初期値を設定
+        let font_size_init = theme_config.font_size.unwrap_or(12);
+        unsafe {
+            SendMessageW(
+                hwnd_font_size_spin,
+                UDM_SETRANGE32,
+                Some(WPARAM(6)),
+                Some(LPARAM(72)),
+            );
+            SendMessageW(
+                hwnd_font_size_spin,
+                UDM_SETPOS32,
+                Some(WPARAM(0)),
+                Some(LPARAM(font_size_init as isize)),
+            );
+        }
+
+        DialogHelper::apply_font_to_controls(
+            font_panel,
+            &[
+                ID_FONT_FAMILY_LABEL,
+                ID_FONT_FAMILY_EDIT,
+                ID_FONT_SIZE_LABEL,
+                ID_FONT_SIZE_EDIT,
+            ],
+            h_font,
+        );
+
         // OK / キャンセルボタン（右揃え）
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         DialogHelper::create_ok_cancel_buttons(
@@ -503,6 +858,12 @@ impl DialogState {
             hwnd_language_combo,
             hwnd_dual_pane_check,
             hwnd_tree_view_check,
+            hwnd_theme_radio_system,
+            hwnd_theme_radio_light,
+            hwnd_theme_radio_dark,
+            hwnd_font_family_edit,
+            hwnd_font_size_edit,
+            hwnd_font_size_spin,
         ))
     }
 
@@ -528,12 +889,24 @@ impl DialogHandler for DialogState {
                 hwnd_language_combo,
                 hwnd_dual_pane_check,
                 hwnd_tree_view_check,
+                hwnd_theme_radio_system,
+                hwnd_theme_radio_light,
+                hwnd_theme_radio_dark,
+                hwnd_font_family_edit,
+                hwnd_font_size_edit,
+                hwnd_font_size_spin,
             )) => {
                 self.hwnd_tree = hwnd_tree;
                 self.hwnd_panels = hwnd_panels;
                 self.hwnd_language_combo = hwnd_language_combo;
                 self.hwnd_dual_pane_check = hwnd_dual_pane_check;
                 self.hwnd_tree_view_check = hwnd_tree_view_check;
+                self.hwnd_theme_radio_system = hwnd_theme_radio_system;
+                self.hwnd_theme_radio_light = hwnd_theme_radio_light;
+                self.hwnd_theme_radio_dark = hwnd_theme_radio_dark;
+                self.hwnd_font_family_edit = hwnd_font_family_edit;
+                self.hwnd_font_size_edit = hwnd_font_size_edit;
+                self.hwnd_font_size_spin = hwnd_font_size_spin;
             }
             Err(e) => {
                 log::error!("{}", e);
@@ -612,6 +985,64 @@ impl DialogHandler for DialogState {
             };
             config.window.show_tree_view = tree_view_state == BST_CHECKED;
 
+            // テーマモードを読み取る
+            let light_state = unsafe {
+                SendMessageW(
+                    self.hwnd_theme_radio_light,
+                    BM_GETCHECK,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0)),
+                )
+                .0 as usize
+            };
+            let dark_state = unsafe {
+                SendMessageW(
+                    self.hwnd_theme_radio_dark,
+                    BM_GETCHECK,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0)),
+                )
+                .0 as usize
+            };
+            let theme_mode = if dark_state == BST_CHECKED {
+                "dark".to_string()
+            } else if light_state == BST_CHECKED {
+                "light".to_string()
+            } else {
+                "system".to_string()
+            };
+
+            // フォント名を読み取る
+            let font_family = unsafe {
+                let len = GetWindowTextLengthW(self.hwnd_font_family_edit);
+                if len > 0 {
+                    let mut buf: Vec<u16> = vec![0u16; (len + 1) as usize];
+                    GetWindowTextW(self.hwnd_font_family_edit, &mut buf);
+                    let s = String::from_utf16_lossy(&buf[..len as usize]);
+                    if s.is_empty() { None } else { Some(s) }
+                } else {
+                    None
+                }
+            };
+
+            // フォントサイズを読み取る
+            let font_size = unsafe {
+                let pos = SendMessageW(
+                    self.hwnd_font_size_spin,
+                    UDM_GETPOS32,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0)),
+                )
+                .0 as i32;
+                if pos > 0 { Some(pos) } else { None }
+            };
+
+            let mut theme = config.theme.clone().unwrap_or_default();
+            theme.mode = theme_mode;
+            theme.font_family = font_family;
+            theme.font_size = font_size;
+            config.theme = Some(theme);
+
             // 保存
             if let Err(e) = self.config_store.save(&config) {
                 log::error!("Failed to save config: {}", e);
@@ -651,6 +1082,29 @@ impl DialogHandler for DialogState {
             DialogHelper::apply_font_to_controls(
                 disp_panel,
                 &[ID_CHECK_DUAL_PANE, ID_CHECK_TREE_VIEW],
+                new_font,
+            );
+            // テーマパネルのコントロール
+            let theme_panel = self.hwnd_panels[4];
+            DialogHelper::apply_font_to_controls(
+                theme_panel,
+                &[
+                    ID_RADIO_THEME_SYSTEM,
+                    ID_RADIO_THEME_LIGHT,
+                    ID_RADIO_THEME_DARK,
+                ],
+                new_font,
+            );
+            // フォントパネルのコントロール
+            let font_panel = self.hwnd_panels[5];
+            DialogHelper::apply_font_to_controls(
+                font_panel,
+                &[
+                    ID_FONT_FAMILY_LABEL,
+                    ID_FONT_FAMILY_EDIT,
+                    ID_FONT_SIZE_LABEL,
+                    ID_FONT_SIZE_EDIT,
+                ],
                 new_font,
             );
             if let Some(old) = self.owned_font.replace(new_font) {
@@ -755,6 +1209,82 @@ impl DialogHandler for DialogState {
             );
         }
 
+        // ラジオボタンを再配置
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd_theme_radio_system,
+                None,
+                s(16, dpi),
+                s(44, dpi),
+                s(160, dpi),
+                s(24, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.hwnd_theme_radio_light,
+                None,
+                s(16, dpi),
+                s(72, dpi),
+                s(160, dpi),
+                s(24, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.hwnd_theme_radio_dark,
+                None,
+                s(16, dpi),
+                s(100, dpi),
+                s(160, dpi),
+                s(24, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        // フォントパネルのコントロールを再配置
+        let font_panel = self.hwnd_panels[5];
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(font_panel), ID_FONT_FAMILY_LABEL) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    s(16, dpi),
+                    s(16, dpi),
+                    s(100, dpi),
+                    s(20, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = SetWindowPos(
+                self.hwnd_font_family_edit,
+                None,
+                s(16, dpi),
+                s(40, dpi),
+                s(240, dpi),
+                s(24, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if let Ok(ctrl) = GetDlgItem(Some(font_panel), ID_FONT_SIZE_LABEL) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    s(16, dpi),
+                    s(76, dpi),
+                    s(100, dpi),
+                    s(20, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = SetWindowPos(
+                self.hwnd_font_size_edit,
+                None,
+                s(16, dpi),
+                s(100, dpi),
+                s(60, dpi),
+                s(24, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
         // OK / キャンセルボタンを再配置
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         unsafe {
@@ -821,6 +1351,12 @@ impl SettingsDialog {
             hwnd_language_combo: HWND(null_mut()),
             hwnd_dual_pane_check: HWND(null_mut()),
             hwnd_tree_view_check: HWND(null_mut()),
+            hwnd_theme_radio_system: HWND(null_mut()),
+            hwnd_theme_radio_light: HWND(null_mut()),
+            hwnd_theme_radio_dark: HWND(null_mut()),
+            hwnd_font_family_edit: HWND(null_mut()),
+            hwnd_font_size_edit: HWND(null_mut()),
+            hwnd_font_size_spin: HWND(null_mut()),
         }));
 
         let state_ptr = Rc::into_raw(state.clone());
