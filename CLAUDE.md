@@ -14,14 +14,17 @@ cargo test --verbose       # Run all tests
 cargo test <test_name>     # Run a specific test
 ```
 
-After making changes, run the following in CI order before committing:
+## Development Workflow
 
-```bash
-cargo fmt
-cargo check
-cargo clippy -- -D warnings
-cargo test
-```
+All work must be Issue-based. **Direct commits or pushes to `main` are prohibited.**
+
+| Skill | When | What it does |
+| --- | --- | --- |
+| `/start-issue <number>` | Start of task | Fetch Issue and create a work branch |
+| `/checkpoint` | At each code milestone | `cargo check` → local commit (no push) |
+| `/send-pr` | Task complete | Full CI (fmt/check/clippy/test) → push → open PR |
+
+Branch naming: `claude/<issue-number>-<short-description>` (e.g. `claude/163-progress-fix`)
 
 ## Architecture
 
