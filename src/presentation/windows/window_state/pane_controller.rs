@@ -196,7 +196,14 @@ impl PaneController {
                         crate::fl!("file-date-unknown")
                     };
 
-                    let icon_index = icon_helper::get_file_icon_index(&item.path);
+                    let icon_index = {
+                        let path_str = item.path.to_string_lossy();
+                        if path_str.starts_with("https://") {
+                            icon_helper::get_file_icon_index_virtual(&item.file_type, &item.name)
+                        } else {
+                            icon_helper::get_file_icon_index(&item.path)
+                        }
+                    };
                     lv.add_item(
                         i as i32, &item.name, &size_str, &type_str, &date_str, icon_index,
                     );
