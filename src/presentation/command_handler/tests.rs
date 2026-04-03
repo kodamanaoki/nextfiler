@@ -61,35 +61,6 @@ impl TestSetup {
 }
 
 #[test]
-fn test_handle_view_settings_theme() {
-    let mut setup = TestSetup::new();
-    let window = HWND(std::ptr::null_mut());
-
-    // Test Theme Switch to Light
-    let res = ViewHandler::handle(
-        window,
-        &mut setup.state,
-        menu::IDM_SETTINGS_THEME_LIGHT as u32,
-    );
-    assert!(res.is_some());
-    assert_eq!(
-        setup.state.ui.theme_state.theme.mode,
-        crate::presentation::theme::ThemeMode::Light
-    );
-
-    // Test Theme Switch to Dark
-    let res = ViewHandler::handle(
-        window,
-        &mut setup.state,
-        menu::IDM_SETTINGS_THEME_DARK as u32,
-    );
-    assert!(res.is_some());
-    assert_eq!(
-        setup.state.ui.theme_state.theme.mode,
-        crate::presentation::theme::ThemeMode::Dark
-    );
-}
-#[test]
 fn test_handle_view_settings_tree_toggle() {
     let mut setup = TestSetup::new();
     let window = HWND(std::ptr::null_mut());

@@ -56,39 +56,6 @@ impl ViewHandler {
             }
             return Some(LRESULT(0));
         }
-        if id_val == menu::IDM_SETTINGS_THEME_SYSTEM
-            || id_val == menu::IDM_SETTINGS_THEME_LIGHT
-            || id_val == menu::IDM_SETTINGS_THEME_DARK
-        {
-            let mode = if id_val == menu::IDM_SETTINGS_THEME_SYSTEM {
-                "system"
-            } else if id_val == menu::IDM_SETTINGS_THEME_LIGHT {
-                "light"
-            } else {
-                "dark"
-            };
-
-            state.ui.theme_state.theme =
-                crate::presentation::theme::Theme::new(&Some(crate::domain::config::ThemeConfig {
-                    mode: mode.to_string(),
-                    font_family: state.ui.theme_state.theme.font_family.clone(),
-                    font_size: state.ui.theme_state.theme.font_size,
-                }));
-
-            LayoutController::apply_theme_all(state, window);
-
-            if let Some(repo) = &state.services.config_repository {
-                let mut config = repo.load();
-                config.theme = Some(crate::domain::config::ThemeConfig {
-                    mode: mode.to_string(),
-                    font_family: state.ui.theme_state.theme.font_family.clone(),
-                    font_size: state.ui.theme_state.theme.font_size,
-                });
-                let _ = repo.save(&config);
-            }
-            return Some(LRESULT(0));
-        }
-
         if id_val == toolbar::ID_BTN_UP as usize {
             unsafe {
                 SendMessageW(

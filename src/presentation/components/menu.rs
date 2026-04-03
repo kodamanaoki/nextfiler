@@ -16,9 +16,6 @@ pub const IDM_EDIT_SELECT_ALL: usize = 125;
 pub const IDM_VIEW_REFRESH: usize = 131;
 pub const IDM_VIEW_TREE: usize = 132;
 pub const IDM_SETTINGS_OPEN: usize = 161;
-pub const IDM_SETTINGS_THEME_SYSTEM: usize = 141;
-pub const IDM_SETTINGS_THEME_LIGHT: usize = 142;
-pub const IDM_SETTINGS_THEME_DARK: usize = 143;
 pub const IDM_NET_M365_LOGIN: usize = 151;
 pub const IDM_NET_M365_LOGOUT: usize = 152;
 pub const IDM_NET_ODP_LOGIN: usize = 155;
@@ -94,25 +91,8 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
 
         // 6. Settings (設定)
         let mut settings_menu = MenuBuilder::new_popup()?;
-        let mut theme_menu = MenuBuilder::new_popup()?;
-        theme_menu = theme_menu
-            .add_item(
-                IDM_SETTINGS_THEME_SYSTEM,
-                &crate::fl!("menu-settings-theme-system"),
-            )
-            .add_item(
-                IDM_SETTINGS_THEME_LIGHT,
-                &crate::fl!("menu-settings-theme-light"),
-            )
-            .add_item(
-                IDM_SETTINGS_THEME_DARK,
-                &crate::fl!("menu-settings-theme-dark"),
-            );
-
-        settings_menu = settings_menu
-            .add_item(IDM_SETTINGS_OPEN, &crate::fl!("menu-settings-open"))
-            .add_separator()
-            .add_submenu(theme_menu, &crate::fl!("menu-settings-theme"));
+        settings_menu =
+            settings_menu.add_item(IDM_SETTINGS_OPEN, &crate::fl!("menu-settings-open"));
         builder = builder.add_submenu(settings_menu, &crate::fl!("menu-settings"));
 
         // 7. Help (ヘルプ)

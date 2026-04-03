@@ -22,10 +22,6 @@ menu-view-refresh-context = Refresh(&E)
 menu-tools = Tools(&T)
 menu-settings = Settings(&S)
 menu-settings-open = Open Settings(&O)...
-menu-settings-theme = Theme(&T)
-menu-settings-theme-system = System(&S)
-menu-settings-theme-light = Light(&L)
-menu-settings-theme-dark = Dark(&D)
 menu-help = Help(&H)
 menu-help-about = About(&A)
 

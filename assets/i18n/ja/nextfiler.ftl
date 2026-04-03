@@ -22,10 +22,6 @@ menu-view-refresh-context = 最新の情報に更新(&E)
 menu-tools = ツール(&T)
 menu-settings = 設定(&S)
 menu-settings-open = 設定を開く(&O)...
-menu-settings-theme = テーマ(&T)
-menu-settings-theme-system = システム設定に従う(&S)
-menu-settings-theme-light = ライト(&L)
-menu-settings-theme-dark = ダーク(&D)
 menu-help = ヘルプ(&H)
 menu-help-about = バージョン情報(&A)
 
