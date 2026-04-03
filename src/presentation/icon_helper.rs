@@ -1,6 +1,9 @@
+use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use std::path::Path;
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+};
 use windows::Win32::UI::Controls::HIMAGELIST;
 use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
@@ -112,6 +115,39 @@ unsafe fn load_icon_copy(icon_name: PCWSTR) -> HICON {
             .ok()
             .and_then(|shared| CopyIcon(shared).ok())
             .unwrap_or(HICON(std::ptr::null_mut()))
+    }
+}
+
+/// クラウド FS (SharePoint/OneDrive) など実ファイルが存在しない場合のアイコン取得。
+///
+/// `SHGFI_USEFILEATTRIBUTES` フラグにより、ファイルシステムへのアクセスなしに
+/// ファイル名の拡張子とファイル属性だけからシステムイメージリストのインデックスを返す。
+pub fn get_file_icon_index_virtual(file_type: &FileType, name: &str) -> i32 {
+    unsafe {
+        let mut shfi: SHFILEINFOW = std::mem::zeroed();
+        let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES;
+
+        let (path_hstring, attr) = if file_type.is_dir() {
+            (
+                windows::core::HSTRING::from("folder"),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_DIRECTORY.0),
+            )
+        } else {
+            (
+                windows::core::HSTRING::from(name),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_NORMAL.0),
+            )
+        };
+
+        SHGetFileInfoW(
+            PCWSTR(path_hstring.as_ptr()),
+            attr,
+            Some(&mut shfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            flags,
+        );
+
+        shfi.iIcon
     }
 }
 
