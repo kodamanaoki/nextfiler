@@ -51,12 +51,12 @@ pub unsafe fn handle(
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
     use crate::presentation::constants::msg::{
-        WM_APP_OFFSET_APPLY_THEME, WM_APP_OFFSET_KEY_EVENT, WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED,
-        WM_APP_OFFSET_ODB_TOKEN_REFRESHED, WM_APP_OFFSET_ODP_LOGIN_ERROR,
-        WM_APP_OFFSET_ODP_LOGIN_SUCCESS, WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED,
-        WM_APP_OFFSET_ODP_TOKEN_REFRESHED, WM_APP_OFFSET_SP_LOGIN_ERROR,
-        WM_APP_OFFSET_SP_LOGIN_SUCCESS, WM_APP_OFFSET_TOKEN_REFRESH_FAILED,
-        WM_APP_OFFSET_TOKEN_REFRESHED,
+        WM_APP_OFFSET_APPLY_THEME, WM_APP_OFFSET_AUTH_DIALOG_CLOSED, WM_APP_OFFSET_KEY_EVENT,
+        WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODB_TOKEN_REFRESHED,
+        WM_APP_OFFSET_ODP_LOGIN_ERROR, WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
+        WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODP_TOKEN_REFRESHED,
+        WM_APP_OFFSET_SP_LOGIN_ERROR, WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+        WM_APP_OFFSET_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_TOKEN_REFRESHED,
     };
     use crate::presentation::windows::main_window::{
         WM_APP_CLOSE_TAB, WM_APP_SYNC_TREE, WM_APP_TAB_SELECTED,
@@ -75,6 +75,7 @@ pub unsafe fn handle(
     let wm_app_odp_token_refreshed = wm_app_base + WM_APP_OFFSET_ODP_TOKEN_REFRESHED;
     let wm_app_odp_token_refresh_failed = wm_app_base + WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED;
     let wm_app_apply_theme = wm_app_base + WM_APP_OFFSET_APPLY_THEME;
+    let wm_app_auth_dialog_closed = wm_app_base + WM_APP_OFFSET_AUTH_DIALOG_CLOSED;
 
     if msg == wm_app_token_refreshed {
         log::info!("Token refreshed successfully in background");
@@ -121,6 +122,8 @@ pub unsafe fn handle(
                     OneDriveType::Business,
                 )));
                 PaneController::update_ui_state(state);
+                use crate::presentation::windows::window_state::LayoutController;
+                LayoutController::restore_active_pane_focus(state);
 
                 // Start background token refresh timer (共有認証のため SP タイマー1本のみ)
                 let interval =
@@ -148,6 +151,11 @@ pub unsafe fn handle(
             "SharePoint Login Error",
             "Failed to login to SharePoint. Please try again.",
         );
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            use crate::presentation::windows::window_state::LayoutController;
+            LayoutController::restore_active_pane_focus(state);
+        }
         return Some(LRESULT(0));
     }
 
@@ -165,6 +173,8 @@ pub unsafe fn handle(
                     OneDriveType::Personal,
                 )));
                 PaneController::update_ui_state(state);
+                use crate::presentation::windows::window_state::LayoutController;
+                LayoutController::restore_active_pane_focus(state);
 
                 let interval =
                     crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
@@ -189,6 +199,11 @@ pub unsafe fn handle(
             &crate::fl!("error-odp-login-title"),
             &crate::fl!("error-odp-login-message"),
         );
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            use crate::presentation::windows::window_state::LayoutController;
+            LayoutController::restore_active_pane_focus(state);
+        }
         return Some(LRESULT(0));
     }
 
@@ -365,6 +380,15 @@ pub unsafe fn handle(
             let state = unsafe { &mut *state_ptr };
             use crate::presentation::windows::window_state::LayoutController;
             LayoutController::apply_theme_all(state, hwnd);
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_auth_dialog_closed {
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            use crate::presentation::windows::window_state::LayoutController;
+            LayoutController::restore_active_pane_focus(state);
         }
         return Some(LRESULT(0));
     }
