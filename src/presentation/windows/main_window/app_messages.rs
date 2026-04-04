@@ -151,6 +151,11 @@ pub unsafe fn handle(
             "SharePoint Login Error",
             "Failed to login to SharePoint. Please try again.",
         );
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            use crate::presentation::windows::window_state::LayoutController;
+            LayoutController::restore_active_pane_focus(state);
+        }
         return Some(LRESULT(0));
     }
 
@@ -194,6 +199,11 @@ pub unsafe fn handle(
             &crate::fl!("error-odp-login-title"),
             &crate::fl!("error-odp-login-message"),
         );
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            use crate::presentation::windows::window_state::LayoutController;
+            LayoutController::restore_active_pane_focus(state);
+        }
         return Some(LRESULT(0));
     }
 
