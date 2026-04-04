@@ -163,6 +163,17 @@ impl NetworkHandler {
                     }
                 } else {
                     log::info!("Microsoft 365 login cancelled or timed out");
+                    use crate::presentation::constants::msg::WM_APP_OFFSET_AUTH_DIALOG_CLOSED;
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as _)),
+                            WM_APP + WM_APP_OFFSET_AUTH_DIALOG_CLOSED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
             });
         }
@@ -283,6 +294,17 @@ impl NetworkHandler {
                     }
                 } else {
                     log::info!("OneDrive Personal login cancelled or timed out");
+                    use crate::presentation::constants::msg::WM_APP_OFFSET_AUTH_DIALOG_CLOSED;
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as _)),
+                            WM_APP + WM_APP_OFFSET_AUTH_DIALOG_CLOSED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
             });
         }
@@ -291,6 +313,8 @@ impl NetworkHandler {
     fn handle_smb_connect(window: HWND, state: &mut WindowState) {
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
         let Some(result) = SmbConnectDialog::show(window, h_font, None, None) else {
+            use crate::presentation::windows::window_state::LayoutController;
+            LayoutController::restore_active_pane_focus(state);
             return;
         };
 
@@ -358,6 +382,8 @@ impl NetworkHandler {
     fn handle_smb_connections(window: HWND, state: &mut WindowState) {
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
         SmbConnectionsDialog::show(window, h_font);
+        use crate::presentation::windows::window_state::LayoutController;
+        LayoutController::restore_active_pane_focus(state);
     }
 
     fn handle_odp_logout(window: HWND, state: &mut WindowState) {
