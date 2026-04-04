@@ -29,11 +29,11 @@ pub unsafe fn handle(
             let path_opt = state.ui.tree_view_state.item_map.get(&h_item.0).cloned();
             if let Some(path) = path_opt {
                 let active_idx = state.ui.pane_manager.active_pane_index;
-                // TreeViewからの選択は物理パスとみなして遷移
+                // パス文字列から種別を自動判定して遷移（::{GUID}はShell、それ以外はPhysical等）
                 if state.ui.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
-                    .set_path(VirtualPath::from_physical(path))
+                    .set_path(VirtualPath::from_string(&path.to_string_lossy()))
                     .is_ok()
                 {
                     if state.ui.search_state.is_searching {

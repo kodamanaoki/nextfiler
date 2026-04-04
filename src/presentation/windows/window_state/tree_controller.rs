@@ -107,7 +107,12 @@ impl TreeController {
                     // ダミーなので削除して中身を埋める
                     tv.delete_item(h_child);
 
-                    if let Ok(items) = state.services.file_system.list_directory(path) {
+                    let fs = if path.to_string_lossy().starts_with("::{") {
+                        state.services.shell_fs.clone()
+                    } else {
+                        state.services.file_system.clone()
+                    };
+                    if let Ok(items) = fs.list_directory(path) {
                         let mut dirs: Vec<_> =
                             items.into_iter().filter(|i| i.file_type.is_dir()).collect();
                         dirs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -146,7 +151,12 @@ impl TreeController {
                 .retain(|_, p| !p.starts_with(path) || p == path);
 
             // Repopulate
-            if let Ok(items) = state.services.file_system.list_directory(path) {
+            let fs = if path.to_string_lossy().starts_with("::{") {
+                state.services.shell_fs.clone()
+            } else {
+                state.services.file_system.clone()
+            };
+            if let Ok(items) = fs.list_directory(path) {
                 let mut dirs: Vec<_> = items.into_iter().filter(|i| i.file_type.is_dir()).collect();
                 dirs.sort_by(|a, b| a.name.cmp(&b.name));
 
