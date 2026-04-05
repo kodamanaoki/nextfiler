@@ -1,3 +1,4 @@
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::TreeViewOperation;
 use crate::presentation::windows::window_state::{PaneController, WindowState};
@@ -76,6 +77,13 @@ impl MainWindowActions {
                     }
                 }
 
+                // ごみ箱内かどうかを確認
+                let is_in_recycle_bin = matches!(
+                    state.ui.pane_manager.panes[idx].get_current_path(),
+                    VirtualPath::Shell(s) if s.to_ascii_uppercase()
+                        .contains("645FF040-5081-101B-9F08-00AA002F954E")
+                );
+
                 // ポップアップメニューを作成
                 use crate::presentation::components::menu_builder::MenuBuilder;
                 if let Ok(builder) = MenuBuilder::new_popup() {
@@ -83,10 +91,18 @@ impl MainWindowActions {
                         // 選択あり: ファイル操作メニュー
                         let builder = builder
                             .add_item(menu::IDM_FILE_OPEN, &crate::fl!("menu-file-open"))
-                            .add_separator()
-                            .add_item(menu::IDM_EDIT_COPY, &crate::fl!("menu-edit-copy"))
-                            .add_item(menu::IDM_EDIT_CUT, &crate::fl!("menu-edit-move"))
-                            .add_separator()
+                            .add_separator();
+                        let builder = if is_in_recycle_bin {
+                            builder
+                                .add_item(menu::IDM_EDIT_RESTORE, &crate::fl!("menu-edit-restore"))
+                                .add_separator()
+                        } else {
+                            builder
+                                .add_item(menu::IDM_EDIT_COPY, &crate::fl!("menu-edit-copy"))
+                                .add_item(menu::IDM_EDIT_CUT, &crate::fl!("menu-edit-move"))
+                                .add_separator()
+                        };
+                        let builder = builder
                             .add_item(menu::IDM_EDIT_DELETE, &crate::fl!("menu-edit-delete"))
                             .add_item(menu::IDM_EDIT_RENAME, &crate::fl!("menu-edit-rename"))
                             .add_separator()
@@ -94,7 +110,7 @@ impl MainWindowActions {
                                 menu::IDM_FILE_PROPERTIES,
                                 &crate::fl!("menu-file-properties"),
                             );
-                        if selected_is_dir {
+                        if selected_is_dir && !is_in_recycle_bin {
                             let label = if selected_is_registered {
                                 crate::fl!("menu-unregister-folder")
                             } else {

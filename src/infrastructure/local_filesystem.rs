@@ -103,6 +103,10 @@ impl ShellActionFileSystem for LocalFileSystem {
     fn show_properties(&self, path: &Path, window: Option<isize>) -> Result<(), AppError> {
         shell_action::show_properties(path, window)
     }
+
+    fn restore_items(&self, _paths: &[PathBuf], _window: Option<isize>) -> Result<(), AppError> {
+        Err(AppError::Unsupported)
+    }
 }
 
 impl WritableFileSystem for LocalFileSystem {

@@ -91,6 +91,11 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_EDIT_RESTORE {
+            FileOperationController::handle_restore_items(state, window);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_SHOW_REGISTERED_FOLDER_DIALOG {
             let manager = state.services.registered_folder_manager.clone();
             let h_font = state.ui.theme_state.h_font.unwrap_or_default();
