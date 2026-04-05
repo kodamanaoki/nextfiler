@@ -154,13 +154,17 @@ pub fn get_file_icon_index_virtual(file_type: &FileType, name: &str) -> i32 {
 pub fn get_file_icon_index(path: &Path) -> i32 {
     unsafe {
         let mut shfi: SHFILEINFOW = std::mem::zeroed();
-        let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON;
-
-        // Use full path canonicalization or correct string handling
-        // HSTRING from Path will handle basics, but ensure it's absolute for best results if not already.
         let path_str = path.to_string_lossy().to_string();
         let path_hstring = windows::core::HSTRING::from(&path_str);
         let pcwstr = PCWSTR(path_hstring.as_ptr());
+
+        let flags = if VirtualPath::is_shell_parsing_name(&path_str) {
+            // シェルパーシング名（::{GUID}）はファイルシステムに存在しないため
+            // SHGFI_USEFILEATTRIBUTES を付けてシェルに直接問い合わせる
+            SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES
+        } else {
+            SHGFI_SYSICONINDEX | SHGFI_SMALLICON
+        };
 
         SHGetFileInfoW(
             pcwstr,
