@@ -53,10 +53,13 @@ impl MainWindow {
         unsafe {
             // UIスレッドでCOMを初期化する。これにより WM_CREATE 内での
             // SHCreateItemFromParsingName 等のシェルAPI呼び出しが正常に動作する。
-            let _ = windows::Win32::System::Com::CoInitializeEx(
+            let hr = windows::Win32::System::Com::CoInitializeEx(
                 None,
                 windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
             );
+            if hr.is_err() {
+                log::warn!("CoInitializeEx failed on UI thread: {:?}", hr);
+            }
 
             let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
             let class_name = w!("NextFilerMainWindow");

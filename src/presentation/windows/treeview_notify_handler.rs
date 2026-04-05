@@ -29,11 +29,17 @@ pub unsafe fn handle(
             let path_opt = state.ui.tree_view_state.item_map.get(&h_item.0).cloned();
             if let Some(path) = path_opt {
                 let active_idx = state.ui.pane_manager.active_pane_index;
-                // パス文字列から種別を自動判定して遷移（::{GUID}はShell、それ以外はPhysical等）
+                // ::{GUID} 形式のシェルパスは VirtualPath::Shell、それ以外は Physical として遷移する。
+                // to_string_lossy を経由した再パースを避けることで非Unicode文字を含むパスの劣化を防ぐ。
+                let vpath = if path.to_string_lossy().starts_with("::{") {
+                    VirtualPath::Shell(path.to_string_lossy().into_owned())
+                } else {
+                    VirtualPath::from_physical(path)
+                };
                 if state.ui.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
-                    .set_path(VirtualPath::from_string(&path.to_string_lossy()))
+                    .set_path(vpath)
                     .is_ok()
                 {
                     if state.ui.search_state.is_searching {
