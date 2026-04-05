@@ -136,8 +136,9 @@ impl MainWindowInitializer {
             // シェルネームスペースのルートフォルダーを順番に追加する
             // 各エントリ: (parsing_name, フォールバック表示名)
             let shell_roots = [
+                // {59031a47-...} は UsersFiles の有効なシェル名前空間 CLSID
                 (
-                    "::{F3CE0F7C-4901-4ACC-8648-D5D44B04EF8F}",
+                    "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}",
                     "ユーザーのファイル",
                 ),
                 (
@@ -174,6 +175,11 @@ impl MainWindowInitializer {
 
             // PC の直下にドライブを展開済みで追加する
             if h_pc != 0 {
+                // 先に挿入したダミーを削除してからドライブを追加する
+                let h_dummy = tv.get_child(h_pc);
+                if h_dummy != 0 {
+                    tv.delete_item(h_dummy);
+                }
                 if let Ok(drives) = state.services.file_system.list_drives() {
                     for drive in drives {
                         let path = std::path::Path::new(&drive);
@@ -188,7 +194,6 @@ impl MainWindowInitializer {
                         tv.insert_item("", Some(h_drive), 0, -1);
                     }
                 }
-                // ダミーを削除してドライブ一覧で置き換えたので展開状態にする
                 tv.expand(h_pc);
             }
 
