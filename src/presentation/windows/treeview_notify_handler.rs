@@ -29,11 +29,18 @@ pub unsafe fn handle(
             let path_opt = state.ui.tree_view_state.item_map.get(&h_item.0).cloned();
             if let Some(path) = path_opt {
                 let active_idx = state.ui.pane_manager.active_pane_index;
-                // TreeViewからの選択は物理パスとみなして遷移
+                // シェルパーシング名かどうかを VirtualPath の共通判定メソッドで判別する。
+                // to_string_lossy を経由した再パースを避けることで非Unicode文字を含むパスの劣化を防ぐ。
+                let lossy = path.to_string_lossy();
+                let vpath = if VirtualPath::is_shell_parsing_name(&lossy) {
+                    VirtualPath::Shell(lossy.into_owned())
+                } else {
+                    VirtualPath::from_physical(path)
+                };
                 if state.ui.pane_manager.panes[active_idx]
                     .active_tab_mut()
                     .navigator
-                    .set_path(VirtualPath::from_physical(path))
+                    .set_path(vpath)
                     .is_ok()
                 {
                     if state.ui.search_state.is_searching {

@@ -27,11 +27,17 @@ pub enum VirtualPath {
 }
 
 impl VirtualPath {
+    /// 文字列がシェルパーシング名（`::{GUID}` または `shell:` 形式）かどうかを判定する。
+    /// `from_string` および FS 振り分けロジックと判定条件を統一するために使用する。
+    pub fn is_shell_parsing_name(s: &str) -> bool {
+        s.starts_with("::{") || s.starts_with("shell:")
+    }
+
     /// 文字列から生成（ShellのParsing nameか判断する）
     /// ユーザー入力のエンコード済み・未エンコードのどちらの https:// URL も受け入れる。
     pub fn from_string(path_str: &str) -> Self {
         debug!("[VirtualPath::from_string] input: {:?}", path_str);
-        if path_str.starts_with("::{") || path_str.starts_with("shell:") {
+        if Self::is_shell_parsing_name(path_str) {
             debug!("[VirtualPath::from_string] → Shell");
             Self::Shell(path_str.to_string())
         } else if Self::is_onedrive_url(path_str) {

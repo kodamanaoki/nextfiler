@@ -133,36 +133,61 @@ impl MainWindowInitializer {
         }
 
         if let Ok(tv) = tree_view {
-            // "This PC" ルートを追加
-            let pc_parsing_name = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
-            let pc_path = std::path::PathBuf::from(pc_parsing_name);
-            let display_name = state
-                .services
-                .shell_fs
-                .get_display_name(&pc_path)
-                .unwrap_or_else(|| "PC".to_string());
-            // 通常、PCのアイコンは特別だが簡易的にフォルダアイコン等で代用
-            let icon_index = crate::presentation::icon_helper::get_file_icon_index(&pc_path);
-            let h_pc = tv.insert_item(&display_name, None, 0, icon_index);
-            state.ui.tree_view_state.item_map.insert(h_pc, pc_path);
-            // ダミーを追加して展開可能にする
-            tv.insert_item("", Some(h_pc), 0, -1);
+            // シェルネームスペースのルートフォルダーを順番に追加する
+            // 各エントリ: (parsing_name, フォールバック表示名)
+            let shell_roots = [
+                // {59031a47-...} は UsersFiles の有効なシェル名前空間 CLSID
+                (
+                    "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}",
+                    "ユーザーのファイル",
+                ),
+                ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "PC"),
+                ("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", "ネットワーク"),
+                ("::{645FF040-5081-101B-9F08-00AA002F954E}", "ごみ箱"),
+            ];
 
-            // Populate drives
-            if let Ok(drives) = state.services.file_system.list_drives() {
-                for drive in drives {
-                    let path = std::path::Path::new(&drive);
-                    let icon_index = crate::presentation::icon_helper::get_file_icon_index(path);
-                    let h_item = tv.insert_item(&drive, Some(h_pc), 0, icon_index);
-                    state
-                        .ui
-                        .tree_view_state
-                        .item_map
-                        .insert(h_item, path.to_path_buf());
-                    // Add dummy item to show expand button
-                    tv.insert_item("", Some(h_item), 0, -1);
+            let mut h_pc = 0isize;
+            for (parsing_name, fallback) in &shell_roots {
+                let path = std::path::PathBuf::from(parsing_name);
+                let display_name = state
+                    .services
+                    .shell_fs
+                    .get_display_name(&path)
+                    .unwrap_or_else(|| (*fallback).to_string());
+                let icon_index = crate::presentation::icon_helper::get_file_icon_index(&path);
+                let h_item = tv.insert_item(&display_name, None, 0, icon_index);
+                state.ui.tree_view_state.item_map.insert(h_item, path);
+                tv.insert_item("", Some(h_item), 0, -1);
+
+                if *parsing_name == "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}" {
+                    h_pc = h_item;
                 }
             }
+
+            // PC の直下にドライブを展開済みで追加する
+            if h_pc != 0 {
+                // 先に挿入したダミーを削除してからドライブを追加する
+                let h_dummy = tv.get_child(h_pc);
+                if h_dummy != 0 {
+                    tv.delete_item(h_dummy);
+                }
+                if let Ok(drives) = state.services.file_system.list_drives() {
+                    for drive in drives {
+                        let path = std::path::Path::new(&drive);
+                        let icon_index =
+                            crate::presentation::icon_helper::get_file_icon_index(path);
+                        let h_drive = tv.insert_item(&drive, Some(h_pc), 0, icon_index);
+                        state
+                            .ui
+                            .tree_view_state
+                            .item_map
+                            .insert(h_drive, path.to_path_buf());
+                        tv.insert_item("", Some(h_drive), 0, -1);
+                    }
+                }
+                tv.expand(h_pc);
+            }
+
             state.ui.tree_view_state.view = Some(tv);
         }
 
