@@ -163,6 +163,9 @@ pub trait ShellActionFileSystem: Send + Sync {
 
     /// OSのプロパティダイアログを表示します
     fn show_properties(&self, path: &Path, window: Option<isize>) -> Result<(), AppError>;
+
+    /// ごみ箱内のアイテムを元のパスへ復元します（IContextMenu 経由）
+    fn restore_items(&self, paths: &[PathBuf], window: Option<isize>) -> Result<(), AppError>;
 }
 
 /// Operations that modify the file system

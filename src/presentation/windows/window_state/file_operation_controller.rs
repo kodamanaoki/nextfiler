@@ -671,6 +671,30 @@ impl FileOperationController {
 
         LayoutController::restore_focus(state);
     }
+
+    pub fn handle_restore_items(state: &mut WindowState, window: HWND) {
+        let paths = Self::get_selected_paths(state);
+        if paths.is_empty() {
+            return;
+        }
+
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        let active_fs = state.ui.pane_manager.panes[active_idx].get_current_fs();
+
+        if let Some(shell_fs) = active_fs.as_shell_actionable()
+            && let Err(e) = shell_fs.restore_items(&paths, Some(window.0 as isize))
+        {
+            let title = crate::fl!("error-title-with-op", opname = "restore");
+            crate::presentation::error_notification::ErrorPresenter::show_error(
+                state.services.dialog_service.as_ref(),
+                Some(window),
+                &title,
+                &e,
+            );
+        }
+
+        Self::refresh_ui_after_op(state);
+    }
 }
 
 #[cfg(test)]
