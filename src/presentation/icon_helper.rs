@@ -6,8 +6,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::UI::Controls::HIMAGELIST;
 use windows::Win32::UI::Shell::{
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_SYSICONINDEX,
-    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+    Common::ITEMIDLIST, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON,
+    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHParseDisplayName,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyIcon, HICON, IDI_APPLICATION, IDI_WINLOGO, LoadIconW,
@@ -153,25 +153,37 @@ pub fn get_file_icon_index_virtual(file_type: &FileType, name: &str) -> i32 {
 
 pub fn get_file_icon_index(path: &Path) -> i32 {
     unsafe {
-        let mut shfi: SHFILEINFOW = std::mem::zeroed();
         let path_str = path.to_string_lossy().to_string();
         let path_hstring = windows::core::HSTRING::from(&path_str);
-        let pcwstr = PCWSTR(path_hstring.as_ptr());
 
-        let flags = if VirtualPath::is_shell_parsing_name(&path_str) {
-            // シェルパーシング名（::{GUID}）はファイルシステムに存在しないため
-            // SHGFI_USEFILEATTRIBUTES を付けてシェルに直接問い合わせる
-            SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES
-        } else {
-            SHGFI_SYSICONINDEX | SHGFI_SMALLICON
-        };
+        if VirtualPath::is_shell_parsing_name(&path_str) {
+            // シェルパーシング名（::{GUID}）はファイルシステム上に存在しないため、
+            // SHParseDisplayName で PIDL を取得してから SHGFI_PIDL 経由でアイコンを取得する
+            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+            if SHParseDisplayName(PCWSTR(path_hstring.as_ptr()), None, &mut pidl, 0, None).is_ok()
+                && !pidl.is_null()
+            {
+                let mut shfi: SHFILEINFOW = std::mem::zeroed();
+                SHGetFileInfoW(
+                    PCWSTR(pidl as *const u16),
+                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    Some(&mut shfi),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
+                );
+                windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
+                return shfi.iIcon;
+            }
+            return 0;
+        }
 
+        let mut shfi: SHFILEINFOW = std::mem::zeroed();
         SHGetFileInfoW(
-            pcwstr,
+            PCWSTR(path_hstring.as_ptr()),
             FILE_FLAGS_AND_ATTRIBUTES(0),
             Some(&mut shfi),
             std::mem::size_of::<SHFILEINFOW>() as u32,
-            flags,
+            SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
         );
 
         shfi.iIcon
