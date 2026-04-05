@@ -137,6 +137,8 @@ impl MainWindowInitializer {
             // 各エントリ: (parsing_name, フォールバック表示名)
             let shell_roots = [
                 // {59031a47-...} は UsersFiles の有効なシェル名前空間 CLSID
+                // TODO: シェルはフォルダーアイコンを返すが、将来は shell32.dll / imageres.dll から
+                //       ユーザーを示す専用アイコンに変更する。
                 (
                     "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}",
                     "ユーザーのファイル",
