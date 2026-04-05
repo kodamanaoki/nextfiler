@@ -29,10 +29,11 @@ pub unsafe fn handle(
             let path_opt = state.ui.tree_view_state.item_map.get(&h_item.0).cloned();
             if let Some(path) = path_opt {
                 let active_idx = state.ui.pane_manager.active_pane_index;
-                // ::{GUID} 形式のシェルパスは VirtualPath::Shell、それ以外は Physical として遷移する。
+                // シェルパーシング名かどうかを VirtualPath の共通判定メソッドで判別する。
                 // to_string_lossy を経由した再パースを避けることで非Unicode文字を含むパスの劣化を防ぐ。
-                let vpath = if path.to_string_lossy().starts_with("::{") {
-                    VirtualPath::Shell(path.to_string_lossy().into_owned())
+                let lossy = path.to_string_lossy();
+                let vpath = if VirtualPath::is_shell_parsing_name(&lossy) {
+                    VirtualPath::Shell(lossy.into_owned())
                 } else {
                     VirtualPath::from_physical(path)
                 };

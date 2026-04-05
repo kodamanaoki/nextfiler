@@ -107,7 +107,7 @@ impl TreeController {
                     // ダミーなので削除して中身を埋める
                     tv.delete_item(h_child);
 
-                    let fs = if path.to_string_lossy().starts_with("::{") {
+                    let fs = if VirtualPath::is_shell_parsing_name(&path.to_string_lossy()) {
                         state.services.shell_fs.clone()
                     } else {
                         state.services.file_system.clone()
@@ -151,7 +151,7 @@ impl TreeController {
                 .retain(|_, p| !p.starts_with(path) || p == path);
 
             // Repopulate
-            let fs = if path.to_string_lossy().starts_with("::{") {
+            let fs = if VirtualPath::is_shell_parsing_name(&path.to_string_lossy()) {
                 state.services.shell_fs.clone()
             } else {
                 state.services.file_system.clone()
