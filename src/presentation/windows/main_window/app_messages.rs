@@ -309,7 +309,20 @@ pub unsafe fn handle(
     if msg == WM_APP_SYNC_TREE {
         if !state_ptr.is_null() {
             unsafe {
-                TreeController::sync_tree_with_current_path(&mut *state_ptr);
+                TreeController::sync_tree_with_current_path(&mut *state_ptr, hwnd);
+            }
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED {
+        if !state_ptr.is_null() {
+            unsafe {
+                TreeController::handle_tree_children_loaded(
+                    &mut *state_ptr,
+                    wparam.0 as isize,
+                    lparam.0,
+                );
             }
         }
         return Some(LRESULT(0));

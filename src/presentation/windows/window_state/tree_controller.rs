@@ -1,7 +1,9 @@
 use super::WindowState;
+use crate::domain::file_system::FileItem;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::TreeViewOperation;
 use std::path::{Path, PathBuf};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 pub struct TreeController;
 
@@ -15,7 +17,7 @@ impl TreeController {
         None
     }
 
-    pub fn sync_tree_with_current_path(state: &mut WindowState) {
+    pub fn sync_tree_with_current_path(state: &mut WindowState, hwnd: HWND) {
         let current_vpath = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
             .active_tab()
             .navigator
@@ -56,7 +58,7 @@ impl TreeController {
                     if let Some(parent_path) = path.parent()
                         && let Some(h_parent) = Self::find_tree_item_by_path(state, parent_path)
                     {
-                        Self::populate_tree_children(state, h_parent, parent_path);
+                        Self::populate_tree_children(state, hwnd, h_parent, parent_path);
                     }
 
                     // 特別に「このPC」の子供としてドライブ（C:\等）を探すケースを考慮
@@ -66,6 +68,7 @@ impl TreeController {
                     ) {
                         Self::populate_tree_children(
                             state,
+                            hwnd,
                             h_pc,
                             &PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
                         );
@@ -94,46 +97,108 @@ impl TreeController {
         }
     }
 
-    /// 指定されたツリー項目の子要素を読み込んで挿入する
-    pub fn populate_tree_children(state: &mut WindowState, h_item: isize, path: &Path) {
-        if let Some(tv) = &state.ui.tree_view_state.view {
+    /// 指定されたツリー項目の子要素をバックグラウンドスレッドで読み込む。
+    /// 読み込み完了後、WM_APP_TREE_CHILDREN_LOADED メッセージで UI スレッドに通知する。
+    pub fn populate_tree_children(
+        state: &mut WindowState,
+        hwnd: HWND,
+        h_item: isize,
+        path: &Path,
+    ) {
+        // ダミー子アイテムの存在確認
+        let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
             let h_child = tv.get_child(h_item);
+            if h_child == 0 {
+                return; // 子なし（既にリーフ）
+            }
+            let text = tv.get_item_text(h_child);
+            text.is_empty() // ダミーは空テキスト
+        } else {
+            return;
+        };
 
-            if h_child != 0 {
-                // ダミー子アイテムかチェック
-                let trimmed = tv.get_item_text(h_child);
+        if !has_dummy {
+            return; // 既に実データが入っている
+        }
 
-                if trimmed.is_empty() {
-                    // ダミーなので削除して中身を埋める
-                    tv.delete_item(h_child);
+        // 既に非同期読み込み中なら重複起動しない
+        if state.ui.tree_view_state.loading_items.contains(&h_item) {
+            return;
+        }
+        state.ui.tree_view_state.loading_items.insert(h_item);
 
-                    let fs = if VirtualPath::is_shell_parsing_name(&path.to_string_lossy()) {
-                        state.services.shell_fs.clone()
-                    } else {
-                        state.services.file_system.clone()
-                    };
-                    if let Ok(items) = fs.list_directory(path) {
-                        let mut dirs: Vec<_> =
-                            items.into_iter().filter(|i| i.file_type.is_dir()).collect();
-                        dirs.sort_by(|a, b| a.name.cmp(&b.name));
+        // スレッドに渡すデータを準備
+        let fs = if VirtualPath::is_shell_parsing_name(&path.to_string_lossy()) {
+            state.services.shell_fs.clone()
+        } else {
+            state.services.file_system.clone()
+        };
+        let path_buf = path.to_path_buf();
+        let hwnd_val = hwnd.0 as isize;
 
-                        for dir in dirs {
-                            if dir.name == "." || dir.name == ".." {
-                                continue;
-                            }
-                            let icon_index =
-                                crate::presentation::icon_helper::get_file_icon_index(&dir.path);
-                            let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
-                            state
-                                .ui
-                                .tree_view_state
-                                .item_map
-                                .insert(h_new, dir.path.clone());
-                            // 子アイテムにダミーを追加
-                            tv.insert_item("", Some(h_new), 0, -1);
-                        }
-                    }
+        std::thread::spawn(move || {
+            let dirs = match fs.list_directory(&path_buf) {
+                Ok(items) => {
+                    let mut dirs: Vec<FileItem> =
+                        items.into_iter().filter(|i| i.file_type.is_dir()).collect();
+                    dirs.sort_by(|a, b| a.name.cmp(&b.name));
+                    dirs
                 }
+                Err(_) => Vec::new(),
+            };
+
+            let payload = Box::new(dirs);
+            let hwnd_clone =
+                HWND(hwnd_val as *mut std::ffi::c_void);
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd_clone),
+                    crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                    WPARAM(h_item as usize),
+                    LPARAM(Box::into_raw(payload) as isize),
+                )
+            };
+        });
+    }
+
+    /// バックグラウンドスレッドから届いた子要素リストをツリーに挿入する。
+    /// WM_APP_TREE_CHILDREN_LOADED ハンドラから呼ばれる。
+    ///
+    /// # Safety
+    /// `payload_ptr` は `Box::into_raw(Box<Vec<FileItem>>)` で生成された有効なポインタでなければならない。
+    pub unsafe fn handle_tree_children_loaded(
+        state: &mut WindowState,
+        h_item: isize,
+        payload_ptr: isize,
+    ) {
+        // ポインタから所有権を回収（呼び出し側で PostMessageW に渡したものを解放）
+        let dirs = unsafe { *Box::from_raw(payload_ptr as *mut Vec<FileItem>) };
+
+        state.ui.tree_view_state.loading_items.remove(&h_item);
+
+        // アイテムが削除されていたら無視
+        if !state.ui.tree_view_state.item_map.contains_key(&h_item) {
+            return;
+        }
+
+        if let Some(tv) = &state.ui.tree_view_state.view {
+            // ダミープレースホルダーを削除
+            tv.delete_children(h_item);
+
+            for dir in dirs {
+                if dir.name == "." || dir.name == ".." {
+                    continue;
+                }
+                let icon_index =
+                    crate::presentation::icon_helper::get_file_icon_index(&dir.path);
+                let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
+                state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .insert(h_new, dir.path.clone());
+                // 子アイテムにダミーを追加（展開ボタン表示用）
+                tv.insert_item("", Some(h_new), 0, -1);
             }
         }
     }

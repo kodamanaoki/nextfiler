@@ -78,7 +78,7 @@ pub unsafe fn handle(
                     .get(&h_item_isize)
                     .cloned()
                 {
-                    TreeController::populate_tree_children(state, h_item_isize, &path);
+                    TreeController::populate_tree_children(state, window, h_item_isize, &path);
                 }
             }
         }

@@ -51,7 +51,7 @@ impl FileOperationController {
         }
 
         Self::close_progress_dialog(state);
-        Self::refresh_ui_after_op(state);
+        Self::refresh_ui_after_op(state, window);
     }
 
     fn handle_error(state: &mut WindowState, window: HWND, op_type: usize, error_ptr: isize) {
@@ -75,9 +75,9 @@ impl FileOperationController {
         state.ui.current_op_label = None;
     }
 
-    fn refresh_ui_after_op(state: &mut WindowState) {
+    fn refresh_ui_after_op(state: &mut WindowState, hwnd: HWND) {
         let _ = PaneController::refresh_all_panes(state);
-        TreeController::sync_tree_with_current_path(state);
+        TreeController::sync_tree_with_current_path(state, hwnd);
         LayoutController::restore_focus(state);
     }
 
@@ -693,7 +693,7 @@ impl FileOperationController {
             );
         }
 
-        Self::refresh_ui_after_op(state);
+        Self::refresh_ui_after_op(state, window);
     }
 }
 
