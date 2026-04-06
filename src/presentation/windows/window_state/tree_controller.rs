@@ -24,6 +24,9 @@ impl TreeController {
             .get_current_path()
             .clone();
 
+        // 前回の非同期待ち状態をリセットしてから再開始する
+        state.ui.tree_view_state.pending_selection_path = None;
+
         if state.ui.tree_view_state.view.is_some() {
             state.ui.tree_view_state.ignore_selection_change = true;
 
@@ -50,15 +53,19 @@ impl TreeController {
 
             paths_to_expand.reverse();
 
+            // 非同期読み込みを起動したかどうか（起動した場合は完了後にリトライが必要）
+            let mut async_load_triggered = false;
+
             for path in paths_to_expand {
                 let h_item = if let Some(h) = Self::find_tree_item_by_path(state, &path) {
                     h
                 } else {
-                    // 親ノードを展開して子を追加
+                    // 親ノードを展開して子を追加（非同期）
                     if let Some(parent_path) = path.parent()
                         && let Some(h_parent) = Self::find_tree_item_by_path(state, parent_path)
                     {
                         Self::populate_tree_children(state, hwnd, h_parent, parent_path);
+                        async_load_triggered = true;
                     }
 
                     // 特別に「このPC」の子供としてドライブ（C:\等）を探すケースを考慮
@@ -72,9 +79,11 @@ impl TreeController {
                             h_pc,
                             &PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
                         );
+                        async_load_triggered = true;
                     }
 
-                    // リトライ
+                    // 非同期読み込み中のため、子はまだ挿入されていない。
+                    // 読み込み完了後に handle_tree_children_loaded 経由でリトライされる。
                     match Self::find_tree_item_by_path(state, &path) {
                         Some(h) => h,
                         None => continue,
@@ -94,6 +103,11 @@ impl TreeController {
             }
 
             state.ui.tree_view_state.ignore_selection_change = false;
+
+            // 非同期読み込みが起動された場合は、完了後にこの関数が再呼び出しされるよう記録する
+            if async_load_triggered {
+                state.ui.tree_view_state.pending_selection_path = Some(current_vpath.to_path_buf());
+            }
         }
     }
 
@@ -158,10 +172,14 @@ impl TreeController {
     /// バックグラウンドスレッドから届いた子要素リストをツリーに挿入する。
     /// WM_APP_TREE_CHILDREN_LOADED ハンドラから呼ばれる。
     ///
+    /// 挿入後、sync_tree_with_current_path が中断中であればリトライして
+    /// 深い階層のノードまで展開・選択を完了させる。
+    ///
     /// # Safety
     /// `payload_ptr` は `Box::into_raw(Box<Vec<FileItem>>)` で生成された有効なポインタでなければならない。
     pub unsafe fn handle_tree_children_loaded(
         state: &mut WindowState,
+        hwnd: HWND,
         h_item: isize,
         payload_ptr: isize,
     ) {
@@ -193,6 +211,18 @@ impl TreeController {
                 // 子アイテムにダミーを追加（展開ボタン表示用）
                 tv.insert_item("", Some(h_new), 0, -1);
             }
+        }
+
+        // sync_tree_with_current_path が非同期読み込み待ちで中断していた場合、
+        // 子の挿入が完了したのでリトライする。take() でフラグをクリアしてから呼ぶ。
+        if state
+            .ui
+            .tree_view_state
+            .pending_selection_path
+            .take()
+            .is_some()
+        {
+            Self::sync_tree_with_current_path(state, hwnd);
         }
     }
 

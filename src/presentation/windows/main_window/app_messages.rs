@@ -320,6 +320,7 @@ pub unsafe fn handle(
             unsafe {
                 TreeController::handle_tree_children_loaded(
                     &mut *state_ptr,
+                    hwnd,
                     wparam.0 as isize,
                     lparam.0,
                 );
