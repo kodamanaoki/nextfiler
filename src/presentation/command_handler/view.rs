@@ -48,7 +48,7 @@ impl ViewHandler {
                 );
             }
             if state.ui.layout_state.show_tree_view {
-                TreeController::sync_tree_with_current_path(state);
+                TreeController::sync_tree_with_current_path(state, window);
             } else {
                 state.ui.layout_state.last_focused_pane =
                     crate::presentation::windows::window_state::FocusedPane::ListView;

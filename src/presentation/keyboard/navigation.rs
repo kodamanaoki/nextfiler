@@ -461,7 +461,7 @@ impl KeyboardHandler {
             {
                 Ok(_) => {
                     let _ = PaneController::refresh_active_pane(state, Some(""));
-                    TreeController::sync_tree_with_current_path(state);
+                    TreeController::sync_tree_with_current_path(state, window);
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .list_view

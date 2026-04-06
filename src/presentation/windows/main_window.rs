@@ -27,6 +27,8 @@ pub const WM_APP_CLOSE_TAB: u32 = windows::Win32::UI::WindowsAndMessaging::WM_AP
     + crate::presentation::constants::msg::WM_APP_OFFSET_CLOSE_TAB;
 pub const WM_APP_TAB_SELECTED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
     + crate::presentation::constants::msg::WM_APP_OFFSET_TAB_SELECTED;
+pub const WM_APP_TREE_CHILDREN_LOADED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
+    + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_CHILDREN_LOADED;
 
 pub struct MainWindow {
     pub handle: HWND,

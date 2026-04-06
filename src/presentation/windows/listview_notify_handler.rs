@@ -63,7 +63,7 @@ pub unsafe fn handle(
 
                     if PaneController::go_up(state, active_idx).is_ok() {
                         let _ = PaneController::refresh_active_pane(state, target_name.as_deref());
-                        TreeController::sync_tree_with_current_path(state);
+                        TreeController::sync_tree_with_current_path(state, window);
                     }
                 }
             }
@@ -106,7 +106,7 @@ pub unsafe fn handle(
                                 state,
                                 target_select_name.as_deref(),
                             );
-                            TreeController::sync_tree_with_current_path(state);
+                            TreeController::sync_tree_with_current_path(state, window);
                         }
                     }
                     crate::domain::FileType::Directory => {
@@ -126,7 +126,7 @@ pub unsafe fn handle(
 
                         if PaneController::set_path(state, active_idx, target_path).is_ok() {
                             let _ = PaneController::refresh_active_pane(state, Some(""));
-                            TreeController::sync_tree_with_current_path(state);
+                            TreeController::sync_tree_with_current_path(state, window);
                         }
                     }
                     crate::domain::FileType::Archive => {
