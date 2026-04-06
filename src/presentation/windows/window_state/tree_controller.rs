@@ -99,12 +99,7 @@ impl TreeController {
 
     /// 指定されたツリー項目の子要素をバックグラウンドスレッドで読み込む。
     /// 読み込み完了後、WM_APP_TREE_CHILDREN_LOADED メッセージで UI スレッドに通知する。
-    pub fn populate_tree_children(
-        state: &mut WindowState,
-        hwnd: HWND,
-        h_item: isize,
-        path: &Path,
-    ) {
+    pub fn populate_tree_children(state: &mut WindowState, hwnd: HWND, h_item: isize, path: &Path) {
         // ダミー子アイテムの存在確認
         let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
             let h_child = tv.get_child(h_item);
@@ -148,8 +143,7 @@ impl TreeController {
             };
 
             let payload = Box::new(dirs);
-            let hwnd_clone =
-                HWND(hwnd_val as *mut std::ffi::c_void);
+            let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
             let _ = unsafe {
                 windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(hwnd_clone),
@@ -189,8 +183,7 @@ impl TreeController {
                 if dir.name == "." || dir.name == ".." {
                     continue;
                 }
-                let icon_index =
-                    crate::presentation::icon_helper::get_file_icon_index(&dir.path);
+                let icon_index = crate::presentation::icon_helper::get_file_icon_index(&dir.path);
                 let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
                 state
                     .ui
