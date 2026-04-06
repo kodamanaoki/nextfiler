@@ -158,14 +158,29 @@ impl TreeController {
 
             let payload = Box::new(dirs);
             let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
-            let _ = unsafe {
+            let ptr = Box::into_raw(payload);
+            let result = unsafe {
                 windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(hwnd_clone),
                     crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
                     WPARAM(h_item as usize),
-                    LPARAM(Box::into_raw(payload) as isize),
+                    LPARAM(ptr as isize),
                 )
             };
+            if result.is_err() {
+                // PostMessageW 失敗: ペイロードを回収してリークを防ぐ。
+                // loading_items の解除は UI スレッドでしかできないため、
+                // LPARAM=0 の失敗通知メッセージを送って UI スレッド側でクリアさせる。
+                drop(unsafe { Box::from_raw(ptr) });
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(hwnd_clone),
+                        crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                        WPARAM(h_item as usize),
+                        LPARAM(0),
+                    )
+                };
+            }
         });
     }
 
@@ -176,13 +191,30 @@ impl TreeController {
     /// 深い階層のノードまで展開・選択を完了させる。
     ///
     /// # Safety
-    /// `payload_ptr` は `Box::into_raw(Box<Vec<FileItem>>)` で生成された有効なポインタでなければならない。
+    /// `payload_ptr` は `Box::into_raw(Box<Vec<FileItem>>)` で生成された有効なポインタ、
+    /// または PostMessageW 失敗通知を示す 0 でなければならない。
     pub unsafe fn handle_tree_children_loaded(
         state: &mut WindowState,
         hwnd: HWND,
         h_item: isize,
         payload_ptr: isize,
     ) {
+        // payload_ptr == 0 は PostMessageW 失敗通知。
+        // loading_items をクリアして pending_selection_path のリトライだけ行う。
+        if payload_ptr == 0 {
+            state.ui.tree_view_state.loading_items.remove(&h_item);
+            if state
+                .ui
+                .tree_view_state
+                .pending_selection_path
+                .take()
+                .is_some()
+            {
+                Self::sync_tree_with_current_path(state, hwnd);
+            }
+            return;
+        }
+
         // ポインタから所有権を回収（呼び出し側で PostMessageW に渡したものを解放）
         let dirs = unsafe { *Box::from_raw(payload_ptr as *mut Vec<FileItem>) };
 
