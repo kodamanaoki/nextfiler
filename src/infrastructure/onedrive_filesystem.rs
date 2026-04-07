@@ -3,28 +3,12 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     FileItem, FileSystem, FileType, ProgressInfo, WritableFileSystem,
 };
+use crate::infrastructure::async_utils::block_on_async;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
-
-fn block_on_async<F, R>(future: F) -> R
-where
-    F: std::future::Future<Output = R> + Send,
-    R: Send,
-{
-    match tokio::runtime::Handle::try_current() {
-        Ok(rt) => std::thread::scope(|s| s.spawn(move || rt.block_on(future)).join().unwrap()),
-        Err(_) => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(future)
-        }
-    }
-}
 
 /// OneDrive の種別（個人用 / Business 用）
 #[derive(Clone, Debug, PartialEq, Eq)]
