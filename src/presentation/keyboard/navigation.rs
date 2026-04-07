@@ -86,12 +86,8 @@ impl KeyboardHandler {
 
             let active_idx = state.ui.pane_manager.active_pane_index;
             let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
-            match state.ui.pane_manager.panes[active_idx]
-                .active_tab_mut()
-                .navigator
-                .set_path(virtual_path)
-            {
-                Ok(_) => {
+            match PaneController::set_path(state, active_idx, virtual_path) {
+                Ok(items) => {
                     let normalized_path = state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .navigator
@@ -103,7 +99,7 @@ impl KeyboardHandler {
                     }
                     state.services.history_manager.add_history(normalized_path);
 
-                    let _ = PaneController::refresh_active_pane(state, None);
+                    let _ = PaneController::apply_items_to_active_pane(state, items, None);
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .list_view
@@ -363,12 +359,8 @@ impl KeyboardHandler {
                 }
             };
 
-            match state.ui.pane_manager.panes[active_idx]
-                .active_tab_mut()
-                .navigator
-                .set_path(virtual_path)
-            {
-                Ok(_) => {
+            match PaneController::set_path(state, active_idx, virtual_path) {
+                Ok(items) => {
                     let normalized_path = state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .navigator
@@ -383,7 +375,7 @@ impl KeyboardHandler {
                         ab.add_history(&normalized_path);
                     }
 
-                    let _ = PaneController::refresh_active_pane(state, None);
+                    let _ = PaneController::apply_items_to_active_pane(state, items, None);
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .list_view
@@ -420,13 +412,9 @@ impl KeyboardHandler {
         if let Some(path_str) = nav_path {
             let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
             let active_idx = state.ui.pane_manager.active_pane_index;
-            match state.ui.pane_manager.panes[active_idx]
-                .active_tab_mut()
-                .navigator
-                .set_path(path)
-            {
-                Ok(_) => {
-                    let _ = PaneController::refresh_active_pane(state, Some(""));
+            match PaneController::set_path(state, active_idx, path) {
+                Ok(items) => {
+                    let _ = PaneController::apply_items_to_active_pane(state, items, Some(""));
                 }
                 Err(e) => {
                     crate::presentation::error_notification::ErrorPresenter::show_error(
@@ -454,13 +442,9 @@ impl KeyboardHandler {
         {
             let root_buf = root_path.to_path_buf();
             let virtual_root = crate::domain::virtual_path::VirtualPath::from_physical(root_buf);
-            match state.ui.pane_manager.panes[active_idx]
-                .active_tab_mut()
-                .navigator
-                .set_path(virtual_root)
-            {
-                Ok(_) => {
-                    let _ = PaneController::refresh_active_pane(state, Some(""));
+            match PaneController::set_path(state, active_idx, virtual_root) {
+                Ok(items) => {
+                    let _ = PaneController::apply_items_to_active_pane(state, items, Some(""));
                     TreeController::sync_tree_with_current_path(state, window);
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                         .active_tab()

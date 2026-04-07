@@ -60,6 +60,113 @@ impl PaneController {
         Ok(())
     }
 
+    /// ナビゲーション成功時に取得済みの items を使って描画する。
+    /// `refresh_pane` と異なり `list_current()` を呼ばないため二重取得を防ぐ。
+    pub fn apply_items_to_active_pane(
+        state: &mut WindowState,
+        items: Vec<crate::domain::FileItem>,
+        target_name: Option<&str>,
+    ) -> Result<(), windows::core::Error> {
+        Self::apply_items_to_pane(
+            state,
+            state.ui.pane_manager.active_pane_index,
+            items,
+            target_name,
+        )
+    }
+
+    /// 指定ペインに取得済みの items を描画する（再取得なし）。
+    pub fn apply_items_to_pane(
+        state: &mut WindowState,
+        pane_index: usize,
+        items: Vec<crate::domain::FileItem>,
+        target_name: Option<&str>,
+    ) -> Result<(), windows::core::Error> {
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+            let tab = pane.active_tab_mut();
+            if let Some(lv) = &tab.list_view {
+                // Determine selection strategy
+                let strategy = if let Some(target) = target_name {
+                    if target.is_empty() {
+                        SelectionStrategy::Index(0)
+                    } else {
+                        SelectionStrategy::Name(target.to_string())
+                    }
+                } else if let Some(idx) = tab.temp_focused_index {
+                    SelectionStrategy::TempIndex(idx)
+                } else {
+                    SelectionStrategy::Restore(lv.get_selected_item_index())
+                };
+
+                lv.delete_all_items();
+                tab.current_items = items;
+
+                for (i, item) in tab.current_items.iter().enumerate() {
+                    let size_str = if item.file_type.is_dir() {
+                        " <DIR>".to_string()
+                    } else {
+                        format_with_commas(item.size)
+                    };
+
+                    let type_str = if item.file_type.is_dir() {
+                        crate::fl!("file-type-dir")
+                    } else if let Some(ext) = item.path.extension() {
+                        crate::fl!(
+                            "file-type-file",
+                            ext = ext.to_string_lossy().to_string().to_uppercase()
+                        )
+                    } else {
+                        crate::fl!("file-type-file-generic")
+                    };
+
+                    let date_str = if let Some(modified) = item.last_modified {
+                        let dt: DateTime<Local> = modified.into();
+                        dt.format("%Y/%m/%d %H:%M").to_string()
+                    } else {
+                        crate::fl!("file-date-unknown")
+                    };
+
+                    let icon_index = {
+                        let path_str = item.path.to_string_lossy();
+                        if path_str.starts_with("https://") {
+                            icon_helper::get_file_icon_index_virtual(&item.file_type, &item.name)
+                        } else {
+                            icon_helper::get_file_icon_index(&item.path)
+                        }
+                    };
+                    lv.add_item(
+                        i as i32, &item.name, &size_str, &type_str, &date_str, icon_index,
+                    );
+                    if item.name == ".." {
+                        lv.set_item_state_image(i as i32, 0);
+                    } else {
+                        lv.set_item_state_image(i as i32, 1);
+                    }
+                }
+
+                let index_to_select = strategy.determine_index(&tab.current_items);
+
+                if !tab.current_items.is_empty() {
+                    lv.set_selected_item(index_to_select);
+                    lv.ensure_visible(index_to_select);
+                }
+
+                if let SelectionStrategy::TempIndex(_) = strategy {
+                    tab.temp_focused_index = None;
+                }
+
+                pane.update_active_tab_text();
+            }
+        }
+
+        if pane_index == state.ui.pane_manager.active_pane_index {
+            Self::update_ui_state(state);
+            Self::update_status_bar(state);
+        }
+
+        Ok(())
+    }
+
     pub fn update_ui_state(state: &mut WindowState) {
         let pane_index = state.ui.pane_manager.active_pane_index;
         if let Some(pane) = state.ui.pane_manager.panes.get(pane_index) {
@@ -146,100 +253,16 @@ impl PaneController {
         pane_index: usize,
         target_name: Option<&str>,
     ) -> Result<(), windows::core::Error> {
-        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
-            let tab = pane.active_tab_mut();
-            if let Some(lv) = &tab.list_view {
-                // Determine selection strategy
-                let strategy = if let Some(target) = target_name {
-                    if target.is_empty() {
-                        SelectionStrategy::Index(0) // Explicit reset
-                    } else {
-                        SelectionStrategy::Name(target.to_string())
-                    }
-                } else if let Some(idx) = tab.temp_focused_index {
-                    SelectionStrategy::TempIndex(idx)
-                } else {
-                    SelectionStrategy::Restore(lv.get_selected_item_index())
-                };
+        let items = if let Some(pane) = state.ui.pane_manager.panes.get(pane_index) {
+            pane.active_tab()
+                .navigator
+                .list_current()
+                .map_err(|_| windows::core::Error::from_thread())?
+        } else {
+            return Ok(());
+        };
 
-                // Clear existing items
-                lv.delete_all_items();
-
-                // Note: list_current() returns items from the current path
-                tab.current_items = tab
-                    .navigator
-                    .list_current()
-                    .map_err(|_| windows::core::Error::from_thread())?;
-
-                for (i, item) in tab.current_items.iter().enumerate() {
-                    let size_str = if item.file_type.is_dir() {
-                        " <DIR>".to_string()
-                    } else {
-                        format_with_commas(item.size)
-                    };
-
-                    let type_str = if item.file_type.is_dir() {
-                        crate::fl!("file-type-dir")
-                    } else if let Some(ext) = item.path.extension() {
-                        crate::fl!(
-                            "file-type-file",
-                            ext = ext.to_string_lossy().to_string().to_uppercase()
-                        )
-                    } else {
-                        crate::fl!("file-type-file-generic")
-                    };
-
-                    let date_str = if let Some(modified) = item.last_modified {
-                        let dt: DateTime<Local> = modified.into();
-                        dt.format("%Y/%m/%d %H:%M").to_string()
-                    } else {
-                        crate::fl!("file-date-unknown")
-                    };
-
-                    let icon_index = {
-                        let path_str = item.path.to_string_lossy();
-                        if path_str.starts_with("https://") {
-                            icon_helper::get_file_icon_index_virtual(&item.file_type, &item.name)
-                        } else {
-                            icon_helper::get_file_icon_index(&item.path)
-                        }
-                    };
-                    lv.add_item(
-                        i as i32, &item.name, &size_str, &type_str, &date_str, icon_index,
-                    );
-                    if item.name == ".." {
-                        lv.set_item_state_image(i as i32, 0);
-                    } else {
-                        lv.set_item_state_image(i as i32, 1);
-                    }
-                }
-
-                // Determine final selection index
-                let index_to_select = strategy.determine_index(&tab.current_items);
-
-                // Apply selection
-                if !tab.current_items.is_empty() {
-                    lv.set_selected_item(index_to_select);
-                    lv.ensure_visible(index_to_select);
-                }
-
-                if let SelectionStrategy::TempIndex(_) = strategy {
-                    tab.temp_focused_index = None; // Correctly consumed
-                }
-
-                // Update tab text to reflect current folder name
-                pane.update_active_tab_text();
-            }
-        }
-
-        // After refreshing pane, if it's the active one, update chrome
-        if pane_index == state.ui.pane_manager.active_pane_index {
-            Self::update_ui_state(state);
-            // Ensure status bar reflects processing state
-            Self::update_status_bar(state);
-        }
-
-        Ok(())
+        Self::apply_items_to_pane(state, pane_index, items, target_name)
     }
 
     pub fn set_dual_mode(state: &mut WindowState, enable: bool, window: HWND) {

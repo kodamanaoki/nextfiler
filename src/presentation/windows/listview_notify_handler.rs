@@ -61,8 +61,12 @@ pub unsafe fn handle(
                     // 遷移前のフォルダ名を取得（フォーカス復帰用）
                     let target_name = current_path.file_name();
 
-                    if PaneController::go_up(state, active_idx).is_ok() {
-                        let _ = PaneController::refresh_active_pane(state, target_name.as_deref());
+                    if let Ok(items) = PaneController::go_up(state, active_idx) {
+                        let _ = PaneController::apply_items_to_active_pane(
+                            state,
+                            items,
+                            target_name.as_deref(),
+                        );
                         TreeController::sync_tree_with_current_path(state, window);
                     }
                 }
@@ -101,9 +105,10 @@ pub unsafe fn handle(
                             target_select_name = Some(name);
                         }
 
-                        if PaneController::go_up(state, active_idx).is_ok() {
-                            let _ = PaneController::refresh_active_pane(
+                        if let Ok(items) = PaneController::go_up(state, active_idx) {
+                            let _ = PaneController::apply_items_to_active_pane(
                                 state,
+                                items,
                                 target_select_name.as_deref(),
                             );
                             TreeController::sync_tree_with_current_path(state, window);
@@ -124,8 +129,11 @@ pub unsafe fn handle(
                             current.join(&item.name)
                         };
 
-                        if PaneController::set_path(state, active_idx, target_path).is_ok() {
-                            let _ = PaneController::refresh_active_pane(state, Some(""));
+                        if let Ok(items) =
+                            PaneController::set_path(state, active_idx, target_path)
+                        {
+                            let _ =
+                                PaneController::apply_items_to_active_pane(state, items, Some(""));
                             TreeController::sync_tree_with_current_path(state, window);
                         }
                     }
@@ -136,8 +144,9 @@ pub unsafe fn handle(
                             archive_path: path,
                             internal_path: PathBuf::from(""),
                         };
-                        if PaneController::set_path(state, active_idx, new_path).is_ok() {
-                            let _ = PaneController::refresh_active_pane(state, Some(""));
+                        if let Ok(items) = PaneController::set_path(state, active_idx, new_path) {
+                            let _ =
+                                PaneController::apply_items_to_active_pane(state, items, Some(""));
                         }
                     }
                     _ => {

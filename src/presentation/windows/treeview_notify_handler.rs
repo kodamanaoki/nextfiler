@@ -37,16 +37,11 @@ pub unsafe fn handle(
                 } else {
                     VirtualPath::from_physical(path)
                 };
-                if state.ui.pane_manager.panes[active_idx]
-                    .active_tab_mut()
-                    .navigator
-                    .set_path(vpath)
-                    .is_ok()
-                {
+                if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
                     if state.ui.search_state.is_searching {
                         SearchController::end_search(state, window);
                     }
-                    let _ = PaneController::refresh_active_pane(state, None);
+                    let _ = PaneController::apply_items_to_active_pane(state, items, None);
                 }
             }
         }
