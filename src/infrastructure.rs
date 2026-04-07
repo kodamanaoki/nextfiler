@@ -1,4 +1,5 @@
 pub mod archive_filesystem;
+pub(crate) mod async_utils;
 pub mod auth;
 pub mod config_repository;
 pub mod filetime_utils;

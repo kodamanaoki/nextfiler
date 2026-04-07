@@ -2,28 +2,11 @@ use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, FileType, WritableFileSystem};
 use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::async_utils::block_on_async;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
-
-fn block_on_async<F, R>(future: F) -> R
-where
-    F: std::future::Future<Output = R> + Send,
-    R: Send,
-{
-    match tokio::runtime::Handle::try_current() {
-        Ok(rt) => std::thread::scope(|s| s.spawn(move || rt.block_on(future)).join().unwrap()),
-        Err(_) => {
-            // tokioコンテキストが存在しない場合（ワーカースレッド等）、新しくランタイムを作成して実行する
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(future)
-        }
-    }
-}
 
 #[derive(Deserialize, Debug)]
 struct GraphResponse<T> {
