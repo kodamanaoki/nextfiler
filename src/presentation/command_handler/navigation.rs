@@ -45,16 +45,12 @@ impl NavigationHandler {
             }
 
             if let Some(path) = target_virtual_path {
-                match state.ui.pane_manager.panes[active_idx]
-                    .active_tab_mut()
-                    .navigator
-                    .set_path(path)
-                {
-                    Ok(_) => {
+                match PaneController::set_path(state, active_idx, path) {
+                    Ok(items) => {
                         if state.ui.search_state.is_searching {
                             SearchController::end_search(state, window);
                         }
-                        let _ = PaneController::refresh_active_pane(state, Some(""));
+                        let _ = PaneController::apply_items_to_active_pane(state, items, Some(""));
                     }
                     Err(e) => {
                         crate::presentation::error_notification::ErrorPresenter::show_error(

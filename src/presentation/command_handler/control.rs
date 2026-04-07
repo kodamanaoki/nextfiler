@@ -21,12 +21,7 @@ impl ControlEventHandler {
             {
                 let active_idx = state.ui.pane_manager.active_pane_index;
                 let vpath = crate::domain::virtual_path::VirtualPath::from_string(&drive_str);
-                if state.ui.pane_manager.panes[active_idx]
-                    .active_tab_mut()
-                    .navigator
-                    .set_path(vpath)
-                    .is_ok()
-                {
+                if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
                     if state.ui.search_state.is_searching {
                         SearchController::end_search(state, window);
                     }
@@ -43,7 +38,7 @@ impl ControlEventHandler {
                     if let Some(ab) = &state.ui.ui_components.address_bar {
                         ab.add_history(&normalized_path);
                     }
-                    let _ = PaneController::refresh_active_pane(state, Some(""));
+                    let _ = PaneController::apply_items_to_active_pane(state, items, Some(""));
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .list_view
@@ -66,16 +61,11 @@ impl ControlEventHandler {
                 {
                     let active_idx = state.ui.pane_manager.active_pane_index;
                     let vpath = crate::domain::virtual_path::VirtualPath::from_string(&history);
-                    if state.ui.pane_manager.panes[active_idx]
-                        .active_tab_mut()
-                        .navigator
-                        .set_path(vpath)
-                        .is_ok()
-                    {
+                    if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
                         if state.ui.search_state.is_searching {
                             SearchController::end_search(state, window);
                         }
-                        let _ = PaneController::refresh_active_pane(state, None);
+                        let _ = PaneController::apply_items_to_active_pane(state, items, None);
                         if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                             .active_tab()
                             .list_view
