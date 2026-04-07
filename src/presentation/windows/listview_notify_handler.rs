@@ -129,8 +129,7 @@ pub unsafe fn handle(
                             current.join(&item.name)
                         };
 
-                        if let Ok(items) =
-                            PaneController::set_path(state, active_idx, target_path)
+                        if let Ok(items) = PaneController::set_path(state, active_idx, target_path)
                         {
                             let _ =
                                 PaneController::apply_items_to_active_pane(state, items, Some(""));
