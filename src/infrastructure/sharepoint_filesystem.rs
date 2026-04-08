@@ -49,7 +49,9 @@ use std::sync::RwLock;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::infrastructure::upload_config::{MAX_CHUNK_RETRIES, SESSION_CHUNK_SIZE, SIMPLE_UPLOAD_LIMIT};
+use crate::infrastructure::upload_config::{
+    MAX_CHUNK_RETRIES, SESSION_CHUNK_SIZE, SIMPLE_UPLOAD_LIMIT,
+};
 
 /// Internal upload strategy for [`SharePointWriter`].
 enum SharePointUploadMode {

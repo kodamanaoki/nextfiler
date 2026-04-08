@@ -70,7 +70,9 @@ struct GraphMonitorResponse {
 }
 
 // ─── アップロード定数 ───────────────────────────────────────────────────────
-use crate::infrastructure::upload_config::{MAX_CHUNK_RETRIES, SESSION_CHUNK_SIZE, SIMPLE_UPLOAD_LIMIT};
+use crate::infrastructure::upload_config::{
+    MAX_CHUNK_RETRIES, SESSION_CHUNK_SIZE, SIMPLE_UPLOAD_LIMIT,
+};
 
 // ─── アップロード内部実装 ──────────────────────────────────────────────────
 
