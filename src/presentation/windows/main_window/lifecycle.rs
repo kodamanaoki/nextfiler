@@ -197,12 +197,12 @@ pub unsafe fn handle(
                 }
 
                 // セッション復元などで既に認証済みの場合、トークンリフレッシュタイマーを起動
-                if state
-                    .services
-                    .auth_service
-                    .as_ref()
-                    .is_some_and(|a| a.is_authenticated().unwrap_or(false))
-                {
+                if state.services.auth_service.as_ref().is_some_and(|a| {
+                    a.is_authenticated().unwrap_or_else(|e| {
+                        log::error!("is_authenticated failed: {e}");
+                        false
+                    })
+                }) {
                     let interval = crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL
                         .as_millis() as u32;
                     let _ = unsafe {
