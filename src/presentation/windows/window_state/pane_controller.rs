@@ -220,8 +220,8 @@ impl PaneController {
 
             // Part 1: Microsoft 365 connection status (SharePoint + OneDrive for Business)
             if let Some(auth) = &state.services.auth_service {
-                if auth.is_authenticated() {
-                    let msg = if let Some(user_display) = auth.get_user_display() {
+                if auth.is_authenticated().unwrap_or(false) {
+                    let msg = if let Some(user_display) = auth.get_user_display().unwrap_or(None) {
                         crate::fl!("status-m365-connected", user = user_display)
                     } else {
                         crate::fl!("status-m365-connected-anonymous")
@@ -234,8 +234,8 @@ impl PaneController {
 
             // Part 2: OneDrive Personal connection status
             if let Some(auth) = &state.services.onedrive_personal_auth_service {
-                if auth.is_authenticated() {
-                    let msg = if let Some(user_display) = auth.get_user_display() {
+                if auth.is_authenticated().unwrap_or(false) {
+                    let msg = if let Some(user_display) = auth.get_user_display().unwrap_or(None) {
                         crate::fl!("status-odp-connected", user = user_display)
                     } else {
                         crate::fl!("status-odp-connected-anonymous")

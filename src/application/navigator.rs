@@ -282,7 +282,10 @@ impl Navigator {
             VirtualPath::SharePoint { .. } => {
                 #[allow(clippy::collapsible_if)]
                 if self.sharepoint_fs.is_none() {
-                    if let Some(auth) = self.auth_service.as_ref().filter(|a| a.is_authenticated())
+                    if let Some(auth) = self
+                        .auth_service
+                        .as_ref()
+                        .filter(|a| a.is_authenticated().unwrap_or(false))
                     {
                         // 動的に構築
                         let sp_fs =
@@ -312,7 +315,7 @@ impl Navigator {
                         if let Some(auth) = self
                             .onedrive_personal_auth_service
                             .as_ref()
-                            .filter(|a| a.is_authenticated())
+                            .filter(|a| a.is_authenticated().unwrap_or(false))
                         {
                             let odp_fs =
                                 crate::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
@@ -334,7 +337,7 @@ impl Navigator {
                         if let Some(auth) = self
                             .onedrive_business_auth_service
                             .as_ref()
-                            .filter(|a| a.is_authenticated())
+                            .filter(|a| a.is_authenticated().unwrap_or(false))
                         {
                             let odb_fs =
                                 crate::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(

@@ -48,7 +48,7 @@ pub unsafe fn handle(
                 let state = unsafe { &*state_ptr };
                 // Microsoft 365 (SharePoint + OneDrive for Business 統合)
                 if let Some(auth) = &state.services.auth_service {
-                    let is_auth = auth.is_authenticated();
+                    let is_auth = auth.is_authenticated().unwrap_or(false);
 
                     let login_state =
                         unsafe { GetMenuState(hmenu, IDM_NET_M365_LOGIN as u32, MF_BYCOMMAND) };
@@ -88,7 +88,7 @@ pub unsafe fn handle(
 
                 // OneDrive Personal
                 if let Some(odp_auth) = &state.services.onedrive_personal_auth_service {
-                    let is_odp_auth = odp_auth.is_authenticated();
+                    let is_odp_auth = odp_auth.is_authenticated().unwrap_or(false);
                     let odp_login_state =
                         unsafe { GetMenuState(hmenu, IDM_NET_ODP_LOGIN as u32, MF_BYCOMMAND) };
                     let odp_logout_state =
@@ -195,7 +195,7 @@ pub unsafe fn handle(
                     .services
                     .auth_service
                     .as_ref()
-                    .is_some_and(|a| a.is_authenticated())
+                    .is_some_and(|a| a.is_authenticated().unwrap_or(false))
                 {
                     let interval = crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL
                         .as_millis() as u32;

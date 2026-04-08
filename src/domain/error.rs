@@ -38,6 +38,9 @@ pub enum AppError {
     #[error("Unknown error: {0}")]
     Unknown(String),
 
+    #[error("Internal error: {0}")]
+    InternalError(String),
+
     #[error("SharePoint error: {0}")]
     SharePointError(String),
     #[error("OneDrive error: {0}")]
@@ -74,6 +77,7 @@ impl AppError {
             AppError::ArchiveError(_) => "error-archive-error",
             AppError::ConfigError(_) => "error-config-error",
             AppError::Unknown(_) => "error-unknown",
+            AppError::InternalError(_) => "error-unknown",
             AppError::SharePointError(_) => "error-sharepoint",
             AppError::OneDriveError(_) => "error-onedrive",
             AppError::Unsupported => "error-unsupported",
