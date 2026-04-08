@@ -52,7 +52,10 @@ impl NetworkHandler {
     fn handle_m365_login(window: HWND, state: &mut WindowState) {
         if let Some(auth) = state.services.auth_service.clone() {
             // Already authenticated check
-            if auth.is_authenticated().unwrap_or(false) {
+            if auth.is_authenticated().unwrap_or_else(|e| {
+                log::error!("is_authenticated failed: {e}");
+                false
+            }) {
                 // 認証済みの場合でも FS が未作成であれば作成する（ODB ログイン後に SP を開く場合など）
                 if state.services.sharepoint_fs.is_none() {
                     use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
@@ -205,7 +208,10 @@ impl NetworkHandler {
 
     fn handle_odp_login(window: HWND, state: &mut WindowState) {
         if let Some(auth) = state.services.onedrive_personal_auth_service.clone() {
-            if auth.is_authenticated().unwrap_or(false) {
+            if auth.is_authenticated().unwrap_or_else(|e| {
+                log::error!("is_authenticated failed: {e}");
+                false
+            }) {
                 log::info!("OneDrive Personal is already logged in, skipping login flow.");
                 return;
             }

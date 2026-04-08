@@ -48,7 +48,10 @@ pub unsafe fn handle(
                 let state = unsafe { &*state_ptr };
                 // Microsoft 365 (SharePoint + OneDrive for Business 統合)
                 if let Some(auth) = &state.services.auth_service {
-                    let is_auth = auth.is_authenticated().unwrap_or(false);
+                    let is_auth = auth.is_authenticated().unwrap_or_else(|e| {
+                        log::error!("is_authenticated failed: {e}");
+                        false
+                    });
 
                     let login_state =
                         unsafe { GetMenuState(hmenu, IDM_NET_M365_LOGIN as u32, MF_BYCOMMAND) };
@@ -88,7 +91,10 @@ pub unsafe fn handle(
 
                 // OneDrive Personal
                 if let Some(odp_auth) = &state.services.onedrive_personal_auth_service {
-                    let is_odp_auth = odp_auth.is_authenticated().unwrap_or(false);
+                    let is_odp_auth = odp_auth.is_authenticated().unwrap_or_else(|e| {
+                        log::error!("is_authenticated failed: {e}");
+                        false
+                    });
                     let odp_login_state =
                         unsafe { GetMenuState(hmenu, IDM_NET_ODP_LOGIN as u32, MF_BYCOMMAND) };
                     let odp_logout_state =

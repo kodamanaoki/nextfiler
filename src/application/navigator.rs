@@ -280,20 +280,16 @@ impl Navigator {
                 Ok(self.shell_fs.clone())
             }
             VirtualPath::SharePoint { .. } => {
-                #[allow(clippy::collapsible_if)]
-                if self.sharepoint_fs.is_none() {
-                    if let Some(auth) = self
-                        .auth_service
-                        .as_ref()
-                        .filter(|a| a.is_authenticated().unwrap_or(false))
-                    {
-                        // 動的に構築
-                        let sp_fs =
-                            crate::infrastructure::sharepoint_filesystem::SharePointFileSystem::new(
-                                auth.clone(),
-                            );
-                        self.sharepoint_fs = Some(Arc::new(sp_fs));
-                    }
+                if self.sharepoint_fs.is_none()
+                    && let Some(auth) = self.auth_service.as_ref()
+                    && auth.is_authenticated()?
+                {
+                    // 動的に構築
+                    let sp_fs =
+                        crate::infrastructure::sharepoint_filesystem::SharePointFileSystem::new(
+                            auth.clone(),
+                        );
+                    self.sharepoint_fs = Some(Arc::new(sp_fs));
                 }
 
                 let sp_fs = self.sharepoint_fs.as_ref().ok_or_else(|| {
@@ -310,20 +306,16 @@ impl Navigator {
                 let is_personal = url.contains("onedrive.live.com") || url.contains("1drv.ms");
 
                 if is_personal {
-                    #[allow(clippy::collapsible_if)]
-                    if self.onedrive_personal_fs.is_none() {
-                        if let Some(auth) = self
-                            .onedrive_personal_auth_service
-                            .as_ref()
-                            .filter(|a| a.is_authenticated().unwrap_or(false))
-                        {
-                            let odp_fs =
-                                crate::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
-                                    auth.clone(),
-                                    crate::infrastructure::onedrive_filesystem::OneDriveType::Personal,
-                                );
-                            self.onedrive_personal_fs = Some(Arc::new(odp_fs));
-                        }
+                    if self.onedrive_personal_fs.is_none()
+                        && let Some(auth) = self.onedrive_personal_auth_service.as_ref()
+                        && auth.is_authenticated()?
+                    {
+                        let odp_fs =
+                            crate::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
+                                auth.clone(),
+                                crate::infrastructure::onedrive_filesystem::OneDriveType::Personal,
+                            );
+                        self.onedrive_personal_fs = Some(Arc::new(odp_fs));
                     }
                     let odp_fs = self.onedrive_personal_fs.as_ref().ok_or_else(|| {
                         AppError::OneDriveError(
@@ -332,20 +324,16 @@ impl Navigator {
                     })?;
                     Ok(odp_fs.clone())
                 } else {
-                    #[allow(clippy::collapsible_if)]
-                    if self.onedrive_business_fs.is_none() {
-                        if let Some(auth) = self
-                            .onedrive_business_auth_service
-                            .as_ref()
-                            .filter(|a| a.is_authenticated().unwrap_or(false))
-                        {
-                            let odb_fs =
-                                crate::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
-                                    auth.clone(),
-                                    crate::infrastructure::onedrive_filesystem::OneDriveType::Business,
-                                );
-                            self.onedrive_business_fs = Some(Arc::new(odb_fs));
-                        }
+                    if self.onedrive_business_fs.is_none()
+                        && let Some(auth) = self.onedrive_business_auth_service.as_ref()
+                        && auth.is_authenticated()?
+                    {
+                        let odb_fs =
+                            crate::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
+                                auth.clone(),
+                                crate::infrastructure::onedrive_filesystem::OneDriveType::Business,
+                            );
+                        self.onedrive_business_fs = Some(Arc::new(odb_fs));
                     }
                     let odb_fs = self.onedrive_business_fs.as_ref().ok_or_else(|| {
                         AppError::OneDriveError(
