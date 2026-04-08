@@ -28,27 +28,36 @@ impl AuthService {
         let token = self.provider.login(&self.config, parent)?;
         self.storage.save(&token)?;
         let cloned = token.clone();
-        *self.current_token.lock().unwrap() = Some(token);
+        *self
+            .current_token
+            .lock()
+            .map_err(|_| AppError::InternalError("Mutex poisoned".into()))? = Some(token);
         Ok(cloned)
     }
 
     /// ログアウト
     pub fn logout(&self) -> Result<(), AppError> {
-        *self.current_token.lock().unwrap() = None;
+        *self
+            .current_token
+            .lock()
+            .map_err(|_| AppError::InternalError("Mutex poisoned".into()))? = None;
         self.storage.clear()
     }
 
-    pub fn is_authenticated(&self) -> bool {
-        self.current_token
+    pub fn is_authenticated(&self) -> Result<bool, AppError> {
+        let guard = self
+            .current_token
             .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|t| !t.is_expired())
+            .map_err(|_| AppError::InternalError("Mutex poisoned".into()))?;
+        Ok(guard.as_ref().is_some_and(|t| !t.is_expired()))
     }
 
     /// 有効なアクセストークンを取得（必要に応じて自動リフレッシュ）
     pub fn get_access_token(&self) -> Result<String, AppError> {
-        let mut guard = self.current_token.lock().unwrap();
+        let mut guard = self
+            .current_token
+            .lock()
+            .map_err(|_| AppError::InternalError("Mutex poisoned".into()))?;
         if let Some(ref token) = *guard {
             if !token.needs_refresh() {
                 return Ok(token.access_token.clone());
@@ -80,7 +89,10 @@ impl AuthService {
     pub fn try_background_refresh(&self) -> Result<bool, AppError> {
         // 現在のトークンの状態確認フェーズ (ロック最小化)
         let rt = {
-            let guard = self.current_token.lock().unwrap();
+            let guard = self
+                .current_token
+                .lock()
+                .map_err(|_| AppError::InternalError("Mutex poisoned".into()))?;
             match &*guard {
                 Some(token) => {
                     if !token.needs_refresh() {
@@ -98,12 +110,18 @@ impl AuthService {
                 Ok(new_token) => {
                     let _ = self.storage.save(&new_token);
                     // 新しいトークンの書き込み
-                    let mut guard = self.current_token.lock().unwrap();
+                    let mut guard = self
+                        .current_token
+                        .lock()
+                        .map_err(|_| AppError::InternalError("Mutex poisoned".into()))?;
                     *guard = Some(new_token);
                     Ok(true)
                 }
                 Err(e) => {
-                    let mut guard = self.current_token.lock().unwrap();
+                    let mut guard = self
+                        .current_token
+                        .lock()
+                        .map_err(|_| AppError::InternalError("Mutex poisoned".into()))?;
                     *guard = None; // 失敗時はセッション破棄
                     Err(AppError::AuthenticationError(format!(
                         "バックグラウンドリフレッシュ失敗: {}",
@@ -122,7 +140,10 @@ impl AuthService {
     pub fn try_restore_session(&self) -> Result<bool, AppError> {
         if let Some(token) = self.storage.load()? {
             if !token.is_expired() {
-                *self.current_token.lock().unwrap() = Some(token);
+                *self
+                    .current_token
+                    .lock()
+                    .map_err(|_| AppError::InternalError("Mutex poisoned".into()))? = Some(token);
                 return Ok(true);
             }
             // 期限切れの場合はリフレッシュを試みる
@@ -130,7 +151,11 @@ impl AuthService {
                 match self.provider.refresh(&self.config, rt) {
                     Ok(new_token) => {
                         let _ = self.storage.save(&new_token);
-                        *self.current_token.lock().unwrap() = Some(new_token);
+                        *self
+                            .current_token
+                            .lock()
+                            .map_err(|_| AppError::InternalError("Mutex poisoned".into()))? =
+                            Some(new_token);
                         return Ok(true);
                     }
                     Err(e) => {
@@ -152,12 +177,14 @@ impl AuthService {
         Ok(false)
     }
 
-    pub fn get_user_display(&self) -> Option<String> {
-        self.current_token
+    pub fn get_user_display(&self) -> Result<Option<String>, AppError> {
+        let guard = self
+            .current_token
             .lock()
-            .unwrap()
+            .map_err(|_| AppError::InternalError("Mutex poisoned".into()))?;
+        Ok(guard
             .as_ref()
-            .and_then(|t| t.user_display_name.clone().or_else(|| t.user_email.clone()))
+            .and_then(|t| t.user_display_name.clone().or_else(|| t.user_email.clone())))
     }
 }
 
@@ -220,16 +247,20 @@ mod tests {
 
     impl TokenStorage for MockStorage {
         fn save(&self, token: &AuthToken) -> Result<(), AppError> {
-            *self.stored.lock().unwrap() = Some(token.clone());
+            *self.stored.lock().expect("MockStorage lock poisoned") = Some(token.clone());
             Ok(())
         }
 
         fn load(&self) -> Result<Option<AuthToken>, AppError> {
-            Ok(self.stored.lock().unwrap().clone())
+            Ok(self
+                .stored
+                .lock()
+                .expect("MockStorage lock poisoned")
+                .clone())
         }
 
         fn clear(&self) -> Result<(), AppError> {
-            *self.stored.lock().unwrap() = None;
+            *self.stored.lock().expect("MockStorage lock poisoned") = None;
             Ok(())
         }
     }
@@ -255,7 +286,7 @@ mod tests {
     #[test]
     fn test_initial_state_is_unauthenticated() {
         let svc = make_service("token-sp", ServiceType::SharePoint);
-        assert!(!svc.is_authenticated());
+        assert!(!svc.is_authenticated().unwrap());
     }
 
     #[test]
@@ -263,16 +294,16 @@ mod tests {
         let svc = make_service("token-sp", ServiceType::SharePoint);
         let token = svc.start_login(None).unwrap();
         assert_eq!(token.access_token, "token-sp");
-        assert!(svc.is_authenticated());
+        assert!(svc.is_authenticated().unwrap());
     }
 
     #[test]
     fn test_logout_clears_authentication() {
         let svc = make_service("token-sp", ServiceType::SharePoint);
         svc.start_login(None).unwrap();
-        assert!(svc.is_authenticated());
+        assert!(svc.is_authenticated().unwrap());
         svc.logout().unwrap();
-        assert!(!svc.is_authenticated());
+        assert!(!svc.is_authenticated().unwrap());
     }
 
     // ──────────────────────────────────────────────────
@@ -287,9 +318,12 @@ mod tests {
         // SharePoint のみログイン
         sp_svc.start_login(None).unwrap();
 
-        assert!(sp_svc.is_authenticated(), "SharePoint は認証済みであるべき");
         assert!(
-            !od_svc.is_authenticated(),
+            sp_svc.is_authenticated().unwrap(),
+            "SharePoint は認証済みであるべき"
+        );
+        assert!(
+            !od_svc.is_authenticated().unwrap(),
             "OneDrive は未認証のままであるべき"
         );
     }
@@ -306,11 +340,11 @@ mod tests {
         sp_svc.logout().unwrap();
 
         assert!(
-            !sp_svc.is_authenticated(),
+            !sp_svc.is_authenticated().unwrap(),
             "SharePoint はログアウト済みであるべき"
         );
         assert!(
-            od_svc.is_authenticated(),
+            od_svc.is_authenticated().unwrap(),
             "OneDrive は認証済みのままであるべき"
         );
     }
@@ -350,9 +384,9 @@ mod tests {
 
         // OneDrive Business をログアウトしても他には影響しない
         odb_svc.logout().unwrap();
-        assert!(sp_svc.is_authenticated());
-        assert!(!odb_svc.is_authenticated());
-        assert!(odp_svc.is_authenticated());
+        assert!(sp_svc.is_authenticated().unwrap());
+        assert!(!odb_svc.is_authenticated().unwrap());
+        assert!(odp_svc.is_authenticated().unwrap());
     }
 
     // ──────────────────────────────────────────────────
@@ -368,11 +402,11 @@ mod tests {
         business_svc.start_login(None).unwrap();
 
         assert!(
-            business_svc.is_authenticated(),
+            business_svc.is_authenticated().unwrap(),
             "Business は認証済みであるべき"
         );
         assert!(
-            !personal_svc.is_authenticated(),
+            !personal_svc.is_authenticated().unwrap(),
             "Personal は未認証のままであるべき"
         );
         assert_eq!(business_svc.get_access_token().unwrap(), "odb-token");
@@ -391,11 +425,11 @@ mod tests {
         personal_svc.start_login(None).unwrap();
 
         assert!(
-            !business_svc.is_authenticated(),
+            !business_svc.is_authenticated().unwrap(),
             "Business は未認証のままであるべき"
         );
         assert!(
-            personal_svc.is_authenticated(),
+            personal_svc.is_authenticated().unwrap(),
             "Personal は認証済みであるべき"
         );
         assert_eq!(personal_svc.get_access_token().unwrap(), "odp-token");
@@ -414,13 +448,16 @@ mod tests {
 
         sp_svc.start_login(None).unwrap();
 
-        assert!(sp_svc.is_authenticated(), "SharePoint は認証済みであるべき");
         assert!(
-            !odb_svc.is_authenticated(),
+            sp_svc.is_authenticated().unwrap(),
+            "SharePoint は認証済みであるべき"
+        );
+        assert!(
+            !odb_svc.is_authenticated().unwrap(),
             "OneDrive Business は未認証のままであるべき"
         );
         assert!(
-            !odp_svc.is_authenticated(),
+            !odp_svc.is_authenticated().unwrap(),
             "OneDrive Personal は未認証のままであるべき"
         );
     }
@@ -542,7 +579,10 @@ mod tests {
         svc.start_login(None).unwrap();
 
         // リフレッシュ前も認証済み（ただしトークンはリフレッシュマージン内）
-        assert!(svc.is_authenticated(), "ログイン後は認証済みであるべき");
+        assert!(
+            svc.is_authenticated().unwrap(),
+            "ログイン後は認証済みであるべき"
+        );
 
         // バックグラウンドリフレッシュを実行
         let refreshed = svc.try_background_refresh().unwrap();
@@ -550,7 +590,7 @@ mod tests {
 
         // リフレッシュ後も認証済みのまま
         assert!(
-            svc.is_authenticated(),
+            svc.is_authenticated().unwrap(),
             "リフレッシュ後も is_authenticated() が true を返すべき"
         );
         assert_eq!(
