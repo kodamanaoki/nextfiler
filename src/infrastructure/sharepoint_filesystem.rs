@@ -49,13 +49,7 @@ use std::sync::RwLock;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-/// Files up to this size use the simple PUT endpoint (Graph API limit: 4 MB).
-const SIMPLE_UPLOAD_LIMIT: usize = 4 * 1024 * 1024;
-/// Each upload-session chunk must be a multiple of 320 KiB; 4 × 320 KiB ≈ 1.25 MiB gives
-/// fine-grained progress updates without excessive HTTP round-trips.
-const SESSION_CHUNK_SIZE: usize = 4 * 327_680; // 1.25 MiB = 4 × 320 KiB
-/// Maximum number of retry attempts for a failed chunk upload.
-const MAX_CHUNK_RETRIES: u32 = 3;
+use crate::infrastructure::upload_config::{MAX_CHUNK_RETRIES, SESSION_CHUNK_SIZE, SIMPLE_UPLOAD_LIMIT};
 
 /// Internal upload strategy for [`SharePointWriter`].
 enum SharePointUploadMode {

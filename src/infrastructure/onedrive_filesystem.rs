@@ -70,13 +70,7 @@ struct GraphMonitorResponse {
 }
 
 // ─── アップロード定数 ───────────────────────────────────────────────────────
-
-/// 4 MB 以下はシンプル PUT を使用（Graph API 制限）
-const SIMPLE_UPLOAD_LIMIT: usize = 4 * 1024 * 1024;
-/// チャンクサイズ: 320 KiB の倍数（4 × 320 KiB = 1.25 MiB）
-const SESSION_CHUNK_SIZE: usize = 4 * 327_680;
-/// チャンクアップロードの最大リトライ回数
-const MAX_CHUNK_RETRIES: u32 = 3;
+use crate::infrastructure::upload_config::{MAX_CHUNK_RETRIES, SESSION_CHUNK_SIZE, SIMPLE_UPLOAD_LIMIT};
 
 // ─── アップロード内部実装 ──────────────────────────────────────────────────
 
