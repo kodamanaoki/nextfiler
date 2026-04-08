@@ -2,6 +2,7 @@ use crate::domain::error::AppError;
 use crate::infrastructure::filetime_utils::system_time_to_filetime;
 use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
 use crate::infrastructure::local_filesystem::validation;
+use crate::infrastructure::local_filesystem::win32_error_codes;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use windows::Win32::Foundation::HWND;
@@ -93,7 +94,7 @@ pub fn create_dir(path: &Path, owner: Option<isize>) -> Result<(), AppError> {
         let op_res = file_op.PerformOperations();
         if let Err(e) = op_res {
             let code = e.code().0 as u32;
-            if code == 0x80270000 || code == 0x800704C7 {
+            if win32_error_codes::is_cancelled(code) {
                 return Err(AppError::OperationCancelled);
             }
             return Err(AppError::Io(e.into()));
@@ -140,7 +141,7 @@ pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(),
         let op_res = file_op.PerformOperations();
         if let Err(e) = op_res {
             let code = e.code().0 as u32;
-            if code == 0x80270000 || code == 0x800704C7 {
+            if win32_error_codes::is_cancelled(code) {
                 return Err(AppError::OperationCancelled);
             }
             return Err(AppError::Io(e.into()));
@@ -204,7 +205,7 @@ pub fn delete_items(
         }
         if let Err(e) = op_res {
             let code = e.code().0 as u32;
-            if code == 0x80270000 || code == 0x800704C7 {
+            if win32_error_codes::is_cancelled(code) {
                 return Err(AppError::OperationCancelled);
             }
             return Err(AppError::Io(e.into()));

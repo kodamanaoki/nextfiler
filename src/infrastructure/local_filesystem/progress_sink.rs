@@ -1,4 +1,5 @@
 use crate::domain::file_system::ProgressInfo;
+use crate::infrastructure::local_filesystem::win32_error_codes;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::{
@@ -45,8 +46,9 @@ impl ProgressSink {
         if let Some(token_ptr) = self.cancellation_token {
             let token = unsafe { &*token_ptr };
             if token.load(Ordering::Relaxed) {
-                // ERROR_CANCELLED (0x800704C7)
-                return Err(windows::core::Error::from(HRESULT(0x800704C7u32 as i32)));
+                return Err(windows::core::Error::from(HRESULT(
+                    win32_error_codes::HRESULT_USER_CANCELLED as i32,
+                )));
             }
         }
         Ok(())
