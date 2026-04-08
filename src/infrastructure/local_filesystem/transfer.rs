@@ -1,6 +1,7 @@
 use crate::domain::error::AppError;
 use crate::infrastructure::local_filesystem::progress_sink::ProgressSink;
 use crate::infrastructure::local_filesystem::validation;
+use crate::infrastructure::local_filesystem::win32_error_codes;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
@@ -81,7 +82,7 @@ pub fn copy_items(
         }
         if let Err(e) = op_result {
             let code = e.code().0 as u32;
-            if code == 0x80270000 || code == 0x800704C7 {
+            if win32_error_codes::is_cancelled(code) {
                 return Err(AppError::OperationCancelled);
             }
             return Err(AppError::Io(e.into()));
@@ -160,7 +161,7 @@ pub fn move_items(
         }
         if let Err(e) = op_res {
             let code = e.code().0 as u32;
-            if code == 0x80270000 || code == 0x800704C7 {
+            if win32_error_codes::is_cancelled(code) {
                 return Err(AppError::OperationCancelled);
             }
             return Err(AppError::Io(e.into()));

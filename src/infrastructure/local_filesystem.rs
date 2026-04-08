@@ -13,6 +13,7 @@ pub mod query;
 pub mod shell_action;
 pub mod transfer;
 pub mod validation;
+pub mod win32_error_codes;
 
 #[cfg(test)]
 #[path = "local_filesystem/tests.rs"]
