@@ -13,18 +13,12 @@ impl AuthTokenProvider for DummyProvider {
         Ok(AuthToken {
             access_token: "dummy_token".to_string(),
             refresh_token: None,
-            expires_at: Some(
-                std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
-            ),
+            expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
             user_email: None,
             user_display_name: None,
         })
     }
-    fn refresh(
-        &self,
-        _config: &AuthConfig,
-        _refresh_token: &str,
-    ) -> Result<AuthToken, AppError> {
+    fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
         Err(AppError::AuthenticationError("Not supported".to_string()))
     }
 }
@@ -259,9 +253,7 @@ async fn test_copy_item_async() {
     let _mock_copy = server
         .mock(
             "POST",
-            mockito::Matcher::Regex(
-                r"^/drives/drive1/root:/folder/file\.txt:/copy".to_string(),
-            ),
+            mockito::Matcher::Regex(r"^/drives/drive1/root:/folder/file\.txt:/copy".to_string()),
         )
         .match_body(mockito::Matcher::Json(serde_json::json!({
             "parentReference": {
@@ -317,9 +309,7 @@ async fn test_copy_item_async_polling() {
     let _mock_copy = server
         .mock(
             "POST",
-            mockito::Matcher::Regex(
-                r"^/drives/drive1/root:/folder/file\.txt:/copy".to_string(),
-            ),
+            mockito::Matcher::Regex(r"^/drives/drive1/root:/folder/file\.txt:/copy".to_string()),
         )
         .with_status(202)
         .with_header("Location", &monitor_url)

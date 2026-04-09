@@ -1,10 +1,10 @@
+use super::SharePointFileSystem;
+use super::models::{GraphItem, GraphResponse};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use super::SharePointFileSystem;
-use super::models::{GraphItem, GraphResponse};
 
 /// SharePoint 共有リンク（/:f:/s/ 等）かどうかを判定する。
 pub(super) fn is_sharing_url(url_str: &str) -> bool {
@@ -242,11 +242,7 @@ pub(super) async fn resolve_site_id(
     site_url: &str,
 ) -> Result<String, AppError> {
     let token = fs.get_token()?;
-    let url = format!(
-        "{}/sites/{}",
-        fs.base_url,
-        site_url.replacen('/', ":/", 1)
-    );
+    let url = format!("{}/sites/{}", fs.base_url, site_url.replacen('/', ":/", 1));
 
     let response = fs
         .client

@@ -5,8 +5,8 @@ use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
 pub mod api;
@@ -60,11 +60,7 @@ impl SharePointFileSystem {
         api::create_dir_async(self, parent_path, name).await
     }
 
-    async fn create_file_async(
-        &self,
-        parent_path: &Path,
-        name: &str,
-    ) -> Result<PathBuf, AppError> {
+    async fn create_file_async(&self, parent_path: &Path, name: &str) -> Result<PathBuf, AppError> {
         api::create_file_async(self, parent_path, name).await
     }
 
@@ -239,8 +235,8 @@ impl WritableFileSystem for SharePointFileSystem {
         // making a metadata API call, not streaming any file data.
         let (url, use_session) = block_on_async(async {
             let (site_url, drive_id_or_name, item_path) = sharing::parse_drive_path(path);
-            let drive_id = sharing::resolve_drive_id_cached(self, &site_url, &drive_id_or_name)
-                .await?;
+            let drive_id =
+                sharing::resolve_drive_id_cached(self, &site_url, &drive_id_or_name).await?;
 
             if item_path.is_empty() {
                 return Err(AppError::SharePointError(

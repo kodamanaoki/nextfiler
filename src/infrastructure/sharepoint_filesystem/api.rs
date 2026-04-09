@@ -1,17 +1,14 @@
+use super::SharePointFileSystem;
+use super::models::{GraphItem, GraphMonitorResponse, GraphResponse};
+use super::sharing;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
-use super::SharePointFileSystem;
-use super::models::{GraphItem, GraphMonitorResponse, GraphResponse};
-use super::sharing;
 
-pub(super) async fn exists_async(
-    fs: &SharePointFileSystem,
-    path: &Path,
-) -> Result<bool, AppError> {
+pub(super) async fn exists_async(fs: &SharePointFileSystem, path: &Path) -> Result<bool, AppError> {
     let (site_url, drive_id_or_name, item_path) = sharing::parse_drive_path(path);
     if drive_id_or_name.is_empty() {
         return Ok(false);
@@ -237,9 +234,7 @@ pub(super) async fn copy_item_async(
     src: &Path,
     dest_parent: &Path,
     new_name: Option<&str>,
-    progress_callback: Option<
-        &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
-    >,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     total_items: usize,
     item_index: usize,
