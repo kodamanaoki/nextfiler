@@ -112,6 +112,7 @@ pub(super) async fn create_upload_session(
 /// Background Tokio task that receives file chunks and uploads them to an
 /// already-created Graph API upload session.  Runs entirely on the existing
 /// Tokio runtime — no `block_on_async` is used here.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn background_upload_task(
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     result_tx: std::sync::mpsc::Sender<std::io::Result<()>>,
@@ -125,7 +126,14 @@ pub(super) async fn background_upload_task(
     let strategy = GraphApiChunkStrategy::new(client, upload_url, MAX_CHUNK_RETRIES);
     let uploader = ChunkUploader::new(strategy);
     uploader
-        .run(rx, result_tx, ack_tx, total_size, progress_callback, cancellation_token)
+        .run(
+            rx,
+            result_tx,
+            ack_tx,
+            total_size,
+            progress_callback,
+            cancellation_token,
+        )
         .await;
 }
 

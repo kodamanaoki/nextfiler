@@ -148,7 +148,12 @@ impl GraphApiChunkStrategy {
         }
     }
 
-    fn build_content_range(offset: u64, chunk_len: u64, is_last: bool, total_size: Option<u64>) -> String {
+    fn build_content_range(
+        offset: u64,
+        chunk_len: u64,
+        is_last: bool,
+        total_size: Option<u64>,
+    ) -> String {
         let range_end = offset + chunk_len - 1;
         let total_str = if let Some(t) = total_size {
             t.to_string()

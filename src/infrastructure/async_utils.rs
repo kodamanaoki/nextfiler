@@ -31,10 +31,8 @@ where
         match f(attempt).await {
             Ok(v) => return Ok(v),
             Err(e) if attempt < max_retries => {
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    500 * u64::from(attempt),
-                ))
-                .await;
+                tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
+                    .await;
                 let _ = e;
             }
             Err(e) => return Err(e),
