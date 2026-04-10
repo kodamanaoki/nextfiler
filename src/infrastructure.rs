@@ -1,5 +1,6 @@
 pub mod archive_filesystem;
 pub(crate) mod async_utils;
+pub(crate) mod chunk_uploader;
 pub mod auth;
 pub mod config_repository;
 pub mod filetime_utils;

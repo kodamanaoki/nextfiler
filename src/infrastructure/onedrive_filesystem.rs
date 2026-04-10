@@ -4,10 +4,11 @@ use crate::domain::file_system::{
     FileItem, FileSystem, FileType, ProgressInfo, WritableFileSystem,
 };
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::chunk_uploader::{ChunkUploader, GraphApiChunkStrategy};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// OneDrive の種別（個人用 / Business 用）
@@ -247,112 +248,21 @@ async fn create_upload_session(
 }
 
 /// バックグラウンドで Graph API のアップロードセッションへチャンクを送信するタスク。
-#[allow(clippy::too_many_arguments)]
 async fn background_upload_task(
-    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     result_tx: std::sync::mpsc::Sender<std::io::Result<()>>,
     ack_tx: std::sync::mpsc::Sender<()>,
     client: reqwest::Client,
     upload_url: String,
     total_size: Option<u64>,
     progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-    cancellation_token: Option<Arc<std::sync::atomic::AtomicBool>>,
+    cancellation_token: Option<Arc<AtomicBool>>,
 ) {
-    let mut offset: u64 = 0;
-    let mut upload_result: std::io::Result<()> = Ok(());
-
-    let mut pending: Option<Vec<u8>> = rx.recv().await;
-
-    loop {
-        let chunk = match pending.take() {
-            None => break,
-            Some(c) => c,
-        };
-
-        if cancellation_token
-            .as_ref()
-            .is_some_and(|t| t.load(Ordering::Relaxed))
-        {
-            upload_result = Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "Upload cancelled",
-            ));
-            break;
-        }
-
-        let (peek, peek_is_last) = match rx.try_recv() {
-            Ok(next_chunk) => (Some(next_chunk), false),
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => (None, true),
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => (None, false),
-        };
-
-        let chunk_len = chunk.len() as u64;
-        let range_end = offset + chunk_len - 1;
-        let total_str = if let Some(t) = total_size {
-            t.to_string()
-        } else if peek_is_last {
-            (offset + chunk_len).to_string()
-        } else {
-            "*".to_string()
-        };
-        let range = format!("bytes {}-{}/{}", offset, range_end, total_str);
-
-        let mut attempt = 0u32;
-        let chunk_result: std::io::Result<()> = loop {
-            attempt += 1;
-            let resp = client
-                .put(&upload_url)
-                .header("Content-Range", &range)
-                .header("Content-Length", chunk_len.to_string())
-                .body(chunk.clone())
-                .send()
-                .await;
-
-            match resp {
-                Err(_e) if attempt < MAX_CHUNK_RETRIES => {
-                    tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
-                }
-                Err(e) => break Err(std::io::Error::other(e.to_string())),
-                Ok(r) => {
-                    let status = r.status();
-                    if status.is_success() {
-                        break Ok(());
-                    } else if status.is_server_error() && attempt < MAX_CHUNK_RETRIES {
-                        tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
-                    } else {
-                        let body = r.text().await.unwrap_or_default();
-                        break Err(std::io::Error::other(format!(
-                            "Upload chunk failed ({}): {}",
-                            range, body
-                        )));
-                    }
-                }
-            }
-        };
-
-        match chunk_result {
-            Ok(()) => {
-                offset += chunk_len;
-                if let Some(cb) = &progress_callback {
-                    cb(chunk_len);
-                }
-                let _ = ack_tx.send(());
-                pending = if peek.is_some() {
-                    peek
-                } else {
-                    rx.recv().await
-                };
-            }
-            Err(e) => {
-                upload_result = Err(e);
-                drop(peek);
-                while rx.recv().await.is_some() {}
-                break;
-            }
-        }
-    }
-
-    let _ = result_tx.send(upload_result);
+    let strategy = GraphApiChunkStrategy::new(client, upload_url, MAX_CHUNK_RETRIES);
+    let uploader = ChunkUploader::new(strategy);
+    uploader
+        .run(rx, result_tx, ack_tx, total_size, progress_callback, cancellation_token)
+        .await;
 }
 
 // ─── OneDriveStreamingReader ──────────────────────────────────────────────
