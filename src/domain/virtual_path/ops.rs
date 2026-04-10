@@ -1,5 +1,5 @@
-use super::url_normalizer::{normalize_path_buf, normalize_url_path};
 use super::VirtualPath;
+use super::url_normalizer::{normalize_path_buf, normalize_url_path};
 
 /// パス操作の責務を定義するtrait
 pub trait VirtualPathOps {
