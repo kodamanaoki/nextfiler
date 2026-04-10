@@ -1,5 +1,13 @@
-use log::debug;
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
+
+mod display;
+mod ops;
+mod parser;
+mod url_normalizer;
+
+pub use display::VirtualPathDisplay;
+pub use ops::VirtualPathOps;
+pub use url_normalizer::normalize_path_buf;
 
 /// 仮想パスを表す列挙型
 /// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う
@@ -27,73 +35,7 @@ pub enum VirtualPath {
 }
 
 impl VirtualPath {
-    /// 文字列がシェルパーシング名（`::{GUID}` または `shell:` 形式）かどうかを判定する。
-    /// `from_string` および FS 振り分けロジックと判定条件を統一するために使用する。
-    pub fn is_shell_parsing_name(s: &str) -> bool {
-        s.starts_with("::{") || s.starts_with("shell:")
-    }
-
-    /// 文字列から生成（ShellのParsing nameか判断する）
-    /// ユーザー入力のエンコード済み・未エンコードのどちらの https:// URL も受け入れる。
-    pub fn from_string(path_str: &str) -> Self {
-        debug!("[VirtualPath::from_string] input: {:?}", path_str);
-        if Self::is_shell_parsing_name(path_str) {
-            debug!("[VirtualPath::from_string] → Shell");
-            Self::Shell(path_str.to_string())
-        } else if Self::is_onedrive_url(path_str) {
-            debug!("[VirtualPath::from_string] → OneDrive branch");
-            // 共有リンク（/:f:/g/ 等）は正規化をスキップしてそのまま格納する
-            // normalize_https_url_for_input が `:f:` → `%3Af%3A` に壊し is_sharing_url が検出不能になるのを防ぐ
-            if Self::is_sharepoint_sharing_url(path_str) {
-                debug!("[VirtualPath::from_string] → OneDrive sharing link (skip normalize)");
-                return Self::OneDrive {
-                    url: path_str.to_string(),
-                };
-            }
-            // ポータルURLの ?id= クエリパラメータを正規のパスに変換する
-            // 例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
-            //     → "https://tenant-my.sharepoint.com/personal/user/Documents/Folder1"
-            // まずパスセグメントを正規化（decode→encode の冪等変換）してからクエリを解決する
-            let normalized = Self::normalize_https_url_for_input(path_str);
-            debug!(
-                "[VirtualPath::from_string] normalized (OneDrive): {:?}",
-                normalized
-            );
-            let url = Self::resolve_onedrive_id_query(&normalized).unwrap_or(normalized);
-            debug!("[VirtualPath::from_string] stored OneDrive url: {:?}", url);
-            Self::OneDrive { url }
-        } else if Self::is_sharepoint_url(path_str) {
-            if Self::is_sharepoint_sharing_url(path_str) {
-                // 共有リンク（/:f:/s/ 等）は正規化をスキップしてそのまま格納する
-                // ?e=xxx のクエリ文字列も保持する
-                debug!("[VirtualPath::from_string] → SharePoint sharing link (skip normalize)");
-                Self::SharePoint {
-                    url: path_str.to_string(),
-                }
-            } else {
-                debug!("[VirtualPath::from_string] → SharePoint branch");
-                let normalized = Self::normalize_https_url_for_input(path_str);
-                debug!(
-                    "[VirtualPath::from_string] normalized (SharePoint): {:?}",
-                    normalized
-                );
-                let result = Self::parse_sharepoint_from_https(&normalized);
-                debug!("[VirtualPath::from_string] stored SharePoint: {:?}", result);
-                result
-            }
-        } else if path_str.starts_with("//") && !path_str.starts_with("///") {
-            // //server/share 形式を \\server\share に正規化する
-            let normalized = path_str.replace('/', "\\");
-            debug!(
-                "[VirtualPath::from_string] → UNC (normalized): {:?}",
-                normalized
-            );
-            Self::Physical(PathBuf::from(normalized))
-        } else {
-            debug!("[VirtualPath::from_string] → Physical");
-            Self::Physical(PathBuf::from(path_str))
-        }
-    }
+    // ─── コンストラクタ ───────────────────────────────────────────────────
 
     /// 物理パスから生成
     pub fn from_physical(path: PathBuf) -> Self {
@@ -113,272 +55,7 @@ impl VirtualPath {
         Self::Shell(parsing_name)
     }
 
-    /// 文字列化されたパスを取得（内部表示用）
-    /// 圧縮ファイル内のパスは "path/to/archive.zip/internal/path" のように連結される
-    /// SharePoint / OneDrive の URL はパーセントエンコード済み形式で返す
-    pub fn display_path(&self) -> String {
-        match self {
-            Self::Physical(p) => p.to_string_lossy().to_string(),
-            Self::Archive {
-                archive_path,
-                internal_path,
-            } => {
-                let archive_str = archive_path.to_string_lossy();
-                let internal_str = internal_path.to_string_lossy();
-                if internal_str.is_empty() {
-                    archive_str.to_string()
-                } else {
-                    // Windowsのセパレータを使用
-                    format!("{}\\{}", archive_str, internal_str)
-                }
-            }
-            Self::Shell(s) => s.clone(),
-            Self::SharePoint { url } => url.clone(),
-            Self::OneDrive { url } => url.clone(),
-        }
-    }
-
-    /// アドレスバー表示用のパス文字列を返す。
-    /// SharePoint / OneDrive URL のパスセグメントをデコードして人が読みやすい形式にする。
-    /// 例: "https://tenant.sharepoint.com/sites/Team/Shared%20Documents"
-    ///    → "https://tenant.sharepoint.com/sites/Team/Shared Documents"
-    pub fn address_bar_path(&self) -> String {
-        match self {
-            Self::SharePoint { url } | Self::OneDrive { url } => {
-                if let Ok(parsed) = url::Url::parse(url) {
-                    let host = match parsed.host_str() {
-                        Some(h) => h.to_string(),
-                        None => return url.clone(),
-                    };
-                    let decoded_path = parsed
-                        .path_segments()
-                        .map(|segs| {
-                            segs.map(|s| {
-                                urlencoding::decode(s)
-                                    .map(|c| c.into_owned())
-                                    .unwrap_or_else(|_| s.to_string())
-                            })
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("/")
-                        })
-                        .unwrap_or_default();
-                    if decoded_path.is_empty() {
-                        format!("https://{}", host)
-                    } else {
-                        format!("https://{}/{}", host, decoded_path)
-                    }
-                } else {
-                    url.clone()
-                }
-            }
-            _ => self.display_path(),
-        }
-    }
-
-    /// 親パスを取得
-    pub fn parent(&self) -> Option<Self> {
-        match self {
-            Self::Physical(p) => {
-                if let Some(parent) = p.parent() {
-                    Some(Self::Physical(parent.to_path_buf()))
-                } else if p.is_absolute() && p.components().next().is_some() {
-                    // ドライブ直下（C:\ 等）の親は「PC」
-                    Some(Self::Shell(
-                        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string(),
-                    ))
-                } else {
-                    None
-                }
-            }
-            Self::Archive {
-                archive_path,
-                internal_path,
-            } => {
-                let internal_str = internal_path.to_string_lossy();
-                if internal_str.is_empty() || internal_str == "." {
-                    // ルート（圧縮ファイル自体）の親は、圧縮ファイルのあるディレクトリ（物理パス）
-                    archive_path
-                        .parent()
-                        .map(|p| Self::Physical(p.to_path_buf()))
-                } else {
-                    // 圧縮ファイル内の親へ移動
-                    let parent_internal = internal_path.parent().map(|p| p.to_path_buf());
-                    match parent_internal {
-                        Some(p) if p.as_os_str().is_empty() => {
-                            // 圧縮ファイルのルートへ
-                            Some(Self::Archive {
-                                archive_path: archive_path.clone(),
-                                internal_path: PathBuf::new(),
-                            })
-                        }
-                        Some(p) => Some(Self::Archive {
-                            archive_path: archive_path.clone(),
-                            internal_path: p,
-                        }),
-                        None => {
-                            // 内部パスが空でないのに親がない場合はルートへ（通常ここには来ないはずだが）
-                            Some(Self::Archive {
-                                archive_path: archive_path.clone(),
-                                internal_path: PathBuf::new(),
-                            })
-                        }
-                    }
-                }
-            }
-            Self::Shell(s) => {
-                // Shellパスの階層（バックスラッシュ区切り）がある場合に親を返す
-                if let Some(pos) = s.rfind('\\') {
-                    if pos > 0 {
-                        Some(Self::Shell(s[..pos].to_string()))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            Self::SharePoint { url } => {
-                let (site_url, library, item_path) = Self::parse_sharepoint_url_parts(url)?;
-                if item_path.is_empty() {
-                    // ライブラリルートからは上に行けない
-                    None
-                } else if let Some(pos) = item_path.rfind('/') {
-                    let parent_item = &item_path[..pos];
-                    Some(Self::SharePoint {
-                        url: Self::build_sharepoint_url(&site_url, &library, parent_item),
-                    })
-                } else {
-                    // item_path がシングルセグメント → ライブラリルートへ
-                    Some(Self::SharePoint {
-                        url: Self::build_sharepoint_url(&site_url, &library, ""),
-                    })
-                }
-            }
-            Self::OneDrive { url } => {
-                let parsed = url::Url::parse(url).ok()?;
-                let host = parsed.host_str()?.to_string();
-                let segments: Vec<String> = parsed
-                    .path_segments()?
-                    .map(|s| {
-                        urlencoding::decode(s)
-                            .map(|c| c.into_owned())
-                            .unwrap_or_else(|_| s.to_string())
-                    })
-                    .filter(|s| !s.is_empty())
-                    .collect();
-
-                if host.contains("-my.sharepoint.com") {
-                    // Business: /personal/{username}/{item...}
-                    // segments[0]="personal", segments[1]=username, segments[2..]=item_path
-                    // ルートは segments.len() <= 3（Documents フォルダまで）
-                    if segments.len() <= 3 {
-                        None
-                    } else {
-                        // デコード済みセグメントを再エンコードして URL を構築する。
-                        // デコード後の値をそのまま使うと `#` や `?` が URL 構造文字として
-                        // 誤解釈されるため、セグメント単位でパーセントエンコードする。
-                        let parent_path = segments[..segments.len() - 1]
-                            .iter()
-                            .map(|s| urlencoding::encode(s).into_owned())
-                            .collect::<Vec<_>>()
-                            .join("/");
-                        Some(Self::OneDrive {
-                            url: format!("https://{}/{}", host, parent_path),
-                        })
-                    }
-                } else {
-                    // Consumer: /Documents/folder/...
-                    // ルートは segments.len() <= 1
-                    if segments.len() <= 1 {
-                        None
-                    } else {
-                        // デコード済みセグメントを再エンコードして URL を構築する。
-                        let parent_path = segments[..segments.len() - 1]
-                            .iter()
-                            .map(|s| urlencoding::encode(s).into_owned())
-                            .collect::<Vec<_>>()
-                            .join("/");
-                        Some(Self::OneDrive {
-                            url: format!("https://{}/{}", host, parent_path),
-                        })
-                    }
-                }
-            }
-        }
-    }
-
-    /// 子パスを結合
-    pub fn join(&self, child: &str) -> Self {
-        match self {
-            Self::Physical(p) => Self::Physical(p.join(child)),
-            Self::Archive {
-                archive_path,
-                internal_path,
-            } => Self::Archive {
-                archive_path: archive_path.clone(),
-                internal_path: internal_path.join(child),
-            },
-            Self::Shell(s) => {
-                // Combining strings directly is generally unsafe for Shell parsing names, unless appropriately constructed.
-                // Assuming child is a parsing name relative to the current shell item.
-                Self::Shell(format!("{}\\{}", s, child))
-            }
-            Self::SharePoint { url } => Self::SharePoint {
-                // SharePoint / OneDrive URL はセグメントがパーセントエンコードされた形で格納されるため、
-                // 子名（デコード済みのファイル名）を encode してから連結する。
-                url: format!(
-                    "{}/{}",
-                    url.trim_end_matches('/'),
-                    urlencoding::encode(child)
-                ),
-            },
-            Self::OneDrive { url } => Self::OneDrive {
-                url: format!(
-                    "{}/{}",
-                    url.trim_end_matches('/'),
-                    urlencoding::encode(child)
-                ),
-            },
-        }
-    }
-
-    /// ファイル名（ディレクトリ名）を取得
-    pub fn file_name(&self) -> Option<String> {
-        match self {
-            Self::Physical(p) => p.file_name().map(|s| s.to_string_lossy().to_string()),
-            Self::Archive {
-                archive_path,
-                internal_path,
-            } => {
-                if internal_path.as_os_str().is_empty() {
-                    // ルート（圧縮ファイル自体）の親は、圧縮ファイルのあるディレクトリ（物理パス）
-                    // 圧縮ファイル名（xxx.zip）を返す
-                    archive_path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                } else {
-                    internal_path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                }
-            }
-            Self::Shell(s) => {
-                // 簡易的に最後のバックスラッシュ以降をファイル名（表示名）として扱う
-                // 正確にはCOMが必要
-                s.rsplit('\\').next().map(|n| n.to_string())
-            }
-            Self::SharePoint { url } | Self::OneDrive { url } => {
-                url.trim_end_matches('/').rsplit('/').next().map(|s| {
-                    // SharePoint / OneDrive URL のセグメントはパーセントエンコードされているため、
-                    // 表示用に URL デコードして返す（例: "Shared%20Documents" → "Shared Documents"）。
-                    urlencoding::decode(s)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_else(|_| s.to_string())
-                })
-            }
-        }
-    }
+    // ─── 型チェック ───────────────────────────────────────────────────────
 
     /// 圧縮ファイル内かどうか
     pub fn is_in_archive(&self) -> bool {
@@ -414,6 +91,8 @@ impl VirtualPath {
             _ => false,
         }
     }
+
+    // ─── 変換 ─────────────────────────────────────────────────────────────
 
     /// 物理パスとして取得できる場合は取得
     pub fn as_physical_path(&self) -> Option<&PathBuf> {
@@ -452,320 +131,49 @@ impl VirtualPath {
         self.display_path()
     }
 
+    // ─── 後方互換ラッパー（display trait） ───────────────────────────────
+    // これらのメソッドは VirtualPathDisplay trait の実装に委譲する。
+    // 既存の呼び出し元がトレイトをインポートせずに使えるようにするため残す。
+
+    /// 文字列化されたパスを取得（内部表示用）
+    /// 圧縮ファイル内のパスは "path/to/archive.zip/internal/path" のように連結される
+    /// SharePoint / OneDrive の URL はパーセントエンコード済み形式で返す
+    pub fn display_path(&self) -> String {
+        display::VirtualPathDisplay::display_path(self)
+    }
+
+    /// アドレスバー表示用のパス文字列を返す。
+    /// SharePoint / OneDrive URL のパスセグメントをデコードして人が読みやすい形式にする。
+    /// 例: "https://tenant.sharepoint.com/sites/Team/Shared%20Documents"
+    ///    → "https://tenant.sharepoint.com/sites/Team/Shared Documents"
+    pub fn address_bar_path(&self) -> String {
+        display::VirtualPathDisplay::address_bar_path(self)
+    }
+
+    // ─── 後方互換ラッパー（ops trait） ───────────────────────────────────
+    // これらのメソッドは VirtualPathOps trait の実装に委譲する。
+
+    /// 親パスを取得
+    pub fn parent(&self) -> Option<Self> {
+        ops::VirtualPathOps::parent(self)
+    }
+
+    /// 子パスを結合
+    pub fn join(&self, child: &str) -> Self {
+        ops::VirtualPathOps::join(self, child)
+    }
+
+    /// ファイル名（ディレクトリ名）を取得
+    pub fn file_name(&self) -> Option<String> {
+        ops::VirtualPathOps::file_name(self)
+    }
+
     /// パスを正規化して新しいインスタンスを返す
     /// - `.` (カレントディレクトリ) の削除
     /// - `..` (親ディレクトリ) の解決
     pub fn normalize(&self) -> Self {
-        match self {
-            Self::Physical(p) => Self::Physical(normalize_path_buf(p)),
-            Self::Archive {
-                archive_path,
-                internal_path,
-            } => Self::Archive {
-                archive_path: normalize_path_buf(archive_path),
-                internal_path: normalize_path_buf(internal_path),
-            },
-            Self::Shell(s) => Self::Shell(s.clone()),
-            Self::SharePoint { url } => {
-                // 共有リンク（/:f:/s/ 等）は normalize をスキップする
-                // parse_sharepoint_url_parts が `:f:` をライブラリ名として誤解釈し、
-                // build_sharepoint_url がクエリ文字列を消去するのを防ぐ
-                if Self::is_sharepoint_sharing_url(url) {
-                    return self.clone();
-                }
-                if let Some((site_url, library, item_path)) = Self::parse_sharepoint_url_parts(url)
-                {
-                    Self::SharePoint {
-                        url: Self::build_sharepoint_url(
-                            &site_url,
-                            &library,
-                            &normalize_url_path(&item_path),
-                        ),
-                    }
-                } else {
-                    self.clone()
-                }
-            }
-            Self::OneDrive { url } => {
-                // 共有リンク（/:f:/g/ 等）は normalize をスキップする
-                // normalize が `:f:` → `%3Af%3A` に壊し、かつ ?e=xxx を消去するのを防ぐ
-                if Self::is_sharepoint_sharing_url(url) {
-                    return self.clone();
-                }
-                if let Ok(parsed) = url::Url::parse(url) {
-                    let host = match parsed.host_str() {
-                        Some(h) => h.to_string(),
-                        None => return self.clone(),
-                    };
-                    // パスセグメントをデコードして正規化（`.` / `..` 解決）した後、
-                    // 再度エンコードして URL を組み立てる。
-                    // デコードした値をそのまま URL に埋め込むと `#` や `?` など
-                    // URL 構造文字が誤解釈されるため、セグメント単位でエンコードする。
-                    let path_segs: Vec<String> = parsed
-                        .path_segments()
-                        .map(|segs| {
-                            segs.map(|s| {
-                                urlencoding::decode(s)
-                                    .map(|c| c.into_owned())
-                                    .unwrap_or_else(|_| s.to_string())
-                            })
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                        })
-                        .unwrap_or_default();
-                    let normalized_decoded = normalize_url_path(&path_segs.join("/"));
-                    let normalized_encoded = normalized_decoded
-                        .split('/')
-                        .filter(|s| !s.is_empty())
-                        .map(|s| urlencoding::encode(s).into_owned())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    if normalized_encoded.is_empty() {
-                        Self::OneDrive {
-                            url: format!("https://{}", host),
-                        }
-                    } else {
-                        Self::OneDrive {
-                            url: format!("https://{}/{}", host, normalized_encoded),
-                        }
-                    }
-                } else {
-                    self.clone()
-                }
-            }
-        }
+        ops::VirtualPathOps::normalize(self)
     }
-
-    /// ユーザー入力の https:// URL を正規化する。
-    /// エンコード済み・未エンコードのどちらの入力も受け入れ、
-    /// 各パスセグメントをデコードしてから再エンコードする（冪等性を保つ）。
-    /// クエリ文字列 (? 以降) はそのまま保持する。
-    /// `#` はパス内のフォルダ名の一部として扱い、`%23` にエンコードする。
-    fn normalize_https_url_for_input(url_str: &str) -> String {
-        let rest = match url_str.strip_prefix("https://") {
-            Some(r) => r,
-            None => return url_str.to_string(),
-        };
-        // host と path_and_rest を分離（最初の '/' で区切る）
-        let (host, path_and_rest) = if let Some(pos) = rest.find('/') {
-            (&rest[..pos], &rest[pos..])
-        } else {
-            // パスなし（ホストのみ）
-            return url_str.to_string();
-        };
-        // path と query を分離（`#` はパスの一部として扱い分割しない）
-        let (path_str, query) = if let Some(pos) = path_and_rest.find('?') {
-            (&path_and_rest[..pos], &path_and_rest[pos..])
-        } else {
-            (path_and_rest, "")
-        };
-        // パスセグメントをデコードして再エンコード（decode→encode で冪等になる）
-        let encoded_path = path_str
-            .split('/')
-            .map(|seg| {
-                if seg.is_empty() {
-                    String::new()
-                } else {
-                    let decoded = urlencoding::decode(seg)
-                        .map(|c| c.into_owned())
-                        .unwrap_or_else(|_| seg.to_string());
-                    urlencoding::encode(&decoded).into_owned()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("/");
-        format!("https://{}{}{}", host, encoded_path, query)
-    }
-
-    /// OneDrive/SharePoint ポータルURLの `?id=` / `?viewid=` クエリパラメータを解決して正規のURLを返す。
-    ///
-    /// onedrive.live.com の場合:
-    ///   `viewid` パラメータは Graph API のアイテム ID であるため、
-    ///   `https://onedrive.live.com/items/{viewid}` 形式の URL を返す。
-    ///   `viewid` がない場合は `id` パラメータからパスを構築する（フォールバック）。
-    ///
-    /// その他の OneDrive/SharePoint URL:
-    ///   `id` パラメータのサーバー相対パスからパス形式 URL を構築する。
-    ///   例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
-    ///       → Some("https://tenant-my.sharepoint.com/personal/user/Documents/Folder1")
-    ///
-    /// `id` / `viewid` パラメータがない場合は None を返す。
-    fn resolve_onedrive_id_query(url_str: &str) -> Option<String> {
-        let parsed = url::Url::parse(url_str).ok()?;
-        let host = parsed.host_str()?;
-
-        // onedrive.live.com: viewid はアイテム ID → items/{id} 形式で格納する
-        if host == "onedrive.live.com" {
-            let viewid = parsed
-                .query_pairs()
-                .find(|(k, _)| k == "viewid")
-                .map(|(_, v)| v.into_owned());
-            if let Some(vid) = viewid.filter(|v| !v.is_empty()) {
-                return Some(format!("https://onedrive.live.com/items/{}", vid));
-            }
-        }
-
-        // それ以外: id パラメータからパスを構築する
-        // query_pairs() は自動的にパーセントデコードする
-        let id_value = parsed
-            .query_pairs()
-            .find(|(k, _)| k == "id")
-            .map(|(_, v)| v.into_owned())?;
-        // デコードされたパスをセグメント単位で再エンコードして URL を組み立てる。
-        // デコードされた値をそのまま URL に埋め込むと、フォルダ名中の `#` や `?`
-        // などが URL 構造文字として誤解釈される（例: `#` → フラグメント区切り）。
-        let encoded_path = id_value
-            .trim_start_matches('/')
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(|s| urlencoding::encode(s).into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
-        if encoded_path.is_empty() {
-            Some(format!("https://{}", host))
-        } else {
-            Some(format!("https://{}/{}", host, encoded_path))
-        }
-    }
-
-    fn is_onedrive_url(s: &str) -> bool {
-        if !s.starts_with("https://") {
-            return false;
-        }
-        // Consumer OneDrive
-        if s.contains("onedrive.live.com") {
-            return true;
-        }
-        // 個人用 OneDrive 短縮共有リンク（例: https://1drv.ms/f/c/...）
-        if s.contains("1drv.ms") {
-            return true;
-        }
-        // OneDrive for Business: -my.sharepoint.com かつ /sites/ や /teams/ を含まないもの
-        // （/personal/ パスも含むが、ルートURLも OneDrive として扱う）
-        s.contains("-my.sharepoint.com") && !s.contains("/sites/") && !s.contains("/teams/")
-    }
-
-    fn is_sharepoint_url(s: &str) -> bool {
-        s.starts_with("https://") && s.contains(".sharepoint.com")
-    }
-
-    /// SharePoint / OneDrive 共有リンクかどうかを判定する。
-    /// - SharePoint: /:X:/s/ または /:X:/g/ のパスセグメントを含む
-    /// - 個人用 OneDrive 短縮リンク: 1drv.ms ドメイン
-    pub fn is_sharepoint_sharing_url(s: &str) -> bool {
-        if s.contains("1drv.ms") {
-            return true;
-        }
-        s.contains("/:") && (s.contains(":/s/") || s.contains(":/g/"))
-    }
-
-    /// https:// URL を (site_url_without_scheme, library_name, item_path) に分割する
-    /// - site_url: "contoso.sharepoint.com/sites/Team"
-    /// - library_name: "Shared Documents" (URLデコード済み)
-    /// - item_path: "Reports/Q1.xlsx" (URLデコード済み、"/" 区切り)
-    pub fn parse_sharepoint_url_parts(url: &str) -> Option<(String, String, String)> {
-        let parsed = url::Url::parse(url).ok()?;
-        let host = parsed.host_str()?.to_string();
-        let path_segs: Vec<String> = parsed
-            .path_segments()?
-            .map(|s| {
-                urlencoding::decode(s)
-                    .map(|c| c.into_owned())
-                    .unwrap_or_else(|_| s.to_string())
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-
-        if path_segs.len() >= 2
-            && (path_segs[0] == "sites" || path_segs[0] == "teams" || path_segs[0] == "personal")
-        {
-            let site_url = format!("{}/{}/{}", host, path_segs[0], path_segs[1]);
-            let library = path_segs.get(2).cloned().unwrap_or_default();
-            let item_path = if path_segs.len() > 3 {
-                path_segs[3..].join("/")
-            } else {
-                String::new()
-            };
-            Some((site_url, library, item_path))
-        } else if !path_segs.is_empty() {
-            let library = path_segs[0].clone();
-            let item_path = if path_segs.len() > 1 {
-                path_segs[1..].join("/")
-            } else {
-                String::new()
-            };
-            Some((host, library, item_path))
-        } else {
-            None
-        }
-    }
-
-    /// (site_url_without_scheme, library, item_path) から https:// URL を組み立てる。
-    /// library と item_path のセグメントはパーセントエンコードされた形で格納する。
-    /// - site_url: "host/sites/name" 形式（ホストと構造パスのみ、エンコード不要）
-    /// - library: デコード済みライブラリ名（エンコードして格納）
-    /// - item_path: デコード済みアイテムパス（"/" 区切り、各セグメントをエンコードして格納）
-    pub fn build_sharepoint_url(site_url: &str, library: &str, item_path: &str) -> String {
-        let encoded_library = urlencoding::encode(library).into_owned();
-        if item_path.is_empty() {
-            format!("https://{}/{}", site_url, encoded_library)
-        } else {
-            let encoded_path = item_path
-                .split('/')
-                .map(|s| urlencoding::encode(s).into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            format!("https://{}/{}/{}", site_url, encoded_library, encoded_path)
-        }
-    }
-
-    /// https:// SharePoint URL を VirtualPath::SharePoint に変換する
-    fn parse_sharepoint_from_https(url_str: &str) -> Self {
-        if let Some((site_url, library, item_path)) = Self::parse_sharepoint_url_parts(url_str) {
-            if library.is_empty() {
-                return Self::SharePoint {
-                    url: url_str.to_string(),
-                };
-            }
-            Self::SharePoint {
-                url: Self::build_sharepoint_url(&site_url, &library, &item_path),
-            }
-        } else {
-            Self::SharePoint {
-                url: url_str.to_string(),
-            }
-        }
-    }
-}
-
-/// SharePoint URL の item_path 部分を正規化するヘルパー関数 ("." と ".." を解決)
-fn normalize_url_path(path: &str) -> String {
-    let mut segments: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "." | "" => {}
-            ".." => {
-                segments.pop();
-            }
-            s => segments.push(s),
-        }
-    }
-    segments.join("/")
-}
-
-/// PathBuf を正規化するヘルパー関数
-pub fn normalize_path_buf(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                normalized.pop();
-            }
-            _ => normalized.push(component),
-        }
-    }
-    normalized
 }
 
 #[cfg(test)]

@@ -1,0 +1,127 @@
+use std::path::{Component, Path, PathBuf};
+
+use super::VirtualPath;
+
+impl VirtualPath {
+    /// ユーザー入力の https:// URL を正規化する。
+    /// エンコード済み・未エンコードのどちらの入力も受け入れ、
+    /// 各パスセグメントをデコードしてから再エンコードする（冪等性を保つ）。
+    /// クエリ文字列 (? 以降) はそのまま保持する。
+    /// `#` はパス内のフォルダ名の一部として扱い、`%23` にエンコードする。
+    pub(super) fn normalize_https_url_for_input(url_str: &str) -> String {
+        let rest = match url_str.strip_prefix("https://") {
+            Some(r) => r,
+            None => return url_str.to_string(),
+        };
+        // host と path_and_rest を分離（最初の '/' で区切る）
+        let (host, path_and_rest) = if let Some(pos) = rest.find('/') {
+            (&rest[..pos], &rest[pos..])
+        } else {
+            // パスなし（ホストのみ）
+            return url_str.to_string();
+        };
+        // path と query を分離（`#` はパスの一部として扱い分割しない）
+        let (path_str, query) = if let Some(pos) = path_and_rest.find('?') {
+            (&path_and_rest[..pos], &path_and_rest[pos..])
+        } else {
+            (path_and_rest, "")
+        };
+        // パスセグメントをデコードして再エンコード（decode→encode で冪等になる）
+        let encoded_path = path_str
+            .split('/')
+            .map(|seg| {
+                if seg.is_empty() {
+                    String::new()
+                } else {
+                    let decoded = urlencoding::decode(seg)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| seg.to_string());
+                    urlencoding::encode(&decoded).into_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("https://{}{}{}", host, encoded_path, query)
+    }
+
+    /// OneDrive/SharePoint ポータルURLの `?id=` / `?viewid=` クエリパラメータを解決して正規のURLを返す。
+    ///
+    /// onedrive.live.com の場合:
+    ///   `viewid` パラメータは Graph API のアイテム ID であるため、
+    ///   `https://onedrive.live.com/items/{viewid}` 形式の URL を返す。
+    ///   `viewid` がない場合は `id` パラメータからパスを構築する（フォールバック）。
+    ///
+    /// その他の OneDrive/SharePoint URL:
+    ///   `id` パラメータのサーバー相対パスからパス形式 URL を構築する。
+    ///   例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
+    ///       → Some("https://tenant-my.sharepoint.com/personal/user/Documents/Folder1")
+    ///
+    /// `id` / `viewid` パラメータがない場合は None を返す。
+    pub(super) fn resolve_onedrive_id_query(url_str: &str) -> Option<String> {
+        let parsed = url::Url::parse(url_str).ok()?;
+        let host = parsed.host_str()?;
+
+        // onedrive.live.com: viewid はアイテム ID → items/{id} 形式で格納する
+        if host == "onedrive.live.com" {
+            let viewid = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "viewid")
+                .map(|(_, v)| v.into_owned());
+            if let Some(vid) = viewid.filter(|v| !v.is_empty()) {
+                return Some(format!("https://onedrive.live.com/items/{}", vid));
+            }
+        }
+
+        // それ以外: id パラメータからパスを構築する
+        // query_pairs() は自動的にパーセントデコードする
+        let id_value = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "id")
+            .map(|(_, v)| v.into_owned())?;
+        // デコードされたパスをセグメント単位で再エンコードして URL を組み立てる。
+        // デコードされた値をそのまま URL に埋め込むと、フォルダ名中の `#` や `?`
+        // などが URL 構造文字として誤解釈される（例: `#` → フラグメント区切り）。
+        let encoded_path = id_value
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(|s| urlencoding::encode(s).into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if encoded_path.is_empty() {
+            Some(format!("https://{}", host))
+        } else {
+            Some(format!("https://{}/{}", host, encoded_path))
+        }
+    }
+}
+
+/// SharePoint URL の item_path 部分を正規化するヘルパー関数 ("." と ".." を解決)
+pub(super) fn normalize_url_path(path: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "." | "" => {}
+            ".." => {
+                segments.pop();
+            }
+            s => segments.push(s),
+        }
+    }
+    segments.join("/")
+}
+
+/// PathBuf を正規化するヘルパー関数
+pub fn normalize_path_buf(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component),
+        }
+    }
+    normalized
+}
