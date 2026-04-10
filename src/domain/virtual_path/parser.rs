@@ -1,0 +1,182 @@
+use log::debug;
+
+use super::VirtualPath;
+
+impl VirtualPath {
+    /// 文字列がシェルパーシング名（`::{GUID}` または `shell:` 形式）かどうかを判定する。
+    /// `from_string` および FS 振り分けロジックと判定条件を統一するために使用する。
+    pub fn is_shell_parsing_name(s: &str) -> bool {
+        s.starts_with("::{") || s.starts_with("shell:")
+    }
+
+    /// 文字列から生成（ShellのParsing nameか判断する）
+    /// ユーザー入力のエンコード済み・未エンコードのどちらの https:// URL も受け入れる。
+    pub fn from_string(path_str: &str) -> Self {
+        debug!("[VirtualPath::from_string] input: {:?}", path_str);
+        if Self::is_shell_parsing_name(path_str) {
+            debug!("[VirtualPath::from_string] → Shell");
+            Self::Shell(path_str.to_string())
+        } else if Self::is_onedrive_url(path_str) {
+            debug!("[VirtualPath::from_string] → OneDrive branch");
+            // 共有リンク（/:f:/g/ 等）は正規化をスキップしてそのまま格納する
+            // normalize_https_url_for_input が `:f:` → `%3Af%3A` に壊し is_sharing_url が検出不能になるのを防ぐ
+            if Self::is_sharepoint_sharing_url(path_str) {
+                debug!("[VirtualPath::from_string] → OneDrive sharing link (skip normalize)");
+                return Self::OneDrive {
+                    url: path_str.to_string(),
+                };
+            }
+            // ポータルURLの ?id= クエリパラメータを正規のパスに変換する
+            // 例: "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1"
+            //     → "https://tenant-my.sharepoint.com/personal/user/Documents/Folder1"
+            // まずパスセグメントを正規化（decode→encode の冪等変換）してからクエリを解決する
+            let normalized = Self::normalize_https_url_for_input(path_str);
+            debug!(
+                "[VirtualPath::from_string] normalized (OneDrive): {:?}",
+                normalized
+            );
+            let url = Self::resolve_onedrive_id_query(&normalized).unwrap_or(normalized);
+            debug!("[VirtualPath::from_string] stored OneDrive url: {:?}", url);
+            Self::OneDrive { url }
+        } else if Self::is_sharepoint_url(path_str) {
+            if Self::is_sharepoint_sharing_url(path_str) {
+                // 共有リンク（/:f:/s/ 等）は正規化をスキップしてそのまま格納する
+                // ?e=xxx のクエリ文字列も保持する
+                debug!("[VirtualPath::from_string] → SharePoint sharing link (skip normalize)");
+                Self::SharePoint {
+                    url: path_str.to_string(),
+                }
+            } else {
+                debug!("[VirtualPath::from_string] → SharePoint branch");
+                let normalized = Self::normalize_https_url_for_input(path_str);
+                debug!(
+                    "[VirtualPath::from_string] normalized (SharePoint): {:?}",
+                    normalized
+                );
+                let result = Self::parse_sharepoint_from_https(&normalized);
+                debug!("[VirtualPath::from_string] stored SharePoint: {:?}", result);
+                result
+            }
+        } else if path_str.starts_with("//") && !path_str.starts_with("///") {
+            // //server/share 形式を \\server\share に正規化する
+            let normalized = path_str.replace('/', "\\");
+            debug!(
+                "[VirtualPath::from_string] → UNC (normalized): {:?}",
+                normalized
+            );
+            Self::Physical(std::path::PathBuf::from(normalized))
+        } else {
+            debug!("[VirtualPath::from_string] → Physical");
+            Self::Physical(std::path::PathBuf::from(path_str))
+        }
+    }
+
+    fn is_onedrive_url(s: &str) -> bool {
+        if !s.starts_with("https://") {
+            return false;
+        }
+        // Consumer OneDrive
+        if s.contains("onedrive.live.com") {
+            return true;
+        }
+        // 個人用 OneDrive 短縮共有リンク（例: https://1drv.ms/f/c/...）
+        if s.contains("1drv.ms") {
+            return true;
+        }
+        // OneDrive for Business: -my.sharepoint.com かつ /sites/ や /teams/ を含まないもの
+        // （/personal/ パスも含むが、ルートURLも OneDrive として扱う）
+        s.contains("-my.sharepoint.com") && !s.contains("/sites/") && !s.contains("/teams/")
+    }
+
+    fn is_sharepoint_url(s: &str) -> bool {
+        s.starts_with("https://") && s.contains(".sharepoint.com")
+    }
+
+    /// SharePoint / OneDrive 共有リンクかどうかを判定する。
+    /// - SharePoint: /:X:/s/ または /:X:/g/ のパスセグメントを含む
+    /// - 個人用 OneDrive 短縮リンク: 1drv.ms ドメイン
+    pub fn is_sharepoint_sharing_url(s: &str) -> bool {
+        if s.contains("1drv.ms") {
+            return true;
+        }
+        s.contains("/:") && (s.contains(":/s/") || s.contains(":/g/"))
+    }
+
+    /// https:// URL を (site_url_without_scheme, library_name, item_path) に分割する
+    /// - site_url: "contoso.sharepoint.com/sites/Team"
+    /// - library_name: "Shared Documents" (URLデコード済み)
+    /// - item_path: "Reports/Q1.xlsx" (URLデコード済み、"/" 区切り)
+    pub fn parse_sharepoint_url_parts(url: &str) -> Option<(String, String, String)> {
+        let parsed = url::Url::parse(url).ok()?;
+        let host = parsed.host_str()?.to_string();
+        let path_segs: Vec<String> = parsed
+            .path_segments()?
+            .map(|s| {
+                urlencoding::decode(s)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| s.to_string())
+            })
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        if path_segs.len() >= 2
+            && (path_segs[0] == "sites" || path_segs[0] == "teams" || path_segs[0] == "personal")
+        {
+            let site_url = format!("{}/{}/{}", host, path_segs[0], path_segs[1]);
+            let library = path_segs.get(2).cloned().unwrap_or_default();
+            let item_path = if path_segs.len() > 3 {
+                path_segs[3..].join("/")
+            } else {
+                String::new()
+            };
+            Some((site_url, library, item_path))
+        } else if !path_segs.is_empty() {
+            let library = path_segs[0].clone();
+            let item_path = if path_segs.len() > 1 {
+                path_segs[1..].join("/")
+            } else {
+                String::new()
+            };
+            Some((host, library, item_path))
+        } else {
+            None
+        }
+    }
+
+    /// (site_url_without_scheme, library, item_path) から https:// URL を組み立てる。
+    /// library と item_path のセグメントはパーセントエンコードされた形で格納する。
+    /// - site_url: "host/sites/name" 形式（ホストと構造パスのみ、エンコード不要）
+    /// - library: デコード済みライブラリ名（エンコードして格納）
+    /// - item_path: デコード済みアイテムパス（"/" 区切り、各セグメントをエンコードして格納）
+    pub fn build_sharepoint_url(site_url: &str, library: &str, item_path: &str) -> String {
+        let encoded_library = urlencoding::encode(library).into_owned();
+        if item_path.is_empty() {
+            format!("https://{}/{}", site_url, encoded_library)
+        } else {
+            let encoded_path = item_path
+                .split('/')
+                .map(|s| urlencoding::encode(s).into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            format!("https://{}/{}/{}", site_url, encoded_library, encoded_path)
+        }
+    }
+
+    /// https:// SharePoint URL を VirtualPath::SharePoint に変換する
+    fn parse_sharepoint_from_https(url_str: &str) -> Self {
+        if let Some((site_url, library, item_path)) = Self::parse_sharepoint_url_parts(url_str) {
+            if library.is_empty() {
+                return Self::SharePoint {
+                    url: url_str.to_string(),
+                };
+            }
+            Self::SharePoint {
+                url: Self::build_sharepoint_url(&site_url, &library, &item_path),
+            }
+        } else {
+            Self::SharePoint {
+                url: url_str.to_string(),
+            }
+        }
+    }
+}
