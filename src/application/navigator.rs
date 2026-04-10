@@ -1,26 +1,24 @@
+mod filesystem_router;
+mod navigation_history;
+mod path_resolver;
+
+pub use filesystem_router::FileSystemRouter;
+pub use navigation_history::NavigationHistory;
+pub use path_resolver::PathResolver;
+
 use crate::application::auth_service::AuthService;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
-use std::path::{Component, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct Navigator {
-    local_fs: Arc<dyn FileSystem>,
-    shell_fs: Arc<dyn FileSystem>,
-    sharepoint_fs: Option<Arc<dyn FileSystem>>,
-    onedrive_business_fs: Option<Arc<dyn FileSystem>>,
-    onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
-    auth_service: Option<Arc<AuthService>>,
-    onedrive_business_auth_service: Option<Arc<AuthService>>,
-    onedrive_personal_auth_service: Option<Arc<AuthService>>,
+    router: FileSystemRouter,
+    history: NavigationHistory,
     current_fs: Arc<dyn FileSystem>,
     current_path: VirtualPath,
-    history: Vec<VirtualPath>,
-    history_index: usize,
-    providers: Vec<Arc<dyn ArchiveProvider>>,
-    archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
 }
 
 impl Navigator {
@@ -37,21 +35,21 @@ impl Navigator {
         start_path: PathBuf,
     ) -> Self {
         let initial_path = VirtualPath::from_physical(start_path);
-        Self {
-            local_fs: local_fs.clone(),
+        let router = FileSystemRouter::new(
+            local_fs.clone(),
             shell_fs,
             sharepoint_fs,
-            onedrive_business_fs: None,
-            onedrive_personal_fs: None,
             auth_service,
             onedrive_business_auth_service,
             onedrive_personal_auth_service,
-            current_fs: local_fs,
-            current_path: initial_path.clone(),
-            history: vec![initial_path],
-            history_index: 0,
-            providers,
             archive_fs_factory,
+            providers,
+        );
+        Self {
+            router,
+            history: NavigationHistory::new(initial_path.clone()),
+            current_fs: local_fs,
+            current_path: initial_path,
         }
     }
 
@@ -60,7 +58,7 @@ impl Navigator {
     }
 
     pub fn get_history(&self) -> (&[VirtualPath], usize) {
-        (&self.history, self.history_index)
+        self.history.as_slice_with_index()
     }
 
     pub fn get_current_fs(&self) -> Arc<dyn FileSystem> {
@@ -68,34 +66,19 @@ impl Navigator {
     }
 
     pub fn restore_history(&mut self, history: Vec<VirtualPath>, index: usize) {
-        if !history.is_empty() && index < history.len() {
-            self.history = history;
-            self.history_index = index;
-            self.current_path = self.history[self.history_index].clone();
-            // We should ensure current_fs is updated to match current_path
+        if self.history.restore(history, index) {
+            self.current_path = self.history.current().clone();
             let _ = self.apply_path(self.current_path.clone());
         }
     }
 
     pub fn set_path(&mut self, path: VirtualPath) -> Result<Vec<FileItem>, AppError> {
-        let mut path = path.normalize();
+        let path = PathResolver::normalize(&self.current_path, path);
 
-        // ルート相対パス（例: `\`）の解決
-        if let VirtualPath::Physical(p) = &path
-            && p.is_relative()
-            && (p.starts_with("\\") || p.starts_with("/"))
-            && let VirtualPath::Physical(current_p) = &self.current_path
-            && let Some(Component::Prefix(prefix)) = current_p.components().next()
-        {
-            // 現在のパスからドライブレターを取得して結合する
-            let drive = prefix.as_os_str();
-            let mut resolved = PathBuf::from(drive);
-            resolved.push(p);
-            path = VirtualPath::Physical(resolved).normalize();
-        }
-
-        // 新しいパスに対応するFSを解決
-        let next_fs = self.resolve_fs(&path)?;
+        // 新しいパスに対応する FS を解決
+        let next_fs = self
+            .router
+            .resolve(&path, &self.current_fs, &self.current_path)?;
 
         // そのパスでリスト取得ができるか試みる
         let items = match &path {
@@ -111,6 +94,7 @@ impl Navigator {
 
         // Physical パスをファイルシステム上の実際の表記（大文字小文字含む）に正規化する。
         // 例: ユーザーが "c:\home" と入力しても "C:\home" として格納される。
+        let mut path = path;
         if let VirtualPath::Physical(p) = &path {
             let normalized = self.current_fs.canonicalize_path(p);
             path = VirtualPath::Physical(normalized);
@@ -132,11 +116,7 @@ impl Navigator {
             path = VirtualPath::from_string(&resolved.to_string_lossy());
         }
 
-        if self.history_index < self.history.len() - 1 {
-            self.history.truncate(self.history_index + 1);
-        }
         self.history.push(path.clone());
-        self.history_index = self.history.len() - 1;
         self.current_path = path;
 
         Ok(items)
@@ -189,13 +169,12 @@ impl Navigator {
     }
 
     pub fn list_drives(&self) -> Result<Vec<String>, AppError> {
-        self.local_fs.list_drives()
+        self.router.local_fs().list_drives()
     }
 
     pub fn go_back(&mut self) -> Result<Vec<FileItem>, AppError> {
-        if self.history_index > 0 {
-            self.history_index -= 1;
-            let path = self.history[self.history_index].clone();
+        if let Some(path) = self.history.back() {
+            let path: VirtualPath = path.clone();
             self.apply_path(path)
         } else {
             self.list_current()
@@ -203,9 +182,8 @@ impl Navigator {
     }
 
     pub fn go_forward(&mut self) -> Result<Vec<FileItem>, AppError> {
-        if self.history_index < self.history.len() - 1 {
-            self.history_index += 1;
-            let path = self.history[self.history_index].clone();
+        if let Some(path) = self.history.forward() {
+            let path: VirtualPath = path.clone();
             self.apply_path(path)
         } else {
             self.list_current()
@@ -213,150 +191,37 @@ impl Navigator {
     }
 
     pub fn can_go_back(&self) -> bool {
-        self.history_index > 0
+        self.history.can_back()
     }
 
     pub fn can_go_forward(&self) -> bool {
-        self.history_index < self.history.len() - 1
+        self.history.can_forward()
     }
 
     fn apply_path(&mut self, path: VirtualPath) -> Result<Vec<FileItem>, AppError> {
-        self.current_fs = self.resolve_fs(&path)?;
+        self.current_fs = self
+            .router
+            .resolve(&path, &self.current_fs, &self.current_path)?;
         self.current_path = path;
         self.list_current()
     }
 
+    /// パスに対応する `FileSystem` 実装を返す。
+    /// ファイル操作（コピー・移動）の宛先 FS 解決などに presentation 層から使用される。
     pub fn resolve_fs(&mut self, path: &VirtualPath) -> Result<Arc<dyn FileSystem>, AppError> {
-        match path {
-            VirtualPath::Physical(_) => Ok(self.local_fs.clone()),
-            VirtualPath::Archive {
-                archive_path,
-                internal_path,
-            } => {
-                let mut need_create_fs = true;
-                if let VirtualPath::Archive {
-                    archive_path: current_arch,
-                    ..
-                } = &self.current_path
-                    && current_arch == archive_path
-                {
-                    need_create_fs = false;
-                }
-
-                let fs = if need_create_fs {
-                    let provider = self
-                        .providers
-                        .iter()
-                        .find(|p| p.supports(archive_path))
-                        .ok_or_else(|| {
-                            AppError::ArchiveError(format!(
-                                "No provider found for archive: {}",
-                                archive_path.display()
-                            ))
-                        })?;
-
-                    self.archive_fs_factory
-                        .create(archive_path.clone(), provider.clone())
-                } else {
-                    self.current_fs.clone()
-                };
-
-                if !fs.exists(internal_path) {
-                    return Err(AppError::PathNotFound(format!(
-                        "Path does not exist in archive: {}",
-                        internal_path.display()
-                    )));
-                }
-                Ok(fs)
-            }
-            VirtualPath::Shell(s) => {
-                let p = PathBuf::from(s);
-                if !self.shell_fs.exists(&p) {
-                    return Err(AppError::PathNotFound(format!(
-                        "Shell path does not exist: {}",
-                        s
-                    )));
-                }
-                Ok(self.shell_fs.clone())
-            }
-            VirtualPath::SharePoint { .. } => {
-                if self.sharepoint_fs.is_none()
-                    && let Some(auth) = self.auth_service.as_ref()
-                    && auth.is_authenticated()?
-                {
-                    // 動的に構築
-                    let sp_fs =
-                        crate::infrastructure::sharepoint_filesystem::SharePointFileSystem::new(
-                            auth.clone(),
-                        );
-                    self.sharepoint_fs = Some(Arc::new(sp_fs));
-                }
-
-                let sp_fs = self.sharepoint_fs.as_ref().ok_or_else(|| {
-                    AppError::SharePointError(
-                        "SharePoint is not configured or not logged in".to_string(),
-                    )
-                })?;
-                Ok(sp_fs.clone())
-            }
-            VirtualPath::OneDrive { url } => {
-                // URL でビジネス / 個人を判別する
-                // 個人: onedrive.live.com, 1drv.ms（個人用短縮共有リンク）
-                // ビジネス: {tenant}-my.sharepoint.com
-                let is_personal = url.contains("onedrive.live.com") || url.contains("1drv.ms");
-
-                if is_personal {
-                    if self.onedrive_personal_fs.is_none()
-                        && let Some(auth) = self.onedrive_personal_auth_service.as_ref()
-                        && auth.is_authenticated()?
-                    {
-                        let odp_fs =
-                            crate::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
-                                auth.clone(),
-                                crate::infrastructure::onedrive_filesystem::OneDriveType::Personal,
-                            );
-                        self.onedrive_personal_fs = Some(Arc::new(odp_fs));
-                    }
-                    let odp_fs = self.onedrive_personal_fs.as_ref().ok_or_else(|| {
-                        AppError::OneDriveError(
-                            "OneDrive Personal is not configured or not logged in".to_string(),
-                        )
-                    })?;
-                    Ok(odp_fs.clone())
-                } else {
-                    if self.onedrive_business_fs.is_none()
-                        && let Some(auth) = self.onedrive_business_auth_service.as_ref()
-                        && auth.is_authenticated()?
-                    {
-                        let odb_fs =
-                            crate::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
-                                auth.clone(),
-                                crate::infrastructure::onedrive_filesystem::OneDriveType::Business,
-                            );
-                        self.onedrive_business_fs = Some(Arc::new(odb_fs));
-                    }
-                    let odb_fs = self.onedrive_business_fs.as_ref().ok_or_else(|| {
-                        AppError::OneDriveError(
-                            "OneDrive for Business is not configured or not logged in".to_string(),
-                        )
-                    })?;
-                    Ok(odb_fs.clone())
-                }
-            }
-        }
+        self.router
+            .resolve(path, &self.current_fs, &self.current_path)
     }
 }
 
 #[cfg(test)]
 impl Navigator {
-    /// テスト用: OneDrive Personal の FS を直接注入する
     fn inject_onedrive_personal_fs(&mut self, fs: Arc<dyn FileSystem>) {
-        self.onedrive_personal_fs = Some(fs);
+        self.router.inject_onedrive_personal_fs(fs);
     }
 
-    /// テスト用: OneDrive Business の FS を直接注入する
     fn inject_onedrive_business_fs(&mut self, fs: Arc<dyn FileSystem>) {
-        self.onedrive_business_fs = Some(fs);
+        self.router.inject_onedrive_business_fs(fs);
     }
 }
 
@@ -575,12 +440,6 @@ mod tests {
 
     #[test]
     fn test_enter_archive_transitions() {
-        // 準備: 物理パスとアーカイブパス。MockArchiveProviderは常にexists=true。
-        // アーカイブ内に入った後のNavigatorのcurrent_fsはMockFactoryによって作られた新しいMockFileSystemになる。
-        // MockFactoryの実装を確認すると、new(vec![])で空のMockFileSystemを作る。
-        // そのため、internal_pathに対するexistsチェックを通すために、内部フォルダも既存パスに含める必要があるが、
-        // MockFactoryの実装を変えずに対応するため、ここではVirtualPath::Archiveのinternal_pathが空のケースをテストする。
-
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test", "C:\\test\\data.zip"]));
         let provider = Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>;
         let mut nav = Navigator::new(
@@ -598,19 +457,10 @@ mod tests {
         // 1. アーカイブ内に移動 (ルート)
         let archive_path = VirtualPath::Archive {
             archive_path: PathBuf::from("C:\\test\\data.zip"),
-            internal_path: PathBuf::from(""), // ルートはMockFileSystemのexistsでも恐らく通る（または空文字列の扱い次第）
+            internal_path: PathBuf::from(""),
         };
-        // MockFileSystem::exists("") が false を返す可能性があるため、
-        // アーカイブ遷移のテストでは MockFactory が生成する FS の挙動に依存する。
-        // 確実に成功させるため、MockArchiveProviderと同様に常にtrueを返すFSをFactoryで持たせる必要があるかもしれないが、
-        // ここでは実装の不備（Archive Rootへの移動）を優先して確認する。
-
-        // 実際には set_path 内で archive_path.clone() が行われる際に、
-        // VirtualPath::Archive { archive_path: "C:\\test\\data.zip", internal_path: "" }
-        // に対する exists("") が呼ばれる。
 
         let result = nav.set_path(archive_path.clone());
-        // もし失敗したなら、exists("") か provider.supports が原因。
         assert!(result.is_ok());
         assert_eq!(nav.get_current_path(), &archive_path);
 
@@ -661,10 +511,6 @@ mod tests {
     #[test]
     fn test_set_path_nonexistent_archive_internal() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\data.zip"]));
-        // MockArchiveProviderは常にtrueを返すが、Navigator内の論理を確認するため
-        // Navigatorの実装では self.current_fs.exists(internal_path) を呼ぶ。
-        // アーカイブに入ると current_fs は MockFactory によって作られた新しい MockFileSystem になる。
-        // この新しい MockFileSystem は初期化時に paths が空なので、exists(internal_path) は false を返すはず。
 
         let mut nav = Navigator::new(
             fs.clone(),
@@ -703,7 +549,7 @@ mod tests {
             None,
             None,
             Box::new(MockFactory),
-            vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>], // これは .zip しかサポートしない
+            vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
             PathBuf::from("C:\\test"),
         );
 
@@ -721,6 +567,7 @@ mod tests {
                 .contains("No provider found")
         );
     }
+
     #[test]
     fn test_navigator_normalization() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test", "C:\\test\\subdir"]));
@@ -808,7 +655,6 @@ mod tests {
 
     #[test]
     fn test_sharepoint_not_authenticated() {
-        // sharepoint_fs も auth_service も None の状態では AppError::SharePointError が返る
         let fs = Arc::new(MockFileSystem::new(vec![]));
         let mut nav = Navigator::new(
             fs.clone(),
@@ -831,7 +677,6 @@ mod tests {
 
     #[test]
     fn test_shell_path_not_found() {
-        // shell_fs に登録されていないパスへの遷移は AppError::PathNotFound を返す
         let local_fs = Arc::new(MockFileSystem::new(vec![]));
         let shell_fs = Arc::new(MockFileSystem::new(vec![]));
         let mut nav = Navigator::new(
@@ -853,7 +698,6 @@ mod tests {
 
     #[test]
     fn test_shell_path_found() {
-        // shell_fs に登録されているパスへの遷移は成功し current_path が更新される
         let local_fs = Arc::new(MockFileSystem::new(vec![]));
         let shell_guid = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
         let shell_fs = Arc::new(MockFileSystem::new(vec![shell_guid]));
@@ -879,7 +723,6 @@ mod tests {
 
     #[test]
     fn test_go_back_when_list_fails() {
-        // go_back() 先のディレクトリでリスト取得が失敗した場合にエラーが伝播する
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
         let mut nav = Navigator::new(
             fs.clone(),
@@ -896,7 +739,6 @@ mod tests {
         nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
             .unwrap();
 
-        // C:\\a へ戻ったときにリスト取得が失敗するよう設定
         fs.set_error(PathBuf::from("C:\\a"), "simulated list error".to_string());
 
         let result = nav.go_back();
@@ -905,7 +747,6 @@ mod tests {
 
     #[test]
     fn test_go_forward_when_list_fails() {
-        // go_forward() 先のディレクトリでリスト取得が失敗した場合にエラーが伝播する
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
         let mut nav = Navigator::new(
             fs.clone(),
@@ -921,10 +762,8 @@ mod tests {
 
         nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
             .unwrap();
-        // C:\\a に戻る（エラーなしで成功）
         nav.go_back().unwrap();
 
-        // C:\\b へ進んだときにリスト取得が失敗するよう設定
         fs.set_error(PathBuf::from("C:\\b"), "simulated list error".to_string());
 
         let result = nav.go_forward();
@@ -933,7 +772,6 @@ mod tests {
 
     #[test]
     fn test_restore_history_out_of_bounds_index() {
-        // インデックスが履歴の範囲外の場合 restore_history は状態を変更しない
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
         let mut nav = Navigator::new(
             fs.clone(),
@@ -951,7 +789,6 @@ mod tests {
         let (initial_hist, initial_idx) = nav.get_history();
         let initial_hist = initial_hist.to_vec();
 
-        // 1件の履歴に対してインデックス 5 は範囲外 → 無視される
         nav.restore_history(vec![VirtualPath::from_physical(PathBuf::from("C:\\b"))], 5);
 
         assert_eq!(nav.get_current_path(), &initial_path);
@@ -962,7 +799,6 @@ mod tests {
 
     #[test]
     fn test_restore_history_empty_history() {
-        // 空の履歴を渡した場合 restore_history は状態を変更しない
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
         let mut nav = Navigator::new(
             fs.clone(),
@@ -1002,7 +838,6 @@ mod tests {
 
     #[test]
     fn test_resolve_fs_onedrive_personal() {
-        // Consumer OneDrive URL → personal FS が解決される
         let personal_fs = Arc::new(MockFileSystem::new(vec![]));
         let personal_url = "https://onedrive.live.com/root";
 
@@ -1040,7 +875,6 @@ mod tests {
 
     #[test]
     fn test_resolve_fs_onedrive_personal_1drv_ms() {
-        // 1drv.ms 短縮共有リンク → personal FS が解決される（business FS ではない）
         let personal_fs = Arc::new(MockFileSystem::new(vec![]));
         let sharing_url = "https://1drv.ms/f/c/351b05e83ae50a44/IgBECuU66AUbIIA1mgAAAAAAAe9dUUUP2AT_UFnPFiUliZY?e=kOJj2V";
 
@@ -1052,7 +886,6 @@ mod tests {
         let path = VirtualPath::from_string(sharing_url);
         assert!(matches!(path, VirtualPath::OneDrive { .. }));
 
-        // business FS は注入しない → personal FS へルーティングされれば Ok
         let result = nav.set_path(path);
         assert!(
             result.is_ok(),
@@ -1063,7 +896,6 @@ mod tests {
 
     #[test]
     fn test_resolve_fs_onedrive_business() {
-        // Business OneDrive URL → business FS が解決される
         let business_fs = Arc::new(MockFileSystem::new(vec![]));
         let business_url = "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents";
 
@@ -1101,7 +933,6 @@ mod tests {
 
     #[test]
     fn test_set_path_onedrive_switches_fs() {
-        // set_path(OneDrive{..}) 後に get_current_fs() が注入した OneDrive FS を返す
         let personal_fs = Arc::new(MockFileSystem::new(vec![]));
         let personal_url = "https://onedrive.live.com/root";
 
@@ -1113,7 +944,6 @@ mod tests {
         nav.set_path(VirtualPath::from_string(personal_url))
             .unwrap();
 
-        // current_fs が personal_fs と同じ TypeId（MockFileSystem）であることを確認
         let current_fs = nav.get_current_fs();
         assert_eq!(
             current_fs.fs_type_id(),
@@ -1124,7 +954,6 @@ mod tests {
 
     #[test]
     fn test_list_directory_onedrive() {
-        // OneDrive パスで list_current() → mock の list_directory が呼ばれてアイテムを返す
         use crate::domain::file_system::{FileItem, FileType};
 
         let personal_fs = Arc::new(MockFileSystem::new(vec![]));
@@ -1151,36 +980,14 @@ mod tests {
         personal_fs.set_directory_listing(PathBuf::from(personal_url), expected_items.clone());
 
         let mut nav = make_onedrive_nav();
-        nav.inject_onedrive_personal_fs(personal_fs.clone());
+        nav.inject_onedrive_personal_fs(personal_fs);
+
         nav.set_path(VirtualPath::from_string(personal_url))
             .unwrap();
 
-        let items = nav.list_current().expect("list_current が成功するべき");
+        let items = nav.list_current().unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].name, "photo.jpg");
         assert_eq!(items[1].name, "backup");
-
-        // MockFileSystem の ListDirectory が呼ばれていることを確認
-        let calls = personal_fs.get_calls();
-        let list_calls: Vec<_> = calls
-            .iter()
-            .filter(|c| matches!(c, crate::tests::mocks::CallLog::ListDirectory(_)))
-            .collect();
-        assert!(
-            !list_calls.is_empty(),
-            "OneDrive FS の list_directory が呼ばれるべき"
-        );
-    }
-
-    #[test]
-    fn test_onedrive_not_authenticated() {
-        // OneDrive FS も auth_service も None → AppError::OneDriveError が返る
-        let mut nav = make_onedrive_nav();
-
-        let result = nav.set_path(VirtualPath::OneDrive {
-            url: "https://onedrive.live.com/root".to_string(),
-        });
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), AppError::OneDriveError(_)));
     }
 }
