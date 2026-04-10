@@ -176,41 +176,48 @@ impl ChunkUploadStrategy for GraphApiChunkStrategy {
     ) -> std::io::Result<()> {
         let chunk_len = chunk.len() as u64;
         let range = Self::build_content_range(offset, chunk_len, is_last, total_size);
-        let chunk = chunk.to_vec();
+        let mut attempt = 0u32;
 
-        crate::infrastructure::async_utils::with_retry(self.max_retries, |attempt| {
-            let client = self.client.clone();
-            let upload_url = self.upload_url.clone();
-            let range = range.clone();
-            let chunk = chunk.clone();
-            async move {
-                let resp = client
-                    .put(&upload_url)
-                    .header("Content-Range", &range)
-                    .header("Content-Length", chunk_len.to_string())
-                    .body(chunk)
-                    .send()
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+        loop {
+            attempt += 1;
+            let resp = self
+                .client
+                .put(&self.upload_url)
+                .header("Content-Range", &range)
+                .header("Content-Length", chunk_len.to_string())
+                .body(chunk.to_vec())
+                .send()
+                .await;
 
-                let status = resp.status();
-                if status.is_success() {
-                    Ok(())
-                } else if status.is_server_error() && attempt < self.max_retries {
-                    // with_retry がリトライするよう Err を返す
-                    Err(std::io::Error::other(format!(
-                        "Server error ({}), will retry",
-                        status
-                    )))
-                } else {
-                    let body = resp.text().await.unwrap_or_default();
-                    Err(std::io::Error::other(format!(
-                        "Upload chunk failed ({}): {}",
-                        range, body
-                    )))
+            match resp {
+                // ネットワークエラー: リトライ可能
+                Err(_e) if attempt < self.max_retries => {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        500 * u64::from(attempt),
+                    ))
+                    .await;
+                }
+                Err(e) => return Err(std::io::Error::other(e.to_string())),
+                Ok(r) => {
+                    let status = r.status();
+                    if status.is_success() {
+                        return Ok(());
+                    } else if status.is_server_error() && attempt < self.max_retries {
+                        // 5xx: リトライ可能
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            500 * u64::from(attempt),
+                        ))
+                        .await;
+                    } else {
+                        // 4xx やその他: 即座に失敗（リトライしない）
+                        let body = r.text().await.unwrap_or_default();
+                        return Err(std::io::Error::other(format!(
+                            "Upload chunk failed ({}): {}",
+                            range, body
+                        )));
+                    }
                 }
             }
-        })
-        .await
+        }
     }
 }
