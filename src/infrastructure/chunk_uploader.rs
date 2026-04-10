@@ -192,10 +192,8 @@ impl ChunkUploadStrategy for GraphApiChunkStrategy {
             match resp {
                 // ネットワークエラー: リトライ可能
                 Err(_e) if attempt < self.max_retries => {
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        500 * u64::from(attempt),
-                    ))
-                    .await;
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
+                        .await;
                 }
                 Err(e) => return Err(std::io::Error::other(e.to_string())),
                 Ok(r) => {
