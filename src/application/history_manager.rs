@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::domain::config::HistoryConfig;
+use crate::domain::error::AppError;
 
 const MAX_HISTORY: usize = 10;
 
@@ -24,11 +25,20 @@ impl HistoryManager {
         }
     }
 
-    pub fn add_history(&self, path: String) {
-        let mut hist = self
-            .input_history
+    fn lock_input(&self) -> Result<MutexGuard<'_, VecDeque<String>>, AppError> {
+        self.input_history
             .lock()
-            .expect(&crate::fl!("error-mutex-poison-history"));
+            .map_err(|_| AppError::InternalError(crate::fl!("error-mutex-poison-history")))
+    }
+
+    fn lock_nav(&self) -> Result<MutexGuard<'_, (Vec<String>, usize)>, AppError> {
+        self.navigation_history
+            .lock()
+            .map_err(|_| AppError::InternalError(crate::fl!("error-mutex-poison-nav-history")))
+    }
+
+    pub fn add_history(&self, path: String) -> Result<(), AppError> {
+        let mut hist = self.lock_input()?;
         // Remove if exists to move to top
         if let Some(pos) = hist.iter().position(|x| *x == path) {
             hist.remove(pos);
@@ -37,42 +47,36 @@ impl HistoryManager {
         if hist.len() > MAX_HISTORY {
             hist.pop_back();
         }
+        Ok(())
     }
 
-    pub fn get_history(&self) -> Vec<String> {
-        let hist = self
-            .input_history
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-history"));
-        hist.iter().cloned().collect()
+    pub fn get_history(&self) -> Result<Vec<String>, AppError> {
+        let hist = self.lock_input()?;
+        Ok(hist.iter().cloned().collect())
     }
 
-    pub fn save_navigation_history(&self, history: Vec<String>, current_index: usize) {
-        let mut nav_hist = self
-            .navigation_history
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-nav-history"));
+    pub fn save_navigation_history(
+        &self,
+        history: Vec<String>,
+        current_index: usize,
+    ) -> Result<(), AppError> {
+        let mut nav_hist = self.lock_nav()?;
         *nav_hist = (history, current_index);
+        Ok(())
     }
 
-    pub fn get_navigation_history(&self) -> (Vec<String>, usize) {
-        let nav_hist = self
-            .navigation_history
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-nav-history"));
-        nav_hist.clone()
+    pub fn get_navigation_history(&self) -> Result<(Vec<String>, usize), AppError> {
+        let nav_hist = self.lock_nav()?;
+        Ok(nav_hist.clone())
     }
 
     // For dialog navigation
     // We might need an iterator-like state, but usually the UI handles the index.
     // The manager just provides the data.
 
-    pub fn load_state(&self, config: &HistoryConfig) {
+    pub fn load_state(&self, config: &HistoryConfig) -> Result<(), AppError> {
         {
-            let mut hist = self
-                .input_history
-                .lock()
-                .expect(&crate::fl!("error-mutex-poison-history"));
+            let mut hist = self.lock_input()?;
             hist.clear();
             for item in &config.input_history {
                 hist.push_back(item.clone());
@@ -80,29 +84,21 @@ impl HistoryManager {
         } // release lock
 
         {
-            let mut nav_hist = self
-                .navigation_history
-                .lock()
-                .expect(&crate::fl!("error-mutex-poison-nav-history"));
+            let mut nav_hist = self.lock_nav()?;
             *nav_hist = (config.history.clone(), config.current_index);
         }
+        Ok(())
     }
 
-    pub fn to_config(&self) -> HistoryConfig {
-        let input_hist = self
-            .input_history
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-history"));
-        let nav_hist = self
-            .navigation_history
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-nav-history"));
+    pub fn to_config(&self) -> Result<HistoryConfig, AppError> {
+        let input_hist = self.lock_input()?;
+        let nav_hist = self.lock_nav()?;
 
-        HistoryConfig {
+        Ok(HistoryConfig {
             history: nav_hist.0.clone(),
             current_index: nav_hist.1,
             input_history: input_hist.iter().cloned().collect(),
-        }
+        })
     }
 }
 
@@ -114,10 +110,10 @@ mod tests {
     fn test_history_limit() {
         let manager = HistoryManager::new();
         for i in 0..MAX_HISTORY + 5 {
-            manager.add_history(format!("path/{}", i));
+            manager.add_history(format!("path/{}", i)).unwrap();
         }
 
-        let history = manager.get_history();
+        let history = manager.get_history().unwrap();
         assert_eq!(history.len(), MAX_HISTORY);
         assert_eq!(history[0], format!("path/{}", MAX_HISTORY + 4));
     }
@@ -125,11 +121,11 @@ mod tests {
     #[test]
     fn test_history_duplication() {
         let manager = HistoryManager::new();
-        manager.add_history("path/a".to_string());
-        manager.add_history("path/b".to_string());
-        manager.add_history("path/a".to_string()); // Duplicate
+        manager.add_history("path/a".to_string()).unwrap();
+        manager.add_history("path/b".to_string()).unwrap();
+        manager.add_history("path/a".to_string()).unwrap(); // Duplicate
 
-        let history = manager.get_history();
+        let history = manager.get_history().unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0], "path/a");
         assert_eq!(history[1], "path/b");
@@ -139,7 +135,7 @@ mod tests {
     fn test_history_empty_initially() {
         // 初期状態では履歴が空であることを確認
         let manager = HistoryManager::new();
-        let history = manager.get_history();
+        let history = manager.get_history().unwrap();
         assert!(history.is_empty());
     }
 
@@ -148,11 +144,11 @@ mod tests {
         let manager = HistoryManager::new();
         // Add a, then b, then c.
         // Expect: c, b, a
-        manager.add_history("path/a".to_string());
-        manager.add_history("path/b".to_string());
-        manager.add_history("path/c".to_string());
+        manager.add_history("path/a".to_string()).unwrap();
+        manager.add_history("path/b".to_string()).unwrap();
+        manager.add_history("path/c".to_string()).unwrap();
 
-        let history = manager.get_history();
+        let history = manager.get_history().unwrap();
         assert_eq!(history.len(), 3);
         assert_eq!(history[0], "path/c");
         assert_eq!(history[1], "path/b");
@@ -168,14 +164,14 @@ mod tests {
             current_index: 0,
         };
 
-        manager.load_state(&config);
+        manager.load_state(&config).unwrap();
 
-        let history = manager.get_history();
+        let history = manager.get_history().unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0], "path/1");
         assert_eq!(history[1], "path/2");
 
-        let exported = manager.to_config();
+        let exported = manager.to_config().unwrap();
         assert_eq!(exported.input_history.len(), 2);
         assert_eq!(exported.history.len(), 1);
         assert_eq!(exported.history[0], "nav/1");
@@ -191,16 +187,16 @@ mod tests {
             history: vec!["nav/old".to_string()],
             current_index: 0,
         };
-        manager.load_state(&first);
+        manager.load_state(&first).unwrap();
 
         let second = HistoryConfig {
             input_history: vec!["new/1".to_string()],
             history: vec!["nav/new".to_string()],
             current_index: 0,
         };
-        manager.load_state(&second);
+        manager.load_state(&second).unwrap();
 
-        let history = manager.get_history();
+        let history = manager.get_history().unwrap();
         assert_eq!(history.len(), 1, "2回目のload_stateで1件になるはず");
         assert_eq!(history[0], "new/1");
     }
@@ -218,9 +214,9 @@ mod tests {
             history: vec![],
             current_index: 0,
         };
-        manager.load_state(&config);
+        manager.load_state(&config).unwrap();
 
-        let history = manager.get_history();
+        let history = manager.get_history().unwrap();
         assert_eq!(history.len(), 3);
         assert_eq!(history[0], "z/path");
         assert_eq!(history[1], "a/path");
@@ -236,9 +232,9 @@ mod tests {
             "C:\\b".to_string(),
             "C:\\c".to_string(),
         ];
-        manager.save_navigation_history(nav.clone(), 2);
+        manager.save_navigation_history(nav.clone(), 2).unwrap();
 
-        let config = manager.to_config();
+        let config = manager.to_config().unwrap();
         assert_eq!(config.history, nav);
         assert_eq!(config.current_index, 2);
     }

@@ -353,7 +353,7 @@ impl NetworkHandler {
                         ab.set_path(&normalized);
                         ab.add_history(&normalized);
                     }
-                    state.services.history_manager.add_history(normalized);
+                    state.services.history_manager.add_history(normalized).ok();
                     let _ = PaneController::refresh_active_pane(state, None);
                 }
             }

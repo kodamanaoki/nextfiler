@@ -117,7 +117,11 @@ impl AddressBarKeyHandler {
             AddressBarMode::Normal => {
                 if vkey == VK_UP.0 {
                     // 履歴モードへ遷移（履歴 0 件なら何もしない）
-                    let history = state.services.history_manager.get_history();
+                    let history = state
+                        .services
+                        .history_manager
+                        .get_history()
+                        .unwrap_or_default();
                     if history.is_empty() {
                         return true;
                     }
@@ -148,7 +152,11 @@ impl AddressBarKeyHandler {
             }
 
             AddressBarMode::History { cursor, saved_text } => {
-                let history = state.services.history_manager.get_history();
+                let history = state
+                    .services
+                    .history_manager
+                    .get_history()
+                    .unwrap_or_default();
                 let cursor = *cursor;
                 let saved_text = saved_text.clone();
 

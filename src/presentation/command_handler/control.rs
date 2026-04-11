@@ -34,7 +34,8 @@ impl ControlEventHandler {
                     state
                         .services
                         .history_manager
-                        .add_history(normalized_path.clone());
+                        .add_history(normalized_path.clone())
+                        .ok();
                     if let Some(ab) = &state.ui.ui_components.address_bar {
                         ab.add_history(&normalized_path);
                     }

@@ -83,7 +83,7 @@ impl MainWindow {
 
             // Load history state
             if let Some(history_config) = &config.history {
-                history_manager.load_state(history_config);
+                history_manager.load_state(history_config).ok();
             }
 
             // Load registered folders state

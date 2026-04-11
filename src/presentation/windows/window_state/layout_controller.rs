@@ -154,7 +154,8 @@ impl LayoutController {
                     state
                         .services
                         .history_manager
-                        .save_navigation_history(history_strings, index);
+                        .save_navigation_history(history_strings, index)
+                        .ok();
                 }
             }
 
@@ -226,8 +227,11 @@ impl LayoutController {
                 }
             }
 
-            // Save history
-            config.history = Some(state.services.history_manager.to_config());
+            // Save history (失敗時は既存値を維持してログ出力)
+            match state.services.history_manager.to_config() {
+                Ok(h) => config.history = Some(h),
+                Err(e) => log::error!("履歴のシリアライズに失敗しました: {}", e),
+            }
 
             // Save registered folders
             let folders = state.services.registered_folder_manager.to_vec();
