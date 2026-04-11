@@ -50,8 +50,6 @@ struct DialogState {
     chk_archive: HWND,
     initial_attributes: u32,
     result_attributes: Option<u32>,
-    #[allow(dead_code)]
-    file_name: String,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
@@ -343,7 +341,6 @@ impl PropertyDialog {
             chk_archive: HWND(std::ptr::null_mut()),
             initial_attributes: attributes,
             result_attributes: None,
-            file_name: file_name.to_string(),
             h_font,
             owned_font: None,
             dpi,

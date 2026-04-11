@@ -6,7 +6,6 @@ pub(super) struct GraphResponse<T> {
 }
 
 #[derive(Deserialize, Debug)]
-#[allow(dead_code)]
 pub(super) struct GraphDrive {
     pub(super) id: String,
     pub(super) name: String,
@@ -16,8 +15,6 @@ pub(super) struct GraphDrive {
 
 #[derive(Deserialize, Debug)]
 pub(super) struct GraphItem {
-    #[allow(dead_code)]
-    pub(super) id: String,
     pub(super) name: String,
     pub(super) size: u64,
     pub(super) folder: Option<serde_json::Value>,
@@ -28,7 +25,6 @@ pub(super) struct GraphItem {
 }
 
 #[derive(Deserialize, Debug)]
-#[allow(dead_code)]
 pub(super) struct GraphMonitorResponse {
     #[serde(rename = "percentageComplete")]
     pub(super) percentage_complete: Option<f64>,

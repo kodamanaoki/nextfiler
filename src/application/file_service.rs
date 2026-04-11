@@ -62,8 +62,8 @@ pub trait FileOperationNotifier: Send + Sync {
 
 pub struct FileService {
     sender: Sender<FileOperationRequest>,
-    #[allow(dead_code)]
-    worker_thread: Option<thread::JoinHandle<()>>,
+    // Drop 時にワーカースレッドのライフタイムを管理するために保持する（値の読み取りは不要）
+    _worker_thread: Option<thread::JoinHandle<()>>,
     cancellation_token_store: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
 }
 
@@ -79,7 +79,7 @@ impl FileService {
 
         Self {
             sender,
-            worker_thread: Some(thread_handle),
+            _worker_thread: Some(thread_handle),
             cancellation_token_store,
         }
     }

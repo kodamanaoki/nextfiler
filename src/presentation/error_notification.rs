@@ -74,6 +74,7 @@ mod tests {
     }
 
     #[derive(Clone, Copy, Debug)]
+    // Send + Sync を実装するためのラッパー型。フィールドは保持用で読み取り不要。
     struct SendSyncHWND(#[allow(dead_code)] Option<HWND>);
     unsafe impl Send for SendSyncHWND {}
     unsafe impl Sync for SendSyncHWND {}

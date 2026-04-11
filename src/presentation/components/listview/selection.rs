@@ -43,7 +43,7 @@ pub fn has_any_checked<T: ListViewSelectionAccessor>(accessor: &T) -> bool {
     false
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn clear_all_selection_and_focus<T: ListViewSelectionAccessor>(accessor: &T) {
     let count = accessor.get_item_count();
     for i in 0..count {
