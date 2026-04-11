@@ -57,7 +57,9 @@ fn scale_to_dpi(value: i32, dpi: u32) -> i32 {
 
 fn create_operation_label(window: HWND, instance: HMODULE, text: &str, dpi: u32) -> HWND {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let control_width = scale_to_dpi(DIALOG_WIDTH, dpi) - scale_to_dpi(DIALOG_MARGIN_X, dpi) - scale_to_dpi(MARGIN_RIGHT, dpi);
+    let control_width = scale_to_dpi(DIALOG_WIDTH, dpi)
+        - scale_to_dpi(DIALOG_MARGIN_X, dpi)
+        - scale_to_dpi(MARGIN_RIGHT, dpi);
     let h = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -83,7 +85,9 @@ fn create_operation_label(window: HWND, instance: HMODULE, text: &str, dpi: u32)
 
 fn create_item_text(window: HWND, instance: HMODULE, dpi: u32) -> HWND {
     let ss_pathellipsis = 0x00008000u32;
-    let control_width = scale_to_dpi(DIALOG_WIDTH, dpi) - scale_to_dpi(DIALOG_MARGIN_X, dpi) - scale_to_dpi(MARGIN_RIGHT, dpi);
+    let control_width = scale_to_dpi(DIALOG_WIDTH, dpi)
+        - scale_to_dpi(DIALOG_MARGIN_X, dpi)
+        - scale_to_dpi(MARGIN_RIGHT, dpi);
     let h = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -114,7 +118,9 @@ fn create_progress_bar_control(
     y_base: i32,
     dpi: u32,
 ) -> HWND {
-    let control_width = scale_to_dpi(DIALOG_WIDTH, dpi) - scale_to_dpi(DIALOG_MARGIN_X, dpi) - scale_to_dpi(MARGIN_RIGHT, dpi);
+    let control_width = scale_to_dpi(DIALOG_WIDTH, dpi)
+        - scale_to_dpi(DIALOG_MARGIN_X, dpi)
+        - scale_to_dpi(MARGIN_RIGHT, dpi);
     unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -261,7 +267,10 @@ impl DialogHandler for SingleFileDialogState {
     }
 
     fn button_area_top(&self) -> Option<i32> {
-        Some(scale_to_dpi(SINGLE_FILE_CANCEL_Y, self.dpi) - scale_to_dpi(BUTTON_AREA_TOP_MARGIN, self.dpi))
+        Some(
+            scale_to_dpi(SINGLE_FILE_CANCEL_Y, self.dpi)
+                - scale_to_dpi(BUTTON_AREA_TOP_MARGIN, self.dpi),
+        )
     }
 
     fn on_dpi_changed(
@@ -306,9 +315,12 @@ impl DialogHandler for SingleFileDialogState {
 
         // 子コントロールを新しい DPI に合わせて再配置する
         let dpi = new_dpi;
-        let ctrl_w = scale_to_dpi(DIALOG_WIDTH, dpi) - scale_to_dpi(DIALOG_MARGIN_X, dpi) - scale_to_dpi(MARGIN_RIGHT, dpi);
+        let ctrl_w = scale_to_dpi(DIALOG_WIDTH, dpi)
+            - scale_to_dpi(DIALOG_MARGIN_X, dpi)
+            - scale_to_dpi(MARGIN_RIGHT, dpi);
         let mx = scale_to_dpi(DIALOG_MARGIN_X, dpi);
-        let x_cancel = DialogHelper::calc_right_aligned_buttons(scale_to_dpi(DIALOG_WIDTH, dpi), 1, dpi)[0];
+        let x_cancel =
+            DialogHelper::calc_right_aligned_buttons(scale_to_dpi(DIALOG_WIDTH, dpi), 1, dpi)[0];
 
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), 100) {
@@ -541,7 +553,10 @@ impl DialogHandler for MultiFileDialogState {
     }
 
     fn button_area_top(&self) -> Option<i32> {
-        Some(scale_to_dpi(MULTI_FILE_CANCEL_Y, self.dpi) - scale_to_dpi(BUTTON_AREA_TOP_MARGIN, self.dpi))
+        Some(
+            scale_to_dpi(MULTI_FILE_CANCEL_Y, self.dpi)
+                - scale_to_dpi(BUTTON_AREA_TOP_MARGIN, self.dpi),
+        )
     }
 
     fn on_dpi_changed(
@@ -586,9 +601,12 @@ impl DialogHandler for MultiFileDialogState {
 
         // 子コントロールを新しい DPI に合わせて再配置する
         let dpi = new_dpi;
-        let ctrl_w = scale_to_dpi(DIALOG_WIDTH, dpi) - scale_to_dpi(DIALOG_MARGIN_X, dpi) - scale_to_dpi(MARGIN_RIGHT, dpi);
+        let ctrl_w = scale_to_dpi(DIALOG_WIDTH, dpi)
+            - scale_to_dpi(DIALOG_MARGIN_X, dpi)
+            - scale_to_dpi(MARGIN_RIGHT, dpi);
         let mx = scale_to_dpi(DIALOG_MARGIN_X, dpi);
-        let x_cancel = DialogHelper::calc_right_aligned_buttons(scale_to_dpi(DIALOG_WIDTH, dpi), 1, dpi)[0];
+        let x_cancel =
+            DialogHelper::calc_right_aligned_buttons(scale_to_dpi(DIALOG_WIDTH, dpi), 1, dpi)[0];
 
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), 100) {
