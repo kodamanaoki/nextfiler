@@ -154,7 +154,8 @@ impl LayoutController {
                     state
                         .services
                         .history_manager
-                        .save_navigation_history(history_strings, index);
+                        .save_navigation_history(history_strings, index)
+                        .ok();
                 }
             }
 
@@ -227,7 +228,7 @@ impl LayoutController {
             }
 
             // Save history
-            config.history = Some(state.services.history_manager.to_config());
+            config.history = state.services.history_manager.to_config().ok();
 
             // Save registered folders
             let folders = state.services.registered_folder_manager.to_vec();

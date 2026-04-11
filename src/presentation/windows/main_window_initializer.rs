@@ -58,7 +58,7 @@ impl MainWindowInitializer {
 
         if let Ok(ab) = address_bar {
             // Populate history from history manager
-            let history = state.services.history_manager.get_history();
+            let history = state.services.history_manager.get_history().unwrap_or_default();
             for h in history {
                 ab.add_history(&h);
             }
