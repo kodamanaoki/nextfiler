@@ -81,13 +81,7 @@ impl Navigator {
             .resolve(&path, &self.current_fs, &self.current_path)?;
 
         // そのパスでリスト取得ができるか試みる
-        let items = match &path {
-            VirtualPath::Physical(p) => next_fs.list_directory(p),
-            VirtualPath::Archive { internal_path, .. } => next_fs.list_directory(internal_path),
-            VirtualPath::Shell(s) => next_fs.list_directory(&PathBuf::from(s)),
-            VirtualPath::SharePoint { url } => next_fs.list_directory(&PathBuf::from(url)),
-            VirtualPath::OneDrive { url } => next_fs.list_directory(&PathBuf::from(url)),
-        }?;
+        let items = next_fs.list_directory(&path.to_fs_path())?;
 
         // 成功した場合のみ状態を更新
         self.current_fs = next_fs;
@@ -123,18 +117,8 @@ impl Navigator {
     }
 
     pub fn list_current(&self) -> Result<Vec<FileItem>, AppError> {
-        match &self.current_path {
-            VirtualPath::Physical(p) => self.current_fs.list_directory(p),
-            VirtualPath::Archive { internal_path, .. } => {
-                self.current_fs.list_directory(internal_path)
-            }
-            VirtualPath::Shell(s) => {
-                let p = PathBuf::from(s);
-                self.current_fs.list_directory(&p)
-            }
-            VirtualPath::SharePoint { url } => self.current_fs.list_directory(&PathBuf::from(url)),
-            VirtualPath::OneDrive { url } => self.current_fs.list_directory(&PathBuf::from(url)),
-        }
+        self.current_fs
+            .list_directory(&self.current_path.to_fs_path())
     }
 
     pub fn go_up(&mut self) -> Result<Vec<FileItem>, AppError> {
@@ -146,16 +130,10 @@ impl Navigator {
     }
 
     pub fn get_display_name(&self) -> String {
-        let path = match &self.current_path {
-            VirtualPath::Physical(p) => p,
-            VirtualPath::Archive { internal_path, .. } => internal_path,
-            VirtualPath::Shell(s) => &PathBuf::from(s),
-            VirtualPath::SharePoint { url } => &PathBuf::from(url.as_str()),
-            VirtualPath::OneDrive { url } => &PathBuf::from(url.as_str()),
-        };
+        let path = self.current_path.to_fs_path();
         let name = self
             .current_fs
-            .get_display_name(path)
+            .get_display_name(&path)
             .unwrap_or_else(|| self.current_path.to_string_lossy());
         // SharePoint/OneDrive のパス名はパーセントエンコードされているためデコードする
         match &self.current_path {

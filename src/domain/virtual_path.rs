@@ -105,6 +105,19 @@ impl VirtualPath {
         }
     }
 
+    /// FileSystem トレイトの各操作（list_directory 等）に渡すパスを返す。
+    /// Archive の場合は internal_path のみを返す点が to_path_buf() と異なる。
+    pub fn to_fs_path(&self) -> PathBuf {
+        match self {
+            VirtualPath::Physical(p) => p.clone(),
+            VirtualPath::Archive { internal_path, .. } => internal_path.clone(),
+            VirtualPath::Shell(s) => PathBuf::from(s),
+            VirtualPath::SharePoint { url } | VirtualPath::OneDrive { url } => {
+                PathBuf::from(url)
+            }
+        }
+    }
+
     pub fn to_path_buf(&self) -> PathBuf {
         match self {
             VirtualPath::Physical(p) => p.clone(),
