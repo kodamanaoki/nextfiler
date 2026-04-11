@@ -17,13 +17,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
+/// Windows の基準 DPI（スケール 100% 時の値）
+const BASE_DPI: u32 = 96;
+
 // レイアウト定数（96 DPI 基準）
 const DIALOG_WIDTH: i32 = 400;
 const DIALOG_MARGIN_X: i32 = 12;
 const MARGIN_RIGHT: i32 = 12;
 const OPERATION_LABEL_Y: i32 = 15;
 const OPERATION_LABEL_H: i32 = 20;
-const LAYOUT_SHIFT: i32 = 28; // OPERATION_LABEL_H(20) + margin(8)
+const LABEL_TO_CONTENT_MARGIN: i32 = 8;
+const LAYOUT_SHIFT: i32 = OPERATION_LABEL_H + LABEL_TO_CONTENT_MARGIN;
 const ITEM_TEXT_Y: i32 = OPERATION_LABEL_Y + LAYOUT_SHIFT; // 43
 const ITEM_TEXT_H: i32 = 20;
 const PROGRESS_BAR_H: i32 = 20;
@@ -46,23 +50,24 @@ const MULTI_FILE_DIALOG_HEIGHT: i32 = 185; // MULTI_FILE_CANCEL_Y(143) + CANCEL_
 
 // ── 共通ヘルパー ─────────────────────────────────────────────────────────────
 
-fn s(v: i32, dpi: u32) -> i32 {
-    v * dpi as i32 / 96
+/// 論理ピクセル値を現在の DPI に合わせて物理ピクセルに変換する
+fn scale_to_dpi(value: i32, dpi: u32) -> i32 {
+    value * dpi as i32 / BASE_DPI as i32
 }
 
 fn create_operation_label(window: HWND, instance: HMODULE, text: &str, dpi: u32) -> HWND {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let control_width = s(DIALOG_WIDTH, dpi) - s(DIALOG_MARGIN_X, dpi) - s(MARGIN_RIGHT, dpi);
+    let control_width = scale_to_dpi(DIALOG_WIDTH, dpi) - scale_to_dpi(DIALOG_MARGIN_X, dpi) - scale_to_dpi(MARGIN_RIGHT, dpi);
     let h = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("STATIC"),
             PCWSTR(wide.as_ptr()),
             WS_CHILD | WS_VISIBLE,
-            s(DIALOG_MARGIN_X, dpi),
-            s(OPERATION_LABEL_Y, dpi),
+            scale_to_dpi(DIALOG_MARGIN_X, dpi),
+            scale_to_dpi(OPERATION_LABEL_Y, dpi),
             control_width,
-            s(OPERATION_LABEL_H, dpi),
+            scale_to_dpi(OPERATION_LABEL_H, dpi),
             Some(window),
             None,
             Some(instance.into()),
@@ -78,17 +83,17 @@ fn create_operation_label(window: HWND, instance: HMODULE, text: &str, dpi: u32)
 
 fn create_item_text(window: HWND, instance: HMODULE, dpi: u32) -> HWND {
     let ss_pathellipsis = 0x00008000u32;
-    let control_width = s(DIALOG_WIDTH, dpi) - s(DIALOG_MARGIN_X, dpi) - s(MARGIN_RIGHT, dpi);
+    let control_width = scale_to_dpi(DIALOG_WIDTH, dpi) - scale_to_dpi(DIALOG_MARGIN_X, dpi) - scale_to_dpi(MARGIN_RIGHT, dpi);
     let h = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("STATIC"),
             w!(""),
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ss_pathellipsis),
-            s(DIALOG_MARGIN_X, dpi),
-            s(ITEM_TEXT_Y, dpi),
+            scale_to_dpi(DIALOG_MARGIN_X, dpi),
+            scale_to_dpi(ITEM_TEXT_Y, dpi),
             control_width,
-            s(ITEM_TEXT_H, dpi),
+            scale_to_dpi(ITEM_TEXT_H, dpi),
             Some(window),
             None,
             Some(instance.into()),
@@ -109,17 +114,17 @@ fn create_progress_bar_control(
     y_base: i32,
     dpi: u32,
 ) -> HWND {
-    let control_width = s(DIALOG_WIDTH, dpi) - s(DIALOG_MARGIN_X, dpi) - s(MARGIN_RIGHT, dpi);
+    let control_width = scale_to_dpi(DIALOG_WIDTH, dpi) - scale_to_dpi(DIALOG_MARGIN_X, dpi) - scale_to_dpi(MARGIN_RIGHT, dpi);
     unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("msctls_progress32"),
             w!(""),
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(1), // PBS_SMOOTH
-            s(DIALOG_MARGIN_X, dpi),
-            s(y_base, dpi),
+            scale_to_dpi(DIALOG_MARGIN_X, dpi),
+            scale_to_dpi(y_base, dpi),
             control_width,
-            s(PROGRESS_BAR_H, dpi),
+            scale_to_dpi(PROGRESS_BAR_H, dpi),
             Some(window),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _)),
             Some(instance.into()),
@@ -135,7 +140,7 @@ fn create_cancel_button(window: HWND, instance: HMODULE, y_base: i32, dpi: u32) 
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let x = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 1, dpi)[0];
+    let x = DialogHelper::calc_right_aligned_buttons(scale_to_dpi(DIALOG_WIDTH, dpi), 1, dpi)[0];
     unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
@@ -143,9 +148,9 @@ fn create_cancel_button(window: HWND, instance: HMODULE, y_base: i32, dpi: u32) 
             PCWSTR(cancel_text_wide.as_ptr()),
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0), // BS_PUSHBUTTON
             x,
-            s(y_base, dpi),
-            s(CANCEL_BUTTON_W, dpi),
-            s(CANCEL_BUTTON_H, dpi),
+            scale_to_dpi(y_base, dpi),
+            scale_to_dpi(CANCEL_BUTTON_W, dpi),
+            scale_to_dpi(CANCEL_BUTTON_H, dpi),
             Some(window),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
                 CANCEL_BUTTON_ID as *mut _,
@@ -256,7 +261,7 @@ impl DialogHandler for SingleFileDialogState {
     }
 
     fn button_area_top(&self) -> Option<i32> {
-        Some(s(SINGLE_FILE_CANCEL_Y, self.dpi) - s(BUTTON_AREA_TOP_MARGIN, self.dpi))
+        Some(scale_to_dpi(SINGLE_FILE_CANCEL_Y, self.dpi) - scale_to_dpi(BUTTON_AREA_TOP_MARGIN, self.dpi))
     }
 
     fn on_dpi_changed(
@@ -301,9 +306,9 @@ impl DialogHandler for SingleFileDialogState {
 
         // 子コントロールを新しい DPI に合わせて再配置する
         let dpi = new_dpi;
-        let ctrl_w = s(DIALOG_WIDTH, dpi) - s(DIALOG_MARGIN_X, dpi) - s(MARGIN_RIGHT, dpi);
-        let mx = s(DIALOG_MARGIN_X, dpi);
-        let x_cancel = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 1, dpi)[0];
+        let ctrl_w = scale_to_dpi(DIALOG_WIDTH, dpi) - scale_to_dpi(DIALOG_MARGIN_X, dpi) - scale_to_dpi(MARGIN_RIGHT, dpi);
+        let mx = scale_to_dpi(DIALOG_MARGIN_X, dpi);
+        let x_cancel = DialogHelper::calc_right_aligned_buttons(scale_to_dpi(DIALOG_WIDTH, dpi), 1, dpi)[0];
 
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), 100) {
@@ -311,9 +316,9 @@ impl DialogHandler for SingleFileDialogState {
                     ctrl,
                     None,
                     mx,
-                    s(OPERATION_LABEL_Y, dpi),
+                    scale_to_dpi(OPERATION_LABEL_Y, dpi),
                     ctrl_w,
-                    s(OPERATION_LABEL_H, dpi),
+                    scale_to_dpi(OPERATION_LABEL_H, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -322,9 +327,9 @@ impl DialogHandler for SingleFileDialogState {
                     ctrl,
                     None,
                     mx,
-                    s(ITEM_TEXT_Y, dpi),
+                    scale_to_dpi(ITEM_TEXT_Y, dpi),
                     ctrl_w,
-                    s(ITEM_TEXT_H, dpi),
+                    scale_to_dpi(ITEM_TEXT_H, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -333,9 +338,9 @@ impl DialogHandler for SingleFileDialogState {
                     ctrl,
                     None,
                     mx,
-                    s(SINGLE_FILE_BYTES_BAR_Y, dpi),
+                    scale_to_dpi(SINGLE_FILE_BYTES_BAR_Y, dpi),
                     ctrl_w,
-                    s(PROGRESS_BAR_H, dpi),
+                    scale_to_dpi(PROGRESS_BAR_H, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -344,9 +349,9 @@ impl DialogHandler for SingleFileDialogState {
                     ctrl,
                     None,
                     x_cancel,
-                    s(SINGLE_FILE_CANCEL_Y, dpi),
-                    s(CANCEL_BUTTON_W, dpi),
-                    s(CANCEL_BUTTON_H, dpi),
+                    scale_to_dpi(SINGLE_FILE_CANCEL_Y, dpi),
+                    scale_to_dpi(CANCEL_BUTTON_W, dpi),
+                    scale_to_dpi(CANCEL_BUTTON_H, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -397,7 +402,7 @@ impl SingleFileProgressDialog {
 
         let dpi = unsafe {
             let d = GetDpiForWindow(self.parent);
-            if d == 0 { 96 } else { d }
+            if d == 0 { BASE_DPI } else { d }
         };
 
         let state = Rc::new(RefCell::new(SingleFileDialogState {
@@ -420,8 +425,8 @@ impl SingleFileProgressDialog {
                 parent: self.parent,
                 class_name,
                 title,
-                width: s(DIALOG_WIDTH, dpi),
-                height: s(SINGLE_FILE_DIALOG_HEIGHT, dpi),
+                width: scale_to_dpi(DIALOG_WIDTH, dpi),
+                height: scale_to_dpi(SINGLE_FILE_DIALOG_HEIGHT, dpi),
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
                 wnd_proc: dialog_wnd_proc::<SingleFileDialogState>,
@@ -536,7 +541,7 @@ impl DialogHandler for MultiFileDialogState {
     }
 
     fn button_area_top(&self) -> Option<i32> {
-        Some(s(MULTI_FILE_CANCEL_Y, self.dpi) - s(BUTTON_AREA_TOP_MARGIN, self.dpi))
+        Some(scale_to_dpi(MULTI_FILE_CANCEL_Y, self.dpi) - scale_to_dpi(BUTTON_AREA_TOP_MARGIN, self.dpi))
     }
 
     fn on_dpi_changed(
@@ -581,9 +586,9 @@ impl DialogHandler for MultiFileDialogState {
 
         // 子コントロールを新しい DPI に合わせて再配置する
         let dpi = new_dpi;
-        let ctrl_w = s(DIALOG_WIDTH, dpi) - s(DIALOG_MARGIN_X, dpi) - s(MARGIN_RIGHT, dpi);
-        let mx = s(DIALOG_MARGIN_X, dpi);
-        let x_cancel = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 1, dpi)[0];
+        let ctrl_w = scale_to_dpi(DIALOG_WIDTH, dpi) - scale_to_dpi(DIALOG_MARGIN_X, dpi) - scale_to_dpi(MARGIN_RIGHT, dpi);
+        let mx = scale_to_dpi(DIALOG_MARGIN_X, dpi);
+        let x_cancel = DialogHelper::calc_right_aligned_buttons(scale_to_dpi(DIALOG_WIDTH, dpi), 1, dpi)[0];
 
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), 100) {
@@ -591,9 +596,9 @@ impl DialogHandler for MultiFileDialogState {
                     ctrl,
                     None,
                     mx,
-                    s(OPERATION_LABEL_Y, dpi),
+                    scale_to_dpi(OPERATION_LABEL_Y, dpi),
                     ctrl_w,
-                    s(OPERATION_LABEL_H, dpi),
+                    scale_to_dpi(OPERATION_LABEL_H, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -602,9 +607,9 @@ impl DialogHandler for MultiFileDialogState {
                     ctrl,
                     None,
                     mx,
-                    s(ITEM_TEXT_Y, dpi),
+                    scale_to_dpi(ITEM_TEXT_Y, dpi),
                     ctrl_w,
-                    s(ITEM_TEXT_H, dpi),
+                    scale_to_dpi(ITEM_TEXT_H, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -613,9 +618,9 @@ impl DialogHandler for MultiFileDialogState {
                     ctrl,
                     None,
                     mx,
-                    s(MULTI_FILE_COUNT_BAR_Y, dpi),
+                    scale_to_dpi(MULTI_FILE_COUNT_BAR_Y, dpi),
                     ctrl_w,
-                    s(PROGRESS_BAR_H, dpi),
+                    scale_to_dpi(PROGRESS_BAR_H, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -624,9 +629,9 @@ impl DialogHandler for MultiFileDialogState {
                     ctrl,
                     None,
                     mx,
-                    s(MULTI_FILE_BYTES_BAR_Y, dpi),
+                    scale_to_dpi(MULTI_FILE_BYTES_BAR_Y, dpi),
                     ctrl_w,
-                    s(PROGRESS_BAR_H, dpi),
+                    scale_to_dpi(PROGRESS_BAR_H, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -635,9 +640,9 @@ impl DialogHandler for MultiFileDialogState {
                     ctrl,
                     None,
                     x_cancel,
-                    s(MULTI_FILE_CANCEL_Y, dpi),
-                    s(CANCEL_BUTTON_W, dpi),
-                    s(CANCEL_BUTTON_H, dpi),
+                    scale_to_dpi(MULTI_FILE_CANCEL_Y, dpi),
+                    scale_to_dpi(CANCEL_BUTTON_W, dpi),
+                    scale_to_dpi(CANCEL_BUTTON_H, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -688,7 +693,7 @@ impl MultiFileProgressDialog {
 
         let dpi = unsafe {
             let d = GetDpiForWindow(self.parent);
-            if d == 0 { 96 } else { d }
+            if d == 0 { BASE_DPI } else { d }
         };
 
         let state = Rc::new(RefCell::new(MultiFileDialogState {
@@ -712,8 +717,8 @@ impl MultiFileProgressDialog {
                 parent: self.parent,
                 class_name,
                 title,
-                width: s(DIALOG_WIDTH, dpi),
-                height: s(MULTI_FILE_DIALOG_HEIGHT, dpi),
+                width: scale_to_dpi(DIALOG_WIDTH, dpi),
+                height: scale_to_dpi(MULTI_FILE_DIALOG_HEIGHT, dpi),
                 style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_BORDER,
                 ex_style: WINDOW_EX_STYLE::default(),
                 wnd_proc: dialog_wnd_proc::<MultiFileDialogState>,
