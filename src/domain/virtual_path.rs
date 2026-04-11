@@ -112,9 +112,7 @@ impl VirtualPath {
             VirtualPath::Physical(p) => p.clone(),
             VirtualPath::Archive { internal_path, .. } => internal_path.clone(),
             VirtualPath::Shell(s) => PathBuf::from(s),
-            VirtualPath::SharePoint { url } | VirtualPath::OneDrive { url } => {
-                PathBuf::from(url)
-            }
+            VirtualPath::SharePoint { url } | VirtualPath::OneDrive { url } => PathBuf::from(url),
         }
     }
 
