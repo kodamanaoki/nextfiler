@@ -29,8 +29,6 @@ struct GraphResponse<T> {
 
 #[derive(Deserialize, Debug)]
 struct GraphItem {
-    #[allow(dead_code)]
-    id: String,
     name: String,
     size: u64,
     folder: Option<serde_json::Value>,
@@ -42,24 +40,9 @@ struct GraphItem {
 
 #[derive(Deserialize, Debug)]
 struct GraphDriveItem {
-    #[allow(dead_code)]
     id: String,
-    #[allow(dead_code)]
-    name: String,
     #[serde(rename = "webUrl")]
     web_url: Option<String>,
-    #[serde(rename = "parentReference")]
-    #[allow(dead_code)]
-    parent_reference: Option<GraphParentReference>,
-}
-
-#[derive(Deserialize, Debug)]
-struct GraphParentReference {
-    #[serde(rename = "driveId")]
-    #[allow(dead_code)]
-    drive_id: Option<String>,
-    #[allow(dead_code)]
-    path: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]

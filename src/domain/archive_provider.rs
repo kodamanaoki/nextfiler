@@ -52,8 +52,8 @@ pub trait ArchiveProvider: Send + Sync {
     /// エントリが存在するか確認
     fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool;
 
-    /// エントリの内容を読み取る（将来の閲覧機能用）
-    #[allow(dead_code)]
+    /// エントリの内容を読み取る
+    /// TODO: ファイル内容の閲覧機能で使用予定（現時点では production コードから未呼出し）
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError>;
 }
 

@@ -33,7 +33,6 @@ struct TabItem {
     icon: Option<HICON>,
 }
 
-#[allow(dead_code)]
 struct TabLayout {
     tab_rect: RECT,
     icon_rect: RECT,

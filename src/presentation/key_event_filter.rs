@@ -38,7 +38,6 @@ impl KeyEventFilter {
     }
 
     /// テスト用にプロバイダを指定して作成
-    #[allow(dead_code)]
     pub fn new_with_provider(main_hwnd: HWND, provider: Box<dyn KeyboardStateProvider>) -> Self {
         Self {
             main_hwnd,
