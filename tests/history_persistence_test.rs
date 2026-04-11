@@ -15,7 +15,9 @@ mod tests {
         ];
         let index = 1;
 
-        manager.save_navigation_history(history.clone(), index).unwrap();
+        manager
+            .save_navigation_history(history.clone(), index)
+            .unwrap();
 
         // 2. Convert to config
         let config: HistoryConfig = manager.to_config().unwrap();
@@ -76,7 +78,9 @@ mod tests {
         history_manager
             .save_navigation_history(vec!["C:\\a".to_string(), "C:\\b".to_string()], 1)
             .unwrap();
-        history_manager.add_history("C:\\input1".to_string()).unwrap();
+        history_manager
+            .add_history("C:\\input1".to_string())
+            .unwrap();
 
         let folder_manager = RegisteredFolderManager::new();
         folder_manager.add("C:\\fav1".to_string());
