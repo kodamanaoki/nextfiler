@@ -97,7 +97,11 @@ impl KeyboardHandler {
                     if let Some(ab) = &state.ui.ui_components.address_bar {
                         ab.add_history(&normalized_path);
                     }
-                    state.services.history_manager.add_history(normalized_path).ok();
+                    state
+                        .services
+                        .history_manager
+                        .add_history(normalized_path)
+                        .ok();
 
                     let _ = PaneController::apply_items_to_active_pane(state, items, None);
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
@@ -297,7 +301,11 @@ impl KeyboardHandler {
             .show(
                 "Go to Location",
                 &current_path_str,
-                state.services.history_manager.get_history().unwrap_or_default(),
+                state
+                    .services
+                    .history_manager
+                    .get_history()
+                    .unwrap_or_default(),
                 state.ui.theme_state.ui_font.unwrap_or_default(),
             )
             .unwrap_or_else(|e| {

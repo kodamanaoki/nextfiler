@@ -125,7 +125,11 @@ impl FileOperationController {
             let current_path = pane.get_current_path().to_path_buf();
             let active_fs = pane.get_current_fs();
 
-            let history = state.services.history_manager.get_history().unwrap_or_default();
+            let history = state
+                .services
+                .history_manager
+                .get_history()
+                .unwrap_or_default();
             let font = state.ui.theme_state.ui_font.unwrap_or_default();
             let history_manager = state.services.history_manager.clone();
             let title = crate::fl!("toolbar-mkdir");
@@ -285,7 +289,11 @@ impl FileOperationController {
         } else {
             // 1ペインモード: ダイアログを表示
             let (history, font, history_manager, title, current_path) = {
-                let history = state.services.history_manager.get_history().unwrap_or_default();
+                let history = state
+                    .services
+                    .history_manager
+                    .get_history()
+                    .unwrap_or_default();
                 let font = state.ui.theme_state.ui_font.unwrap_or_default();
                 let history_manager = state.services.history_manager.clone();
                 let title = if is_move {
@@ -397,7 +405,11 @@ impl FileOperationController {
             let unique_name =
                 FileOperationLogic::generate_unique_name(&path, |p| active_fs_clone.exists(p));
 
-            let history = state.services.history_manager.get_history().unwrap_or_default();
+            let history = state
+                .services
+                .history_manager
+                .get_history()
+                .unwrap_or_default();
             let font = state.ui.theme_state.ui_font.unwrap_or_default();
             let history_manager = state.services.history_manager.clone();
             let title = crate::fl!("op-duplicate-title");
@@ -450,7 +462,11 @@ impl FileOperationController {
             let pane = &state.ui.pane_manager.panes[active_index];
             let current_path = pane.get_current_path().to_path_buf();
             let active_fs = pane.get_current_fs();
-            let history = state.services.history_manager.get_history().unwrap_or_default();
+            let history = state
+                .services
+                .history_manager
+                .get_history()
+                .unwrap_or_default();
             let font = state.ui.theme_state.ui_font.unwrap_or_default();
             let history_manager = state.services.history_manager.clone();
             let title = crate::fl!("op-compress-title");
@@ -514,7 +530,11 @@ impl FileOperationController {
             let current_path = pane.get_current_path().to_string_lossy().to_string();
             let active_fs = pane.get_current_fs();
 
-            let history = state.services.history_manager.get_history().unwrap_or_default();
+            let history = state
+                .services
+                .history_manager
+                .get_history()
+                .unwrap_or_default();
             let font = state.ui.theme_state.ui_font.unwrap_or_default();
             let history_manager = state.services.history_manager.clone();
             let title = crate::fl!("toolbar-unpack");
