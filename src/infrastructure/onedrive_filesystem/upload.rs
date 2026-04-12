@@ -1,0 +1,103 @@
+use crate::application::auth_service::AuthService;
+use crate::infrastructure::chunk_uploader::{ChunkUploader, GraphApiChunkStrategy};
+use crate::infrastructure::upload_config::MAX_CHUNK_RETRIES;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+/// 4 MB 以下のファイルを一括 PUT でアップロードする。
+pub(super) async fn do_simple_put(
+    client: &reqwest::Client,
+    token: &str,
+    url: &str,
+    bytes: Vec<u8>,
+) -> std::io::Result<()> {
+    let response = client
+        .put(url)
+        .bearer_auth(token)
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    if !response.status().is_success() {
+        let err = response.text().await.unwrap_or_default();
+        return Err(std::io::Error::other(format!(
+            "Failed to upload to OneDrive: {}",
+            err
+        )));
+    }
+    Ok(())
+}
+
+/// Graph API のレジュームアップロードセッションを作成して uploadUrl を返す。
+pub(super) async fn create_upload_session(
+    client: &reqwest::Client,
+    auth_service: &AuthService,
+    content_url: &str,
+) -> std::io::Result<String> {
+    // "…/content" → "…/createUploadSession"
+    let session_url = content_url.replace(":/content", ":/createUploadSession");
+
+    let token = auth_service
+        .get_access_token()
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    #[derive(serde::Deserialize)]
+    struct UploadSession {
+        #[serde(rename = "uploadUrl")]
+        upload_url: String,
+    }
+
+    let body = serde_json::json!({
+        "item": { "@microsoft.graph.conflictBehavior": "replace" }
+    });
+
+    let resp = client
+        .post(&session_url)
+        .bearer_auth(&token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    if !resp.status().is_success() {
+        let err = resp.text().await.unwrap_or_default();
+        return Err(std::io::Error::other(format!(
+            "Failed to create upload session: {}",
+            err
+        )));
+    }
+
+    let session: UploadSession = resp
+        .json()
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+    Ok(session.upload_url)
+}
+
+/// バックグラウンドで Graph API のアップロードセッションへチャンクを送信するタスク。
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn background_upload_task(
+    rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    result_tx: std::sync::mpsc::Sender<std::io::Result<()>>,
+    ack_tx: std::sync::mpsc::Sender<()>,
+    client: reqwest::Client,
+    upload_url: String,
+    total_size: Option<u64>,
+    progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    cancellation_token: Option<Arc<AtomicBool>>,
+) {
+    let strategy = GraphApiChunkStrategy::new(client, upload_url, MAX_CHUNK_RETRIES);
+    let uploader = ChunkUploader::new(strategy);
+    uploader
+        .run(
+            rx,
+            result_tx,
+            ack_tx,
+            total_size,
+            progress_callback,
+            cancellation_token,
+        )
+        .await;
+}
