@@ -43,11 +43,17 @@ impl std::io::Write for OneDriveWriter {
                 while chunk_buf.len() >= SESSION_CHUNK_SIZE {
                     let chunk: Vec<u8> = chunk_buf.drain(..SESSION_CHUNK_SIZE).collect();
                     if let Some(sender) = tx.as_ref() {
-                        sender.blocking_send(chunk).map_err(|_| {
-                            std::io::Error::other("Upload task terminated unexpectedly")
+                        sender.blocking_send(chunk).map_err(|e| {
+                            std::io::Error::other(format!(
+                                "Upload task terminated unexpectedly: {}",
+                                e
+                            ))
                         })?;
-                        ack_rx.recv().map_err(|_| {
-                            std::io::Error::other("Upload chunk failed or was cancelled")
+                        ack_rx.recv().map_err(|e| {
+                            std::io::Error::other(format!(
+                                "Upload chunk failed or was cancelled: {}",
+                                e
+                            ))
                         })?;
                     }
                 }
@@ -88,14 +94,14 @@ impl std::io::Write for OneDriveWriter {
                 if !remaining.is_empty()
                     && let Some(sender) = tx.as_ref()
                 {
-                    sender.blocking_send(remaining).map_err(|_| {
-                        std::io::Error::other("Upload task terminated unexpectedly")
+                    sender.blocking_send(remaining).map_err(|e| {
+                        std::io::Error::other(format!("Upload task terminated unexpectedly: {}", e))
                     })?;
                 }
                 *tx = None;
-                result_rx
-                    .recv()
-                    .map_err(|_| std::io::Error::other("Upload task did not return a result"))?
+                result_rx.recv().map_err(|e| {
+                    std::io::Error::other(format!("Upload task did not return a result: {}", e))
+                })?
             }
         }
     }

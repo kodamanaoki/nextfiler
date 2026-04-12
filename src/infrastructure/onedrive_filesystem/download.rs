@@ -33,7 +33,10 @@ pub(super) fn open_read(
             let mut response = match client.get(&url).bearer_auth(&token).send().await {
                 Ok(r) if r.status().is_success() => r,
                 Ok(r) => {
-                    let err = r.text().await.unwrap_or_default();
+                    let err = r
+                        .text()
+                        .await
+                        .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
                     let _ = tx.send(Err(std::io::Error::other(format!(
                         "Failed to download from OneDrive: {}",
                         err

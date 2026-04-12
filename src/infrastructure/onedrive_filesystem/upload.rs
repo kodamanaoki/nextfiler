@@ -20,7 +20,10 @@ pub(super) async fn do_simple_put(
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     if !response.status().is_success() {
-        let err = response.text().await.unwrap_or_default();
+        let err = response
+            .text()
+            .await
+            .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
         return Err(std::io::Error::other(format!(
             "Failed to upload to OneDrive: {}",
             err
@@ -61,7 +64,10 @@ pub(super) async fn create_upload_session(
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     if !resp.status().is_success() {
-        let err = resp.text().await.unwrap_or_default();
+        let err = resp
+            .text()
+            .await
+            .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
         return Err(std::io::Error::other(format!(
             "Failed to create upload session: {}",
             err

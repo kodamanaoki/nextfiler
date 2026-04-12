@@ -80,7 +80,10 @@ impl OneDriveFileSystem {
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
         if !response.status().is_success() {
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = response
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
             return Err(AppError::OneDriveError(format!(
                 "Graph API error: {}",
                 err_body
@@ -169,7 +172,10 @@ impl OneDriveFileSystem {
                 .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
             if !response.status().is_success() {
-                let err_body = response.text().await.unwrap_or_default();
+                let err_body = response
+                    .text()
+                    .await
+                    .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
                 return Err(AppError::OneDriveError(format!(
                     "Graph API error: {}",
                     err_body
@@ -246,7 +252,10 @@ impl OneDriveFileSystem {
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
         if !response.status().is_success() {
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = response
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
             return Err(AppError::OneDriveError(format!(
                 "Graph API error: {}",
                 err_body
@@ -347,7 +356,10 @@ impl OneDriveFileSystem {
                 .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
             if !response.status().is_success() {
-                let err_body = response.text().await.unwrap_or_default();
+                let err_body = response
+                    .text()
+                    .await
+                    .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
                 return Err(AppError::OneDriveError(format!(
                     "Graph API error: {}",
                     err_body
@@ -421,7 +433,10 @@ impl OneDriveFileSystem {
         }
 
         if !response.status().is_success() {
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = response
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
             return Err(AppError::OneDriveError(format!(
                 "Graph API error: {}",
                 err_body
@@ -482,7 +497,10 @@ impl OneDriveFileSystem {
         }
 
         if !response.status().is_success() {
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = response
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
             return Err(AppError::OneDriveError(format!(
                 "Graph API error: {}",
                 err_body
@@ -516,7 +534,10 @@ impl OneDriveFileSystem {
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
         if !response.status().is_success() {
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = response
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
             return Err(AppError::OneDriveError(format!(
                 "Failed to resolve item ID: {}",
                 err_body
@@ -570,7 +591,10 @@ impl OneDriveFileSystem {
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
         if !response.status().is_success() {
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = response
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
             return Err(AppError::OneDriveError(format!(
                 "Failed to create directory: {}",
                 err_body
@@ -615,7 +639,10 @@ impl OneDriveFileSystem {
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
         if !response.status().is_success() {
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = response
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
             return Err(AppError::OneDriveError(format!(
                 "Failed to create file: {}",
                 err_body
@@ -661,7 +688,10 @@ impl OneDriveFileSystem {
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
         if !response.status().is_success() {
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = response
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
             return Err(AppError::OneDriveError(format!(
                 "Failed to rename: {}",
                 err_body
@@ -729,7 +759,10 @@ impl OneDriveFileSystem {
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
         if !response.status().is_success() {
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = response
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
             return Err(AppError::OneDriveError(format!(
                 "Failed to copy item: {}",
                 err_body
@@ -765,7 +798,10 @@ impl OneDriveFileSystem {
                         .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
                     if !monitor_resp.status().is_success() {
-                        let err_body = monitor_resp.text().await.unwrap_or_default();
+                        let err_body = monitor_resp
+                            .text()
+                            .await
+                            .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
                         return Err(AppError::OneDriveError(format!(
                             "Monitor polling failed: {}",
                             err_body
@@ -865,7 +901,10 @@ impl OneDriveFileSystem {
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
         if !response.status().is_success() {
-            let err_body = response.text().await.unwrap_or_default();
+            let err_body = response
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
             return Err(AppError::OneDriveError(format!(
                 "Failed to move item: {}",
                 err_body
