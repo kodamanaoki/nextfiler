@@ -94,21 +94,9 @@ impl Navigator {
             path = VirtualPath::Physical(normalized);
         }
 
-        // 共有リンク（/:f:/s/ 等）でナビゲートした場合、解決済みの正規 URL に差し替える。
+        // 共有リンク（/:f:/s/、/:f:/g/ 等）でナビゲートした場合、解決済みの正規 URL に差し替える。
         // 共有リンクのまま current_path に格納すると parent() が誤解析してしまうため。
-        if let VirtualPath::SharePoint { url } = &path
-            && VirtualPath::is_sharepoint_sharing_url(url)
-            && let Some(resolved) = self.current_fs.resolve_canonical_path(&PathBuf::from(url))
-        {
-            path = VirtualPath::from_string(&resolved.to_string_lossy());
-        }
-        // OneDrive sharing URL（/:f:/g/ 等）も同様に正規 URL へ差し替える。
-        if let VirtualPath::OneDrive { url } = &path
-            && VirtualPath::is_sharepoint_sharing_url(url)
-            && let Some(resolved) = self.current_fs.resolve_canonical_path(&PathBuf::from(url))
-        {
-            path = VirtualPath::from_string(&resolved.to_string_lossy());
-        }
+        let path = self.resolve_sharing_url(path);
 
         self.history.push(path.clone());
         self.current_path = path;
@@ -182,6 +170,23 @@ impl Navigator {
             .resolve(&path, &self.current_fs, &self.current_path)?;
         self.current_path = path;
         self.list_current()
+    }
+
+    /// 共有リンク URL（/:f:/s/、/:f:/g/ 等）を正規 URL に解決する。
+    /// SharePoint・OneDrive どちらの共有リンクも同一ロジックで処理する。
+    fn resolve_sharing_url(&self, path: VirtualPath) -> VirtualPath {
+        let url = match &path {
+            VirtualPath::SharePoint { url } | VirtualPath::OneDrive { url }
+                if VirtualPath::is_sharepoint_sharing_url(url) =>
+            {
+                url.clone()
+            }
+            _ => return path,
+        };
+        self.current_fs
+            .resolve_canonical_path(&PathBuf::from(&url))
+            .map(|p| VirtualPath::from_string(&p.to_string_lossy()))
+            .unwrap_or(path)
     }
 
     /// パスに対応する `FileSystem` 実装を返す。
