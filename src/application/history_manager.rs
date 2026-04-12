@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 
 use crate::domain::config::HistoryConfig;
 use crate::domain::error::AppError;
@@ -25,34 +25,43 @@ impl HistoryManager {
         }
     }
 
-    fn lock_input(&self) -> Result<MutexGuard<'_, VecDeque<String>>, AppError> {
-        self.input_history
+    fn with_input_lock<F, R>(&self, f: F) -> Result<R, AppError>
+    where
+        F: FnOnce(&mut VecDeque<String>) -> R,
+    {
+        let mut hist = self
+            .input_history
             .lock()
-            .map_err(|_| AppError::InternalError(crate::fl!("error-mutex-poison-history")))
+            .map_err(|_| AppError::InternalError(crate::fl!("error-mutex-poison-history")))?;
+        Ok(f(&mut hist))
     }
 
-    fn lock_nav(&self) -> Result<MutexGuard<'_, (Vec<String>, usize)>, AppError> {
-        self.navigation_history
+    fn with_nav_lock<F, R>(&self, f: F) -> Result<R, AppError>
+    where
+        F: FnOnce(&mut (Vec<String>, usize)) -> R,
+    {
+        let mut nav = self
+            .navigation_history
             .lock()
-            .map_err(|_| AppError::InternalError(crate::fl!("error-mutex-poison-nav-history")))
+            .map_err(|_| AppError::InternalError(crate::fl!("error-mutex-poison-nav-history")))?;
+        Ok(f(&mut nav))
     }
 
     pub fn add_history(&self, path: String) -> Result<(), AppError> {
-        let mut hist = self.lock_input()?;
-        // Remove if exists to move to top
-        if let Some(pos) = hist.iter().position(|x| *x == path) {
-            hist.remove(pos);
-        }
-        hist.push_front(path);
-        if hist.len() > MAX_HISTORY {
-            hist.pop_back();
-        }
-        Ok(())
+        self.with_input_lock(|hist| {
+            // Remove if exists to move to top
+            if let Some(pos) = hist.iter().position(|x| *x == path) {
+                hist.remove(pos);
+            }
+            hist.push_front(path);
+            if hist.len() > MAX_HISTORY {
+                hist.pop_back();
+            }
+        })
     }
 
     pub fn get_history(&self) -> Result<Vec<String>, AppError> {
-        let hist = self.lock_input()?;
-        Ok(hist.iter().cloned().collect())
+        self.with_input_lock(|hist| hist.iter().cloned().collect())
     }
 
     pub fn save_navigation_history(
@@ -60,14 +69,13 @@ impl HistoryManager {
         history: Vec<String>,
         current_index: usize,
     ) -> Result<(), AppError> {
-        let mut nav_hist = self.lock_nav()?;
-        *nav_hist = (history, current_index);
-        Ok(())
+        self.with_nav_lock(|nav| {
+            *nav = (history, current_index);
+        })
     }
 
     pub fn get_navigation_history(&self) -> Result<(Vec<String>, usize), AppError> {
-        let nav_hist = self.lock_nav()?;
-        Ok(nav_hist.clone())
+        self.with_nav_lock(|nav| nav.clone())
     }
 
     // For dialog navigation
@@ -75,29 +83,29 @@ impl HistoryManager {
     // The manager just provides the data.
 
     pub fn load_state(&self, config: &HistoryConfig) -> Result<(), AppError> {
-        {
-            let mut hist = self.lock_input()?;
+        self.with_input_lock(|hist| {
             hist.clear();
             for item in &config.input_history {
                 hist.push_back(item.clone());
             }
-        } // release lock
+        })?;
 
-        {
-            let mut nav_hist = self.lock_nav()?;
-            *nav_hist = (config.history.clone(), config.current_index);
-        }
+        self.with_nav_lock(|nav| {
+            *nav = (config.history.clone(), config.current_index);
+        })?;
+
         Ok(())
     }
 
     pub fn to_config(&self) -> Result<HistoryConfig, AppError> {
-        let input_hist = self.lock_input()?;
-        let nav_hist = self.lock_nav()?;
+        let input_history =
+            self.with_input_lock(|hist| hist.iter().cloned().collect::<Vec<_>>())?;
+        let (history, current_index) = self.with_nav_lock(|nav| nav.clone())?;
 
         Ok(HistoryConfig {
-            history: nav_hist.0.clone(),
-            current_index: nav_hist.1,
-            input_history: input_hist.iter().cloned().collect(),
+            history,
+            current_index,
+            input_history,
         })
     }
 }
