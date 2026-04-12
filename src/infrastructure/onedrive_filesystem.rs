@@ -288,7 +288,7 @@ impl WritableFileSystem for OneDriveFileSystem {
                 mode: writer::OneDriveUploadMode::SimplePut {
                     buffer: Vec::new(),
                     tx: Some(bytes_tx),
-                    result_rx,
+                    result_rx: Some(result_rx),
                     _runtime: owned_runtime,
                 },
             }));
