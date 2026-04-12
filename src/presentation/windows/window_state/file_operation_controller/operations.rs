@@ -131,14 +131,13 @@ impl FileOperationController {
             .to_string();
 
         let ctx = OperationContext::from_state(state);
-        let history = ctx.history_manager.get_history().unwrap_or_default();
 
         if let Some(new_name) = ctx
             .dialog_service
             .show_rename_dialog(
                 window,
                 &current_name,
-                history,
+                ctx.history,
                 ctx.font,
                 ctx.history_manager.clone(),
                 ctx.registered_folder_manager,
