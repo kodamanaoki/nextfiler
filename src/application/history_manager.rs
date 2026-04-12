@@ -98,7 +98,8 @@ impl HistoryManager {
     }
 
     pub fn to_config(&self) -> Result<HistoryConfig, AppError> {
-        let input_history = self.with_input_lock(|hist| hist.iter().cloned().collect::<Vec<_>>())?;
+        let input_history =
+            self.with_input_lock(|hist| hist.iter().cloned().collect::<Vec<_>>())?;
         let (history, current_index) = self.with_nav_lock(|nav| nav.clone())?;
 
         Ok(HistoryConfig {
