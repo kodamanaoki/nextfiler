@@ -82,6 +82,22 @@ pub(super) async fn create_upload_session(
     Ok(session.upload_url)
 }
 
+/// バックグラウンドで 4 MB 以下のファイルを一括 PUT するタスク。
+/// `rx` から受信したバイト列を `do_simple_put` で送信し、結果を `result_tx` で返す。
+pub(super) async fn background_simple_put_task(
+    rx: tokio::sync::oneshot::Receiver<Vec<u8>>,
+    result_tx: std::sync::mpsc::Sender<std::io::Result<()>>,
+    client: reqwest::Client,
+    access_token: String,
+    url: String,
+) {
+    let result = match rx.await {
+        Ok(bytes) => do_simple_put(&client, &access_token, &url, bytes).await,
+        Err(_) => Ok(()), // sender dropped without sending (empty flush)
+    };
+    let _ = result_tx.send(result);
+}
+
 /// バックグラウンドで Graph API のアップロードセッションへチャンクを送信するタスク。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn background_upload_task(

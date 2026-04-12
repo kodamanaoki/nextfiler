@@ -251,12 +251,45 @@ impl WritableFileSystem for OneDriveFileSystem {
         let use_session = size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
 
         if !use_session {
+            // トークンは同期的に取得し、バックグラウンドタスクへ渡す。
+            // これにより Write トレイト実装内での block_on_async が不要になる。
+            let access_token = self
+                .auth_service
+                .get_access_token()
+                .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+
+            let (bytes_tx, bytes_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+            let (result_tx, result_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
+
+            let task_future = upload::background_simple_put_task(
+                bytes_rx,
+                result_tx,
+                self.client.clone(),
+                access_token,
+                content_url,
+            );
+
+            let owned_runtime = match tokio::runtime::Handle::try_current() {
+                Ok(handle) => {
+                    handle.spawn(task_future);
+                    None
+                }
+                Err(_) => {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+                    rt.spawn(task_future);
+                    Some(rt)
+                }
+            };
+
             return Ok(Box::new(writer::OneDriveWriter {
                 mode: writer::OneDriveUploadMode::SimplePut {
                     buffer: Vec::new(),
-                    url: content_url,
-                    auth_service: self.auth_service.clone(),
-                    client: self.client.clone(),
+                    tx: Some(bytes_tx),
+                    result_rx,
+                    _runtime: owned_runtime,
                 },
             }));
         }
