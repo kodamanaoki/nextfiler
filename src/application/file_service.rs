@@ -61,22 +61,28 @@ pub trait FileOperationNotifier: Send + Sync {
 }
 
 /// COM の初期化とクリーンアップを RAII で管理する構造体。
-/// Drop 時に `CoUninitialize` を呼び出す。
-struct ComScope;
+///
+/// `CoInitializeEx` が `S_OK` または `S_FALSE`（同一スレッドで既に初期化済み）を返した
+/// 場合のみ Drop 時に `CoUninitialize` を呼び出す。
+/// `RPC_E_CHANGED_MODE` 等の失敗時は `CoUninitialize` を呼ばないため、
+/// COM 初期化カウントの不整合が生じない。
+struct ComScope {
+    initialized: bool,
+}
 
 impl ComScope {
     fn new() -> Self {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
-        ComScope
+        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        Self { initialized }
     }
 }
 
 impl Drop for ComScope {
     fn drop(&mut self) {
-        unsafe {
-            CoUninitialize();
+        if self.initialized {
+            unsafe {
+                CoUninitialize();
+            }
         }
     }
 }
