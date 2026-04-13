@@ -1,14 +1,77 @@
 use crate::domain::error::AppError;
+use crate::domain::file_system::ProgressInfo;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
 
+type ProgressCallback<'a> = Option<&'a (dyn Fn(ProgressInfo) + Send + Sync)>;
+
+fn notify_progress(
+    callback: ProgressCallback<'_>,
+    total_items: usize,
+    processed_items: usize,
+    total_bytes: u64,
+    processed_bytes: u64,
+    current_item_name: String,
+) {
+    if let Some(cb) = callback {
+        cb(ProgressInfo {
+            total_items,
+            processed_items,
+            total_bytes,
+            processed_bytes,
+            current_item_name,
+        });
+    }
+}
+
+fn write_file_to_zip(
+    zip: &mut zip::ZipWriter<File>,
+    name: &str,
+    path: &Path,
+    options: SimpleFileOptions,
+) -> Result<(), AppError> {
+    zip.start_file(name, options)
+        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+    let mut f = File::open(path).map_err(AppError::Io)?;
+    let mut buffer = Vec::new();
+    f.read_to_end(&mut buffer).map_err(AppError::Io)?;
+    zip.write_all(&buffer).map_err(AppError::Io)?;
+    Ok(())
+}
+
+fn check_cancellation(token: Option<&std::sync::atomic::AtomicBool>) -> Result<(), AppError> {
+    if let Some(token) = token
+        && token.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(AppError::OperationCancelled);
+    }
+    Ok(())
+}
+
+fn compress_file_entry(
+    zip: &mut zip::ZipWriter<File>,
+    path: &Path,
+    name: &str,
+    options: SimpleFileOptions,
+    total_files: usize,
+    processed: &mut usize,
+    callback: ProgressCallback<'_>,
+) -> Result<(), AppError> {
+    let file_size = path.metadata().map(|m| m.len()).unwrap_or(0);
+    notify_progress(callback, total_files, *processed, file_size, 0, name.to_string());
+    write_file_to_zip(zip, name, path, options)?;
+    *processed += 1;
+    notify_progress(callback, total_files, *processed, file_size, file_size, name.to_string());
+    Ok(())
+}
+
 pub fn compress_items(
     srcs: &[PathBuf],
     dest: &Path,
     _owner: Option<isize>,
-    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    progress_callback: ProgressCallback<'_>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
     let file = File::create(dest).map_err(AppError::Io)?;
@@ -33,12 +96,7 @@ pub fn compress_items(
     let mut processed = 0;
 
     for src in srcs {
-        // キャンセルチェック
-        if let Some(token) = cancellation_token
-            && token.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(AppError::OperationCancelled);
-        }
+        check_cancellation(cancellation_token)?;
 
         if !src.exists() {
             continue;
@@ -47,12 +105,7 @@ pub fn compress_items(
         if src.is_dir() {
             let walk_dir = walkdir::WalkDir::new(src);
             for entry in walk_dir {
-                // キャンセルチェック
-                if let Some(token) = cancellation_token
-                    && token.load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    return Err(AppError::OperationCancelled);
-                }
+                check_cancellation(cancellation_token)?;
 
                 let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string()))?;
                 let path = entry.path();
@@ -65,78 +118,33 @@ pub fn compress_items(
                     .replace('\\', "/");
 
                 if path.is_file() {
-                    let file_size = path.metadata().map(|m| m.len()).unwrap_or(0);
-
-                    if let Some(cb) = progress_callback {
-                        cb(crate::domain::file_system::ProgressInfo {
-                            total_items: total_files,
-                            processed_items: processed,
-                            total_bytes: file_size,
-                            processed_bytes: 0,
-                            current_item_name: name.clone(),
-                        });
-                    }
-
-                    zip.start_file(&name, options)
-                        .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-                    let mut f = File::open(path).map_err(AppError::Io)?;
-                    let mut buffer = Vec::new();
-                    f.read_to_end(&mut buffer).map_err(AppError::Io)?;
-                    zip.write_all(&buffer).map_err(AppError::Io)?;
-
-                    processed += 1;
-                    if let Some(cb) = progress_callback {
-                        cb(crate::domain::file_system::ProgressInfo {
-                            total_items: total_files,
-                            processed_items: processed,
-                            total_bytes: file_size,
-                            processed_bytes: file_size,
-                            current_item_name: name.clone(),
-                        });
-                    }
+                    compress_file_entry(
+                        &mut zip,
+                        path,
+                        &name,
+                        options,
+                        total_files,
+                        &mut processed,
+                        progress_callback,
+                    )?;
                 } else if !name.is_empty() {
                     zip.add_directory(&name, options)
                         .map_err(|e| AppError::ArchiveError(e.to_string()))?;
                 }
             }
         } else if let Some(name) = src.file_name() {
-            // キャンセルチェック
-            if let Some(token) = cancellation_token
-                && token.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return Err(AppError::OperationCancelled);
-            }
+            check_cancellation(cancellation_token)?;
 
             let name_str = name.to_string_lossy();
-            let file_size = src.metadata().map(|m| m.len()).unwrap_or(0);
-
-            if let Some(cb) = progress_callback {
-                cb(crate::domain::file_system::ProgressInfo {
-                    total_items: total_files,
-                    processed_items: processed,
-                    total_bytes: file_size,
-                    processed_bytes: 0,
-                    current_item_name: name_str.to_string(),
-                });
-            }
-
-            zip.start_file(&name_str, options)
-                .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-            let mut f = File::open(src).map_err(AppError::Io)?;
-            let mut buffer = Vec::new();
-            f.read_to_end(&mut buffer).map_err(AppError::Io)?;
-            zip.write_all(&buffer).map_err(AppError::Io)?;
-
-            processed += 1;
-            if let Some(cb) = progress_callback {
-                cb(crate::domain::file_system::ProgressInfo {
-                    total_items: total_files,
-                    processed_items: processed,
-                    total_bytes: file_size,
-                    processed_bytes: file_size,
-                    current_item_name: name_str.to_string(),
-                });
-            }
+            compress_file_entry(
+                &mut zip,
+                src,
+                &name_str,
+                options,
+                total_files,
+                &mut processed,
+                progress_callback,
+            )?;
         }
     }
     zip.finish()
@@ -148,7 +156,7 @@ pub fn extract_items(
     src: &Path,
     dest: &Path,
     _owner: Option<isize>,
-    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    progress_callback: ProgressCallback<'_>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
     let file = std::fs::File::open(src).map_err(AppError::Io)?;
@@ -157,12 +165,7 @@ pub fn extract_items(
     let total_files = archive.len();
 
     for i in 0..total_files {
-        // キャンセルチェック
-        if let Some(token) = cancellation_token
-            && token.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(AppError::OperationCancelled);
-        }
+        check_cancellation(cancellation_token)?;
 
         let mut file = archive
             .by_index(i)
@@ -187,15 +190,7 @@ pub fn extract_items(
             std::io::copy(&mut file, &mut outfile).map_err(AppError::Io)?;
         }
 
-        if let Some(cb) = progress_callback {
-            cb(crate::domain::file_system::ProgressInfo {
-                total_items: total_files,
-                processed_items: i + 1,
-                total_bytes: file_size,
-                processed_bytes: file_size,
-                current_item_name: name,
-            });
-        }
+        notify_progress(progress_callback, total_files, i + 1, file_size, file_size, name);
     }
     Ok(())
 }
@@ -251,7 +246,7 @@ mod tests {
             std::slice::from_ref(&file_path),
             &zip_path,
             None,
-            Some(&|info: crate::domain::file_system::ProgressInfo| {
+            Some(&|info: ProgressInfo| {
                 events
                     .lock()
                     .unwrap()
@@ -296,7 +291,7 @@ mod tests {
             &zip_path,
             &dest_dir,
             None,
-            Some(&|info: crate::domain::file_system::ProgressInfo| {
+            Some(&|info: ProgressInfo| {
                 events
                     .lock()
                     .unwrap()
