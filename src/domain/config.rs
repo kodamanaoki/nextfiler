@@ -109,6 +109,25 @@ impl Default for WindowConfig {
 mod tests {
     use super::*;
 
+    fn roundtrip(config: AppConfig) -> AppConfig {
+        let toml_str = toml::to_string(&config).expect("Failed to serialize AppConfig to TOML");
+        toml::from_str(&toml_str).expect("Failed to deserialize AppConfig from TOML")
+    }
+
+    fn roundtrip_single_folder(path: &str) -> RegisteredFolder {
+        let config = AppConfig {
+            registered_folders: Some(vec![RegisteredFolder::new(path.to_string())]),
+            ..Default::default()
+        };
+        let loaded = roundtrip(config);
+        let folders = loaded
+            .registered_folders
+            .expect("registered_folders should be present");
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].path, path);
+        folders.into_iter().next().unwrap()
+    }
+
     #[test]
     fn test_window_config_default() {
         // WindowConfig のデフォルト値が期待通りであることを確認
@@ -133,8 +152,7 @@ mod tests {
     fn test_app_config_serialization() {
         // AppConfig がシリアライズ・デシリアライズ可能であることを確認
         let config = AppConfig::default();
-        let toml_str = toml::to_string(&config).expect(&crate::fl!("error-serialize-failed"));
-        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+        let loaded = roundtrip(config.clone());
 
         assert_eq!(loaded.window.width, config.window.width);
         assert_eq!(loaded.window.height, config.window.height);
@@ -161,8 +179,7 @@ mod tests {
             ..Default::default()
         };
 
-        let toml_str = toml::to_string(&config).expect("Failed to serialize");
-        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+        let loaded = roundtrip(config);
 
         let theme = loaded.theme.expect("Theme should be present");
         assert_eq!(theme.mode, "dark");
@@ -177,8 +194,7 @@ mod tests {
             ..Default::default()
         };
 
-        let toml_str = toml::to_string(&config).expect("Failed to serialize");
-        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+        let loaded = roundtrip(config);
 
         assert_eq!(loaded.language, Some("ja".to_string()));
     }
@@ -200,8 +216,7 @@ mod tests {
         config.history = Some(history_config);
         config.registered_folders = Some(vec![RegisteredFolder::new("D:\\data".to_string())]);
 
-        let toml_str = toml::to_string(&config).expect("Failed to serialize");
-        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+        let loaded = roundtrip(config);
 
         let history = loaded.history.expect("History should be present");
         assert_eq!(history.history.len(), 2);
@@ -251,8 +266,7 @@ mod tests {
             ..Default::default()
         };
 
-        let toml_str = toml::to_string(&config).expect("Failed to serialize");
-        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+        let loaded = roundtrip(config);
 
         let onedrive = loaded.onedrive.expect("OneDrive config should be present");
         assert_eq!(onedrive.client_id, Some("test-client-id".to_string()));
@@ -264,21 +278,10 @@ mod tests {
         // SharePoint https:// URL が TOML で正しく往復できることを確認する
         use crate::domain::virtual_path::VirtualPath;
         let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents";
-        let config = AppConfig {
-            registered_folders: Some(vec![RegisteredFolder::new(url.to_string())]),
-            ..Default::default()
-        };
-        let toml_str = toml::to_string(&config).expect("Failed to serialize");
-        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
-
-        let folders = loaded
-            .registered_folders
-            .expect("registered_folders should be present");
-        assert_eq!(folders.len(), 1);
-        assert_eq!(folders[0].path, url);
+        let folder = roundtrip_single_folder(url);
         // VirtualPath として復元できることも確認
         assert_eq!(
-            VirtualPath::from_string(&folders[0].path),
+            VirtualPath::from_string(&folder.path),
             VirtualPath::SharePoint {
                 url: url.to_string()
             }
@@ -290,21 +293,10 @@ mod tests {
         // OneDrive https:// URL が TOML で正しく往復できることを確認する
         use crate::domain::virtual_path::VirtualPath;
         let url = "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder";
-        let config = AppConfig {
-            registered_folders: Some(vec![RegisteredFolder::new(url.to_string())]),
-            ..Default::default()
-        };
-        let toml_str = toml::to_string(&config).expect("Failed to serialize");
-        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
-
-        let folders = loaded
-            .registered_folders
-            .expect("registered_folders should be present");
-        assert_eq!(folders.len(), 1);
-        assert_eq!(folders[0].path, url);
+        let folder = roundtrip_single_folder(url);
         // VirtualPath として復元できることも確認
         assert_eq!(
-            VirtualPath::from_string(&folders[0].path),
+            VirtualPath::from_string(&folder.path),
             VirtualPath::OneDrive {
                 url: url.to_string()
             }
@@ -316,20 +308,9 @@ mod tests {
         // ローカルパスが TOML で正しく往復できることを確認する
         use crate::domain::virtual_path::VirtualPath;
         let path = "C:\\Users\\foo\\Documents";
-        let config = AppConfig {
-            registered_folders: Some(vec![RegisteredFolder::new(path.to_string())]),
-            ..Default::default()
-        };
-        let toml_str = toml::to_string(&config).expect("Failed to serialize");
-        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
-
-        let folders = loaded
-            .registered_folders
-            .expect("registered_folders should be present");
-        assert_eq!(folders.len(), 1);
-        assert_eq!(folders[0].path, path);
+        let folder = roundtrip_single_folder(path);
         assert_eq!(
-            VirtualPath::from_string(&folders[0].path),
+            VirtualPath::from_string(&folder.path),
             VirtualPath::Physical(std::path::PathBuf::from(path))
         );
     }
@@ -339,19 +320,8 @@ mod tests {
         // UNCパス（\\server\share）が TOML で正しく往復できることを確認する
         use crate::domain::virtual_path::VirtualPath;
         let path = r"\\server\share\folder";
-        let config = AppConfig {
-            registered_folders: Some(vec![RegisteredFolder::new(path.to_string())]),
-            ..Default::default()
-        };
-        let toml_str = toml::to_string(&config).expect("Failed to serialize");
-        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
-
-        let folders = loaded
-            .registered_folders
-            .expect("registered_folders should be present");
-        assert_eq!(folders.len(), 1);
-        assert_eq!(folders[0].path, path);
-        let vpath = VirtualPath::from_string(&folders[0].path);
+        let folder = roundtrip_single_folder(path);
+        let vpath = VirtualPath::from_string(&folder.path);
         assert!(vpath.is_smb(), "UNC path should be recognized as SMB");
     }
 
@@ -363,8 +333,7 @@ mod tests {
         config.window.right_tabs = Some(vec!["E:\\".to_string()]);
         config.window.right_active_tab_index = Some(0);
 
-        let toml_str = toml::to_string(&config).expect("Failed to serialize");
-        let loaded: AppConfig = toml::from_str(&toml_str).expect("Failed to deserialize");
+        let loaded = roundtrip(config);
 
         assert_eq!(loaded.window.left_tabs.as_ref().unwrap().len(), 2);
         assert_eq!(loaded.window.left_tabs.as_ref().unwrap()[0], "C:\\");
