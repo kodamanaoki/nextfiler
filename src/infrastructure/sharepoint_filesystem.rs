@@ -101,11 +101,14 @@ impl SharePointFileSystem {
 
 impl FileSystem for SharePointFileSystem {
     fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        block_on_async(self.list_directory_async(path))
+        block_on_async(self.list_directory_async(path))?
     }
 
     fn exists(&self, path: &Path) -> bool {
-        block_on_async(self.exists_async(path)).unwrap_or(false)
+        block_on_async(self.exists_async(path))
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false)
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -114,7 +117,7 @@ impl FileSystem for SharePointFileSystem {
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        block_on_async(self.get_item_async(path))
+        block_on_async(self.get_item_async(path))?
     }
 
     fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
@@ -125,7 +128,8 @@ impl FileSystem for SharePointFileSystem {
         let (site_url, drive_id_or_name, item_path) = sharing::parse_drive_path(path);
         let drive_id = block_on_async(async {
             sharing::resolve_drive_id_cached(self, &site_url, &drive_id_or_name).await
-        })?;
+        })
+        .and_then(|r| r)?;
         let token = self.get_token()?;
 
         let url = format!(
@@ -217,11 +221,11 @@ impl WritableFileSystem for SharePointFileSystem {
             .to_string_lossy()
             .to_string();
         let parent_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
-        block_on_async(self.create_dir_async(parent_dir, &name))
+        block_on_async(self.create_dir_async(parent_dir, &name))?
     }
 
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
-        block_on_async(self.create_file_async(parent_path, base_name))
+        block_on_async(self.create_file_async(parent_path, base_name))?
     }
 
     fn open_write(
@@ -255,7 +259,8 @@ impl WritableFileSystem for SharePointFileSystem {
             // when size is unknown (safe default to avoid OOM on very large files).
             let use_session = size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
             Ok((url, use_session))
-        })?;
+        })
+        .and_then(|r| r)?;
 
         if !use_session {
             return Ok(Box::new(writer::SharePointWriter {
@@ -273,7 +278,8 @@ impl WritableFileSystem for SharePointFileSystem {
             writer::create_upload_session(&self.client, &self.auth_service, &url)
                 .await
                 .map_err(AppError::Io)
-        })?;
+        })
+        .and_then(|r| r)?;
 
         // Channel for sending file chunks to the background upload task.
         // Capacity 2: provides backpressure so at most 2 chunks are buffered in flight.
@@ -361,7 +367,7 @@ impl WritableFileSystem for SharePointFileSystem {
             }
 
             Ok(())
-        })
+        })?
     }
 
     fn delete_items(
@@ -401,7 +407,7 @@ impl WritableFileSystem for SharePointFileSystem {
                 }
             }
             Ok(())
-        })
+        })?
     }
 
     fn copy_items(
@@ -478,7 +484,7 @@ impl WritableFileSystem for SharePointFileSystem {
                 .await?;
             }
             Ok(())
-        })
+        })?
     }
 
     fn move_items(
@@ -568,7 +574,7 @@ impl WritableFileSystem for SharePointFileSystem {
                 }
             }
             Ok(())
-        })
+        })?
     }
 
     fn duplicate_item(
@@ -578,7 +584,7 @@ impl WritableFileSystem for SharePointFileSystem {
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
         let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
-        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name), None, None, 1, 0))
+        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name), None, None, 1, 0))?
     }
 
     fn update_timestamps(

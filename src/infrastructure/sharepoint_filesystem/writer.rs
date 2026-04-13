@@ -195,6 +195,8 @@ impl std::io::Write for SharePointWriter {
                         .map_err(|e| std::io::Error::other(e.to_string()))?;
                     do_simple_put(&client, &token, &url, bytes).await
                 })
+                .map_err(|e| std::io::Error::other(e.to_string()))
+                .and_then(|r| r)
             }
             SharePointUploadMode::UploadSession {
                 chunk_buf,

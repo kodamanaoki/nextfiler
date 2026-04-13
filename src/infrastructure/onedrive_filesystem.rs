@@ -162,12 +162,15 @@ impl OneDriveFileSystem {
 impl FileSystem for OneDriveFileSystem {
     /// #54: ディレクトリ一覧取得（ページネーション対応）
     fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        block_on_async(self.list_directory_async(path))
+        block_on_async(self.list_directory_async(path))?
     }
 
     /// #56: アイテム存在確認（404 = 存在しない）
     fn exists(&self, path: &Path) -> bool {
-        block_on_async(self.exists_async(path)).unwrap_or(false)
+        block_on_async(self.exists_async(path))
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false)
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -189,7 +192,7 @@ impl FileSystem for OneDriveFileSystem {
 
     /// #55: アイテムメタデータ取得
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        block_on_async(self.get_item_async(path))
+        block_on_async(self.get_item_async(path))?
     }
 
     /// #57: ストリーミングダウンロード（バックグラウンドスレッド方式）
@@ -217,12 +220,12 @@ impl WritableFileSystem for OneDriveFileSystem {
             .to_string_lossy()
             .to_string();
         let parent_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
-        block_on_async(self.create_dir_async(parent_dir, &name))
+        block_on_async(self.create_dir_async(parent_dir, &name))?
     }
 
     // ─── #60 ──────────────────────────────────────────────────────────────
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
-        block_on_async(self.create_file_async(parent_path, base_name))
+        block_on_async(self.create_file_async(parent_path, base_name))?
     }
 
     // ─── #58 ──────────────────────────────────────────────────────────────
@@ -298,7 +301,8 @@ impl WritableFileSystem for OneDriveFileSystem {
             upload::create_upload_session(&self.client, &self.auth_service, &content_url)
                 .await
                 .map_err(AppError::Io)
-        })?;
+        })
+        .and_then(|r| r)?;
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
         let (result_tx, result_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
@@ -344,7 +348,7 @@ impl WritableFileSystem for OneDriveFileSystem {
 
     // ─── #61 ──────────────────────────────────────────────────────────────
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
-        block_on_async(self.rename_async(target, new_name))
+        block_on_async(self.rename_async(target, new_name))?
     }
 
     // ─── #62 ──────────────────────────────────────────────────────────────
@@ -384,7 +388,7 @@ impl WritableFileSystem for OneDriveFileSystem {
                 }
             }
             Ok(())
-        })
+        })?
     }
 
     // ─── #63 ──────────────────────────────────────────────────────────────
@@ -452,7 +456,7 @@ impl WritableFileSystem for OneDriveFileSystem {
                 .await?;
             }
             Ok(())
-        })
+        })?
     }
 
     // ─── #64 ──────────────────────────────────────────────────────────────
@@ -531,7 +535,7 @@ impl WritableFileSystem for OneDriveFileSystem {
                 }
             }
             Ok(())
-        })
+        })?
     }
 
     fn duplicate_item(
@@ -541,7 +545,7 @@ impl WritableFileSystem for OneDriveFileSystem {
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
         let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
-        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name), None, None, 1, 0))
+        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name), None, None, 1, 0))?
     }
 
     fn update_timestamps(
