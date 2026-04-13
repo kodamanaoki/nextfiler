@@ -14,6 +14,14 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetDlgItem, MSG, WM_KEYDOWN};
 
+/// フォーカスが当たっているコントロールの種別
+enum ActiveControl {
+    ListView,
+    TreeView,
+    AddressBar,
+    Unknown,
+}
+
 /// メッセージループ内でキーイベントをフィルタリングする構造体
 pub struct KeyEventFilter {
     main_hwnd: HWND,
@@ -47,6 +55,61 @@ impl KeyEventFilter {
             tree_view_handler: TreeViewKeyHandler::new(main_hwnd),
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
         }
+    }
+
+    /// フォーカス状態からアクティブなコントロール種別を判定する
+    ///
+    /// # Safety
+    ///
+    /// This function is unsafe because it calls Win32 APIs (GetDlgItem).
+    unsafe fn determine_active_control(
+        &self,
+        state: &WindowState,
+        focus_hwnd: HWND,
+        message: &MSG,
+    ) -> ActiveControl {
+        use crate::presentation::constants::id;
+        let address_bar_hwnd = unsafe {
+            GetDlgItem(Some(self.main_hwnd), id::ADDRESS_BAR).unwrap_or(HWND(null_mut()))
+        };
+        let tree_hwnd =
+            unsafe { GetDlgItem(Some(self.main_hwnd), id::TREE_VIEW).unwrap_or(HWND(null_mut())) };
+        let focus_parent = self.provider.get_parent(focus_hwnd);
+
+        // ListView 判定: アクティブペインのリストビューが対象メッセージの送信元か確認
+        let is_list_view = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .filter_map(|pane| pane.active_tab().list_view.as_ref())
+            .any(|lv| lv.get_handle() == message.hwnd);
+        if is_list_view {
+            return ActiveControl::ListView;
+        }
+
+        // TreeView 判定
+        if (message.hwnd == tree_hwnd || focus_hwnd == tree_hwnd)
+            && state.ui.layout_state.show_tree_view
+        {
+            return ActiveControl::TreeView;
+        }
+
+        // AddressBar 判定
+        if let Some(ab) = &state.ui.ui_components.address_bar {
+            let ab_hwnd = ab.get_handle();
+            if focus_hwnd == ab_hwnd
+                || message.hwnd == ab_hwnd
+                || focus_hwnd == address_bar_hwnd
+                || focus_parent == address_bar_hwnd
+                || self.provider.is_child(ab_hwnd, focus_hwnd)
+                || self.provider.is_child(address_bar_hwnd, focus_hwnd)
+            {
+                return ActiveControl::AddressBar;
+            }
+        }
+
+        ActiveControl::Unknown
     }
 
     /// WM_KEYDOWN メッセージを処理
@@ -84,7 +147,7 @@ impl KeyEventFilter {
         // Ctrl キーの状態確認
         let ctrl_pressed = self.provider.get_key_state(VK_CONTROL.0 as i32) < 0;
 
-        // 1. 基本的なグローバルショートカットの処理
+        // 1. グローバルショートカットを優先処理
         if self
             .global_handler
             .handle(vkey, ctrl_pressed, state, message, self.provider.as_ref())
@@ -92,67 +155,31 @@ impl KeyEventFilter {
             return true;
         }
 
-        // 2. コントロールごとの個別処理
-        use crate::presentation::constants::id;
-        let address_bar_hwnd = unsafe {
-            GetDlgItem(Some(self.main_hwnd), id::ADDRESS_BAR).unwrap_or(HWND(null_mut()))
-        };
-        let tree_hwnd =
-            unsafe { GetDlgItem(Some(self.main_hwnd), id::TREE_VIEW).unwrap_or(HWND(null_mut())) };
-        let focus_parent = self.provider.get_parent(focus_hwnd);
-
-        // リストビュー判定
-        let mut active_list_views = Vec::new();
-        for pane in &state.ui.pane_manager.panes {
-            if let Some(lv) = &pane.active_tab().list_view {
-                active_list_views.push(lv.get_handle());
-            }
-        }
-
-        if active_list_views.contains(&message.hwnd) {
-            return self.list_view_handler.handle(
+        // 2. アクティブコントロールを判定して個別ハンドラに委譲
+        match unsafe { self.determine_active_control(state, focus_hwnd, message) } {
+            ActiveControl::ListView => self.list_view_handler.handle(
                 vkey,
                 ctrl_pressed,
                 state,
                 message,
                 self.provider.as_ref(),
-            );
-        }
-
-        // ツリービュー判定
-        if (message.hwnd == tree_hwnd || focus_hwnd == tree_hwnd)
-            && state.ui.layout_state.show_tree_view
-        {
-            return self.tree_view_handler.handle(
+            ),
+            ActiveControl::TreeView => self.tree_view_handler.handle(
                 vkey,
                 ctrl_pressed,
                 state,
                 message,
                 self.provider.as_ref(),
-            );
+            ),
+            ActiveControl::AddressBar => self.address_bar_handler.handle(
+                vkey,
+                ctrl_pressed,
+                state,
+                message,
+                self.provider.as_ref(),
+            ),
+            ActiveControl::Unknown => false,
         }
-
-        // アドレスバー判定
-        if let Some(ab) = &state.ui.ui_components.address_bar {
-            let ab_hwnd = ab.get_handle();
-            if focus_hwnd == ab_hwnd
-                || message.hwnd == ab_hwnd
-                || focus_hwnd == address_bar_hwnd
-                || focus_parent == address_bar_hwnd
-                || self.provider.is_child(ab_hwnd, focus_hwnd)
-                || self.provider.is_child(address_bar_hwnd, focus_hwnd)
-            {
-                return self.address_bar_handler.handle(
-                    vkey,
-                    ctrl_pressed,
-                    state,
-                    message,
-                    self.provider.as_ref(),
-                );
-            }
-        }
-
-        false
     }
 }
 
