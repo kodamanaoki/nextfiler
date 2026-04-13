@@ -72,9 +72,8 @@ impl KeyEventFilter {
         let address_bar_hwnd = unsafe {
             GetDlgItem(Some(self.main_hwnd), id::ADDRESS_BAR).unwrap_or(HWND(null_mut()))
         };
-        let tree_hwnd = unsafe {
-            GetDlgItem(Some(self.main_hwnd), id::TREE_VIEW).unwrap_or(HWND(null_mut()))
-        };
+        let tree_hwnd =
+            unsafe { GetDlgItem(Some(self.main_hwnd), id::TREE_VIEW).unwrap_or(HWND(null_mut())) };
         let focus_parent = self.provider.get_parent(focus_hwnd);
 
         // ListView 判定: アクティブペインのリストビューが対象メッセージの送信元か確認
@@ -158,18 +157,27 @@ impl KeyEventFilter {
 
         // 2. アクティブコントロールを判定して個別ハンドラに委譲
         match unsafe { self.determine_active_control(state, focus_hwnd, message) } {
-            ActiveControl::ListView => {
-                self.list_view_handler
-                    .handle(vkey, ctrl_pressed, state, message, self.provider.as_ref())
-            }
-            ActiveControl::TreeView => {
-                self.tree_view_handler
-                    .handle(vkey, ctrl_pressed, state, message, self.provider.as_ref())
-            }
-            ActiveControl::AddressBar => {
-                self.address_bar_handler
-                    .handle(vkey, ctrl_pressed, state, message, self.provider.as_ref())
-            }
+            ActiveControl::ListView => self.list_view_handler.handle(
+                vkey,
+                ctrl_pressed,
+                state,
+                message,
+                self.provider.as_ref(),
+            ),
+            ActiveControl::TreeView => self.tree_view_handler.handle(
+                vkey,
+                ctrl_pressed,
+                state,
+                message,
+                self.provider.as_ref(),
+            ),
+            ActiveControl::AddressBar => self.address_bar_handler.handle(
+                vkey,
+                ctrl_pressed,
+                state,
+                message,
+                self.provider.as_ref(),
+            ),
             ActiveControl::Unknown => false,
         }
     }
