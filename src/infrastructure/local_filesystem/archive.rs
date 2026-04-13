@@ -60,10 +60,24 @@ fn compress_file_entry(
     callback: ProgressCallback<'_>,
 ) -> Result<(), AppError> {
     let file_size = path.metadata().map(|m| m.len()).unwrap_or(0);
-    notify_progress(callback, total_files, *processed, file_size, 0, name.to_string());
+    notify_progress(
+        callback,
+        total_files,
+        *processed,
+        file_size,
+        0,
+        name.to_string(),
+    );
     write_file_to_zip(zip, name, path, options)?;
     *processed += 1;
-    notify_progress(callback, total_files, *processed, file_size, file_size, name.to_string());
+    notify_progress(
+        callback,
+        total_files,
+        *processed,
+        file_size,
+        file_size,
+        name.to_string(),
+    );
     Ok(())
 }
 
@@ -190,7 +204,14 @@ pub fn extract_items(
             std::io::copy(&mut file, &mut outfile).map_err(AppError::Io)?;
         }
 
-        notify_progress(progress_callback, total_files, i + 1, file_size, file_size, name);
+        notify_progress(
+            progress_callback,
+            total_files,
+            i + 1,
+            file_size,
+            file_size,
+            name,
+        );
     }
     Ok(())
 }
