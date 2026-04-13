@@ -60,11 +60,66 @@ pub trait FileOperationNotifier: Send + Sync {
     fn notify_complete(&self, op_type: usize, result: Result<(), AppError>);
 }
 
+/// COM の初期化とクリーンアップを RAII で管理する構造体。
+/// Drop 時に `CoUninitialize` を呼び出す。
+struct ComScope;
+
+impl ComScope {
+    fn new() -> Self {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        ComScope
+    }
+}
+
+impl Drop for ComScope {
+    fn drop(&mut self) {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+
+type CancellationTokenStore = Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>;
+
+/// 1 回のファイル操作に対応するキャンセルトークンを管理する構造体。
+/// `new()` でストアにトークンをセットし、Drop 時に自動クリアする。
+struct CancellationGuard {
+    store: CancellationTokenStore,
+    token: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl CancellationGuard {
+    fn new(store: &CancellationTokenStore) -> Self {
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Ok(mut guard) = store.lock() {
+            *guard = Some(token.clone());
+        }
+        Self {
+            store: store.clone(),
+            token,
+        }
+    }
+
+    fn token(&self) -> &std::sync::atomic::AtomicBool {
+        &self.token
+    }
+}
+
+impl Drop for CancellationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.store.lock() {
+            *guard = None;
+        }
+    }
+}
+
 pub struct FileService {
     sender: Sender<FileOperationRequest>,
     // Drop 時にワーカースレッドのライフタイムを管理するために保持する（値の読み取りは不要）
     _worker_thread: Option<thread::JoinHandle<()>>,
-    cancellation_token_store: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+    cancellation_token_store: CancellationTokenStore,
 }
 
 impl FileService {
@@ -257,224 +312,221 @@ impl FileService {
     fn worker_loop(
         receiver: Receiver<FileOperationRequest>,
         notifier: Arc<dyn FileOperationNotifier>,
-        cancellation_token_store: Arc<std::sync::Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>>,
+        cancellation_token_store: CancellationTokenStore,
     ) {
-        // Initialize COM on this thread
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        }
+        let _com = ComScope::new();
 
         while let Ok(request) = receiver.recv() {
-            // Setup cancellation token
-            let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            {
-                if let Ok(mut guard) = cancellation_token_store.lock() {
-                    *guard = Some(token.clone());
-                }
-            }
+            let cancellation_guard = CancellationGuard::new(&cancellation_token_store);
 
-            // Setup progress callback
             let notifier_clone = notifier.clone();
             let progress_callback = move |info: crate::domain::file_system::ProgressInfo| {
                 notifier_clone.notify_progress(info);
             };
-            let cb_ref = &progress_callback;
-            let token_ref = Some(&*token);
 
-            let (op_type, result) = match request {
-                FileOperationRequest::CreateDir(path, fs, hwnd) => (
-                    file_op::CREATE_DIR,
-                    fs.as_writable()
-                        .map(|w| w.create_dir(&path, hwnd))
-                        .unwrap_or_else(|| {
-                            Err(AppError::Io(std::io::Error::new(
-                                std::io::ErrorKind::Unsupported,
-                                "File system does not support write operations",
-                            )))
-                        }),
-                ),
-                FileOperationRequest::CreateFile(parent_path, fs) => {
-                    // 一意なファイル名を生成
-                    let mut base_name = "New File".to_string();
-                    let mut counter = 2;
-                    let mut target_path = parent_path.join(&base_name);
+            let (op_type, result) =
+                Self::dispatch_request(request, &progress_callback, cancellation_guard.token());
 
-                    while fs.exists(&target_path) {
-                        base_name = format!("New File ({})", counter);
-                        target_path = parent_path.join(&base_name);
-                        counter += 1;
-                    }
+            notifier.notify_complete(op_type, result);
+            // cancellation_guard の Drop でトークンを自動クリア
+        }
+    }
 
-                    let result = if let Some(w) = fs.as_writable() {
-                        w.create_file(&parent_path, &base_name).map(|_| ())
-                    } else {
+    /// ファイル操作リクエストをディスパッチし、操作種別と結果を返す。
+    ///
+    /// この関数は `worker_loop` から分離されているため、スレッドを介さずに
+    /// `MockFileSystem` で直接テストできる。
+    fn dispatch_request<F>(
+        request: FileOperationRequest,
+        progress_callback: &F,
+        token: &std::sync::atomic::AtomicBool,
+    ) -> (usize, Result<(), AppError>)
+    where
+        F: Fn(crate::domain::file_system::ProgressInfo) + Send + Sync,
+    {
+        let cb_ref =
+            progress_callback as &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync);
+        let token_ref = Some(token);
+
+        match request {
+            FileOperationRequest::CreateDir(path, fs, hwnd) => (
+                file_op::CREATE_DIR,
+                fs.as_writable()
+                    .map(|w| w.create_dir(&path, hwnd))
+                    .unwrap_or_else(|| {
                         Err(AppError::Io(std::io::Error::new(
                             std::io::ErrorKind::Unsupported,
                             "File system does not support write operations",
                         )))
-                    };
-                    (file_op::CREATE_FILE, result)
-                }
-                FileOperationRequest::Rename(target, new_name, fs, hwnd) => (
-                    file_op::RENAME,
-                    fs.as_writable()
-                        .map(|w| w.rename(&target, &new_name, hwnd))
-                        .unwrap_or_else(|| {
-                            Err(AppError::Io(std::io::Error::new(
-                                std::io::ErrorKind::Unsupported,
-                                "File system does not support write operations",
-                            )))
-                        }),
-                ),
-                FileOperationRequest::ChangeAttributes(target, attributes, fs) => (
-                    file_op::CHANGE_ATTRIBUTES,
-                    fs.as_writable()
-                        .map(|w| w.set_attributes(&target, attributes))
-                        .unwrap_or_else(|| {
-                            Err(AppError::Io(std::io::Error::new(
-                                std::io::ErrorKind::Unsupported,
-                                "File system does not support write operations",
-                            )))
-                        }),
-                ),
-                FileOperationRequest::DeleteItems(paths, fs, hwnd) => (
-                    file_op::DELETE_ITEMS,
-                    fs.as_writable()
-                        .map(|w| w.delete_items(&paths, hwnd, Some(cb_ref), token_ref))
-                        .unwrap_or_else(|| {
-                            Err(AppError::Io(std::io::Error::new(
-                                std::io::ErrorKind::Unsupported,
-                                "File system does not support write operations",
-                            )))
-                        }),
-                ),
-                FileOperationRequest::CopyItems(srcs, src_fs, dest, dest_fs, hwnd) => (
-                    file_op::COPY_ITEMS,
-                    if is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref()) {
-                        // 同じファイルシステムの場合はネイティブの copy_items を使用
-                        src_fs
-                            .as_writable()
-                            .map(|w| w.copy_items(&srcs, &dest, hwnd, Some(cb_ref), token_ref))
-                            .unwrap_or_else(|| {
-                                Err(AppError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::Unsupported,
-                                    "File system does not support write operations",
-                                )))
-                            })
-                    } else {
-                        // 異なるFS間のコピー
-                        let conflict_cb = make_conflict_callback(hwnd);
-                        cross_fs_copy_items(
-                            srcs,
-                            src_fs,
-                            dest,
-                            dest_fs,
-                            cb_ref,
-                            token_ref,
-                            &conflict_cb,
-                        )
-                    },
-                ),
-                FileOperationRequest::MoveItems(srcs, src_fs, dest, dest_fs, hwnd) => (
-                    file_op::MOVE_ITEMS,
-                    if is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref()) {
-                        src_fs
-                            .as_writable()
-                            .map(|w| w.move_items(&srcs, &dest, hwnd, Some(cb_ref), token_ref))
-                            .unwrap_or_else(|| {
-                                Err(AppError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::Unsupported,
-                                    "File system does not support write operations",
-                                )))
-                            })
-                    } else {
-                        // 異なるFS間の移動は、コピーして削除でエミュレートする
-                        let conflict_cb = make_conflict_callback(hwnd);
-                        let res = cross_fs_copy_items(
-                            srcs.clone(),
-                            src_fs.clone(),
-                            dest,
-                            dest_fs,
-                            cb_ref,
-                            token_ref,
-                            &conflict_cb,
-                        );
-                        if res.is_ok() {
-                            src_fs
-                                .as_writable()
-                                .map(|w| w.delete_items(&srcs, hwnd, Some(cb_ref), token_ref))
-                                .unwrap_or_else(|| {
-                                    Err(AppError::Io(std::io::Error::new(
-                                        std::io::ErrorKind::Unsupported,
-                                        "File system does not support write operations",
-                                    )))
-                                })
-                        } else {
-                            res
-                        }
-                    },
-                ),
-                FileOperationRequest::DuplicateItem(source, new_name, fs, hwnd) => (
-                    file_op::DUPLICATE_ITEM,
-                    fs.as_writable()
-                        .map(|w| w.duplicate_item(&source, &new_name, hwnd))
-                        .unwrap_or_else(|| {
-                            Err(AppError::Io(std::io::Error::new(
-                                std::io::ErrorKind::Unsupported,
-                                "File system does not support write operations",
-                            )))
-                        }),
-                ),
-                FileOperationRequest::CompressItems(srcs, src_fs, dest, _dest_fs) => (
-                    file_op::COMPRESS_ITEMS,
-                    src_fs
-                        .as_compressible()
-                        .map(|c| c.compress_items(&srcs, &dest, None, Some(cb_ref), token_ref))
-                        .unwrap_or_else(|| {
-                            Err(AppError::Io(std::io::Error::new(
-                                std::io::ErrorKind::Unsupported,
-                                "File system does not support compression operations",
-                            )))
-                        }),
-                ),
-                FileOperationRequest::ExtractItems(src, src_fs, dest, _dest_fs) => (
-                    file_op::EXTRACT_ITEMS,
-                    src_fs
-                        .as_compressible()
-                        .map(|c| c.extract_items(&src, &dest, None, Some(cb_ref), token_ref))
-                        .unwrap_or_else(|| {
-                            Err(AppError::Io(std::io::Error::new(
-                                std::io::ErrorKind::Unsupported,
-                                "File system does not support extraction operations",
-                            )))
-                        }),
-                ),
-                FileOperationRequest::UpdateTimestamps(path, c, m, a, fs, hwnd) => (
-                    file_op::UPDATE_TIMESTAMPS,
-                    fs.as_writable()
-                        .map(|w| w.update_timestamps(&path, c, m, a, hwnd))
-                        .unwrap_or_else(|| {
-                            Err(AppError::Io(std::io::Error::new(
-                                std::io::ErrorKind::Unsupported,
-                                "File system does not support write operations",
-                            )))
-                        }),
-                ),
-            };
+                    }),
+            ),
+            FileOperationRequest::CreateFile(parent_path, fs) => {
+                // 一意なファイル名を生成
+                let mut base_name = "New File".to_string();
+                let mut counter = 2;
+                let mut target_path = parent_path.join(&base_name);
 
-            // Clear cancellation token
-            {
-                if let Ok(mut guard) = cancellation_token_store.lock() {
-                    *guard = None;
+                while fs.exists(&target_path) {
+                    base_name = format!("New File ({})", counter);
+                    target_path = parent_path.join(&base_name);
+                    counter += 1;
                 }
+
+                let result = if let Some(w) = fs.as_writable() {
+                    w.create_file(&parent_path, &base_name).map(|_| ())
+                } else {
+                    Err(AppError::Io(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "File system does not support write operations",
+                    )))
+                };
+                (file_op::CREATE_FILE, result)
             }
-
-            // Notify main window of completion
-            notifier.notify_complete(op_type, result);
-        }
-
-        unsafe {
-            CoUninitialize();
+            FileOperationRequest::Rename(target, new_name, fs, hwnd) => (
+                file_op::RENAME,
+                fs.as_writable()
+                    .map(|w| w.rename(&target, &new_name, hwnd))
+                    .unwrap_or_else(|| {
+                        Err(AppError::Io(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "File system does not support write operations",
+                        )))
+                    }),
+            ),
+            FileOperationRequest::ChangeAttributes(target, attributes, fs) => (
+                file_op::CHANGE_ATTRIBUTES,
+                fs.as_writable()
+                    .map(|w| w.set_attributes(&target, attributes))
+                    .unwrap_or_else(|| {
+                        Err(AppError::Io(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "File system does not support write operations",
+                        )))
+                    }),
+            ),
+            FileOperationRequest::DeleteItems(paths, fs, hwnd) => (
+                file_op::DELETE_ITEMS,
+                fs.as_writable()
+                    .map(|w| w.delete_items(&paths, hwnd, Some(cb_ref), token_ref))
+                    .unwrap_or_else(|| {
+                        Err(AppError::Io(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "File system does not support write operations",
+                        )))
+                    }),
+            ),
+            FileOperationRequest::CopyItems(srcs, src_fs, dest, dest_fs, hwnd) => (
+                file_op::COPY_ITEMS,
+                if is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref()) {
+                    // 同じファイルシステムの場合はネイティブの copy_items を使用
+                    src_fs
+                        .as_writable()
+                        .map(|w| w.copy_items(&srcs, &dest, hwnd, Some(cb_ref), token_ref))
+                        .unwrap_or_else(|| {
+                            Err(AppError::Io(std::io::Error::new(
+                                std::io::ErrorKind::Unsupported,
+                                "File system does not support write operations",
+                            )))
+                        })
+                } else {
+                    // 異なるFS間のコピー
+                    let conflict_cb = make_conflict_callback(hwnd);
+                    cross_fs_copy_items(
+                        srcs,
+                        src_fs,
+                        dest,
+                        dest_fs,
+                        cb_ref,
+                        token_ref,
+                        &conflict_cb,
+                    )
+                },
+            ),
+            FileOperationRequest::MoveItems(srcs, src_fs, dest, dest_fs, hwnd) => (
+                file_op::MOVE_ITEMS,
+                if is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref()) {
+                    src_fs
+                        .as_writable()
+                        .map(|w| w.move_items(&srcs, &dest, hwnd, Some(cb_ref), token_ref))
+                        .unwrap_or_else(|| {
+                            Err(AppError::Io(std::io::Error::new(
+                                std::io::ErrorKind::Unsupported,
+                                "File system does not support write operations",
+                            )))
+                        })
+                } else {
+                    // 異なるFS間の移動は、コピーして削除でエミュレートする
+                    let conflict_cb = make_conflict_callback(hwnd);
+                    let res = cross_fs_copy_items(
+                        srcs.clone(),
+                        src_fs.clone(),
+                        dest,
+                        dest_fs,
+                        cb_ref,
+                        token_ref,
+                        &conflict_cb,
+                    );
+                    if res.is_ok() {
+                        src_fs
+                            .as_writable()
+                            .map(|w| w.delete_items(&srcs, hwnd, Some(cb_ref), token_ref))
+                            .unwrap_or_else(|| {
+                                Err(AppError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::Unsupported,
+                                    "File system does not support write operations",
+                                )))
+                            })
+                    } else {
+                        res
+                    }
+                },
+            ),
+            FileOperationRequest::DuplicateItem(source, new_name, fs, hwnd) => (
+                file_op::DUPLICATE_ITEM,
+                fs.as_writable()
+                    .map(|w| w.duplicate_item(&source, &new_name, hwnd))
+                    .unwrap_or_else(|| {
+                        Err(AppError::Io(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "File system does not support write operations",
+                        )))
+                    }),
+            ),
+            FileOperationRequest::CompressItems(srcs, src_fs, dest, _dest_fs) => (
+                file_op::COMPRESS_ITEMS,
+                src_fs
+                    .as_compressible()
+                    .map(|c| c.compress_items(&srcs, &dest, None, Some(cb_ref), token_ref))
+                    .unwrap_or_else(|| {
+                        Err(AppError::Io(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "File system does not support compression operations",
+                        )))
+                    }),
+            ),
+            FileOperationRequest::ExtractItems(src, src_fs, dest, _dest_fs) => (
+                file_op::EXTRACT_ITEMS,
+                src_fs
+                    .as_compressible()
+                    .map(|c| c.extract_items(&src, &dest, None, Some(cb_ref), token_ref))
+                    .unwrap_or_else(|| {
+                        Err(AppError::Io(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "File system does not support extraction operations",
+                        )))
+                    }),
+            ),
+            FileOperationRequest::UpdateTimestamps(path, c, m, a, fs, hwnd) => (
+                file_op::UPDATE_TIMESTAMPS,
+                fs.as_writable()
+                    .map(|w| w.update_timestamps(&path, c, m, a, hwnd))
+                    .unwrap_or_else(|| {
+                        Err(AppError::Io(std::io::Error::new(
+                            std::io::ErrorKind::Unsupported,
+                            "File system does not support write operations",
+                        )))
+                    }),
+            ),
         }
     }
 }
