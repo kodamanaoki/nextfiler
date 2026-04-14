@@ -84,8 +84,7 @@ mod tests {
         new_config.window.width = 1280;
         new_config.window.splitter_pos = Some(0.7);
 
-        repo.save(&new_config)
-            .expect("設定の保存に失敗しました");
+        repo.save(&new_config).expect("設定の保存に失敗しました");
 
         let loaded_config = repo.load();
         assert_eq!(loaded_config.window.width, 1280);
@@ -94,8 +93,7 @@ mod tests {
 
     #[test]
     fn test_load_nonexistent_file_returns_default() {
-        let temp_dir =
-            tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
+        let temp_dir = tempfile::tempdir().expect("テスト用一時ディレクトリの作成に失敗しました");
         let file_path = temp_dir.path().join("nonexistent_config.toml");
         let repo = ConfigRepository::new(
             file_path
