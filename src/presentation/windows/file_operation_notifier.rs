@@ -44,17 +44,30 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
             *last_time = Some(now);
         }
 
-        let info_box = Box::new(info);
-        let ptr = Box::into_raw(info_box);
         let hwnd_val = self.hwnd.load(Ordering::Relaxed);
+        if hwnd_val == 0 {
+            return;
+        }
+
+        // Box::into_raw で所有権を LPARAM に転送する。
+        // 受信側（handle_file_op_progress）が Box::from_raw で回収する責任を持つ。
+        // PostMessageW が失敗した場合はここで所有権を回収して解放する。
+        let ptr = Box::into_raw(Box::new(info));
+        // SAFETY: hwnd_val は非ゼロであることが保証されており、ptr は直前の
+        // Box::into_raw で生成した有効な非ヌルポインタである。
         unsafe {
-            if hwnd_val != 0 {
-                let _ = PostMessageW(
-                    Some(HWND(hwnd_val as *mut _)),
-                    WM_APP_FILE_OP_PROGRESS,
-                    WPARAM(0),
-                    LPARAM(ptr as isize),
-                );
+            if PostMessageW(
+                Some(HWND(hwnd_val as *mut _)),
+                WM_APP_FILE_OP_PROGRESS,
+                WPARAM(0),
+                LPARAM(ptr as isize),
+            )
+            .is_err()
+            {
+                // SAFETY: ptr は直前の Box::into_raw から取得したもので、PostMessageW が
+                // 失敗したためメッセージキューへの転送は行われていない。
+                // ここで所有権を回収してリークを防ぐ。
+                drop(Box::from_raw(ptr));
             }
         }
     }
