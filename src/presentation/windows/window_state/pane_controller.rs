@@ -103,7 +103,7 @@ impl PaneController {
 
                 for (i, item) in tab.current_items.iter().enumerate() {
                     let size_str = if item.file_type.is_dir() {
-                        " <DIR>".to_string()
+                        format!(" {}", crate::fl!("file-size-dir"))
                     } else {
                         format_with_commas(item.size)
                     };
