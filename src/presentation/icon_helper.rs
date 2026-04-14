@@ -7,11 +7,11 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::UI::Controls::HIMAGELIST;
 use windows::Win32::UI::Shell::{
     Common::ITEMIDLIST, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON,
-    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHParseDisplayName,
+    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_SMALLICON, SHGetFileInfoW,
+    SHGetStockIconInfo, SHParseDisplayName, SHSTOCKICONID, SHSTOCKICONINFO, SIID_DESKTOPPC,
+    SIID_MYNETWORK,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CopyIcon, HICON, IDI_APPLICATION, IDI_WINLOGO, LoadIconW,
-};
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::core::PCWSTR;
 
 pub fn get_system_image_list(small: bool) -> HIMAGELIST {
@@ -62,7 +62,7 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                 if result != 0 && !shfi.hIcon.is_invalid() {
                     return shfi.hIcon;
                 }
-                load_icon_copy(IDI_WINLOGO)
+                load_stock_icon_copy(SIID_DESKTOPPC)
             }
             VirtualPath::Archive { archive_path, .. } => {
                 let path_str = archive_path.to_string_lossy().to_string();
@@ -78,8 +78,7 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                 if result != 0 && !shfi.hIcon.is_invalid() {
                     return shfi.hIcon;
                 }
-                // TODO: windows 0.62 に IDI_COMPUTER がないため IDI_WINLOGO で代替。
-                load_icon_copy(IDI_WINLOGO)
+                load_stock_icon_copy(SIID_DESKTOPPC)
             }
             VirtualPath::Shell(shell_str) => {
                 let hstring = windows::core::HSTRING::from(shell_str.as_str());
@@ -94,26 +93,30 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                 if result != 0 && !shfi.hIcon.is_invalid() {
                     return shfi.hIcon;
                 }
-                // TODO: windows 0.62 に IDI_COMPUTER がないため IDI_WINLOGO で代替。
-                // 将来は shell32.dll からコンピュータアイコンを取得する。
-                load_icon_copy(IDI_WINLOGO)
+                load_stock_icon_copy(SIID_DESKTOPPC)
             }
             VirtualPath::SharePoint { .. } | VirtualPath::OneDrive { .. } => {
-                // TODO: windows 0.62 に IDI_NETWORK がないため IDI_APPLICATION で代替。
-                // 将来は shell32.dll / imageres.dll からネットワークアイコンを取得する。
-                load_icon_copy(IDI_APPLICATION)
+                load_stock_icon_copy(SIID_MYNETWORK)
             }
         }
     }
 }
 
-/// `LoadIconW` で取得した共有アイコンを `CopyIcon` で複製して返す。
+/// `SHGetStockIconInfo` でストックアイコンを取得して返す。
 /// 戻り値は `DestroyIcon` で解放可能な所有済み `HICON`。
-unsafe fn load_icon_copy(icon_name: PCWSTR) -> HICON {
+unsafe fn load_stock_icon_copy(siid: SHSTOCKICONID) -> HICON {
     unsafe {
-        LoadIconW(None, icon_name)
+        let mut info: SHSTOCKICONINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHSTOCKICONINFO>() as u32;
+        SHGetStockIconInfo(siid, SHGSI_ICON | SHGSI_SMALLICON, &mut info)
             .ok()
-            .and_then(|shared| CopyIcon(shared).ok())
+            .and_then(|_| {
+                if info.hIcon.is_invalid() {
+                    None
+                } else {
+                    Some(info.hIcon)
+                }
+            })
             .unwrap_or(HICON(std::ptr::null_mut()))
     }
 }
