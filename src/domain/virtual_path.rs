@@ -191,6 +191,17 @@ impl VirtualPath {
 mod tests {
     use super::*;
 
+    trait VirtualPathExt {
+        fn expect_parent(&self, msg: &str) -> VirtualPath;
+    }
+
+    impl VirtualPathExt for VirtualPath {
+        fn expect_parent(&self, msg: &str) -> VirtualPath {
+            self.parent()
+                .unwrap_or_else(|| panic!("{}: path={:?}", msg, self))
+        }
+    }
+
     #[test]
     fn test_display_path() {
         let physical = VirtualPath::Physical(PathBuf::from("C:\\foo\\bar"));
@@ -397,7 +408,7 @@ mod tests {
         assert_eq!(normalized.display_path(), "C:\\data.zip\\a\\c");
 
         // joinの挙動確認
-        let joined = a.parent().unwrap().join("d").normalize();
+        let joined = a.expect_parent("archive parent").join("d").normalize();
 
         // internal_path: "a\\b" の親は "a"、それに "d" を結合 -> "a\\d"
         // 実際には PathBuf の parent() は Lexical ではないため "a\\b\\.." の親は "a\\b" になる（注意が必要）
@@ -737,16 +748,18 @@ mod tests {
             })
         );
 
-        let parent_of_parent = parent.unwrap().parent();
+        let parent_of_parent = parent
+            .expect("sp parent should exist")
+            .expect_parent("sharepoint grandparent");
         assert_eq!(
             parent_of_parent,
-            Some(VirtualPath::SharePoint {
+            VirtualPath::SharePoint {
                 url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents".to_string(),
-            })
+            }
         );
 
         // ライブラリルートには親がない
-        let root_parent = parent_of_parent.unwrap().parent();
+        let root_parent = parent_of_parent.parent();
         assert_eq!(root_parent, None);
     }
 
@@ -906,13 +919,18 @@ mod tests {
             })
         );
         assert_eq!(
-            od.parent().unwrap().parent(),
-            Some(VirtualPath::OneDrive {
+            od.expect_parent("onedrive consumer folder").expect_parent("onedrive consumer documents"),
+            VirtualPath::OneDrive {
                 url: "https://onedrive.live.com/Documents".to_string(),
-            })
+            }
         );
         // ルート（1セグメント）からは上に行けない
-        assert_eq!(od.parent().unwrap().parent().unwrap().parent(), None);
+        assert_eq!(
+            od.expect_parent("onedrive consumer folder")
+                .expect_parent("onedrive consumer documents")
+                .parent(),
+            None
+        );
     }
 
     #[test]
@@ -929,14 +947,19 @@ mod tests {
             })
         );
         assert_eq!(
-            od.parent().unwrap().parent(),
-            Some(VirtualPath::OneDrive {
+            od.expect_parent("onedrive business folder").expect_parent("onedrive business documents"),
+            VirtualPath::OneDrive {
                 url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents"
                     .to_string(),
-            })
+            }
         );
         // Documents がルート → None
-        assert_eq!(od.parent().unwrap().parent().unwrap().parent(), None);
+        assert_eq!(
+            od.expect_parent("onedrive business folder")
+                .expect_parent("onedrive business documents")
+                .parent(),
+            None
+        );
     }
 
     #[test]
