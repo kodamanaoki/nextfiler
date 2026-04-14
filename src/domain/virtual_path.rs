@@ -919,7 +919,8 @@ mod tests {
             })
         );
         assert_eq!(
-            od.expect_parent("onedrive consumer folder").expect_parent("onedrive consumer documents"),
+            od.expect_parent("onedrive consumer folder")
+                .expect_parent("onedrive consumer documents"),
             VirtualPath::OneDrive {
                 url: "https://onedrive.live.com/Documents".to_string(),
             }
@@ -947,7 +948,8 @@ mod tests {
             })
         );
         assert_eq!(
-            od.expect_parent("onedrive business folder").expect_parent("onedrive business documents"),
+            od.expect_parent("onedrive business folder")
+                .expect_parent("onedrive business documents"),
             VirtualPath::OneDrive {
                 url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents"
                     .to_string(),
