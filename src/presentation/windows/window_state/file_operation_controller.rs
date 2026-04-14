@@ -27,7 +27,11 @@ impl FileOperationController {
     }
 
     fn handle_error(state: &mut WindowState, window: HWND, op_type: usize, error_ptr: isize) {
-        let error = unsafe { Box::from_raw(error_ptr as *mut crate::domain::error::AppError) };
+        // SAFETY: `error_ptr` は非ゼロであること（呼び出し元 handle_file_op_complete の if 文で保証）。
+        // このポインタは `FileOperationWindowsNotifier::notify_complete` 内の
+        // `Box::into_raw(Box::new(AppError))` で生成された。
+        // `WM_APP_FILE_OP_COMPLETE` は単一ウィンドウに配送されるため、所有権の移転はちょうど一度だけ行われる。
+        let error = unsafe { recover_boxed_ptr::<crate::domain::error::AppError>(error_ptr) };
         let op_name = FileOperationLogic::get_operation_name(op_type);
         let title = crate::fl!("error-title-with-op", opname = op_name);
 
@@ -58,8 +62,12 @@ impl FileOperationController {
             return;
         }
 
+        // SAFETY: `info_ptr` は非ゼロであること（直上の if 文で保証）。
+        // このポインタは `FileOperationWindowsNotifier::notify_progress` 内の
+        // `Box::into_raw(Box::new(ProgressInfo))` で生成された。
+        // `WM_APP_FILE_OP_PROGRESS` は単一ウィンドウに配送されるため、所有権の移転はちょうど一度だけ行われる。
         let info =
-            unsafe { Box::from_raw(info_ptr as *mut crate::domain::file_system::ProgressInfo) };
+            unsafe { recover_boxed_ptr::<crate::domain::file_system::ProgressInfo>(info_ptr) };
 
         // total_items == 0 は IFileOperation の初期化通知（スキャン前）なので無視する
         if state.ui.progress_dialog.is_none() && info.total_items > 0 {
@@ -89,6 +97,17 @@ impl FileOperationController {
             dialog.set_progress(&info);
         }
     }
+}
+
+/// Win32 メッセージ（LPARAM）経由で転送されたボックスポインタを所有権付きで回収する。
+///
+/// # Safety
+/// - `ptr` は `Box::into_raw(Box::new(T))` で生成された非ヌルポインタでなければならない。
+/// - 型パラメータ `T` は元の `Box` の型と一致しなければならない。
+/// - この関数を呼び出した後、`ptr` を再使用してはならない（所有権がムーブされる）。
+unsafe fn recover_boxed_ptr<T>(ptr: isize) -> Box<T> {
+    // SAFETY: 呼び出し元が上記 Safety 節の前提条件を満たすことを保証する。
+    unsafe { Box::from_raw(ptr as *mut T) }
 }
 
 #[cfg(test)]
