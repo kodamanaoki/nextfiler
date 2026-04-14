@@ -97,8 +97,7 @@ fn test_build_onedrive_url_empty_path() {
 
 #[test]
 fn test_build_onedrive_url_with_path() {
-    let url =
-        graph_api_utils::build_graph_url("https://onedrive.live.com", "Documents/folder");
+    let url = graph_api_utils::build_graph_url("https://onedrive.live.com", "Documents/folder");
     assert_eq!(url, "https://onedrive.live.com/Documents/folder");
 }
 
