@@ -145,6 +145,12 @@ label-edit-control = Edit control
 label-datetime-picker = DateTimePicker
 label-checkbox = Checkbox
 
+# Status bar search
+status-search = Search: {$query}
+
+# File size display for directories
+file-size-dir = <DIR>
+
 # List View Columns
 label-col-name = Name
 label-col-size = Size

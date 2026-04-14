@@ -145,6 +145,12 @@ label-edit-control = Editコントロール
 label-datetime-picker = DateTimePicker
 label-checkbox = チェックボックス
 
+# ステータスバー検索
+status-search = 検索: {$query}
+
+# ディレクトリのファイルサイズ表示
+file-size-dir = <DIR>
+
 # List View Columns
 label-col-name = 名前
 label-col-size = サイズ

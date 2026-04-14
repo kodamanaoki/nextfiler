@@ -130,7 +130,10 @@ impl KeyboardHandler {
         }
 
         if let Some(sb) = &state.ui.ui_components.status_bar {
-            sb.set_text(&format!("Search: {}", state.ui.search_state.query));
+            sb.set_text(&crate::fl!(
+                "status-search",
+                query = state.ui.search_state.query.clone()
+            ));
         }
     }
 
@@ -154,7 +157,10 @@ impl KeyboardHandler {
         }
 
         if let Some(sb) = &state.ui.ui_components.status_bar {
-            sb.set_text(&format!("Search: {}", state.ui.search_state.query));
+            sb.set_text(&crate::fl!(
+                "status-search",
+                query = state.ui.search_state.query.clone()
+            ));
         }
     }
 
