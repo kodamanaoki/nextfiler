@@ -1,6 +1,7 @@
 use super::OneDriveFileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType, ProgressInfo};
+use crate::infrastructure::graph_api_utils;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -110,16 +111,7 @@ impl OneDriveFileSystem {
             let canonical = match self.resolve_item_id_to_canonical_path(&item_id).await {
                 Ok(path) => {
                     // path = "Documents/SomeFolder" (ドライブルート相対)
-                    if path.is_empty() {
-                        "https://onedrive.live.com".to_string()
-                    } else {
-                        let encoded = path
-                            .split('/')
-                            .map(|s| urlencoding::encode(s).into_owned())
-                            .collect::<Vec<_>>()
-                            .join("/");
-                        format!("https://onedrive.live.com/{}", encoded)
-                    }
+                    graph_api_utils::build_graph_url("https://onedrive.live.com", &path)
                 }
                 Err(_) => {
                     // フォールバック: items/{id} 形式（BackSpace は機能しないが一覧は表示される）
@@ -150,7 +142,7 @@ impl OneDriveFileSystem {
             Some(pos) => item_path[..pos].to_string(),
             None => String::new(),
         };
-        let parent_url = Self::build_onedrive_url(&url_prefix, &parent_item_path);
+        let parent_url = graph_api_utils::build_graph_url(&url_prefix, &parent_item_path);
         items.push(FileItem::new(
             "..".to_string(),
             PathBuf::from(parent_url),
@@ -203,7 +195,10 @@ impl OneDriveFileSystem {
                     PathBuf::from(web_url)
                 } else {
                     let new_item_path = format!("{}/{}", item_path, gi.name);
-                    PathBuf::from(Self::build_onedrive_url(&url_prefix, &new_item_path))
+                    PathBuf::from(graph_api_utils::build_graph_url(
+                        &url_prefix,
+                        &new_item_path,
+                    ))
                 };
 
                 items.push(FileItem::new(
@@ -323,7 +318,7 @@ impl OneDriveFileSystem {
             format!(
                 "{}/me/drive/root:/{}:/children",
                 self.base_url,
-                Self::encode_item_path_for_api(&item_path)
+                graph_api_utils::encode_item_path_for_api(&item_path)
             )
         };
 
@@ -334,7 +329,7 @@ impl OneDriveFileSystem {
                 Some(pos) => item_path[..pos].to_string(),
                 None => String::new(),
             };
-            let parent_url = Self::build_onedrive_url(&url_prefix, &parent_item_path);
+            let parent_url = graph_api_utils::build_graph_url(&url_prefix, &parent_item_path);
             items.push(FileItem::new(
                 "..".to_string(),
                 PathBuf::from(parent_url),
@@ -390,7 +385,10 @@ impl OneDriveFileSystem {
 
                 items.push(FileItem::new(
                     gi.name,
-                    PathBuf::from(Self::build_onedrive_url(&url_prefix, &new_item_path)),
+                    PathBuf::from(graph_api_utils::build_graph_url(
+                        &url_prefix,
+                        &new_item_path,
+                    )),
                     file_type,
                     gi.size,
                     last_modified,
@@ -416,7 +414,7 @@ impl OneDriveFileSystem {
             format!(
                 "{}/me/drive/root:/{}",
                 self.base_url,
-                Self::encode_item_path_for_api(&item_path)
+                graph_api_utils::encode_item_path_for_api(&item_path)
             )
         };
 
@@ -460,7 +458,7 @@ impl OneDriveFileSystem {
 
         Ok(FileItem::new(
             gi.name,
-            PathBuf::from(Self::build_onedrive_url(&url_prefix, &item_path)),
+            PathBuf::from(graph_api_utils::build_graph_url(&url_prefix, &item_path)),
             file_type,
             gi.size,
             last_modified,
@@ -480,7 +478,7 @@ impl OneDriveFileSystem {
             format!(
                 "{}/me/drive/root:/{}",
                 self.base_url,
-                Self::encode_item_path_for_api(&item_path)
+                graph_api_utils::encode_item_path_for_api(&item_path)
             )
         };
 
@@ -521,7 +519,7 @@ impl OneDriveFileSystem {
             format!(
                 "{}/me/drive/root:/{}",
                 self.base_url,
-                Self::encode_item_path_for_api(item_path)
+                graph_api_utils::encode_item_path_for_api(item_path)
             )
         };
 
@@ -571,7 +569,7 @@ impl OneDriveFileSystem {
             format!(
                 "{}/me/drive/root:/{}:/children",
                 self.base_url,
-                Self::encode_item_path_for_api(&item_path)
+                graph_api_utils::encode_item_path_for_api(&item_path)
             )
         };
 
@@ -624,7 +622,7 @@ impl OneDriveFileSystem {
             format!(
                 "{}/me/drive/root:/{}/{}:/content",
                 self.base_url,
-                Self::encode_item_path_for_api(&item_path),
+                graph_api_utils::encode_item_path_for_api(&item_path),
                 urlencoding::encode(name)
             )
         };
@@ -654,7 +652,7 @@ impl OneDriveFileSystem {
         } else {
             format!("{}/{}", item_path, name)
         };
-        Ok(PathBuf::from(Self::build_onedrive_url(
+        Ok(PathBuf::from(graph_api_utils::build_graph_url(
             &url_prefix,
             &full_item_path,
         )))
@@ -672,7 +670,7 @@ impl OneDriveFileSystem {
             format!(
                 "{}/me/drive/root:/{}",
                 self.base_url,
-                Self::encode_item_path_for_api(&item_path)
+                graph_api_utils::encode_item_path_for_api(&item_path)
             )
         };
 
@@ -737,7 +735,7 @@ impl OneDriveFileSystem {
         let copy_url = format!(
             "{}/me/drive/root:/{}:/copy?@microsoft.graph.conflictBehavior=replace",
             self.base_url,
-            Self::encode_item_path_for_api(&src_item_path)
+            graph_api_utils::encode_item_path_for_api(&src_item_path)
         );
 
         let dest_item_id = self.resolve_item_id_async(&dest_item_path).await?;
@@ -881,7 +879,7 @@ impl OneDriveFileSystem {
             format!(
                 "{}/me/drive/root:/{}",
                 self.base_url,
-                Self::encode_item_path_for_api(&src_item_path)
+                graph_api_utils::encode_item_path_for_api(&src_item_path)
             )
         };
 

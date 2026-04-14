@@ -4,6 +4,7 @@ use super::sharing;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::graph_api_utils;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
@@ -24,7 +25,7 @@ pub(super) async fn exists_async(fs: &SharePointFileSystem, path: &Path) -> Resu
             "{}/drives/{}/root:/{}",
             fs.base_url,
             drive_id,
-            sharing::encode_item_path_for_api(&item_path)
+            graph_api_utils::encode_item_path_for_api(&item_path)
         )
     };
 
@@ -70,7 +71,7 @@ pub(super) async fn get_item_async(
             "{}/drives/{}/root:/{}",
             fs.base_url,
             drive_id,
-            sharing::encode_item_path_for_api(&item_path)
+            graph_api_utils::encode_item_path_for_api(&item_path)
         )
     };
 
@@ -144,7 +145,7 @@ pub(super) async fn create_dir_async(
             "{}/drives/{}/root:/{}:/children",
             fs.base_url,
             drive_id,
-            sharing::encode_item_path_for_api(&item_path)
+            graph_api_utils::encode_item_path_for_api(&item_path)
         )
     };
 
@@ -194,7 +195,7 @@ pub(super) async fn create_file_async(
             "{}/drives/{}/root:/{}/{}:/content",
             fs.base_url,
             drive_id,
-            sharing::encode_item_path_for_api(&item_path),
+            graph_api_utils::encode_item_path_for_api(&item_path),
             encoded_name
         )
     };
@@ -279,7 +280,7 @@ pub(super) async fn copy_item_async(
         "{}/drives/{}/root:/{}:/copy?@microsoft.graph.conflictBehavior=replace",
         fs.base_url,
         src_drive_id,
-        sharing::encode_item_path_for_api(&src_item_path)
+        graph_api_utils::encode_item_path_for_api(&src_item_path)
     );
 
     let dest_item_id = sharing::resolve_item_id(fs, &dest_drive_id, &dest_item_path).await?;
@@ -439,7 +440,7 @@ pub(super) async fn move_item_async(
         "{}/drives/{}/root:/{}",
         fs.base_url,
         src_drive_id,
-        sharing::encode_item_path_for_api(&src_item_path)
+        graph_api_utils::encode_item_path_for_api(&src_item_path)
     );
 
     let dest_item_id = sharing::resolve_item_id(fs, &dest_drive_id, &dest_item_path).await?;
@@ -494,7 +495,7 @@ pub(super) async fn list_directory_async(
             "{}/drives/{}/root:/{}:/children",
             fs.base_url,
             drive_id,
-            sharing::encode_item_path_for_api(&item_path)
+            graph_api_utils::encode_item_path_for_api(&item_path)
         )
     };
 

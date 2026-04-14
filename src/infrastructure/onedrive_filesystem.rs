@@ -2,6 +2,7 @@ use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, ProgressInfo, WritableFileSystem};
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::graph_api_utils;
 use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -120,32 +121,6 @@ impl OneDriveFileSystem {
         }
     }
 
-    /// `url_prefix` と `item_path`（デコード済み）から OneDrive VirtualPath URL を組み立てる。
-    /// パスセグメントをパーセントエンコードして RFC 3986 準拠の URL を返す。
-    fn build_onedrive_url(url_prefix: &str, item_path: &str) -> String {
-        if item_path.is_empty() {
-            url_prefix.to_string()
-        } else {
-            let encoded = item_path
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .map(|s| urlencoding::encode(s).into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            format!("{}/{}", url_prefix.trim_end_matches('/'), encoded)
-        }
-    }
-
-    /// Graph API URL の `/me/drive/root:/{path}` 形式で使う item_path をパーセントエンコードする。
-    /// `parse_onedrive_path` がデコードした item_path を API URL に埋め込む前に使用する。
-    fn encode_item_path_for_api(item_path: &str) -> String {
-        item_path
-            .split('/')
-            .map(|s| urlencoding::encode(s).into_owned())
-            .collect::<Vec<_>>()
-            .join("/")
-    }
-
     /// 共有リンクかどうかを判定する。
     fn is_sharing_url(url_str: &str) -> bool {
         // 個人用 OneDrive 短縮共有リンク（例: https://1drv.ms/f/c/...）
@@ -247,7 +222,7 @@ impl WritableFileSystem for OneDriveFileSystem {
         let content_url = format!(
             "{}/me/drive/root:/{}:/content",
             self.base_url,
-            Self::encode_item_path_for_api(&item_path)
+            graph_api_utils::encode_item_path_for_api(&item_path)
         );
 
         // 4 MB 以下はシンプル PUT、それ以外（またはサイズ不明）はアップロードセッション
@@ -370,7 +345,7 @@ impl WritableFileSystem for OneDriveFileSystem {
                     format!(
                         "{}/me/drive/root:/{}",
                         self.base_url,
-                        Self::encode_item_path_for_api(&item_path)
+                        graph_api_utils::encode_item_path_for_api(&item_path)
                     )
                 };
 

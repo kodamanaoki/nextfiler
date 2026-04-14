@@ -2,6 +2,7 @@ use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, WritableFileSystem};
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::graph_api_utils;
 use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -136,7 +137,7 @@ impl FileSystem for SharePointFileSystem {
             "{}/drives/{}/root:/{}:/content",
             self.base_url,
             drive_id,
-            sharing::encode_item_path_for_api(&item_path)
+            graph_api_utils::encode_item_path_for_api(&item_path)
         );
 
         // Bounded channel: at most 4 in-flight chunks to cap memory usage while
@@ -252,7 +253,7 @@ impl WritableFileSystem for SharePointFileSystem {
                 "{}/drives/{}/root:/{}:/content",
                 self.base_url,
                 drive_id,
-                sharing::encode_item_path_for_api(&item_path)
+                graph_api_utils::encode_item_path_for_api(&item_path)
             );
 
             // Use the resumable session path when the file is known to be large or
@@ -343,7 +344,7 @@ impl WritableFileSystem for SharePointFileSystem {
                 "{}/drives/{}/root:/{}",
                 self.base_url,
                 drive_id,
-                sharing::encode_item_path_for_api(&item_path)
+                graph_api_utils::encode_item_path_for_api(&item_path)
             );
             let body = serde_json::json!({
                 "name": new_name
@@ -391,7 +392,7 @@ impl WritableFileSystem for SharePointFileSystem {
                     "{}/drives/{}/root:/{}",
                     self.base_url,
                     drive_id,
-                    sharing::encode_item_path_for_api(&item_path)
+                    graph_api_utils::encode_item_path_for_api(&item_path)
                 );
                 let response = self
                     .client

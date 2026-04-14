@@ -3,6 +3,7 @@ use super::models::{GraphItem, GraphResponse};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::graph_api_utils;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -187,17 +188,6 @@ pub(super) fn parse_drive_path(path: &Path) -> (String, String, String) {
     }
 }
 
-/// Graph API URL の `/drives/{id}/root:/{path}` 形式で使う `item_path` を
-/// パーセントエンコードする。`parse_drive_path` がデコードした item_path を
-/// API URL に埋め込む前に使用する。
-pub(super) fn encode_item_path_for_api(item_path: &str) -> String {
-    item_path
-        .split('/')
-        .map(|s| urlencoding::encode(s).into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
 pub(super) async fn resolve_drive_id_cached(
     fs: &SharePointFileSystem,
     site_url: &str,
@@ -340,7 +330,7 @@ pub(super) async fn resolve_item_id(
             "{}/drives/{}/root:/{}",
             fs.base_url,
             drive_id,
-            encode_item_path_for_api(item_path)
+            graph_api_utils::encode_item_path_for_api(item_path)
         )
     };
 
