@@ -1,5 +1,6 @@
 use super::{OneDriveFileSystem, reader::OneDriveStreamingReader};
 use crate::domain::error::AppError;
+use crate::infrastructure::graph_api_utils;
 use std::path::Path;
 
 /// #57: ストリーミングダウンロード（バックグラウンドスレッド方式）
@@ -16,7 +17,7 @@ pub(super) fn open_read(
         format!(
             "{}/me/drive/root:/{}:/content",
             fs.base_url,
-            OneDriveFileSystem::encode_item_path_for_api(&item_path)
+            graph_api_utils::encode_item_path_for_api(&item_path)
         )
     };
 

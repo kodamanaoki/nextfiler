@@ -1,4 +1,5 @@
 use super::*;
+use crate::infrastructure::graph_api_utils;
 
 #[test]
 fn test_parse_consumer_onedrive_root() {
@@ -90,20 +91,20 @@ fn test_parse_business_onedrive_nested_subfolder() {
 
 #[test]
 fn test_build_onedrive_url_empty_path() {
-    let url = OneDriveFileSystem::build_onedrive_url("https://onedrive.live.com", "");
+    let url = graph_api_utils::build_graph_url("https://onedrive.live.com", "");
     assert_eq!(url, "https://onedrive.live.com");
 }
 
 #[test]
 fn test_build_onedrive_url_with_path() {
     let url =
-        OneDriveFileSystem::build_onedrive_url("https://onedrive.live.com", "Documents/folder");
+        graph_api_utils::build_graph_url("https://onedrive.live.com", "Documents/folder");
     assert_eq!(url, "https://onedrive.live.com/Documents/folder");
 }
 
 #[test]
 fn test_build_onedrive_url_business() {
-    let url = OneDriveFileSystem::build_onedrive_url(
+    let url = graph_api_utils::build_graph_url(
         "https://contoso-my.sharepoint.com/personal/user_contoso_com",
         "Documents/report.xlsx",
     );
