@@ -69,7 +69,7 @@ mod tests {
 
     fn setup() {
         INIT.call_once(|| {
-            crate::infrastructure::i18n::init(None);
+            crate::infrastructure::i18n::init(None).unwrap();
         });
     }
 

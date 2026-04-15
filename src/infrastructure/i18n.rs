@@ -1,3 +1,4 @@
+use crate::domain::error::AppError;
 use i18n_embed::DesktopLanguageRequester;
 use i18n_embed::fluent::{FluentLanguageLoader, fluent_language_loader};
 use rust_embed::RustEmbed;
@@ -13,7 +14,7 @@ pub static LOADER: OnceLock<FluentLanguageLoader> = OnceLock::new();
 
 pub use crate::presentation::constants::APP_NAME;
 
-pub fn init(language: Option<String>) {
+pub fn init(language: Option<String>) -> Result<(), AppError> {
     let loader = fluent_language_loader!();
 
     let requested_languages = if let Some(lang_code) = language {
@@ -36,7 +37,10 @@ pub fn init(language: Option<String>) {
     // Set fallback language to English if not found
     loader.set_use_isolating(false); // Optional: disable isolation characters if causing issues
 
-    LOADER.set(loader).expect("I18N LOADER already initialized");
+    LOADER
+        .set(loader)
+        .map_err(|_| AppError::InternalError("I18N LOADER already initialized".into()))?;
+    Ok(())
 }
 
 /// Helper macro to get localized string

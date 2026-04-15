@@ -276,9 +276,9 @@ impl KeyboardHandler {
         // "C:" または "c:" -> "C:\"
         if trimmed.len() == 2 {
             let mut chars = trimmed.chars();
-            let letter = chars.next().unwrap();
-            let colon = chars.next().unwrap();
-            if letter.is_ascii_alphabetic() && colon == ':' {
+            if let (Some(letter), Some(colon)) = (chars.next(), chars.next())
+                && letter.is_ascii_alphabetic() && colon == ':'
+            {
                 return format!("{}:\\", letter.to_uppercase());
             }
         }

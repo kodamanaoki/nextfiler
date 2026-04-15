@@ -188,14 +188,15 @@ impl LayoutController {
 
                 if has_local_left && has_local_right {
                     // 両ペインにローカルパスあり: デュアルペインを維持
-                    let (right_local, right_new_idx) = right_info.unwrap();
-                    config.window.left_pane_path = left_local.first().cloned();
-                    config.window.left_tabs = Some(left_local);
-                    config.window.left_active_tab_index = Some(left_new_idx);
-                    config.window.right_pane_path = right_local.first().cloned();
-                    config.window.right_tabs = Some(right_local);
-                    config.window.right_active_tab_index = Some(right_new_idx);
-                    config.window.is_dual_pane = true;
+                    if let Some((right_local, right_new_idx)) = right_info {
+                        config.window.left_pane_path = left_local.first().cloned();
+                        config.window.left_tabs = Some(left_local);
+                        config.window.left_active_tab_index = Some(left_new_idx);
+                        config.window.right_pane_path = right_local.first().cloned();
+                        config.window.right_tabs = Some(right_local);
+                        config.window.right_active_tab_index = Some(right_new_idx);
+                        config.window.is_dual_pane = true;
+                    }
                 } else if has_local_left {
                     // 左のみローカルあり: 左を保存してシングルペインに縮退
                     config.window.left_pane_path = left_local.first().cloned();
@@ -207,14 +208,15 @@ impl LayoutController {
                     config.window.is_dual_pane = false;
                 } else if has_local_right {
                     // 右のみローカルあり: 右の情報を左として保存してシングルペインに縮退
-                    let (right_local, right_new_idx) = right_info.unwrap();
-                    config.window.left_pane_path = right_local.first().cloned();
-                    config.window.left_tabs = Some(right_local);
-                    config.window.left_active_tab_index = Some(right_new_idx);
-                    config.window.right_pane_path = None;
-                    config.window.right_tabs = None;
-                    config.window.right_active_tab_index = None;
-                    config.window.is_dual_pane = false;
+                    if let Some((right_local, right_new_idx)) = right_info {
+                        config.window.left_pane_path = right_local.first().cloned();
+                        config.window.left_tabs = Some(right_local);
+                        config.window.left_active_tab_index = Some(right_new_idx);
+                        config.window.right_pane_path = None;
+                        config.window.right_tabs = None;
+                        config.window.right_active_tab_index = None;
+                        config.window.is_dual_pane = false;
+                    }
                 } else {
                     // ローカルパスなし: パスを保存せず起動時にデフォルト (C:\) を使用
                     config.window.left_pane_path = None;

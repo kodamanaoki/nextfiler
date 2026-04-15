@@ -23,10 +23,7 @@ impl RegisteredFolderManager {
 
     /// 登録フォルダーを追加する。同一パスが既にある場合は追加しない。
     pub fn add(&self, path: String) {
-        let mut folders = self
-            .folders
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
+        let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if !folders.iter().any(|f| f.path == path) {
             folders.push(RegisteredFolder::new(path));
         }
@@ -36,26 +33,20 @@ impl RegisteredFolderManager {
     pub fn get(&self) -> Vec<RegisteredFolder> {
         self.folders
             .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"))
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
     /// 指定パスの登録フォルダーを削除する。存在しない場合は何もしない。
     pub fn remove(&self, path: &str) {
-        let mut folders = self
-            .folders
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
+        let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         folders.retain(|f| f.path != path);
     }
 
     /// 指定パスの登録フォルダーのラベルを設定する。None を渡すとラベルをクリアする。
     /// パスが見つからない場合は何もしない。
     pub fn rename(&self, path: &str, label: Option<String>) {
-        let mut folders = self
-            .folders
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
+        let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(folder) = folders.iter_mut().find(|f| f.path == path) {
             folder.label = label;
         }
@@ -63,10 +54,7 @@ impl RegisteredFolderManager {
 
     /// 設定から状態を読み込む。既存の内容を置き換える。
     pub fn load_state(&self, folders: &[RegisteredFolder]) {
-        let mut guard = self
-            .folders
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
+        let mut guard = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
         for f in folders {
             guard.push(f.clone());
@@ -75,34 +63,28 @@ impl RegisteredFolderManager {
 
     /// カーソルを1つ進め、対応するフォルダーのパスを返す。末尾で先頭に戻る循環。登録0件は None。
     pub fn next_registered(&self) -> Option<String> {
-        let folders = self
-            .folders
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
+        let folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if folders.is_empty() {
             return None;
         }
         let mut cursor = self
             .registered_cursor
             .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
+            .unwrap_or_else(|e| e.into_inner());
         *cursor = (*cursor + 1) % folders.len();
         Some(folders[*cursor].path.clone())
     }
 
     /// カーソルを1つ戻し、対応するフォルダーのパスを返す。先頭で末尾に戻る循環。登録0件は None。
     pub fn prev_registered(&self) -> Option<String> {
-        let folders = self
-            .folders
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
+        let folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if folders.is_empty() {
             return None;
         }
         let mut cursor = self
             .registered_cursor
             .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
+            .unwrap_or_else(|e| e.into_inner());
         *cursor = cursor.checked_sub(1).unwrap_or(folders.len() - 1);
         Some(folders[*cursor].path.clone())
     }
@@ -112,10 +94,7 @@ impl RegisteredFolderManager {
         if index == 0 {
             return;
         }
-        let mut folders = self
-            .folders
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
+        let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if index < folders.len() {
             folders.swap(index - 1, index);
         }
@@ -123,10 +102,7 @@ impl RegisteredFolderManager {
 
     /// 指定インデックスの要素を1つ後ろに移動する。末尾では何もしない。
     pub fn move_down(&self, index: usize) {
-        let mut folders = self
-            .folders
-            .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"));
+        let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
         if index + 1 < folders.len() {
             folders.swap(index, index + 1);
         }
@@ -136,7 +112,7 @@ impl RegisteredFolderManager {
     pub fn to_vec(&self) -> Vec<RegisteredFolder> {
         self.folders
             .lock()
-            .expect(&crate::fl!("error-mutex-poison-registered"))
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 }
