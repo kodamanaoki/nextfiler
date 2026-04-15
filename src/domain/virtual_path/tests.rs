@@ -482,7 +482,7 @@ fn test_address_bar_path_decodes_url() {
 #[test]
 fn test_normalize_https_url_for_input() {
     // 未エンコードのスペースをエンコードする
-    let result = VirtualPath::normalize_https_url_for_input(
+    let result = super::url_normalizer::normalize_https_url_for_input(
         "https://contoso.sharepoint.com/sites/Team/Shared Documents",
     );
     assert_eq!(
@@ -491,7 +491,7 @@ fn test_normalize_https_url_for_input() {
     );
 
     // エンコード済みはそのまま（冪等）
-    let result2 = VirtualPath::normalize_https_url_for_input(
+    let result2 = super::url_normalizer::normalize_https_url_for_input(
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
     );
     assert_eq!(
@@ -500,7 +500,7 @@ fn test_normalize_https_url_for_input() {
     );
 
     // # をパス内のフォルダ名として扱い %23 にエンコード
-    let result3 = VirtualPath::normalize_https_url_for_input(
+    let result3 = super::url_normalizer::normalize_https_url_for_input(
         "https://contoso.sharepoint.com/sites/Team/Docs/Q#A",
     );
     assert_eq!(
@@ -509,7 +509,7 @@ fn test_normalize_https_url_for_input() {
     );
 
     // クエリ文字列は保持される（OneDrive ポータル URL 用）
-    let result4 = VirtualPath::normalize_https_url_for_input(
+    let result4 = super::url_normalizer::normalize_https_url_for_input(
         "https://tenant-my.sharepoint.com/my?id=%2Fpersonal%2Fuser%2FDocuments",
     );
     assert_eq!(
@@ -553,8 +553,7 @@ fn test_sharepoint_path_parent() {
     assert_eq!(
         parent,
         Some(VirtualPath::SharePoint {
-            url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents/folder"
-                .to_string(),
+            url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents/folder".to_string(),
         })
     );
 
@@ -745,8 +744,9 @@ fn test_onedrive_parent_consumer() {
 #[test]
 fn test_onedrive_parent_business() {
     let od = VirtualPath::OneDrive {
-        url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder/file.txt"
-            .to_string(),
+        url:
+            "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder/file.txt"
+                .to_string(),
     };
     assert_eq!(
         od.parent(),
@@ -800,8 +800,7 @@ fn test_onedrive_is_onedrive() {
 #[test]
 fn test_onedrive_from_string_precedence() {
     // -my.sharepoint.com/personal/ は SharePoint ではなく OneDrive として分類される
-    let url =
-        "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/report.xlsx";
+    let url = "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/report.xlsx";
     let parsed = VirtualPath::from_string(url);
     assert!(
         matches!(parsed, VirtualPath::OneDrive { .. }),
@@ -1062,8 +1061,7 @@ fn test_onedrive_parent_preserves_encoding() {
         panic!("Consumer parent() must return Some(OneDrive)");
     };
     assert_eq!(
-        parent_url,
-        "https://onedrive.live.com/Documents/Folder%231",
+        parent_url, "https://onedrive.live.com/Documents/Folder%231",
         "Consumer parent() must preserve %23 encoding"
     );
 
@@ -1116,8 +1114,7 @@ fn test_onedrive_join_encodes_child_name() {
         panic!("join() must return OneDrive variant");
     };
     assert_eq!(
-        url,
-        "https://onedrive.live.com/Documents/Folder%231",
+        url, "https://onedrive.live.com/Documents/Folder%231",
         "join() must encode # to %23"
     );
 
@@ -1129,8 +1126,7 @@ fn test_onedrive_join_encodes_child_name() {
         panic!("join() must return OneDrive variant");
     };
     assert_eq!(
-        url,
-        "https://onedrive.live.com/Documents/My%20Report.xlsx",
+        url, "https://onedrive.live.com/Documents/My%20Report.xlsx",
         "join() must encode space to %20"
     );
 }
@@ -1149,8 +1145,7 @@ fn test_sharepoint_url_with_special_chars_stored_encoded() {
         panic!("Must be SharePoint variant");
     };
     assert_eq!(
-        stored,
-        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder%231",
+        stored, "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder%231",
         "SharePoint URL must be stored encoded"
     );
 }
@@ -1160,8 +1155,7 @@ fn test_sharepoint_file_name_is_decoded() {
     // SharePoint URL はエンコード済みで格納されるため、
     // file_name() はデコードして表示名を返す。
     let sp = VirtualPath::SharePoint {
-        url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder%231"
-            .to_string(),
+        url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Folder%231".to_string(),
     };
     assert_eq!(
         sp.file_name(),
