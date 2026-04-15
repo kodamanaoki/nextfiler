@@ -1,7 +1,7 @@
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider};
 use crate::domain::error::AppError;
 use base64::Engine;
-use rand::Rng;
+use rand::RngExt;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime};
 
