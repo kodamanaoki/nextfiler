@@ -1,3 +1,5 @@
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 use crate::domain::{
     error::AppError,
     file_system::{FileItem, FileSystem, FileType, ShellActionFileSystem},
@@ -24,11 +26,44 @@ impl ShellFileSystem {
     }
 }
 
+/// Shell API が CoTaskMemAlloc で確保した PWSTR を Rust String に変換し、CoTaskMemFree で解放する。
+///
+/// # Safety
+/// - `pwstr` は Shell API（GetDisplayName など）が返した CoTaskMemAlloc 確保済みの
+///   null 終端 UTF-16 文字列ポインタでなければならない。
+/// - `pwstr` が null の場合は空文字列を返し、解放は行わない。
+/// - 呼び出し後 `pwstr` は解放済みとなるため、同一ポインタを再利用してはならない。
+unsafe fn pwstr_to_string(pwstr: windows::core::PWSTR) -> String {
+    if pwstr.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    // SAFETY: pwstr が非 null であることを確認済み。Shell API が CoTaskMemAlloc で確保した
+    //         null 終端 UTF-16 配列を指しており、ポインタ加算は null 終端まで有効範囲内。
+    unsafe {
+        while *pwstr.0.add(len) != 0 {
+            len += 1;
+        }
+    }
+    // SAFETY: pwstr.0 は有効な len 要素の UTF-16 配列を指している。
+    let slice = unsafe { std::slice::from_raw_parts(pwstr.0, len) };
+    let s = String::from_utf16_lossy(slice);
+    // SAFETY: pwstr は CoTaskMemAlloc で確保されたポインタなので CoTaskMemFree で解放する。
+    unsafe { windows::Win32::System::Com::CoTaskMemFree(Some(pwstr.0 as *const _)) };
+    s
+}
+
 impl FileSystem for ShellFileSystem {
     fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
         let path_str = path.to_string_lossy();
         let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
 
+        // SAFETY: `wide_path` は null 終端 UTF-16 文字列。Shell API
+        //         （SHCreateItemFromParsingName, BindToHandler, Next, GetDisplayName）は
+        //         COM 初期化済みスレッドで呼ぶ必要があり、本アプリのメインスレッドは
+        //         起動時に CoInitializeEx で初期化している。
+        //         各 GetDisplayName が返す PWSTR は pwstr_to_string に渡し、
+        //         解放まで一括して安全に処理する。
         unsafe {
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None)
                 .map_err(|e| {
@@ -49,51 +84,30 @@ impl FileSystem for ShellFileSystem {
 
             while enum_items.Next(&mut child_item, Some(&mut fetched)).is_ok() && fetched == 1 {
                 if let Some(ref child) = child_item[0] {
-                    // Get Display Name
-                    let pswz_name = child
-                        .GetDisplayName(SIGDN_NORMALDISPLAY)
-                        .unwrap_or(windows::core::PWSTR::null());
-                    let name = if !pswz_name.is_null() {
-                        let mut len = 0;
-                        while *pswz_name.0.add(len) != 0 {
-                            len += 1;
-                        }
-                        let slice = std::slice::from_raw_parts(pswz_name.0, len);
-                        let s = String::from_utf16_lossy(slice);
-                        windows::Win32::System::Com::CoTaskMemFree(Some(pswz_name.0 as *const _));
-                        s
-                    } else {
-                        String::new()
-                    };
+                    // SAFETY: GetDisplayName が成功した場合、返る PWSTR は CoTaskMemAlloc
+                    //         確保の null 終端 UTF-16 文字列。失敗時は null()。
+                    //         pwstr_to_string が null チェック・変換・解放を担う。
+                    let name = pwstr_to_string(
+                        child
+                            .GetDisplayName(SIGDN_NORMALDISPLAY)
+                            .unwrap_or(windows::core::PWSTR::null()),
+                    );
 
-                    // Get Parsing Name
-                    let pswz_parsing = child
-                        .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)
-                        .unwrap_or(windows::core::PWSTR::null());
-                    let parsing_name = if !pswz_parsing.is_null() {
-                        let mut len = 0;
-                        while *pswz_parsing.0.add(len) != 0 {
-                            len += 1;
-                        }
-                        let slice = std::slice::from_raw_parts(pswz_parsing.0, len);
-                        let s = String::from_utf16_lossy(slice);
-                        windows::Win32::System::Com::CoTaskMemFree(Some(
-                            pswz_parsing.0 as *const _,
-                        ));
-                        s
-                    } else {
-                        String::new()
-                    };
+                    // SAFETY: 上記 name と同じ条件（解析名用の SIGDN_DESKTOPABSOLUTEPARSING）。
+                    let parsing_name = pwstr_to_string(
+                        child
+                            .GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING)
+                            .unwrap_or(windows::core::PWSTR::null()),
+                    );
 
-                    // Get Attributes
                     let mut sfgao = SFGAO_FLAGS(0);
                     if let Ok(attrs) = child.GetAttributes(SFGAO_FLAGS(0xFFFFFFFF)) {
                         sfgao = attrs;
                     }
 
-                    // 0x20000000 is SFGAO_FOLDER
+                    // 0x20000000 は SFGAO_FOLDER
                     let file_type = if (sfgao.0 & 0x20000000) != 0 {
-                        FileType::Directory // Treated as directory to support navigation
+                        FileType::Directory // ナビゲーション対応のためディレクトリとして扱う
                     } else {
                         FileType::ShellNamespace
                     };
@@ -116,6 +130,9 @@ impl FileSystem for ShellFileSystem {
     fn exists(&self, path: &Path) -> bool {
         let path_str = path.to_string_lossy();
         let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide_path` は null 終端 UTF-16 文字列。
+        //         SHCreateItemFromParsingName は COM 初期化済みスレッドで呼ぶ必要があり、
+        //         本アプリのメインスレッドは起動時に CoInitializeEx で初期化している。
         unsafe {
             let res: windows::core::Result<IShellItem> =
                 SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None);
@@ -135,6 +152,9 @@ impl FileSystem for ShellFileSystem {
         let path_str = path.to_string_lossy();
         let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
 
+        // SAFETY: `wide_path` は null 終端 UTF-16 文字列。
+        //         SHCreateItemFromParsingName は COM 初期化済みスレッドで呼ぶ必要があり、
+        //         本アプリのメインスレッドは起動時に CoInitializeEx で初期化している。
         unsafe {
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None)
                 .map_err(|e| {
@@ -168,6 +188,9 @@ impl FileSystem for ShellFileSystem {
     fn get_display_name(&self, path: &Path) -> Option<String> {
         let path_str = path.to_string_lossy();
         let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide_path` は null 終端 UTF-16 文字列。
+        //         SHCreateItemFromParsingName は COM 初期化済みスレッドで呼ぶ必要があり、
+        //         本アプリのメインスレッドは起動時に CoInitializeEx で初期化している。
         unsafe {
             let item: IShellItem =
                 match SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None) {
@@ -184,27 +207,24 @@ impl FileSystem for ShellFileSystem {
 }
 
 impl ShellFileSystem {
+    /// IShellItem から表示名を取得して String に変換する。
+    ///
+    /// # Safety
+    /// `item` は有効な IShellItem COM オブジェクトでなければならない。
+    /// COM は初期化済みでなければならない。
     unsafe fn get_display_name_of_item(&self, item: &IShellItem) -> Option<String> {
+        // SAFETY: item は有効な IShellItem COM オブジェクト。GetDisplayName が返す PWSTR は
+        //         CoTaskMemAlloc 確保の null 終端 UTF-16 文字列（失敗時は null()）。
         let pswz_name = unsafe {
             item.GetDisplayName(SIGDN_NORMALDISPLAY)
                 .unwrap_or(windows::core::PWSTR::null())
         };
-        if !pswz_name.is_null() {
-            let mut len = 0;
-            unsafe {
-                while *pswz_name.0.add(len) != 0 {
-                    len += 1;
-                }
-            }
-            let slice = unsafe { std::slice::from_raw_parts(pswz_name.0, len) };
-            let s = String::from_utf16_lossy(slice);
-            unsafe {
-                windows::Win32::System::Com::CoTaskMemFree(Some(pswz_name.0 as *const _));
-            }
-            Some(s)
-        } else {
-            None
+        if pswz_name.is_null() {
+            return None;
         }
+        // SAFETY: pswz_name が非 null であることを確認済み。CoTaskMemAlloc 確保の
+        //         null 終端 UTF-16 文字列なので、pwstr_to_string に渡して安全に変換・解放する。
+        Some(unsafe { pwstr_to_string(pswz_name) })
     }
 
     fn shell_execute(
@@ -222,6 +242,10 @@ impl ShellFileSystem {
         let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
         let hwnd = window.map(|w| HWND(w as *mut _));
 
+        // SAFETY: `path_wide` は null 終端 UTF-16 文字列。verb が Some の場合も
+        //         `windows::core::w!()` マクロで生成した static な null 終端文字列。
+        //         ShellExecuteW は COM 初期化済みスレッドで呼ぶ必要があり、
+        //         本アプリのメインスレッドは起動時に CoInitializeEx で初期化している。
         unsafe {
             let result = ShellExecuteW(
                 hwnd,
@@ -284,6 +308,11 @@ impl ShellActionFileSystem for ShellFileSystem {
             let path_str = path.to_string_lossy();
             let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
 
+            // SAFETY: `wide_path` は null 終端 UTF-16 文字列。
+            //         SHCreateItemFromParsingName, BindToHandler, InvokeCommand は
+            //         COM 初期化済みスレッドで呼ぶ必要があり、本アプリのメインスレッドは
+            //         起動時に CoInitializeEx で初期化している。
+            //         `verb` は静的な null 終端バイト列（b"undelete\0"）なので有効。
             unsafe {
                 let item: IShellItem =
                     SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None).map_err(|e| {
