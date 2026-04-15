@@ -277,7 +277,8 @@ impl KeyboardHandler {
         if trimmed.len() == 2 {
             let mut chars = trimmed.chars();
             if let (Some(letter), Some(colon)) = (chars.next(), chars.next())
-                && letter.is_ascii_alphabetic() && colon == ':'
+                && letter.is_ascii_alphabetic()
+                && colon == ':'
             {
                 return format!("{}:\\", letter.to_uppercase());
             }

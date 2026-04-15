@@ -2,8 +2,8 @@ use crate::presentation::theme::Theme;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, HFONT};
 use windows::Win32::UI::Controls::{
-    LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVIF_IMAGE,
-    LVIF_TEXT, LVITEMW, LVCOLUMNW, LVM_DELETEALLITEMS, LVM_DELETECOLUMN, LVM_INSERTCOLUMNW,
+    LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW,
+    LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETECOLUMN, LVM_INSERTCOLUMNW,
     LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW,
     LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
 };
@@ -34,33 +34,16 @@ pub(super) fn set_columns(handle: HWND, theme: &Theme) {
     unsafe {
         // 既存のカラムをすべて削除
         loop {
-            let res = SendMessageW(
-                handle,
-                LVM_DELETECOLUMN,
-                Some(WPARAM(0)),
-                None,
-            );
+            let res = SendMessageW(handle, LVM_DELETECOLUMN, Some(WPARAM(0)), None);
             if res.0 == 0 {
                 break;
             }
         }
 
         let columns = [
-            (
-                crate::fl!("label-col-name"),
-                theme.scale(200),
-                LVCFMT_LEFT,
-            ),
-            (
-                crate::fl!("label-col-size"),
-                theme.scale(100),
-                LVCFMT_RIGHT,
-            ),
-            (
-                crate::fl!("label-col-type"),
-                theme.scale(100),
-                LVCFMT_LEFT,
-            ),
+            (crate::fl!("label-col-name"), theme.scale(200), LVCFMT_LEFT),
+            (crate::fl!("label-col-size"), theme.scale(100), LVCFMT_RIGHT),
+            (crate::fl!("label-col-type"), theme.scale(100), LVCFMT_LEFT),
             (
                 crate::fl!("label-col-modified"),
                 theme.scale(150),
@@ -157,12 +140,7 @@ pub(super) fn set_item_state_image(handle: HWND, index: i32, image_index: i32) {
 
 pub(super) fn delete_all_items(handle: HWND) {
     unsafe {
-        SendMessageW(
-            handle,
-            LVM_DELETEALLITEMS,
-            Some(WPARAM(0)),
-            Some(LPARAM(0)),
-        );
+        SendMessageW(handle, LVM_DELETEALLITEMS, Some(WPARAM(0)), Some(LPARAM(0)));
     }
 }
 
@@ -193,11 +171,7 @@ pub(super) fn apply_theme(handle: HWND, theme: &Theme, font: HFONT) {
 
         // AllowDarkModeForWindow を SetWindowTheme より先に呼ぶ
         crate::presentation::dark_mode::allow_dark_mode_for_window(handle, is_dark);
-        let _ = windows::Win32::UI::Controls::SetWindowTheme(
-            handle,
-            sub_class,
-            PCWSTR::null(),
-        );
+        let _ = windows::Win32::UI::Controls::SetWindowTheme(handle, sub_class, PCWSTR::null());
 
         // ヘッダーコントロール（SysHeader32）にも個別にダークモードを適用する
         // LVM_GETHEADER = LVM_FIRST (0x1000) + 31 = 0x101F
@@ -239,12 +213,7 @@ pub(super) fn apply_theme(handle: HWND, theme: &Theme, font: HFONT) {
                 COLORREF(GetSysColor(COLOR_WINDOWTEXT)),
             )
         };
-        SendMessageW(
-            handle,
-            LVM_SETBKCOLOR,
-            None,
-            Some(LPARAM(bg.0 as isize)),
-        );
+        SendMessageW(handle, LVM_SETBKCOLOR, None, Some(LPARAM(bg.0 as isize)));
         SendMessageW(
             handle,
             LVM_SETTEXTCOLOR,

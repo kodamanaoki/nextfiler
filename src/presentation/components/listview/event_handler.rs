@@ -1,10 +1,10 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
-    LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LIST_VIEW_ITEM_STATE_FLAGS,
+    LIST_VIEW_ITEM_STATE_FLAGS, LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK,
     LVM_ENSUREVISIBLE, LVM_GETNEXTITEM, LVM_SETITEMSTATE, LVNI_FOCUSED, LVNI_SELECTED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, SetWindowPos, ShowWindow, SW_HIDE, SW_SHOW, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow,
 };
 
 pub(super) fn set_focus(handle: HWND) {
