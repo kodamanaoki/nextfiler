@@ -14,6 +14,8 @@
 //!   2 = ForceDark (常にダーク)
 //!   3 = ForceLight (常にライト)
 
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 use std::sync::OnceLock;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -40,12 +42,17 @@ pub mod app_mode {
 static UXTHEME_HANDLE: OnceLock<usize> = OnceLock::new();
 
 fn uxtheme_module() -> Option<windows::Win32::Foundation::HMODULE> {
-    let &h = UXTHEME_HANDLE.get_or_init(|| unsafe {
-        match LoadLibraryW(w!("uxtheme.dll")) {
-            Ok(h) => h.0 as usize,
-            Err(e) => {
-                log::warn!("[dark_mode] Failed to load uxtheme.dll: {e}");
-                0
+    let &h = UXTHEME_HANDLE.get_or_init(|| {
+        // SAFETY: `w!("uxtheme.dll")` は static な null 終端 UTF-16 文字列定数。
+        //         LoadLibraryW はこのポインタをすぐに使用するため有効期間の問題はない。
+        //         返されたハンドルは usize にキャストして OnceLock にキャッシュする。
+        unsafe {
+            match LoadLibraryW(w!("uxtheme.dll")) {
+                Ok(h) => h.0 as usize,
+                Err(e) => {
+                    log::warn!("[dark_mode] Failed to load uxtheme.dll: {e}");
+                    0
+                }
             }
         }
     });
@@ -58,10 +65,19 @@ fn uxtheme_module() -> Option<windows::Win32::Foundation::HMODULE> {
     }
 }
 
-/// 指定序数の関数ポインタを取得する
+/// 指定序数の関数ポインタを取得する。
+///
+/// # Safety
+/// 取得した関数ポインタは、対応する序数の関数シグネチャと一致する型にのみ
+/// transmute して呼び出すこと。シグネチャが異なる場合は未定義動作となる。
 unsafe fn get_proc(ordinal: usize) -> Option<unsafe extern "system" fn()> {
     let h = uxtheme_module()?;
-    // GetProcAddress に序数を渡す: MAKEINTRESOURCEA と同等
+    // SAFETY: `PCSTR(ordinal as *const u8)` は MAKEINTRESOURCEA マクロと等価な慣用句。
+    //         Windows API のドキュメントで規定されており、低位アドレス（< 0x10000）を
+    //         序数として解釈するよう GetProcAddress が保証している。
+    //         transmute は `unsafe extern "system" fn() -> isize` と
+    //         `unsafe extern "system" fn()` という同一呼び出し規約・同一サイズの
+    //         関数ポインタ型間の変換であり安全。
     #[allow(clippy::fn_to_numeric_cast)]
     unsafe {
         match GetProcAddress(h, PCSTR(ordinal as *const u8)) {
@@ -84,6 +100,12 @@ unsafe fn get_proc(ordinal: usize) -> Option<unsafe extern "system" fn()> {
 /// - `FORCE_DARK` : 常にダーク
 /// - `FORCE_LIGHT` / `DEFAULT` : 常にライト
 pub fn set_preferred_app_mode(mode: i32) {
+    // SAFETY: get_proc(ORD_SET_PREFERRED_APP_MODE) が返す関数ポインタは序数 135 の
+    //         SetPreferredAppMode に対応し、シグネチャは FnSetPreferredAppMode
+    //         （unsafe extern "system" fn(i32) -> i32）と一致する。
+    //         transmute はその型へのキャストであり安全。
+    //         get_proc(ORD_REFRESH_IMMERSIVE_COLOR_POLICY_STATE) は序数 104 で
+    //         シグネチャは unsafe extern "system" fn() と同型。
     unsafe {
         if let Some(f) = get_proc(ORD_SET_PREFERRED_APP_MODE) {
             let f: FnSetPreferredAppMode = std::mem::transmute(f);
@@ -104,6 +126,10 @@ pub fn set_preferred_app_mode(mode: i32) {
 ///
 /// `SetWindowTheme` の前に呼ぶこと。
 pub fn allow_dark_mode_for_window(hwnd: HWND, allow: bool) {
+    // SAFETY: get_proc(ORD_ALLOW_DARK_MODE_FOR_WINDOW) が返す関数ポインタは序数 133 の
+    //         AllowDarkModeForWindow に対応し、シグネチャは FnAllowDarkModeForWindow
+    //         （unsafe extern "system" fn(HWND, bool) -> bool）と一致する。
+    //         hwnd は呼び出し元が保証する有効なウィンドウハンドル。
     unsafe {
         if let Some(f) = get_proc(ORD_ALLOW_DARK_MODE_FOR_WINDOW) {
             let f: FnAllowDarkModeForWindow = std::mem::transmute(f);
@@ -123,6 +149,8 @@ pub fn allow_dark_mode_for_window(hwnd: HWND, allow: bool) {
 
 /// メニューテーマをフラッシュする（モード変更後に呼ぶ）
 pub fn flush_menu_themes() {
+    // SAFETY: get_proc(ORD_FLUSH_MENU_THEMES) が返す関数ポインタは序数 136 の
+    //         FlushMenuThemes に対応し、シグネチャは unsafe extern "system" fn() と同型。
     unsafe {
         if let Some(f) = get_proc(ORD_FLUSH_MENU_THEMES) {
             // FnFlushMenuThemes は unsafe extern "system" fn() と同型
