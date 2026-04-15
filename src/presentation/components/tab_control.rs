@@ -1,59 +1,29 @@
 use crate::presentation::components::specs::TabControlOperation;
 use crate::presentation::constants::layout::{
-    TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_GAP, TAB_CONTROL_HEIGHT, TAB_CORNER_RADIUS, TAB_ICON_GAP,
-    TAB_ICON_SIZE, TAB_LEFT_PADDING, TAB_MIN_WIDTH, TAB_RIGHT_PADDING,
+    TAB_CLOSE_BUTTON_SIZE, TAB_CLOSE_GAP, TAB_CONTROL_HEIGHT, TAB_ICON_GAP, TAB_ICON_SIZE,
+    TAB_LEFT_PADDING, TAB_MIN_WIDTH, TAB_RIGHT_PADDING,
 };
 use crate::presentation::theme::{TabColors, Theme};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BS_SOLID, BeginPaint, BeginPath, BitBlt, CombineRgn, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreatePen, CreateRectRgn, CreateRoundRectRgn, CreateSolidBrush,
-    DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-    EndPaint, EndPath, ExtCreatePen, FillRect, FillRgn, GetDC, GetTextExtentPoint32W, HBRUSH, HDC,
-    HFONT, HRGN, LOGBRUSH, LineTo, MoveToEx, PAINTSTRUCT, PS_ENDCAP_SQUARE, PS_GEOMETRIC,
-    PS_JOIN_MITER, PS_SOLID, PtInRect, RGN_OR, ReleaseDC, SRCCOPY, SelectObject, SetBkMode,
-    SetTextColor, StrokePath, TRANSPARENT,
-};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::Graphics::Gdi::{GetDC, GetTextExtentPoint32W, HFONT, ReleaseDC, SelectObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyWindow, DrawIconEx,
-    GWLP_ID, GWLP_USERDATA, GetClientRect, GetParent, GetWindowLongPtrW, HICON, HMENU, IDC_ARROW,
-    LoadCursorW, RegisterClassExW, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+    GetWindowLongPtrW, HICON, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW, SWP_NOZORDER,
+    SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_VISIBLE,
 };
 use windows::core::w;
 
-struct TabItem {
-    caption: String,
-    icon: Option<HICON>,
-}
+mod event_handler;
+mod renderer;
+mod state;
 
-struct TabLayout {
-    tab_rect: RECT,
-    icon_rect: RECT,
-    text_rect: RECT,
-    close_btn_rect: RECT,
-}
-
-/// `wnd_proc` から参照するタブバーの状態。
-/// `Box<TabState>` として heap に確保し、生ポインタを `GWLP_USERDATA` に格納する。
-struct TabState {
-    items: Vec<TabItem>,
-    layouts: Vec<TabLayout>,
-    selected_index: Option<usize>,
-    hovered_tab_index: Option<usize>,
-    hovered_close_index: Option<usize>,
-    pressed_tab_index: Option<usize>,
-    font: HFONT,
-    dpi: u32,
-    colors: TabColors,
-    tracking_mouse: bool,
-}
+use state::{TabItem, TabLayout, TabState};
 
 pub struct TabControl {
     handle: HWND,
@@ -134,193 +104,20 @@ impl TabControl {
                     // システム側の背景消去を抑止してちらつきを防ぐ
                     LRESULT(1)
                 }
-                WM_PAINT => {
-                    let state = &*state_ptr;
-
-                    let mut client_rect = RECT::default();
-                    let _ = GetClientRect(window, &mut client_rect);
-                    let width = client_rect.right;
-                    let height = client_rect.bottom;
-
-                    let mut ps = PAINTSTRUCT::default();
-                    let hdc = BeginPaint(window, &mut ps);
-
-                    // ダブルバッファリング（ちらつき防止）
-                    let mem_dc = CreateCompatibleDC(Some(hdc));
-                    let bmp = CreateCompatibleBitmap(hdc, width, height);
-                    let old_bmp = SelectObject(mem_dc, bmp.into());
-
-                    // 全体背景塗りつぶし
-                    let bg_brush = CreateSolidBrush(state.colors.tab_normal_bg);
-                    let _ = FillRect(mem_dc, &client_rect, bg_brush);
-                    let _ = DeleteObject(bg_brush.into());
-
-                    // 各タブ描画
-                    for (i, layout) in state.layouts.iter().enumerate() {
-                        if let Some(item) = state.items.get(i) {
-                            let is_selected = state.selected_index == Some(i);
-                            let is_hovered = state.hovered_tab_index == Some(i);
-                            let is_close_hovered = state.hovered_close_index == Some(i);
-                            draw_tab(
-                                mem_dc,
-                                layout,
-                                item,
-                                is_selected,
-                                is_hovered,
-                                is_close_hovered,
-                                &state.colors,
-                                state.font,
-                                state.dpi,
-                            );
-                        }
-                    }
-
-                    // mem_dc → hdc にコピー
-                    let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
-                    SelectObject(mem_dc, old_bmp);
-                    let _ = DeleteObject(bmp.into());
-                    let _ = DeleteDC(mem_dc);
-                    let _ = EndPaint(window, &ps);
-                    LRESULT(0)
-                }
-                WM_MOUSEMOVE => {
-                    let state = &mut *state_ptr;
-                    let pt = lparam_to_point(lparam);
-
-                    // ホバー中タブを特定
-                    let new_tab = state
-                        .layouts
-                        .iter()
-                        .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
-
-                    // ×ボタン上にカーソルがあるか確認
-                    let new_close = new_tab.and_then(|i| {
-                        if PtInRect(&state.layouts[i].close_btn_rect, pt).as_bool() {
-                            Some(i)
-                        } else {
-                            None
-                        }
-                    });
-
-                    let changed = state.hovered_tab_index != new_tab
-                        || state.hovered_close_index != new_close;
-
-                    if changed {
-                        state.hovered_tab_index = new_tab;
-                        state.hovered_close_index = new_close;
-                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
-                            Some(window),
-                            None,
-                            false,
-                        );
-                    }
-
-                    // WM_MOUSELEAVE を受け取るためにトラッキング登録
-                    if !state.tracking_mouse {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: window,
-                            dwHoverTime: 0,
-                        };
-                        let _ = TrackMouseEvent(&mut tme);
-                        state.tracking_mouse = true;
-                    }
-
-                    DefWindowProcW(window, message, wparam, lparam)
-                }
-                WM_MOUSELEAVE => {
-                    let state = &mut *state_ptr;
-                    if state.hovered_tab_index.is_some() || state.hovered_close_index.is_some() {
-                        state.hovered_tab_index = None;
-                        state.hovered_close_index = None;
-                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
-                            Some(window),
-                            None,
-                            false,
-                        );
-                    }
-                    state.tracking_mouse = false;
-                    LRESULT(0)
-                }
+                WM_PAINT => renderer::paint(window, &*state_ptr),
+                WM_MOUSEMOVE => event_handler::handle_mouse_move(
+                    &mut *state_ptr,
+                    window,
+                    message,
+                    wparam,
+                    lparam,
+                ),
+                WM_MOUSELEAVE => event_handler::handle_mouse_leave(&mut *state_ptr, window),
                 WM_LBUTTONDOWN => {
-                    let state = &mut *state_ptr;
-                    let pt = lparam_to_point(lparam);
-                    state.pressed_tab_index = state
-                        .layouts
-                        .iter()
-                        .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
-                    SetCapture(window);
-                    LRESULT(0)
+                    event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam)
                 }
-                WM_LBUTTONUP => {
-                    let _ = ReleaseCapture();
-                    let state = &mut *state_ptr;
-                    let pt = lparam_to_point(lparam);
-                    let released_on = state
-                        .layouts
-                        .iter()
-                        .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
-
-                    if let (Some(pressed), Some(released)) = (state.pressed_tab_index, released_on)
-                        && pressed == released
-                    {
-                        if PtInRect(&state.layouts[pressed].close_btn_rect, pt).as_bool() {
-                            // ×ボタンクリック → 親に閉じるメッセージを送信
-                            if let Ok(parent) = GetParent(window) {
-                                let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
-                                let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
-                                let _ = SendMessageW(
-                                    parent,
-                                    crate::presentation::windows::main_window::WM_APP_CLOSE_TAB,
-                                    Some(WPARAM(pane_idx)),
-                                    Some(LPARAM(pressed as isize)),
-                                );
-                            }
-                        } else {
-                            // タブ選択
-                            state.selected_index = Some(pressed);
-                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
-                                Some(window),
-                                None,
-                                false,
-                            );
-                            if let Ok(parent) = GetParent(window) {
-                                let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
-                                let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
-                                let _ = SendMessageW(
-                                    parent,
-                                    crate::presentation::windows::main_window::WM_APP_TAB_SELECTED,
-                                    Some(WPARAM(pane_idx)),
-                                    Some(LPARAM(pressed as isize)),
-                                );
-                            }
-                        }
-                    }
-                    state.pressed_tab_index = None;
-                    LRESULT(0)
-                }
-                WM_MBUTTONUP => {
-                    let state = &*state_ptr;
-                    let pt = lparam_to_point(lparam);
-                    let tab_idx = state
-                        .layouts
-                        .iter()
-                        .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
-                    if let Some(idx) = tab_idx
-                        && let Ok(parent) = GetParent(window)
-                    {
-                        let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
-                        let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
-                        let _ = SendMessageW(
-                            parent,
-                            crate::presentation::windows::main_window::WM_APP_CLOSE_TAB,
-                            Some(WPARAM(pane_idx)),
-                            Some(LPARAM(idx as isize)),
-                        );
-                    }
-                    LRESULT(0)
-                }
+                WM_LBUTTONUP => event_handler::handle_lbutton_up(&mut *state_ptr, window, lparam),
+                WM_MBUTTONUP => event_handler::handle_mbutton_up(&*state_ptr, window, lparam),
                 _ => DefWindowProcW(window, message, wparam, lparam),
             }
         }
@@ -541,10 +338,9 @@ impl TabControlOperation for TabControl {
     }
 
     fn hit_test(&self, pt: POINT) -> Option<usize> {
-        self.state
-            .layouts
-            .iter()
-            .position(|l| unsafe { PtInRect(&l.tab_rect, pt).as_bool() })
+        self.state.layouts.iter().position(|l| unsafe {
+            windows::Win32::Graphics::Gdi::PtInRect(&l.tab_rect, pt).as_bool()
+        })
     }
 }
 
@@ -567,160 +363,6 @@ impl Drop for TabControl {
                 let _ = DestroyWindow(self.handle);
             }
         }
-    }
-}
-
-/// タブ一枚を GDI で描画する。
-///
-/// - `is_selected`: 選択中タブ（下辺区切り線を描画しない）
-/// - `is_hovered`: ホバー中タブ（背景色を変える）
-/// - `is_close_hovered`: ×ボタン上にカーソルあり（ホバー色で描画）
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_tab(
-    hdc: HDC,
-    layout: &TabLayout,
-    item: &TabItem,
-    is_selected: bool,
-    is_hovered: bool,
-    is_close_hovered: bool,
-    colors: &TabColors,
-    font: HFONT,
-    dpi: u32,
-) {
-    unsafe {
-        // タブ背景
-        let bg_color = if is_selected {
-            colors.tab_selected_bg
-        } else if is_hovered {
-            colors.tab_hover_bg
-        } else {
-            colors.tab_normal_bg
-        };
-        let bg_brush = CreateSolidBrush(bg_color);
-        if is_selected || is_hovered {
-            // 上辺のみ角丸: 角丸リージョン + 下部矩形を OR 合成
-            let radius = TAB_CORNER_RADIUS * dpi as i32 / 96;
-            let diameter = radius * 2;
-            let r = &layout.tab_rect;
-            let round_rgn: HRGN =
-                CreateRoundRectRgn(r.left, r.top, r.right, r.bottom, diameter, diameter);
-            let bottom_rgn: HRGN = CreateRectRgn(r.left, r.bottom - radius, r.right, r.bottom);
-            let combined_rgn: HRGN = CreateRectRgn(0, 0, 0, 0);
-            let _ = CombineRgn(
-                Some(combined_rgn),
-                Some(round_rgn),
-                Some(bottom_rgn),
-                RGN_OR,
-            );
-            let _ = FillRgn(hdc, combined_rgn, bg_brush);
-            let _ = DeleteObject(round_rgn.into());
-            let _ = DeleteObject(bottom_rgn.into());
-            let _ = DeleteObject(combined_rgn.into());
-        } else {
-            let _ = FillRect(hdc, &layout.tab_rect, bg_brush);
-        }
-        let _ = DeleteObject(bg_brush.into());
-
-        // 下辺区切り線（選択中タブには描画しない）
-        if !is_selected {
-            let sep_pen = CreatePen(PS_SOLID, 1, colors.tab_separator_color);
-            let old_pen = SelectObject(hdc, sep_pen.into());
-            let _ = MoveToEx(hdc, layout.tab_rect.left, layout.tab_rect.bottom - 1, None);
-            let _ = LineTo(hdc, layout.tab_rect.right, layout.tab_rect.bottom - 1);
-            SelectObject(hdc, old_pen);
-            let _ = DeleteObject(sep_pen.into());
-        }
-
-        // アイコン描画（#75 で設定されたアイコンがあれば）
-        if let Some(icon) = item.icon
-            && !icon.is_invalid()
-        {
-            let icon_w = layout.icon_rect.right - layout.icon_rect.left;
-            let icon_h = layout.icon_rect.bottom - layout.icon_rect.top;
-            let _ = DrawIconEx(
-                hdc,
-                layout.icon_rect.left,
-                layout.icon_rect.top,
-                icon,
-                icon_w,
-                icon_h,
-                0,
-                None,
-                DI_NORMAL,
-            );
-        }
-
-        // テキスト描画
-        if !font.is_invalid() {
-            SelectObject(hdc, font.into());
-        }
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, colors.tab_text_color);
-        let mut caption_wide: Vec<u16> = item.caption.encode_utf16().collect();
-        let mut text_rect = layout.text_rect;
-        let _ = DrawTextW(
-            hdc,
-            &mut caption_wide,
-            &mut text_rect,
-            DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-        );
-
-        // ×ボタン描画
-        let close_color = if is_close_hovered {
-            colors.tab_close_hover_color
-        } else {
-            colors.tab_close_normal_color
-        };
-        draw_close_button(hdc, &layout.close_btn_rect, close_color, dpi);
-    }
-}
-
-/// ×ボタンを 2 本の斜め線で描画する。
-unsafe fn draw_close_button(hdc: HDC, rect: &RECT, color: COLORREF, dpi: u32) {
-    unsafe {
-        // ペン幅: 96dpi で 2px、DPI に比例してスケール
-        let pen_width = (dpi as i32 * 2 / 96).max(2);
-        let lb = LOGBRUSH {
-            lbStyle: BS_SOLID,
-            lbColor: color,
-            lbHatch: 0,
-        };
-        let pen = ExtCreatePen(
-            PS_GEOMETRIC | PS_SOLID | PS_ENDCAP_SQUARE | PS_JOIN_MITER,
-            pen_width as u32,
-            &lb,
-            None,
-        );
-        let old_pen = SelectObject(hdc, pen.into());
-
-        let m = (rect.right - rect.left) / 4;
-        // BeginPath + StrokePath でパスを定義してから一括描画する。
-        // StrokePath は両端を対称に扱うため LineTo exclusive の非対称問題が生じない。
-        let _ = BeginPath(hdc);
-        let _ = MoveToEx(hdc, rect.left + m, rect.top + m, None);
-        let _ = LineTo(hdc, rect.right - m, rect.bottom - m);
-        let _ = MoveToEx(hdc, rect.left + m, rect.bottom - m, None);
-        let _ = LineTo(hdc, rect.right - m, rect.top + m);
-        let _ = EndPath(hdc);
-        let _ = StrokePath(hdc);
-
-        SelectObject(hdc, old_pen);
-        let _ = DeleteObject(pen.into());
-    }
-}
-
-fn ctrl_id_to_pane_idx(ctrl_id: i32) -> usize {
-    if ctrl_id == crate::presentation::constants::id::TAB_CONTROL_1 {
-        0
-    } else {
-        1
-    }
-}
-
-fn lparam_to_point(lparam: LPARAM) -> POINT {
-    POINT {
-        x: (lparam.0 & 0xFFFF) as i16 as i32,
-        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
     }
 }
 

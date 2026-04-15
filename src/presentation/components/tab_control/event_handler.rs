@@ -1,0 +1,178 @@
+use super::state::TabState;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::PtInRect;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DefWindowProcW, GWLP_ID, GetParent, GetWindowLongPtrW, SendMessageW,
+};
+
+/// WM_MOUSEMOVE ハンドラ。ホバー状態を更新し、必要に応じて再描画する。
+pub(crate) unsafe fn handle_mouse_move(
+    state: &mut TabState,
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let pt = lparam_to_point(lparam);
+
+        // ホバー中タブを特定
+        let new_tab = state
+            .layouts
+            .iter()
+            .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
+
+        // ×ボタン上にカーソルがあるか確認
+        let new_close = new_tab.and_then(|i| {
+            if PtInRect(&state.layouts[i].close_btn_rect, pt).as_bool() {
+                Some(i)
+            } else {
+                None
+            }
+        });
+
+        let changed = state.hovered_tab_index != new_tab || state.hovered_close_index != new_close;
+
+        if changed {
+            state.hovered_tab_index = new_tab;
+            state.hovered_close_index = new_close;
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
+        }
+
+        // WM_MOUSELEAVE を受け取るためにトラッキング登録
+        if !state.tracking_mouse {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: window,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+            state.tracking_mouse = true;
+        }
+
+        DefWindowProcW(window, message, wparam, lparam)
+    }
+}
+
+/// WM_MOUSELEAVE ハンドラ。ホバー状態をクリアして再描画する。
+pub(crate) unsafe fn handle_mouse_leave(state: &mut TabState, window: HWND) -> LRESULT {
+    unsafe {
+        if state.hovered_tab_index.is_some() || state.hovered_close_index.is_some() {
+            state.hovered_tab_index = None;
+            state.hovered_close_index = None;
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
+        }
+        state.tracking_mouse = false;
+        LRESULT(0)
+    }
+}
+
+/// WM_LBUTTONDOWN ハンドラ。押下タブを記録してマウスキャプチャを取得する。
+pub(crate) unsafe fn handle_lbutton_down(
+    state: &mut TabState,
+    window: HWND,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let pt = lparam_to_point(lparam);
+        state.pressed_tab_index = state
+            .layouts
+            .iter()
+            .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
+        SetCapture(window);
+        LRESULT(0)
+    }
+}
+
+/// WM_LBUTTONUP ハンドラ。タブ選択または閉じる操作を確定する。
+pub(crate) unsafe fn handle_lbutton_up(
+    state: &mut TabState,
+    window: HWND,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        let _ = ReleaseCapture();
+        let pt = lparam_to_point(lparam);
+        let released_on = state
+            .layouts
+            .iter()
+            .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
+
+        if let (Some(pressed), Some(released)) = (state.pressed_tab_index, released_on)
+            && pressed == released
+        {
+            if PtInRect(&state.layouts[pressed].close_btn_rect, pt).as_bool() {
+                // ×ボタンクリック → 親に閉じるメッセージを送信
+                if let Ok(parent) = GetParent(window) {
+                    let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
+                    let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
+                    let _ = SendMessageW(
+                        parent,
+                        crate::presentation::windows::main_window::WM_APP_CLOSE_TAB,
+                        Some(WPARAM(pane_idx)),
+                        Some(LPARAM(pressed as isize)),
+                    );
+                }
+            } else {
+                // タブ選択
+                state.selected_index = Some(pressed);
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(window), None, false);
+                if let Ok(parent) = GetParent(window) {
+                    let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
+                    let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
+                    let _ = SendMessageW(
+                        parent,
+                        crate::presentation::windows::main_window::WM_APP_TAB_SELECTED,
+                        Some(WPARAM(pane_idx)),
+                        Some(LPARAM(pressed as isize)),
+                    );
+                }
+            }
+        }
+        state.pressed_tab_index = None;
+        LRESULT(0)
+    }
+}
+
+/// WM_MBUTTONUP ハンドラ。中ボタンでタブを閉じる。
+pub(crate) unsafe fn handle_mbutton_up(state: &TabState, window: HWND, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        let pt = lparam_to_point(lparam);
+        let tab_idx = state
+            .layouts
+            .iter()
+            .position(|l| PtInRect(&l.tab_rect, pt).as_bool());
+        if let Some(idx) = tab_idx
+            && let Ok(parent) = GetParent(window)
+        {
+            let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
+            let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
+            let _ = SendMessageW(
+                parent,
+                crate::presentation::windows::main_window::WM_APP_CLOSE_TAB,
+                Some(WPARAM(pane_idx)),
+                Some(LPARAM(idx as isize)),
+            );
+        }
+        LRESULT(0)
+    }
+}
+
+pub(crate) fn ctrl_id_to_pane_idx(ctrl_id: i32) -> usize {
+    if ctrl_id == crate::presentation::constants::id::TAB_CONTROL_1 {
+        0
+    } else {
+        1
+    }
+}
+
+pub(crate) fn lparam_to_point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: (lparam.0 & 0xFFFF) as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+    }
+}
