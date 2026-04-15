@@ -20,7 +20,7 @@ static INIT: Once = Once::new();
 
 fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogService>) {
     INIT.call_once(|| {
-        nextfiler::infrastructure::i18n::init(Some("ja".to_string()));
+        let _ = nextfiler::infrastructure::i18n::init(Some("ja".to_string()));
     });
     let config = AppConfig::default();
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));

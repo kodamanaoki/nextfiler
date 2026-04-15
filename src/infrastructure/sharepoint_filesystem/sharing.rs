@@ -206,7 +206,7 @@ pub(super) async fn resolve_drive_id_cached(
 
     // Cache 検索
     {
-        let cache = fs.drive_id_cache.read().unwrap();
+        let cache = fs.drive_id_cache.read().unwrap_or_else(|e| e.into_inner());
         let key = (site_url.to_string(), drive_id_or_name.to_string());
         if let Some(id) = cache.get(&key) {
             return Ok(id.clone());
@@ -218,7 +218,7 @@ pub(super) async fn resolve_drive_id_cached(
 
     // Cache 保存
     {
-        let mut cache = fs.drive_id_cache.write().unwrap();
+        let mut cache = fs.drive_id_cache.write().unwrap_or_else(|e| e.into_inner());
         let key = (site_url.to_string(), drive_id_or_name.to_string());
         cache.insert(key, drive_id.clone());
     }

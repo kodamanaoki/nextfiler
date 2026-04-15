@@ -121,15 +121,19 @@ impl NetworkHandler {
                             }
                             res
                         });
-                        *auth_thread_handle_clone.lock().unwrap() = Some(t);
+                        *auth_thread_handle_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(t);
                     },
                 );
 
                 if success {
-                    let mut locked = auth_thread_handle.lock().unwrap();
+                    let mut locked = auth_thread_handle.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(t) = locked.take() {
                         // ダイアログが正常に閉じられた（または自動で閉じられた）場合
-                        match t.join().unwrap() {
+                        match t.join().unwrap_or_else(|_| {
+                            Err(AppError::InternalError("auth thread panicked".into()))
+                        }) {
                             Ok(token) => {
                                 log::info!("Microsoft 365 login success: {:?}", token.user_email);
                                 use crate::presentation::constants::msg::WM_APP_OFFSET_SP_LOGIN_SUCCESS;
@@ -253,14 +257,18 @@ impl NetworkHandler {
                             }
                             res
                         });
-                        *auth_thread_handle_clone.lock().unwrap() = Some(t);
+                        *auth_thread_handle_clone
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Some(t);
                     },
                 );
 
                 if success {
-                    let mut locked = auth_thread_handle.lock().unwrap();
+                    let mut locked = auth_thread_handle.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(t) = locked.take() {
-                        match t.join().unwrap() {
+                        match t.join().unwrap_or_else(|_| {
+                            Err(AppError::InternalError("auth thread panicked".into()))
+                        }) {
                             Ok(token) => {
                                 log::info!(
                                     "OneDrive Personal login success: {:?}",

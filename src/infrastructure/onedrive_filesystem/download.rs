@@ -25,10 +25,19 @@ pub(super) fn open_read(
     let client = fs.client.clone();
 
     std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .expect("failed to build Tokio runtime for OneDrive download");
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = tx.send(Err(std::io::Error::other(format!(
+                    "Failed to build Tokio runtime for OneDrive download: {}",
+                    e
+                ))));
+                return;
+            }
+        };
 
         rt.block_on(async move {
             let mut response = match client.get(&url).bearer_auth(&token).send().await {

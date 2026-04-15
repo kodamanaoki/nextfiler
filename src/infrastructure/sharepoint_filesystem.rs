@@ -148,10 +148,19 @@ impl FileSystem for SharePointFileSystem {
         std::thread::spawn(move || {
             // Each spawned thread gets its own single-threaded Tokio runtime so
             // we never need to worry about whether a runtime is already active.
-            let rt = tokio::runtime::Builder::new_current_thread()
+            let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .expect("failed to build Tokio runtime for SharePoint download");
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = tx.send(Err(std::io::Error::other(format!(
+                        "Failed to build Tokio runtime for SharePoint download: {}",
+                        e
+                    ))));
+                    return;
+                }
+            };
 
             rt.block_on(async move {
                 let mut response = match client.get(&url).bearer_auth(&token).send().await {

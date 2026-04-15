@@ -26,7 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config_repo = ConfigRepository::new(config_path.to_str().unwrap_or("config.toml"));
     let config = config_repo.load();
 
-    infrastructure::i18n::init(config.language.clone());
+    infrastructure::i18n::init(config.language.clone())?;
 
     // ダークモード対応: uxtheme.dll の非公開 API でアプリ全体のモードを設定する
     // (Win10 1903+ / Win11。APIが存在しない環境では何もしない)
