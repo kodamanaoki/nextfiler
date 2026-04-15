@@ -1,21 +1,24 @@
 use crate::presentation::icon_helper;
 use crate::presentation::theme::Theme;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, HFONT};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
-    ICC_DATE_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVIF_IMAGE,
-    LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETTEXTBKCOLOR,
-    LVM_SETTEXTCOLOR, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT,
-    LVS_SHOWSELALWAYS, LVSIL_SMALL, WC_LISTVIEWW,
+    ICC_DATE_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    LIST_VIEW_ITEM_STATE_FLAGS, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK,
+    LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMW, LVM_SETITEMSTATE, LVS_EX_CHECKBOXES,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVSIL_SMALL,
+    WC_LISTVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
-    WS_BORDER, WS_CHILD, WS_VISIBLE,
+    CreateWindowExW, DestroyWindow, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
+    WS_CHILD, WS_VISIBLE,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
+mod event_handler;
+mod renderer;
 mod selection;
-use super::specs::ListViewOperation;
+
 use selection::ListViewSelectionAccessor;
 
 pub struct ListView {
@@ -55,18 +58,13 @@ impl ListView {
 
             // 拡張スタイルを設定（モダンな外観）
             let extended_styles = LVS_EX_CHECKBOXES | LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT;
-            SendMessageW(
-                handle,
-                LVM_SETEXTENDEDLISTVIEWSTYLE,
-                Some(WPARAM(0)),
-                Some(LPARAM(extended_styles as isize)),
-            );
+            renderer::set_extended_style(handle, extended_styles);
 
             // Set System Image List
             let image_list = icon_helper::get_system_image_list(true);
             SendMessageW(
                 handle,
-                LVM_SETIMAGELIST,
+                windows::Win32::UI::Controls::LVM_SETIMAGELIST,
                 Some(WPARAM(LVSIL_SMALL as usize)),
                 Some(LPARAM(image_list.0)),
             );
@@ -78,26 +76,6 @@ impl ListView {
     pub fn get_handle(&self) -> HWND {
         self.handle
     }
-
-    fn set_subitem(&self, item_index: i32, subitem_index: i32, text: &str) {
-        unsafe {
-            let mut text_vec: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut item = windows::Win32::UI::Controls::LVITEMW {
-                mask: windows::Win32::UI::Controls::LVIF_TEXT,
-                iItem: item_index,
-                iSubItem: subitem_index,
-                pszText: windows::core::PWSTR(text_vec.as_mut_ptr()),
-                cchTextMax: text_vec.len() as i32,
-                ..Default::default()
-            };
-            let _ = SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_SETITEMW,
-                Some(WPARAM(0)),
-                Some(LPARAM(&mut item as *mut _ as isize)),
-            );
-        }
-    }
 }
 
 impl ListViewSelectionAccessor for ListView {
@@ -105,7 +83,7 @@ impl ListViewSelectionAccessor for ListView {
         unsafe {
             SendMessageW(
                 self.handle,
-                windows::Win32::UI::Controls::LVM_GETITEMCOUNT,
+                LVM_GETITEMCOUNT,
                 Some(WPARAM(0)),
                 Some(LPARAM(0)),
             )
@@ -116,8 +94,8 @@ impl ListViewSelectionAccessor for ListView {
     fn get_item_text(&self, index: i32) -> String {
         unsafe {
             let mut text_buf = [0u16; 16];
-            let mut lv_item = windows::Win32::UI::Controls::LVITEMW {
-                mask: windows::Win32::UI::Controls::LVIF_TEXT,
+            let mut lv_item = LVITEMW {
+                mask: LVIF_TEXT,
                 iItem: index,
                 iSubItem: 0,
                 pszText: windows::core::PWSTR(text_buf.as_mut_ptr()),
@@ -126,7 +104,7 @@ impl ListViewSelectionAccessor for ListView {
             };
             let res = SendMessageW(
                 self.handle,
-                windows::Win32::UI::Controls::LVM_GETITEMW,
+                LVM_GETITEMW,
                 Some(WPARAM(index as usize)),
                 Some(LPARAM(&mut lv_item as *mut _ as isize)),
             );
@@ -139,34 +117,22 @@ impl ListViewSelectionAccessor for ListView {
     }
 
     fn is_checked(&self, index: i32) -> bool {
-        unsafe {
-            let state = SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_GETITEMSTATE,
-                Some(WPARAM(index as usize)),
-                Some(LPARAM(
-                    windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0 as isize,
-                )),
-            )
-            .0 as u32;
-
-            let image_index = (state & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0) >> 12;
-            image_index == 2
-        }
+        let state = event_handler::get_item_state(self.handle, index);
+        let image_index = (state & LVIS_STATEIMAGEMASK.0) >> 12;
+        image_index == 2
     }
 
     fn set_checked(&self, index: i32, checked: bool) {
-        self.set_item_state_image(index, if checked { 2 } else { 1 });
+        renderer::set_item_state_image(self.handle, index, if checked { 2 } else { 1 });
     }
 
     fn clear_selection_and_focus(&self, index: i32) {
         unsafe {
-            let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0
-                | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
-            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(mask_val);
-            let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0);
+            let mask_val = LVIS_SELECTED.0 | LVIS_FOCUSED.0;
+            let mask = LIST_VIEW_ITEM_STATE_FLAGS(mask_val);
+            let state = LIST_VIEW_ITEM_STATE_FLAGS(0);
 
-            let mut item = windows::Win32::UI::Controls::LVITEMW {
+            let mut item = LVITEMW {
                 stateMask: mask,
                 state,
                 ..Default::default()
@@ -174,7 +140,7 @@ impl ListViewSelectionAccessor for ListView {
 
             SendMessageW(
                 self.handle,
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
+                LVM_SETITEMSTATE,
                 Some(WPARAM(index as usize)),
                 Some(LPARAM(&mut item as *mut _ as isize)),
             );
@@ -188,104 +154,23 @@ impl super::specs::ListViewOperation for ListView {
     }
 
     fn set_focus(&self) {
-        unsafe {
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(self.handle));
-        }
+        event_handler::set_focus(self.handle);
     }
 
     fn invalidate(&self) {
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, true);
-        }
+        renderer::invalidate(self.handle);
     }
 
     fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                self.handle,
-                None,
-                x,
-                y,
-                width,
-                height,
-                windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
-            );
-        }
+        event_handler::resize(self.handle, x, y, width, height);
     }
 
     fn set_visible(&self, visible: bool) {
-        unsafe {
-            let cmd = if visible {
-                windows::Win32::UI::WindowsAndMessaging::SW_SHOW
-            } else {
-                windows::Win32::UI::WindowsAndMessaging::SW_HIDE
-            };
-            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(self.handle, cmd);
-        }
+        event_handler::set_visible(self.handle, visible);
     }
 
     fn set_columns(&self, theme: &Theme) {
-        unsafe {
-            // 既存のカラムをすべて削除
-            loop {
-                let res = SendMessageW(
-                    self.handle,
-                    windows::Win32::UI::Controls::LVM_DELETECOLUMN,
-                    Some(WPARAM(0)),
-                    None,
-                );
-                if res.0 == 0 {
-                    break;
-                }
-            }
-
-            let columns = [
-                (
-                    crate::fl!("label-col-name"),
-                    theme.scale(200),
-                    windows::Win32::UI::Controls::LVCFMT_LEFT,
-                ),
-                (
-                    crate::fl!("label-col-size"),
-                    theme.scale(100),
-                    windows::Win32::UI::Controls::LVCFMT_RIGHT,
-                ),
-                (
-                    crate::fl!("label-col-type"),
-                    theme.scale(100),
-                    windows::Win32::UI::Controls::LVCFMT_LEFT,
-                ),
-                (
-                    crate::fl!("label-col-modified"),
-                    theme.scale(150),
-                    windows::Win32::UI::Controls::LVCFMT_LEFT,
-                ),
-            ];
-
-            for (index, (name, width, fmt)) in columns.iter().enumerate() {
-                let mut text: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-
-                let mut col = windows::Win32::UI::Controls::LVCOLUMNW {
-                    mask: windows::Win32::UI::Controls::LVCF_FMT
-                        | windows::Win32::UI::Controls::LVCF_WIDTH
-                        | windows::Win32::UI::Controls::LVCF_TEXT
-                        | windows::Win32::UI::Controls::LVCF_SUBITEM,
-                    fmt: *fmt,
-                    cx: *width,
-                    pszText: windows::core::PWSTR(text.as_mut_ptr()),
-                    cchTextMax: text.len() as i32,
-                    iSubItem: index as i32,
-                    ..Default::default()
-                };
-
-                let _ = SendMessageW(
-                    self.handle,
-                    windows::Win32::UI::Controls::LVM_INSERTCOLUMNW,
-                    Some(WPARAM(index)),
-                    Some(LPARAM(&mut col as *mut _ as isize)),
-                );
-            }
-        }
+        renderer::set_columns(self.handle, theme);
     }
 
     fn add_item(
@@ -297,155 +182,35 @@ impl super::specs::ListViewOperation for ListView {
         modified: &str,
         icon_index: i32,
     ) {
-        unsafe {
-            // Insert item (Row)
-            let mut text_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut item = windows::Win32::UI::Controls::LVITEMW {
-                mask: windows::Win32::UI::Controls::LVIF_TEXT | LVIF_IMAGE,
-                iItem: index,
-                iSubItem: 0,
-                pszText: windows::core::PWSTR(text_name.as_mut_ptr()),
-                cchTextMax: text_name.len() as i32,
-                iImage: icon_index,
-                ..Default::default()
-            };
-            let res = SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_INSERTITEMW,
-                Some(WPARAM(0)),
-                Some(LPARAM(&mut item as *mut _ as isize)),
-            );
-
-            let actual_index = res.0 as i32;
-            if actual_index == -1 {
-                return;
-            }
-
-            // Set SubItems
-            self.set_subitem(actual_index, 0, name);
-            self.set_subitem(actual_index, 1, size);
-            self.set_subitem(actual_index, 2, type_);
-            self.set_subitem(actual_index, 3, modified);
-        }
+        renderer::add_item(self.handle, index, name, size, type_, modified, icon_index);
     }
 
     fn set_item_state_image(&self, index: i32, image_index: i32) {
-        unsafe {
-            let state_val = (image_index as u32) << 12;
-            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(
-                windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0,
-            );
-            let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(state_val);
-
-            let mut item = windows::Win32::UI::Controls::LVITEMW {
-                stateMask: mask,
-                state,
-                ..Default::default()
-            };
-
-            SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
-                Some(WPARAM(index as usize)),
-                Some(LPARAM(&mut item as *mut _ as isize)),
-            );
-        }
+        renderer::set_item_state_image(self.handle, index, image_index);
     }
 
     fn delete_all_items(&self) {
-        unsafe {
-            SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_DELETEALLITEMS,
-                Some(WPARAM(0)),
-                Some(LPARAM(0)),
-            );
-        }
+        renderer::delete_all_items(self.handle);
     }
 
     fn get_selected_item_index(&self) -> Option<i32> {
-        unsafe {
-            let idx = SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_GETNEXTITEM,
-                Some(WPARAM(u32::MAX as usize)), // -1 to start searching from beginning
-                Some(LPARAM(windows::Win32::UI::Controls::LVNI_SELECTED as isize)),
-            );
-            if idx.0 != -1 {
-                Some(idx.0 as i32)
-            } else {
-                None
-            }
-        }
+        event_handler::get_selected_item_index(self.handle)
     }
 
     fn get_selected_item_indices(&self) -> Vec<i32> {
-        let mut indices = Vec::new();
-        unsafe {
-            let mut idx = -1;
-            loop {
-                let next_idx = SendMessageW(
-                    self.handle,
-                    windows::Win32::UI::Controls::LVM_GETNEXTITEM,
-                    Some(WPARAM(idx as usize)),
-                    Some(LPARAM(windows::Win32::UI::Controls::LVNI_SELECTED as isize)),
-                );
-                if next_idx.0 == -1 {
-                    break;
-                }
-                indices.push(next_idx.0 as i32);
-                idx = next_idx.0 as i32;
-            }
-        }
-        indices
+        event_handler::get_selected_item_indices(self.handle)
     }
 
     fn get_focused_item_index(&self) -> Option<i32> {
-        unsafe {
-            let idx = SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_GETNEXTITEM,
-                Some(WPARAM(u32::MAX as usize)),
-                Some(LPARAM(windows::Win32::UI::Controls::LVNI_FOCUSED as isize)),
-            );
-            if idx.0 != -1 {
-                Some(idx.0 as i32)
-            } else {
-                None
-            }
-        }
+        event_handler::get_focused_item_index(self.handle)
     }
 
     fn ensure_visible(&self, index: i32) {
-        unsafe {
-            SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_ENSUREVISIBLE,
-                Some(WPARAM(index as usize)),
-                Some(LPARAM(0)), // Partial ok
-            );
-        }
+        event_handler::ensure_visible(self.handle, index);
     }
 
     fn set_selected_item(&self, index: i32) {
-        unsafe {
-            let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0
-                | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
-            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(mask_val);
-
-            let mut item = windows::Win32::UI::Controls::LVITEMW {
-                stateMask: mask,
-                state: mask,
-                ..Default::default()
-            };
-
-            SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
-                Some(WPARAM(index as usize)),
-                Some(LPARAM(&mut item as *mut _ as isize)),
-            );
-        }
+        event_handler::set_selected_item(self.handle, index);
     }
 
     fn get_item_count(&self) -> i32 {
@@ -474,116 +239,12 @@ impl super::specs::ListViewOperation for ListView {
 
     /// 全アイテムの選択とフォーカスを解除
     fn clear_all_selection_and_focus(&self) {
-        unsafe {
-            let mask_val = windows::Win32::UI::Controls::LVIS_SELECTED.0
-                | windows::Win32::UI::Controls::LVIS_FOCUSED.0;
-            let mask = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(mask_val);
-            let state = windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(0); // Clear bits
-
-            let mut item = windows::Win32::UI::Controls::LVITEMW {
-                stateMask: mask,
-                state,
-                ..Default::default()
-            };
-
-            // -1 to target all items
-            SendMessageW(
-                self.handle,
-                windows::Win32::UI::Controls::LVM_SETITEMSTATE,
-                Some(WPARAM((-1i32) as usize)),
-                Some(LPARAM(&mut item as *mut _ as isize)),
-            );
-        }
+        event_handler::clear_all_selection_and_focus(self.handle);
     }
 
     /// テーマとフォントを適用する
     fn apply_theme(&self, theme: &Theme, font: HFONT) {
-        unsafe {
-            // フォントの適用
-            SendMessageW(
-                self.handle,
-                WM_SETFONT,
-                Some(WPARAM(font.0 as usize)),
-                Some(LPARAM(1)), // Redraw
-            );
-
-            // テーマ（ダークモード等）の適用
-            let mode = theme.get_current_mode();
-            let is_dark = mode == crate::presentation::theme::ThemeMode::Dark;
-            let sub_class = if is_dark {
-                w!("DarkMode_Explorer")
-            } else {
-                w!("Explorer")
-            };
-
-            // AllowDarkModeForWindow を SetWindowTheme より先に呼ぶ
-            crate::presentation::dark_mode::allow_dark_mode_for_window(self.handle, is_dark);
-            let _ = windows::Win32::UI::Controls::SetWindowTheme(
-                self.handle,
-                sub_class,
-                PCWSTR::null(),
-            );
-
-            // ヘッダーコントロール（SysHeader32）にも個別にダークモードを適用する
-            // LVM_GETHEADER = LVM_FIRST (0x1000) + 31 = 0x101F
-            const LVM_GETHEADER: u32 = 0x101F;
-            let header_result = SendMessageW(self.handle, LVM_GETHEADER, None, None);
-            let header_hwnd =
-                windows::Win32::Foundation::HWND(header_result.0 as *mut std::ffi::c_void);
-            if !header_hwnd.0.is_null() {
-                let header_sub = if is_dark {
-                    w!("DarkMode_ItemsView")
-                } else {
-                    w!("ItemsView")
-                };
-                crate::presentation::dark_mode::allow_dark_mode_for_window(header_hwnd, is_dark);
-                let _ = windows::Win32::UI::Controls::SetWindowTheme(
-                    header_hwnd,
-                    header_sub,
-                    PCWSTR::null(),
-                );
-                // テーマ変更を通知してヘッダーを再描画させる
-                const WM_THEMECHANGED: u32 = 0x031A;
-                SendMessageW(header_hwnd, WM_THEMECHANGED, None, None);
-            } else {
-                log::warn!("[listview] LVM_GETHEADER returned null — header not found");
-            }
-
-            // ListView 本体のテーマ変更も通知
-            const WM_THEMECHANGED: u32 = 0x031A;
-            SendMessageW(self.handle, WM_THEMECHANGED, None, None);
-
-            // アイテム背景色・テキスト色を明示設定する
-            // SetWindowTheme だけではアイテム行の色は変わらないため、別途 LVM_SET* が必要。
-            // LVM_SETTEXTBKCOLOR は CLR_NONE (0xFFFFFFFF) にして OS 標準の選択ハイライトを維持する。
-            let (bg, text) = if is_dark {
-                (COLORREF(0x00_1E1E1E), COLORREF(0x00_E0E0E0))
-            } else {
-                (
-                    COLORREF(GetSysColor(COLOR_WINDOW)),
-                    COLORREF(GetSysColor(COLOR_WINDOWTEXT)),
-                )
-            };
-            SendMessageW(
-                self.handle,
-                LVM_SETBKCOLOR,
-                None,
-                Some(LPARAM(bg.0 as isize)),
-            );
-            SendMessageW(
-                self.handle,
-                LVM_SETTEXTCOLOR,
-                None,
-                Some(LPARAM(text.0 as isize)),
-            );
-            // CLR_NONE = 0xFFFFFFFF: テキスト背景を透過にし選択ハイライトを壊さない
-            SendMessageW(
-                self.handle,
-                LVM_SETTEXTBKCOLOR,
-                None,
-                Some(LPARAM(0xFFFF_FFFFu32 as isize)),
-            );
-        }
+        renderer::apply_theme(self.handle, theme, font);
     }
 }
 
