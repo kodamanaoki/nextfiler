@@ -21,18 +21,12 @@ impl AuthTokenProvider for DummyProvider {
         Ok(AuthToken {
             access_token: "dummy_token".to_string(),
             refresh_token: None,
-            expires_at: Some(
-                std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
-            ),
+            expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
             user_email: None,
             user_display_name: None,
         })
     }
-    fn refresh(
-        &self,
-        _config: &AuthConfig,
-        _refresh_token: &str,
-    ) -> Result<AuthToken, AppError> {
+    fn refresh(&self, _config: &AuthConfig, _refresh_token: &str) -> Result<AuthToken, AppError> {
         Err(AppError::AuthenticationError("Not supported".to_string()))
     }
 }
@@ -188,9 +182,7 @@ fn test_cross_fs_copy_directory_recursion() {
     let put_mock = server
         .mock(
             "PUT",
-            mockito::Matcher::Regex(
-                r"/drives/drive1/root:/dest.*/file\.txt:/content".to_string(),
-            ),
+            mockito::Matcher::Regex(r"/drives/drive1/root:/dest.*/file\.txt:/content".to_string()),
         )
         .with_status(200)
         .with_body(r#"{"id":"item3"}"#)

@@ -49,12 +49,7 @@ impl WritableFileSystem for OdMockFs {
     fn create_file(&self, path: &Path, name: &str) -> Result<PathBuf, AppError> {
         self.0.create_file(path, name)
     }
-    fn rename(
-        &self,
-        path: &Path,
-        new_name: &str,
-        owner: Option<isize>,
-    ) -> Result<(), AppError> {
+    fn rename(&self, path: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
         self.0.rename(path, new_name, owner)
     }
     fn delete_items(
@@ -244,12 +239,7 @@ fn test_onedrive_to_sharepoint_copy() {
         fn create_file(&self, path: &Path, name: &str) -> Result<PathBuf, AppError> {
             self.0.create_file(path, name)
         }
-        fn rename(
-            &self,
-            path: &Path,
-            new_name: &str,
-            o: Option<isize>,
-        ) -> Result<(), AppError> {
+        fn rename(&self, path: &Path, new_name: &str, o: Option<isize>) -> Result<(), AppError> {
             self.0.rename(path, new_name, o)
         }
         fn delete_items(
@@ -281,12 +271,7 @@ fn test_onedrive_to_sharepoint_copy() {
         ) -> Result<(), AppError> {
             self.0.move_items(srcs, dest, o, p, c)
         }
-        fn duplicate_item(
-            &self,
-            src: &Path,
-            n: &str,
-            o: Option<isize>,
-        ) -> Result<(), AppError> {
+        fn duplicate_item(&self, src: &Path, n: &str, o: Option<isize>) -> Result<(), AppError> {
             self.0.duplicate_item(src, n, o)
         }
         fn update_timestamps(

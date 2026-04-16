@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::tests::mocks::{MockFileSystem, MockReadOnlyFs};
+use crate::tests::mocks::{CallLog, MockFileSystem, MockReadOnlyFs};
 use std::sync::{Arc, Mutex};
 
 // ---- CancellationGuard ----

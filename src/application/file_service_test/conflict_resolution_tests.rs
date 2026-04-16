@@ -26,10 +26,7 @@ impl FileSystem for DestMockFs {
     fn get_item(&self, p: &std::path::Path) -> Result<FileItem, AppError> {
         self.0.get_item(p)
     }
-    fn open_read(
-        &self,
-        p: &std::path::Path,
-    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+    fn open_read(&self, p: &std::path::Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         self.0.open_read(p)
     }
     fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {

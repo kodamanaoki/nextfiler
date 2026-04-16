@@ -36,10 +36,7 @@ impl crate::domain::file_system::FileSystem for DestMockFs {
     fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
         Some(&self.0)
     }
-    fn open_read(
-        &self,
-        path: &std::path::Path,
-    ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+    fn open_read(&self, path: &std::path::Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         self.0.open_read(path)
     }
     fn fs_type_id(&self) -> std::any::TypeId {

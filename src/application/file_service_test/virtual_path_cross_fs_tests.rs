@@ -22,10 +22,7 @@ impl FileSystem for SpMockFs {
     fn list_drives(&self) -> Result<Vec<String>, crate::domain::error::AppError> {
         self.0.list_drives()
     }
-    fn get_item(
-        &self,
-        p: &std::path::Path,
-    ) -> Result<FileItem, crate::domain::error::AppError> {
+    fn get_item(&self, p: &std::path::Path) -> Result<FileItem, crate::domain::error::AppError> {
         self.0.get_item(p)
     }
     fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
