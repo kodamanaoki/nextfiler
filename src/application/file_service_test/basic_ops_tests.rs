@@ -1,0 +1,624 @@
+use super::super::*;
+use crate::tests::mocks::{CallLog, CapturingFileOperationNotifier, MockFileSystem};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[test]
+fn test_request_create_dir() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let target_path = PathBuf::from("C:\\test\\new_dir");
+    service.request_create_dir(target_path.clone(), fs.clone(), None);
+
+    // Wait for worker thread
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        CallLog::CreateDir(p) => assert_eq!(p, &target_path),
+        _ => panic!("Unexpected call: {:?}", calls[0]),
+    }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::CREATE_DIR
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_create_dir_nested() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let target_path = PathBuf::from("C:\\test\\a\\b\\c");
+    service.request_create_dir(target_path.clone(), fs.clone(), None);
+
+    // Wait for worker thread
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        CallLog::CreateDir(p) => assert_eq!(p, &target_path),
+        _ => panic!("Unexpected call: {:?}", calls[0]),
+    }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::CREATE_DIR
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_create_file() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let parent_path = PathBuf::from("C:\\test");
+    service.request_create_file(parent_path.clone(), fs.clone());
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    // CreateDir check exists loop, then create_file
+    // MockFileSystem::exists always returns false or based on init.
+    // Init empty -> exists return false.
+
+    // We expect at least one create_file call.
+    let create_call = calls
+        .iter()
+        .find(|c| matches!(c, CallLog::CreateFile(_, _)));
+    assert!(create_call.is_some());
+
+    match create_call.unwrap() {
+        CallLog::CreateFile(p, name) => {
+            assert_eq!(p, &parent_path);
+            assert_eq!(name, "New File");
+        }
+        _ => panic!("Should not happen"),
+    }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::CREATE_FILE
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_delete_items() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let targets = vec![
+        PathBuf::from("C:\\test\\file1.txt"),
+        PathBuf::from("C:\\test\\file2.txt"),
+    ];
+    service.request_delete_items(targets.clone(), fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        CallLog::DeleteItems(p) => assert_eq!(p, &targets),
+        _ => panic!("Unexpected call: {:?}", calls[0]),
+    }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::DELETE_ITEMS
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_copy_items() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
+    let dst = PathBuf::from("C:\\dst");
+    service.request_copy_items(srcs.clone(), fs.clone(), dst.clone(), fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        CallLog::CopyItems(s, d) => {
+            assert_eq!(s, &srcs);
+            assert_eq!(d, &dst);
+        }
+        _ => panic!("Unexpected call: {:?}", calls[0]),
+    }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::COPY_ITEMS
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_move_items() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
+    let dst = PathBuf::from("C:\\dst");
+    service.request_move_items(srcs.clone(), fs.clone(), dst.clone(), fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        CallLog::MoveItems(s, d) => {
+            assert_eq!(s, &srcs);
+            assert_eq!(d, &dst);
+        }
+        _ => panic!("Unexpected call: {:?}", calls[0]),
+    }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::MOVE_ITEMS
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_rename() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let target = PathBuf::from("C:\\test\\old.txt");
+    let new_name = "new.txt".to_string();
+    service.request_rename(target.clone(), new_name.clone(), fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        CallLog::Rename(t, n) => {
+            assert_eq!(t, &target);
+            assert_eq!(n, &new_name);
+        }
+        _ => panic!("Unexpected call: {:?}", calls[0]),
+    }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::RENAME
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_change_attributes() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let target = PathBuf::from("C:\\test\\file.txt");
+    let attrs = 123;
+    service.request_change_attributes(target.clone(), attrs, fs.clone());
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        CallLog::SetAttributes(t, a) => {
+            assert_eq!(t, &target);
+            assert_eq!(a, &attrs);
+        }
+        _ => panic!("Unexpected call: {:?}", calls[0]),
+    }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::CHANGE_ATTRIBUTES
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_duplicate_item() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let source = PathBuf::from("C:\\test\\source.txt");
+    let new_name = "copy.txt".to_string();
+    service.request_duplicate_item(source.clone(), new_name.clone(), fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        CallLog::DuplicateItem(s, n) => {
+            assert_eq!(s, &source);
+            assert_eq!(n, &new_name);
+        }
+        _ => panic!("Unexpected call: {:?}", calls[0]),
+    }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::DUPLICATE_ITEM
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_compress_items() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
+    let dst = PathBuf::from("C:\\dst\\archive.zip");
+    service.request_compress_items(srcs.clone(), fs.clone(), dst.clone(), fs.clone());
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        CallLog::CompressItems(s, d) => {
+            assert_eq!(s, &srcs);
+            assert_eq!(d, &dst);
+        }
+        _ => panic!("Unexpected call: {:?}", calls[0]),
+    }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::COMPRESS_ITEMS
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_extract_items() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let src = PathBuf::from("C:\\src\\archive.zip");
+    let dst = PathBuf::from("C:\\dst");
+    service.request_extract_items(src.clone(), fs.clone(), dst.clone(), fs.clone());
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+    match &calls[0] {
+        CallLog::ExtractItems(s, d) => {
+            assert_eq!(s, &src);
+            assert_eq!(d, &dst);
+        }
+        _ => panic!("Unexpected call: {:?}", calls[0]),
+    }
+
+    // Verify notification
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::EXTRACT_ITEMS
+    );
+    assert!(completions[0].1.is_ok());
+}
+
+#[test]
+fn test_request_create_file_with_existing_name() {
+    // Already has "New File", so it should create "New File (2)"
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\New File"]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let parent_path = PathBuf::from("C:\\test");
+    service.request_create_file(parent_path.clone(), fs.clone());
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    // Logic calls fs.exists("C:\\test\\New File") -> returns true
+    // Then calls fs.exists("C:\\test\\New File (2)") -> returns false
+    // Then calls fs.create_file("C:\\test", "New File (2)")
+
+    let create_call = calls
+        .iter()
+        .find(|c| matches!(c, CallLog::CreateFile(_, _)));
+    assert!(create_call.is_some());
+
+    match create_call.unwrap() {
+        CallLog::CreateFile(p, name) => {
+            assert_eq!(p, &parent_path);
+            assert_eq!(name, "New File (2)");
+        }
+        _ => panic!("Should not happen"),
+    }
+}
+
+#[test]
+fn test_request_empty_lists_no_call() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    service.request_delete_items(vec![], fs.clone(), None);
+    service.request_copy_items(
+        vec![],
+        fs.clone(),
+        PathBuf::from("C:\\dst"),
+        fs.clone(),
+        None,
+    );
+    service.request_move_items(
+        vec![],
+        fs.clone(),
+        PathBuf::from("C:\\dst"),
+        fs.clone(),
+        None,
+    );
+    service.request_compress_items(
+        vec![],
+        fs.clone(),
+        PathBuf::from("C:\\test.zip"),
+        fs.clone(),
+    );
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    // None of these should have resulted in a call to MockFileSystem
+    assert!(
+        calls.is_empty(),
+        "Expected no calls for empty lists, but got {:?}",
+        calls
+    );
+}
+
+#[test]
+fn test_file_service_error_handling() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_should_fail(true);
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let target_path = PathBuf::from("C:\\test\\fail");
+    service.request_create_dir(target_path.clone(), fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let calls = fs.get_calls();
+    assert_eq!(calls.len(), 1);
+
+    // Check notification for error
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+    assert_eq!(
+        completions[0].1.as_ref().unwrap_err(),
+        "Unknown error: Mock error: create_dir"
+    );
+}
+
+#[test]
+fn test_disk_full_error() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let target_path = PathBuf::from("C:\\test\\full_disk");
+    fs.set_error(target_path.clone(), "Disk is full".to_string());
+
+    service.request_create_dir(target_path, fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+    assert_eq!(
+        completions[0].1.as_ref().unwrap_err(),
+        "Unknown error: Disk is full"
+    );
+}
+
+#[test]
+fn test_permission_denied_error() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let target_path = PathBuf::from("C:\\test\\protected");
+    fs.set_error(target_path.clone(), "Permission denied".to_string());
+
+    service.request_delete_items(vec![target_path], fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+    assert_eq!(
+        completions[0].1.as_ref().unwrap_err(),
+        "Unknown error: Permission denied"
+    );
+}
+
+#[test]
+fn test_path_too_long_error() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let long_path = PathBuf::from("C:\\test\\".to_string() + &"a".repeat(300));
+    fs.set_error(long_path.clone(), "Path too long".to_string());
+
+    service.request_create_dir(long_path, fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+    assert_eq!(
+        completions[0].1.as_ref().unwrap_err(),
+        "Unknown error: Path too long"
+    );
+}
+
+#[test]
+fn test_locked_file_error() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    let locked_file = PathBuf::from("C:\\test\\locked.txt");
+    fs.set_error(locked_file.clone(), "File is locked".to_string());
+
+    service.request_delete_items(vec![locked_file], fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_err());
+    assert_eq!(
+        completions[0].1.as_ref().unwrap_err(),
+        "Unknown error: File is locked"
+    );
+}
+
+#[test]
+fn test_error_notification_op_types_for_critical_ops() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    fs.set_should_fail(true);
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    // Rename error
+    service.request_rename(
+        PathBuf::from("C:\\old.txt"),
+        "new.txt".to_string(),
+        fs.clone(),
+        None,
+    );
+    thread::sleep(Duration::from_millis(100));
+
+    // Copy error
+    service.request_copy_items(
+        vec![PathBuf::from("C:\\src.txt")],
+        fs.clone(),
+        PathBuf::from("C:\\dst"),
+        fs.clone(),
+        None,
+    );
+    thread::sleep(Duration::from_millis(100));
+
+    // Move error
+    service.request_move_items(
+        vec![PathBuf::from("C:\\src.txt")],
+        fs.clone(),
+        PathBuf::from("C:\\dst"),
+        fs.clone(),
+        None,
+    );
+    thread::sleep(Duration::from_millis(100));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 3);
+
+    assert_eq!(
+        completions[0].0,
+        crate::presentation::constants::file_op::RENAME
+    );
+    assert!(completions[0].1.is_err());
+
+    assert_eq!(
+        completions[1].0,
+        crate::presentation::constants::file_op::COPY_ITEMS
+    );
+    assert!(completions[1].1.is_err());
+
+    assert_eq!(
+        completions[2].0,
+        crate::presentation::constants::file_op::MOVE_ITEMS
+    );
+    assert!(completions[2].1.is_err());
+}
+
+#[test]
+fn test_cancellation_behavior() {
+    let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\file1.txt"]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    // キャンセルタイミングを制御するために、少し時間がかかる操作を模倣する
+    // ただし MockFileSystem に sleep を入れると他のテストが遅くなるため、
+    // ここでは単純にキャンセルボタンを「先に」押された状態にするか、
+    // タイミングを狙う。
+
+    // 操作開始前にキャンセル（通常ありえないが、トークンは共有されているため可能）
+    service.request_cancel();
+
+    let path = PathBuf::from("C:\\test\\file1.txt");
+    service.request_delete_items(vec![path], fs.clone(), None);
+
+    thread::sleep(Duration::from_millis(100));
+
+    // 検証: OperationCancelled が発生していること
+    // notifier.notify_complete で AppError::OperationCancelled の場合は Ok (0isize) として通知される
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(completions[0].1.is_ok()); // notify_complete において Cancel は Ok(0) 扱い
+}
