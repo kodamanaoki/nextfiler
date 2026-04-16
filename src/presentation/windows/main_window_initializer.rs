@@ -139,17 +139,26 @@ impl MainWindowInitializer {
         if let Ok(tv) = tree_view {
             // シェルネームスペースのルートフォルダーを順番に追加する
             // 各エントリ: (parsing_name, フォールバック表示名)
-            let shell_roots = [
+            let shell_roots: Vec<(&str, String)> = vec![
                 // {59031a47-...} は UsersFiles の有効なシェル名前空間 CLSID
                 // TODO: シェルはフォルダーアイコンを返すが、将来は shell32.dll / imageres.dll から
                 //       ユーザーを示す専用アイコンに変更する。
                 (
                     "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}",
-                    "ユーザーのファイル",
+                    crate::fl!("shell-users-files"),
                 ),
-                ("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "PC"),
-                ("::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", "ネットワーク"),
-                ("::{645FF040-5081-101B-9F08-00AA002F954E}", "ごみ箱"),
+                (
+                    "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                    crate::fl!("shell-this-pc"),
+                ),
+                (
+                    "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
+                    crate::fl!("shell-network"),
+                ),
+                (
+                    "::{645FF040-5081-101B-9F08-00AA002F954E}",
+                    crate::fl!("shell-recycle-bin"),
+                ),
             ];
 
             let mut h_pc = 0isize;
@@ -159,7 +168,7 @@ impl MainWindowInitializer {
                     .services
                     .shell_fs
                     .get_display_name(&path)
-                    .unwrap_or_else(|| (*fallback).to_string());
+                    .unwrap_or_else(|| fallback.clone());
                 let icon_index = crate::presentation::icon_helper::get_file_icon_index(&path);
                 let h_item = tv.insert_item(&display_name, None, 0, icon_index);
                 state.ui.tree_view_state.item_map.insert(h_item, path);

@@ -163,6 +163,10 @@ error-mutex-poison-history = 履歴の共有データ(Mutex)が破損してい�
 error-mutex-poison-registered = 登録フォルダの共有データ(Mutex)が破損しています。
 error-mutex-poison-nav-history = ナビゲーション履歴の共有データ(Mutex)が破損しています。
 
+# SharePoint login error dialogs
+error-sp-login-title = SharePointログインエラー
+error-sp-login-message = SharePointへのログインに失敗しました。もう一度お試しください。
+
 # OneDrive login error dialogs
 error-odp-login-title = OneDrive (個人) ログインエラー
 error-odp-login-message = OneDrive (個人) へのログインに失敗しました。もう一度お試しください。
@@ -226,3 +230,15 @@ settings-theme-dark = ダーク
 settings-font-family-label = フォント名
 settings-font-size-label = フォントサイズ
 settings-bookmarks-btn-add = 追加
+
+# 圧縮アーカイブのデフォルト名
+op-archive-default-name = アーカイブ
+
+# 場所を指定して移動ダイアログタイトル
+op-goto-title = 場所を指定して移動
+
+# シェル仮想フォルダーのフォールバック表示名
+shell-users-files = ユーザーのファイル
+shell-this-pc = PC
+shell-network = ネットワーク
+shell-recycle-bin = ごみ箱

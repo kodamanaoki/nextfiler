@@ -337,7 +337,7 @@ impl FileOperationController {
                 .to_string_lossy()
                 .to_string()
         } else {
-            "Archive".to_string()
+            crate::fl!("op-archive-default-name")
         } + ".zip";
 
         if let Some(archive_name) = ctx
