@@ -52,14 +52,12 @@ pub(super) async fn list_sharing_url_async(
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-    if !response.status().is_success() {
-        let err_body = response.text().await.unwrap_or_default();
-        return Err(AppError::SharePointError(format!(
-            "Graph API error (driveItem): {}",
-            err_body
-        )));
-    }
+    let response = graph_api_utils::check_graph_response(
+        response,
+        "Graph API error (driveItem)",
+        AppError::SharePointError,
+    )
+    .await?;
 
     let shared_item: SharedItem = response
         .json()
@@ -106,14 +104,12 @@ pub(super) async fn list_sharing_url_async(
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-    if !response.status().is_success() {
-        let err_body = response.text().await.unwrap_or_default();
-        return Err(AppError::SharePointError(format!(
-            "Graph API error (children): {}",
-            err_body
-        )));
-    }
+    let response = graph_api_utils::check_graph_response(
+        response,
+        "Graph API error (children)",
+        AppError::SharePointError,
+    )
+    .await?;
 
     let json: GraphResponse<GraphItem> = response
         .json()
@@ -241,14 +237,12 @@ pub(super) async fn resolve_site_id(
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-    if !response.status().is_success() {
-        let err_body = response.text().await.unwrap_or_default();
-        return Err(AppError::SharePointError(format!(
-            "Failed to resolve site: {}",
-            err_body
-        )));
-    }
+    let response = graph_api_utils::check_graph_response(
+        response,
+        "Failed to resolve site",
+        AppError::SharePointError,
+    )
+    .await?;
 
     let json: serde_json::Value = response
         .json()
@@ -341,14 +335,12 @@ pub(super) async fn resolve_item_id(
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-    if !response.status().is_success() {
-        let err_body = response.text().await.unwrap_or_default();
-        return Err(AppError::SharePointError(format!(
-            "Failed to resolve item ID: {}",
-            err_body
-        )));
-    }
+    let response = graph_api_utils::check_graph_response(
+        response,
+        "Failed to resolve item ID",
+        AppError::SharePointError,
+    )
+    .await?;
 
     let json: serde_json::Value = response
         .json()

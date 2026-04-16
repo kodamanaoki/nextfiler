@@ -79,17 +79,12 @@ impl OneDriveFileSystem {
             .send()
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
-
-        if !response.status().is_success() {
-            let err_body = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-            return Err(AppError::OneDriveError(format!(
-                "Graph API error: {}",
-                err_body
-            )));
-        }
+        let response = graph_api_utils::check_graph_response(
+            response,
+            "Graph API error",
+            AppError::OneDriveError,
+        )
+        .await?;
 
         let shared_item: GraphDriveItem = response
             .json()
@@ -162,17 +157,12 @@ impl OneDriveFileSystem {
                 .send()
                 .await
                 .map_err(|e| AppError::OneDriveError(e.to_string()))?;
-
-            if !response.status().is_success() {
-                let err_body = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-                return Err(AppError::OneDriveError(format!(
-                    "Graph API error: {}",
-                    err_body
-                )));
-            }
+            let response = graph_api_utils::check_graph_response(
+                response,
+                "Graph API error",
+                AppError::OneDriveError,
+            )
+            .await?;
 
             let json: GraphResponse<GraphItem> = response
                 .json()
@@ -245,17 +235,12 @@ impl OneDriveFileSystem {
             .send()
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
-
-        if !response.status().is_success() {
-            let err_body = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-            return Err(AppError::OneDriveError(format!(
-                "Graph API error: {}",
-                err_body
-            )));
-        }
+        let response = graph_api_utils::check_graph_response(
+            response,
+            "Graph API error",
+            AppError::OneDriveError,
+        )
+        .await?;
 
         let meta: ItemMeta = response
             .json()
@@ -349,17 +334,12 @@ impl OneDriveFileSystem {
                 .send()
                 .await
                 .map_err(|e| AppError::OneDriveError(e.to_string()))?;
-
-            if !response.status().is_success() {
-                let err_body = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-                return Err(AppError::OneDriveError(format!(
-                    "Graph API error: {}",
-                    err_body
-                )));
-            }
+            let response = graph_api_utils::check_graph_response(
+                response,
+                "Graph API error",
+                AppError::OneDriveError,
+            )
+            .await?;
 
             let json: GraphResponse<GraphItem> = response
                 .json()
@@ -429,17 +409,12 @@ impl OneDriveFileSystem {
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(AppError::PathNotFound(path.display().to_string()));
         }
-
-        if !response.status().is_success() {
-            let err_body = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-            return Err(AppError::OneDriveError(format!(
-                "Graph API error: {}",
-                err_body
-            )));
-        }
+        let response = graph_api_utils::check_graph_response(
+            response,
+            "Graph API error",
+            AppError::OneDriveError,
+        )
+        .await?;
 
         let gi: GraphItem = response
             .json()
@@ -493,17 +468,8 @@ impl OneDriveFileSystem {
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(false);
         }
-
-        if !response.status().is_success() {
-            let err_body = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-            return Err(AppError::OneDriveError(format!(
-                "Graph API error: {}",
-                err_body
-            )));
-        }
+        graph_api_utils::check_graph_response(response, "Graph API error", AppError::OneDriveError)
+            .await?;
 
         Ok(true)
     }
@@ -530,17 +496,12 @@ impl OneDriveFileSystem {
             .send()
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
-
-        if !response.status().is_success() {
-            let err_body = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-            return Err(AppError::OneDriveError(format!(
-                "Failed to resolve item ID: {}",
-                err_body
-            )));
-        }
+        let response = graph_api_utils::check_graph_response(
+            response,
+            "Failed to resolve item ID",
+            AppError::OneDriveError,
+        )
+        .await?;
 
         let json: serde_json::Value = response
             .json()
@@ -587,17 +548,12 @@ impl OneDriveFileSystem {
             .send()
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
-
-        if !response.status().is_success() {
-            let err_body = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-            return Err(AppError::OneDriveError(format!(
-                "Failed to create directory: {}",
-                err_body
-            )));
-        }
+        graph_api_utils::check_graph_response(
+            response,
+            "Failed to create directory",
+            AppError::OneDriveError,
+        )
+        .await?;
 
         Ok(())
     }
@@ -635,17 +591,12 @@ impl OneDriveFileSystem {
             .send()
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
-
-        if !response.status().is_success() {
-            let err_body = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-            return Err(AppError::OneDriveError(format!(
-                "Failed to create file: {}",
-                err_body
-            )));
-        }
+        graph_api_utils::check_graph_response(
+            response,
+            "Failed to create file",
+            AppError::OneDriveError,
+        )
+        .await?;
 
         let full_item_path = if item_path.is_empty() {
             name.to_string()
@@ -684,17 +635,8 @@ impl OneDriveFileSystem {
             .send()
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
-
-        if !response.status().is_success() {
-            let err_body = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-            return Err(AppError::OneDriveError(format!(
-                "Failed to rename: {}",
-                err_body
-            )));
-        }
+        graph_api_utils::check_graph_response(response, "Failed to rename", AppError::OneDriveError)
+            .await?;
 
         Ok(())
     }
@@ -755,17 +697,12 @@ impl OneDriveFileSystem {
             .send()
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
-
-        if !response.status().is_success() {
-            let err_body = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-            return Err(AppError::OneDriveError(format!(
-                "Failed to copy item: {}",
-                err_body
-            )));
-        }
+        let response = graph_api_utils::check_graph_response(
+            response,
+            "Failed to copy item",
+            AppError::OneDriveError,
+        )
+        .await?;
 
         if response.status() == reqwest::StatusCode::ACCEPTED {
             if let Some(location_url) = response
@@ -794,17 +731,12 @@ impl OneDriveFileSystem {
                         .send()
                         .await
                         .map_err(|e| AppError::OneDriveError(e.to_string()))?;
-
-                    if !monitor_resp.status().is_success() {
-                        let err_body = monitor_resp
-                            .text()
-                            .await
-                            .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-                        return Err(AppError::OneDriveError(format!(
-                            "Monitor polling failed: {}",
-                            err_body
-                        )));
-                    }
+                    let monitor_resp = graph_api_utils::check_graph_response(
+                        monitor_resp,
+                        "Monitor polling failed",
+                        AppError::OneDriveError,
+                    )
+                    .await?;
 
                     let monitor_data: GraphMonitorResponse = monitor_resp
                         .json()
@@ -897,17 +829,12 @@ impl OneDriveFileSystem {
             .send()
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
-
-        if !response.status().is_success() {
-            let err_body = response
-                .text()
-                .await
-                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-            return Err(AppError::OneDriveError(format!(
-                "Failed to move item: {}",
-                err_body
-            )));
-        }
+        graph_api_utils::check_graph_response(
+            response,
+            "Failed to move item",
+            AppError::OneDriveError,
+        )
+        .await?;
 
         Ok(())
     }
