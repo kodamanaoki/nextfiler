@@ -12,6 +12,7 @@ pub mod sharepoint_filesystem;
 pub mod shell_filesystem;
 pub mod smb_connection_repository;
 pub mod smb_filesystem;
+pub(crate) mod transfer_utils;
 pub(crate) mod upload_config;
 pub mod zip_provider;
 pub mod zip_utils;
