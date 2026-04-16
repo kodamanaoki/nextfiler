@@ -3,10 +3,10 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, WritableFileSystem};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::graph_api_utils;
+use crate::infrastructure::transfer_utils::{build_target_path, check_cancellation, notify_progress};
 use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
@@ -441,9 +441,7 @@ impl WritableFileSystem for SharePointFileSystem {
 
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
-                if cancellation_token.is_some_and(|token| token.load(Ordering::Relaxed)) {
-                    return Err(AppError::OperationCancelled);
-                }
+                check_cancellation(cancellation_token)?;
 
                 // 競合チェック: コピー先に同名ファイルが存在する場合はユーザーに確認する
                 let item_name = src
@@ -451,18 +449,7 @@ impl WritableFileSystem for SharePointFileSystem {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .to_string();
-                let target_path = {
-                    let s = dest.to_string_lossy();
-                    if s.starts_with("https://") {
-                        std::path::PathBuf::from(format!(
-                            "{}/{}",
-                            s.trim_end_matches('/'),
-                            item_name
-                        ))
-                    } else {
-                        dest.join(&item_name)
-                    }
-                };
+                let target_path = build_target_path(dest, &item_name);
                 // block_on_async のネストを避けるため exists_async を直接 await する
                 if self.exists_async(&target_path).await.unwrap_or(false) {
                     if skip_all {
@@ -518,9 +505,7 @@ impl WritableFileSystem for SharePointFileSystem {
 
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
-                if cancellation_token.is_some_and(|token| token.load(Ordering::Relaxed)) {
-                    return Err(AppError::OperationCancelled);
-                }
+                check_cancellation(cancellation_token)?;
 
                 let item_name = src
                     .file_name()
@@ -529,18 +514,7 @@ impl WritableFileSystem for SharePointFileSystem {
                     .to_string();
 
                 // 競合チェック: 移動先に同名ファイルが存在する場合はユーザーに確認する
-                let target_path = {
-                    let s = dest.to_string_lossy();
-                    if s.starts_with("https://") {
-                        std::path::PathBuf::from(format!(
-                            "{}/{}",
-                            s.trim_end_matches('/'),
-                            item_name
-                        ))
-                    } else {
-                        dest.join(&item_name)
-                    }
-                };
+                let target_path = build_target_path(dest, &item_name);
                 // block_on_async のネストを避けるため exists_async を直接 await する
                 if self.exists_async(&target_path).await.unwrap_or(false) {
                     if skip_all {
@@ -561,27 +535,11 @@ impl WritableFileSystem for SharePointFileSystem {
                 }
 
                 // Fix B: 各ファイル移動前に 0% を通知してダイアログを早期生成させる
-                if let Some(callback) = progress_callback {
-                    callback(crate::domain::file_system::ProgressInfo {
-                        total_items: total,
-                        processed_items: i,
-                        total_bytes: 1,
-                        processed_bytes: 0,
-                        current_item_name: item_name.clone(),
-                    });
-                }
+                notify_progress(progress_callback, total, i, 1, 0, item_name.clone());
 
                 self.move_item_async(src, dest).await?;
 
-                if let Some(callback) = progress_callback {
-                    callback(crate::domain::file_system::ProgressInfo {
-                        total_items: total,
-                        processed_items: i + 1,
-                        total_bytes: 1,
-                        processed_bytes: 1,
-                        current_item_name: item_name,
-                    });
-                }
+                notify_progress(progress_callback, total, i + 1, 1, 1, item_name);
             }
             Ok(())
         })?

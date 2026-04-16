@@ -3,10 +3,11 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, ProgressInfo, WritableFileSystem};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::graph_api_utils;
+use crate::infrastructure::transfer_utils::{build_target_path, check_cancellation, notify_progress};
 use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 pub mod api;
@@ -386,9 +387,7 @@ impl WritableFileSystem for OneDriveFileSystem {
 
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
-                if cancellation_token.is_some_and(|t| t.load(Ordering::Relaxed)) {
-                    return Err(AppError::OperationCancelled);
-                }
+                check_cancellation(cancellation_token)?;
 
                 let item_name = src
                     .file_name()
@@ -396,10 +395,7 @@ impl WritableFileSystem for OneDriveFileSystem {
                     .to_string_lossy()
                     .to_string();
 
-                let target_path = {
-                    let s = dest.to_string_lossy();
-                    PathBuf::from(format!("{}/{}", s.trim_end_matches('/'), item_name))
-                };
+                let target_path = build_target_path(dest, &item_name);
 
                 if self.exists_async(&target_path).await.unwrap_or(false) {
                     if skip_all {
@@ -454,9 +450,7 @@ impl WritableFileSystem for OneDriveFileSystem {
 
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
-                if cancellation_token.is_some_and(|t| t.load(Ordering::Relaxed)) {
-                    return Err(AppError::OperationCancelled);
-                }
+                check_cancellation(cancellation_token)?;
 
                 let item_name = src
                     .file_name()
@@ -464,10 +458,7 @@ impl WritableFileSystem for OneDriveFileSystem {
                     .to_string_lossy()
                     .to_string();
 
-                let target_path = {
-                    let s = dest.to_string_lossy();
-                    PathBuf::from(format!("{}/{}", s.trim_end_matches('/'), item_name))
-                };
+                let target_path = build_target_path(dest, &item_name);
 
                 if self.exists_async(&target_path).await.unwrap_or(false) {
                     if skip_all {
@@ -487,27 +478,11 @@ impl WritableFileSystem for OneDriveFileSystem {
                     }
                 }
 
-                if let Some(callback) = progress_callback {
-                    callback(ProgressInfo {
-                        total_items: total,
-                        processed_items: i,
-                        total_bytes: 1,
-                        processed_bytes: 0,
-                        current_item_name: item_name.clone(),
-                    });
-                }
+                notify_progress(progress_callback, total, i, 1, 0, item_name.clone());
 
                 self.move_item_async(src, dest).await?;
 
-                if let Some(callback) = progress_callback {
-                    callback(ProgressInfo {
-                        total_items: total,
-                        processed_items: i + 1,
-                        total_bytes: 1,
-                        processed_bytes: 1,
-                        current_item_name: item_name,
-                    });
-                }
+                notify_progress(progress_callback, total, i + 1, 1, 1, item_name);
             }
             Ok(())
         })?

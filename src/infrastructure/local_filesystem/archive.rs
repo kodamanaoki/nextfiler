@@ -1,30 +1,9 @@
 use crate::domain::error::AppError;
-use crate::domain::file_system::ProgressInfo;
+use crate::infrastructure::transfer_utils::{ProgressCallback, check_cancellation, notify_progress};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zip::write::SimpleFileOptions;
-
-type ProgressCallback<'a> = Option<&'a (dyn Fn(ProgressInfo) + Send + Sync)>;
-
-fn notify_progress(
-    callback: ProgressCallback<'_>,
-    total_items: usize,
-    processed_items: usize,
-    total_bytes: u64,
-    processed_bytes: u64,
-    current_item_name: String,
-) {
-    if let Some(cb) = callback {
-        cb(ProgressInfo {
-            total_items,
-            processed_items,
-            total_bytes,
-            processed_bytes,
-            current_item_name,
-        });
-    }
-}
 
 fn write_file_to_zip(
     zip: &mut zip::ZipWriter<File>,
@@ -38,15 +17,6 @@ fn write_file_to_zip(
     let mut buffer = Vec::new();
     f.read_to_end(&mut buffer).map_err(AppError::Io)?;
     zip.write_all(&buffer).map_err(AppError::Io)?;
-    Ok(())
-}
-
-fn check_cancellation(token: Option<&std::sync::atomic::AtomicBool>) -> Result<(), AppError> {
-    if let Some(token) = token
-        && token.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        return Err(AppError::OperationCancelled);
-    }
     Ok(())
 }
 
