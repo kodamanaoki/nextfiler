@@ -3,7 +3,9 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, ProgressInfo, WritableFileSystem};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::graph_api_utils;
-use crate::infrastructure::transfer_utils::{build_target_path, check_cancellation, notify_progress};
+use crate::infrastructure::transfer_utils::{
+    build_target_path, check_cancellation, notify_progress,
+};
 use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

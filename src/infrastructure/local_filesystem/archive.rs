@@ -1,5 +1,7 @@
 use crate::domain::error::AppError;
-use crate::infrastructure::transfer_utils::{ProgressCallback, check_cancellation, notify_progress};
+use crate::infrastructure::transfer_utils::{
+    ProgressCallback, check_cancellation, notify_progress,
+};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -189,6 +191,7 @@ pub fn extract_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::file_system::ProgressInfo;
     use std::fs;
 
     #[test]
