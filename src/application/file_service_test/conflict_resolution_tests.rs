@@ -1,0 +1,341 @@
+use super::super::{FileService, cross_fs_copy_items};
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileItem, FileSystem};
+use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+use crate::tests::mocks::{
+    CallLog, CapturingFileOperationNotifier, MockFileSystem, MockReadOnlyFs,
+};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+
+/// MockFileSystem に別の TypeId を付与し、cross-FS パスを強制するラッパー
+struct DestMockFs(Arc<MockFileSystem>);
+
+impl FileSystem for DestMockFs {
+    fn list_directory(&self, p: &std::path::Path) -> Result<Vec<FileItem>, AppError> {
+        self.0.list_directory(p)
+    }
+    fn exists(&self, p: &std::path::Path) -> bool {
+        self.0.exists(p)
+    }
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.0.list_drives()
+    }
+    fn get_item(&self, p: &std::path::Path) -> Result<FileItem, AppError> {
+        self.0.get_item(p)
+    }
+    fn open_read(&self, p: &std::path::Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.0.open_read(p)
+    }
+    fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
+        Some(self.0.as_ref())
+    }
+    fn fs_type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+}
+
+fn open_write_paths(calls: &[CallLog]) -> Vec<PathBuf> {
+    calls
+        .iter()
+        .filter_map(|c| {
+            if let CallLog::OpenWrite(p) = c {
+                Some(p.clone())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+// -----------------------------------------------------------------------
+// 競合解決: Skip
+// -----------------------------------------------------------------------
+#[test]
+fn test_cross_fs_copy_conflict_skip() {
+    // コピー先に同名ファイルが存在し Skip を選択したとき OpenWrite が呼ばれない
+    let src = MockFileSystem::new(vec![]);
+    let file_path = PathBuf::from("C:\\src\\file.txt");
+    src.set_read_data(file_path.clone(), b"hello".to_vec());
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec!["C:\\dest\\file.txt"]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
+
+    let result = cross_fs_copy_items(
+        vec![file_path],
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &|_| {},
+        None,
+        &|_, _| OverwriteChoice::Skip,
+    );
+    assert!(result.is_ok());
+    assert!(
+        open_write_paths(&dest_inner.get_calls()).is_empty(),
+        "Skip: OpenWrite should not be called"
+    );
+}
+
+// -----------------------------------------------------------------------
+// 競合解決: SkipAll
+// -----------------------------------------------------------------------
+#[test]
+fn test_cross_fs_copy_conflict_skip_all() {
+    // 2ファイルともコピー先に存在し、最初のファイルで SkipAll を選択したとき
+    // 残りも自動的にスキップされ OpenWrite が一切呼ばれない
+    let src = MockFileSystem::new(vec![]);
+    let file1 = PathBuf::from("C:\\src\\file1.txt");
+    let file2 = PathBuf::from("C:\\src\\file2.txt");
+    src.set_read_data(file1.clone(), b"data1".to_vec());
+    src.set_read_data(file2.clone(), b"data2".to_vec());
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec![
+        "C:\\dest\\file1.txt",
+        "C:\\dest\\file2.txt",
+    ]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
+
+    let result = cross_fs_copy_items(
+        vec![file1, file2],
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &|_| {},
+        None,
+        &|_, _| OverwriteChoice::SkipAll,
+    );
+    assert!(result.is_ok());
+    assert!(
+        open_write_paths(&dest_inner.get_calls()).is_empty(),
+        "SkipAll: OpenWrite should not be called for any file"
+    );
+}
+
+// -----------------------------------------------------------------------
+// 競合解決: OverwriteAll
+// -----------------------------------------------------------------------
+#[test]
+fn test_cross_fs_copy_conflict_overwrite_all() {
+    // 2ファイルともコピー先に存在し、最初のファイルで OverwriteAll を選択したとき
+    // 両ファイルが上書きされる
+    let src = MockFileSystem::new(vec![]);
+    let file1 = PathBuf::from("C:\\src\\file1.txt");
+    let file2 = PathBuf::from("C:\\src\\file2.txt");
+    src.set_read_data(file1.clone(), b"data1".to_vec());
+    src.set_read_data(file2.clone(), b"data2".to_vec());
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec![
+        "C:\\dest\\file1.txt",
+        "C:\\dest\\file2.txt",
+    ]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
+
+    let result = cross_fs_copy_items(
+        vec![file1, file2],
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &|_| {},
+        None,
+        &|_, _| OverwriteChoice::OverwriteAll,
+    );
+    assert!(result.is_ok());
+    let writes = open_write_paths(&dest_inner.get_calls());
+    assert_eq!(
+        writes.len(),
+        2,
+        "OverwriteAll: both files should be written"
+    );
+}
+
+// -----------------------------------------------------------------------
+// 競合解決: Cancel
+// -----------------------------------------------------------------------
+#[test]
+fn test_cross_fs_copy_conflict_cancel() {
+    // コピー先に同名ファイルが存在し Cancel を選択したとき OperationCancelled が返る
+    let src = MockFileSystem::new(vec![]);
+    let file_path = PathBuf::from("C:\\src\\file.txt");
+    src.set_read_data(file_path.clone(), b"data".to_vec());
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec!["C:\\dest\\file.txt"]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
+
+    let result = cross_fs_copy_items(
+        vec![file_path],
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &|_| {},
+        None,
+        &|_, _| OverwriteChoice::Cancel,
+    );
+    assert!(matches!(result, Err(AppError::OperationCancelled)));
+}
+
+// -----------------------------------------------------------------------
+// エラー伝播: ソース読み込み失敗
+// -----------------------------------------------------------------------
+#[test]
+fn test_cross_fs_copy_src_read_failure() {
+    // open_read に失敗するとき（read_data が未設定）エラーが伝播する
+    let src = MockFileSystem::new(vec![]);
+    // read_data を意図的に設定しない → open_read が Err を返す
+    let file_path = PathBuf::from("C:\\src\\missing.txt");
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
+
+    let result = cross_fs_copy_items(
+        vec![file_path],
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &|_| {},
+        None,
+        &|_, _| OverwriteChoice::Overwrite,
+    );
+    assert!(result.is_err());
+}
+
+// -----------------------------------------------------------------------
+// エラー伝播: 書き込み先オープン失敗
+// -----------------------------------------------------------------------
+#[test]
+fn test_cross_fs_copy_dest_write_failure() {
+    // open_write が失敗するとき（open_write_fail = true）エラーが伝播する
+    let src = MockFileSystem::new(vec![]);
+    let file_path = PathBuf::from("C:\\src\\file.txt");
+    src.set_read_data(file_path.clone(), b"data".to_vec());
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    *dest_inner.open_write_fail.lock().unwrap() = true;
+
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
+
+    let result = cross_fs_copy_items(
+        vec![file_path],
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &|_| {},
+        None,
+        &|_, _| OverwriteChoice::Overwrite,
+    );
+    assert!(result.is_err());
+}
+
+// -----------------------------------------------------------------------
+// クロスFS移動: コピー成功・削除失敗
+// -----------------------------------------------------------------------
+#[test]
+fn test_cross_fs_move_copy_ok_delete_fails() {
+    // クロスFS移動でコピーは成功するが、元ファイルの削除が失敗したとき
+    // FileService のコンプリーションに Err が通知される
+    let src = MockFileSystem::new(vec![]);
+    let file_path = PathBuf::from("C:\\src\\file.txt");
+    src.set_read_data(file_path.clone(), b"content".to_vec());
+    // 削除時にエラーを発生させる
+    src.set_error(file_path.clone(), "delete denied".to_string());
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner));
+
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    service.request_move_items(
+        vec![file_path],
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        None,
+    );
+
+    thread::sleep(Duration::from_millis(200));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(
+        completions[0].1.is_err(),
+        "delete failure should propagate as Err"
+    );
+}
+
+// -----------------------------------------------------------------------
+// 読み取り専用デスト: request_copy_items
+// -----------------------------------------------------------------------
+#[test]
+fn test_request_copy_readonly_dest() {
+    // as_writable() が None を返す FS にコピーしようとすると Err が通知される
+    let src = MockFileSystem::new(vec![]);
+    let file_path = PathBuf::from("C:\\src\\file.txt");
+    src.set_read_data(file_path.clone(), b"data".to_vec());
+
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    service.request_copy_items(
+        vec![file_path],
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        None,
+    );
+
+    thread::sleep(Duration::from_millis(200));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(
+        completions[0].1.is_err(),
+        "copy to read-only FS should fail"
+    );
+}
+
+// -----------------------------------------------------------------------
+// 読み取り専用デスト: request_move_items
+// -----------------------------------------------------------------------
+#[test]
+fn test_request_move_readonly_dest() {
+    // as_writable() が None を返す FS に移動しようとすると Err が通知される
+    let src = MockFileSystem::new(vec![]);
+    let file_path = PathBuf::from("C:\\src\\file.txt");
+    src.set_read_data(file_path.clone(), b"data".to_vec());
+
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let service = FileService::new(notifier.clone());
+
+    service.request_move_items(
+        vec![file_path],
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        None,
+    );
+
+    thread::sleep(Duration::from_millis(200));
+
+    let completions = notifier.completions.lock().unwrap();
+    assert_eq!(completions.len(), 1);
+    assert!(
+        completions[0].1.is_err(),
+        "move to read-only FS should fail"
+    );
+}
