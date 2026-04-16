@@ -148,8 +148,8 @@ pub unsafe fn handle(
         use crate::presentation::dialogs::dialog_helper::DialogHelper;
         DialogHelper::show_error_message(
             hwnd,
-            "SharePoint Login Error",
-            "Failed to login to SharePoint. Please try again.",
+            &crate::fl!("error-sp-login-title"),
+            &crate::fl!("error-sp-login-message"),
         );
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };

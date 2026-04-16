@@ -300,7 +300,7 @@ impl KeyboardHandler {
         );
         if let Some(raw_path) = dialog
             .show(
-                "Go to Location",
+                &crate::fl!("op-goto-title"),
                 &current_path_str,
                 state
                     .services

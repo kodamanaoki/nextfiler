@@ -163,6 +163,10 @@ error-mutex-poison-history = History shared data (Mutex) is poisoned.
 error-mutex-poison-registered = Registered folder shared data (Mutex) is poisoned.
 error-mutex-poison-nav-history = Navigation history shared data (Mutex) is poisoned.
 
+# SharePoint login error dialogs
+error-sp-login-title = SharePoint Login Error
+error-sp-login-message = Failed to login to SharePoint. Please try again.
+
 # OneDrive login error dialogs
 error-odp-login-title = OneDrive Personal Login Error
 error-odp-login-message = Failed to login to OneDrive Personal. Please try again.
@@ -226,3 +230,15 @@ settings-theme-dark = Dark
 settings-font-family-label = Font Family
 settings-font-size-label = Font Size
 settings-bookmarks-btn-add = Add
+
+# Compress archive default name
+op-archive-default-name = Archive
+
+# Go to location dialog title
+op-goto-title = Go to Location
+
+# Shell virtual folder fallback display names
+shell-users-files = User's Files
+shell-this-pc = This PC
+shell-network = Network
+shell-recycle-bin = Recycle Bin
