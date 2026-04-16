@@ -80,9 +80,12 @@ pub(super) async fn get_item_async(
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(AppError::PathNotFound(path.display().to_string()));
     }
-    let response =
-        graph_api_utils::check_graph_response(response, "Graph API error", AppError::SharePointError)
-            .await?;
+    let response = graph_api_utils::check_graph_response(
+        response,
+        "Graph API error",
+        AppError::SharePointError,
+    )
+    .await?;
 
     let gi: GraphItem = response
         .json()
@@ -485,9 +488,12 @@ pub(super) async fn list_directory_async(
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string()))?;
-    let response =
-        graph_api_utils::check_graph_response(response, "Graph API error", AppError::SharePointError)
-            .await?;
+    let response = graph_api_utils::check_graph_response(
+        response,
+        "Graph API error",
+        AppError::SharePointError,
+    )
+    .await?;
 
     let json: GraphResponse<GraphItem> = response
         .json()

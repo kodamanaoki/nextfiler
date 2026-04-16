@@ -635,8 +635,12 @@ impl OneDriveFileSystem {
             .send()
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
-        graph_api_utils::check_graph_response(response, "Failed to rename", AppError::OneDriveError)
-            .await?;
+        graph_api_utils::check_graph_response(
+            response,
+            "Failed to rename",
+            AppError::OneDriveError,
+        )
+        .await?;
 
         Ok(())
     }
