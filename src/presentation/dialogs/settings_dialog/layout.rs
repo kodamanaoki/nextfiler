@@ -24,7 +24,4 @@ pub const CATEGORY_KEYS: [&str; PANEL_COUNT] = [
     "dialog-settings-category-bookmarks",  // 6
 ];
 
-/// DPI スケーリング: 96 DPI 基準の値を現在の DPI にスケールする
-pub fn scale_to_dpi(v: i32, dpi: u32) -> i32 {
-    v * dpi as i32 / 96
-}
+pub use crate::presentation::dialogs::dialog_helper::scale_to_dpi;

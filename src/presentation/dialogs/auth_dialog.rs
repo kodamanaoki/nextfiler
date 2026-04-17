@@ -1,5 +1,10 @@
-use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
+use crate::presentation::dialogs::dialog_helper::{
+    DialogHelper, WindowCreateParams, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+use crate::presentation::dialogs::layout_constants::{
+    BASE_DPI, BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -18,7 +23,6 @@ const ID_DESCRIPTION: i32 = 102;
 const ID_CANCEL: i32 = 2;
 
 // レイアウト定数（96 DPI 基準）
-const DIALOG_WIDTH: i32 = 400;
 const TEXT_MARGIN_X: i32 = 30;
 const TEXT_WIDTH: i32 = 340;
 const MESSAGE_Y: i32 = 20;
@@ -26,12 +30,7 @@ const MESSAGE_H: i32 = 25;
 const DESCRIPTION_Y: i32 = 55;
 const DESCRIPTION_H: i32 = 60; // 2行テキスト分 + 余裕
 const CANCEL_BUTTON_Y: i32 = 127; // DESCRIPTION_Y(55) + DESCRIPTION_H(60) + BUTTON_AREA_TOP_MARGIN(12)
-const BUTTON_AREA_TOP_MARGIN: i32 = 12;
 const DIALOG_HEIGHT: i32 = 169; // CANCEL_BUTTON_Y(127) + BUTTON_H(30) + 下マージン(12)
-
-fn s(v: i32, dpi: u32) -> i32 {
-    v * dpi as i32 / 96
-}
 
 struct AuthDialogState {
     window: HWND,
@@ -264,7 +263,7 @@ impl AuthWaitDialog {
     {
         let dpi = unsafe {
             let d = GetDpiForWindow(parent);
-            if d == 0 { 96 } else { d }
+            if d == 0 { BASE_DPI } else { d }
         };
 
         let state = Rc::new(RefCell::new(AuthDialogState {

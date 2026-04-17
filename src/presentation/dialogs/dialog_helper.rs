@@ -9,10 +9,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
-const BUTTON_WIDTH: i32 = 96;
-const BUTTON_HEIGHT: i32 = 30;
-const BUTTON_GAP: i32 = 12;
-const MARGIN_RIGHT: i32 = 12;
+pub const BUTTON_WIDTH: i32 = 96;
+pub const BUTTON_HEIGHT: i32 = 30;
+pub const BUTTON_GAP: i32 = 12;
+pub const MARGIN_RIGHT: i32 = 12;
+
+pub fn scale_to_dpi(v: i32, dpi: u32) -> i32 {
+    v * dpi as i32 / 96
+}
 
 pub struct DialogHelper;
 

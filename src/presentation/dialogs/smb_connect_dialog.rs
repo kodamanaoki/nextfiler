@@ -19,8 +19,11 @@ use windows::core::{PCWSTR, w};
 
 use crate::infrastructure::smb_filesystem::SmbCredential;
 use crate::presentation::constants::id;
-use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
+use crate::presentation::dialogs::dialog_helper::{
+    DialogHelper, WindowCreateParams, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
 
 // コントロールID
 const ID_SERVER_LABEL: i32 = 101;
@@ -39,14 +42,13 @@ const ID_CONNECT: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
 // レイアウト定数（96 DPI 基準）
-const DIALOG_CLIENT_WIDTH: i32 = 400;
 const MARGIN_LEFT: i32 = 20;
 const MARGIN_LEFT_CRED: i32 = 40; // 認証情報ラベルのインデント
 const LABEL_WIDTH: i32 = 100;
 const EDIT_X: i32 = 130;
-const EDIT_WIDTH: i32 = DIALOG_CLIENT_WIDTH - 12 - EDIT_X; // 258: エディット右端 = ボタン右端
+const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X; // 258: エディット右端 = ボタン右端
 const EDIT_HEIGHT: i32 = 22;
-const CHECKBOX_WIDTH: i32 = DIALOG_CLIENT_WIDTH - 12 - MARGIN_LEFT; // 368
+const CHECKBOX_WIDTH: i32 = DIALOG_WIDTH - 12 - MARGIN_LEFT; // 368
 const SERVER_Y: i32 = 20;
 const SHARE_Y: i32 = 55;
 const USE_CREDS_Y: i32 = 90;
@@ -55,13 +57,8 @@ const PASS_Y: i32 = 156; // USER_Y(124) + EDIT_HEIGHT(22) + 10
 const DOMAIN_Y: i32 = 188; // PASS_Y(156) + EDIT_HEIGHT(22) + 10
 const SAVE_CREDS_Y: i32 = 222; // DOMAIN_Y(188) + EDIT_HEIGHT(22) + 12
 const BUTTON_Y: i32 = 268; // SAVE_CREDS_Y(222) + EDIT_HEIGHT(22) + 12 + BUTTON_AREA_TOP_MARGIN(12)
-const BUTTON_AREA_TOP_MARGIN: i32 = 12;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN; // 256
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12; // 310
-
-fn s(v: i32, dpi: u32) -> i32 {
-    v * dpi as i32 / 96
-}
 
 const ALL_CONTROL_IDS: [i32; 14] = [
     ID_SERVER_LABEL,
@@ -303,7 +300,7 @@ impl DialogState {
         );
 
         // 接続ボタン / キャンセルボタン（右端マージン 12px に揃える）
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
         let (x_connect, x_cancel) = (btn_xs[0], btn_xs[1]);
 
         let connect_label = crate::fl!("smb-connect-dialog-connect");
@@ -593,7 +590,7 @@ impl DialogHandler for DialogState {
 
         // 全子コントロールを新しい DPI に合わせて再配置する
         let dpi = new_dpi;
-        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
+        let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
         let (x_connect, x_cancel) = (btn_xs[0], btn_xs[1]);
 
         let controls: &[(i32, i32, i32, i32, i32)] = &[
@@ -718,7 +715,7 @@ impl SmbConnectDialog {
             parent,
             class_name: w!("NextFilerSmbConnectDialog"),
             title: &title,
-            width: s(DIALOG_CLIENT_WIDTH, dpi),
+            width: s(DIALOG_WIDTH, dpi),
             height: s(DIALOG_CLIENT_HEIGHT, dpi),
             style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
             ex_style: WINDOW_EX_STYLE::default(),
