@@ -91,7 +91,7 @@ impl OneDriveFileSystem {
             .await
             .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
-        let item_id = shared_item.id.clone();
+        let item_id = shared_item.id;
 
         // webUrl から url_prefix と item_path を導出してナビゲーション用パスを構築する
         let folder_web_url = shared_item
@@ -117,7 +117,7 @@ impl OneDriveFileSystem {
             (canonical, children)
         } else {
             let children = format!("{}/shares/{}/driveItem/children", self.base_url, share_id);
-            (folder_web_url.clone(), children)
+            (folder_web_url, children)
         };
 
         // 共有リンク → 正規 URL のマッピングをキャッシュする（BackSpace ナビゲーション用）
@@ -791,7 +791,7 @@ impl OneDriveFileSystem {
                 processed_items: item_index + 1,
                 total_bytes: 100,
                 processed_bytes: 100,
-                current_item_name: item_name.clone(),
+                current_item_name: item_name,
             });
         }
 
