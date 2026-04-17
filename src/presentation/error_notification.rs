@@ -22,16 +22,16 @@ impl ErrorPresenter {
             AppError::AlreadyExists(p) => crate::fl!("error-already-exists", message = p.clone()),
             AppError::InvalidPath(p) => crate::fl!("error-invalid-path", message = p.clone()),
             AppError::InvalidFileName(n) => crate::fl!("error-invalid-file-name", name = n.clone()),
-            AppError::ArchiveError(m) => crate::fl!("error-archive-error", message = m.clone()),
-            AppError::ConfigError(m) => crate::fl!("error-config-error", message = m.clone()),
+            AppError::ArchiveError(m) => crate::fl!("error-archive", message = m.clone()),
+            AppError::ConfigError(m) => crate::fl!("error-config", message = m.clone()),
             AppError::Unknown(m) => crate::fl!("error-unknown", message = m.clone()),
-            AppError::InternalError(m) => crate::fl!("error-unknown", message = m.clone()),
+            AppError::InternalError(m) => crate::fl!("error-internal", message = m.clone()),
             AppError::SharePointError(m) => crate::fl!("error-sharepoint", message = m.clone()),
             AppError::OneDriveError(m) => crate::fl!("error-onedrive", message = m.clone()),
             AppError::AuthenticationError(m) => {
-                crate::fl!("error-auth", message = m.clone())
+                crate::fl!("error-authentication", message = m.clone())
             }
-            AppError::AuthenticationCancelled => crate::fl!("error-auth-cancelled"),
+            AppError::AuthenticationCancelled => crate::fl!("error-authentication-cancelled"),
             AppError::OperationCancelled => crate::fl!("error-operation-cancelled"),
             AppError::Unsupported => crate::fl!("error-unsupported"),
             AppError::SmbConnectionError { message, .. } => {
