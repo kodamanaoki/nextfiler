@@ -1,6 +1,4 @@
 use crate::application::smb_connection_service::SmbConnectionService;
-use crate::domain::auth::AuthToken;
-use crate::domain::error::AppError;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::AddressBarOperation;
@@ -51,7 +49,6 @@ impl NetworkHandler {
 
     fn handle_m365_login(window: HWND, state: &mut WindowState) {
         if let Some(auth) = state.services.auth_service.clone() {
-            // Already authenticated check
             if auth.is_authenticated().unwrap_or_else(|e| {
                 log::error!("is_authenticated failed: {e}");
                 false
@@ -77,112 +74,20 @@ impl NetworkHandler {
                 return;
             }
 
-            // バックグラウンドスレッドでログインを実行
-            let hwnd_raw = window.0 as isize;
-            // フォントを取得 (ダイアログ用)
-            let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+            use crate::presentation::constants::msg::{
+                WM_APP_OFFSET_SP_LOGIN_ERROR, WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
-            let h_font_raw = h_font.0 as isize;
-            let rt_handle = tokio::runtime::Handle::current();
-
-            std::thread::spawn(move || {
-                let _rt_guard = rt_handle.enter();
-                use crate::presentation::dialogs::auth_dialog::AuthWaitDialog;
-                use windows::Win32::Graphics::Gdi::HFONT;
-
-                // 認証スレッドの JoinHandle を保持
-                let auth_thread_handle = std::sync::Arc::new(std::sync::Mutex::new(None));
-                let auth_thread_handle_clone = auth_thread_handle.clone();
-                let auth_clone = auth.clone();
-                let rt_handle_inner = rt_handle.clone();
-
-                // ダイアログを表示
-                let success = AuthWaitDialog::show(
-                    HWND(hwnd_raw as _),
-                    HFONT(h_font_raw as _),
-                    move |dialog_hwnd| {
-                        let d_hwnd = dialog_hwnd.0 as isize;
-                        let t = std::thread::spawn(move || -> Result<AuthToken, AppError> {
-                            let _rt_guard = rt_handle_inner.enter();
-                            // 非同期でログインを開始
-                            let res = auth_clone.start_login(Some(hwnd_raw));
-
-                            // 完了したらダイアログに通知して閉じる
-                            use crate::presentation::dialogs::auth_dialog::WM_APP_AUTHORIZATION_COMPLETE;
-                            use windows::Win32::Foundation::{LPARAM, WPARAM};
-                            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(HWND(d_hwnd as _)),
-                                    WM_APP_AUTHORIZATION_COMPLETE,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                            res
-                        });
-                        *auth_thread_handle_clone
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(t);
-                    },
-                );
-
-                if success {
-                    let mut locked = auth_thread_handle.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(t) = locked.take() {
-                        // ダイアログが正常に閉じられた（または自動で閉じられた）場合
-                        match t.join().unwrap_or_else(|_| {
-                            Err(AppError::InternalError("auth thread panicked".into()))
-                        }) {
-                            Ok(token) => {
-                                log::info!("Microsoft 365 login success: {:?}", token.user_email);
-                                use crate::presentation::constants::msg::WM_APP_OFFSET_SP_LOGIN_SUCCESS;
-                                use windows::Win32::Foundation::{LPARAM, WPARAM};
-                                use windows::Win32::UI::WindowsAndMessaging::{
-                                    PostMessageW, WM_APP,
-                                };
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        Some(HWND(hwnd_raw as _)),
-                                        WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                log::error!("Microsoft 365 login failed: {}", e);
-                                use crate::presentation::constants::msg::WM_APP_OFFSET_SP_LOGIN_ERROR;
-                                use windows::Win32::Foundation::{LPARAM, WPARAM};
-                                use windows::Win32::UI::WindowsAndMessaging::{
-                                    PostMessageW, WM_APP,
-                                };
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        Some(HWND(hwnd_raw as _)),
-                                        WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    log::info!("Microsoft 365 login cancelled or timed out");
-                    use crate::presentation::constants::msg::WM_APP_OFFSET_AUTH_DIALOG_CLOSED;
-                    use windows::Win32::Foundation::{LPARAM, WPARAM};
-                    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(hwnd_raw as _)),
-                            WM_APP + WM_APP_OFFSET_AUTH_DIALOG_CLOSED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            });
+            AuthenticationOrchestrator::run_login(
+                window.0 as isize,
+                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                auth,
+                "Microsoft 365",
+                WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+                WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+            );
         }
     }
 
@@ -220,107 +125,20 @@ impl NetworkHandler {
                 return;
             }
 
-            let hwnd_raw = window.0 as isize;
-            let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-            let h_font_raw = h_font.0 as isize;
-            let rt_handle = tokio::runtime::Handle::current();
+            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+            use crate::presentation::constants::msg::{
+                WM_APP_OFFSET_ODP_LOGIN_ERROR, WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
-            std::thread::spawn(move || {
-                let _rt_guard = rt_handle.enter();
-                use crate::presentation::dialogs::auth_dialog::AuthWaitDialog;
-                use windows::Win32::Graphics::Gdi::HFONT;
-
-                let auth_thread_handle = std::sync::Arc::new(std::sync::Mutex::new(None));
-                let auth_thread_handle_clone = auth_thread_handle.clone();
-                let auth_clone = auth.clone();
-                let rt_handle_inner = rt_handle.clone();
-
-                let success = AuthWaitDialog::show(
-                    HWND(hwnd_raw as _),
-                    HFONT(h_font_raw as _),
-                    move |dialog_hwnd| {
-                        let d_hwnd = dialog_hwnd.0 as isize;
-                        let t = std::thread::spawn(move || -> Result<AuthToken, AppError> {
-                            let _rt_guard = rt_handle_inner.enter();
-                            let res = auth_clone.start_login(Some(hwnd_raw));
-
-                            use crate::presentation::dialogs::auth_dialog::WM_APP_AUTHORIZATION_COMPLETE;
-                            use windows::Win32::Foundation::{LPARAM, WPARAM};
-                            use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-                            unsafe {
-                                let _ = PostMessageW(
-                                    Some(HWND(d_hwnd as _)),
-                                    WM_APP_AUTHORIZATION_COMPLETE,
-                                    WPARAM(0),
-                                    LPARAM(0),
-                                );
-                            }
-                            res
-                        });
-                        *auth_thread_handle_clone
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = Some(t);
-                    },
-                );
-
-                if success {
-                    let mut locked = auth_thread_handle.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(t) = locked.take() {
-                        match t.join().unwrap_or_else(|_| {
-                            Err(AppError::InternalError("auth thread panicked".into()))
-                        }) {
-                            Ok(token) => {
-                                log::info!(
-                                    "OneDrive Personal login success: {:?}",
-                                    token.user_email
-                                );
-                                use crate::presentation::constants::msg::WM_APP_OFFSET_ODP_LOGIN_SUCCESS;
-                                use windows::Win32::Foundation::{LPARAM, WPARAM};
-                                use windows::Win32::UI::WindowsAndMessaging::{
-                                    PostMessageW, WM_APP,
-                                };
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        Some(HWND(hwnd_raw as _)),
-                                        WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                log::error!("OneDrive Personal login failed: {}", e);
-                                use crate::presentation::constants::msg::WM_APP_OFFSET_ODP_LOGIN_ERROR;
-                                use windows::Win32::Foundation::{LPARAM, WPARAM};
-                                use windows::Win32::UI::WindowsAndMessaging::{
-                                    PostMessageW, WM_APP,
-                                };
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        Some(HWND(hwnd_raw as _)),
-                                        WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
-                                        WPARAM(0),
-                                        LPARAM(0),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    log::info!("OneDrive Personal login cancelled or timed out");
-                    use crate::presentation::constants::msg::WM_APP_OFFSET_AUTH_DIALOG_CLOSED;
-                    use windows::Win32::Foundation::{LPARAM, WPARAM};
-                    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(hwnd_raw as _)),
-                            WM_APP + WM_APP_OFFSET_AUTH_DIALOG_CLOSED,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-            });
+            AuthenticationOrchestrator::run_login(
+                window.0 as isize,
+                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                auth,
+                "OneDrive Personal",
+                WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
+                WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
+            );
         }
     }
 

@@ -1,6 +1,7 @@
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
+pub mod auth_orchestrator;
 pub mod control;
 pub mod file_ops;
 pub mod navigation;
