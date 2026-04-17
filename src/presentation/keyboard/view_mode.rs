@@ -10,65 +10,63 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, SendMessageW, WM_CO
 
 impl KeyboardHandler {
     pub fn handle_view_mode(state: &mut WindowState, window: HWND, vkey: u16) -> Option<LRESULT> {
-        if vkey == KEY_1 {
-            PaneController::set_dual_mode(state, false, window);
-            let mut rect = RECT::default();
-            unsafe {
-                let _ = GetClientRect(window, &mut rect);
-                let _ = SendMessageW(
-                    window,
-                    WM_SIZE,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(
-                        (((rect.bottom - rect.top) as isize) << 16)
-                            | ((rect.right - rect.left) as isize),
-                    )),
-                );
-                let _ = InvalidateRect(Some(window), None, TRUE.into());
+        match vkey {
+            KEY_1 => {
+                PaneController::set_dual_mode(state, false, window);
+                let mut rect = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(window, &mut rect);
+                    let _ = SendMessageW(
+                        window,
+                        WM_SIZE,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(
+                            (((rect.bottom - rect.top) as isize) << 16)
+                                | ((rect.right - rect.left) as isize),
+                        )),
+                    );
+                    let _ = InvalidateRect(Some(window), None, TRUE.into());
+                }
+                use crate::presentation::windows::window_state::FocusedPane;
+                if state.ui.layout_state.last_focused_pane != FocusedPane::TreeView
+                    && let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view
+                {
+                    let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+                }
             }
-
-            use crate::presentation::windows::window_state::FocusedPane;
-            if state.ui.layout_state.last_focused_pane != FocusedPane::TreeView
-                && let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view
-            {
-                let _ = unsafe { SetFocus(Some(lv.get_handle())) };
+            KEY_2 => {
+                PaneController::set_dual_mode(state, true, window);
+                let mut rect = RECT::default();
+                unsafe {
+                    let _ = GetClientRect(window, &mut rect);
+                    let _ = SendMessageW(
+                        window,
+                        WM_SIZE,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(
+                            (((rect.bottom - rect.top) as isize) << 16)
+                                | ((rect.right - rect.left) as isize),
+                        )),
+                    );
+                    let _ = InvalidateRect(Some(window), None, TRUE.into());
+                }
             }
-            return Some(LRESULT(0));
-        } else if vkey == KEY_2 {
-            PaneController::set_dual_mode(state, true, window);
-            let mut rect = RECT::default();
-            unsafe {
-                let _ = GetClientRect(window, &mut rect);
-                let _ = SendMessageW(
-                    window,
-                    WM_SIZE,
-                    Some(WPARAM(0)),
-                    Some(LPARAM(
-                        (((rect.bottom - rect.top) as isize) << 16)
-                            | ((rect.right - rect.left) as isize),
-                    )),
-                );
-                let _ = InvalidateRect(Some(window), None, TRUE.into());
-            }
-            return Some(LRESULT(0));
-        } else if vkey == KEY_3 {
-            unsafe {
+            KEY_3 => unsafe {
                 let _ = SendMessageW(
                     window,
                     WM_COMMAND,
                     Some(WPARAM(menu::IDM_VIEW_TREE)),
                     Some(LPARAM(0)),
                 );
+            },
+            KEY_4 => {
+                if let Some(ab) = &state.ui.ui_components.address_bar {
+                    ab.set_focus();
+                    ab.select_all();
+                }
             }
-            return Some(LRESULT(0));
-        } else if vkey == KEY_4 {
-            if let Some(ab) = &state.ui.ui_components.address_bar {
-                ab.set_focus();
-                ab.select_all();
-            }
-            return Some(LRESULT(0));
+            _ => return None,
         }
-
-        None
+        Some(LRESULT(0))
     }
 }

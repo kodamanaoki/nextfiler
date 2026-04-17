@@ -21,26 +21,17 @@ impl KeyboardHandler {
         vkey: u16,
         shift_pressed: bool,
     ) -> Option<LRESULT> {
-        if vkey == VK_RETURN.0 {
-            return Self::handle_return_key(state, window);
-        } else if vkey == VK_SPACE.0 {
-            return Self::handle_space_key(state);
-        } else if vkey == VK_HOME.0 {
-            return Self::handle_home_key(state);
-        } else if vkey == KEY_L {
-            if shift_pressed {
-                return Self::handle_shift_l_key(state, window);
-            }
-            return Self::handle_l_key(state, window);
-        } else if vkey == KEY_BACKSLASH {
-            return Self::handle_backslash_key(state, window);
-        } else if vkey == VK_TAB.0 {
-            return Self::handle_tab_key(state);
-        } else if vkey == VK_ESCAPE.0 {
-            return Self::handle_escape_key(state, window);
+        match vkey {
+            v if v == VK_RETURN.0 => Self::handle_return_key(state, window),
+            v if v == VK_SPACE.0 => Self::handle_space_key(state),
+            v if v == VK_HOME.0 => Self::handle_home_key(state),
+            KEY_L if shift_pressed => Self::handle_shift_l_key(state, window),
+            KEY_L => Self::handle_l_key(state, window),
+            KEY_BACKSLASH => Self::handle_backslash_key(state, window),
+            v if v == VK_TAB.0 => Self::handle_tab_key(state),
+            v if v == VK_ESCAPE.0 => Self::handle_escape_key(state, window),
+            _ => None,
         }
-
-        None
     }
 
     fn handle_return_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
