@@ -1,6 +1,10 @@
-use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams, scale_to_dpi as s};
+use crate::presentation::dialogs::dialog_helper::{
+    DialogHelper, WindowCreateParams, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
-use crate::presentation::dialogs::layout_constants::{BASE_DPI, BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
+use crate::presentation::dialogs::layout_constants::{
+    BASE_DPI, BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};

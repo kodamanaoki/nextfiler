@@ -1,8 +1,12 @@
 use crate::application::file_service::WM_APP_FILE_OP_CANCEL;
 use crate::domain::file_system::ProgressInfo;
-use crate::presentation::dialogs::dialog_helper::{DialogHelper, BUTTON_HEIGHT, BUTTON_WIDTH, MARGIN_RIGHT, scale_to_dpi};
+use crate::presentation::dialogs::dialog_helper::{
+    BUTTON_HEIGHT, BUTTON_WIDTH, DialogHelper, MARGIN_RIGHT, scale_to_dpi,
+};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
-use crate::presentation::dialogs::layout_constants::{BASE_DPI, BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
+use crate::presentation::dialogs::layout_constants::{
+    BASE_DPI, BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH,
+};
 use crate::presentation::dialogs::service::ProgressDialog;
 use std::cell::RefCell;
 use std::rc::Rc;

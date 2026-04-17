@@ -66,7 +66,9 @@ fn calc_dialog_height(icon_size: i32, multi: bool, scale: &impl Fn(i32) -> i32) 
         + scale(BUTTON_BOTTOM_MARGIN)
 }
 
-use crate::presentation::dialogs::dialog_helper::{DialogHelper, BUTTON_HEIGHT, BUTTON_WIDTH, scale_to_dpi};
+use crate::presentation::dialogs::dialog_helper::{
+    BUTTON_HEIGHT, BUTTON_WIDTH, DialogHelper, scale_to_dpi,
+};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::DIALOG_WIDTH;
 use std::cell::RefCell;

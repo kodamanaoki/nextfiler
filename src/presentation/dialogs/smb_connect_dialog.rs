@@ -19,7 +19,9 @@ use windows::core::{PCWSTR, w};
 
 use crate::infrastructure::smb_filesystem::SmbCredential;
 use crate::presentation::constants::id;
-use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams, scale_to_dpi as s};
+use crate::presentation::dialogs::dialog_helper::{
+    DialogHelper, WindowCreateParams, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::layout_constants::{BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
 
