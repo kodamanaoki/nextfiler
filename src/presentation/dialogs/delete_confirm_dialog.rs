@@ -1,14 +1,13 @@
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HFONT, InvalidateRect};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CopyImage, CreateWindowExW, GetDlgItem, HICON, HMENU, IDI_WARNING, IMAGE_ICON, LB_ADDSTRING,
-    LR_COPYDELETEORG, LR_SHARED, LoadImageW, MoveWindow, SM_CXICON, STM_SETICON, SendMessageW,
-    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    CopyImage, GetDlgItem, HICON, IDI_WARNING, IMAGE_ICON, LB_ADDSTRING, LR_COPYDELETEORG,
+    LR_SHARED, LoadImageW, MoveWindow, SM_CXICON, STM_SETICON, SendMessageW, SetWindowPos,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP,
+    WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 const ID_LABEL: i32 = 101;
 const ID_LISTBOX: i32 = 102;
@@ -66,6 +65,7 @@ fn calc_dialog_height(icon_size: i32, multi: bool, scale: &impl Fn(i32) -> i32) 
         + scale(BUTTON_BOTTOM_MARGIN)
 }
 
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
     BUTTON_HEIGHT, BUTTON_WIDTH, DialogHelper, scale_to_dpi,
 };
@@ -97,15 +97,6 @@ impl DialogState {
     ) -> anyhow::Result<(i32, HWND)> {
         let scale = |v: i32| scale_to_dpi(v, dpi);
 
-        let instance = unsafe {
-            GetModuleHandleW(None).map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-get-module-handle-failed",
-                    message = e.to_string()
-                ))
-            })?
-        };
-
         // 警告アイコン（アイコンサイズは GetSystemMetricsForDpi(SM_CXICON, dpi) に基づく）
         let (icon_ctrl, icon_size) = DialogHelper::create_icon_control(window, IDI_WARNING, dpi)?;
 
@@ -115,33 +106,16 @@ impl DialogState {
         } else {
             crate::fl!("confirmation-delete-multiple", count = items.len())
         };
-        let label_wide: Vec<u16> = label_text
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("STATIC"),
-                PCWSTR(label_wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE,
+        ControlBuilder::new(window, dpi)
+            .text(&label_text)
+            .rect_raw(
                 calc_label_x(icon_size, &scale),
                 calc_label_y(icon_size, &scale),
                 calc_label_width(icon_size, &scale),
                 scale(LABEL_HEIGHT),
-                Some(window),
-                Some(HMENU(ID_LABEL as isize as *mut _)),
-                Some(instance.into()),
-                None,
             )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = "label",
-                    message = e.to_string()
-                ))
-            })?
-        };
+            .id(ID_LABEL)
+            .build()?;
 
         // リストボックス（複数件のみ表示: 1件の場合は WS_VISIBLE を付けない / LBS_NOSEL=0x4000）
         let listbox_style = if items.len() > 1 {
@@ -149,29 +123,13 @@ impl DialogState {
         } else {
             WS_CHILD | WS_VSCROLL | WINDOW_STYLE(0x4000)
         };
-        let listbox = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0),
-                w!("LISTBOX"),
-                w!(""),
-                listbox_style,
-                scale(20),
-                calc_listbox_y(icon_size, &scale),
-                scale(360),
-                scale(LISTBOX_HEIGHT),
-                Some(window),
-                Some(HMENU(ID_LISTBOX as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = "listbox",
-                    message = e.to_string()
-                ))
-            })?
-        };
+        let listbox = ControlBuilder::new(window, dpi)
+            .class(w!("LISTBOX"))
+            .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+            .style(listbox_style)
+            .rect_raw(scale(20), calc_listbox_y(icon_size, &scale), scale(360), scale(LISTBOX_HEIGHT))
+            .id(ID_LISTBOX)
+            .build()?;
 
         // リストボックスへ項目を追加
         for item in items {

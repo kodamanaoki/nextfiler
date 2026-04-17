@@ -1,5 +1,6 @@
 use crate::application::file_service::WM_APP_FILE_OP_CANCEL;
 use crate::domain::file_system::ProgressInfo;
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
     BUTTON_HEIGHT, BUTTON_WIDTH, DialogHelper, MARGIN_RIGHT, scale_to_dpi,
 };
@@ -10,15 +11,13 @@ use crate::presentation::dialogs::layout_constants::{
 use crate::presentation::dialogs::service::ProgressDialog;
 use std::cell::RefCell;
 use std::rc::Rc;
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GWLP_ID, PostMessageW, SW_SHOW, SendMessageW, SetWindowLongPtrW,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    PostMessageW, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -47,117 +46,74 @@ const MULTI_FILE_DIALOG_HEIGHT: i32 = 185; // MULTI_FILE_CANCEL_Y(143) + CANCEL_
 
 // ── 共通ヘルパー ─────────────────────────────────────────────────────────────
 
-fn create_operation_label(window: HWND, instance: HMODULE, text: &str, dpi: u32) -> HWND {
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+fn create_operation_label(window: HWND, text: &str, dpi: u32) -> HWND {
     let control_width = scale_to_dpi(DIALOG_WIDTH, dpi)
         - scale_to_dpi(DIALOG_MARGIN_X, dpi)
         - scale_to_dpi(MARGIN_RIGHT, dpi);
-    let h = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("STATIC"),
-            PCWSTR(wide.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
+    ControlBuilder::new(window, dpi)
+        .text(text)
+        .rect_raw(
             scale_to_dpi(DIALOG_MARGIN_X, dpi),
             scale_to_dpi(OPERATION_LABEL_Y, dpi),
             control_width,
             scale_to_dpi(OPERATION_LABEL_H, dpi),
-            Some(window),
-            None,
-            Some(instance.into()),
-            None,
         )
+        .id(100)
+        .build()
         .unwrap_or_default()
-    };
-    unsafe {
-        let _ = SetWindowLongPtrW(h, GWLP_ID, 100);
-    }
-    h
 }
 
-fn create_item_text(window: HWND, instance: HMODULE, dpi: u32) -> HWND {
+fn create_item_text(window: HWND, dpi: u32) -> HWND {
     let ss_pathellipsis = 0x00008000u32;
     let control_width = scale_to_dpi(DIALOG_WIDTH, dpi)
         - scale_to_dpi(DIALOG_MARGIN_X, dpi)
         - scale_to_dpi(MARGIN_RIGHT, dpi);
-    let h = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("STATIC"),
-            w!(""),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ss_pathellipsis),
+    ControlBuilder::new(window, dpi)
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ss_pathellipsis))
+        .rect_raw(
             scale_to_dpi(DIALOG_MARGIN_X, dpi),
             scale_to_dpi(ITEM_TEXT_Y, dpi),
             control_width,
             scale_to_dpi(ITEM_TEXT_H, dpi),
-            Some(window),
-            None,
-            Some(instance.into()),
-            None,
         )
+        .id(101)
+        .build()
         .unwrap_or_default()
-    };
-    unsafe {
-        let _ = SetWindowLongPtrW(h, GWLP_ID, 101);
-    }
-    h
 }
 
-fn create_progress_bar_control(
-    window: HWND,
-    instance: HMODULE,
-    id: i32,
-    y_base: i32,
-    dpi: u32,
-) -> HWND {
+fn create_progress_bar_control(window: HWND, id: i32, y_base: i32, dpi: u32) -> HWND {
     let control_width = scale_to_dpi(DIALOG_WIDTH, dpi)
         - scale_to_dpi(DIALOG_MARGIN_X, dpi)
         - scale_to_dpi(MARGIN_RIGHT, dpi);
-    unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("msctls_progress32"),
-            w!(""),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(1), // PBS_SMOOTH
+    ControlBuilder::new(window, dpi)
+        .class(w!("msctls_progress32"))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(1)) // PBS_SMOOTH
+        .rect_raw(
             scale_to_dpi(DIALOG_MARGIN_X, dpi),
             scale_to_dpi(y_base, dpi),
             control_width,
             scale_to_dpi(PROGRESS_BAR_H, dpi),
-            Some(window),
-            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(id as *mut _)),
-            Some(instance.into()),
-            None,
         )
+        .id(id)
+        .build()
         .unwrap_or_default()
-    }
 }
 
-fn create_cancel_button(window: HWND, instance: HMODULE, y_base: i32, dpi: u32) -> HWND {
-    let cancel_text = crate::fl!("common-cancel");
-    let cancel_text_wide: Vec<u16> = cancel_text
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+fn create_cancel_button(window: HWND, y_base: i32, dpi: u32) -> HWND {
     let x = DialogHelper::calc_right_aligned_buttons(scale_to_dpi(DIALOG_WIDTH, dpi), 1, dpi)[0];
-    unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("BUTTON"),
-            PCWSTR(cancel_text_wide.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0), // BS_PUSHBUTTON
+    ControlBuilder::new(window, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("common-cancel"))
+        .style(WS_CHILD | WS_VISIBLE)
+        .rect_raw(
             x,
             scale_to_dpi(y_base, dpi),
             scale_to_dpi(BUTTON_WIDTH, dpi),
             scale_to_dpi(BUTTON_HEIGHT, dpi),
-            Some(window),
-            Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
-                CANCEL_BUTTON_ID as *mut _,
-            )),
-            Some(instance.into()),
-            None,
         )
+        .id(CANCEL_BUTTON_ID)
+        .build()
         .unwrap_or_default()
-    }
 }
 
 fn handle_cancel_click(item_text: HWND, parent: HWND) {
@@ -234,14 +190,13 @@ impl DialogHandler for SingleFileDialogState {
 
     fn on_create(&mut self, window: HWND) -> LRESULT {
         self.window = window;
-        let instance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let dpi = self.dpi;
 
-        self._operation_label = create_operation_label(window, instance, &self.operation, dpi);
-        self.item_text = create_item_text(window, instance, dpi);
+        self._operation_label = create_operation_label(window, &self.operation, dpi);
+        self.item_text = create_item_text(window, dpi);
         self.bytes_progress_bar =
-            create_progress_bar_control(window, instance, 103, SINGLE_FILE_BYTES_BAR_Y, dpi);
-        self._cancel_button = create_cancel_button(window, instance, SINGLE_FILE_CANCEL_Y, dpi);
+            create_progress_bar_control(window, 103, SINGLE_FILE_BYTES_BAR_Y, dpi);
+        self._cancel_button = create_cancel_button(window, SINGLE_FILE_CANCEL_Y, dpi);
 
         DialogHelper::apply_font_to_controls(
             window,
@@ -518,16 +473,15 @@ impl DialogHandler for MultiFileDialogState {
 
     fn on_create(&mut self, window: HWND) -> LRESULT {
         self.window = window;
-        let instance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let dpi = self.dpi;
 
-        self._operation_label = create_operation_label(window, instance, &self.operation, dpi);
-        self.item_text = create_item_text(window, instance, dpi);
+        self._operation_label = create_operation_label(window, &self.operation, dpi);
+        self.item_text = create_item_text(window, dpi);
         self.count_progress_bar =
-            create_progress_bar_control(window, instance, 102, MULTI_FILE_COUNT_BAR_Y, dpi);
+            create_progress_bar_control(window, 102, MULTI_FILE_COUNT_BAR_Y, dpi);
         self.bytes_progress_bar =
-            create_progress_bar_control(window, instance, 103, MULTI_FILE_BYTES_BAR_Y, dpi);
-        self._cancel_button = create_cancel_button(window, instance, MULTI_FILE_CANCEL_Y, dpi);
+            create_progress_bar_control(window, 103, MULTI_FILE_BYTES_BAR_Y, dpi);
+        self._cancel_button = create_cancel_button(window, MULTI_FILE_CANCEL_Y, dpi);
 
         DialogHelper::apply_font_to_controls(
             window,

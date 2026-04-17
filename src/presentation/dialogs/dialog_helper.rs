@@ -171,23 +171,15 @@ impl DialogHelper {
         icon_id: PCWSTR,
         dpi: u32,
     ) -> anyhow::Result<(HWND, i32)> {
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::System::SystemServices::SS_ICON;
         use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
         use windows::Win32::UI::WindowsAndMessaging::{
-            CopyImage, CreateWindowExW, HICON, IMAGE_ICON, LR_COPYDELETEORG, LR_SHARED, LoadImageW,
-            SM_CXICON,
+            CopyImage, HICON, IMAGE_ICON, LR_COPYDELETEORG, LR_SHARED, LoadImageW, SM_CXICON,
         };
-        use windows::core::w;
+
+        use super::control_builder::ControlBuilder;
 
         unsafe {
-            let instance = GetModuleHandleW(None).map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-get-module-handle-failed",
-                    message = e.to_string()
-                ))
-            })?;
-
             let icon_size = GetSystemMetricsForDpi(SM_CXICON, dpi);
             let pos = 12 * dpi as i32 / 96;
 
@@ -218,26 +210,10 @@ impl DialogHelper {
             })?;
             let hicon = HICON(icon_handle.0);
 
-            let ctrl = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("STATIC"),
-                PCWSTR::null(),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_ICON.0),
-                pos,
-                pos,
-                icon_size,
-                icon_size,
-                Some(window),
-                None,
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-create-window-failed",
-                    message = e.to_string()
-                ))
-            })?;
+            let ctrl = ControlBuilder::new(window, dpi)
+                .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(SS_ICON.0))
+                .rect_raw(pos, pos, icon_size, icon_size)
+                .build()?;
 
             SendMessageW(ctrl, STM_SETICON, Some(WPARAM(hicon.0 as usize)), None);
 
@@ -272,69 +248,31 @@ impl DialogHelper {
         dpi: u32,
     ) -> anyhow::Result<()> {
         use crate::presentation::constants::id;
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::UI::WindowsAndMessaging::{BS_DEFPUSHBUTTON, CreateWindowExW, HMENU};
-        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::BS_DEFPUSHBUTTON;
 
-        unsafe {
-            let instance = GetModuleHandleW(None).map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-get-module-handle-failed",
-                    message = e.to_string()
-                ))
-            })?;
+        use super::control_builder::ControlBuilder;
 
-            let btn_w = BUTTON_WIDTH * dpi as i32 / 96;
-            let btn_h = BUTTON_HEIGHT * dpi as i32 / 96;
+        let btn_w = BUTTON_WIDTH * dpi as i32 / 96;
+        let btn_h = BUTTON_HEIGHT * dpi as i32 / 96;
 
-            // OK Button
-            let _ = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(windows::core::HSTRING::from(&crate::fl!("common-ok")).as_ptr()),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                ok_x,
-                ok_y,
-                btn_w,
-                btn_h,
-                Some(window),
-                Some(HMENU(id::ID_OK as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = crate::fl!("label-ok-button"),
-                    message = e.to_string()
-                ))
-            })?;
+        ControlBuilder::new(window, dpi)
+            .class(windows::core::w!("BUTTON"))
+            .text(&crate::fl!("common-ok"))
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
+            .rect_raw(ok_x, ok_y, btn_w, btn_h)
+            .id(id::ID_OK)
+            .build()?;
 
-            // Cancel Button
-            let _ = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(windows::core::HSTRING::from(&crate::fl!("common-cancel")).as_ptr()),
-                WS_CHILD | WS_VISIBLE,
-                cancel_x,
-                cancel_y,
-                btn_w,
-                btn_h,
-                Some(window),
-                Some(HMENU(id::ID_CANCEL as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = crate::fl!("label-cancel-button"),
-                    message = e.to_string()
-                ))
-            })?;
+        ControlBuilder::new(window, dpi)
+            .class(windows::core::w!("BUTTON"))
+            .text(&crate::fl!("common-cancel"))
+            .style(WS_CHILD | WS_VISIBLE)
+            .rect_raw(cancel_x, cancel_y, btn_w, btn_h)
+            .id(id::ID_CANCEL)
+            .build()?;
 
-            Self::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
-        }
+        Self::apply_font_to_controls(window, &[id::ID_OK, id::ID_CANCEL], h_font);
+
         Ok(())
     }
 

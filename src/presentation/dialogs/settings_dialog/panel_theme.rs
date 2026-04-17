@@ -1,13 +1,12 @@
-use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_GROUP,
-    WS_TABSTOP, WS_VISIBLE,
+    SendMessageW, WINDOW_STYLE, WS_CHILD, WS_GROUP, WS_TABSTOP, WS_VISIBLE,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 use crate::domain::config::AppConfig as Config;
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use super::layout::scale_to_dpi as s;
@@ -27,118 +26,38 @@ pub fn create(
     parent: HWND,
     h_font: HFONT,
     dpi: u32,
-    instance: HMODULE,
     config: &Config,
 ) -> anyhow::Result<(HWND, HWND, HWND)> {
     let theme_config = config.theme.clone().unwrap_or_default();
 
-    let label_text: Vec<u16> = crate::fl!("settings-theme-label")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("STATIC"),
-            PCWSTR(label_text.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            s(16, dpi),
-            s(16, dpi),
-            s(120, dpi),
-            s(20, dpi),
-            Some(parent),
-            None,
-            Some(instance.into()),
-            None,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(crate::fl!(
-                "error-create-window-failed",
-                message = e.to_string()
-            ))
-        })?;
-    }
+    ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!("settings-theme-label"))
+        .rect(16, 16, 120, 20)
+        .build()?;
 
-    let radio_system_text: Vec<u16> = crate::fl!("settings-theme-system")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let hwnd_system = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("BUTTON"),
-            PCWSTR(radio_system_text.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON),
-            s(16, dpi),
-            s(44, dpi),
-            s(160, dpi),
-            s(24, dpi),
-            Some(parent),
-            Some(HMENU(ID_RADIO_THEME_SYSTEM as isize as *mut _)),
-            Some(instance.into()),
-            None,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(crate::fl!(
-                "error-create-window-failed",
-                message = e.to_string()
-            ))
-        })?
-    };
+    let hwnd_system = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-theme-system"))
+        .style(WS_CHILD | WS_VISIBLE | WS_GROUP | WS_TABSTOP | WINDOW_STYLE(BS_AUTORADIOBUTTON))
+        .rect(16, 44, 160, 24)
+        .id(ID_RADIO_THEME_SYSTEM)
+        .build()?;
 
-    let radio_light_text: Vec<u16> = crate::fl!("settings-theme-light")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let hwnd_light = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("BUTTON"),
-            PCWSTR(radio_light_text.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON),
-            s(16, dpi),
-            s(72, dpi),
-            s(160, dpi),
-            s(24, dpi),
-            Some(parent),
-            Some(HMENU(ID_RADIO_THEME_LIGHT as isize as *mut _)),
-            Some(instance.into()),
-            None,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(crate::fl!(
-                "error-create-window-failed",
-                message = e.to_string()
-            ))
-        })?
-    };
+    let hwnd_light = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-theme-light"))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
+        .rect(16, 72, 160, 24)
+        .id(ID_RADIO_THEME_LIGHT)
+        .build()?;
 
-    let radio_dark_text: Vec<u16> = crate::fl!("settings-theme-dark")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let hwnd_dark = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("BUTTON"),
-            PCWSTR(radio_dark_text.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON),
-            s(16, dpi),
-            s(100, dpi),
-            s(160, dpi),
-            s(24, dpi),
-            Some(parent),
-            Some(HMENU(ID_RADIO_THEME_DARK as isize as *mut _)),
-            Some(instance.into()),
-            None,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(crate::fl!(
-                "error-create-window-failed",
-                message = e.to_string()
-            ))
-        })?
-    };
+    let hwnd_dark = ControlBuilder::new(parent, dpi)
+        .class(w!("BUTTON"))
+        .text(&crate::fl!("settings-theme-dark"))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTORADIOBUTTON))
+        .rect(16, 100, 160, 24)
+        .id(ID_RADIO_THEME_DARK)
+        .build()?;
 
     unsafe {
         let (sys_chk, light_chk, dark_chk) = match theme_config.mode.as_str() {
@@ -146,33 +65,14 @@ pub fn create(
             "dark" => (BST_UNCHECKED, BST_UNCHECKED, BST_CHECKED),
             _ => (BST_CHECKED, BST_UNCHECKED, BST_UNCHECKED),
         };
-        SendMessageW(
-            hwnd_system,
-            BM_SETCHECK,
-            Some(WPARAM(sys_chk)),
-            Some(LPARAM(0)),
-        );
-        SendMessageW(
-            hwnd_light,
-            BM_SETCHECK,
-            Some(WPARAM(light_chk)),
-            Some(LPARAM(0)),
-        );
-        SendMessageW(
-            hwnd_dark,
-            BM_SETCHECK,
-            Some(WPARAM(dark_chk)),
-            Some(LPARAM(0)),
-        );
+        SendMessageW(hwnd_system, BM_SETCHECK, Some(WPARAM(sys_chk)), Some(LPARAM(0)));
+        SendMessageW(hwnd_light, BM_SETCHECK, Some(WPARAM(light_chk)), Some(LPARAM(0)));
+        SendMessageW(hwnd_dark, BM_SETCHECK, Some(WPARAM(dark_chk)), Some(LPARAM(0)));
     }
 
     DialogHelper::apply_font_to_controls(
         parent,
-        &[
-            ID_RADIO_THEME_SYSTEM,
-            ID_RADIO_THEME_LIGHT,
-            ID_RADIO_THEME_DARK,
-        ],
+        &[ID_RADIO_THEME_SYSTEM, ID_RADIO_THEME_LIGHT, ID_RADIO_THEME_DARK],
         h_font,
     );
 

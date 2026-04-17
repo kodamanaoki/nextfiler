@@ -1,14 +1,14 @@
-use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::UPDOWN_CLASS;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, HMENU, SendMessageW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WS_BORDER, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+    GetWindowTextLengthW, GetWindowTextW, SendMessageW, WINDOW_STYLE, WS_BORDER, WS_CHILD,
+    WS_TABSTOP, WS_VISIBLE,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 use crate::domain::config::AppConfig as Config;
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use super::layout::scale_to_dpi as s;
@@ -27,153 +27,46 @@ const UDM_SETPOS32: u32 = 0x0471;
 pub const UDM_GETPOS32: u32 = 0x0472;
 
 /// フォントパネルのコントロールを生成する。(hwnd_family_edit, hwnd_size_edit, hwnd_size_spin) を返す。
-pub fn create(
-    parent: HWND,
-    h_font: HFONT,
-    dpi: u32,
-    instance: HMODULE,
-    config: &Config,
-) -> anyhow::Result<(HWND, HWND, HWND)> {
+pub fn create(parent: HWND, h_font: HFONT, dpi: u32, config: &Config) -> anyhow::Result<(HWND, HWND, HWND)> {
     let theme_config = config.theme.clone().unwrap_or_default();
 
-    let family_label_text: Vec<u16> = crate::fl!("settings-font-family-label")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("STATIC"),
-            PCWSTR(family_label_text.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            s(16, dpi),
-            s(16, dpi),
-            s(100, dpi),
-            s(20, dpi),
-            Some(parent),
-            Some(HMENU(ID_FONT_FAMILY_LABEL as isize as *mut _)),
-            Some(instance.into()),
-            None,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(crate::fl!(
-                "error-create-window-failed",
-                message = e.to_string()
-            ))
-        })?;
-    }
+    ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!("settings-font-family-label"))
+        .rect(16, 16, 100, 20)
+        .id(ID_FONT_FAMILY_LABEL)
+        .build()?;
 
-    let family_init: Vec<u16> = theme_config
-        .font_family
-        .clone()
-        .unwrap_or_default()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let hwnd_family_edit = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("EDIT"),
-            PCWSTR(family_init.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP,
-            s(16, dpi),
-            s(40, dpi),
-            s(240, dpi),
-            s(24, dpi),
-            Some(parent),
-            Some(HMENU(ID_FONT_FAMILY_EDIT as isize as *mut _)),
-            Some(instance.into()),
-            None,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(crate::fl!(
-                "error-create-window-failed",
-                message = e.to_string()
-            ))
-        })?
-    };
+    let hwnd_family_edit = ControlBuilder::new(parent, dpi)
+        .class(w!("EDIT"))
+        .text(&theme_config.font_family.clone().unwrap_or_default())
+        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP)
+        .rect(16, 40, 240, 24)
+        .id(ID_FONT_FAMILY_EDIT)
+        .build()?;
 
-    let size_label_text: Vec<u16> = crate::fl!("settings-font-size-label")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("STATIC"),
-            PCWSTR(size_label_text.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            s(16, dpi),
-            s(76, dpi),
-            s(100, dpi),
-            s(20, dpi),
-            Some(parent),
-            Some(HMENU(ID_FONT_SIZE_LABEL as isize as *mut _)),
-            Some(instance.into()),
-            None,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(crate::fl!(
-                "error-create-window-failed",
-                message = e.to_string()
-            ))
-        })?;
-    }
+    ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!("settings-font-size-label"))
+        .rect(16, 76, 100, 20)
+        .id(ID_FONT_SIZE_LABEL)
+        .build()?;
 
-    let hwnd_size_edit = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("EDIT"),
-            w!(""),
-            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP,
-            s(16, dpi),
-            s(100, dpi),
-            s(60, dpi),
-            s(24, dpi),
-            Some(parent),
-            Some(HMENU(ID_FONT_SIZE_EDIT as isize as *mut _)),
-            Some(instance.into()),
-            None,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(crate::fl!(
-                "error-create-window-failed",
-                message = e.to_string()
-            ))
-        })?
-    };
+    let hwnd_size_edit = ControlBuilder::new(parent, dpi)
+        .class(w!("EDIT"))
+        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP)
+        .rect(16, 100, 60, 24)
+        .id(ID_FONT_SIZE_EDIT)
+        .build()?;
 
-    let hwnd_size_spin = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            UPDOWN_CLASS,
-            w!(""),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(UDS_AUTOBUDDY | UDS_SETBUDDYINT | UDS_ARROWKEYS),
-            0,
-            0,
-            0,
-            0,
-            Some(parent),
-            Some(HMENU(ID_FONT_SIZE_SPIN as isize as *mut _)),
-            Some(instance.into()),
-            None,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(crate::fl!(
-                "error-create-window-failed",
-                message = e.to_string()
-            ))
-        })?
-    };
+    let hwnd_size_spin = ControlBuilder::new(parent, dpi)
+        .class(UPDOWN_CLASS)
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(UDS_AUTOBUDDY | UDS_SETBUDDYINT | UDS_ARROWKEYS))
+        .rect(0, 0, 0, 0)
+        .id(ID_FONT_SIZE_SPIN)
+        .build()?;
 
     let font_size_init = theme_config.font_size.unwrap_or(12);
     unsafe {
-        SendMessageW(
-            hwnd_size_spin,
-            UDM_SETRANGE32,
-            Some(WPARAM(6)),
-            Some(LPARAM(72)),
-        );
+        SendMessageW(hwnd_size_spin, UDM_SETRANGE32, Some(WPARAM(6)), Some(LPARAM(72)));
         SendMessageW(
             hwnd_size_spin,
             UDM_SETPOS32,
@@ -184,12 +77,7 @@ pub fn create(
 
     DialogHelper::apply_font_to_controls(
         parent,
-        &[
-            ID_FONT_FAMILY_LABEL,
-            ID_FONT_FAMILY_EDIT,
-            ID_FONT_SIZE_LABEL,
-            ID_FONT_SIZE_EDIT,
-        ],
+        &[ID_FONT_FAMILY_LABEL, ID_FONT_FAMILY_EDIT, ID_FONT_SIZE_LABEL, ID_FONT_SIZE_EDIT],
         h_font,
     );
 
@@ -260,13 +148,8 @@ pub fn read_font(hwnd_family_edit: HWND, hwnd_size_spin: HWND) -> (Option<String
     };
 
     let size = unsafe {
-        let pos = SendMessageW(
-            hwnd_size_spin,
-            UDM_GETPOS32,
-            Some(WPARAM(0)),
-            Some(LPARAM(0)),
-        )
-        .0 as i32;
+        let pos = SendMessageW(hwnd_size_spin, UDM_GETPOS32, Some(WPARAM(0)), Some(LPARAM(0))).0
+            as i32;
         if pos > 0 { Some(pos) } else { None }
     };
 

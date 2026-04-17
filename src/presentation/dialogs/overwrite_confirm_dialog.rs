@@ -1,15 +1,14 @@
 use windows::Win32::Foundation::{HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CopyImage, CreateWindowExW, GetDlgItem, HICON, HMENU, IDI_WARNING, IMAGE_ICON,
-    LR_COPYDELETEORG, LR_SHARED, LoadImageW, MoveWindow, SM_CXICON, STM_SETICON, SendMessageW,
-    SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
-    WS_SYSMENU, WS_VISIBLE,
+    CopyImage, GetDlgItem, HICON, IDI_WARNING, IMAGE_ICON, LR_COPYDELETEORG, LR_SHARED,
+    LoadImageW, MoveWindow, SM_CXICON, STM_SETICON, SendMessageW, SetWindowPos, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
     BUTTON_HEIGHT, BUTTON_WIDTH, DialogHelper, scale_to_dpi,
 };
@@ -104,75 +103,36 @@ impl DialogState {
     ) -> anyhow::Result<(i32, HWND)> {
         let scale = |v: i32| scale_to_dpi(v, dpi);
 
-        let instance = unsafe {
-            GetModuleHandleW(None).map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-get-module-handle-failed",
-                    message = e.to_string()
-                ))
-            })?
-        };
-
         // 警告アイコン
         let (icon_ctrl, icon_size) = DialogHelper::create_icon_control(window, IDI_WARNING, dpi)?;
 
         // メッセージラベル（アイコン右横、SS_EDITCONTROL で \n を改行として扱う）
-        let label_text = crate::fl!("confirmation-overwrite-message", name = file_name);
-        let label_wide: Vec<u16> = label_text
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("STATIC"),
-                PCWSTR(label_wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x2000),
+        ControlBuilder::new(window, dpi)
+            .text(&crate::fl!("confirmation-overwrite-message", name = file_name))
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x2000)) // SS_EDITCONTROL
+            .rect_raw(
                 calc_label_x(icon_size, &scale),
                 scale(ICON_Y),
                 calc_label_width(icon_size, &scale),
                 scale(LABEL_HEIGHT),
-                Some(window),
-                Some(HMENU(ID_LABEL as isize as *mut _)),
-                Some(instance.into()),
-                None,
             )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = "label",
-                    message = e.to_string()
-                ))
-            })?
-        };
+            .id(ID_LABEL)
+            .build()?;
 
         // 「以降に適用」チェックボックス（複数ファイル操作時のみ、BS_AUTOCHECKBOX = 3）
         if show_checkbox {
-            let cb_text = crate::fl!("confirmation-overwrite-apply-to-all");
-            let cb_wide: Vec<u16> = cb_text.encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("BUTTON"),
-                    PCWSTR(cb_wide.as_ptr()),
-                    WS_CHILD | WS_VISIBLE | WINDOW_STYLE(3),
+            ControlBuilder::new(window, dpi)
+                .class(w!("BUTTON"))
+                .text(&crate::fl!("confirmation-overwrite-apply-to-all"))
+                .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(3))
+                .rect_raw(
                     calc_label_x(icon_size, &scale),
                     calc_checkbox_y(icon_size, &scale),
                     calc_label_width(icon_size, &scale),
                     scale(CHECKBOX_HEIGHT),
-                    Some(window),
-                    Some(HMENU(ID_APPLY_ALL as isize as *mut _)),
-                    Some(instance.into()),
-                    None,
                 )
-                .map_err(|e| {
-                    anyhow::anyhow!(crate::fl!(
-                        "error-failed-to-create",
-                        name = "checkbox",
-                        message = e.to_string()
-                    ))
-                })?
-            };
+                .id(ID_APPLY_ALL)
+                .build()?;
         }
 
         let button_area_top = calc_button_area_top(icon_size, show_checkbox, &scale);
@@ -184,25 +144,13 @@ impl DialogState {
             let btn_w = scale(BUTTON_WIDTH);
             let btn_h = scale(BUTTON_HEIGHT);
 
-            let skip_text = crate::fl!("confirmation-overwrite-skip");
-            let skip_wide: Vec<u16> = skip_text.encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("BUTTON"),
-                    PCWSTR(skip_wide.as_ptr()),
-                    WS_CHILD | WS_VISIBLE,
-                    x_positions[1],
-                    button_y,
-                    btn_w,
-                    btn_h,
-                    Some(window),
-                    Some(HMENU(ID_SKIP as isize as *mut _)),
-                    Some(instance.into()),
-                    None,
-                )
-                .map_err(|e| anyhow::anyhow!("Failed to create skip button: {}", e))?
-            };
+            ControlBuilder::new(window, dpi)
+                .class(w!("BUTTON"))
+                .text(&crate::fl!("confirmation-overwrite-skip"))
+                .style(WS_CHILD | WS_VISIBLE)
+                .rect_raw(x_positions[1], button_y, btn_w, btn_h)
+                .id(ID_SKIP)
+                .build()?;
 
             DialogHelper::create_ok_cancel_buttons(
                 window,

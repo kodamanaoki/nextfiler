@@ -1,12 +1,10 @@
-use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_VISIBLE,
-};
-use windows::core::{PCWSTR, w};
+use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WINDOW_STYLE, WS_CHILD, WS_VISIBLE};
+use windows::core::w;
 
 use crate::domain::config::AppConfig as Config;
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use super::layout::scale_to_dpi as s;
@@ -20,63 +18,19 @@ const CB_SETCURSEL: u32 = 0x014E;
 pub const CB_GETCURSEL: u32 = 0x0147;
 
 /// 言語パネルのコントロールを生成する。コンボボックスの HWND を返す。
-pub fn create(
-    parent: HWND,
-    h_font: HFONT,
-    dpi: u32,
-    instance: HMODULE,
-    config: &Config,
-) -> anyhow::Result<HWND> {
-    let label_text: Vec<u16> = crate::fl!("settings-language-label")
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("STATIC"),
-            PCWSTR(label_text.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
-            s(16, dpi),
-            s(16, dpi),
-            s(80, dpi),
-            s(20, dpi),
-            Some(parent),
-            Some(HMENU(ID_LANG_LABEL as isize as *mut _)),
-            Some(instance.into()),
-            None,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(crate::fl!(
-                "error-create-window-failed",
-                message = e.to_string()
-            ))
-        })?;
-    }
+pub fn create(parent: HWND, h_font: HFONT, dpi: u32, config: &Config) -> anyhow::Result<HWND> {
+    ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!("settings-language-label"))
+        .rect(16, 16, 80, 20)
+        .id(ID_LANG_LABEL)
+        .build()?;
 
-    let combo_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(CBS_DROPDOWNLIST);
-    let hwnd_combo = unsafe {
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("COMBOBOX"),
-            PCWSTR::null(),
-            combo_style,
-            s(16, dpi),
-            s(40, dpi),
-            s(200, dpi),
-            s(200, dpi),
-            Some(parent),
-            Some(HMENU(ID_LANG_COMBO as isize as *mut _)),
-            Some(instance.into()),
-            None,
-        )
-        .map_err(|e| {
-            anyhow::anyhow!(crate::fl!(
-                "error-create-window-failed",
-                message = e.to_string()
-            ))
-        })?
-    };
+    let hwnd_combo = ControlBuilder::new(parent, dpi)
+        .class(w!("COMBOBOX"))
+        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(CBS_DROPDOWNLIST))
+        .rect(16, 40, 200, 200)
+        .id(ID_LANG_COMBO)
+        .build()?;
 
     let ja_text: Vec<u16> = crate::fl!("settings-language-japanese")
         .encode_utf16()
@@ -99,11 +53,7 @@ pub fn create(
             Some(WPARAM(0)),
             Some(LPARAM(en_text.as_ptr() as isize)),
         );
-        let sel = if config.language.as_deref() == Some("ja") {
-            0usize
-        } else {
-            1usize
-        };
+        let sel = if config.language.as_deref() == Some("ja") { 0usize } else { 1usize };
         SendMessageW(hwnd_combo, CB_SETCURSEL, Some(WPARAM(sel)), Some(LPARAM(0)));
     }
 
@@ -152,9 +102,5 @@ pub fn read_language(hwnd_combo: HWND) -> String {
         )
         .0
     };
-    if idx == 0 {
-        "ja".to_string()
-    } else {
-        "en".to_string()
-    }
+    if idx == 0 { "ja".to_string() } else { "en".to_string() }
 }

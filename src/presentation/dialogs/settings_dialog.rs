@@ -4,7 +4,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     HTREEITEM, ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx,
     NMHDR, NMTREEVIEWW, TVE_EXPAND, TVGN_CARET, TVI_LAST, TVI_ROOT, TVIF_PARAM, TVIF_TEXT,
@@ -13,16 +12,17 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, HMENU,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetPropW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_NOTIFY, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    CallWindowProcW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetPropW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_NOTIFY, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::config::ConfigStore;
 use crate::presentation::constants::id as const_id;
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
@@ -120,15 +120,6 @@ impl DialogState {
             let _ = InitCommonControlsEx(&icce);
         }
 
-        let instance = unsafe {
-            GetModuleHandleW(None).map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-get-module-handle-failed",
-                    message = e.to_string()
-                ))
-            })?
-        };
-
         let tree_style_val = WINDOW_STYLE(
             WS_CHILD.0
                 | WS_VISIBLE.0
@@ -139,28 +130,12 @@ impl DialogState {
                 | TVS_SHOWSELALWAYS,
         );
 
-        let hwnd_tree = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                WC_TREEVIEWW,
-                w!(""),
-                tree_style_val,
-                0,
-                0,
-                s(LEFT_PANE_WIDTH, dpi),
-                s(BUTTON_AREA_TOP, dpi),
-                Some(window),
-                Some(HMENU(ID_SETTINGS_TREE as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-create-window-failed",
-                    message = e.to_string()
-                ))
-            })?
-        };
+        let hwnd_tree = ControlBuilder::new(window, dpi)
+            .class(WC_TREEVIEWW)
+            .style(tree_style_val)
+            .rect(0, 0, LEFT_PANE_WIDTH, BUTTON_AREA_TOP)
+            .id(ID_SETTINGS_TREE)
+            .build()?;
 
         DialogHelper::apply_font_to_controls(window, &[ID_SETTINGS_TREE], h_font);
 
@@ -176,29 +151,11 @@ impl DialogState {
             } else {
                 WS_CHILD | WS_CLIPSIBLINGS
             };
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("STATIC"),
-                    windows::core::PCWSTR::null(),
-                    style,
-                    right_x,
-                    0,
-                    right_w,
-                    right_h,
-                    Some(window),
-                    Some(HMENU(panel_id as isize as *mut _)),
-                    Some(instance.into()),
-                    None,
-                )
-                .map_err(|e| {
-                    anyhow::anyhow!(crate::fl!(
-                        "error-create-window-failed",
-                        message = e.to_string()
-                    ))
-                })?
-            };
-            hwnd_panels[i] = hwnd;
+            hwnd_panels[i] = ControlBuilder::new(window, dpi)
+                .style(style)
+                .rect_raw(right_x, 0, right_w, right_h)
+                .id(panel_id)
+                .build()?;
         }
 
         // ツリーノード挿入
@@ -276,24 +233,19 @@ impl DialogState {
         let config = config_store.load();
 
         let hwnd_language_combo =
-            panel_language::create(hwnd_panels[1], h_font, dpi, instance, &config)?;
+            panel_language::create(hwnd_panels[1], h_font, dpi, &config)?;
 
         let (hwnd_dual_pane_check, hwnd_tree_view_check) =
-            panel_display::create(hwnd_panels[2], h_font, dpi, instance, &config)?;
+            panel_display::create(hwnd_panels[2], h_font, dpi, &config)?;
 
         let (hwnd_theme_radio_system, hwnd_theme_radio_light, hwnd_theme_radio_dark) =
-            panel_theme::create(hwnd_panels[4], h_font, dpi, instance, &config)?;
+            panel_theme::create(hwnd_panels[4], h_font, dpi, &config)?;
 
         let (hwnd_font_family_edit, hwnd_font_size_edit, hwnd_font_size_spin) =
-            panel_font::create(hwnd_panels[5], h_font, dpi, instance, &config)?;
+            panel_font::create(hwnd_panels[5], h_font, dpi, &config)?;
 
-        let hwnd_bookmarks_listbox = panel_bookmark::create(
-            hwnd_panels[6],
-            h_font,
-            dpi,
-            instance,
-            registered_folder_manager,
-        )?;
+        let hwnd_bookmarks_listbox =
+            panel_bookmark::create(hwnd_panels[6], h_font, dpi, registered_folder_manager)?;
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         DialogHelper::create_ok_cancel_buttons(
