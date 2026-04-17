@@ -13,9 +13,6 @@ use windows::core::{PCWSTR, w};
 const ID_LABEL: i32 = 101;
 const ID_LISTBOX: i32 = 102;
 
-// ダイアログ幅（96 DPI 基準のクライアント領域）
-const DIALOG_WIDTH: i32 = 400;
-
 // リストボックス高さ（96 DPI 基準）
 const LISTBOX_HEIGHT: i32 = 148;
 
@@ -33,10 +30,6 @@ const LABEL_RIGHT_MARGIN: i32 = 12;
 const ICON_LISTBOX_MARGIN: i32 = ICON_Y; // アイコン下端〜リストボックス上端
 const ICON_BUTTON_MARGIN: i32 = ICON_Y; // アイコン下端〜ボタンエリア上端（1件時）
 const LISTBOX_BUTTON_MARGIN: i32 = 12; // リストボックス下端〜ボタンエリア上端（96 DPI 基準）
-
-// ボタン高さ・幅（dialog_helper の定数と同値）
-const BUTTON_HEIGHT: i32 = 30;
-const BUTTON_WIDTH: i32 = 96;
 
 // ボタン下の余白（96 DPI 基準）
 const BUTTON_BOTTOM_MARGIN: i32 = 12;
@@ -73,8 +66,9 @@ fn calc_dialog_height(icon_size: i32, multi: bool, scale: &impl Fn(i32) -> i32) 
         + scale(BUTTON_BOTTOM_MARGIN)
 }
 
-use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::dialog_helper::{DialogHelper, BUTTON_HEIGHT, BUTTON_WIDTH, scale_to_dpi};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+use crate::presentation::dialogs::layout_constants::DIALOG_WIDTH;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -99,7 +93,7 @@ impl DialogState {
         h_font: HFONT,
         dpi: u32,
     ) -> anyhow::Result<(i32, HWND)> {
-        let scale = |v: i32| v * dpi as i32 / 96;
+        let scale = |v: i32| scale_to_dpi(v, dpi);
 
         let instance = unsafe {
             GetModuleHandleW(None).map_err(|e| {
@@ -246,7 +240,7 @@ impl DialogHandler for DialogState {
 
     fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
         self.dpi = new_dpi;
-        let scale = |v: i32| v * new_dpi as i32 / 96;
+        let scale = |v: i32| scale_to_dpi(v, new_dpi);
         let new_icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, new_dpi) };
         self.icon_size = new_icon_size;
 
@@ -373,7 +367,7 @@ impl DialogHandler for DialogState {
     }
 
     fn button_area_top(&self) -> Option<i32> {
-        let scale = |v: i32| v * self.dpi as i32 / 96;
+        let scale = |v: i32| scale_to_dpi(v, self.dpi);
         Some(calc_button_area_top(
             self.icon_size,
             self.items.len() > 1,
@@ -394,7 +388,7 @@ impl DeleteConfirmDialog {
             let d = GetDpiForWindow(self.parent);
             if d == 0 { 96 } else { d }
         };
-        let scale = |v: i32| v * dpi as i32 / 96;
+        let scale = |v: i32| scale_to_dpi(v, dpi);
         let icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) };
         let dialog_height = calc_dialog_height(icon_size, items.len() > 1, &scale);
 

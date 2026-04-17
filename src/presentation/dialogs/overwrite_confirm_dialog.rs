@@ -10,8 +10,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::dialog_helper::{DialogHelper, BUTTON_HEIGHT, BUTTON_WIDTH, scale_to_dpi};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+use crate::presentation::dialogs::layout_constants::DIALOG_WIDTH;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -35,7 +36,6 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: isize = 1;
 
 // レイアウト定数（96 DPI 基準）
-const DIALOG_WIDTH: i32 = 400;
 const ICON_X: i32 = 12;
 const ICON_Y: i32 = 12;
 const ICON_LABEL_GAP: i32 = 16; // アイコン右端〜ラベル左端の間隔
@@ -46,8 +46,6 @@ const CHECKBOX_TOP_MARGIN: i32 = 12; // コンテンツ下端〜チェックボ�
 const CHECKBOX_HEIGHT: i32 = 20;
 const CHECKBOX_BUTTON_MARGIN: i32 = 12; // チェックボックス下端〜ボタンエリア上端（複数）
 const BUTTON_TOP_MARGIN: i32 = 12; // ボタンエリア上端〜ボタン上端
-const BUTTON_WIDTH: i32 = 96;
-const BUTTON_HEIGHT: i32 = 30;
 const BUTTON_BOTTOM_MARGIN: i32 = 12;
 
 fn calc_label_x(icon_size: i32, scale: &impl Fn(i32) -> i32) -> i32 {
@@ -102,7 +100,7 @@ impl DialogState {
         show_checkbox: bool,
         dpi: u32,
     ) -> anyhow::Result<(i32, HWND)> {
-        let scale = |v: i32| v * dpi as i32 / 96;
+        let scale = |v: i32| scale_to_dpi(v, dpi);
 
         let instance = unsafe {
             GetModuleHandleW(None).map_err(|e| {
@@ -279,7 +277,7 @@ impl DialogHandler for DialogState {
 
     fn on_dpi_changed(&mut self, window: HWND, new_dpi: u32, suggested_rect: &RECT) -> LRESULT {
         self.dpi = new_dpi;
-        let scale = |v: i32| v * new_dpi as i32 / 96;
+        let scale = |v: i32| scale_to_dpi(v, new_dpi);
         let new_icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, new_dpi) };
         self.icon_size = new_icon_size;
 
@@ -441,7 +439,7 @@ impl DialogHandler for DialogState {
     }
 
     fn button_area_top(&self) -> Option<i32> {
-        let scale = |v: i32| v * self.dpi as i32 / 96;
+        let scale = |v: i32| scale_to_dpi(v, self.dpi);
         Some(calc_button_area_top(
             self.icon_size,
             self.show_checkbox,
@@ -470,7 +468,7 @@ impl OverwriteConfirmDialog {
             let d = GetDpiForWindow(self.parent);
             if d == 0 { 96 } else { d }
         };
-        let scale = |v: i32| v * dpi as i32 / 96;
+        let scale = |v: i32| scale_to_dpi(v, dpi);
         let icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) };
         let dialog_height = calc_dialog_height(icon_size, show_all_buttons, &scale);
 

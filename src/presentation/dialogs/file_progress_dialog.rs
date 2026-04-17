@@ -1,7 +1,8 @@
 use crate::application::file_service::WM_APP_FILE_OP_CANCEL;
 use crate::domain::file_system::ProgressInfo;
-use crate::presentation::dialogs::dialog_helper::DialogHelper;
+use crate::presentation::dialogs::dialog_helper::{DialogHelper, BUTTON_HEIGHT, BUTTON_WIDTH, MARGIN_RIGHT, scale_to_dpi};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
+use crate::presentation::dialogs::layout_constants::{BASE_DPI, BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH};
 use crate::presentation::dialogs::service::ProgressDialog;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -17,13 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-/// Windows の基準 DPI（スケール 100% 時の値）
-const BASE_DPI: u32 = 96;
-
 // レイアウト定数（96 DPI 基準）
-const DIALOG_WIDTH: i32 = 400;
 const DIALOG_MARGIN_X: i32 = 12;
-const MARGIN_RIGHT: i32 = 12;
 const OPERATION_LABEL_Y: i32 = 15;
 const OPERATION_LABEL_H: i32 = 20;
 const LABEL_TO_CONTENT_MARGIN: i32 = 8;
@@ -31,10 +27,7 @@ const LAYOUT_SHIFT: i32 = OPERATION_LABEL_H + LABEL_TO_CONTENT_MARGIN;
 const ITEM_TEXT_Y: i32 = OPERATION_LABEL_Y + LAYOUT_SHIFT; // 43
 const ITEM_TEXT_H: i32 = 20;
 const PROGRESS_BAR_H: i32 = 20;
-const CANCEL_BUTTON_W: i32 = 96;
-const CANCEL_BUTTON_H: i32 = 30;
 const CANCEL_BUTTON_ID: i32 = 2; // IDCANCEL
-const BUTTON_AREA_TOP_MARGIN: i32 = 12; // ボタンエリア上端〜ボタン上端
 
 // 1ファイル用ダイアログのレイアウト定数（ファイル数バーなし、96 DPI 基準）
 // ギャップ: op_label→item_text=8px, item_text→bar=8px, bar→separator=12px, separator→button=12px
@@ -49,11 +42,6 @@ const MULTI_FILE_CANCEL_Y: i32 = 143; // MULTI_FILE_BYTES_BAR_Y(99) + PROGRESS_B
 const MULTI_FILE_DIALOG_HEIGHT: i32 = 185; // MULTI_FILE_CANCEL_Y(143) + CANCEL_BUTTON_H(30) + 12
 
 // ── 共通ヘルパー ─────────────────────────────────────────────────────────────
-
-/// 論理ピクセル値を現在の DPI に合わせて物理ピクセルに変換する
-fn scale_to_dpi(value: i32, dpi: u32) -> i32 {
-    value * dpi as i32 / BASE_DPI as i32
-}
 
 fn create_operation_label(window: HWND, instance: HMODULE, text: &str, dpi: u32) -> HWND {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
@@ -155,8 +143,8 @@ fn create_cancel_button(window: HWND, instance: HMODULE, y_base: i32, dpi: u32) 
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0), // BS_PUSHBUTTON
             x,
             scale_to_dpi(y_base, dpi),
-            scale_to_dpi(CANCEL_BUTTON_W, dpi),
-            scale_to_dpi(CANCEL_BUTTON_H, dpi),
+            scale_to_dpi(BUTTON_WIDTH, dpi),
+            scale_to_dpi(BUTTON_HEIGHT, dpi),
             Some(window),
             Some(windows::Win32::UI::WindowsAndMessaging::HMENU(
                 CANCEL_BUTTON_ID as *mut _,
@@ -362,8 +350,8 @@ impl DialogHandler for SingleFileDialogState {
                     None,
                     x_cancel,
                     scale_to_dpi(SINGLE_FILE_CANCEL_Y, dpi),
-                    scale_to_dpi(CANCEL_BUTTON_W, dpi),
-                    scale_to_dpi(CANCEL_BUTTON_H, dpi),
+                    scale_to_dpi(BUTTON_WIDTH, dpi),
+                    scale_to_dpi(BUTTON_HEIGHT, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -659,8 +647,8 @@ impl DialogHandler for MultiFileDialogState {
                     None,
                     x_cancel,
                     scale_to_dpi(MULTI_FILE_CANCEL_Y, dpi),
-                    scale_to_dpi(CANCEL_BUTTON_W, dpi),
-                    scale_to_dpi(CANCEL_BUTTON_H, dpi),
+                    scale_to_dpi(BUTTON_WIDTH, dpi),
+                    scale_to_dpi(BUTTON_HEIGHT, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
