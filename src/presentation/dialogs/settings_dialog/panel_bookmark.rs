@@ -54,21 +54,25 @@ pub fn create(
     populate(hwnd_listbox, manager);
 
     ControlBuilder::new(parent, dpi)
+        .class(windows::core::w!("BUTTON"))
         .text(&crate::fl!("settings-bookmarks-btn-add"))
         .rect(BM_BTN_ADD_X, BM_BTN_Y, BM_BTN_ADD_W, BM_BTN_H)
         .id(ID_BM_BTN_ADD)
         .build()?;
     ControlBuilder::new(parent, dpi)
+        .class(windows::core::w!("BUTTON"))
         .text(&crate::fl!("dialog-registered-folders-btn-delete"))
         .rect(BM_BTN_DELETE_X, BM_BTN_Y, BM_BTN_DELETE_W, BM_BTN_H)
         .id(ID_BM_BTN_DELETE)
         .build()?;
     ControlBuilder::new(parent, dpi)
+        .class(windows::core::w!("BUTTON"))
         .text(&crate::fl!("dialog-registered-folders-btn-up"))
         .rect(BM_BTN_UP_X, BM_BTN_Y, BM_BTN_UP_W, BM_BTN_H)
         .id(ID_BM_BTN_UP)
         .build()?;
     ControlBuilder::new(parent, dpi)
+        .class(windows::core::w!("BUTTON"))
         .text(&crate::fl!("dialog-registered-folders-btn-down"))
         .rect(BM_BTN_DOWN_X, BM_BTN_Y, BM_BTN_DOWN_W, BM_BTN_H)
         .id(ID_BM_BTN_DOWN)
