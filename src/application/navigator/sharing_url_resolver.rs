@@ -1,5 +1,5 @@
-use crate::domain::virtual_path::VirtualPath;
 use crate::domain::FileSystem;
+use crate::domain::virtual_path::VirtualPath;
 use std::path::PathBuf;
 use std::sync::Arc;
 
