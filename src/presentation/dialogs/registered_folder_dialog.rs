@@ -5,19 +5,18 @@ use std::sync::Arc;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, HMENU,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SendMessageW, SetPropW,
-    SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
-    WS_VSCROLL,
+    CallWindowProcW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, LB_ADDSTRING, LB_GETCURSEL,
+    LB_RESETCONTENT, LB_SETCURSEL, SendMessageW, SetPropW, SetWindowLongPtrW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 use crate::application::registered_folder_manager::RegisteredFolderManager;
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
@@ -67,88 +66,32 @@ impl DialogState {
         h_font: HFONT,
         dpi: u32,
     ) -> anyhow::Result<()> {
-        let instance = unsafe {
-            GetModuleHandleW(None).map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-get-module-handle-failed",
-                    message = e.to_string()
-                ))
-            })?
-        };
-
         // ListBox
-        let listbox = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0),
-                w!("LISTBOX"),
-                w!(""),
-                WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(0x0100), // LBS_NOTIFY
-                s(LISTBOX_X, dpi),
-                s(LISTBOX_Y, dpi),
-                s(LISTBOX_W, dpi),
-                s(LISTBOX_H, dpi),
-                Some(window),
-                Some(HMENU(ID_LISTBOX as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = "listbox",
-                    message = e.to_string()
-                ))
-            })?
-        };
+        let listbox = ControlBuilder::new(window, dpi)
+            .class(w!("LISTBOX"))
+            .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+            .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(0x0100)) // LBS_NOTIFY
+            .rect(LISTBOX_X, LISTBOX_Y, LISTBOX_W, LISTBOX_H)
+            .id(ID_LISTBOX)
+            .build()?;
 
         // Populate listbox
         Self::populate_listbox(listbox, manager);
 
-        macro_rules! create_btn {
-            ($label:expr, $x:expr, $y:expr, $w:expr, $h:expr, $id:expr) => {{
-                let wide: Vec<u16> = $label.encode_utf16().chain(std::iter::once(0)).collect();
-                unsafe {
-                    CreateWindowExW(
-                        WINDOW_EX_STYLE::default(),
-                        w!("BUTTON"),
-                        PCWSTR(wide.as_ptr()),
-                        WS_CHILD | WS_VISIBLE,
-                        s($x, dpi),
-                        s($y, dpi),
-                        s($w, dpi),
-                        s($h, dpi),
-                        Some(window),
-                        Some(HMENU($id as isize as *mut _)),
-                        Some(instance.into()),
-                        None,
-                    )
-                    .map_err(|e| {
-                        anyhow::anyhow!(crate::fl!(
-                            "error-failed-to-create",
-                            name = "button",
-                            message = e.to_string()
-                        ))
-                    })?
-                }
-            }};
-        }
-
-        create_btn!(
-            crate::fl!("dialog-registered-folders-btn-go"),
-            BTN_GO_X,
-            BUTTON_Y,
-            BTN_W,
-            BTN_H,
-            ID_BTN_GO
-        );
-        create_btn!(
-            crate::fl!("dialog-registered-folders-btn-close"),
-            BTN_CLOSE_X,
-            BUTTON_Y,
-            BTN_W,
-            BTN_H,
-            ID_BTN_CLOSE
-        );
+        ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("dialog-registered-folders-btn-go"))
+            .style(WS_CHILD | WS_VISIBLE)
+            .rect(BTN_GO_X, BUTTON_Y, BTN_W, BTN_H)
+            .id(ID_BTN_GO)
+            .build()?;
+        ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("dialog-registered-folders-btn-close"))
+            .style(WS_CHILD | WS_VISIBLE)
+            .rect(BTN_CLOSE_X, BUTTON_Y, BTN_W, BTN_H)
+            .id(ID_BTN_CLOSE)
+            .build()?;
 
         DialogHelper::apply_font_to_controls(
             window,

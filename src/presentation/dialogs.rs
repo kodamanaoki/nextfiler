@@ -1,4 +1,5 @@
 pub mod auth_dialog;
+pub mod control_builder;
 pub mod delete_confirm_dialog;
 pub mod dialog_helper;
 pub mod file_operation_dialog;

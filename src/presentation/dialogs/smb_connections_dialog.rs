@@ -3,7 +3,6 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_FMT, LVCF_TEXT,
     LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETSELECTEDCOUNT,
@@ -14,14 +13,15 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetDlgItem, HMENU, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 use crate::application::smb_connection_service::SmbConnectionService;
 use crate::presentation::constants::id;
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
@@ -67,15 +67,6 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        let instance = unsafe {
-            GetModuleHandleW(None).map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-get-module-handle-failed",
-                    message = e.to_string()
-                ))
-            })?
-        };
-
         // CommonControls 初期化
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
@@ -88,29 +79,12 @@ impl DialogState {
         // ListView
         let lv_style =
             WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS);
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                WC_LISTVIEWW,
-                w!(""),
-                lv_style,
-                s(LISTVIEW_X, dpi),
-                s(LISTVIEW_Y, dpi),
-                s(LISTVIEW_WIDTH, dpi),
-                s(LISTVIEW_HEIGHT, dpi),
-                Some(window),
-                Some(HMENU(ID_LISTVIEW as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = "listview",
-                    message = e.to_string()
-                ))
-            })?
-        };
+        ControlBuilder::new(window, dpi)
+            .class(WC_LISTVIEWW)
+            .style(lv_style)
+            .rect(LISTVIEW_X, LISTVIEW_Y, LISTVIEW_WIDTH, LISTVIEW_HEIGHT)
+            .id(ID_LISTVIEW)
+            .build()?;
 
         // ListView 拡張スタイル
         unsafe {
@@ -177,30 +151,13 @@ impl DialogState {
             (crate::fl!("common-close"), ID_BTN_CLOSE),
         ];
         for ((label, ctrl_id), x) in btn_labels.iter().zip(btn_xs.iter()) {
-            let text_wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
-            unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("BUTTON"),
-                    PCWSTR(text_wide.as_ptr()),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                    *x,
-                    s(BUTTON_Y, dpi),
-                    s(96, dpi),
-                    s(BUTTON_H, dpi),
-                    Some(window),
-                    Some(HMENU(*ctrl_id as isize as *mut _)),
-                    Some(instance.into()),
-                    None,
-                )
-                .map_err(|e| {
-                    anyhow::anyhow!(crate::fl!(
-                        "error-failed-to-create",
-                        name = "button",
-                        message = e.to_string()
-                    ))
-                })?;
-            }
+            ControlBuilder::new(window, dpi)
+                .class(w!("BUTTON"))
+                .text(label)
+                .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP)
+                .rect_raw(*x, s(BUTTON_Y, dpi), s(96, dpi), s(BUTTON_H, dpi))
+                .id(*ctrl_id)
+                .build()?;
         }
 
         // フォント適用

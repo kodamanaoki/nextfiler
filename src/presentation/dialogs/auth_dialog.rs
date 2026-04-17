@@ -1,3 +1,4 @@
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
@@ -9,10 +10,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 const AUTH_TIMEOUT_TIMER: usize = 10;
 const AUTH_TIMEOUT_MS: u32 = 120_000; // 120秒
@@ -48,72 +48,34 @@ impl DialogHandler for AuthDialogState {
 
     fn on_create(&mut self, window: HWND) -> LRESULT {
         self.window = window;
-        let instance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let dpi = self.dpi;
 
         // メッセージテキスト
-        let msg = crate::fl!("auth-dialog-message");
-        let msg_w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("STATIC"),
-                PCWSTR(msg_w.as_ptr()),
-                WS_CHILD | WS_VISIBLE,
-                s(TEXT_MARGIN_X, dpi),
-                s(MESSAGE_Y, dpi),
-                s(TEXT_WIDTH, dpi),
-                s(MESSAGE_H, dpi),
-                Some(window),
-                Some(HMENU(ID_MESSAGE as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .unwrap_or_default();
-        }
+        let _ = ControlBuilder::new(window, dpi)
+            .text(&crate::fl!("auth-dialog-message"))
+            .rect(TEXT_MARGIN_X, MESSAGE_Y, TEXT_WIDTH, MESSAGE_H)
+            .id(ID_MESSAGE)
+            .build();
 
         // 説明テキスト
-        let desc = crate::fl!("auth-dialog-description");
-        let desc_w: Vec<u16> = desc.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = ControlBuilder::new(window, dpi)
+            .text(&crate::fl!("auth-dialog-description"))
+            .rect(TEXT_MARGIN_X, DESCRIPTION_Y, TEXT_WIDTH, DESCRIPTION_H)
+            .id(ID_DESCRIPTION)
+            .build();
+
+        // キャンセルボタン（右端マージン 12px に揃える）
+        let x_cancel = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 1, dpi)[0];
+        let _ = ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("common-cancel"))
+            .style(WS_CHILD | WS_VISIBLE)
+            .rect_raw(x_cancel, s(CANCEL_BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
+            .id(ID_CANCEL)
+            .build();
+
+        // タイムアウトタイマー設定
         unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("STATIC"),
-                PCWSTR(desc_w.as_ptr()),
-                WS_CHILD | WS_VISIBLE,
-                s(TEXT_MARGIN_X, dpi),
-                s(DESCRIPTION_Y, dpi),
-                s(TEXT_WIDTH, dpi),
-                s(DESCRIPTION_H, dpi),
-                Some(window),
-                Some(HMENU(ID_DESCRIPTION as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .unwrap_or_default();
-
-            // キャンセルボタン（右端マージン 12px に揃える）
-            let x_cancel =
-                DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 1, dpi)[0];
-            let cancel = crate::fl!("common-cancel");
-            let cancel_w: Vec<u16> = cancel.encode_utf16().chain(std::iter::once(0)).collect();
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(cancel_w.as_ptr()),
-                WS_CHILD | WS_VISIBLE,
-                x_cancel,
-                s(CANCEL_BUTTON_Y, dpi),
-                s(96, dpi),
-                s(30, dpi),
-                Some(window),
-                Some(HMENU(ID_CANCEL as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .unwrap_or_default();
-
-            // タイムアウトタイマー設定
             let _ = SetTimer(Some(window), AUTH_TIMEOUT_TIMER, AUTH_TIMEOUT_MS, None);
         }
 

@@ -5,16 +5,16 @@ use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, CreateWindowExW, GetDlgItem, HMENU, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER,
+    SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 use crate::presentation::constants::id as const_id;
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
@@ -57,15 +57,6 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<[HWND; 4]> {
-        let instance = unsafe {
-            GetModuleHandleW(None).map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-get-module-handle-failed",
-                    message = e.to_string()
-                ))
-            })?
-        };
-
         let checkbox_defs = [
             (
                 crate::fl!("dialog-property-readonly"),
@@ -91,30 +82,13 @@ impl DialogState {
 
         let mut checkboxes = [HWND(std::ptr::null_mut()); 4];
         for (i, (text, y, id)) in checkbox_defs.iter().enumerate() {
-            let text_wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-            checkboxes[i] = unsafe {
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    w!("BUTTON"),
-                    PCWSTR(text_wide.as_ptr()),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                    s(MARGIN_LEFT, dpi),
-                    s(*y, dpi),
-                    s(CHECKBOX_WIDTH, dpi),
-                    s(CHECKBOX_HEIGHT, dpi),
-                    Some(window),
-                    Some(HMENU(*id as isize as *mut _)),
-                    Some(instance.into()),
-                    None,
-                )
-                .map_err(|e| {
-                    anyhow::anyhow!(crate::fl!(
-                        "error-failed-to-create",
-                        name = crate::fl!("label-checkbox"),
-                        message = e.to_string()
-                    ))
-                })?
-            };
+            checkboxes[i] = ControlBuilder::new(window, dpi)
+                .class(w!("BUTTON"))
+                .text(text)
+                .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32))
+                .rect(MARGIN_LEFT, *y, CHECKBOX_WIDTH, CHECKBOX_HEIGHT)
+                .id(*id)
+                .build()?;
         }
 
         // OK/Cancel ボタン（右揃え）

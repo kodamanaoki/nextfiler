@@ -1,20 +1,20 @@
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::EM_SETSEL;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem,
-    GetPropW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW,
-    SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_COMMAND, WM_KEYDOWN, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
-    WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    CallWindowProcW, DefWindowProcW, GWLP_USERDATA, GWLP_WNDPROC, GetDlgItem, GetPropW,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, MoveWindow, SendMessageW, SetPropW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
+    WM_KEYDOWN, WM_SETFONT, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP,
+    WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::application::history_manager::HistoryManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 use std::cell::RefCell;
@@ -274,41 +274,18 @@ impl DialogState {
     unsafe fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<HWND> {
         let s = |v: i32| v * dpi as i32 / 96;
 
-        let instance = unsafe {
-            GetModuleHandleW(None).map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-get-module-handle-failed",
-                    message = e.to_string()
-                ))
-            })?
-        };
-
-        // Edit Box
-        let edit_h = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0),
-                w!("EDIT"),
-                w!(""),
+        // Edit Box（幅は DIALOG_WIDTH - DIALOG_MARGIN_X * 2 を個別スケールで計算）
+        let edit_w = s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) * 2;
+        let edit_h = ControlBuilder::new(window, dpi)
+            .class(windows::core::w!("EDIT"))
+            .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+            .style(
                 WS_CHILD
                     | WS_VISIBLE
                     | WINDOW_STYLE(windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32),
-                s(DIALOG_MARGIN_X),
-                s(EDIT_Y),
-                s(DIALOG_WIDTH) - s(DIALOG_MARGIN_X) * 2,
-                s(EDIT_H),
-                Some(window),
-                None,
-                Some(instance.into()),
-                None,
             )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = crate::fl!("label-edit-control"),
-                    message = e.to_string()
-                ))
-            })?
-        };
+            .rect_raw(s(DIALOG_MARGIN_X), s(EDIT_Y), edit_w, s(EDIT_H))
+            .build()?;
 
         unsafe {
             let _ = SendMessageW(

@@ -3,22 +3,22 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, CreateWindowExW, ES_PASSWORD, GetDlgItem,
-    GetWindowTextLengthW, GetWindowTextW, HMENU, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-    SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, ES_PASSWORD, GetDlgItem, GetWindowTextLengthW,
+    GetWindowTextW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 /// BST_CHECKED: チェックされた状態
 const BST_CHECKED: isize = 1;
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 use crate::infrastructure::smb_filesystem::SmbCredential;
 use crate::presentation::constants::id;
+use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
     DialogHelper, WindowCreateParams, scale_to_dpi as s,
 };
@@ -96,268 +96,115 @@ struct DialogState {
 
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
-        let instance = unsafe {
-            GetModuleHandleW(None).map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-get-module-handle-failed",
-                    message = e.to_string()
-                ))
-            })?
-        };
-
-        macro_rules! create_static {
-            ($text:expr, $x:expr, $y:expr, $w:expr, $h:expr, $id:expr) => {{
-                let text_wide: Vec<u16> = $text.encode_utf16().chain(std::iter::once(0)).collect();
-                unsafe {
-                    CreateWindowExW(
-                        WINDOW_EX_STYLE::default(),
-                        w!("STATIC"),
-                        PCWSTR(text_wide.as_ptr()),
-                        WS_CHILD | WS_VISIBLE,
-                        s($x, dpi),
-                        s($y, dpi),
-                        s($w, dpi),
-                        s($h, dpi),
-                        Some(window),
-                        Some(HMENU($id as isize as *mut _)),
-                        Some(instance.into()),
-                        None,
-                    )
-                    .map_err(|e| {
-                        anyhow::anyhow!(crate::fl!(
-                            "error-failed-to-create",
-                            name = "static",
-                            message = e.to_string()
-                        ))
-                    })?
-                }
-            }};
-        }
-
-        macro_rules! create_edit {
-            ($x:expr, $y:expr, $w:expr, $h:expr, $id:expr, $extra_style:expr) => {{
-                unsafe {
-                    CreateWindowExW(
-                        WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0),
-                        w!("EDIT"),
-                        w!(""),
-                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | $extra_style,
-                        s($x, dpi),
-                        s($y, dpi),
-                        s($w, dpi),
-                        s($h, dpi),
-                        Some(window),
-                        Some(HMENU($id as isize as *mut _)),
-                        Some(instance.into()),
-                        None,
-                    )
-                    .map_err(|e| {
-                        anyhow::anyhow!(crate::fl!(
-                            "error-failed-to-create",
-                            name = "edit",
-                            message = e.to_string()
-                        ))
-                    })?
-                }
-            }};
-        }
-
-        macro_rules! create_checkbox {
-            ($text:expr, $x:expr, $y:expr, $w:expr, $h:expr, $id:expr) => {{
-                let text_wide: Vec<u16> = $text.encode_utf16().chain(std::iter::once(0)).collect();
-                unsafe {
-                    CreateWindowExW(
-                        WINDOW_EX_STYLE::default(),
-                        w!("BUTTON"),
-                        PCWSTR(text_wide.as_ptr()),
-                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
-                        s($x, dpi),
-                        s($y, dpi),
-                        s($w, dpi),
-                        s($h, dpi),
-                        Some(window),
-                        Some(HMENU($id as isize as *mut _)),
-                        Some(instance.into()),
-                        None,
-                    )
-                    .map_err(|e| {
-                        anyhow::anyhow!(crate::fl!(
-                            "error-failed-to-create",
-                            name = "checkbox",
-                            message = e.to_string()
-                        ))
-                    })?
-                }
-            }};
-        }
+        let edit_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+        let checkbox_style =
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_AUTOCHECKBOX as u32);
 
         // サーバー行
-        create_static!(
-            crate::fl!("smb-connect-dialog-server"),
-            MARGIN_LEFT,
-            SERVER_Y + 2,
-            LABEL_WIDTH,
-            20,
-            ID_SERVER_LABEL
-        );
-        create_edit!(
-            EDIT_X,
-            SERVER_Y,
-            EDIT_WIDTH,
-            EDIT_HEIGHT,
-            ID_SERVER_EDIT,
-            WINDOW_STYLE(0)
-        );
+        ControlBuilder::new(window, dpi)
+            .text(&crate::fl!("smb-connect-dialog-server"))
+            .rect(MARGIN_LEFT, SERVER_Y + 2, LABEL_WIDTH, 20)
+            .id(ID_SERVER_LABEL)
+            .build()?;
+        ControlBuilder::new(window, dpi)
+            .class(w!("EDIT"))
+            .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+            .style(edit_style)
+            .rect(EDIT_X, SERVER_Y, EDIT_WIDTH, EDIT_HEIGHT)
+            .id(ID_SERVER_EDIT)
+            .build()?;
 
         // 共有名行
-        create_static!(
-            crate::fl!("smb-connect-dialog-share"),
-            MARGIN_LEFT,
-            SHARE_Y + 2,
-            LABEL_WIDTH,
-            20,
-            ID_SHARE_LABEL
-        );
-        create_edit!(
-            EDIT_X,
-            SHARE_Y,
-            EDIT_WIDTH,
-            EDIT_HEIGHT,
-            ID_SHARE_EDIT,
-            WINDOW_STYLE(0)
-        );
+        ControlBuilder::new(window, dpi)
+            .text(&crate::fl!("smb-connect-dialog-share"))
+            .rect(MARGIN_LEFT, SHARE_Y + 2, LABEL_WIDTH, 20)
+            .id(ID_SHARE_LABEL)
+            .build()?;
+        ControlBuilder::new(window, dpi)
+            .class(w!("EDIT"))
+            .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+            .style(edit_style)
+            .rect(EDIT_X, SHARE_Y, EDIT_WIDTH, EDIT_HEIGHT)
+            .id(ID_SHARE_EDIT)
+            .build()?;
 
         // 「認証情報を指定する」チェックボックス
-        create_checkbox!(
-            crate::fl!("smb-connect-dialog-use-credentials"),
-            MARGIN_LEFT,
-            USE_CREDS_Y,
-            CHECKBOX_WIDTH,
-            EDIT_HEIGHT,
-            ID_USE_CREDS
-        );
+        ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("smb-connect-dialog-use-credentials"))
+            .style(checkbox_style)
+            .rect(MARGIN_LEFT, USE_CREDS_Y, CHECKBOX_WIDTH, EDIT_HEIGHT)
+            .id(ID_USE_CREDS)
+            .build()?;
 
         // 認証情報フィールド — 初期状態は無効
-        create_static!(
-            crate::fl!("smb-connect-dialog-username"),
-            MARGIN_LEFT_CRED,
-            USER_Y + 2,
-            80,
-            20,
-            ID_USER_LABEL
-        );
-        create_edit!(
-            EDIT_X,
-            USER_Y,
-            EDIT_WIDTH,
-            EDIT_HEIGHT,
-            ID_USER_EDIT,
-            WINDOW_STYLE(0)
-        );
+        ControlBuilder::new(window, dpi)
+            .text(&crate::fl!("smb-connect-dialog-username"))
+            .rect(MARGIN_LEFT_CRED, USER_Y + 2, 80, 20)
+            .id(ID_USER_LABEL)
+            .build()?;
+        ControlBuilder::new(window, dpi)
+            .class(w!("EDIT"))
+            .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+            .style(edit_style)
+            .rect(EDIT_X, USER_Y, EDIT_WIDTH, EDIT_HEIGHT)
+            .id(ID_USER_EDIT)
+            .build()?;
 
-        create_static!(
-            crate::fl!("smb-connect-dialog-password"),
-            MARGIN_LEFT_CRED,
-            PASS_Y + 2,
-            80,
-            20,
-            ID_PASS_LABEL
-        );
-        create_edit!(
-            EDIT_X,
-            PASS_Y,
-            EDIT_WIDTH,
-            EDIT_HEIGHT,
-            ID_PASS_EDIT,
-            WINDOW_STYLE(ES_PASSWORD as u32)
-        );
+        ControlBuilder::new(window, dpi)
+            .text(&crate::fl!("smb-connect-dialog-password"))
+            .rect(MARGIN_LEFT_CRED, PASS_Y + 2, 80, 20)
+            .id(ID_PASS_LABEL)
+            .build()?;
+        ControlBuilder::new(window, dpi)
+            .class(w!("EDIT"))
+            .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+            .style(edit_style | WINDOW_STYLE(ES_PASSWORD as u32))
+            .rect(EDIT_X, PASS_Y, EDIT_WIDTH, EDIT_HEIGHT)
+            .id(ID_PASS_EDIT)
+            .build()?;
 
-        create_static!(
-            crate::fl!("smb-connect-dialog-domain"),
-            MARGIN_LEFT_CRED,
-            DOMAIN_Y + 2,
-            80,
-            20,
-            ID_DOMAIN_LABEL
-        );
-        create_edit!(
-            EDIT_X,
-            DOMAIN_Y,
-            EDIT_WIDTH,
-            EDIT_HEIGHT,
-            ID_DOMAIN_EDIT,
-            WINDOW_STYLE(0)
-        );
+        ControlBuilder::new(window, dpi)
+            .text(&crate::fl!("smb-connect-dialog-domain"))
+            .rect(MARGIN_LEFT_CRED, DOMAIN_Y + 2, 80, 20)
+            .id(ID_DOMAIN_LABEL)
+            .build()?;
+        ControlBuilder::new(window, dpi)
+            .class(w!("EDIT"))
+            .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+            .style(edit_style)
+            .rect(EDIT_X, DOMAIN_Y, EDIT_WIDTH, EDIT_HEIGHT)
+            .id(ID_DOMAIN_EDIT)
+            .build()?;
 
         // 「認証情報を保存する」チェックボックス
-        create_checkbox!(
-            crate::fl!("smb-connect-dialog-save-credentials"),
-            MARGIN_LEFT,
-            SAVE_CREDS_Y,
-            CHECKBOX_WIDTH,
-            EDIT_HEIGHT,
-            ID_SAVE_CREDS
-        );
+        ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("smb-connect-dialog-save-credentials"))
+            .style(checkbox_style)
+            .rect(MARGIN_LEFT, SAVE_CREDS_Y, CHECKBOX_WIDTH, EDIT_HEIGHT)
+            .id(ID_SAVE_CREDS)
+            .build()?;
 
         // 接続ボタン / キャンセルボタン（右端マージン 12px に揃える）
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
         let (x_connect, x_cancel) = (btn_xs[0], btn_xs[1]);
 
-        let connect_label = crate::fl!("smb-connect-dialog-connect");
-        let connect_wide: Vec<u16> = connect_label
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(connect_wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
-                x_connect,
-                s(BUTTON_Y, dpi),
-                s(96, dpi),
-                s(30, dpi),
-                Some(window),
-                Some(HMENU(ID_CONNECT as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = "connect button",
-                    message = e.to_string()
-                ))
-            })?;
+        ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("smb-connect-dialog-connect"))
+            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
+            .rect_raw(x_connect, s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
+            .id(ID_CONNECT)
+            .build()?;
 
-            let cancel_label = crate::fl!("common-cancel");
-            let cancel_wide: Vec<u16> = cancel_label
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                w!("BUTTON"),
-                PCWSTR(cancel_wide.as_ptr()),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                x_cancel,
-                s(BUTTON_Y, dpi),
-                s(96, dpi),
-                s(30, dpi),
-                Some(window),
-                Some(HMENU(ID_CANCEL_BTN as isize as *mut _)),
-                Some(instance.into()),
-                None,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!(crate::fl!(
-                    "error-failed-to-create",
-                    name = "cancel button",
-                    message = e.to_string()
-                ))
-            })?;
-        }
+        ControlBuilder::new(window, dpi)
+            .class(w!("BUTTON"))
+            .text(&crate::fl!("common-cancel"))
+            .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP)
+            .rect_raw(x_cancel, s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi))
+            .id(ID_CANCEL_BTN)
+            .build()?;
 
         // フォント適用
         DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, h_font);
