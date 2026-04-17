@@ -40,14 +40,8 @@ pub(super) async fn exists_async(fs: &SharePointFileSystem, path: &Path) -> Resu
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(false);
     }
-
-    if !response.status().is_success() {
-        let err_body = response.text().await.unwrap_or_default();
-        return Err(AppError::SharePointError(format!(
-            "Graph API error: {}",
-            err_body
-        )));
-    }
+    graph_api_utils::check_graph_response(response, "Graph API error", AppError::SharePointError)
+        .await?;
 
     Ok(true)
 }
@@ -86,14 +80,12 @@ pub(super) async fn get_item_async(
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(AppError::PathNotFound(path.display().to_string()));
     }
-
-    if !response.status().is_success() {
-        let err_body = response.text().await.unwrap_or_default();
-        return Err(AppError::SharePointError(format!(
-            "Graph API error: {}",
-            err_body
-        )));
-    }
+    let response = graph_api_utils::check_graph_response(
+        response,
+        "Graph API error",
+        AppError::SharePointError,
+    )
+    .await?;
 
     let gi: GraphItem = response
         .json()
@@ -163,14 +155,12 @@ pub(super) async fn create_dir_async(
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-    if !response.status().is_success() {
-        let err_body = response.text().await.unwrap_or_default();
-        return Err(AppError::SharePointError(format!(
-            "Failed to create directory: {}",
-            err_body
-        )));
-    }
+    graph_api_utils::check_graph_response(
+        response,
+        "Failed to create directory",
+        AppError::SharePointError,
+    )
+    .await?;
 
     Ok(())
 }
@@ -208,14 +198,12 @@ pub(super) async fn create_file_async(
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-    if !response.status().is_success() {
-        let err_body = response.text().await.unwrap_or_default();
-        return Err(AppError::SharePointError(format!(
-            "Failed to create file: {}",
-            err_body
-        )));
-    }
+    graph_api_utils::check_graph_response(
+        response,
+        "Failed to create file",
+        AppError::SharePointError,
+    )
+    .await?;
 
     let full_item_path = if item_path.is_empty() {
         name.to_string()
@@ -300,14 +288,12 @@ pub(super) async fn copy_item_async(
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-    if !response.status().is_success() {
-        let err_body = response.text().await.unwrap_or_default();
-        return Err(AppError::SharePointError(format!(
-            "Failed to copy item: {}",
-            err_body
-        )));
-    }
+    let response = graph_api_utils::check_graph_response(
+        response,
+        "Failed to copy item",
+        AppError::SharePointError,
+    )
+    .await?;
 
     // Monitor progress if 202 Accepted and Location header is present
     #[allow(clippy::collapsible_if)]
@@ -342,14 +328,12 @@ pub(super) async fn copy_item_async(
                     .send()
                     .await
                     .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-                if !monitor_response.status().is_success() {
-                    let err_body = monitor_response.text().await.unwrap_or_default();
-                    return Err(AppError::SharePointError(format!(
-                        "Monitor polling failed: {}",
-                        err_body
-                    )));
-                }
+                let monitor_response = graph_api_utils::check_graph_response(
+                    monitor_response,
+                    "Monitor polling failed",
+                    AppError::SharePointError,
+                )
+                .await?;
 
                 let monitor_data: GraphMonitorResponse = monitor_response
                     .json()
@@ -457,14 +441,12 @@ pub(super) async fn move_item_async(
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-    if !response.status().is_success() {
-        let err_body = response.text().await.unwrap_or_default();
-        return Err(AppError::SharePointError(format!(
-            "Failed to move item: {}",
-            err_body
-        )));
-    }
+    graph_api_utils::check_graph_response(
+        response,
+        "Failed to move item",
+        AppError::SharePointError,
+    )
+    .await?;
 
     Ok(())
 }
@@ -506,14 +488,12 @@ pub(super) async fn list_directory_async(
         .send()
         .await
         .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-    if !response.status().is_success() {
-        let err_body = response.text().await.unwrap_or_default();
-        return Err(AppError::SharePointError(format!(
-            "Graph API error: {}",
-            err_body
-        )));
-    }
+    let response = graph_api_utils::check_graph_response(
+        response,
+        "Graph API error",
+        AppError::SharePointError,
+    )
+    .await?;
 
     let json: GraphResponse<GraphItem> = response
         .json()
