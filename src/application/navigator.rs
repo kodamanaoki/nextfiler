@@ -1,10 +1,12 @@
 mod filesystem_router;
 mod navigation_history;
 mod path_resolver;
+mod sharing_url_resolver;
 
 pub use filesystem_router::FileSystemRouter;
 pub use navigation_history::NavigationHistory;
 pub use path_resolver::PathResolver;
+pub use sharing_url_resolver::SharingUrlResolver;
 
 use crate::application::auth_service::AuthService;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
@@ -96,7 +98,7 @@ impl Navigator {
 
         // 共有リンク（/:f:/s/、/:f:/g/ 等）でナビゲートした場合、解決済みの正規 URL に差し替える。
         // 共有リンクのまま current_path に格納すると parent() が誤解析してしまうため。
-        let path = self.resolve_sharing_url(path);
+        let path = SharingUrlResolver::resolve(path, &self.current_fs);
 
         self.history.push(path.clone());
         self.current_path = path;
@@ -170,23 +172,6 @@ impl Navigator {
             .resolve(&path, &self.current_fs, &self.current_path)?;
         self.current_path = path;
         self.list_current()
-    }
-
-    /// 共有リンク URL（/:f:/s/、/:f:/g/ 等）を正規 URL に解決する。
-    /// SharePoint・OneDrive どちらの共有リンクも同一ロジックで処理する。
-    fn resolve_sharing_url(&self, path: VirtualPath) -> VirtualPath {
-        let url = match &path {
-            VirtualPath::SharePoint { url } | VirtualPath::OneDrive { url }
-                if VirtualPath::is_sharepoint_sharing_url(url) =>
-            {
-                url.clone()
-            }
-            _ => return path,
-        };
-        self.current_fs
-            .resolve_canonical_path(&PathBuf::from(&url))
-            .map(|p| VirtualPath::from_string(&p.to_string_lossy()))
-            .unwrap_or(path)
     }
 
     /// パスに対応する `FileSystem` 実装を返す。
