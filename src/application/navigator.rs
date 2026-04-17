@@ -142,7 +142,7 @@ impl Navigator {
 
     pub fn go_back(&mut self) -> Result<Vec<FileItem>, AppError> {
         if let Some(path) = self.history.back() {
-            let path: VirtualPath = path.clone();
+            let path = path.clone();
             self.apply_path(path)
         } else {
             self.list_current()
@@ -151,7 +151,7 @@ impl Navigator {
 
     pub fn go_forward(&mut self) -> Result<Vec<FileItem>, AppError> {
         if let Some(path) = self.history.forward() {
-            let path: VirtualPath = path.clone();
+            let path = path.clone();
             self.apply_path(path)
         } else {
             self.list_current()
@@ -200,20 +200,28 @@ mod tests {
 
     use crate::tests::mocks::{MockArchiveProvider, MockFactory, MockFileSystem};
 
-    #[test]
-    fn test_navigator_new() {
-        let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
-        let nav = Navigator::new(
+    fn make_navigator(
+        fs: Arc<dyn FileSystem>,
+        start_path: &str,
+        providers: Vec<Arc<dyn ArchiveProvider>>,
+    ) -> Navigator {
+        Navigator::new(
             fs.clone(),
-            fs.clone(),
+            fs,
             None,
             None,
             None,
             None,
             Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\"),
-        );
+            providers,
+            PathBuf::from(start_path),
+        )
+    }
+
+    #[test]
+    fn test_navigator_new() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
+        let nav = make_navigator(fs, "C:\\", vec![]);
 
         assert_eq!(
             nav.get_current_path(),
@@ -224,17 +232,7 @@ mod tests {
     #[test]
     fn test_navigator_set_path_success() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test", "C:\\test\\subdir"]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\test"),
-        );
+        let mut nav = make_navigator(fs, "C:\\test", vec![]);
 
         let result = nav.set_path(VirtualPath::from_physical(PathBuf::from(
             "C:\\test\\subdir",
@@ -249,17 +247,7 @@ mod tests {
     #[test]
     fn test_navigator_set_path_nonexistent() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\test"),
-        );
+        let mut nav = make_navigator(fs, "C:\\test", vec![]);
 
         let result = nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\nonexistent")));
         assert!(result.is_err());
@@ -272,17 +260,7 @@ mod tests {
     #[test]
     fn test_navigator_go_up() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\subdir", "C:\\test"]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\test\\subdir"),
-        );
+        let mut nav = make_navigator(fs, "C:\\test\\subdir", vec![]);
 
         let result = nav.go_up();
         assert!(result.is_ok());
@@ -295,17 +273,7 @@ mod tests {
     #[test]
     fn test_navigator_list_drives() {
         let fs = Arc::new(MockFileSystem::new(vec![]));
-        let nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\"),
-        );
+        let nav = make_navigator(fs, "C:\\", vec![]);
 
         let drives = nav.list_drives().expect("Failed to list drives");
         assert_eq!(drives, vec!["C:\\"]);
@@ -314,17 +282,7 @@ mod tests {
     #[test]
     fn test_navigator_list_current() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test"]));
-        let nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\test"),
-        );
+        let nav = make_navigator(fs, "C:\\test", vec![]);
 
         let items = nav.list_current().expect("Failed to list current");
         // MockFileSystem returns 1 dummy file "dummy.txt"
@@ -337,17 +295,7 @@ mod tests {
         let fs = Arc::new(MockFileSystem::new(vec![
             "C:\\a", "C:\\b", "C:\\c", "C:\\d",
         ]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\a"),
-        );
+        let mut nav = make_navigator(fs, "C:\\a", vec![]);
 
         nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
             .unwrap();
@@ -409,17 +357,10 @@ mod tests {
     #[test]
     fn test_enter_archive_transitions() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test", "C:\\test\\data.zip"]));
-        let provider = Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>;
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![provider],
-            PathBuf::from("C:\\test"),
+        let mut nav = make_navigator(
+            fs,
+            "C:\\test",
+            vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
         );
 
         // 1. アーカイブ内に移動 (ルート)
@@ -445,17 +386,7 @@ mod tests {
     #[test]
     fn test_history_navigation_edge_cases() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\a"),
-        );
+        let mut nav = make_navigator(fs, "C:\\a", vec![]);
 
         // 初期状態で戻る/進む
         assert!(!nav.can_go_back());
@@ -479,17 +410,10 @@ mod tests {
     #[test]
     fn test_set_path_nonexistent_archive_internal() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\data.zip"]));
-
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
+        let mut nav = make_navigator(
+            fs,
+            "C:\\test",
             vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
-            PathBuf::from("C:\\test"),
         );
 
         let archive_path = VirtualPath::Archive {
@@ -509,16 +433,10 @@ mod tests {
     #[test]
     fn test_enter_archive_no_provider() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\data.unknown"]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
+        let mut nav = make_navigator(
+            fs,
+            "C:\\test",
             vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>],
-            PathBuf::from("C:\\test"),
         );
 
         let archive_path = VirtualPath::Archive {
@@ -539,17 +457,7 @@ mod tests {
     #[test]
     fn test_navigator_normalization() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\test", "C:\\test\\subdir"]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\test"),
-        );
+        let mut nav = make_navigator(fs, "C:\\test", vec![]);
 
         // Use a path with ".."
         let p = VirtualPath::Physical(PathBuf::from("C:\\test\\subdir\\.."));
@@ -566,17 +474,7 @@ mod tests {
     #[test]
     fn test_navigator_root_relative_resolution() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\", "C:\\test"]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\test"),
-        );
+        let mut nav = make_navigator(fs, "C:\\test", vec![]);
 
         // Navigate using root-relative path "\"
         let p = VirtualPath::Physical(PathBuf::from("\\"));
@@ -593,17 +491,7 @@ mod tests {
     #[test]
     fn test_navigator_restore_history() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\a"),
-        );
+        let mut nav = make_navigator(fs, "C:\\a", vec![]);
 
         let history = vec![
             VirtualPath::from_physical(PathBuf::from("C:\\a")),
@@ -624,17 +512,7 @@ mod tests {
     #[test]
     fn test_sharepoint_not_authenticated() {
         let fs = Arc::new(MockFileSystem::new(vec![]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\"),
-        );
+        let mut nav = make_navigator(fs, "C:\\", vec![]);
 
         let result = nav.set_path(VirtualPath::SharePoint {
             url: "example|Documents|subfolder".to_string(),
@@ -692,17 +570,7 @@ mod tests {
     #[test]
     fn test_go_back_when_list_fails() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\a"),
-        );
+        let mut nav = make_navigator(fs.clone(), "C:\\a", vec![]);
 
         nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
             .unwrap();
@@ -716,17 +584,7 @@ mod tests {
     #[test]
     fn test_go_forward_when_list_fails() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\a"),
-        );
+        let mut nav = make_navigator(fs.clone(), "C:\\a", vec![]);
 
         nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
             .unwrap();
@@ -741,17 +599,7 @@ mod tests {
     #[test]
     fn test_restore_history_out_of_bounds_index() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\a"),
-        );
+        let mut nav = make_navigator(fs, "C:\\a", vec![]);
 
         let initial_path = nav.get_current_path().clone();
         let (initial_hist, initial_idx) = nav.get_history();
@@ -768,17 +616,7 @@ mod tests {
     #[test]
     fn test_restore_history_empty_history() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\a"]));
-        let mut nav = Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\a"),
-        );
+        let mut nav = make_navigator(fs, "C:\\a", vec![]);
 
         let initial_path = nav.get_current_path().clone();
 
@@ -790,18 +628,7 @@ mod tests {
     // ─── OneDrive ナビゲーションテスト（Issue #71）──────────────────────────
 
     fn make_onedrive_nav() -> Navigator {
-        let fs = Arc::new(MockFileSystem::new(vec!["C:\\"]));
-        Navigator::new(
-            fs.clone(),
-            fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            Box::new(MockFactory),
-            vec![],
-            PathBuf::from("C:\\"),
-        )
+        make_navigator(Arc::new(MockFileSystem::new(vec!["C:\\"])), "C:\\", vec![])
     }
 
     #[test]
