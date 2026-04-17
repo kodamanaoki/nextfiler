@@ -65,14 +65,33 @@ pub fn create(
             "dark" => (BST_UNCHECKED, BST_UNCHECKED, BST_CHECKED),
             _ => (BST_CHECKED, BST_UNCHECKED, BST_UNCHECKED),
         };
-        SendMessageW(hwnd_system, BM_SETCHECK, Some(WPARAM(sys_chk)), Some(LPARAM(0)));
-        SendMessageW(hwnd_light, BM_SETCHECK, Some(WPARAM(light_chk)), Some(LPARAM(0)));
-        SendMessageW(hwnd_dark, BM_SETCHECK, Some(WPARAM(dark_chk)), Some(LPARAM(0)));
+        SendMessageW(
+            hwnd_system,
+            BM_SETCHECK,
+            Some(WPARAM(sys_chk)),
+            Some(LPARAM(0)),
+        );
+        SendMessageW(
+            hwnd_light,
+            BM_SETCHECK,
+            Some(WPARAM(light_chk)),
+            Some(LPARAM(0)),
+        );
+        SendMessageW(
+            hwnd_dark,
+            BM_SETCHECK,
+            Some(WPARAM(dark_chk)),
+            Some(LPARAM(0)),
+        );
     }
 
     DialogHelper::apply_font_to_controls(
         parent,
-        &[ID_RADIO_THEME_SYSTEM, ID_RADIO_THEME_LIGHT, ID_RADIO_THEME_DARK],
+        &[
+            ID_RADIO_THEME_SYSTEM,
+            ID_RADIO_THEME_LIGHT,
+            ID_RADIO_THEME_DARK,
+        ],
         h_font,
     );
 

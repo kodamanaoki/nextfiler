@@ -214,26 +214,25 @@ impl DialogState {
                 hwnd_tree,
                 TVM_EXPAND,
                 Some(WPARAM(TVE_EXPAND.0 as usize)),
-                Some(LPARAM(h_general.0 as isize)),
+                Some(LPARAM(h_general.0)),
             );
             SendMessageW(
                 hwnd_tree,
                 TVM_EXPAND,
                 Some(WPARAM(TVE_EXPAND.0 as usize)),
-                Some(LPARAM(h_appearance.0 as isize)),
+                Some(LPARAM(h_appearance.0)),
             );
             SendMessageW(
                 hwnd_tree,
                 TVM_SELECTITEM,
                 Some(WPARAM(TVGN_CARET as usize)),
-                Some(LPARAM(h_general.0 as isize)),
+                Some(LPARAM(h_general.0)),
             );
         }
 
         let config = config_store.load();
 
-        let hwnd_language_combo =
-            panel_language::create(hwnd_panels[1], h_font, dpi, &config)?;
+        let hwnd_language_combo = panel_language::create(hwnd_panels[1], h_font, dpi, &config)?;
 
         let (hwnd_dual_pane_check, hwnd_tree_view_check) =
             panel_display::create(hwnd_panels[2], h_font, dpi, &config)?;

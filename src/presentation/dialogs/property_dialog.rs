@@ -58,10 +58,26 @@ struct DialogState {
 impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<[HWND; 4]> {
         let checkbox_defs = [
-            (crate::fl!("dialog-property-readonly"), CHECKBOX_Y0, ID_CHK_READONLY),
-            (crate::fl!("dialog-property-hidden"), CHECKBOX_Y1, ID_CHK_HIDDEN),
-            (crate::fl!("dialog-property-system"), CHECKBOX_Y2, ID_CHK_SYSTEM),
-            (crate::fl!("dialog-property-archive"), CHECKBOX_Y3, ID_CHK_ARCHIVE),
+            (
+                crate::fl!("dialog-property-readonly"),
+                CHECKBOX_Y0,
+                ID_CHK_READONLY,
+            ),
+            (
+                crate::fl!("dialog-property-hidden"),
+                CHECKBOX_Y1,
+                ID_CHK_HIDDEN,
+            ),
+            (
+                crate::fl!("dialog-property-system"),
+                CHECKBOX_Y2,
+                ID_CHK_SYSTEM,
+            ),
+            (
+                crate::fl!("dialog-property-archive"),
+                CHECKBOX_Y3,
+                ID_CHK_ARCHIVE,
+            ),
         ];
 
         let mut checkboxes = [HWND(std::ptr::null_mut()); 4];

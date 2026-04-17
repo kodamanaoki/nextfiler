@@ -44,12 +44,29 @@ pub fn create(
         .build()?;
 
     unsafe {
-        let dual_check = if config.window.is_dual_pane { BST_CHECKED } else { BST_UNCHECKED };
-        SendMessageW(hwnd_dual_pane, BM_SETCHECK, Some(WPARAM(dual_check)), Some(LPARAM(0)));
+        let dual_check = if config.window.is_dual_pane {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            hwnd_dual_pane,
+            BM_SETCHECK,
+            Some(WPARAM(dual_check)),
+            Some(LPARAM(0)),
+        );
 
-        let tree_check =
-            if config.window.show_tree_view { BST_CHECKED } else { BST_UNCHECKED };
-        SendMessageW(hwnd_tree_view, BM_SETCHECK, Some(WPARAM(tree_check)), Some(LPARAM(0)));
+        let tree_check = if config.window.show_tree_view {
+            BST_CHECKED
+        } else {
+            BST_UNCHECKED
+        };
+        SendMessageW(
+            hwnd_tree_view,
+            BM_SETCHECK,
+            Some(WPARAM(tree_check)),
+            Some(LPARAM(0)),
+        );
     }
 
     DialogHelper::apply_font_to_controls(parent, &[ID_CHECK_DUAL_PANE, ID_CHECK_TREE_VIEW], h_font);
@@ -86,10 +103,22 @@ pub fn reposition(hwnd_dual_pane: HWND, hwnd_tree_view: HWND, dpi: u32) {
 pub fn read_values(hwnd_dual_pane: HWND, hwnd_tree_view: HWND) -> (bool, bool) {
     use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
     let dual = unsafe {
-        SendMessageW(hwnd_dual_pane, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize
+        SendMessageW(
+            hwnd_dual_pane,
+            BM_GETCHECK,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        )
+        .0 as usize
     };
     let tree = unsafe {
-        SendMessageW(hwnd_tree_view, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize
+        SendMessageW(
+            hwnd_tree_view,
+            BM_GETCHECK,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        )
+        .0 as usize
     };
     (dual == BST_CHECKED, tree == BST_CHECKED)
 }

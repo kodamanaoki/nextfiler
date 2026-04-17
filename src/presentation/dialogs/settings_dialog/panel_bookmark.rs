@@ -43,7 +43,9 @@ pub fn create(
 ) -> anyhow::Result<HWND> {
     let hwnd_listbox = ControlBuilder::new(parent, dpi)
         .class(windows::core::w!("LISTBOX"))
-        .ex_style(windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
+        .ex_style(windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(
+            WS_EX_CLIENTEDGE.0,
+        ))
         .style(WS_CHILD | WS_VISIBLE | WS_VSCROLL | WINDOW_STYLE(0x0100)) // LBS_NOTIFY
         .rect(BM_LISTBOX_X, BM_LISTBOX_Y, BM_LISTBOX_W, BM_LISTBOX_H)
         .id(ID_BM_LISTBOX)

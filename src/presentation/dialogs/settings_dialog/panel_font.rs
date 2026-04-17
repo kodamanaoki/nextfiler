@@ -27,7 +27,12 @@ const UDM_SETPOS32: u32 = 0x0471;
 pub const UDM_GETPOS32: u32 = 0x0472;
 
 /// フォントパネルのコントロールを生成する。(hwnd_family_edit, hwnd_size_edit, hwnd_size_spin) を返す。
-pub fn create(parent: HWND, h_font: HFONT, dpi: u32, config: &Config) -> anyhow::Result<(HWND, HWND, HWND)> {
+pub fn create(
+    parent: HWND,
+    h_font: HFONT,
+    dpi: u32,
+    config: &Config,
+) -> anyhow::Result<(HWND, HWND, HWND)> {
     let theme_config = config.theme.clone().unwrap_or_default();
 
     ControlBuilder::new(parent, dpi)
@@ -59,14 +64,21 @@ pub fn create(parent: HWND, h_font: HFONT, dpi: u32, config: &Config) -> anyhow:
 
     let hwnd_size_spin = ControlBuilder::new(parent, dpi)
         .class(UPDOWN_CLASS)
-        .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(UDS_AUTOBUDDY | UDS_SETBUDDYINT | UDS_ARROWKEYS))
+        .style(
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(UDS_AUTOBUDDY | UDS_SETBUDDYINT | UDS_ARROWKEYS),
+        )
         .rect(0, 0, 0, 0)
         .id(ID_FONT_SIZE_SPIN)
         .build()?;
 
     let font_size_init = theme_config.font_size.unwrap_or(12);
     unsafe {
-        SendMessageW(hwnd_size_spin, UDM_SETRANGE32, Some(WPARAM(6)), Some(LPARAM(72)));
+        SendMessageW(
+            hwnd_size_spin,
+            UDM_SETRANGE32,
+            Some(WPARAM(6)),
+            Some(LPARAM(72)),
+        );
         SendMessageW(
             hwnd_size_spin,
             UDM_SETPOS32,
@@ -77,7 +89,12 @@ pub fn create(parent: HWND, h_font: HFONT, dpi: u32, config: &Config) -> anyhow:
 
     DialogHelper::apply_font_to_controls(
         parent,
-        &[ID_FONT_FAMILY_LABEL, ID_FONT_FAMILY_EDIT, ID_FONT_SIZE_LABEL, ID_FONT_SIZE_EDIT],
+        &[
+            ID_FONT_FAMILY_LABEL,
+            ID_FONT_FAMILY_EDIT,
+            ID_FONT_SIZE_LABEL,
+            ID_FONT_SIZE_EDIT,
+        ],
         h_font,
     );
 
@@ -148,8 +165,13 @@ pub fn read_font(hwnd_family_edit: HWND, hwnd_size_spin: HWND) -> (Option<String
     };
 
     let size = unsafe {
-        let pos = SendMessageW(hwnd_size_spin, UDM_GETPOS32, Some(WPARAM(0)), Some(LPARAM(0))).0
-            as i32;
+        let pos = SendMessageW(
+            hwnd_size_spin,
+            UDM_GETPOS32,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        )
+        .0 as i32;
         if pos > 0 { Some(pos) } else { None }
     };
 

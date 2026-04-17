@@ -282,9 +282,7 @@ impl DialogState {
             .style(
                 WS_CHILD
                     | WS_VISIBLE
-                    | WINDOW_STYLE(
-                        windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32,
-                    ),
+                    | WINDOW_STYLE(windows::Win32::UI::WindowsAndMessaging::ES_AUTOHSCROLL as u32),
             )
             .rect_raw(s(DIALOG_MARGIN_X), s(EDIT_Y), edit_w, s(EDIT_H))
             .build()?;

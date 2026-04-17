@@ -127,7 +127,12 @@ impl DialogState {
             .class(w!("LISTBOX"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
             .style(listbox_style)
-            .rect_raw(scale(20), calc_listbox_y(icon_size, &scale), scale(360), scale(LISTBOX_HEIGHT))
+            .rect_raw(
+                scale(20),
+                calc_listbox_y(icon_size, &scale),
+                scale(360),
+                scale(LISTBOX_HEIGHT),
+            )
             .id(ID_LISTBOX)
             .build()?;
 

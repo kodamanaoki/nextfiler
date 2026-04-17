@@ -2,9 +2,9 @@ use windows::Win32::Foundation::{HWND, LRESULT, RECT};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CopyImage, GetDlgItem, HICON, IDI_WARNING, IMAGE_ICON, LR_COPYDELETEORG, LR_SHARED,
-    LoadImageW, MoveWindow, SM_CXICON, STM_SETICON, SendMessageW, SetWindowPos, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    CopyImage, GetDlgItem, HICON, IDI_WARNING, IMAGE_ICON, LR_COPYDELETEORG, LR_SHARED, LoadImageW,
+    MoveWindow, SM_CXICON, STM_SETICON, SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -108,7 +108,10 @@ impl DialogState {
 
         // メッセージラベル（アイコン右横、SS_EDITCONTROL で \n を改行として扱う）
         ControlBuilder::new(window, dpi)
-            .text(&crate::fl!("confirmation-overwrite-message", name = file_name))
+            .text(&crate::fl!(
+                "confirmation-overwrite-message",
+                name = file_name
+            ))
             .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x2000)) // SS_EDITCONTROL
             .rect_raw(
                 calc_label_x(icon_size, &scale),
