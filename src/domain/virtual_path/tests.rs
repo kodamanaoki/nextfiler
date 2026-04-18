@@ -1499,20 +1499,16 @@ fn test_parent_onedrive_business_sharing_link_nested() {
         url: "https://contoso-my.sharepoint.com/:f:/g/personal/user_contoso_com/AbCdEfGh"
             .to_string(),
     };
-    // segments = [":f:", "g", "personal", "user_contoso_com", "AbCdEfGh"] (5セグメント)
-    // → 4セグメントの親 URL が返る（business threshold = 3 を超えているため）
-    let parent = od.parent();
-    assert!(
-        parent.is_some(),
-        "5セグメントの Business 共有リンクには親が存在する"
-    );
-    let VirtualPath::OneDrive { url: parent_url } = parent.unwrap() else {
-        panic!("parent() は OneDrive を返す");
-    };
-    assert!(
-        parent_url.starts_with("https://contoso-my.sharepoint.com/"),
-        "親 URL は同じホストを持つ: {}",
-        parent_url
+    // segments (decoded) = [":f:", "g", "personal", "user_contoso_com", "AbCdEfGh"] (5セグメント)
+    // parent() は末尾を除いた4セグメントを再エンコードして URL を構築する。
+    // ":f:" → "%3Af%3A" にエンコードされることを含め完全一致で検証する。
+    assert_eq!(
+        od.parent(),
+        Some(VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/%3Af%3A/g/personal/user_contoso_com"
+                .to_string(),
+        }),
+        "5セグメントの Business 共有リンクの parent() は末尾セグメントを除いた URL を返す"
     );
 }
 
