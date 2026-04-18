@@ -1262,8 +1262,7 @@ fn test_from_string_encoded_slash_in_segment_becomes_separator() {
         panic!("Must be SharePoint, got: {:?}", result);
     };
     assert_eq!(
-        stored,
-        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/File/Name.txt",
+        stored, "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/File/Name.txt",
         "%2F in segment is decoded and becomes a real path separator"
     );
 }
@@ -1278,8 +1277,7 @@ fn test_from_string_double_percent_encoding_idempotent() {
         panic!("Must be SharePoint, got: {:?}", result);
     };
     assert_eq!(
-        stored,
-        "https://contoso.sharepoint.com/sites/Team/Docs/Report%2520Q1.xlsx",
+        stored, "https://contoso.sharepoint.com/sites/Team/Docs/Report%2520Q1.xlsx",
         "%2520 must remain as %2520 (idempotent double-encoding)"
     );
 }
@@ -1291,8 +1289,7 @@ fn test_normalize_https_url_encoded_slash_idempotent() {
         "https://contoso.sharepoint.com/sites/Team/File%2FName.txt",
     );
     assert_eq!(
-        result,
-        "https://contoso.sharepoint.com/sites/Team/File%2FName.txt",
+        result, "https://contoso.sharepoint.com/sites/Team/File%2FName.txt",
         "normalize_https_url_for_input must preserve %2F within a segment"
     );
 }
@@ -1360,8 +1357,7 @@ fn test_from_string_multiple_query_params_id_not_first() {
         panic!("Must be OneDrive, got: {:?}", result);
     };
     assert_eq!(
-        stored,
-        "https://contoso-my.sharepoint.com/personal/user/Documents/Folder1",
+        stored, "https://contoso-my.sharepoint.com/personal/user/Documents/Folder1",
         "`id` param must be resolved even when not the first query parameter"
     );
 }
@@ -1434,14 +1430,14 @@ fn test_from_string_sharepoint_host_only_is_sharepoint() {
 fn test_is_sharepoint_sharing_url_various_type_prefixes() {
     // 各種ファイルタイプのプレフィックス（:u:, :w:, :x:, :p:, :b:）はすべて共有リンクと判定される
     let sharing_urls = [
-        "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx",  // フォルダ
-        "https://contoso.sharepoint.com/:u:/s/Team/AbCdEfGhIj?e=xxxx",  // ファイル
-        "https://contoso.sharepoint.com/:b:/s/Team/AbCdEfGhIj?e=xxxx",  // OneNote
-        "https://contoso.sharepoint.com/:w:/s/Team/AbCdEfGhIj?e=xxxx",  // Word
-        "https://contoso.sharepoint.com/:x:/s/Team/AbCdEfGhIj?e=xxxx",  // Excel
-        "https://contoso.sharepoint.com/:p:/s/Team/AbCdEfGhIj?e=xxxx",  // PowerPoint
-        "https://contoso-my.sharepoint.com/:f:/g/personal/user/AbCd",   // 個人用 OneDrive
-        "https://1drv.ms/f/c/abc123def456",                               // 短縮リンク
+        "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx", // フォルダ
+        "https://contoso.sharepoint.com/:u:/s/Team/AbCdEfGhIj?e=xxxx", // ファイル
+        "https://contoso.sharepoint.com/:b:/s/Team/AbCdEfGhIj?e=xxxx", // OneNote
+        "https://contoso.sharepoint.com/:w:/s/Team/AbCdEfGhIj?e=xxxx", // Word
+        "https://contoso.sharepoint.com/:x:/s/Team/AbCdEfGhIj?e=xxxx", // Excel
+        "https://contoso.sharepoint.com/:p:/s/Team/AbCdEfGhIj?e=xxxx", // PowerPoint
+        "https://contoso-my.sharepoint.com/:f:/g/personal/user/AbCd",  // 個人用 OneDrive
+        "https://1drv.ms/f/c/abc123def456",                            // 短縮リンク
     ];
     for url in &sharing_urls {
         assert!(
@@ -1457,7 +1453,7 @@ fn test_is_sharepoint_sharing_url_false_cases() {
     // 共有リンクではない URL は false を返す
     let non_sharing = [
         "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
-        "https://contoso.sharepoint.com/sites/:Team/Docs",  // /: はあるが :/s/ がない
+        "https://contoso.sharepoint.com/sites/:Team/Docs", // /: はあるが :/s/ がない
         "https://contoso.sharepoint.com/:f:/r/Team/AbCdEf", // :/r/ は未対応
         "https://contoso-my.sharepoint.com/personal/user/Documents",
         "C:\\local\\path",
