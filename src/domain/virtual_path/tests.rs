@@ -1435,6 +1435,111 @@ fn test_from_string_sharepoint_host_only_is_sharepoint() {
     );
 }
 
+// ─────────────────────────────────────────────────────────────────────
+// Issue #279: parent() の Archive内ルート・OneDrive共有リンク境界値テスト
+// ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_parent_archive_root_level_file() {
+    // ルート直下のファイルから parent() → Archive ルート（internal_path が空）が返る
+    let a = VirtualPath::Archive {
+        archive_path: PathBuf::from("C:\\data.zip"),
+        internal_path: PathBuf::from("file.txt"),
+    };
+    assert_eq!(
+        a.parent(),
+        Some(VirtualPath::Archive {
+            archive_path: PathBuf::from("C:\\data.zip"),
+            internal_path: PathBuf::new(),
+        }),
+        "ルート直下ファイルの parent() は Archive ルートを返す"
+    );
+}
+
+#[test]
+fn test_parent_archive_dot_internal_path() {
+    // internal_path = "." はルートと同様に扱われ、Physical 親フォルダが返る
+    let a = VirtualPath::Archive {
+        archive_path: PathBuf::from("C:\\data.zip"),
+        internal_path: PathBuf::from("."),
+    };
+    assert_eq!(
+        a.parent(),
+        Some(VirtualPath::Physical(PathBuf::from("C:\\"))),
+        "internal_path='.' は空と同様に Archive ルートとして扱い、Physical 親を返す"
+    );
+}
+
+#[test]
+fn test_parent_physical_drive_root() {
+    // C:\ の parent() は None ではなく Shell(PC フォルダ GUID) が返る
+    // → バックナビゲーションがドライブルートで止まらず PC フォルダへ遷移できることを保証
+    let drive_root = VirtualPath::Physical(PathBuf::from("C:\\"));
+    let parent = drive_root.parent();
+    assert_eq!(
+        parent,
+        Some(VirtualPath::Shell(
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()
+        )),
+        "C:\\ の parent() は PC フォルダ (Shell GUID) を返す"
+    );
+    // PC フォルダからは上に行けない（無限ループしない）
+    assert_eq!(
+        parent.unwrap().parent(),
+        None,
+        "Shell(PC GUID) の parent() は None"
+    );
+}
+
+#[test]
+fn test_parent_onedrive_business_sharing_link_nested() {
+    // Business 形式の共有リンク URL（/:f:/g/ プレフィックス）の深いパスから
+    // parent() を呼ぶと上位セグメントの URL が返る
+    let od = VirtualPath::OneDrive {
+        url: "https://contoso-my.sharepoint.com/:f:/g/personal/user_contoso_com/AbCdEfGh"
+            .to_string(),
+    };
+    // segments = [":f:", "g", "personal", "user_contoso_com", "AbCdEfGh"] (5セグメント)
+    // → 4セグメントの親 URL が返る（business threshold = 3 を超えているため）
+    let parent = od.parent();
+    assert!(
+        parent.is_some(),
+        "5セグメントの Business 共有リンクには親が存在する"
+    );
+    let VirtualPath::OneDrive { url: parent_url } = parent.unwrap() else {
+        panic!("parent() は OneDrive を返す");
+    };
+    assert!(
+        parent_url.starts_with("https://contoso-my.sharepoint.com/"),
+        "親 URL は同じホストを持つ: {}",
+        parent_url
+    );
+}
+
+#[test]
+fn test_parent_onedrive_business_sharing_link_boundary() {
+    // Business 形式で segments.len() == 3 のとき parent() は None を返す
+    // （Business のルート閾値 = 3）
+    let od_at_threshold = VirtualPath::OneDrive {
+        url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents".to_string(),
+    };
+    assert_eq!(
+        od_at_threshold.parent(),
+        None,
+        "Business OneDrive: 3セグメントは parent() が None（ルート）"
+    );
+
+    // 4セグメントはまだ親がある
+    let od_above_threshold = VirtualPath::OneDrive {
+        url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/Folder"
+            .to_string(),
+    };
+    assert!(
+        od_above_threshold.parent().is_some(),
+        "Business OneDrive: 4セグメントは parent() が Some"
+    );
+}
+
 // --- is_sharepoint_sharing_url: 境界値 ---
 
 #[test]
