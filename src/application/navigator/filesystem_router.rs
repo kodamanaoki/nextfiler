@@ -201,6 +201,24 @@ mod tests {
 
     // ─── テスト用モック ────────────────────────────────────────────────────
 
+    /// factory.create() の呼び出し回数を記録する ArchiveFileSystemFactory
+    struct TrackingFactory {
+        create_count: Arc<Mutex<usize>>,
+    }
+
+    impl crate::domain::archive_provider::ArchiveFileSystemFactory for TrackingFactory {
+        fn create(&self, _: PathBuf, _: Arc<dyn ArchiveProvider>) -> Arc<dyn FileSystem> {
+            *self.create_count.lock().unwrap() += 1;
+            Arc::new(MockFileSystem::new(vec![]))
+        }
+
+        fn clone_box(&self) -> Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory> {
+            Box::new(TrackingFactory {
+                create_count: self.create_count.clone(),
+            })
+        }
+    }
+
     struct MockProvider {
         token: AuthToken,
     }
@@ -295,17 +313,24 @@ mod tests {
 
     #[test]
     fn shell_existing_returns_shell_fs() {
-        let mut router = make_router(None);
-        let local = router.local_fs();
-        let shell_path = VirtualPath::Shell("::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}".to_string());
-        let result = router
-            .resolve(&shell_path, &local, &dummy_physical())
-            .unwrap();
-        // shell_fs と同じ TypeId を持つことで shell_fs が返ったと判断できる
-        assert_eq!(
-            result.fs_type_id(),
-            std::any::TypeId::of::<MockFileSystem>()
+        // ローカルにArcを保持してptr_eqで実体同一性を確認する
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let shell_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![
+            "::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}",
+        ]));
+        let mut router = FileSystemRouter::new(
+            local_fs.clone(),
+            shell_fs.clone(),
+            None,
+            None,
+            None,
+            None,
+            Box::new(MockFactory),
+            vec![Arc::new(MockArchiveProvider)],
         );
+        let shell_path = VirtualPath::Shell("::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}".to_string());
+        let result = router.resolve(&shell_path, &local_fs, &dummy_physical()).unwrap();
+        assert!(Arc::ptr_eq(&result, &shell_fs));
     }
 
     #[test]
@@ -324,15 +349,28 @@ mod tests {
 
     #[test]
     fn archive_new_creates_fs() {
-        let mut router = make_router(None);
-        let local = router.local_fs();
+        // TrackingFactory で factory.create() が実際に1回呼ばれることを検証する
+        let create_count = Arc::new(Mutex::new(0usize));
+        let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let mut router = FileSystemRouter::new(
+            local_fs.clone(),
+            Arc::new(MockFileSystem::new(vec![])),
+            None,
+            None,
+            None,
+            None,
+            Box::new(TrackingFactory {
+                create_count: create_count.clone(),
+            }),
+            vec![Arc::new(MockArchiveProvider)],
+        );
         // internal_path を空にすることで MockFileSystem::exists() が true を返す
         let path = VirtualPath::Archive {
             archive_path: PathBuf::from("archive.zip"),
             internal_path: PathBuf::new(),
         };
-        let result = router.resolve(&path, &local, &dummy_physical());
-        assert!(result.is_ok());
+        router.resolve(&path, &local_fs, &dummy_physical()).unwrap();
+        assert_eq!(*create_count.lock().unwrap(), 1, "factory.create() は1回だけ呼ばれるべき");
     }
 
     #[test]
