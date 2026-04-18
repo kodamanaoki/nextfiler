@@ -233,6 +233,8 @@ mod tests {
         /// disconnect() が返す結果（None = Ok(())）
         disconnect_result: Option<String>,
         connect_calls: RefCell<Vec<(String, String)>>,
+        /// connect() に渡された credential の (username, password) を記録する
+        last_credential: RefCell<Option<(String, String)>>,
     }
 
     impl MockSmbDriver {
@@ -241,6 +243,7 @@ mod tests {
                 connect_result: None,
                 disconnect_result: None,
                 connect_calls: RefCell::new(vec![]),
+                last_credential: RefCell::new(None),
             }
         }
 
@@ -249,6 +252,7 @@ mod tests {
                 connect_result: Some(msg.to_string()),
                 disconnect_result: None,
                 connect_calls: RefCell::new(vec![]),
+                last_credential: RefCell::new(None),
             }
         }
 
@@ -257,6 +261,7 @@ mod tests {
                 connect_result: None,
                 disconnect_result: Some(msg.to_string()),
                 connect_calls: RefCell::new(vec![]),
+                last_credential: RefCell::new(None),
             }
         }
     }
@@ -266,11 +271,13 @@ mod tests {
             &self,
             server: &str,
             share: &str,
-            _credential: Option<&SmbCredential>,
+            credential: Option<&SmbCredential>,
         ) -> Result<(), AppError> {
             self.connect_calls
                 .borrow_mut()
                 .push((server.to_string(), share.to_string()));
+            *self.last_credential.borrow_mut() =
+                credential.map(|c| (c.username.clone(), c.password.clone()));
             match &self.connect_result {
                 Some(e) => Err(AppError::SmbConnectionError {
                     message: e.to_string(),
@@ -398,6 +405,12 @@ mod tests {
         let calls = driver.connect_calls.borrow();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0], ("fileserver".to_string(), "projects".to_string()));
+
+        // 保存済みの username / password が実際に渡されたことを検証する
+        let cred = driver.last_credential.borrow();
+        let (username, password) = cred.as_ref().expect("credential が渡されていない");
+        assert_eq!(username, "user1");
+        assert_eq!(password, "secret");
     }
 
     /// reconnect(): 接続失敗時にエラーが返却される
