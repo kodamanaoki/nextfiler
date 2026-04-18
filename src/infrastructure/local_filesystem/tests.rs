@@ -455,8 +455,14 @@ fn test_rename_collision_auto_renames() {
         "rename with collision should succeed via FOF_RENAMEONCOLLISION: {:?}",
         result
     );
-    assert!(!source.exists(), "source file should no longer exist after rename");
-    assert!(collision.exists(), "pre-existing collision file must remain untouched");
+    assert!(
+        !source.exists(),
+        "source file should no longer exist after rename"
+    );
+    assert!(
+        collision.exists(),
+        "pre-existing collision file must remain untouched"
+    );
 }
 
 #[test]
@@ -469,12 +475,16 @@ fn test_rename_nonexistent_source_returns_error() {
     let fs = LocalFileSystem::new();
 
     let result = fs.rename(&nonexistent, "new_name.txt", None);
-    assert!(result.is_err(), "rename of nonexistent file should return an error");
+    assert!(
+        result.is_err(),
+        "rename of nonexistent file should return an error"
+    );
 }
 
 #[test]
-fn test_delete_items_nonexistent_path_is_silently_skipped() {
-    // SHCreateItemFromParsingName が失敗するパスはスキップされ、全体はエラーにならない
+fn test_delete_items_only_nonexistent_path_returns_error() {
+    // SHCreateItemFromParsingName は存在しないパスでも Shell アイテムを生成するが、
+    // PerformOperations でファイルが見つからずエラーになる
     let _com = ComGuard::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
@@ -484,15 +494,15 @@ fn test_delete_items_nonexistent_path_is_silently_skipped() {
 
     let result = fs.delete_items(&[nonexistent], None, None, None);
     assert!(
-        result.is_ok(),
-        "delete of nonexistent path should succeed (silently skipped): {:?}",
-        result
+        result.is_err(),
+        "delete of only nonexistent path should return an error"
     );
 }
 
 #[test]
 fn test_delete_items_continues_after_nonexistent_path() {
-    // 存在しないパスと存在するパスが混在しても、存在するファイルは削除される
+    // 存在しないパスと存在するパスが混在した場合、PerformOperations は成功し
+    // 存在するファイルは削除される（個別の失敗は全体エラーを引き起こさない）
     let _com = ComGuard::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let temp_path = temp_dir.path();
@@ -504,7 +514,11 @@ fn test_delete_items_continues_after_nonexistent_path() {
     let fs = LocalFileSystem::new();
     let result = fs.delete_items(&[nonexistent, existing.clone()], None, None, None);
 
-    assert!(result.is_ok(), "delete should succeed even with nonexistent path mixed in: {:?}", result);
+    assert!(
+        result.is_ok(),
+        "delete should succeed even with nonexistent path mixed in: {:?}",
+        result
+    );
     assert!(!existing.exists(), "existing file should be deleted");
 }
 
