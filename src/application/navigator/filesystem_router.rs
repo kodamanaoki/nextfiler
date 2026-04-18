@@ -187,3 +187,287 @@ impl FileSystemRouter {
         self.onedrive_business_fs = Some(fs);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
+    use crate::tests::mocks::archive_mock::{MockArchiveProvider, MockFactory};
+    use crate::tests::mocks::file_system_mock::MockFileSystem;
+    use std::sync::Mutex;
+    use std::time::{Duration, SystemTime};
+
+    // ─── テスト用モック ────────────────────────────────────────────────────
+
+    struct MockProvider {
+        token: AuthToken,
+    }
+
+    impl AuthTokenProvider for MockProvider {
+        fn login(&self, _: &AuthConfig, _: Option<isize>) -> Result<AuthToken, AppError> {
+            Ok(self.token.clone())
+        }
+        fn refresh(&self, _: &AuthConfig, _: &str) -> Result<AuthToken, AppError> {
+            Ok(self.token.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct MockStorage {
+        stored: Mutex<Option<AuthToken>>,
+    }
+
+    impl TokenStorage for MockStorage {
+        fn save(&self, token: &AuthToken) -> Result<(), AppError> {
+            *self.stored.lock().unwrap() = Some(token.clone());
+            Ok(())
+        }
+        fn load(&self) -> Result<Option<AuthToken>, AppError> {
+            Ok(self.stored.lock().unwrap().clone())
+        }
+        fn clear(&self) -> Result<(), AppError> {
+            *self.stored.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    fn make_auth_service(logged_in: bool) -> Arc<AuthService> {
+        let token = AuthToken {
+            access_token: "test-token".to_string(),
+            refresh_token: Some("refresh".to_string()),
+            expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
+            user_display_name: None,
+            user_email: None,
+        };
+        let config = AuthConfig {
+            client_id: "test-client".to_string(),
+            tenant_id: "test-tenant".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::SharePoint,
+        };
+        let svc = AuthService::new(
+            Arc::new(MockProvider { token }),
+            Arc::new(MockStorage::default()),
+            config,
+        );
+        if logged_in {
+            svc.start_login(None).unwrap();
+        }
+        Arc::new(svc)
+    }
+
+    /// shell_fs には "::{GUID}" パスが存在するものとして構築する
+    fn make_router(sharepoint_fs: Option<Arc<dyn FileSystem>>) -> FileSystemRouter {
+        let local_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]));
+        let shell_fs = Arc::new(MockFileSystem::new(vec!["::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}"]));
+        FileSystemRouter::new(
+            local_fs,
+            shell_fs,
+            sharepoint_fs,
+            None,
+            None,
+            None,
+            Box::new(MockFactory),
+            vec![Arc::new(MockArchiveProvider)],
+        )
+    }
+
+    fn dummy_physical() -> VirtualPath {
+        VirtualPath::Physical(PathBuf::from("C:\\"))
+    }
+
+    // ─── Physical ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn physical_returns_local_fs() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::Physical(PathBuf::from("C:\\Users"));
+        let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
+        assert!(Arc::ptr_eq(&result, &local));
+    }
+
+    // ─── Shell ────────────────────────────────────────────────────────────
+
+    #[test]
+    fn shell_existing_returns_shell_fs() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let shell_path =
+            VirtualPath::Shell("::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}".to_string());
+        let result = router.resolve(&shell_path, &local, &dummy_physical()).unwrap();
+        // shell_fs と同じ TypeId を持つことで shell_fs が返ったと判断できる
+        assert_eq!(result.fs_type_id(), std::any::TypeId::of::<MockFileSystem>());
+    }
+
+    #[test]
+    fn shell_missing_returns_path_not_found() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let shell_path = VirtualPath::Shell("::{NONEXISTENT}".to_string());
+        let err = router
+            .resolve(&shell_path, &local, &dummy_physical())
+            .err()
+            .expect("expected error");
+        assert!(matches!(err, AppError::PathNotFound(_)));
+    }
+
+    // ─── Archive ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn archive_new_creates_fs() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        // internal_path を空にすることで MockFileSystem::exists() が true を返す
+        let path = VirtualPath::Archive {
+            archive_path: PathBuf::from("archive.zip"),
+            internal_path: PathBuf::new(),
+        };
+        let result = router.resolve(&path, &local, &dummy_physical());
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn archive_same_path_reuses_current_fs() {
+        let archive_path = PathBuf::from("archive.zip");
+        let mut router = make_router(None);
+        let archive_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let current_path = VirtualPath::Archive {
+            archive_path: archive_path.clone(),
+            internal_path: PathBuf::new(),
+        };
+        let target_path = VirtualPath::Archive {
+            archive_path: archive_path.clone(),
+            internal_path: PathBuf::new(),
+        };
+        // current_fs として archive_fs を渡す → 同じアーカイブなので再利用される
+        let result = router
+            .resolve(&target_path, &archive_fs, &current_path)
+            .unwrap();
+        assert!(Arc::ptr_eq(&result, &archive_fs));
+    }
+
+    #[test]
+    fn archive_no_provider_returns_error() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        // .rar は MockArchiveProvider が未対応
+        let path = VirtualPath::Archive {
+            archive_path: PathBuf::from("archive.rar"),
+            internal_path: PathBuf::new(),
+        };
+        let err = router
+            .resolve(&path, &local, &dummy_physical())
+            .err()
+            .expect("expected error");
+        assert!(matches!(err, AppError::ArchiveError(_)));
+    }
+
+    // ─── SharePoint ───────────────────────────────────────────────────────
+
+    #[test]
+    fn sharepoint_pre_injected_returns_fs() {
+        let mock_sp: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let mut router = make_router(Some(mock_sp.clone()));
+        let local = router.local_fs();
+        let path = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team".to_string(),
+        };
+        let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
+        assert!(Arc::ptr_eq(&result, &mock_sp));
+    }
+
+    #[test]
+    fn sharepoint_not_configured_returns_error() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team".to_string(),
+        };
+        let err = router
+            .resolve(&path, &local, &dummy_physical())
+            .err()
+            .expect("expected error");
+        assert!(matches!(err, AppError::SharePointError(_)));
+    }
+
+    #[test]
+    fn sharepoint_unauthenticated_returns_error() {
+        let local_fs = Arc::new(MockFileSystem::new(vec![]));
+        let shell_fs = Arc::new(MockFileSystem::new(vec![]));
+        let mut router = FileSystemRouter::new(
+            local_fs.clone(),
+            shell_fs,
+            None,
+            Some(make_auth_service(false)), // 未ログイン
+            None,
+            None,
+            Box::new(MockFactory),
+            vec![],
+        );
+        let path = VirtualPath::SharePoint {
+            url: "https://contoso.sharepoint.com/sites/Team".to_string(),
+        };
+        let err = router
+            .resolve(&path, &(local_fs as Arc<dyn FileSystem>), &dummy_physical())
+            .err()
+            .expect("expected error");
+        assert!(matches!(err, AppError::SharePointError(_)));
+    }
+
+    // ─── OneDrive ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn onedrive_personal_injected_returns_fs() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let mock_od: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        router.inject_onedrive_personal_fs(mock_od.clone());
+        let path = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents/folder".to_string(),
+        };
+        let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
+        assert!(Arc::ptr_eq(&result, &mock_od));
+    }
+
+    #[test]
+    fn onedrive_business_injected_returns_fs() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let mock_od: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        router.inject_onedrive_business_fs(mock_od.clone());
+        let path = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user/Documents".to_string(),
+        };
+        let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
+        assert!(Arc::ptr_eq(&result, &mock_od));
+    }
+
+    #[test]
+    fn onedrive_personal_unauthenticated_returns_error() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::OneDrive {
+            url: "https://onedrive.live.com/Documents".to_string(),
+        };
+        let err = router
+            .resolve(&path, &local, &dummy_physical())
+            .err()
+            .expect("expected error");
+        assert!(matches!(err, AppError::OneDriveError(_)));
+    }
+
+    #[test]
+    fn onedrive_business_unauthenticated_returns_error() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::OneDrive {
+            url: "https://contoso-my.sharepoint.com/personal/user/Documents".to_string(),
+        };
+        let err = router
+            .resolve(&path, &local, &dummy_physical())
+            .err()
+            .expect("expected error");
+        assert!(matches!(err, AppError::OneDriveError(_)));
+    }
+}
