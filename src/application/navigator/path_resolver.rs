@@ -97,20 +97,15 @@ mod tests {
     // UNCパスの `..` を正規化する（ドライブ補完は行わない）
     #[test]
     fn normalize_unc_path_resolves_dotdot() {
-        let result = PathResolver::normalize(
-            &phys(r"C:\current"),
-            phys(r"\\server\share\foo\..\bar"),
-        );
+        let result =
+            PathResolver::normalize(&phys(r"C:\current"), phys(r"\\server\share\foo\..\bar"));
         assert_eq!(result, phys(r"\\server\share\bar"));
     }
 
     // UNCパスの `..` がサーバー共有より上に行こうとしても留まる
     #[test]
     fn normalize_unc_dotdot_cannot_exceed_share_root() {
-        let result = PathResolver::normalize(
-            &phys(r"C:\current"),
-            phys(r"\\server\share\..\.."),
-        );
+        let result = PathResolver::normalize(&phys(r"C:\current"), phys(r"\\server\share\..\.."));
         assert_eq!(result, phys(r"\\server\share"));
     }
 }
