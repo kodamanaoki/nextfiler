@@ -329,7 +329,9 @@ mod tests {
             vec![Arc::new(MockArchiveProvider)],
         );
         let shell_path = VirtualPath::Shell("::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}".to_string());
-        let result = router.resolve(&shell_path, &local_fs, &dummy_physical()).unwrap();
+        let result = router
+            .resolve(&shell_path, &local_fs, &dummy_physical())
+            .unwrap();
         assert!(Arc::ptr_eq(&result, &shell_fs));
     }
 
@@ -370,7 +372,11 @@ mod tests {
             internal_path: PathBuf::new(),
         };
         router.resolve(&path, &local_fs, &dummy_physical()).unwrap();
-        assert_eq!(*create_count.lock().unwrap(), 1, "factory.create() は1回だけ呼ばれるべき");
+        assert_eq!(
+            *create_count.lock().unwrap(),
+            1,
+            "factory.create() は1回だけ呼ばれるべき"
+        );
     }
 
     #[test]
