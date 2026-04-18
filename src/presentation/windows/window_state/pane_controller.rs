@@ -28,7 +28,9 @@ impl PaneController {
         state: &mut WindowState,
         pane_index: usize,
     ) -> Result<Vec<crate::domain::FileItem>, AppError> {
-        Self::with_pane_mut(state, pane_index, |pane| pane.active_tab_mut().navigator.go_up())
+        Self::with_pane_mut(state, pane_index, |pane| {
+            pane.active_tab_mut().navigator.go_up()
+        })
     }
 
     pub fn set_path(
