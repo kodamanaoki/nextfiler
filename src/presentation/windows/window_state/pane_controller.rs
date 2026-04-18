@@ -1,5 +1,7 @@
 use super::{WindowState, layout_controller::LayoutController};
+use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::components::pane::Pane;
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
 use crate::presentation::icon_helper;
 use crate::presentation::utils::format_with_commas;
@@ -9,31 +11,36 @@ use windows::Win32::Foundation::{HWND, LPARAM};
 pub struct PaneController;
 
 impl PaneController {
+    fn with_pane_mut<T, F>(state: &mut WindowState, pane_index: usize, f: F) -> Result<T, AppError>
+    where
+        F: FnOnce(&mut Pane) -> Result<T, AppError>,
+    {
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get_mut(pane_index)
+            .ok_or_else(|| AppError::PathNotFound("Pane not found".to_string()))
+            .and_then(f)
+    }
+
     pub fn go_up(
         state: &mut WindowState,
         pane_index: usize,
-    ) -> Result<Vec<crate::domain::FileItem>, crate::domain::error::AppError> {
-        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+    ) -> Result<Vec<crate::domain::FileItem>, AppError> {
+        Self::with_pane_mut(state, pane_index, |pane| {
             pane.active_tab_mut().navigator.go_up()
-        } else {
-            Err(crate::domain::error::AppError::PathNotFound(
-                "Pane not found".to_string(),
-            ))
-        }
+        })
     }
 
     pub fn set_path(
         state: &mut WindowState,
         pane_index: usize,
         path: VirtualPath,
-    ) -> Result<Vec<crate::domain::FileItem>, crate::domain::error::AppError> {
-        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+    ) -> Result<Vec<crate::domain::FileItem>, AppError> {
+        Self::with_pane_mut(state, pane_index, |pane| {
             pane.active_tab_mut().navigator.set_path(path)
-        } else {
-            Err(crate::domain::error::AppError::PathNotFound(
-                "Pane not found".to_string(),
-            ))
-        }
+        })
     }
 
     pub fn get_focused_item(
