@@ -98,7 +98,10 @@ impl SmbConnectionService {
 
     // ── 内部実装（テスト可能） ────────────────────────────────────────────────
 
-    pub(crate) fn add_impl(store: &dyn SmbStore, result: &SmbConnectResult) -> Result<(), AppError> {
+    pub(crate) fn add_impl(
+        store: &dyn SmbStore,
+        result: &SmbConnectResult,
+    ) -> Result<(), AppError> {
         let mut configs = store.load_all();
 
         // 同一サーバー・共有の重複エントリを上書き
@@ -344,10 +347,7 @@ mod tests {
         let configs = store.load_all();
         assert_eq!(configs.len(), 1, "重複エントリは1件に上書きされるべき");
         assert_eq!(configs[0].username.as_deref(), Some("bob"));
-        assert_eq!(
-            store.load_password("srv", "data").as_deref(),
-            Some("pass2")
-        );
+        assert_eq!(store.load_password("srv", "data").as_deref(), Some("pass2"));
     }
 
     /// remove(): 存在しない接続を削除しようとしたとき、エラーにならず設定も変化しないケース
@@ -416,8 +416,7 @@ mod tests {
             }])
             .unwrap();
 
-        let result =
-            SmbConnectionService::reconnect_impl(&store, &driver, "badserver", "data");
+        let result = SmbConnectionService::reconnect_impl(&store, &driver, "badserver", "data");
 
         assert!(result.is_err(), "接続失敗時はエラーを返すべき");
         // 設定は変化しない
