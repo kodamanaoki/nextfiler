@@ -1243,3 +1243,251 @@ fn test_is_smb() {
     };
     assert!(!sp.is_smb());
 }
+
+// ─────────────────────────────────────────────────────────────────────
+// Issue #278: from_string / is_sharepoint_sharing_url の
+// 異常系・特殊文字テスト
+// ─────────────────────────────────────────────────────────────────────
+
+// --- パーセントエンコード ---
+
+#[test]
+fn test_from_string_encoded_slash_in_segment_becomes_separator() {
+    // セグメント内の %2F は url::Url のデコード後に "/" として item_path に展開され、
+    // build_sharepoint_url 内で split('/') によりパス区切りとして扱われる。
+    // SharePoint はファイル名に "/" を許可しないため、この動作は実用上問題ない。
+    let url = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/File%2FName.txt";
+    let result = VirtualPath::from_string(url);
+    let VirtualPath::SharePoint { url: stored } = result else {
+        panic!("Must be SharePoint, got: {:?}", result);
+    };
+    assert_eq!(
+        stored,
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/File/Name.txt",
+        "%2F in segment is decoded and becomes a real path separator"
+    );
+}
+
+#[test]
+fn test_from_string_double_percent_encoding_idempotent() {
+    // %25 (エンコードされた %) は decode→encode サイクルで二重エンコードにならない（冪等）。
+    // %2520 → decode → %20 → encode → %2520 のサイクルで保持される。
+    let url = "https://contoso.sharepoint.com/sites/Team/Docs/Report%2520Q1.xlsx";
+    let result = VirtualPath::from_string(url);
+    let VirtualPath::SharePoint { url: stored } = result else {
+        panic!("Must be SharePoint, got: {:?}", result);
+    };
+    assert_eq!(
+        stored,
+        "https://contoso.sharepoint.com/sites/Team/Docs/Report%2520Q1.xlsx",
+        "%2520 must remain as %2520 (idempotent double-encoding)"
+    );
+}
+
+#[test]
+fn test_normalize_https_url_encoded_slash_idempotent() {
+    // normalize_https_url_for_input 自体は %2F を保持する（split は '/' のみで行う）
+    let result = super::url_normalizer::normalize_https_url_for_input(
+        "https://contoso.sharepoint.com/sites/Team/File%2FName.txt",
+    );
+    assert_eq!(
+        result,
+        "https://contoso.sharepoint.com/sites/Team/File%2FName.txt",
+        "normalize_https_url_for_input must preserve %2F within a segment"
+    );
+}
+
+// --- 日本語・CJK文字 ---
+
+#[test]
+fn test_from_string_unencoded_japanese_in_sharepoint_url() {
+    // 未エンコードの日本語文字を含む SharePoint URL は格納時にパーセントエンコードされる
+    let url = "https://contoso.sharepoint.com/sites/Team/共有ドキュメント";
+    let result = VirtualPath::from_string(url);
+    let VirtualPath::SharePoint { url: stored } = result else {
+        panic!("Must be SharePoint, got: {:?}", result);
+    };
+    assert!(
+        !stored.contains("共有"),
+        "Unencoded Japanese chars must be percent-encoded in stored URL, got: {}",
+        stored
+    );
+    // 「共」= U+5171, UTF-8: E5 85 B1
+    assert!(
+        stored.contains("%E5%85%B1"),
+        "「共」must be encoded as %E5%85%B1, got: {}",
+        stored
+    );
+}
+
+#[test]
+fn test_from_string_already_encoded_cjk_is_idempotent() {
+    // エンコード済み日本語（%E3%83%89 = ド）は decode→encode サイクルで二重エンコードされない
+    let url = "https://contoso.sharepoint.com/sites/Team/%E3%83%89%E3%82%AD%E3%83%A5%E3%83%A1%E3%83%B3%E3%83%88";
+    let result = VirtualPath::from_string(url);
+    let VirtualPath::SharePoint { url: stored } = result else {
+        panic!("Must be SharePoint, got: {:?}", result);
+    };
+    assert_eq!(
+        stored, url,
+        "Already-encoded CJK chars must not be double-encoded"
+    );
+}
+
+#[test]
+fn test_from_string_unencoded_japanese_in_onedrive_url() {
+    // 未エンコードの日本語を含む OneDrive URL → 格納時にパーセントエンコードされる
+    let url = "https://onedrive.live.com/ドキュメント/フォルダ";
+    let result = VirtualPath::from_string(url);
+    let VirtualPath::OneDrive { url: stored } = result else {
+        panic!("Must be OneDrive, got: {:?}", result);
+    };
+    assert!(
+        !stored.contains("ドキュメント"),
+        "Japanese chars must be percent-encoded, got: {}",
+        stored
+    );
+}
+
+// --- 複数クエリパラメータ ---
+
+#[test]
+fn test_from_string_multiple_query_params_id_not_first() {
+    // `id` パラメータが先頭以外にある場合も正しく解析される
+    let url = "https://contoso-my.sharepoint.com/my?ga=1&id=%2Fpersonal%2Fuser%2FDocuments%2FFolder1&view=0";
+    let result = VirtualPath::from_string(url);
+    let VirtualPath::OneDrive { url: stored } = result else {
+        panic!("Must be OneDrive, got: {:?}", result);
+    };
+    assert_eq!(
+        stored,
+        "https://contoso-my.sharepoint.com/personal/user/Documents/Folder1",
+        "`id` param must be resolved even when not the first query parameter"
+    );
+}
+
+#[test]
+fn test_from_string_query_params_no_id_preserved() {
+    // OneDrive URL に `id` 以外のクエリパラメータのみある場合は
+    // normalize 後もクエリが保持されたまま OneDrive として格納される
+    let url = "https://contoso-my.sharepoint.com/?foo=bar&baz=qux";
+    let result = VirtualPath::from_string(url);
+    assert!(
+        matches!(result, VirtualPath::OneDrive { .. }),
+        "Must be OneDrive, got: {:?}",
+        result
+    );
+    // id がない場合は id 解決せずクエリを保持
+    let VirtualPath::OneDrive { url: stored } = result else {
+        panic!("Must be OneDrive");
+    };
+    assert!(
+        stored.contains("foo=bar"),
+        "Query params without `id` must be preserved, got: {}",
+        stored
+    );
+}
+
+// --- スキームなし・不完全なURL ---
+
+#[test]
+fn test_from_string_no_scheme_is_physical() {
+    // https:// スキームなしの SharePoint ドメインは Physical として扱われる
+    assert!(
+        matches!(
+            VirtualPath::from_string("contoso.sharepoint.com/sites/Team/Docs"),
+            VirtualPath::Physical(_)
+        ),
+        "No-scheme URL must be Physical"
+    );
+    // http:// (非 https) も Physical として扱われる
+    assert!(
+        matches!(
+            VirtualPath::from_string("http://contoso.sharepoint.com/sites/Team/Docs"),
+            VirtualPath::Physical(_)
+        ),
+        "http:// URL must be Physical (only https:// is supported)"
+    );
+}
+
+#[test]
+fn test_from_string_incomplete_url_does_not_panic() {
+    // 不完全な https:// URL でもパニックしない
+    let _ = VirtualPath::from_string("https://");
+    let _ = VirtualPath::from_string("https://contoso.sharepoint.com");
+}
+
+#[test]
+fn test_from_string_sharepoint_host_only_is_sharepoint() {
+    // ホストのみ（パスなし）の SharePoint URL は SharePoint として扱われる
+    let result = VirtualPath::from_string("https://contoso.sharepoint.com");
+    assert!(
+        matches!(result, VirtualPath::SharePoint { .. }),
+        "SharePoint host-only URL must be SharePoint variant, got: {:?}",
+        result
+    );
+}
+
+// --- is_sharepoint_sharing_url: 境界値 ---
+
+#[test]
+fn test_is_sharepoint_sharing_url_various_type_prefixes() {
+    // 各種ファイルタイプのプレフィックス（:u:, :w:, :x:, :p:, :b:）はすべて共有リンクと判定される
+    let sharing_urls = [
+        "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx",  // フォルダ
+        "https://contoso.sharepoint.com/:u:/s/Team/AbCdEfGhIj?e=xxxx",  // ファイル
+        "https://contoso.sharepoint.com/:b:/s/Team/AbCdEfGhIj?e=xxxx",  // OneNote
+        "https://contoso.sharepoint.com/:w:/s/Team/AbCdEfGhIj?e=xxxx",  // Word
+        "https://contoso.sharepoint.com/:x:/s/Team/AbCdEfGhIj?e=xxxx",  // Excel
+        "https://contoso.sharepoint.com/:p:/s/Team/AbCdEfGhIj?e=xxxx",  // PowerPoint
+        "https://contoso-my.sharepoint.com/:f:/g/personal/user/AbCd",   // 個人用 OneDrive
+        "https://1drv.ms/f/c/abc123def456",                               // 短縮リンク
+    ];
+    for url in &sharing_urls {
+        assert!(
+            VirtualPath::is_sharepoint_sharing_url(url),
+            "Must be recognized as sharing URL: {}",
+            url
+        );
+    }
+}
+
+#[test]
+fn test_is_sharepoint_sharing_url_false_cases() {
+    // 共有リンクではない URL は false を返す
+    let non_sharing = [
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
+        "https://contoso.sharepoint.com/sites/:Team/Docs",  // /: はあるが :/s/ がない
+        "https://contoso.sharepoint.com/:f:/r/Team/AbCdEf", // :/r/ は未対応
+        "https://contoso-my.sharepoint.com/personal/user/Documents",
+        "C:\\local\\path",
+        "",
+    ];
+    for url in &non_sharing {
+        assert!(
+            !VirtualPath::is_sharepoint_sharing_url(url),
+            "Must NOT be recognized as sharing URL: {}",
+            url
+        );
+    }
+}
+
+#[test]
+fn test_from_string_sharing_link_various_prefixes_stored_as_is() {
+    // 各種プレフィックスの共有リンクは正規化をスキップしてそのまま格納される
+    let urls = [
+        "https://contoso.sharepoint.com/:u:/s/Team/AbCdEfGhIj?e=xxxx",
+        "https://contoso.sharepoint.com/:w:/s/Team/AbCdEfGhIj?e=xxxx",
+        "https://contoso.sharepoint.com/:x:/s/Team/AbCdEfGhIj?e=xxxx",
+    ];
+    for url in &urls {
+        let result = VirtualPath::from_string(url);
+        let VirtualPath::SharePoint { url: stored } = result else {
+            panic!("Must be SharePoint for: {}", url);
+        };
+        assert_eq!(
+            &stored, url,
+            "Sharing link must be stored as-is without normalization"
+        );
+    }
+}
