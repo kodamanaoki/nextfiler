@@ -191,7 +191,9 @@ impl FileSystemRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
+    use crate::domain::auth::{
+        AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage,
+    };
     use crate::tests::mocks::archive_mock::{MockArchiveProvider, MockFactory};
     use crate::tests::mocks::file_system_mock::MockFileSystem;
     use std::sync::Mutex;
@@ -259,7 +261,9 @@ mod tests {
     /// shell_fs には "::{GUID}" パスが存在するものとして構築する
     fn make_router(sharepoint_fs: Option<Arc<dyn FileSystem>>) -> FileSystemRouter {
         let local_fs = Arc::new(MockFileSystem::new(vec!["C:\\"]));
-        let shell_fs = Arc::new(MockFileSystem::new(vec!["::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}"]));
+        let shell_fs = Arc::new(MockFileSystem::new(vec![
+            "::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}",
+        ]));
         FileSystemRouter::new(
             local_fs,
             shell_fs,
@@ -293,11 +297,15 @@ mod tests {
     fn shell_existing_returns_shell_fs() {
         let mut router = make_router(None);
         let local = router.local_fs();
-        let shell_path =
-            VirtualPath::Shell("::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}".to_string());
-        let result = router.resolve(&shell_path, &local, &dummy_physical()).unwrap();
+        let shell_path = VirtualPath::Shell("::{26EE0668-A00A-4427-8811-D5CFC39C9E7F}".to_string());
+        let result = router
+            .resolve(&shell_path, &local, &dummy_physical())
+            .unwrap();
         // shell_fs と同じ TypeId を持つことで shell_fs が返ったと判断できる
-        assert_eq!(result.fs_type_id(), std::any::TypeId::of::<MockFileSystem>());
+        assert_eq!(
+            result.fs_type_id(),
+            std::any::TypeId::of::<MockFileSystem>()
+        );
     }
 
     #[test]
