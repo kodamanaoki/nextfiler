@@ -1379,7 +1379,18 @@ fn test_from_string_query_params_no_id_preserved() {
     };
     assert!(
         stored.contains("foo=bar"),
-        "Query params without `id` must be preserved, got: {}",
+        "Query param foo=bar must be preserved, got: {}",
+        stored
+    );
+    assert!(
+        stored.contains("baz=qux"),
+        "Query param baz=qux must be preserved, got: {}",
+        stored
+    );
+    // `id` がないため path へ変換されず、クエリ文字列がそのまま残る
+    assert!(
+        !stored.ends_with("foo") && !stored.ends_with("bar"),
+        "URL must not be incorrectly path-resolved, got: {}",
         stored
     );
 }
