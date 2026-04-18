@@ -52,8 +52,8 @@ pub trait ArchiveProvider: Send + Sync {
     /// エントリが存在するか確認
     fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool;
 
-    /// エントリの内容を読み取る
-    /// TODO: ファイル内容の閲覧機能で使用予定（現時点では production コードから未呼出し）
+    /// エントリの内容を読み取る（file-viewer feature が有効な場合のみ使用）
+    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError>;
 }
 
@@ -85,6 +85,7 @@ mod tests {
         fn exists(&self, _: &Path, _: &Path) -> bool {
             unimplemented!()
         }
+        #[cfg(feature = "file-viewer")]
         fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
             unimplemented!()
         }

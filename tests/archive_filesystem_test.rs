@@ -77,6 +77,7 @@ impl ArchiveProvider for MockArchiveProvider {
             || path_str == "/"
     }
 
+    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, _archive_path: &Path, _entry_path: &Path) -> Result<Vec<u8>, AppError> {
         Ok(vec![])
     }
