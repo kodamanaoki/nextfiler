@@ -3,6 +3,7 @@ use crate::domain::error::AppError;
 use crate::infrastructure::zip_utils;
 use std::collections::HashSet;
 use std::fs::File;
+#[cfg(feature = "file-viewer")]
 use std::io::Read;
 use std::path::Path;
 use zip::read::ZipArchive;
@@ -188,6 +189,7 @@ impl ArchiveProvider for ZipArchiveProvider {
         false
     }
 
+    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
         let file = File::open(archive_path).map_err(AppError::Io)?;
         let mut archive =
@@ -266,15 +268,18 @@ mod tests {
         assert_eq!(sub_dir_entries.len(), 1);
 
         // read_entry
-        let content = provider
-            .read_entry(&zip_path, Path::new("hello.txt"))
-            .expect("Failed to read entry");
-        assert_eq!(content, b"Hello World");
+        #[cfg(feature = "file-viewer")]
+        {
+            let content = provider
+                .read_entry(&zip_path, Path::new("hello.txt"))
+                .expect("Failed to read entry");
+            assert_eq!(content, b"Hello World");
 
-        let inner_content = provider
-            .read_entry(&zip_path, Path::new("folder/inner.txt"))
-            .expect("Failed to read inner entry");
-        assert_eq!(inner_content, b"Inner");
+            let inner_content = provider
+                .read_entry(&zip_path, Path::new("folder/inner.txt"))
+                .expect("Failed to read inner entry");
+            assert_eq!(inner_content, b"Inner");
+        }
     }
 
     #[test]

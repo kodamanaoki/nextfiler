@@ -20,6 +20,7 @@ impl ArchiveProvider for MockArchiveProvider {
     fn exists(&self, _: &Path, _: &Path) -> bool {
         true
     }
+    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
         Ok(vec![])
     }
