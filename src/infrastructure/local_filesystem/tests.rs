@@ -434,3 +434,122 @@ fn test_list_directory_non_existent() {
     let res = fs.list_directory(Path::new("Z:\\non_existent_path_lkjasdf_123456789"));
     assert!(res.is_err());
 }
+
+#[test]
+fn test_rename_collision_auto_renames() {
+    // FOF_RENAMEONCOLLISION により、移動先に同名ファイルが存在しても操作は成功し
+    // 自動で別名が付けられる（上書きはしない）
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    let source = temp_path.join("original.txt");
+    std::fs::write(&source, b"source content").expect("Failed to create source file");
+    let collision = temp_path.join("new_name.txt");
+    std::fs::write(&collision, b"original content").expect("Failed to create collision file");
+
+    let fs = LocalFileSystem::new();
+    let result = fs.rename(&source, "new_name.txt", None);
+    assert!(
+        result.is_ok(),
+        "rename with collision should succeed via FOF_RENAMEONCOLLISION: {:?}",
+        result
+    );
+    assert!(!source.exists(), "source file should no longer exist after rename");
+
+    // 既存の new_name.txt が上書きされていないことを内容で確認
+    let collision_content =
+        std::fs::read(&collision).expect("Failed to read collision file");
+    assert_eq!(
+        collision_content, b"original content",
+        "pre-existing collision file must not be overwritten"
+    );
+
+    // 自動リネームされたファイルがディレクトリ内に存在することを確認
+    let entries: Vec<_> = std::fs::read_dir(temp_path)
+        .expect("Failed to read dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    let auto_renamed = entries.iter().any(|name| {
+        name.starts_with("new_name") && name != "new_name.txt"
+    });
+    assert!(
+        auto_renamed,
+        "an auto-renamed file should exist in the directory; found: {:?}",
+        entries
+    );
+}
+
+#[test]
+fn test_rename_nonexistent_source_returns_error() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    let nonexistent = temp_path.join("does_not_exist.txt");
+    let fs = LocalFileSystem::new();
+
+    let result = fs.rename(&nonexistent, "new_name.txt", None);
+    assert!(
+        result.is_err(),
+        "rename of nonexistent file should return an error"
+    );
+}
+
+#[test]
+fn test_delete_items_only_nonexistent_path_returns_error() {
+    // SHCreateItemFromParsingName は存在しないパスでも Shell アイテムを生成するが、
+    // PerformOperations でファイルが見つからずエラーになる
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    let nonexistent = temp_path.join("does_not_exist.txt");
+    let fs = LocalFileSystem::new();
+
+    let result = fs.delete_items(&[nonexistent], None, None, None);
+    assert!(
+        result.is_err(),
+        "delete of only nonexistent path should return an error"
+    );
+}
+
+#[test]
+fn test_delete_items_continues_after_nonexistent_path() {
+    // 存在しないパスと存在するパスが混在した場合、PerformOperations は成功し
+    // 存在するファイルは削除される（個別の失敗は全体エラーを引き起こさない）
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    let existing = temp_path.join("to_delete.txt");
+    File::create(&existing).expect("Failed to create file");
+    let nonexistent = temp_path.join("nonexistent.txt");
+
+    let fs = LocalFileSystem::new();
+    let result = fs.delete_items(&[nonexistent, existing.clone()], None, None, None);
+
+    assert!(
+        result.is_ok(),
+        "delete should succeed even with nonexistent path mixed in: {:?}",
+        result
+    );
+    assert!(!existing.exists(), "existing file should be deleted");
+}
+
+#[test]
+fn test_update_timestamps_nonexistent_file_returns_error() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+
+    let nonexistent = temp_path.join("nonexistent.txt");
+    let fs = LocalFileSystem::new();
+
+    let result = fs.update_timestamps(&nonexistent, None, Some(SystemTime::now()), None, None);
+    assert!(
+        result.is_err(),
+        "update_timestamps on nonexistent file should return an error"
+    );
+}
