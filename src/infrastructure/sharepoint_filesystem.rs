@@ -104,7 +104,13 @@ impl SharePointFileSystem {
 
 impl FileSystem for SharePointFileSystem {
     fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        block_on_async(self.list_directory_async(path))?
+        let result = block_on_async(self.list_directory_async(path))?;
+        // 401 を受けた場合、block_in_place を使わない同期コンテキストでリフレッシュして再試行する
+        if matches!(result, Err(AppError::Unauthorized)) {
+            self.auth_service.force_refresh()?;
+            return block_on_async(self.list_directory_async(path))?;
+        }
+        result
     }
 
     fn exists(&self, path: &Path) -> bool {

@@ -602,8 +602,9 @@ fn test_list_directory_401() {
     let fs = create_test_fs(&server.url());
     let res = fs.list_directory(path);
 
-    // 401 受信 → force_refresh() 試行 → DummyProvider はリフレッシュトークンなし
-    // → AuthenticationError が返る
+    // list_directory_async が Unauthorized を返す
+    // → 同期ラッパーが force_refresh() を試みる
+    // → DummyProvider はリフレッシュトークンなしなので AuthenticationError
     assert!(res.is_err());
     assert!(
         matches!(res.unwrap_err(), AppError::AuthenticationError(_)),
@@ -949,23 +950,21 @@ fn create_test_fs_refreshable(url: &str) -> SharePointFileSystem {
     SharePointFileSystem::new(auth_service).with_base_url(url)
 }
 
-#[tokio::test]
-async fn test_list_directory_401_with_refresh() {
-    let mut server = Server::new_async().await;
+#[test]
+fn test_list_directory_401_with_refresh() {
+    let mut server = Server::new();
     let path = Path::new("testsite|testdrive|folder");
 
     let _mock_site = server
         .mock("GET", "/sites/testsite")
         .with_status(200)
         .with_body(r#"{"id": "site1"}"#)
-        .create_async()
-        .await;
+        .create();
     let _mock_drives = server
         .mock("GET", "/sites/site1/drives")
         .with_status(200)
         .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
-        .create_async()
-        .await;
+        .create();
 
     // initial_token での要求 → 401
     let _mock_401 = server
@@ -974,26 +973,24 @@ async fn test_list_directory_401_with_refresh() {
         .with_status(401)
         .with_body("Unauthorized")
         .expect(1)
-        .create_async()
-        .await;
-    // refreshed_token での要求 → 200
+        .create();
+    // refreshed_token での要求 → 200（list_directory の同期ラッパーがリフレッシュ後リトライ）
     let _mock_200 = server
         .mock("GET", "/drives/drive1/root:/folder:/children")
         .match_header("authorization", "Bearer refreshed_token")
         .with_status(200)
         .with_body(r#"{"value":[{"name":"file1.txt","size":100,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}]}"#)
         .expect(1)
-        .create_async()
-        .await;
+        .create();
 
     let fs = create_test_fs_refreshable(&server.url());
-    let items = fs.list_directory_async(path).await.unwrap();
+    let items = fs.list_directory(path).unwrap();
 
     // ".." + file1.txt
     assert_eq!(items.len(), 2);
     assert_eq!(items[1].name, "file1.txt");
-    _mock_401.assert_async().await;
-    _mock_200.assert_async().await;
+    _mock_401.assert();
+    _mock_200.assert();
 }
 
 // -----------------------------------------------------------------------

@@ -19,6 +19,8 @@ pub enum AppError {
     AuthenticationError(String),
     #[error("Authentication cancelled")]
     AuthenticationCancelled,
+    #[error("Unauthorized: token is invalid or expired")]
+    Unauthorized,
 
     #[error("Invalid path: {0}")]
     InvalidPath(String),
@@ -71,6 +73,7 @@ impl AppError {
             AppError::AlreadyExists(_) => "error-already-exists",
             AppError::AuthenticationError(_) => "error-authentication",
             AppError::AuthenticationCancelled => "error-authentication-cancelled",
+            AppError::Unauthorized => "error-authentication",
             AppError::InvalidPath(_) => "error-invalid-path",
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::OperationCancelled => "error-operation-cancelled",

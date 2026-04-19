@@ -500,8 +500,7 @@ pub(super) async fn list_directory_async(
         ));
     }
 
-    let mut token = fs.get_token()?;
-    let mut retried = false;
+    let token = fs.get_token()?;
     let mut next_url: Option<String> = Some(first_url);
 
     while let Some(current_url) = next_url {
@@ -513,12 +512,9 @@ pub(super) async fn list_directory_async(
             .await
             .map_err(|e| AppError::SharePointError(e.to_string()))?;
 
-        // 401 時はトークンを強制リフレッシュして1回だけリトライ
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED && !retried {
-            token = fs.auth_service.force_refresh()?;
-            retried = true;
-            next_url = Some(current_url);
-            continue;
+        // 401 は呼び出し元の同期ラッパーで処理する（block_in_place を async 内で呼ばないため）
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(AppError::Unauthorized);
         }
 
         let response = graph_api_utils::check_graph_response(
