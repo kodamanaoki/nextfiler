@@ -575,7 +575,8 @@ fn test_list_directory_500() {
 }
 
 // -----------------------------------------------------------------------
-// list_directory: Graph API が 401 を返すとき SharePointError が返る
+// list_directory: Graph API が 401 を返すとき、リフレッシュトークンがなければ
+// force_refresh() が AuthenticationError を返す
 // -----------------------------------------------------------------------
 #[test]
 fn test_list_directory_401() {
@@ -601,8 +602,13 @@ fn test_list_directory_401() {
     let fs = create_test_fs(&server.url());
     let res = fs.list_directory(path);
 
+    // 401 受信 → force_refresh() 試行 → DummyProvider はリフレッシュトークンなし
+    // → AuthenticationError が返る
     assert!(res.is_err());
-    assert!(matches!(res.unwrap_err(), AppError::SharePointError(_)));
+    assert!(
+        matches!(res.unwrap_err(), AppError::AuthenticationError(_)),
+        "401 + no refresh token should yield AuthenticationError"
+    );
 }
 
 // -----------------------------------------------------------------------
@@ -703,6 +709,291 @@ fn test_delete_items_async_success() {
 
     assert!(res.is_ok());
     _mock_delete.assert();
+}
+
+// -----------------------------------------------------------------------
+// list_directory: @odata.nextLink による2ページ分のページネーション
+// -----------------------------------------------------------------------
+#[tokio::test]
+async fn test_list_directory_pagination() {
+    let mut server = Server::new_async().await;
+    let path = Path::new("testsite|testdrive|folder");
+
+    let _mock_site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create_async()
+        .await;
+    let _mock_drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create_async()
+        .await;
+
+    let next_link = format!(
+        "{}/drives/drive1/root:/folder:/children?$skiptoken=page2",
+        server.url()
+    );
+    let page1_body = format!(
+        r#"{{"value":[{{"name":"file1.txt","size":100,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}},{{"name":"file2.txt","size":200,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}}],"@odata.nextLink":"{}"}}"#,
+        next_link
+    );
+    let _mock_page1 = server
+        .mock("GET", "/drives/drive1/root:/folder:/children")
+        .with_status(200)
+        .with_body(page1_body)
+        .create_async()
+        .await;
+    let _mock_page2 = server
+        .mock("GET", "/drives/drive1/root:/folder:/children?$skiptoken=page2")
+        .with_status(200)
+        .with_body(r#"{"value":[{"name":"file3.txt","size":300,"lastModifiedDateTime":"2026-01-01T00:00:00Z"},{"name":"file4.txt","size":400,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}]}"#)
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url());
+    let items = fs.list_directory_async(path).await.unwrap();
+
+    // ".." (親) + 4ファイル
+    assert_eq!(items.len(), 5);
+    let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+    assert!(names.contains(&"file1.txt"));
+    assert!(names.contains(&"file2.txt"));
+    assert!(names.contains(&"file3.txt"));
+    assert!(names.contains(&"file4.txt"));
+    _mock_page1.assert_async().await;
+    _mock_page2.assert_async().await;
+}
+
+// -----------------------------------------------------------------------
+// list_directory: キャッシュヒット時に drive_id 解決 API を再呼び出しない
+// -----------------------------------------------------------------------
+#[test]
+fn test_list_directory_cache_hit() {
+    let mut server = Server::new();
+    let path = Path::new("testsite|testdrive|folder");
+
+    let _mock_site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .expect(1) // 2回目はキャッシュを使うので呼ばれない
+        .create();
+    let _mock_drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .expect(1)
+        .create();
+    let _mock_children = server
+        .mock("GET", "/drives/drive1/root:/folder:/children")
+        .with_status(200)
+        .with_body(r#"{"value":[{"name":"file1.txt","size":100,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}]}"#)
+        .expect(2) // 2回の list_directory 呼び出し分
+        .create();
+
+    let fs = create_test_fs(&server.url());
+
+    let items1 = fs.list_directory(path).unwrap();
+    let items2 = fs.list_directory(path).unwrap();
+
+    assert_eq!(items1.len(), 2); // ".." + file1.txt
+    assert_eq!(items2.len(), 2);
+    _mock_site.assert();
+    _mock_drives.assert();
+    _mock_children.assert();
+}
+
+// -----------------------------------------------------------------------
+// list_directory: API が空リストを返したとき正常終了する
+// -----------------------------------------------------------------------
+#[test]
+fn test_list_directory_empty() {
+    let mut server = Server::new();
+    // ライブラリルート（item_path = ""）を指定: ".." は追加されない
+    let path = Path::new("testsite|testdrive|");
+
+    let _mock_site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create();
+    let _mock_drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create();
+    let _mock_children = server
+        .mock("GET", "/drives/drive1/root/children")
+        .with_status(200)
+        .with_body(r#"{"value":[]}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let items = fs.list_directory(path).unwrap();
+
+    assert_eq!(items.len(), 0, "空フォルダは空 Vec を返すべき");
+    _mock_children.assert();
+}
+
+// -----------------------------------------------------------------------
+// list_directory: ページネーション途中でエラーが発生したとき Err が返る
+// -----------------------------------------------------------------------
+#[tokio::test]
+async fn test_list_directory_pagination_error() {
+    let mut server = Server::new_async().await;
+    let path = Path::new("testsite|testdrive|folder");
+
+    let _mock_site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create_async()
+        .await;
+    let _mock_drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create_async()
+        .await;
+
+    let next_link = format!(
+        "{}/drives/drive1/root:/folder:/children?$skiptoken=page2",
+        server.url()
+    );
+    let page1_body = format!(
+        r#"{{"value":[{{"name":"file1.txt","size":100,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}}],"@odata.nextLink":"{}"}}"#,
+        next_link
+    );
+    let _mock_page1 = server
+        .mock("GET", "/drives/drive1/root:/folder:/children")
+        .with_status(200)
+        .with_body(page1_body)
+        .create_async()
+        .await;
+    let _mock_page2 = server
+        .mock(
+            "GET",
+            "/drives/drive1/root:/folder:/children?$skiptoken=page2",
+        )
+        .with_status(500)
+        .with_body("Internal Server Error")
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url());
+    let result = fs.list_directory_async(path).await;
+
+    assert!(
+        result.is_err(),
+        "ページネーション途中エラーは Err を返すべき"
+    );
+    match result {
+        Err(AppError::SharePointError(msg)) => {
+            assert!(msg.contains("Graph API error"), "got: {}", msg)
+        }
+        other => panic!("Expected SharePointError, got: {:?}", other),
+    }
+    _mock_page1.assert_async().await;
+    _mock_page2.assert_async().await;
+}
+
+// -----------------------------------------------------------------------
+// list_directory: 401 Unauthorized 後にトークンをリフレッシュしてリトライ成功
+// -----------------------------------------------------------------------
+
+struct RefreshableDummyProvider;
+impl crate::domain::auth::AuthTokenProvider for RefreshableDummyProvider {
+    fn login(
+        &self,
+        _config: &crate::domain::auth::AuthConfig,
+        _parent_window: Option<isize>,
+    ) -> Result<crate::domain::auth::AuthToken, AppError> {
+        Ok(crate::domain::auth::AuthToken {
+            access_token: "initial_token".to_string(),
+            refresh_token: Some("refresh_token_value".to_string()),
+            expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
+            user_email: None,
+            user_display_name: None,
+        })
+    }
+    fn refresh(
+        &self,
+        _config: &crate::domain::auth::AuthConfig,
+        _refresh_token: &str,
+    ) -> Result<crate::domain::auth::AuthToken, AppError> {
+        Ok(crate::domain::auth::AuthToken {
+            access_token: "refreshed_token".to_string(),
+            refresh_token: Some("refresh_token_value2".to_string()),
+            expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
+            user_email: None,
+            user_display_name: None,
+        })
+    }
+}
+
+fn create_test_fs_refreshable(url: &str) -> SharePointFileSystem {
+    let auth_service = Arc::new(AuthService::new(
+        Arc::new(RefreshableDummyProvider),
+        Arc::new(DummyStorage),
+        crate::domain::auth::AuthConfig {
+            client_id: "dummy".to_string(),
+            tenant_id: "dummy".to_string(),
+            scopes: vec![],
+            service_type: crate::domain::auth::ServiceType::SharePoint,
+        },
+    ));
+    auth_service.start_login(None).unwrap();
+    SharePointFileSystem::new(auth_service).with_base_url(url)
+}
+
+#[tokio::test]
+async fn test_list_directory_401_with_refresh() {
+    let mut server = Server::new_async().await;
+    let path = Path::new("testsite|testdrive|folder");
+
+    let _mock_site = server
+        .mock("GET", "/sites/testsite")
+        .with_status(200)
+        .with_body(r#"{"id": "site1"}"#)
+        .create_async()
+        .await;
+    let _mock_drives = server
+        .mock("GET", "/sites/site1/drives")
+        .with_status(200)
+        .with_body(r#"{"value": [{"id": "drive1", "name": "testdrive"}]}"#)
+        .create_async()
+        .await;
+
+    // initial_token での要求 → 401
+    let _mock_401 = server
+        .mock("GET", "/drives/drive1/root:/folder:/children")
+        .match_header("authorization", "Bearer initial_token")
+        .with_status(401)
+        .with_body("Unauthorized")
+        .expect(1)
+        .create_async()
+        .await;
+    // refreshed_token での要求 → 200
+    let _mock_200 = server
+        .mock("GET", "/drives/drive1/root:/folder:/children")
+        .match_header("authorization", "Bearer refreshed_token")
+        .with_status(200)
+        .with_body(r#"{"value":[{"name":"file1.txt","size":100,"lastModifiedDateTime":"2026-01-01T00:00:00Z"}]}"#)
+        .expect(1)
+        .create_async()
+        .await;
+
+    let fs = create_test_fs_refreshable(&server.url());
+    let items = fs.list_directory_async(path).await.unwrap();
+
+    // ".." + file1.txt
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].name, "file1.txt");
+    _mock_401.assert_async().await;
+    _mock_200.assert_async().await;
 }
 
 // -----------------------------------------------------------------------

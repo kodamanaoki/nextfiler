@@ -468,9 +468,8 @@ pub(super) async fn list_directory_async(
         item_path
     );
     let drive_id = sharing::resolve_drive_id_cached(fs, &site_url, &drive_id_or_name).await?;
-    let token = fs.get_token()?;
 
-    let url = if item_path.is_empty() {
+    let first_url = if item_path.is_empty() {
         format!("{}/drives/{}/root/children", fs.base_url, drive_id)
     } else {
         format!(
@@ -480,25 +479,6 @@ pub(super) async fn list_directory_async(
             graph_api_utils::encode_item_path_for_api(&item_path)
         )
     };
-
-    let response = fs
-        .client
-        .get(&url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| AppError::SharePointError(e.to_string()))?;
-    let response = graph_api_utils::check_graph_response(
-        response,
-        "Graph API error",
-        AppError::SharePointError,
-    )
-    .await?;
-
-    let json: GraphResponse<GraphItem> = response
-        .json()
-        .await
-        .map_err(|e| AppError::SharePointError(e.to_string()))?;
 
     let mut items = Vec::new();
 
@@ -520,36 +500,72 @@ pub(super) async fn list_directory_async(
         ));
     }
 
-    for gi in json.value {
-        let file_type = if gi.folder.is_some() {
-            FileType::Directory
-        } else {
-            FileType::File
-        };
+    let mut token = fs.get_token()?;
+    let mut retried = false;
+    let mut next_url: Option<String> = Some(first_url);
 
-        // last_modified のパース (ISO 8601)
-        let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
-            .ok()
-            .map(SystemTime::from);
+    while let Some(current_url) = next_url {
+        let response = fs
+            .client
+            .get(&current_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| AppError::SharePointError(e.to_string()))?;
 
-        let new_item_path = if item_path.is_empty() {
-            gi.name.clone()
-        } else {
-            format!("{}/{}", item_path, gi.name)
-        };
+        // 401 時はトークンを強制リフレッシュして1回だけリトライ
+        if response.status() == reqwest::StatusCode::UNAUTHORIZED && !retried {
+            token = fs.auth_service.force_refresh()?;
+            retried = true;
+            next_url = Some(current_url);
+            continue;
+        }
 
-        items.push(FileItem::new(
-            gi.name,
-            PathBuf::from(VirtualPath::build_sharepoint_url(
-                &site_url,
-                &drive_id_or_name,
-                &new_item_path,
-            )),
-            file_type,
-            gi.size,
-            last_modified,
-            0, // attributes
-        ));
+        let response = graph_api_utils::check_graph_response(
+            response,
+            "Graph API error",
+            AppError::SharePointError,
+        )
+        .await?;
+
+        let json: GraphResponse<GraphItem> = response
+            .json()
+            .await
+            .map_err(|e| AppError::SharePointError(e.to_string()))?;
+
+        for gi in json.value {
+            let file_type = if gi.folder.is_some() {
+                FileType::Directory
+            } else {
+                FileType::File
+            };
+
+            // last_modified のパース (ISO 8601)
+            let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
+                .ok()
+                .map(SystemTime::from);
+
+            let new_item_path = if item_path.is_empty() {
+                gi.name.clone()
+            } else {
+                format!("{}/{}", item_path, gi.name)
+            };
+
+            items.push(FileItem::new(
+                gi.name,
+                PathBuf::from(VirtualPath::build_sharepoint_url(
+                    &site_url,
+                    &drive_id_or_name,
+                    &new_item_path,
+                )),
+                file_type,
+                gi.size,
+                last_modified,
+                0, // attributes
+            ));
+        }
+
+        next_url = json.odata_next_link;
     }
 
     Ok(items)
