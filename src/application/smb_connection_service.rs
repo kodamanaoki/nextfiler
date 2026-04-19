@@ -27,14 +27,17 @@ pub(crate) trait SmbDriver {
 
 // ── 本番実装 ──────────────────────────────────────────────────────────────────
 
-struct RealSmbStore;
+#[derive(Default)]
+struct RealSmbStore {
+    repo: SmbConnectionRepository,
+}
 
 impl SmbStore for RealSmbStore {
     fn load_all(&self) -> Vec<SmbConnectionConfig> {
-        SmbConnectionRepository::load_all()
+        self.repo.load_all()
     }
     fn save_all(&self, configs: &[SmbConnectionConfig]) -> Result<(), AppError> {
-        SmbConnectionRepository::save_all(configs)
+        self.repo.save_all(configs)
     }
     fn save_password(&self, server: &str, share: &str, password: &str) -> Result<(), AppError> {
         SmbConnectionRepository::save_password(server, share, password)
@@ -72,23 +75,23 @@ impl SmbConnectionService {
     /// 接続成功後に設定を永続化する。
     /// `save_credentials` が true の場合のみパスワードも DPAPI で保存する。
     pub fn add(result: &SmbConnectResult) -> Result<(), AppError> {
-        Self::add_impl(&RealSmbStore, result)
+        Self::add_impl(&RealSmbStore::default(), result)
     }
 
     /// 接続を切断し、設定とパスワードを削除する。
     pub fn remove(server: &str, share: &str) -> Result<(), AppError> {
-        Self::remove_impl(&RealSmbStore, &RealSmbDriver, server, share)
+        Self::remove_impl(&RealSmbStore::default(), &RealSmbDriver, server, share)
     }
 
     /// 保存済み認証情報を使って再接続を試みる。
     /// 認証情報が保存されていない場合は匿名接続を試みる。
     pub fn reconnect(server: &str, share: &str) -> Result<(), AppError> {
-        Self::reconnect_impl(&RealSmbStore, &RealSmbDriver, server, share)
+        Self::reconnect_impl(&RealSmbStore::default(), &RealSmbDriver, server, share)
     }
 
     /// 保存済み接続設定の一覧を返す。
     pub fn list() -> Vec<SmbConnectionConfig> {
-        SmbConnectionRepository::load_all()
+        SmbConnectionRepository::new().load_all()
     }
 
     /// 指定した共有への接続が確立済みかを返す。
