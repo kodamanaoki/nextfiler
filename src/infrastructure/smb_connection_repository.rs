@@ -162,16 +162,6 @@ mod tests {
         assert_eq!(key, "smb_corp_dept_server_files");
     }
 
-    #[test]
-    fn test_password_key_special_chars_produce_unique_keys() {
-        // スペースとドットが同じアンダースコアに変換されても、組み合わせで衝突しないことを確認
-        let k1 = password_key("a.b", "c");
-        let k2 = password_key("a", "b.c");
-        // "smb_a_b_c" vs "smb_a_b_c" — ドットはどちらも _ になるため衝突する可能性がある
-        // この挙動をドキュメント化するテストとして記録する
-        // 衝突が問題になるならキー生成ロジックの改善が必要
-        let _ = (k1, k2); // 衝突の有無を把握した上でコンパイルのみ確認
-    }
 
     // ── load_all / save_all ───────────────────────────────────────────────────
 
