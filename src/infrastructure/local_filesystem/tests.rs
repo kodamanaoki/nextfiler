@@ -444,9 +444,9 @@ fn test_rename_collision_auto_renames() {
     let temp_path = temp_dir.path();
 
     let source = temp_path.join("original.txt");
-    File::create(&source).expect("Failed to create source file");
+    std::fs::write(&source, b"source content").expect("Failed to create source file");
     let collision = temp_path.join("new_name.txt");
-    File::create(&collision).expect("Failed to create collision file");
+    std::fs::write(&collision, b"original content").expect("Failed to create collision file");
 
     let fs = LocalFileSystem::new();
     let result = fs.rename(&source, "new_name.txt", None);
@@ -455,13 +455,29 @@ fn test_rename_collision_auto_renames() {
         "rename with collision should succeed via FOF_RENAMEONCOLLISION: {:?}",
         result
     );
-    assert!(
-        !source.exists(),
-        "source file should no longer exist after rename"
+    assert!(!source.exists(), "source file should no longer exist after rename");
+
+    // 既存の new_name.txt が上書きされていないことを内容で確認
+    let collision_content =
+        std::fs::read(&collision).expect("Failed to read collision file");
+    assert_eq!(
+        collision_content, b"original content",
+        "pre-existing collision file must not be overwritten"
     );
+
+    // 自動リネームされたファイルがディレクトリ内に存在することを確認
+    let entries: Vec<_> = std::fs::read_dir(temp_path)
+        .expect("Failed to read dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    let auto_renamed = entries.iter().any(|name| {
+        name.starts_with("new_name") && name != "new_name.txt"
+    });
     assert!(
-        collision.exists(),
-        "pre-existing collision file must remain untouched"
+        auto_renamed,
+        "an auto-renamed file should exist in the directory; found: {:?}",
+        entries
     );
 }
 
