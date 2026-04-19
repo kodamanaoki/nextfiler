@@ -162,7 +162,6 @@ mod tests {
         assert_eq!(key, "smb_corp_dept_server_files");
     }
 
-
     // ── load_all / save_all ───────────────────────────────────────────────────
 
     #[test]
