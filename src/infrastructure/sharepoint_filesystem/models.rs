@@ -3,6 +3,8 @@ use serde::Deserialize;
 #[derive(Deserialize, Debug)]
 pub(super) struct GraphResponse<T> {
     pub(super) value: Vec<T>,
+    #[serde(rename = "@odata.nextLink")]
+    pub(super) odata_next_link: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]

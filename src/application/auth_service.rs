@@ -78,6 +78,39 @@ impl AuthService {
         Err(AppError::AuthenticationError("未認証です".to_string()))
     }
 
+    /// サーバー側の 401 応答など、トークンが無効になった際に強制リフレッシュする。
+    /// `needs_refresh()` の結果に関わらず即座にリフレッシュを試みる。
+    pub fn force_refresh(&self) -> Result<String, AppError> {
+        let rt = {
+            let guard = self.lock_token()?;
+            match &*guard {
+                Some(token) => token.refresh_token.clone(),
+                None => return Err(AppError::AuthenticationError("未認証です".to_string())),
+            }
+        };
+        if let Some(refresh_token) = rt {
+            match self.provider.refresh(&self.config, &refresh_token) {
+                Ok(new_token) => {
+                    let _ = self.storage.save(&new_token);
+                    let at = new_token.access_token.clone();
+                    *self.lock_token()? = Some(new_token);
+                    Ok(at)
+                }
+                Err(_) => {
+                    *self.lock_token()? = None;
+                    Err(AppError::AuthenticationError(
+                        "トークンのリフレッシュに失敗しました。再ログインしてください。"
+                            .to_string(),
+                    ))
+                }
+            }
+        } else {
+            Err(AppError::AuthenticationError(
+                "リフレッシュトークンがありません".to_string(),
+            ))
+        }
+    }
+
     /// バックグラウンドでのトークンリフレッシュを試みる
     /// リフレッシュが実行され成功した場合は Ok(true), 不要だった場合は Ok(false) を返す。
     pub fn try_background_refresh(&self) -> Result<bool, AppError> {

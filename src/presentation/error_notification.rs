@@ -32,6 +32,9 @@ impl ErrorPresenter {
                 crate::fl!("error-authentication", message = m.clone())
             }
             AppError::AuthenticationCancelled => crate::fl!("error-authentication-cancelled"),
+            AppError::Unauthorized => {
+                crate::fl!("error-authentication", message = "Unauthorized".to_string())
+            }
             AppError::OperationCancelled => crate::fl!("error-operation-cancelled"),
             AppError::Unsupported => crate::fl!("error-unsupported"),
             AppError::SmbConnectionError { message, .. } => {
