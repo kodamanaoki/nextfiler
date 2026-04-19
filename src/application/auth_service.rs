@@ -606,6 +606,294 @@ mod tests {
         );
     }
 
+    // ──────────────────────────────────────────────────
+    // get_access_token() / try_background_refresh() 詳細テスト（Issue #283）
+    // ──────────────────────────────────────────────────
+
+    /// refresh() 呼び出し回数を追跡するプロバイダー
+    struct MockCountingProvider {
+        login_token: AuthToken,
+        refreshed_token: AuthToken,
+        refresh_count: Arc<Mutex<usize>>,
+        refresh_delay_ms: u64,
+    }
+
+    impl MockCountingProvider {
+        fn new_with_count(
+            login_at: &str,
+            refresh_at: &str,
+            login_expires_in_secs: u64,
+            refresh_delay_ms: u64,
+        ) -> (Self, Arc<Mutex<usize>>) {
+            let count = Arc::new(Mutex::new(0usize));
+            let provider = Self {
+                login_token: AuthToken {
+                    access_token: login_at.to_string(),
+                    refresh_token: Some("rt".to_string()),
+                    expires_at: Some(
+                        SystemTime::now() + Duration::from_secs(login_expires_in_secs),
+                    ),
+                    user_display_name: None,
+                    user_email: None,
+                },
+                refreshed_token: AuthToken {
+                    access_token: refresh_at.to_string(),
+                    refresh_token: Some("rt-new".to_string()),
+                    expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
+                    user_display_name: None,
+                    user_email: None,
+                },
+                refresh_count: count.clone(),
+                refresh_delay_ms,
+            };
+            (provider, count)
+        }
+    }
+
+    impl AuthTokenProvider for MockCountingProvider {
+        fn login(
+            &self,
+            _config: &AuthConfig,
+            _parent_window: Option<isize>,
+        ) -> Result<AuthToken, AppError> {
+            Ok(self.login_token.clone())
+        }
+
+        fn refresh(
+            &self,
+            _config: &AuthConfig,
+            _refresh_token: &str,
+        ) -> Result<AuthToken, AppError> {
+            if self.refresh_delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(self.refresh_delay_ms));
+            }
+            *self.refresh_count.lock().unwrap() += 1;
+            Ok(self.refreshed_token.clone())
+        }
+    }
+
+    /// refresh_token が None のトークンを返すプロバイダー（5分後期限切れ）
+    struct MockNoRefreshTokenProvider;
+
+    impl AuthTokenProvider for MockNoRefreshTokenProvider {
+        fn login(
+            &self,
+            _config: &AuthConfig,
+            _parent_window: Option<isize>,
+        ) -> Result<AuthToken, AppError> {
+            Ok(AuthToken {
+                access_token: "token".to_string(),
+                refresh_token: None,
+                expires_at: Some(SystemTime::now() + Duration::from_secs(300)), // needs_refresh()=true
+                user_display_name: None,
+                user_email: None,
+            })
+        }
+
+        fn refresh(
+            &self,
+            _config: &AuthConfig,
+            _refresh_token: &str,
+        ) -> Result<AuthToken, AppError> {
+            unreachable!("refresh_token は None のため呼ばれてはいけない")
+        }
+    }
+
+    /// 最初の save() は成功し、2回目以降は失敗するストレージ
+    struct MockStorageFailsAfterFirst {
+        save_count: Mutex<usize>,
+        stored: Mutex<Option<AuthToken>>,
+    }
+
+    impl MockStorageFailsAfterFirst {
+        fn new() -> Self {
+            Self {
+                save_count: Mutex::new(0),
+                stored: Mutex::new(None),
+            }
+        }
+    }
+
+    impl TokenStorage for MockStorageFailsAfterFirst {
+        fn save(&self, token: &AuthToken) -> Result<(), AppError> {
+            let mut count = self.save_count.lock().unwrap();
+            *count += 1;
+            if *count == 1 {
+                *self.stored.lock().unwrap() = Some(token.clone());
+                Ok(())
+            } else {
+                Err(AppError::InternalError("storage failure".into()))
+            }
+        }
+
+        fn load(&self) -> Result<Option<AuthToken>, AppError> {
+            Ok(self.stored.lock().unwrap().clone())
+        }
+
+        fn clear(&self) -> Result<(), AppError> {
+            *self.stored.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    fn make_counting_service(
+        login_at: &str,
+        refresh_at: &str,
+        expires_in_secs: u64,
+        delay_ms: u64,
+    ) -> (AuthService, Arc<Mutex<usize>>) {
+        let (provider, count) =
+            MockCountingProvider::new_with_count(login_at, refresh_at, expires_in_secs, delay_ms);
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "t".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::SharePoint,
+        };
+        let svc = AuthService::new(Arc::new(provider), Arc::new(MockStorage::default()), config);
+        (svc, count)
+    }
+
+    #[test]
+    fn test_get_access_token_valid_token_no_refresh_triggered() {
+        // 1時間後に期限切れ → needs_refresh()=false → refresh() は呼ばれない
+        let (svc, refresh_count) = make_counting_service("login-token", "refreshed-token", 3600, 0);
+        svc.start_login(None).unwrap();
+
+        let token = svc.get_access_token().unwrap();
+
+        assert_eq!(token, "login-token");
+        assert_eq!(
+            *refresh_count.lock().unwrap(),
+            0,
+            "有効なトークンがある場合は refresh() が呼ばれてはいけない"
+        );
+    }
+
+    #[test]
+    fn test_get_access_token_no_refresh_token_returns_error() {
+        // refresh_token=None + needs_refresh()=true → AuthenticationError
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "t".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::SharePoint,
+        };
+        let svc = AuthService::new(
+            Arc::new(MockNoRefreshTokenProvider),
+            Arc::new(MockStorage::default()),
+            config,
+        );
+        svc.start_login(None).unwrap();
+
+        let result = svc.get_access_token();
+
+        assert!(
+            matches!(result, Err(AppError::AuthenticationError(_))),
+            "refresh_token が None の場合は AuthenticationError が返るべき"
+        );
+    }
+
+    #[test]
+    fn test_get_access_token_concurrent_calls_no_double_refresh() {
+        // 5分後期限切れ（needs_refresh()=true）、refresh() に 50ms の遅延
+        // get_access_token() は Mutex を保持したままリフレッシュするため
+        // 後続スレッドはブロックされ、完了後は有効なトークンが返る → refresh() は 1 回のみ
+        let (provider, refresh_count) =
+            MockCountingProvider::new_with_count("login-token", "refreshed-token", 300, 50);
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "t".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::SharePoint,
+        };
+        let svc = Arc::new(AuthService::new(
+            Arc::new(provider),
+            Arc::new(MockStorage::default()),
+            config,
+        ));
+        svc.start_login(None).unwrap();
+
+        let handles: Vec<_> = (0..5)
+            .map(|_| {
+                let svc = Arc::clone(&svc);
+                std::thread::spawn(move || svc.get_access_token())
+            })
+            .collect();
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        for result in &results {
+            assert_eq!(
+                result.as_ref().unwrap(),
+                "refreshed-token",
+                "全スレッドが新しいトークンを受け取るべき"
+            );
+        }
+        assert_eq!(
+            *refresh_count.lock().unwrap(),
+            1,
+            "リフレッシュは 1 回だけ実行されるべき（二重リフレッシュなし）"
+        );
+    }
+
+    #[test]
+    fn test_get_access_token_storage_failure_still_updates_memory() {
+        // ストレージへの保存が失敗しても、メモリ上のトークンは更新される
+        // start_login() の 1 回目 save は成功し、get_access_token() 内の save は失敗する
+        let (provider, _) =
+            MockCountingProvider::new_with_count("login-token", "refreshed-token", 300, 0);
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "t".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::SharePoint,
+        };
+        let svc = AuthService::new(
+            Arc::new(provider),
+            Arc::new(MockStorageFailsAfterFirst::new()),
+            config,
+        );
+        svc.start_login(None).unwrap();
+
+        // storage.save() は失敗するが get_access_token() は新トークンを返す
+        let token = svc.get_access_token().unwrap();
+        assert_eq!(
+            token, "refreshed-token",
+            "ストレージ保存失敗でも新しいトークンが返るべき"
+        );
+
+        // メモリ上のトークンが更新されているため、次の呼び出しも新トークンを返す
+        let token2 = svc.get_access_token().unwrap();
+        assert_eq!(
+            token2, "refreshed-token",
+            "メモリ上のトークンが更新されているべき"
+        );
+    }
+
+    #[test]
+    fn test_try_background_refresh_no_refresh_token_returns_error() {
+        // refresh_token=None + needs_refresh()=true → AuthenticationError
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "t".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::SharePoint,
+        };
+        let svc = AuthService::new(
+            Arc::new(MockNoRefreshTokenProvider),
+            Arc::new(MockStorage::default()),
+            config,
+        );
+        svc.start_login(None).unwrap();
+
+        let result = svc.try_background_refresh();
+
+        assert!(
+            matches!(result, Err(AppError::AuthenticationError(_))),
+            "refresh_token が None の場合は AuthenticationError が返るべき"
+        );
+    }
+
     #[test]
     fn test_storage_of_two_instances_is_separate() {
         let sp_storage = Arc::new(MockStorage::default());
