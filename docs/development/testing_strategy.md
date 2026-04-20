@@ -1,0 +1,176 @@
+# テスト戦略ガイド
+
+## テスト種別の使い分け
+
+### ユニットテスト (`src/` 内 `#[cfg(test)]`)
+
+**対象:** domain 層・application 層のビジネスロジック
+
+`MockFileSystem` を依存として注入し、外部 I/O を一切使わずにロジックのみを検証する。
+Win32 API が不要なため、CI の `windows-latest` 以外の環境でも実行できる。
+
+```rust
+#[cfg(test)]
+mod tests {
+    use crate::tests::mocks::MockFileSystem;
+    use crate::application::file_service::FileService;
+
+    #[tokio::test]
+    async fn test_copy_returns_error_on_permission_denied() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\src\\file.txt"]));
+        fs.set_should_fail(true);
+        let service = FileService::new(fs);
+        let result = service.copy(/* ... */).await;
+        assert!(result.is_err());
+    }
+}
+```
+
+**書くべき場面:** エラーハンドリング分岐、境界値、ユースケースの正常系・異常系
+
+**書かなくてよい場面:** Win32 API の動作確認、ファイルシステムの副作用確認
+
+---
+
+### インフラテスト (`tests/` 内、`tempfile` 使用)
+
+**対象:** `LocalFileSystem` など infrastructure 層の実装
+
+`tempfile::tempdir()` で一時ディレクトリを作成し、実際のファイルシステム操作を通じて Win32 API の呼び出し結果を検証する。
+Win32 API を使うため `windows-latest` 環境でのみ実行される。
+
+```rust
+use tempfile::tempdir;
+use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
+
+#[test]
+fn test_create_dir_creates_directory() {
+    let dir = tempdir().unwrap();
+    let fs = LocalFileSystem::new();
+    let target = dir.path().join("new_dir");
+    fs.create_dir(&target, None).unwrap();
+    assert!(target.is_dir());
+}
+```
+
+`LocalFileSystem` を使う場合は COM の初期化が必要:
+
+```rust
+fn init_com() {
+    unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); }
+}
+```
+
+**書くべき場面:** Win32 API 依存の操作（ファイル作成・削除・コピー・属性変更）の動作確認
+
+**書かなくてよい場面:** ビジネスロジックの分岐検証（それはユニットテストで行う）
+
+---
+
+### 統合テスト (`tests/` 内、外部サービス接続)
+
+**対象:** SMB/SharePoint などの外部サービスとの結合
+
+実際のネットワーク接続が必要で、CI では基本的にスキップされる。
+環境変数でサーバー情報を設定し、`#[ignore]` または条件付きスキップで制御する。
+
+**書くべき場面:** 外部サービスの疎通確認、エンドツーエンドの動作検証
+
+**書かなくてよい場面:** ローカルで完結する処理
+
+---
+
+## MockFileSystem の使い方
+
+`src/tests/mocks/file_system_mock.rs` で定義されている。
+
+### 基本的な構築
+
+```rust
+// 存在するパスを宣言して初期化
+let fs = MockFileSystem::new(vec!["C:\\foo", "C:\\foo\\bar.txt"]);
+```
+
+### 呼び出し履歴の検証
+
+```rust
+let calls = fs.get_calls();
+assert!(calls.contains(&CallLog::ListDirectory(PathBuf::from("C:\\foo"))));
+```
+
+### エラーの注入
+
+```rust
+// 全オペレーションを失敗させる
+fs.set_should_fail(true);
+
+// 特定パスの操作のみ失敗させる
+fs.set_error(PathBuf::from("C:\\locked.txt"), "Access denied".to_string());
+```
+
+### ファイル内容の設定と取得
+
+```rust
+// 読み込みデータを設定
+fs.set_read_data(PathBuf::from("C:\\file.txt"), b"hello".to_vec());
+
+// 書き込まれたデータを取得
+let written = fs.get_write_data(&PathBuf::from("C:\\out.txt"));
+```
+
+### ディレクトリ一覧のカスタマイズ
+
+```rust
+let items = vec![FileItem::new("child.txt", ...)];
+fs.set_directory_listing(PathBuf::from("C:\\dir"), items);
+```
+
+### 読み取り専用ファイルシステム
+
+`as_writable()` と `as_compressible()` が `None` を返す `MockReadOnlyFs` で書き込み非対応パスのテストができる:
+
+```rust
+let fs = MockReadOnlyFs(MockFileSystem::new(vec!["C:\\foo"]));
+```
+
+### MockFileSystem の拡張
+
+新しい `FileSystem` トレイトのメソッドを追加した場合は、以下の手順で拡張する:
+
+1. `CallLog` enum に新しいバリアントを追加する
+2. `MockFileSystem` の `impl FileSystem` に該当メソッドを実装し、`CallLog` を記録する
+3. `WritableFileSystem` や `CompressibleFileSystem` に追加した場合は対応する `impl` ブロックに追加する
+
+---
+
+## Win32 API テストの CI 制約
+
+CI は `windows-latest` ランナーのみで実行される（`.github/workflows/` 参照）。
+
+Win32 API を呼び出すコードを含むテストは他プラットフォームではコンパイルすら通らないため、この制約は意図的なものである。
+
+**Win32 API を使うテストのチェックリスト:**
+- `tests/` に置く（`src/` 内 `#[cfg(test)]` ではなく）
+- `use windows::...` のインポートが必要な場合は `Cargo.toml` の `dev-dependencies` を確認する
+- COM を使う場合は `CoInitializeEx` / `CoUninitialize` を各テスト関数で呼ぶ
+- `tempfile` で一時ディレクトリを作成し、テスト後は自動削除されることを確認する
+
+---
+
+## テストを書くべきか判断するフロー
+
+```
+新しいコードを書いた
+        │
+        ├─ domain / application 層のロジック？
+        │         └─ Yes → ユニットテストを書く（MockFileSystem 使用）
+        │
+        ├─ Win32 API を直接呼び出す infrastructure の実装？
+        │         └─ Yes → インフラテストを書く（tempfile 使用）
+        │
+        ├─ 外部サービス（SMB / SharePoint）との結合？
+        │         └─ Yes → 統合テストを書く（#[ignore] で通常 CI はスキップ）
+        │
+        └─ UI の描画・イベントループ？
+                  └─ 手動テストのみ（Win32 UI は自動テスト対象外）
+```
