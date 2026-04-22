@@ -8,8 +8,8 @@ use crate::presentation::windows::window_state::{PaneController, SearchControlle
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::{
-    LVN_ITEMCHANGING, LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NM_SETFOCUS, NMHDR,
-    NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
+    LVIF_STATE, LVN_ITEMCHANGED, LVN_ITEMCHANGING, LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN,
+    NM_SETFOCUS, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COMMAND};
@@ -237,6 +237,34 @@ pub unsafe fn handle(
                     && item.name == ".."
                 {
                     return Some(LRESULT(1)); // 変更をブロック
+                }
+            }
+        }
+    } else if code == LVN_ITEMCHANGED {
+        // マウスクリックで Win32 が経由する image_index=1（空の□）をスキップする。
+        // 0（非表示）→ 1 の場合は 2（チェック済み）に、2 → 1 の場合は 0（非表示）に即補正する。
+        let nmlv = lparam.0 as *const NMLISTVIEW;
+        if !nmlv.is_null() {
+            let nmlv_ref = unsafe { &*nmlv };
+            if (nmlv_ref.uChanged.0 & LVIF_STATE.0) != 0 {
+                let new_state_image = (nmlv_ref.uNewState
+                    & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0)
+                    >> 12;
+                if new_state_image == 1 {
+                    let old_state_image = (nmlv_ref.uOldState
+                        & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0)
+                        >> 12;
+                    let corrected = if old_state_image == 0 { 2 } else { 0 };
+                    let item_index = nmlv_ref.iItem;
+                    let hwnd_from = unsafe { (*(lparam.0 as *const NMHDR)).hwndFrom };
+                    for pane in &state.ui.pane_manager.panes {
+                        if let Some(lv) = &pane.active_tab().list_view
+                            && lv.get_handle() == hwnd_from
+                        {
+                            lv.set_item_state_image(item_index, corrected);
+                            break;
+                        }
+                    }
                 }
             }
         }
