@@ -123,7 +123,7 @@ impl ListViewSelectionAccessor for ListView {
     }
 
     fn set_checked(&self, index: i32, checked: bool) {
-        renderer::set_item_state_image(self.handle, index, if checked { 2 } else { 1 });
+        renderer::set_item_state_image(self.handle, index, if checked { 2 } else { 0 });
     }
 
     fn clear_selection_and_focus(&self, index: i32) {
