@@ -247,9 +247,9 @@ pub unsafe fn handle(
         if !nmlv.is_null() {
             let nmlv_ref = unsafe { &*nmlv };
             if (nmlv_ref.uChanged.0 & LVIF_STATE.0) != 0 {
-                let new_state_image =
-                    (nmlv_ref.uNewState & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0)
-                        >> 12;
+                let new_state_image = (nmlv_ref.uNewState
+                    & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0)
+                    >> 12;
                 if new_state_image == 1 {
                     let old_state_image = (nmlv_ref.uOldState
                         & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0)
