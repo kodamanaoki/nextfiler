@@ -1,6 +1,7 @@
 use super::KeyboardHandler;
 use super::constants::*;
 use crate::application::smb_connection_service::SmbConnectionService;
+use crate::domain::file_system::FileType;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
@@ -123,15 +124,14 @@ impl KeyboardHandler {
             .list_view
             && let Some(index) = lv.get_focused_item_index()
         {
-            // インデックス 0 のアイテムが ".." かどうかを確認
-            let mut is_parent_dir = false;
-            if index == 0
-                && let Some(pane) = state.ui.pane_manager.panes.get(active_idx)
-                && let Some(item) = pane.active_tab().current_items.first()
-                && item.name == ".."
-            {
-                is_parent_dir = true;
-            }
+            let is_parent_dir = state
+                .ui
+                .pane_manager
+                .panes
+                .get(active_idx)
+                .and_then(|pane| pane.active_tab().current_items.get(index as usize))
+                .map(|item| item.file_type == FileType::ParentDir)
+                .unwrap_or(false);
 
             if !is_parent_dir {
                 lv.toggle_selection(index);

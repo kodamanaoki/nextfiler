@@ -10,7 +10,7 @@ pub fn toggle_selection<T: ListViewSelectionAccessor>(accessor: &T, index: i32) 
     // 親フォルダー ".." はトグル不可にする
     if index == 0 {
         let name = accessor.get_item_text(0);
-        if name.starts_with("..") {
+        if name == ".." {
             return;
         }
     }
@@ -25,7 +25,7 @@ pub fn select_all<T: ListViewSelectionAccessor>(accessor: &T, select: bool) {
         // 親フォルダー ".." (通常インデックス 0) はスキップする
         if i == 0 {
             let name = accessor.get_item_text(0);
-            if name.starts_with("..") {
+            if name == ".." {
                 continue;
             }
         }
