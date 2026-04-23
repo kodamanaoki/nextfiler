@@ -157,6 +157,16 @@ impl DialogState {
             return LRESULT(0);
         }
 
+        if message == WM_KEYDOWN
+            && wparam.0 == VK_ESCAPE.0 as usize
+            && let Ok(parent) = unsafe { GetParent(window) }
+        {
+            unsafe {
+                let _ = SendMessageW(parent, WM_KEYDOWN, Some(wparam), Some(lparam));
+            }
+            return LRESULT(0);
+        }
+
         if (message == WM_LBUTTONDBLCLK
             || (message == WM_KEYDOWN && wparam.0 == VK_RETURN.0 as usize))
             && let Ok(parent) = unsafe { GetParent(window) }
@@ -273,7 +283,8 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
         match id {
-            ID_BTN_GO => {
+            // 1 = IDOK (IsDialogMessageW が VK_RETURN を変換して送ってくる場合)
+            ID_BTN_GO | 1 => {
                 if let Some(idx) = Self::get_selected_index(window) {
                     let folders = self.manager.get();
                     if let Some(folder) = folders.get(idx) {
@@ -282,7 +293,8 @@ impl DialogHandler for DialogState {
                 }
                 DialogHelper::restore_parent_and_close(window);
             }
-            ID_BTN_CLOSE => {
+            // 2 = IDCANCEL (IsDialogMessageW が VK_ESCAPE を変換して送ってくる場合)
+            ID_BTN_CLOSE | 2 => {
                 DialogHelper::restore_parent_and_close(window);
             }
             _ => {}
