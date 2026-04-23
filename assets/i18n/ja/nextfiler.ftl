@@ -4,6 +4,7 @@ menu-unregister-folder = 登録フォルダーから削除(&B)
 menu-show-registered-folders = 登録フォルダー一覧(&L)
 toast-folder-registered = 登録フォルダーに追加しました
 toast-folder-unregistered = 登録フォルダーから削除しました
+toast-no-registered-folders = 登録フォルダーがありません
 menu-file-exit = 終了(&X)
 menu-file-open = 開く(&O)
 menu-file-properties = 属性の変更(&A)

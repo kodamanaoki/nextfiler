@@ -9,6 +9,19 @@ use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE;
 
 impl KeyboardHandler {
+    pub fn handle_shift_file_ops(
+        state: &mut WindowState,
+        window: HWND,
+        vkey: u16,
+    ) -> Option<LRESULT> {
+        match vkey {
+            KEY_C => FileOperationController::handle_transfer_to_registered_folder(state, window, false),
+            KEY_M => FileOperationController::handle_transfer_to_registered_folder(state, window, true),
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
     pub fn handle_file_ops(state: &mut WindowState, window: HWND, vkey: u16) -> Option<LRESULT> {
         let active_idx = state.ui.pane_manager.active_pane_index;
         match vkey {

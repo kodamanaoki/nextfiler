@@ -4,6 +4,7 @@ menu-unregister-folder = Remove from Bookmarks(&B)
 menu-show-registered-folders = Bookmarks(&L)
 toast-folder-registered = Added to bookmarks
 toast-folder-unregistered = Removed from bookmarks
+toast-no-registered-folders = No registered folders
 menu-file-exit = Exit(&X)
 menu-file-open = Open(&O)
 menu-file-properties = Properties(&A)
