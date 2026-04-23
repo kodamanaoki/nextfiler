@@ -1,5 +1,6 @@
 use super::{WindowState, layout_controller::LayoutController};
 use crate::domain::error::AppError;
+use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
@@ -115,7 +116,9 @@ impl PaneController {
                         format_with_commas(item.size)
                     };
 
-                    let type_str = if item.file_type.is_dir() {
+                    let type_str = if item.file_type == FileType::ParentDir {
+                        String::new()
+                    } else if item.file_type.is_dir() {
                         crate::fl!("file-type-dir")
                     } else if let Some(ext) = item.path.extension() {
                         crate::fl!(
@@ -126,7 +129,9 @@ impl PaneController {
                         crate::fl!("file-type-file-generic")
                     };
 
-                    let date_str = if let Some(modified) = item.last_modified {
+                    let date_str = if item.file_type == FileType::ParentDir {
+                        String::new()
+                    } else if let Some(modified) = item.last_modified {
                         let dt: DateTime<Local> = modified.into();
                         dt.format("%Y/%m/%d %H:%M").to_string()
                     } else {
