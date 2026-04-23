@@ -62,6 +62,7 @@ pub trait DialogService: Send + Sync {
     ) -> bool;
 
     /// 登録フォルダー一覧ダイアログを表示する。
+    /// action_label: 実行ボタンのラベル（None の場合はデフォルト「移動/Go」）
     /// 戻り値: (移動先パス or None, 変更があったか)
     fn show_registered_folder_dialog(
         &self,
@@ -70,6 +71,7 @@ pub trait DialogService: Send + Sync {
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
+        action_label: Option<String>,
     ) -> (Option<String>, bool);
 
     /// 上書き確認ダイアログを表示する（クロスFS コピー・移動用）
@@ -190,6 +192,7 @@ impl DialogService for WindowsDialogService {
             crate::application::registered_folder_manager::RegisteredFolderManager,
         >,
         h_font: windows::Win32::Graphics::Gdi::HFONT,
+        action_label: Option<String>,
     ) -> (Option<String>, bool) {
         if manager.get().is_empty() {
             return (None, false);
@@ -198,7 +201,7 @@ impl DialogService for WindowsDialogService {
             crate::presentation::dialogs::registered_folder_dialog::RegisteredFolderDialog::new(
                 parent,
             );
-        dialog.show(manager, h_font)
+        dialog.show(manager, h_font, action_label)
     }
 
     fn show_overwrite_confirm_dialog(

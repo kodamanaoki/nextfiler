@@ -102,7 +102,7 @@ impl FileOpsHandler {
             let (nav_path, changed) = state
                 .services
                 .dialog_service
-                .show_registered_folder_dialog(window, manager, h_font);
+                .show_registered_folder_dialog(window, manager, h_font, None);
 
             if changed {
                 LayoutController::save_config(state, None);

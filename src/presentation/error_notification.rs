@@ -190,6 +190,7 @@ mod tests {
                 crate::application::registered_folder_manager::RegisteredFolderManager,
             >,
             _h_font: windows::Win32::Graphics::Gdi::HFONT,
+            _action_label: Option<String>,
         ) -> (Option<String>, bool) {
             (None, false)
         }

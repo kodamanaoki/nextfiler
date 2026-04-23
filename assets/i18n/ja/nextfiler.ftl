@@ -55,6 +55,7 @@ dialog-timestamp-title = タイムスタンプ変更
 
 dialog-registered-folders-title = 登録フォルダー
 dialog-registered-folders-btn-go = 移動
+dialog-registered-folders-btn-copy = コピー
 dialog-registered-folders-btn-delete = 削除
 dialog-registered-folders-btn-up = ↑
 dialog-registered-folders-btn-down = ↓

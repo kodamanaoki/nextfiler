@@ -55,6 +55,7 @@ dialog-timestamp-title = Change Timestamp
 
 dialog-registered-folders-title = Bookmarks
 dialog-registered-folders-btn-go = Go
+dialog-registered-folders-btn-copy = Copy
 dialog-registered-folders-btn-delete = Delete
 dialog-registered-folders-btn-up = ↑
 dialog-registered-folders-btn-down = ↓

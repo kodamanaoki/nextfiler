@@ -405,7 +405,7 @@ impl KeyboardHandler {
         let (nav_path, changed) = state
             .services
             .dialog_service
-            .show_registered_folder_dialog(window, manager, h_font);
+            .show_registered_folder_dialog(window, manager, h_font, None);
 
         if changed {
             crate::presentation::windows::window_state::LayoutController::save_config(state, None);

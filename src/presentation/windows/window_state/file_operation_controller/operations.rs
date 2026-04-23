@@ -299,8 +299,13 @@ impl FileOperationController {
         let manager = state.services.registered_folder_manager.clone();
         let dialog_service = state.services.dialog_service.clone();
 
+        let action_label = Some(if is_move {
+            crate::fl!("dialog-registered-folders-btn-go")
+        } else {
+            crate::fl!("dialog-registered-folders-btn-copy")
+        });
         let (selected_path, _changed) =
-            dialog_service.show_registered_folder_dialog(window, manager, h_font);
+            dialog_service.show_registered_folder_dialog(window, manager, h_font, action_label);
 
         let Some(dest_path_str) = selected_path else {
             LayoutController::restore_focus(state);
