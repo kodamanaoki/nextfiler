@@ -43,6 +43,18 @@ pub fn init(language: Option<String>) -> Result<(), AppError> {
     Ok(())
 }
 
+/// 現在ロードされている言語コードを返す（例: "ja", "en"）。
+/// i18n 未初期化の場合は None。
+pub fn current_language_code() -> Option<String> {
+    LOADER.get().and_then(|loader| {
+        loader
+            .current_languages()
+            .into_iter()
+            .next()
+            .map(|l| l.language.to_string())
+    })
+}
+
 /// Helper macro to get localized string
 #[macro_export]
 macro_rules! fl {
