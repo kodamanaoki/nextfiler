@@ -53,11 +53,12 @@ pub fn create(parent: HWND, h_font: HFONT, dpi: u32, config: &Config) -> anyhow:
             Some(WPARAM(0)),
             Some(LPARAM(en_text.as_ptr() as isize)),
         );
-        let sel = if config.language.as_deref() == Some("ja") {
-            0usize
-        } else {
-            1usize
-        };
+        let effective = config
+            .language
+            .clone()
+            .or_else(crate::infrastructure::i18n::current_language_code)
+            .unwrap_or_else(|| "en".to_string());
+        let sel = if effective == "ja" { 0usize } else { 1usize };
         SendMessageW(hwnd_combo, CB_SETCURSEL, Some(WPARAM(sel)), Some(LPARAM(0)));
     }
 
