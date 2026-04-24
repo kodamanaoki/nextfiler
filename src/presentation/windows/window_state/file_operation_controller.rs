@@ -369,15 +369,14 @@ mod tests {
         *mock_lv.item_count.lock().unwrap() = 1;
         mock_lv.checked_indices.lock().unwrap().push(0);
         pane.active_tab_mut().list_view = Some(mock_lv);
-        pane.active_tab_mut().current_items =
-            vec![crate::domain::file_system::FileItem::new(
-                "file.txt".to_string(),
-                PathBuf::from("C:\\src\\file.txt"),
-                crate::domain::file_system::FileType::File,
-                0,
-                None,
-                0,
-            )];
+        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
+            "file.txt".to_string(),
+            PathBuf::from("C:\\src\\file.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
         // 登録フォルダーが空のまま呼び出す
@@ -401,15 +400,14 @@ mod tests {
         *mock_lv.item_count.lock().unwrap() = 1;
         mock_lv.checked_indices.lock().unwrap().push(0);
         pane.active_tab_mut().list_view = Some(mock_lv);
-        pane.active_tab_mut().current_items =
-            vec![crate::domain::file_system::FileItem::new(
-                "file.txt".to_string(),
-                PathBuf::from("C:\\src\\file.txt"),
-                crate::domain::file_system::FileType::File,
-                0,
-                None,
-                0,
-            )];
+        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
+            "file.txt".to_string(),
+            PathBuf::from("C:\\src\\file.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
         // ダイアログでキャンセル（None を返す）
@@ -435,23 +433,21 @@ mod tests {
         *mock_lv.item_count.lock().unwrap() = 1;
         mock_lv.checked_indices.lock().unwrap().push(0);
         pane.active_tab_mut().list_view = Some(mock_lv);
-        pane.active_tab_mut().current_items =
-            vec![crate::domain::file_system::FileItem::new(
-                "file.txt".to_string(),
-                PathBuf::from("C:\\src\\file.txt"),
-                crate::domain::file_system::FileType::File,
-                0,
-                None,
-                0,
-            )];
+        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
+            "file.txt".to_string(),
+            PathBuf::from("C:\\src\\file.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
         state.services.file_service = Some(crate::application::file_service::FileService::new(
             state.services.file_operation_notifier.clone(),
         ));
 
-        dialog_service
-            .push_registered_folder_result((Some("D:\\dest".to_string()), false));
+        dialog_service.push_registered_folder_result((Some("D:\\dest".to_string()), false));
 
         FileOperationController::handle_transfer_to_registered_folder(&mut state, window, false);
 
@@ -473,23 +469,21 @@ mod tests {
         *mock_lv.item_count.lock().unwrap() = 1;
         mock_lv.checked_indices.lock().unwrap().push(0);
         pane.active_tab_mut().list_view = Some(mock_lv);
-        pane.active_tab_mut().current_items =
-            vec![crate::domain::file_system::FileItem::new(
-                "file.txt".to_string(),
-                PathBuf::from("C:\\src\\file.txt"),
-                crate::domain::file_system::FileType::File,
-                0,
-                None,
-                0,
-            )];
+        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
+            "file.txt".to_string(),
+            PathBuf::from("C:\\src\\file.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
         state.services.file_service = Some(crate::application::file_service::FileService::new(
             state.services.file_operation_notifier.clone(),
         ));
 
-        dialog_service
-            .push_registered_folder_result((Some("D:\\dest".to_string()), false));
+        dialog_service.push_registered_folder_result((Some("D:\\dest".to_string()), false));
 
         FileOperationController::handle_transfer_to_registered_folder(&mut state, window, true);
 

@@ -59,6 +59,8 @@ impl ProgressDialog for MockProgressDialog {
 unsafe impl Send for MockProgressDialog {}
 unsafe impl Sync for MockProgressDialog {}
 
+type RegisteredFolderDialogResult = (Option<String>, bool);
+
 pub struct MockDialogService {
     pub error_calls: Arc<Mutex<Vec<(String, String)>>>,
     pub confirm_results: Arc<Mutex<VecDeque<bool>>>,
@@ -67,7 +69,7 @@ pub struct MockDialogService {
     pub overwrite_results: Arc<
         Mutex<VecDeque<crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice>>,
     >,
-    pub registered_folder_results: Arc<Mutex<VecDeque<(Option<String>, bool)>>>,
+    pub registered_folder_results: Arc<Mutex<VecDeque<RegisteredFolderDialogResult>>>,
 }
 
 impl MockDialogService {
@@ -82,7 +84,7 @@ impl MockDialogService {
         }
     }
 
-    pub fn push_registered_folder_result(&self, result: (Option<String>, bool)) {
+    pub fn push_registered_folder_result(&self, result: RegisteredFolderDialogResult) {
         self.registered_folder_results
             .lock()
             .unwrap()
