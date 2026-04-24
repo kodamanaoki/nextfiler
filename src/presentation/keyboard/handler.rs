@@ -116,10 +116,10 @@ impl KeyboardHandler {
         }
 
         // 6. Shift + ファイル操作 (Shift+C, Shift+M)
-        if ctx.shift_pressed {
-            if let Some(res) = Self::handle_shift_file_ops(state, window, ctx.vkey) {
-                return res;
-            }
+        if ctx.shift_pressed
+            && let Some(res) = Self::handle_shift_file_ops(state, window, ctx.vkey)
+        {
+            return res;
         }
 
         // 7. ファイル操作 (K, N, E, I, B, X, P, U, T, D, Del, C, M, R, A, Q)

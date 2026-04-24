@@ -15,8 +15,12 @@ impl KeyboardHandler {
         vkey: u16,
     ) -> Option<LRESULT> {
         match vkey {
-            KEY_C => FileOperationController::handle_transfer_to_registered_folder(state, window, false),
-            KEY_M => FileOperationController::handle_transfer_to_registered_folder(state, window, true),
+            KEY_C => {
+                FileOperationController::handle_transfer_to_registered_folder(state, window, false)
+            }
+            KEY_M => {
+                FileOperationController::handle_transfer_to_registered_folder(state, window, true)
+            }
             _ => return None,
         }
         Some(LRESULT(0))

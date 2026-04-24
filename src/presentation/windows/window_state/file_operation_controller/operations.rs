@@ -300,7 +300,7 @@ impl FileOperationController {
         let dialog_service = state.services.dialog_service.clone();
 
         let action_label = Some(if is_move {
-            crate::fl!("dialog-registered-folders-btn-go")
+            crate::fl!("dialog-registered-folders-btn-move")
         } else {
             crate::fl!("dialog-registered-folders-btn-copy")
         });
@@ -325,9 +325,9 @@ impl FileOperationController {
                     crate::domain::virtual_path::VirtualPath::SharePoint { url } => {
                         PathBuf::from(url)
                     }
-                    crate::domain::virtual_path::VirtualPath::Archive {
-                        internal_path, ..
-                    } => internal_path,
+                    crate::domain::virtual_path::VirtualPath::Archive { internal_path, .. } => {
+                        internal_path
+                    }
                     _ => PathBuf::from(dest_path_str),
                 };
 

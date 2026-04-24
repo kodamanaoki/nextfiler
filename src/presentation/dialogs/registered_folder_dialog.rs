@@ -8,11 +8,10 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, CallWindowProcW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW,
-    LB_ADDSTRING, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SendMessageW, SetPropW,
-    SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
-    WS_VSCROLL,
+    BS_DEFPUSHBUTTON, CallWindowProcW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, LB_ADDSTRING,
+    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SendMessageW, SetPropW, SetWindowLongPtrW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -247,8 +246,7 @@ impl DialogHandler for DialogState {
                 self.dpi,
                 &self.action_label.clone(),
             )
-        }
-        {
+        } {
             log::error!(
                 "{}",
                 crate::fl!("error-dialog-show-failed", message = e.to_string())
@@ -404,8 +402,7 @@ impl RegisteredFolderDialog {
             if d == 0 { 96 } else { d }
         };
 
-        let label = action_label
-            .unwrap_or_else(|| crate::fl!("dialog-registered-folders-btn-go"));
+        let label = action_label.unwrap_or_else(|| crate::fl!("dialog-registered-folders-btn-go"));
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
             changed: false,
