@@ -348,6 +348,149 @@ mod tests {
     }
 
     #[test]
+    fn test_transfer_to_registered_folder_no_selection() {
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        FileOperationController::handle_transfer_to_registered_folder(&mut state, window, false);
+
+        assert_eq!(state.ui.processing_tasks_count, 0);
+    }
+
+    #[test]
+    fn test_transfer_to_registered_folder_no_folders() {
+        let (mut state, _dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        *mock_lv.item_count.lock().unwrap() = 1;
+        mock_lv.checked_indices.lock().unwrap().push(0);
+        pane.active_tab_mut().list_view = Some(mock_lv);
+        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
+            "file.txt".to_string(),
+            PathBuf::from("C:\\src\\file.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        // 登録フォルダーが空のまま呼び出す
+        FileOperationController::handle_transfer_to_registered_folder(&mut state, window, false);
+
+        assert_eq!(state.ui.processing_tasks_count, 0);
+    }
+
+    #[test]
+    fn test_transfer_to_registered_folder_cancel() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        state
+            .services
+            .registered_folder_manager
+            .add("D:\\dest".to_string());
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        *mock_lv.item_count.lock().unwrap() = 1;
+        mock_lv.checked_indices.lock().unwrap().push(0);
+        pane.active_tab_mut().list_view = Some(mock_lv);
+        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
+            "file.txt".to_string(),
+            PathBuf::from("C:\\src\\file.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        // ダイアログでキャンセル（None を返す）
+        dialog_service.push_registered_folder_result((None, false));
+
+        FileOperationController::handle_transfer_to_registered_folder(&mut state, window, false);
+
+        assert_eq!(state.ui.processing_tasks_count, 0);
+    }
+
+    #[test]
+    fn test_transfer_to_registered_folder_copy_success() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        state
+            .services
+            .registered_folder_manager
+            .add("D:\\dest".to_string());
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        *mock_lv.item_count.lock().unwrap() = 1;
+        mock_lv.checked_indices.lock().unwrap().push(0);
+        pane.active_tab_mut().list_view = Some(mock_lv);
+        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
+            "file.txt".to_string(),
+            PathBuf::from("C:\\src\\file.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        state.services.file_service = Some(crate::application::file_service::FileService::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        dialog_service.push_registered_folder_result((Some("D:\\dest".to_string()), false));
+
+        FileOperationController::handle_transfer_to_registered_folder(&mut state, window, false);
+
+        assert_eq!(state.ui.processing_tasks_count, 1);
+    }
+
+    #[test]
+    fn test_transfer_to_registered_folder_move_success() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        state
+            .services
+            .registered_folder_manager
+            .add("D:\\dest".to_string());
+
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        *mock_lv.item_count.lock().unwrap() = 1;
+        mock_lv.checked_indices.lock().unwrap().push(0);
+        pane.active_tab_mut().list_view = Some(mock_lv);
+        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
+            "file.txt".to_string(),
+            PathBuf::from("C:\\src\\file.txt"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        state.services.file_service = Some(crate::application::file_service::FileService::new(
+            state.services.file_operation_notifier.clone(),
+        ));
+
+        dialog_service.push_registered_folder_result((Some("D:\\dest".to_string()), false));
+
+        FileOperationController::handle_transfer_to_registered_folder(&mut state, window, true);
+
+        assert_eq!(state.ui.processing_tasks_count, 1);
+    }
+
+    #[test]
     fn test_handle_toggle_registered_folder_add() {
         let (mut state, _dialog_service, _fs) = setup_test_state();
         let window = HWND(std::ptr::null_mut());
