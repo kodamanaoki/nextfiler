@@ -6,12 +6,12 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, LB_ADDSTRING, LB_GETCURSEL,
-    LB_RESETCONTENT, LB_SETCURSEL, SendMessageW, SetPropW, SetWindowLongPtrW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
+    BS_DEFPUSHBUTTON, CallWindowProcW, GWLP_WNDPROC, GetDlgItem, GetParent, GetPropW, LB_ADDSTRING,
+    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, SendMessageW, SetPropW, SetWindowLongPtrW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::w;
 
@@ -57,6 +57,7 @@ struct DialogState {
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
+    action_label: String,
 }
 
 impl DialogState {
@@ -65,6 +66,7 @@ impl DialogState {
         manager: &RegisteredFolderManager,
         h_font: HFONT,
         dpi: u32,
+        action_label: &str,
     ) -> anyhow::Result<()> {
         // ListBox
         let listbox = ControlBuilder::new(window, dpi)
@@ -80,8 +82,8 @@ impl DialogState {
 
         ControlBuilder::new(window, dpi)
             .class(w!("BUTTON"))
-            .text(&crate::fl!("dialog-registered-folders-btn-go"))
-            .style(WS_CHILD | WS_VISIBLE)
+            .text(action_label)
+            .style(WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32))
             .rect(BTN_GO_X, BUTTON_Y, BTN_W, BTN_H)
             .id(ID_BTN_GO)
             .build()?;
@@ -154,6 +156,16 @@ impl DialogState {
             return LRESULT(0);
         }
 
+        if message == WM_KEYDOWN
+            && wparam.0 == VK_ESCAPE.0 as usize
+            && let Ok(parent) = unsafe { GetParent(window) }
+        {
+            unsafe {
+                let _ = SendMessageW(parent, WM_KEYDOWN, Some(wparam), Some(lparam));
+            }
+            return LRESULT(0);
+        }
+
         if (message == WM_LBUTTONDBLCLK
             || (message == WM_KEYDOWN && wparam.0 == VK_RETURN.0 as usize))
             && let Ok(parent) = unsafe { GetParent(window) }
@@ -198,6 +210,10 @@ impl DialogHandler for DialogState {
     ) -> Option<LRESULT> {
         if message == WM_KEYDOWN {
             let vkey = wparam.0;
+            if vkey == VK_ESCAPE.0 as usize {
+                DialogHelper::restore_parent_and_close(window);
+                return Some(LRESULT(0));
+            }
             if (0x31..=0x39).contains(&vkey) {
                 let idx = vkey - 0x31;
                 let folders = self.manager.get();
@@ -222,9 +238,15 @@ impl DialogHandler for DialogState {
     }
 
     fn on_create(&mut self, window: HWND) -> LRESULT {
-        if let Err(e) =
-            unsafe { Self::create_controls(window, self.manager.as_ref(), self.h_font, self.dpi) }
-        {
+        if let Err(e) = unsafe {
+            Self::create_controls(
+                window,
+                self.manager.as_ref(),
+                self.h_font,
+                self.dpi,
+                &self.action_label.clone(),
+            )
+        } {
             log::error!(
                 "{}",
                 crate::fl!("error-dialog-show-failed", message = e.to_string())
@@ -259,7 +281,8 @@ impl DialogHandler for DialogState {
 
     fn on_command(&mut self, window: HWND, id: i32) -> LRESULT {
         match id {
-            ID_BTN_GO => {
+            // 1 = IDOK (IsDialogMessageW が VK_RETURN を変換して送ってくる場合)
+            ID_BTN_GO | 1 => {
                 if let Some(idx) = Self::get_selected_index(window) {
                     let folders = self.manager.get();
                     if let Some(folder) = folders.get(idx) {
@@ -268,7 +291,8 @@ impl DialogHandler for DialogState {
                 }
                 DialogHelper::restore_parent_and_close(window);
             }
-            ID_BTN_CLOSE => {
+            // 2 = IDCANCEL (IsDialogMessageW が VK_ESCAPE を変換して送ってくる場合)
+            ID_BTN_CLOSE | 2 => {
                 DialogHelper::restore_parent_and_close(window);
             }
             _ => {}
@@ -363,11 +387,13 @@ impl RegisteredFolderDialog {
     }
 
     /// ダイアログを表示する。
-    /// 戻り値: (移動先パス or None, 変更があったか)
+    /// action_label: 実行ボタンのラベル（None の場合はデフォルト「移動/Go」）
+    /// 戻り値: (選択されたパス or None, 変更があったか)
     pub fn show(
         &self,
         manager: Arc<RegisteredFolderManager>,
         h_font: HFONT,
+        action_label: Option<String>,
     ) -> (Option<String>, bool) {
         let class_name = w!("NextFilerRegisteredFolderDialog");
 
@@ -376,6 +402,7 @@ impl RegisteredFolderDialog {
             if d == 0 { 96 } else { d }
         };
 
+        let label = action_label.unwrap_or_else(|| crate::fl!("dialog-registered-folders-btn-go"));
         let state = Rc::new(RefCell::new(DialogState {
             result: None,
             changed: false,
@@ -383,6 +410,7 @@ impl RegisteredFolderDialog {
             h_font,
             owned_font: None,
             dpi,
+            action_label: label,
         }));
 
         let state_ptr = Rc::into_raw(state.clone());

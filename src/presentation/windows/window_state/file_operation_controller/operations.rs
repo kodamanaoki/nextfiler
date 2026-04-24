@@ -270,6 +270,95 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
+    pub fn handle_transfer_to_registered_folder(
+        state: &mut WindowState,
+        window: HWND,
+        is_move: bool,
+    ) {
+        let paths = Self::get_selected_paths(state);
+        if paths.is_empty() {
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        let active_index = state.ui.pane_manager.active_pane_index;
+        let active_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+
+        if state.services.registered_folder_manager.get().is_empty() {
+            use crate::presentation::components::toast_notification::ToastOptions;
+            if let Some(toast) = &mut state.ui.toast_manager {
+                toast.show(ToastOptions::warning(crate::fl!(
+                    "toast-no-registered-folders"
+                )));
+            }
+            LayoutController::restore_focus(state);
+            return;
+        }
+
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        let manager = state.services.registered_folder_manager.clone();
+        let dialog_service = state.services.dialog_service.clone();
+
+        let action_label = Some(if is_move {
+            crate::fl!("dialog-registered-folders-btn-move")
+        } else {
+            crate::fl!("dialog-registered-folders-btn-copy")
+        });
+        let (selected_path, _changed) =
+            dialog_service.show_registered_folder_dialog(window, manager, h_font, action_label);
+
+        let Some(dest_path_str) = selected_path else {
+            LayoutController::restore_focus(state);
+            return;
+        };
+
+        let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
+        let dest_fs_result = state.ui.pane_manager.panes[active_index]
+            .active_tab_mut()
+            .navigator
+            .resolve_fs(&vp);
+
+        match dest_fs_result {
+            Ok(dest_fs) => {
+                let target_dir = match vp {
+                    crate::domain::virtual_path::VirtualPath::Physical(p) => p,
+                    crate::domain::virtual_path::VirtualPath::SharePoint { url } => {
+                        PathBuf::from(url)
+                    }
+                    crate::domain::virtual_path::VirtualPath::Archive { internal_path, .. } => {
+                        internal_path
+                    }
+                    _ => PathBuf::from(dest_path_str),
+                };
+
+                if is_same_filesystem(active_fs.as_ref(), dest_fs.as_ref())
+                    && paths.iter().all(|p| p.parent() == Some(&target_dir))
+                {
+                    LayoutController::restore_focus(state);
+                    return;
+                }
+
+                state.ui.current_op_label = Some(if is_move {
+                    crate::fl!("progress-operation-move")
+                } else {
+                    crate::fl!("progress-operation-copy")
+                });
+                Self::with_file_service(state, |fs| {
+                    if is_move {
+                        fs.request_move_items(paths, active_fs, target_dir, dest_fs, Some(window));
+                    } else {
+                        fs.request_copy_items(paths, active_fs, target_dir, dest_fs, Some(window));
+                    }
+                });
+            }
+            Err(e) => {
+                log::error!("Failed to resolve destination filesystem: {}", e);
+            }
+        }
+
+        LayoutController::restore_focus(state);
+    }
+
     pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize, window: HWND) {
         let path =
             PaneController::get_focused_item(state, active_idx).map(|item| item.path.clone());
