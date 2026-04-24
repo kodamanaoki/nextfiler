@@ -67,6 +67,7 @@ pub struct MockDialogService {
     pub overwrite_results: Arc<
         Mutex<VecDeque<crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice>>,
     >,
+    pub registered_folder_results: Arc<Mutex<VecDeque<(Option<String>, bool)>>>,
 }
 
 impl MockDialogService {
@@ -77,7 +78,15 @@ impl MockDialogService {
             rename_results: Arc::new(Mutex::new(VecDeque::new())),
             delete_confirm_results: Arc::new(Mutex::new(VecDeque::new())),
             overwrite_results: Arc::new(Mutex::new(VecDeque::new())),
+            registered_folder_results: Arc::new(Mutex::new(VecDeque::new())),
         }
+    }
+
+    pub fn push_registered_folder_result(&self, result: (Option<String>, bool)) {
+        self.registered_folder_results
+            .lock()
+            .unwrap()
+            .push_back(result);
     }
 
     pub fn push_overwrite_result(
@@ -199,6 +208,10 @@ impl DialogService for MockDialogService {
         _h_font: windows::Win32::Graphics::Gdi::HFONT,
         _action_label: Option<String>,
     ) -> (Option<String>, bool) {
-        (None, false)
+        self.registered_folder_results
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or((None, false))
     }
 }
