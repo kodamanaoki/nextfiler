@@ -1,14 +1,22 @@
 use crate::presentation::theme::Theme;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, HFONT};
-use windows::Win32::UI::Controls::{
-    LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW,
-    LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETECOLUMN, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW,
-    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GetSysColor, BITMAPINFO, BITMAPINFOHEADER, HBITMAP, HFONT, HGDIOBJ,
+    SelectObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFONT};
-use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::UI::Controls::{
+    CloseThemeData, DrawThemeBackground, ILC_COLOR32, ImageList_Add, ImageList_Create,
+    ImageList_Destroy, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT,
+    LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETECOLUMN,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, MC_CHECKMARKNORMAL, MENU_POPUPCHECK,
+    OpenThemeData,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_SETFONT,
+};
+use windows::core::{PCWSTR, PWSTR, w};
 
 pub(super) fn set_subitem(handle: HWND, item_index: i32, subitem_index: i32, text: &str) {
     unsafe {
@@ -239,5 +247,90 @@ pub(super) fn set_extended_style(handle: HWND, extended_styles: u32) {
             Some(WPARAM(0)),
             Some(LPARAM(extended_styles as isize)),
         );
+    }
+}
+
+/// UxTheme MENU_POPUPCHECK でチェックマークのみの state ImageList を生成する。
+/// index 0/1: 透明（未選択状態は非表示）、index 2: チェックマーク（四角なし）
+pub(super) fn create_state_image_list(handle: HWND) -> isize {
+    unsafe {
+        let size = GetSystemMetrics(SM_CXSMICON).max(16);
+        let pixel_count = (size * size) as usize;
+
+        let himl = ImageList_Create(size, size, ILC_COLOR32, 3, 0);
+        if himl.0 == 0 {
+            return 0;
+        }
+
+        // 32bit BGRA のトップダウン DIBSection を作成
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size, // 負値 = トップダウン
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0, // BI_RGB
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let hdc = CreateCompatibleDC(None);
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbm: HBITMAP =
+            match CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
+                Ok(bm) => bm,
+                Err(_) => {
+                    let _ = DeleteDC(hdc);
+                    let _ = ImageList_Destroy(Some(himl));
+                    return 0;
+                }
+            };
+        let old_obj = SelectObject(hdc, HGDIOBJ(hbm.0));
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, pixel_count);
+
+        // index 0: 全透明（未選択は非表示）
+        for p in pixels.iter_mut() {
+            *p = 0;
+        }
+        ImageList_Add(himl, hbm, None);
+
+        // index 1: 全透明（互換用プレースホルダー）
+        ImageList_Add(himl, hbm, None);
+
+        // index 2: UxTheme MENU_POPUPCHECK でチェックマークを描画
+        // 白背景で初期化し、非白ピクセルをチェックマークとして判別する
+        for p in pixels.iter_mut() {
+            *p = 0x00FFFFFF;
+        }
+        let h_theme = OpenThemeData(Some(handle), w!("MENU"));
+        if h_theme.0 != 0 {
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: size,
+                bottom: size,
+            };
+            let _ = DrawThemeBackground(h_theme, hdc, MENU_POPUPCHECK.0, MC_CHECKMARKNORMAL.0, &rc, None);
+            let _ = CloseThemeData(h_theme);
+        }
+        // アルファ後処理: 白ピクセル → 透明、非白ピクセル → 不透明
+        // DIBSection の BGRA メモリレイアウト上、u32 の下位24bit が BGR 各チャンネル
+        for p in pixels.iter_mut() {
+            if *p & 0x00FFFFFF == 0x00FFFFFF {
+                *p = 0; // 背景(白) → 透明
+            } else {
+                *p |= 0xFF000000; // チェックマーク → 不透明
+            }
+        }
+        ImageList_Add(himl, hbm, None);
+
+        // リソース解放
+        SelectObject(hdc, old_obj);
+        let _ = DeleteObject(HGDIOBJ(hbm.0));
+        let _ = DeleteDC(hdc);
+
+        himl.0 as isize
     }
 }
