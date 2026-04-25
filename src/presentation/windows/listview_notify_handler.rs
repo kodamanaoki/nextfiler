@@ -8,7 +8,7 @@ use crate::presentation::windows::window_state::{PaneController, SearchControlle
 use std::path::PathBuf;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CREATE_POLYGON_RGN_MODE, CreatePen, CreateRectRgn, CreateSolidBrush,
+    CREATE_POLYGON_RGN_MODE, CreatePen, CreateSolidBrush,
     DeleteObject, HGDIOBJ, HDC, PS_NULL, Polygon, RestoreDC, SaveDC, SelectClipRgn, SelectObject,
     SetPolyFillMode,
 };
@@ -332,19 +332,12 @@ fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT
                         bottom: icon_rect.top + vert_offset + check_h,
                     };
 
-                    // 非選択行では HDC のクリップが state image 列を除外するため一時解除し、
-                    // check_rect 範囲のみに再設定して描画が列外に漏れないようにする
+                    // 非選択行では HDC のクリップが state image 列を除外するため一時解除する
+                    // （LVS_EX_DOUBLEBUFFER 使用時は CreateRectRgn のデバイス座標が
+                    //   LVM_GETITEMRECT のクライアント座標と一致しないため再クリップは行わない）
                     let saved_dc = SaveDC(hdc);
                     let _ = SelectClipRgn(hdc, None);
-                    let clip_rgn = CreateRectRgn(
-                        check_rect.left,
-                        check_rect.top,
-                        check_rect.right,
-                        check_rect.bottom,
-                    );
-                    let _ = SelectClipRgn(hdc, Some(clip_rgn));
                     draw_checkmark(hdc, &check_rect, text_color);
-                    let _ = DeleteObject(HGDIOBJ(clip_rgn.0));
                     let _ = RestoreDC(hdc, saved_dc);
                 }
             }
