@@ -6,8 +6,9 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject,
 };
 use windows::Win32::UI::Controls::{
-    CloseThemeData, DrawThemeBackground, ILC_COLOR32, ImageList_Add, ImageList_Create,
-    ImageList_Destroy, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT,
+    CloseThemeData, DrawThemeBackground, ILC_COLOR24, ILC_MASK, ImageList_AddMasked,
+    ImageList_Create, ImageList_Destroy, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH,
+    LVCFMT_LEFT, LVCFMT_RIGHT,
     LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETECOLUMN,
     LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE,
     LVM_SETITEMW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, MC_CHECKMARKNORMAL, MENU_POPUPCHECK,
@@ -250,14 +251,15 @@ pub(super) fn set_extended_style(handle: HWND, extended_styles: u32) {
     }
 }
 
-/// UxTheme MENU_POPUPCHECK でチェックマークのみの state ImageList を生成する。
-/// index 0/1: 透明（未選択状態は非表示）、index 2: チェックマーク（四角なし）
+/// ILC_COLOR24 | ILC_MASK + ImageList_AddMasked でチェックマークのみの state ImageList を生成する。
+/// index 0/1: 全白ビットマップ（白=カラーキー → 透明）、index 2: チェックマーク（白背景 → 白=透明）
 pub(super) fn create_state_image_list(handle: HWND) -> isize {
     unsafe {
         let size = GetSystemMetrics(SM_CXSMICON).max(16);
         let pixel_count = (size * size) as usize;
 
-        let himl = ImageList_Create(size, size, ILC_COLOR32, 3, 0);
+        // ILC_MASK を使った古典的な透明処理（アルファに依存しない）
+        let himl = ImageList_Create(size, size, ILC_COLOR24 | ILC_MASK, 3, 0);
         if himl.0 == 0 {
             return 0;
         }
@@ -290,20 +292,18 @@ pub(super) fn create_state_image_list(handle: HWND) -> isize {
         let old_obj = SelectObject(hdc, HGDIOBJ(hbm.0));
         let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, pixel_count);
 
-        // index 0: 全透明（未選択は非表示）
-        for p in pixels.iter_mut() {
-            *p = 0;
-        }
-        ImageList_Add(himl, hbm, None);
-
-        // index 1: 全透明（互換用プレースホルダー）
-        ImageList_Add(himl, hbm, None);
-
-        // index 2: UxTheme MENU_POPUPCHECK でチェックマークを描画
-        // 白背景で初期化し、非白ピクセルをチェックマークとして判別する
+        // index 0/1: 全白ビットマップ（白=カラーキーで全面透明 → 未選択は非表示）
         for p in pixels.iter_mut() {
             *p = 0x00FFFFFF;
         }
+        // COLORREF は 0x00RRGGBB 形式、白 = 0x00FFFFFF
+        let white = COLORREF(0x00FFFFFF);
+        ImageList_AddMasked(himl, hbm, white);
+        ImageList_AddMasked(himl, hbm, white);
+
+        // index 2: 白背景に UxTheme MENU_POPUPCHECK チェックマークを描画
+        // ImageList_AddMasked が白ピクセルをマスク（透明）として扱うため、
+        // チェックマーク部分（非白）のみが表示される
         let h_theme = OpenThemeData(Some(handle), w!("MENU"));
         if h_theme.0 != 0 {
             let rc = RECT {
@@ -315,16 +315,7 @@ pub(super) fn create_state_image_list(handle: HWND) -> isize {
             let _ = DrawThemeBackground(h_theme, hdc, MENU_POPUPCHECK.0, MC_CHECKMARKNORMAL.0, &rc, None);
             let _ = CloseThemeData(h_theme);
         }
-        // アルファ後処理: 白ピクセル → 透明、非白ピクセル → 不透明
-        // DIBSection の BGRA メモリレイアウト上、u32 の下位24bit が BGR 各チャンネル
-        for p in pixels.iter_mut() {
-            if *p & 0x00FFFFFF == 0x00FFFFFF {
-                *p = 0; // 背景(白) → 透明
-            } else {
-                *p |= 0xFF000000; // チェックマーク → 不透明
-            }
-        }
-        ImageList_Add(himl, hbm, None);
+        ImageList_AddMasked(himl, hbm, white);
 
         // リソース解放
         SelectObject(hdc, old_obj);
