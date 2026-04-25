@@ -7,11 +7,11 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::{
     CloseThemeData, DrawThemeBackground, ILC_COLOR32, ImageList_Add, ImageList_Create,
-    ImageList_Destroy, ImageList_SetBkColor, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH,
-    LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS,
-    LVM_DELETECOLUMN, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
-    MC_CHECKMARKNORMAL, MENU_POPUPCHECK, OpenThemeData,
+    ImageList_Destroy, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT,
+    LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETECOLUMN,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, MC_CHECKMARKNORMAL, MENU_POPUPCHECK,
+    OpenThemeData,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_SETFONT,
@@ -261,8 +261,6 @@ pub(super) fn create_state_image_list(handle: HWND) -> isize {
         if himl.0 == 0 {
             return 0;
         }
-        // CLR_NONE (0xFFFFFFFF) を設定してアルファ透過を有効にする
-        ImageList_SetBkColor(himl, COLORREF(0xFFFF_FFFF));
 
         // 32bit BGRA のトップダウン DIBSection を作成
         let bmi = BITMAPINFO {
