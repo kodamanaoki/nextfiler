@@ -16,12 +16,12 @@ use windows::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_ITEMPOSTPAINT, CDDS_PREPAINT, CDRF_DODEFAULT,
     CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, LVM_GETITEMRECT,
     LVM_GETITEMW, LVM_GETTEXTCOLOR, LVN_ITEMCHANGING, LVN_KEYDOWN, LVIF_PARAM,
-    LVIR_BOUNDS, LVIR_ICON, LVITEMW, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RETURN, NM_SETFOCUS,
+    LVIR_ICON, LVITEMW, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RETURN, NM_SETFOCUS,
     NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, WM_COMMAND,
+    GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_COMMAND,
 };
 
 /// # Safety
@@ -296,22 +296,12 @@ fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT
                     left: LVIR_ICON as i32,
                     ..Default::default()
                 };
-                let mut bounds_rect = RECT {
-                    left: LVIR_BOUNDS as i32,
-                    ..Default::default()
-                };
                 unsafe {
                     SendMessageW(
                         hwnd_from,
                         LVM_GETITEMRECT,
                         Some(WPARAM(item_index as usize)),
                         Some(LPARAM(&mut icon_rect as *mut _ as isize)),
-                    );
-                    SendMessageW(
-                        hwnd_from,
-                        LVM_GETITEMRECT,
-                        Some(WPARAM(item_index as usize)),
-                        Some(LPARAM(&mut bounds_rect as *mut _ as isize)),
                     );
 
                     // チェックマーク色は常にテキスト色（選択状態に依らず統一）
@@ -320,21 +310,19 @@ fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT
                         COLORREF(r.0 as u32)
                     };
 
-                    // state image 列の実際の幅 = アイコン列左端 - 行全体の左端
-                    let state_col_w = (icon_rect.left - bounds_rect.left).max(1);
+                    // state image list を SM_CXSMICON で作成しているため描画サイズも合わせる
+                    let icon_size = GetSystemMetrics(SM_CXSMICON);
                     let row_h = icon_rect.bottom - icon_rect.top;
-                    let check_h = state_col_w.min(row_h);
+                    let check_h = icon_size.min(row_h);
                     let vert_offset = (row_h - check_h) / 2;
                     let check_rect = RECT {
-                        left: bounds_rect.left,
+                        left: icon_rect.left - icon_size,
                         top: icon_rect.top + vert_offset,
                         right: icon_rect.left,
                         bottom: icon_rect.top + vert_offset + check_h,
                     };
 
                     // 非選択行では HDC のクリップが state image 列を除外するため一時解除する
-                    // （LVS_EX_DOUBLEBUFFER 使用時は CreateRectRgn のデバイス座標が
-                    //   LVM_GETITEMRECT のクライアント座標と一致しないため再クリップは行わない）
                     let saved_dc = SaveDC(hdc);
                     let _ = SelectClipRgn(hdc, None);
                     draw_checkmark(hdc, &check_rect, text_color);
