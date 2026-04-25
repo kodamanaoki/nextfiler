@@ -8,7 +8,7 @@ use crate::presentation::windows::window_state::{PaneController, SearchControlle
 use std::path::PathBuf;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CREATE_POLYGON_RGN_MODE, CreatePen, CreateSolidBrush,
+    CREATE_POLYGON_RGN_MODE, CreatePen, CreateRectRgn, CreateSolidBrush,
     DeleteObject, HGDIOBJ, HDC, PS_NULL, Polygon, RestoreDC, SaveDC, SelectClipRgn, SelectObject,
     SetPolyFillMode,
 };
@@ -16,8 +16,8 @@ use windows::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_ITEMPOSTPAINT, CDDS_PREPAINT, CDRF_DODEFAULT,
     CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, LVM_GETITEMRECT,
     LVM_GETITEMW, LVM_GETTEXTCOLOR, LVN_ITEMCHANGING, LVN_KEYDOWN, LVIF_PARAM,
-    LVIR_ICON, LVITEMW, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RETURN, NM_SETFOCUS, NMCUSTOMDRAW,
-    NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
+    LVIR_BOUNDS, LVIR_ICON, LVITEMW, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RETURN, NM_SETFOCUS,
+    NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -296,6 +296,10 @@ fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT
                     left: LVIR_ICON as i32,
                     ..Default::default()
                 };
+                let mut bounds_rect = RECT {
+                    left: LVIR_BOUNDS as i32,
+                    ..Default::default()
+                };
                 unsafe {
                     SendMessageW(
                         hwnd_from,
@@ -303,7 +307,12 @@ fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT
                         Some(WPARAM(item_index as usize)),
                         Some(LPARAM(&mut icon_rect as *mut _ as isize)),
                     );
-                    let icon_size = 16i32;
+                    SendMessageW(
+                        hwnd_from,
+                        LVM_GETITEMRECT,
+                        Some(WPARAM(item_index as usize)),
+                        Some(LPARAM(&mut bounds_rect as *mut _ as isize)),
+                    );
 
                     // チェックマーク色は常にテキスト色（選択状態に依らず統一）
                     let text_color = {
@@ -311,21 +320,31 @@ fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT
                         COLORREF(r.0 as u32)
                     };
 
+                    // state image 列の実際の幅 = アイコン列左端 - 行全体の左端
+                    let state_col_w = (icon_rect.left - bounds_rect.left).max(1);
                     let row_h = icon_rect.bottom - icon_rect.top;
-                    let check_h = icon_size.min(row_h);
+                    let check_h = state_col_w.min(row_h);
                     let vert_offset = (row_h - check_h) / 2;
                     let check_rect = RECT {
-                        left: icon_rect.left - icon_size,
+                        left: bounds_rect.left,
                         top: icon_rect.top + vert_offset,
                         right: icon_rect.left,
                         bottom: icon_rect.top + vert_offset + check_h,
                     };
 
-                    // 非選択行では HDC のクリップが state image 列を除外するため一時解除する
-                    // （LVS_EX_FULLROWSELECT は選択行のみ全幅クリップになる仕様）
+                    // 非選択行では HDC のクリップが state image 列を除外するため一時解除し、
+                    // check_rect 範囲のみに再設定して描画が列外に漏れないようにする
                     let saved_dc = SaveDC(hdc);
                     let _ = SelectClipRgn(hdc, None);
+                    let clip_rgn = CreateRectRgn(
+                        check_rect.left,
+                        check_rect.top,
+                        check_rect.right,
+                        check_rect.bottom,
+                    );
+                    let _ = SelectClipRgn(hdc, Some(clip_rgn));
                     draw_checkmark(hdc, &check_rect, text_color);
+                    let _ = DeleteObject(HGDIOBJ(clip_rgn.0));
                     let _ = RestoreDC(hdc, saved_dc);
                 }
             }
