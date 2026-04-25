@@ -311,15 +311,17 @@ fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT
                     };
 
                     // state image list を SM_CXSMICON で作成しているため描画サイズも合わせる
+                    // padding で内側に縮小し視覚的に適切なサイズにする
                     let icon_size = GetSystemMetrics(SM_CXSMICON);
+                    let padding = 2i32;
                     let row_h = icon_rect.bottom - icon_rect.top;
                     let check_h = icon_size.min(row_h);
                     let vert_offset = (row_h - check_h) / 2;
                     let check_rect = RECT {
-                        left: icon_rect.left - icon_size,
-                        top: icon_rect.top + vert_offset,
-                        right: icon_rect.left,
-                        bottom: icon_rect.top + vert_offset + check_h,
+                        left: icon_rect.left - icon_size + padding,
+                        top: icon_rect.top + vert_offset + padding,
+                        right: icon_rect.left - padding,
+                        bottom: icon_rect.top + vert_offset + check_h - padding,
                     };
 
                     // 非選択行では HDC のクリップが state image 列を除外するため一時解除する
