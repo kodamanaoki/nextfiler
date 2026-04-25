@@ -335,8 +335,8 @@ fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT
     }
 }
 
-/// SVG (assets/icons/checkmark.svg, viewBox 0 0 16 16) のパス座標を
-/// GDI Polygon でスケール描画する。
+/// チェックマーク形状を GDI Polygon でスケール描画する。
+/// 座標は viewBox 0 0 16 16 ベースの SVG パス由来。
 unsafe fn draw_checkmark(hdc: HDC, rect: &RECT, color: COLORREF) {
     const SVG_PTS: [(f32, f32); 8] = [
         (13.765625, 2.292969),
