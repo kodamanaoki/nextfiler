@@ -74,7 +74,7 @@ impl ListView {
             );
 
             // カスタム state ImageList を設定（チェックマークのみ表示）
-            let state_iml = renderer::create_state_image_list(handle);
+            let state_iml = renderer::create_state_image_list();
             SendMessageW(
                 handle,
                 LVM_SETIMAGELIST,
@@ -263,7 +263,7 @@ impl super::specs::ListViewOperation for ListView {
         renderer::apply_theme(self.handle, theme, font);
 
         // テーマ変更後に state ImageList を再生成して差し替え
-        let new_iml = renderer::create_state_image_list(self.handle);
+        let new_iml = renderer::create_state_image_list();
         if new_iml != 0 {
             unsafe {
                 SendMessageW(
