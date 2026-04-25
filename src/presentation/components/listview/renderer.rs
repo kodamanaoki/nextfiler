@@ -13,7 +13,7 @@ use windows::Win32::UI::Controls::{
     LVM_SETITEMW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_SETFONT,
+    SendMessageW, WM_SETFONT,
 };
 use windows::core::{PCWSTR, PWSTR};
 
@@ -288,7 +288,7 @@ pub(super) fn set_extended_style(handle: HWND, extended_styles: u32) {
 /// state image の描画残りは CDDS_ITEMPOSTPAINT 内でクリアする。
 pub(super) fn create_state_image_list() -> isize {
     unsafe {
-        let size = GetSystemMetrics(SM_CXSMICON).max(16);
+        let size = 16i32;
         let pixel_count = (size * size) as usize;
 
         // ILC_MASK を使った古典的な透明処理（アルファに依存しない）

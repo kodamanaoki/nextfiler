@@ -21,7 +21,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_COMMAND,
+    SendMessageW, WM_COMMAND,
 };
 
 /// # Safety
@@ -303,7 +303,7 @@ fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT
                         Some(WPARAM(item_index as usize)),
                         Some(LPARAM(&mut icon_rect as *mut _ as isize)),
                     );
-                    let icon_size = GetSystemMetrics(SM_CXSMICON).max(16);
+                    let icon_size = 16i32;
 
                     // チェックマーク色は常にテキスト色（選択状態に依らず統一）
                     let text_color = {
