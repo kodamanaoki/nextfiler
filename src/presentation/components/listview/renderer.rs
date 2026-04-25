@@ -1,20 +1,22 @@
 use crate::presentation::theme::Theme;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleDC, CreateDIBSection, DFC_MENU, DFCS_MENUCHECK,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawFrameControl, GetSysColor, BITMAPINFO,
-    BITMAPINFOHEADER, HBITMAP, HFONT, HGDIOBJ, SelectObject,
+    COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GetSysColor, BITMAPINFO, BITMAPINFOHEADER, HBITMAP, HFONT, HGDIOBJ,
+    SelectObject,
 };
 use windows::Win32::UI::Controls::{
-    ILC_COLOR32, ImageList_Add, ImageList_Create, ImageList_Destroy, LVCF_FMT, LVCF_SUBITEM,
-    LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_DELETECOLUMN, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR,
+    CloseThemeData, DrawThemeBackground, ILC_COLOR32, ImageList_Add, ImageList_Create,
+    ImageList_Destroy, ImageList_SetBkColor, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH,
+    LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS,
+    LVM_DELETECOLUMN, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+    MC_CHECKMARKNORMAL, MENU_POPUPCHECK, OpenThemeData,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_SETFONT,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{PCWSTR, PWSTR, w};
 
 pub(super) fn set_subitem(handle: HWND, item_index: i32, subitem_index: i32, text: &str) {
     unsafe {
@@ -250,7 +252,7 @@ pub(super) fn set_extended_style(handle: HWND, extended_styles: u32) {
 
 /// UxTheme MENU_POPUPCHECK でチェックマークのみの state ImageList を生成する。
 /// index 0/1: 透明（未選択状態は非表示）、index 2: チェックマーク（四角なし）
-pub(super) fn create_state_image_list() -> isize {
+pub(super) fn create_state_image_list(handle: HWND) -> isize {
     unsafe {
         let size = GetSystemMetrics(SM_CXSMICON).max(16);
         let pixel_count = (size * size) as usize;
@@ -259,6 +261,8 @@ pub(super) fn create_state_image_list() -> isize {
         if himl.0 == 0 {
             return 0;
         }
+        // CLR_NONE (0xFFFFFFFF) を設定してアルファ透過を有効にする
+        ImageList_SetBkColor(himl, COLORREF(0xFFFF_FFFF));
 
         // 32bit BGRA のトップダウン DIBSection を作成
         let bmi = BITMAPINFO {
@@ -297,19 +301,24 @@ pub(super) fn create_state_image_list() -> isize {
         // index 1: 全透明（互換用プレースホルダー）
         ImageList_Add(himl, hbm, None);
 
-        // index 2: DrawFrameControl(DFC_MENU, DFCS_MENUCHECK) でチェックマークを描画
-        // GDI 描画はアルファに依存しないため、白背景+黒チェックマークが確実に得られる
+        // index 2: UxTheme MENU_POPUPCHECK でチェックマークを描画
+        // 白背景で初期化し、非白ピクセルをチェックマークとして判別する
         for p in pixels.iter_mut() {
-            *p = 0x00FFFFFF; // 白背景（アルファは後処理で設定）
+            *p = 0x00FFFFFF;
         }
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: size,
-            bottom: size,
-        };
-        let _ = DrawFrameControl(hdc, &mut rc, DFC_MENU, DFCS_MENUCHECK);
-        // 後処理: 白ピクセル → 透明、非白ピクセル（チェックマーク）→ 不透明黒
+        let h_theme = OpenThemeData(Some(handle), w!("MENU"));
+        if h_theme.0 != 0 {
+            let rc = RECT {
+                left: 0,
+                top: 0,
+                right: size,
+                bottom: size,
+            };
+            let _ = DrawThemeBackground(h_theme, hdc, MENU_POPUPCHECK.0, MC_CHECKMARKNORMAL.0, &rc, None);
+            let _ = CloseThemeData(h_theme);
+        }
+        // アルファ後処理: 白ピクセル → 透明、非白ピクセル → 不透明
+        // DIBSection の BGRA メモリレイアウト上、u32 の下位24bit が BGR 各チャンネル
         for p in pixels.iter_mut() {
             if *p & 0x00FFFFFF == 0x00FFFFFF {
                 *p = 0; // 背景(白) → 透明
