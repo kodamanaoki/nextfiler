@@ -6,13 +6,23 @@ use crate::presentation::keyboard::constants::KEY_R;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
 use std::path::PathBuf;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_HIGHLIGHTTEXT, CREATE_POLYGON_RGN_MODE, CreatePen, CreateSolidBrush,
+    DeleteObject, GetSysColor, HGDIOBJ, HDC, PS_NULL, Polygon, SelectObject,
+    SetPolyFillMode,
+};
 use windows::Win32::UI::Controls::{
-    LVN_ITEMCHANGING, LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN, NM_SETFOCUS, NMHDR,
-    NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
+    CDDS_ITEMPREPAINT, CDDS_ITEMPOSTPAINT, CDDS_PREPAINT, CDIS_SELECTED, CDRF_DODEFAULT,
+    CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, LVM_GETITEMRECT,
+    LVM_GETITEMW, LVM_GETTEXTCOLOR, LVN_ITEMCHANGING, LVN_KEYDOWN, LVIF_PARAM,
+    LVIR_ICON, LVITEMW, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RETURN, NM_SETFOCUS, NMCUSTOMDRAW,
+    NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
-use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COMMAND};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_COMMAND,
+};
 
 /// # Safety
 ///
@@ -24,6 +34,10 @@ pub unsafe fn handle(
     _nmhdr: *const NMHDR,
     code: u32,
 ) -> Option<LRESULT> {
+    if code == NM_CUSTOMDRAW {
+        return handle_customdraw(state, lparam);
+    }
+
     if code == LVN_KEYDOWN {
         let key_info = lparam.0 as *const NMLVKEYDOWN;
         if !key_info.is_null() {
@@ -242,4 +256,121 @@ pub unsafe fn handle(
         }
     }
     None
+}
+
+fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT> {
+    let (nmhdr_ptr, ncd) = (lparam.0 as *const NMHDR, lparam.0 as *const NMCUSTOMDRAW);
+    if nmhdr_ptr.is_null() {
+        return None;
+    }
+    let (id_from, draw_stage) = unsafe { ((*nmhdr_ptr).idFrom as i32, (*ncd).dwDrawStage) };
+    if id_from != id::LIST_VIEW && id_from != id::LIST_VIEW_2 {
+        return None;
+    }
+
+    match draw_stage {
+        CDDS_PREPAINT => Some(LRESULT(CDRF_NOTIFYITEMDRAW as isize)),
+        CDDS_ITEMPREPAINT => Some(LRESULT(CDRF_NOTIFYPOSTPAINT as isize)),
+        CDDS_ITEMPOSTPAINT => {
+            let (item_index, hdc, hwnd_from) =
+                unsafe { ((*ncd).dwItemSpec as i32, (*ncd).hdc, (*nmhdr_ptr).hwndFrom) };
+
+            // lParam bit 0 でチェック状態を確認（state image は常に index 0 = 描画なし）
+            let is_checked = unsafe {
+                let mut lv_item = LVITEMW {
+                    mask: LVIF_PARAM,
+                    iItem: item_index,
+                    ..Default::default()
+                };
+                let res = SendMessageW(
+                    hwnd_from,
+                    LVM_GETITEMW,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut lv_item as *mut _ as isize)),
+                );
+                res.0 != 0 && (lv_item.lParam.0 & 1) != 0
+            };
+
+            if is_checked {
+                let mut icon_rect = RECT {
+                    left: LVIR_ICON as i32,
+                    ..Default::default()
+                };
+                unsafe {
+                    SendMessageW(
+                        hwnd_from,
+                        LVM_GETITEMRECT,
+                        Some(WPARAM(item_index as usize)),
+                        Some(LPARAM(&mut icon_rect as *mut _ as isize)),
+                    );
+                    let icon_size = GetSystemMetrics(SM_CXSMICON).max(16);
+                    let is_selected = ((*ncd).uItemState & CDIS_SELECTED).0 != 0;
+
+                    // チェックマーク色: 選択時はハイライトテキスト色、通常はテキスト色
+                    let text_color = if is_selected {
+                        COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT))
+                    } else {
+                        let r = SendMessageW(hwnd_from, LVM_GETTEXTCOLOR, None, None);
+                        COLORREF(r.0 as u32)
+                    };
+
+                    // state image 列（アイコン左の空きスペース）にチェックマークを描画
+                    // state image index = 0 なので ListView は何も描画しておらず FillRect 不要
+                    let row_h = icon_rect.bottom - icon_rect.top;
+                    let check_h = icon_size.min(row_h);
+                    let vert_offset = (row_h - check_h) / 2;
+                    let check_rect = RECT {
+                        left: icon_rect.left - icon_size,
+                        top: icon_rect.top + vert_offset,
+                        right: icon_rect.left,
+                        bottom: icon_rect.top + vert_offset + check_h,
+                    };
+                    draw_checkmark(hdc, &check_rect, text_color);
+                }
+            }
+            Some(LRESULT(CDRF_DODEFAULT as isize))
+        }
+        _ => Some(LRESULT(CDRF_DODEFAULT as isize)),
+    }
+}
+
+/// SVG (assets/icons/checkmark.svg, viewBox 0 0 16 16) のパス座標を
+/// GDI Polygon でスケール描画する。
+unsafe fn draw_checkmark(hdc: HDC, rect: &RECT, color: COLORREF) {
+    const SVG_PTS: [(f32, f32); 8] = [
+        (13.765625, 2.292969),
+        (6.824219, 9.234375),
+        (2.234375, 4.648438),
+        (0.0, 6.882812),
+        (4.589844, 11.468750),
+        (6.824219, 13.707031),
+        (9.058594, 11.468750),
+        (16.0, 4.531250),
+    ];
+
+    let w = (rect.right - rect.left) as f32;
+    let h = (rect.bottom - rect.top) as f32;
+    let ox = rect.left as f32;
+    let oy = rect.top as f32;
+
+    let pts: Vec<POINT> = SVG_PTS
+        .iter()
+        .map(|(x, y)| POINT {
+            x: (ox + x * w / 16.0).round() as i32,
+            y: (oy + y * h / 16.0).round() as i32,
+        })
+        .collect();
+
+    unsafe {
+        let hbr = CreateSolidBrush(color);
+        let hpen = CreatePen(PS_NULL, 0, COLORREF(0));
+        let old_br = SelectObject(hdc, HGDIOBJ(hbr.0));
+        let old_pen = SelectObject(hdc, HGDIOBJ(hpen.0));
+        SetPolyFillMode(hdc, CREATE_POLYGON_RGN_MODE(2)); // WINDING
+        let _ = Polygon(hdc, &pts);
+        SelectObject(hdc, old_br);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(hbr.0));
+        let _ = DeleteObject(HGDIOBJ(hpen.0));
+    }
 }

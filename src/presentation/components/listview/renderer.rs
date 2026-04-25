@@ -1,23 +1,21 @@
 use crate::presentation::theme::Theme;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
     DeleteDC, DeleteObject, GetSysColor, BITMAPINFO, BITMAPINFOHEADER, HBITMAP, HFONT, HGDIOBJ,
     SelectObject,
 };
 use windows::Win32::UI::Controls::{
-    CloseThemeData, DrawThemeBackground, ILC_COLOR24, ILC_MASK, ImageList_AddMasked,
-    ImageList_Create, ImageList_Destroy, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH,
-    LVCFMT_LEFT, LVCFMT_RIGHT,
-    LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETECOLUMN,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, MC_CHECKMARKNORMAL, MENU_POPUPCHECK,
-    OpenThemeData,
+    ILC_COLOR24, ILC_MASK, ImageList_AddMasked, ImageList_Create, ImageList_Destroy,
+    LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT,
+    LVCOLUMNW, LVIF_IMAGE, LVIF_PARAM, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETECOLUMN,
+    LVM_GETITEMW, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_SETFONT,
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{PCWSTR, PWSTR};
 
 pub(super) fn set_subitem(handle: HWND, item_index: i32, subitem_index: i32, text: &str) {
     unsafe {
@@ -147,6 +145,40 @@ pub(super) fn set_item_state_image(handle: HWND, index: i32, image_index: i32) {
     }
 }
 
+pub(super) fn get_item_lparam(handle: HWND, index: i32) -> isize {
+    unsafe {
+        let mut item = LVITEMW {
+            mask: LVIF_PARAM,
+            iItem: index,
+            ..Default::default()
+        };
+        let res = SendMessageW(
+            handle,
+            LVM_GETITEMW,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut item as *mut _ as isize)),
+        );
+        if res.0 != 0 { item.lParam.0 } else { 0 }
+    }
+}
+
+pub(super) fn set_item_lparam(handle: HWND, index: i32, lparam: isize) {
+    unsafe {
+        let mut item = LVITEMW {
+            mask: LVIF_PARAM,
+            iItem: index,
+            lParam: LPARAM(lparam),
+            ..Default::default()
+        };
+        let _ = SendMessageW(
+            handle,
+            LVM_SETITEMW,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut item as *mut _ as isize)),
+        );
+    }
+}
+
 pub(super) fn delete_all_items(handle: HWND) {
     unsafe {
         SendMessageW(handle, LVM_DELETEALLITEMS, Some(WPARAM(0)), Some(LPARAM(0)));
@@ -251,9 +283,10 @@ pub(super) fn set_extended_style(handle: HWND, extended_styles: u32) {
     }
 }
 
-/// ILC_COLOR24 | ILC_MASK + ImageList_AddMasked でチェックマークのみの state ImageList を生成する。
-/// index 0/1: 全白ビットマップ（白=カラーキー → 透明）、index 2: チェックマーク（白背景 → 白=透明）
-pub(super) fn create_state_image_list(handle: HWND) -> isize {
+/// index 0/1/2 すべて全白（カラーキー透明）の state ImageList を生成する。
+/// 実際のチェックマーク描画は NM_CUSTOMDRAW (CDDS_ITEMPOSTPAINT) で行う。
+/// state image の描画残りは CDDS_ITEMPOSTPAINT 内でクリアする。
+pub(super) fn create_state_image_list() -> isize {
     unsafe {
         let size = GetSystemMetrics(SM_CXSMICON).max(16);
         let pixel_count = (size * size) as usize;
@@ -292,29 +325,13 @@ pub(super) fn create_state_image_list(handle: HWND) -> isize {
         let old_obj = SelectObject(hdc, HGDIOBJ(hbm.0));
         let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, pixel_count);
 
-        // index 0/1: 全白ビットマップ（白=カラーキーで全面透明 → 未選択は非表示）
+        // 全白（カラーキー = 白 → 全面透明）
         for p in pixels.iter_mut() {
             *p = 0x00FFFFFF;
         }
-        // COLORREF は 0x00RRGGBB 形式、白 = 0x00FFFFFF
         let white = COLORREF(0x00FFFFFF);
         ImageList_AddMasked(himl, hbm, white);
         ImageList_AddMasked(himl, hbm, white);
-
-        // index 2: 白背景に UxTheme MENU_POPUPCHECK チェックマークを描画
-        // ImageList_AddMasked が白ピクセルをマスク（透明）として扱うため、
-        // チェックマーク部分（非白）のみが表示される
-        let h_theme = OpenThemeData(Some(handle), w!("MENU"));
-        if h_theme.0 != 0 {
-            let rc = RECT {
-                left: 0,
-                top: 0,
-                right: size,
-                bottom: size,
-            };
-            let _ = DrawThemeBackground(h_theme, hdc, MENU_POPUPCHECK.0, MC_CHECKMARKNORMAL.0, &rc, None);
-            let _ = CloseThemeData(h_theme);
-        }
         ImageList_AddMasked(himl, hbm, white);
 
         // リソース解放

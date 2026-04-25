@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
     HIMAGELIST, ICC_DATE_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
     ImageList_Destroy, LIST_VIEW_ITEM_STATE_FLAGS, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED,
-    LVIS_STATEIMAGEMASK, LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMW, LVM_SETIMAGELIST,
+    LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMW, LVM_SETIMAGELIST,
     LVM_SETITEMSTATE, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS,
     LVSIL_SMALL, LVSIL_STATE, WC_LISTVIEWW,
 };
@@ -74,7 +74,7 @@ impl ListView {
             );
 
             // カスタム state ImageList を設定（チェックマークのみ表示）
-            let state_iml = renderer::create_state_image_list(handle);
+            let state_iml = renderer::create_state_image_list();
             SendMessageW(
                 handle,
                 LVM_SETIMAGELIST,
@@ -133,13 +133,13 @@ impl ListViewSelectionAccessor for ListView {
     }
 
     fn is_checked(&self, index: i32) -> bool {
-        let state = event_handler::get_item_state(self.handle, index);
-        let image_index = (state & LVIS_STATEIMAGEMASK.0) >> 12;
-        image_index == 2
+        (renderer::get_item_lparam(self.handle, index) & 1) != 0
     }
 
     fn set_checked(&self, index: i32, checked: bool) {
-        renderer::set_item_state_image(self.handle, index, if checked { 2 } else { 0 });
+        let current = renderer::get_item_lparam(self.handle, index);
+        let new_lparam = if checked { current | 1 } else { current & !1 };
+        renderer::set_item_lparam(self.handle, index, new_lparam);
     }
 
     fn clear_selection_and_focus(&self, index: i32) {
@@ -263,7 +263,7 @@ impl super::specs::ListViewOperation for ListView {
         renderer::apply_theme(self.handle, theme, font);
 
         // テーマ変更後に state ImageList を再生成して差し替え
-        let new_iml = renderer::create_state_image_list(self.handle);
+        let new_iml = renderer::create_state_image_list();
         if new_iml != 0 {
             unsafe {
                 SendMessageW(
