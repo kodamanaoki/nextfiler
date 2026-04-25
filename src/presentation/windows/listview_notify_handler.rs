@@ -8,12 +8,12 @@ use crate::presentation::windows::window_state::{PaneController, SearchControlle
 use std::path::PathBuf;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_HIGHLIGHTTEXT, CREATE_POLYGON_RGN_MODE, CreatePen, CreateSolidBrush,
-    DeleteObject, GetSysColor, HGDIOBJ, HDC, PS_NULL, Polygon, SelectObject,
+    CREATE_POLYGON_RGN_MODE, CreatePen, CreateSolidBrush,
+    DeleteObject, HGDIOBJ, HDC, PS_NULL, Polygon, RestoreDC, SaveDC, SelectClipRgn, SelectObject,
     SetPolyFillMode,
 };
 use windows::Win32::UI::Controls::{
-    CDDS_ITEMPREPAINT, CDDS_ITEMPOSTPAINT, CDDS_PREPAINT, CDIS_SELECTED, CDRF_DODEFAULT,
+    CDDS_ITEMPREPAINT, CDDS_ITEMPOSTPAINT, CDDS_PREPAINT, CDRF_DODEFAULT,
     CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, LVM_GETITEMRECT,
     LVM_GETITEMW, LVM_GETTEXTCOLOR, LVN_ITEMCHANGING, LVN_KEYDOWN, LVIF_PARAM,
     LVIR_ICON, LVITEMW, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RETURN, NM_SETFOCUS, NMCUSTOMDRAW,
@@ -304,18 +304,13 @@ fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT
                         Some(LPARAM(&mut icon_rect as *mut _ as isize)),
                     );
                     let icon_size = GetSystemMetrics(SM_CXSMICON).max(16);
-                    let is_selected = ((*ncd).uItemState & CDIS_SELECTED).0 != 0;
 
-                    // チェックマーク色: 選択時はハイライトテキスト色、通常はテキスト色
-                    let text_color = if is_selected {
-                        COLORREF(GetSysColor(COLOR_HIGHLIGHTTEXT))
-                    } else {
+                    // チェックマーク色は常にテキスト色（選択状態に依らず統一）
+                    let text_color = {
                         let r = SendMessageW(hwnd_from, LVM_GETTEXTCOLOR, None, None);
                         COLORREF(r.0 as u32)
                     };
 
-                    // state image 列（アイコン左の空きスペース）にチェックマークを描画
-                    // state image index = 0 なので ListView は何も描画しておらず FillRect 不要
                     let row_h = icon_rect.bottom - icon_rect.top;
                     let check_h = icon_size.min(row_h);
                     let vert_offset = (row_h - check_h) / 2;
@@ -325,7 +320,13 @@ fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT
                         right: icon_rect.left,
                         bottom: icon_rect.top + vert_offset + check_h,
                     };
+
+                    // 非選択行では HDC のクリップが state image 列を除外するため一時解除する
+                    // （LVS_EX_FULLROWSELECT は選択行のみ全幅クリップになる仕様）
+                    let saved_dc = SaveDC(hdc);
+                    let _ = SelectClipRgn(hdc, None);
                     draw_checkmark(hdc, &check_rect, text_color);
+                    let _ = RestoreDC(hdc, saved_dc);
                 }
             }
             Some(LRESULT(CDRF_DODEFAULT as isize))
