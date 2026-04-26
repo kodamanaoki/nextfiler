@@ -6,9 +6,9 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
     HIMAGELIST, ICC_DATE_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, ImageList_Destroy,
     InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED,
-    LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMW, LVM_SETIMAGELIST, LVM_SETITEMSTATE,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVSIL_SMALL,
-    LVSIL_STATE, WC_LISTVIEWW,
+    LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMW, LVM_REDRAWITEMS, LVM_SETIMAGELIST, LVM_SETITEMSTATE,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHAREIMAGELISTS,
+    LVS_SHOWSELALWAYS, LVSIL_SMALL, LVSIL_STATE, WC_LISTVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
@@ -42,6 +42,7 @@ impl ListView {
                 | WS_BORDER.0
                 | LVS_REPORT
                 | LVS_SHOWSELALWAYS
+                | LVS_SHAREIMAGELISTS
                 | windows::Win32::UI::WindowsAndMessaging::WS_CLIPSIBLINGS.0;
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(), // フラットな見た目のためWS_EX_CLIENTEDGEを削除
@@ -140,6 +141,14 @@ impl ListViewSelectionAccessor for ListView {
         let current = renderer::get_item_lparam(self.handle, index);
         let new_lparam = if checked { current | 1 } else { current & !1 };
         renderer::set_item_lparam(self.handle, index, new_lparam);
+        unsafe {
+            SendMessageW(
+                self.handle,
+                LVM_REDRAWITEMS,
+                Some(WPARAM(index as usize)),
+                Some(LPARAM(index as isize)),
+            );
+        }
     }
 
     fn clear_selection_and_focus(&self, index: i32) {

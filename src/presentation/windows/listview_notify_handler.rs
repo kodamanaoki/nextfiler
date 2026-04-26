@@ -6,7 +6,7 @@ use crate::presentation::keyboard::constants::KEY_R;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
 use std::path::PathBuf;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FONT_CHARSET,
     FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, HDC, RestoreDC, SaveDC,
@@ -14,11 +14,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
-    CDRF_NOTIFYPOSTPAINT, LVIF_PARAM, LVIR_ICON, LVITEMW, LVM_GETITEMRECT, LVM_GETITEMW,
-    LVM_GETTEXTCOLOR, LVN_ITEMCHANGING, LVN_KEYDOWN, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RETURN,
-    NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
+    CDRF_NOTIFYPOSTPAINT, LVHITTESTINFO, LVHITTESTINFO_FLAGS, LVHT_ONITEMSTATEICON, LVIF_PARAM,
+    LVIR_ICON, LVITEMW, LVM_GETITEMRECT, LVM_GETITEMW, LVM_GETTEXTCOLOR, LVM_HITTEST,
+    LVN_ITEMCHANGING, LVN_KEYDOWN, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RETURN, NM_SETFOCUS,
+    NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_COMMAND,
 };
@@ -220,9 +221,33 @@ pub unsafe fn handle(
             } else if let Some(idx) = new_pane_index {
                 state.ui.pane_manager.active_pane_index = idx;
 
-                // Check if modifiers are pressed
-                let _ctrl_pressed = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
-                let _shift_pressed = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                let hwnd_from = unsafe { (*nmhdr).hwndFrom };
+                let pt: POINT = unsafe { (*item_activate).ptAction };
+                let iitem = unsafe { (*item_activate).iItem };
+
+                let mut hti = LVHITTESTINFO {
+                    pt,
+                    flags: LVHITTESTINFO_FLAGS(0),
+                    iItem: 0,
+                    iSubItem: 0,
+                    iGroup: 0,
+                };
+                unsafe {
+                    SendMessageW(
+                        hwnd_from,
+                        LVM_HITTEST,
+                        None,
+                        Some(LPARAM(&raw mut hti as isize)),
+                    );
+                }
+
+                if (hti.flags & LVHT_ONITEMSTATEICON) == LVHT_ONITEMSTATEICON && iitem >= 0 {
+                    if let Some(lv) =
+                        &state.ui.pane_manager.panes[idx].active_tab().list_view
+                    {
+                        lv.toggle_selection(iitem);
+                    }
+                }
 
                 PaneController::update_ui_state(state);
             }
