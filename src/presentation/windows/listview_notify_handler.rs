@@ -6,12 +6,13 @@ use crate::presentation::keyboard::constants::KEY_R;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
 use std::path::PathBuf;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CREATE_POLYGON_RGN_MODE, CreatePen, CreateSolidBrush,
-    DeleteObject, HGDIOBJ, HDC, PS_NULL, Polygon, RestoreDC, SaveDC, SelectClipRgn, SelectObject,
-    SetPolyFillMode,
+    CreateFontW, DeleteObject, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DrawTextW,
+    FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL,
+    HDC, RestoreDC, SaveDC, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
+use windows::core::PCWSTR;
 use windows::Win32::UI::Controls::{
     CDDS_ITEMPREPAINT, CDDS_ITEMPOSTPAINT, CDDS_PREPAINT, CDRF_DODEFAULT,
     CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, LVM_GETITEMRECT,
@@ -335,43 +336,41 @@ fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT
     }
 }
 
-/// チェックマーク形状を GDI Polygon でスケール描画する。
-/// 座標は viewBox 0 0 16 16 ベースの SVG パス由来。
 unsafe fn draw_checkmark(hdc: HDC, rect: &RECT, color: COLORREF) {
-    const SVG_PTS: [(f32, f32); 8] = [
-        (13.765625, 2.292969),
-        (6.824219, 9.234375),
-        (2.234375, 4.648438),
-        (0.0, 6.882812),
-        (4.589844, 11.468750),
-        (6.824219, 13.707031),
-        (9.058594, 11.468750),
-        (16.0, 4.531250),
-    ];
+    let h = rect.bottom - rect.top;
+    let font_height = -(h * 4 / 5);
 
-    let w = (rect.right - rect.left) as f32;
-    let h = (rect.bottom - rect.top) as f32;
-    let ox = rect.left as f32;
-    let oy = rect.top as f32;
-
-    let pts: Vec<POINT> = SVG_PTS
-        .iter()
-        .map(|(x, y)| POINT {
-            x: (ox + x * w / 16.0).round() as i32,
-            y: (oy + y * h / 16.0).round() as i32,
-        })
-        .collect();
-
+    let family: Vec<u16> = "Segoe UI Symbol\0".encode_utf16().collect();
     unsafe {
-        let hbr = CreateSolidBrush(color);
-        let hpen = CreatePen(PS_NULL, 0, COLORREF(0));
-        let old_br = SelectObject(hdc, HGDIOBJ(hbr.0));
-        let old_pen = SelectObject(hdc, HGDIOBJ(hpen.0));
-        SetPolyFillMode(hdc, CREATE_POLYGON_RGN_MODE(2)); // WINDING
-        let _ = Polygon(hdc, &pts);
-        SelectObject(hdc, old_br);
-        SelectObject(hdc, old_pen);
-        let _ = DeleteObject(HGDIOBJ(hbr.0));
-        let _ = DeleteObject(HGDIOBJ(hpen.0));
+        let hfont = CreateFontW(
+            font_height,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            FONT_CHARSET(0),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            FONT_QUALITY(5), // CLEARTYPE_QUALITY
+            0,
+            PCWSTR(family.as_ptr()),
+        );
+
+        let old_font = SelectObject(hdc, hfont.into());
+        let old_color = SetTextColor(hdc, color);
+        let old_bkmode = SetBkMode(hdc, TRANSPARENT);
+
+        // U+2714 HEAVY CHECK MARK
+        let mut check_str: Vec<u16> = "\u{2714}".encode_utf16().collect();
+        let mut draw_rect = *rect;
+        let _ = DrawTextW(hdc, &mut check_str, &mut draw_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+        SetBkMode(hdc, windows::Win32::Graphics::Gdi::BACKGROUND_MODE(old_bkmode as u32));
+        SetTextColor(hdc, old_color);
+        SelectObject(hdc, old_font);
+        let _ = DeleteObject(hfont.into());
     }
 }
