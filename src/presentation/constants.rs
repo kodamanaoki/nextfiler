@@ -79,6 +79,7 @@ pub mod msg {
     pub const WM_APP_OFFSET_APPLY_THEME: u32 = 20;
     pub const WM_APP_OFFSET_AUTH_DIALOG_CLOSED: u32 = 21;
     pub const WM_APP_OFFSET_TREE_CHILDREN_LOADED: u32 = 22;
+    pub const WM_APP_OFFSET_SETTINGS_CHANGED: u32 = 23;
 }
 
 pub mod file_op {
