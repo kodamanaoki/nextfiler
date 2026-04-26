@@ -1,13 +1,14 @@
 use crate::presentation::icon_helper;
 use crate::presentation::theme::Theme;
+use std::cell::Cell;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{
-    ICC_DATE_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    LIST_VIEW_ITEM_STATE_FLAGS, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK,
-    LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMW, LVM_SETITEMSTATE, LVS_EX_CHECKBOXES,
-    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVSIL_SMALL,
-    WC_LISTVIEWW,
+    HIMAGELIST, ICC_DATE_CLASSES, ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, ImageList_Destroy,
+    InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED,
+    LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMW, LVM_REDRAWITEMS, LVM_SETIMAGELIST, LVM_SETITEMSTATE,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
+    LVSIL_SMALL, LVSIL_STATE, WC_LISTVIEWW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, HMENU, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
@@ -23,6 +24,7 @@ use selection::ListViewSelectionAccessor;
 
 pub struct ListView {
     handle: HWND,
+    state_image_list: Cell<isize>,
 }
 
 impl ListView {
@@ -40,6 +42,7 @@ impl ListView {
                 | WS_BORDER.0
                 | LVS_REPORT
                 | LVS_SHOWSELALWAYS
+                | LVS_SHAREIMAGELISTS
                 | windows::Win32::UI::WindowsAndMessaging::WS_CLIPSIBLINGS.0;
             let handle = CreateWindowExW(
                 WINDOW_EX_STYLE::default(), // フラットな見た目のためWS_EX_CLIENTEDGEを削除
@@ -57,19 +60,33 @@ impl ListView {
             )?;
 
             // 拡張スタイルを設定（モダンな外観）
-            let extended_styles = LVS_EX_CHECKBOXES | LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT;
+            // LVS_EX_CHECKBOXES は使用しない: state ImageList を自律管理するため
+            // カスタム ImageList と競合し、差し替えても上書きされる
+            let extended_styles = LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT;
             renderer::set_extended_style(handle, extended_styles);
 
-            // Set System Image List
+            // Set System Image List（ファイルアイコン用）
             let image_list = icon_helper::get_system_image_list(true);
             SendMessageW(
                 handle,
-                windows::Win32::UI::Controls::LVM_SETIMAGELIST,
+                LVM_SETIMAGELIST,
                 Some(WPARAM(LVSIL_SMALL as usize)),
                 Some(LPARAM(image_list.0)),
             );
 
-            Ok(Self { handle })
+            // カスタム state ImageList を設定（チェックマークのみ表示）
+            let state_iml = renderer::create_state_image_list();
+            SendMessageW(
+                handle,
+                LVM_SETIMAGELIST,
+                Some(WPARAM(LVSIL_STATE as usize)),
+                Some(LPARAM(state_iml)),
+            );
+
+            Ok(Self {
+                handle,
+                state_image_list: Cell::new(state_iml),
+            })
         }
     }
 
@@ -117,13 +134,21 @@ impl ListViewSelectionAccessor for ListView {
     }
 
     fn is_checked(&self, index: i32) -> bool {
-        let state = event_handler::get_item_state(self.handle, index);
-        let image_index = (state & LVIS_STATEIMAGEMASK.0) >> 12;
-        image_index == 2
+        (renderer::get_item_lparam(self.handle, index) & 1) != 0
     }
 
     fn set_checked(&self, index: i32, checked: bool) {
-        renderer::set_item_state_image(self.handle, index, if checked { 2 } else { 0 });
+        let current = renderer::get_item_lparam(self.handle, index);
+        let new_lparam = if checked { current | 1 } else { current & !1 };
+        renderer::set_item_lparam(self.handle, index, new_lparam);
+        unsafe {
+            SendMessageW(
+                self.handle,
+                LVM_REDRAWITEMS,
+                Some(WPARAM(index as usize)),
+                Some(LPARAM(index as isize)),
+            );
+        }
     }
 
     fn clear_selection_and_focus(&self, index: i32) {
@@ -245,6 +270,25 @@ impl super::specs::ListViewOperation for ListView {
     /// テーマとフォントを適用する
     fn apply_theme(&self, theme: &Theme, font: HFONT) {
         renderer::apply_theme(self.handle, theme, font);
+
+        // テーマ変更後に state ImageList を再生成して差し替え
+        let new_iml = renderer::create_state_image_list();
+        if new_iml != 0 {
+            unsafe {
+                SendMessageW(
+                    self.handle,
+                    LVM_SETIMAGELIST,
+                    Some(WPARAM(LVSIL_STATE as usize)),
+                    Some(LPARAM(new_iml)),
+                );
+            }
+            let old_iml = self.state_image_list.replace(new_iml);
+            if old_iml != 0 {
+                unsafe {
+                    let _ = ImageList_Destroy(Some(HIMAGELIST(old_iml)));
+                }
+            }
+        }
     }
 }
 
@@ -253,6 +297,10 @@ impl Drop for ListView {
         unsafe {
             if !self.handle.0.is_null() {
                 let _ = DestroyWindow(self.handle);
+            }
+            let iml = self.state_image_list.get();
+            if iml != 0 {
+                let _ = ImageList_Destroy(Some(HIMAGELIST(iml)));
             }
         }
     }

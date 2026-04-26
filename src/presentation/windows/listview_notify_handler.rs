@@ -6,13 +6,25 @@ use crate::presentation::keyboard::constants::KEY_R;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
 use std::path::PathBuf;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Controls::{
-    LVIF_STATE, LVN_ITEMCHANGED, LVN_ITEMCHANGING, LVN_KEYDOWN, NM_CLICK, NM_DBLCLK, NM_RETURN,
-    NM_SETFOCUS, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FONT_CHARSET,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, HDC, RestoreDC, SaveDC,
+    SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
-use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COMMAND};
+use windows::Win32::UI::Controls::{
+    CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
+    CDRF_NOTIFYPOSTPAINT, LVHITTESTINFO, LVHITTESTINFO_FLAGS, LVHT_ONITEMICON, LVHT_ONITEMLABEL,
+    LVHT_ONITEMSTATEICON, LVIF_PARAM, LVIR_ICON, LVITEMW, LVM_GETITEMRECT, LVM_GETITEMW,
+    LVM_GETTEXTCOLOR, LVM_HITTEST, LVN_ITEMCHANGING, LVN_KEYDOWN, NM_CLICK, NM_CUSTOMDRAW,
+    NM_DBLCLK, NM_RETURN, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
+    NMLVKEYDOWN,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_COMMAND,
+};
+use windows::core::PCWSTR;
 
 /// # Safety
 ///
@@ -24,6 +36,10 @@ pub unsafe fn handle(
     _nmhdr: *const NMHDR,
     code: u32,
 ) -> Option<LRESULT> {
+    if code == NM_CUSTOMDRAW {
+        return handle_customdraw(state, lparam);
+    }
+
     if code == LVN_KEYDOWN {
         let key_info = lparam.0 as *const NMLVKEYDOWN;
         if !key_info.is_null() {
@@ -206,9 +222,33 @@ pub unsafe fn handle(
             } else if let Some(idx) = new_pane_index {
                 state.ui.pane_manager.active_pane_index = idx;
 
-                // Check if modifiers are pressed
-                let _ctrl_pressed = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
-                let _shift_pressed = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                let hwnd_from = unsafe { (*nmhdr).hwndFrom };
+                let pt: POINT = unsafe { (*item_activate).ptAction };
+                let iitem = unsafe { (*item_activate).iItem };
+
+                let mut hti = LVHITTESTINFO {
+                    pt,
+                    flags: LVHITTESTINFO_FLAGS(0),
+                    iItem: 0,
+                    iSubItem: 0,
+                    iGroup: 0,
+                };
+                unsafe {
+                    SendMessageW(
+                        hwnd_from,
+                        LVM_HITTEST,
+                        None,
+                        Some(LPARAM(&raw mut hti as isize)),
+                    );
+                }
+
+                if (hti.flags & LVHT_ONITEMSTATEICON) == LVHT_ONITEMSTATEICON
+                    && (hti.flags & (LVHT_ONITEMICON | LVHT_ONITEMLABEL)) == LVHITTESTINFO_FLAGS(0)
+                    && iitem >= 0
+                    && let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view
+                {
+                    lv.toggle_selection(iitem);
+                }
 
                 PaneController::update_ui_state(state);
             }
@@ -240,34 +280,130 @@ pub unsafe fn handle(
                 }
             }
         }
-    } else if code == LVN_ITEMCHANGED {
-        // マウスクリックで Win32 が経由する image_index=1（空の□）をスキップする。
-        // 0（非表示）→ 1 の場合は 2（チェック済み）に、2 → 1 の場合は 0（非表示）に即補正する。
-        let nmlv = lparam.0 as *const NMLISTVIEW;
-        if !nmlv.is_null() {
-            let nmlv_ref = unsafe { &*nmlv };
-            if (nmlv_ref.uChanged.0 & LVIF_STATE.0) != 0 {
-                let new_state_image = (nmlv_ref.uNewState
-                    & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0)
-                    >> 12;
-                if new_state_image == 1 {
-                    let old_state_image = (nmlv_ref.uOldState
-                        & windows::Win32::UI::Controls::LVIS_STATEIMAGEMASK.0)
-                        >> 12;
-                    let corrected = if old_state_image == 0 { 2 } else { 0 };
-                    let item_index = nmlv_ref.iItem;
-                    let hwnd_from = unsafe { (*(lparam.0 as *const NMHDR)).hwndFrom };
-                    for pane in &state.ui.pane_manager.panes {
-                        if let Some(lv) = &pane.active_tab().list_view
-                            && lv.get_handle() == hwnd_from
-                        {
-                            lv.set_item_state_image(item_index, corrected);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
     }
     None
+}
+
+fn handle_customdraw(_state: &mut WindowState, lparam: LPARAM) -> Option<LRESULT> {
+    let (nmhdr_ptr, ncd) = (lparam.0 as *const NMHDR, lparam.0 as *const NMCUSTOMDRAW);
+    if nmhdr_ptr.is_null() {
+        return None;
+    }
+    let (id_from, draw_stage) = unsafe { ((*nmhdr_ptr).idFrom as i32, (*ncd).dwDrawStage) };
+    if id_from != id::LIST_VIEW && id_from != id::LIST_VIEW_2 {
+        return None;
+    }
+
+    match draw_stage {
+        CDDS_PREPAINT => Some(LRESULT(CDRF_NOTIFYITEMDRAW as isize)),
+        CDDS_ITEMPREPAINT => Some(LRESULT(CDRF_NOTIFYPOSTPAINT as isize)),
+        CDDS_ITEMPOSTPAINT => {
+            let (item_index, hdc, hwnd_from) =
+                unsafe { ((*ncd).dwItemSpec as i32, (*ncd).hdc, (*nmhdr_ptr).hwndFrom) };
+
+            // lParam bit 0 でチェック状態を確認（state image は常に index 0 = 描画なし）
+            let is_checked = unsafe {
+                let mut lv_item = LVITEMW {
+                    mask: LVIF_PARAM,
+                    iItem: item_index,
+                    ..Default::default()
+                };
+                let res = SendMessageW(
+                    hwnd_from,
+                    LVM_GETITEMW,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&mut lv_item as *mut _ as isize)),
+                );
+                res.0 != 0 && (lv_item.lParam.0 & 1) != 0
+            };
+
+            if is_checked {
+                let mut icon_rect = RECT {
+                    left: LVIR_ICON as i32,
+                    ..Default::default()
+                };
+                unsafe {
+                    SendMessageW(
+                        hwnd_from,
+                        LVM_GETITEMRECT,
+                        Some(WPARAM(item_index as usize)),
+                        Some(LPARAM(&mut icon_rect as *mut _ as isize)),
+                    );
+
+                    // チェックマーク色は常にテキスト色（選択状態に依らず統一）
+                    let text_color = {
+                        let r = SendMessageW(hwnd_from, LVM_GETTEXTCOLOR, None, None);
+                        COLORREF(r.0 as u32)
+                    };
+
+                    // state image list を SM_CXSMICON で作成しているため描画サイズも合わせる
+                    let icon_size = GetSystemMetrics(SM_CXSMICON);
+                    let row_h = icon_rect.bottom - icon_rect.top;
+                    let check_h = icon_size.min(row_h);
+                    let vert_offset = (row_h - check_h) / 2;
+                    let check_rect = RECT {
+                        left: icon_rect.left - icon_size,
+                        top: icon_rect.top + vert_offset,
+                        right: icon_rect.left,
+                        bottom: icon_rect.top + vert_offset + check_h,
+                    };
+
+                    // 非選択行では HDC のクリップが state image 列を除外するため一時解除する
+                    let saved_dc = SaveDC(hdc);
+                    let _ = SelectClipRgn(hdc, None);
+                    draw_checkmark(hdc, &check_rect, text_color);
+                    let _ = RestoreDC(hdc, saved_dc);
+                }
+            }
+            Some(LRESULT(CDRF_DODEFAULT as isize))
+        }
+        _ => Some(LRESULT(CDRF_DODEFAULT as isize)),
+    }
+}
+
+unsafe fn draw_checkmark(hdc: HDC, rect: &RECT, color: COLORREF) {
+    let h = rect.bottom - rect.top;
+    let font_height = -(h * 4 / 5);
+
+    let family: Vec<u16> = "Segoe UI Symbol\0".encode_utf16().collect();
+    unsafe {
+        let hfont = CreateFontW(
+            font_height,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            FONT_CHARSET(0),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            FONT_QUALITY(5), // CLEARTYPE_QUALITY
+            0,
+            PCWSTR(family.as_ptr()),
+        );
+
+        let old_font = SelectObject(hdc, hfont.into());
+        let old_color = SetTextColor(hdc, color);
+        let old_bkmode = SetBkMode(hdc, TRANSPARENT);
+
+        // U+2714 HEAVY CHECK MARK
+        let mut check_str: Vec<u16> = "\u{2714}".encode_utf16().collect();
+        let mut draw_rect = *rect;
+        let _ = DrawTextW(
+            hdc,
+            &mut check_str,
+            &mut draw_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        SetBkMode(
+            hdc,
+            windows::Win32::Graphics::Gdi::BACKGROUND_MODE(old_bkmode as u32),
+        );
+        SetTextColor(hdc, old_color);
+        SelectObject(hdc, old_font);
+        let _ = DeleteObject(hfont.into());
+    }
 }

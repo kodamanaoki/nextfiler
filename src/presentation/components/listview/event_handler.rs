@@ -1,7 +1,7 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
-    LIST_VIEW_ITEM_STATE_FLAGS, LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK,
-    LVM_ENSUREVISIBLE, LVM_GETNEXTITEM, LVM_SETITEMSTATE, LVNI_FOCUSED, LVNI_SELECTED,
+    LIST_VIEW_ITEM_STATE_FLAGS, LVIS_FOCUSED, LVIS_SELECTED, LVM_ENSUREVISIBLE, LVM_GETNEXTITEM,
+    LVM_SETITEMSTATE, LVNI_FOCUSED, LVNI_SELECTED,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_SHOW, SWP_NOZORDER, SendMessageW, SetWindowPos, ShowWindow,
@@ -129,17 +129,5 @@ pub(super) fn clear_all_selection_and_focus(handle: HWND) {
             Some(WPARAM((-1i32) as usize)),
             Some(LPARAM(&mut item as *mut _ as isize)),
         );
-    }
-}
-
-pub(super) fn get_item_state(handle: HWND, index: i32) -> u32 {
-    unsafe {
-        SendMessageW(
-            handle,
-            windows::Win32::UI::Controls::LVM_GETITEMSTATE,
-            Some(WPARAM(index as usize)),
-            Some(LPARAM(LVIS_STATEIMAGEMASK.0 as isize)),
-        )
-        .0 as u32
     }
 }

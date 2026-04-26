@@ -1,13 +1,20 @@
 use crate::presentation::theme::Theme;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor, HFONT};
+use windows::Win32::Graphics::Gdi::{
+    BITMAPINFO, BITMAPINFOHEADER, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetSysColor, HBITMAP, HFONT, HGDIOBJ,
+    SelectObject,
+};
 use windows::Win32::UI::Controls::{
-    LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW,
-    LVIF_IMAGE, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETECOLUMN, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW,
+    ILC_COLOR24, ILC_MASK, ImageList_AddMasked, ImageList_Create, ImageList_Destroy, LVCF_FMT,
+    LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE,
+    LVIF_PARAM, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETECOLUMN, LVM_GETITEMW,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW,
     LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
 };
-use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFONT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_SETFONT,
+};
 use windows::core::{PCWSTR, PWSTR};
 
 pub(super) fn set_subitem(handle: HWND, item_index: i32, subitem_index: i32, text: &str) {
@@ -138,6 +145,40 @@ pub(super) fn set_item_state_image(handle: HWND, index: i32, image_index: i32) {
     }
 }
 
+pub(super) fn get_item_lparam(handle: HWND, index: i32) -> isize {
+    unsafe {
+        let mut item = LVITEMW {
+            mask: LVIF_PARAM,
+            iItem: index,
+            ..Default::default()
+        };
+        let res = SendMessageW(
+            handle,
+            LVM_GETITEMW,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut item as *mut _ as isize)),
+        );
+        if res.0 != 0 { item.lParam.0 } else { 0 }
+    }
+}
+
+pub(super) fn set_item_lparam(handle: HWND, index: i32, lparam: isize) {
+    unsafe {
+        let mut item = LVITEMW {
+            mask: LVIF_PARAM,
+            iItem: index,
+            lParam: LPARAM(lparam),
+            ..Default::default()
+        };
+        let _ = SendMessageW(
+            handle,
+            LVM_SETITEMW,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut item as *mut _ as isize)),
+        );
+    }
+}
+
 pub(super) fn delete_all_items(handle: HWND) {
     unsafe {
         SendMessageW(handle, LVM_DELETEALLITEMS, Some(WPARAM(0)), Some(LPARAM(0)));
@@ -239,5 +280,65 @@ pub(super) fn set_extended_style(handle: HWND, extended_styles: u32) {
             Some(WPARAM(0)),
             Some(LPARAM(extended_styles as isize)),
         );
+    }
+}
+
+/// index 0/1/2 すべて全白（カラーキー透明）の state ImageList を生成する。
+/// 実際のチェックマーク描画は NM_CUSTOMDRAW (CDDS_ITEMPOSTPAINT) で行う。
+/// state image の描画残りは CDDS_ITEMPOSTPAINT 内でクリアする。
+pub(super) fn create_state_image_list() -> isize {
+    unsafe {
+        let size = GetSystemMetrics(SM_CXSMICON).max(1);
+        let pixel_count = (size * size) as usize;
+
+        // ILC_MASK を使った古典的な透明処理（アルファに依存しない）
+        let himl = ImageList_Create(size, size, ILC_COLOR24 | ILC_MASK, 3, 0);
+        if himl.0 == 0 {
+            return 0;
+        }
+
+        // 32bit BGRA のトップダウン DIBSection を作成
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size, // 負値 = トップダウン
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0, // BI_RGB
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let hdc = CreateCompatibleDC(None);
+        let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbm: HBITMAP =
+            match CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0) {
+                Ok(bm) => bm,
+                Err(_) => {
+                    let _ = DeleteDC(hdc);
+                    let _ = ImageList_Destroy(Some(himl));
+                    return 0;
+                }
+            };
+        let old_obj = SelectObject(hdc, HGDIOBJ(hbm.0));
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, pixel_count);
+
+        // 全白（カラーキー = 白 → 全面透明）
+        for p in pixels.iter_mut() {
+            *p = 0x00FFFFFF;
+        }
+        let white = COLORREF(0x00FFFFFF);
+        ImageList_AddMasked(himl, hbm, white);
+        ImageList_AddMasked(himl, hbm, white);
+        ImageList_AddMasked(himl, hbm, white);
+
+        // リソース解放
+        SelectObject(hdc, old_obj);
+        let _ = DeleteObject(HGDIOBJ(hbm.0));
+        let _ = DeleteDC(hdc);
+
+        himl.0 as isize
     }
 }
