@@ -241,12 +241,11 @@ pub unsafe fn handle(
                     );
                 }
 
-                if (hti.flags & LVHT_ONITEMSTATEICON) == LVHT_ONITEMSTATEICON && iitem >= 0 {
-                    if let Some(lv) =
-                        &state.ui.pane_manager.panes[idx].active_tab().list_view
-                    {
-                        lv.toggle_selection(iitem);
-                    }
+                if (hti.flags & LVHT_ONITEMSTATEICON) == LVHT_ONITEMSTATEICON
+                    && iitem >= 0
+                    && let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view
+                {
+                    lv.toggle_selection(iitem);
                 }
 
                 PaneController::update_ui_state(state);
