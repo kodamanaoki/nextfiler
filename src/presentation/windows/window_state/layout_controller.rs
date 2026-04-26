@@ -17,6 +17,11 @@ impl LayoutController {
             state.ui.theme_state.theme.apply_dark_titlebar(window);
         }
 
+        if let Some(old_h_font) = state.ui.theme_state.h_font {
+            unsafe {
+                let _ = DeleteObject(old_h_font.into());
+            }
+        }
         state.ui.theme_state.h_font = state.ui.theme_state.theme.create_font().ok();
 
         // UIフォントの更新 (システムメニューフォント)
