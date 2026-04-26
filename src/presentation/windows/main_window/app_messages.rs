@@ -55,8 +55,9 @@ pub unsafe fn handle(
         WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODB_TOKEN_REFRESHED,
         WM_APP_OFFSET_ODP_LOGIN_ERROR, WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
         WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODP_TOKEN_REFRESHED,
-        WM_APP_OFFSET_SP_LOGIN_ERROR, WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-        WM_APP_OFFSET_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_TOKEN_REFRESHED,
+        WM_APP_OFFSET_SETTINGS_CHANGED, WM_APP_OFFSET_SP_LOGIN_ERROR,
+        WM_APP_OFFSET_SP_LOGIN_SUCCESS, WM_APP_OFFSET_TOKEN_REFRESH_FAILED,
+        WM_APP_OFFSET_TOKEN_REFRESHED,
     };
     use crate::presentation::windows::main_window::{
         WM_APP_CLOSE_TAB, WM_APP_SYNC_TREE, WM_APP_TAB_SELECTED,
@@ -76,6 +77,7 @@ pub unsafe fn handle(
     let wm_app_odp_token_refresh_failed = wm_app_base + WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED;
     let wm_app_apply_theme = wm_app_base + WM_APP_OFFSET_APPLY_THEME;
     let wm_app_auth_dialog_closed = wm_app_base + WM_APP_OFFSET_AUTH_DIALOG_CLOSED;
+    let wm_app_settings_changed = wm_app_base + WM_APP_OFFSET_SETTINGS_CHANGED;
 
     if msg == wm_app_token_refreshed {
         log::info!("Token refreshed successfully in background");
@@ -404,6 +406,64 @@ pub unsafe fn handle(
             use crate::presentation::windows::window_state::LayoutController;
             LayoutController::restore_active_pane_focus(state);
         }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_settings_changed {
+        if state_ptr.is_null() {
+            return Some(LRESULT(0));
+        }
+        let state = unsafe { &mut *state_ptr };
+
+        let config = if let Some(repo) = &state.services.config_repository {
+            repo.load()
+        } else {
+            return Some(LRESULT(0));
+        };
+
+        // テーマ・フォントの即時反映
+        let new_theme = crate::presentation::theme::Theme::new(&config.theme);
+        state.ui.theme_state.theme = new_theme;
+        use crate::presentation::windows::window_state::LayoutController;
+        LayoutController::apply_theme_all(state, hwnd);
+
+        // デュアルペイン切り替え
+        let want_dual = config.window.is_dual_pane;
+        let have_dual = state.ui.pane_manager.panes.len() > 1;
+        if want_dual != have_dual {
+            PaneController::set_dual_mode(state, want_dual, hwnd);
+        }
+
+        // ツリービュー切り替え
+        let want_tree = config.window.show_tree_view;
+        let have_tree = state.ui.layout_state.show_tree_view;
+        if want_tree != have_tree {
+            state.ui.layout_state.show_tree_view = want_tree;
+            if !want_tree {
+                state.ui.layout_state.last_focused_pane =
+                    crate::presentation::windows::window_state::FocusedPane::ListView;
+            }
+        }
+
+        // レイアウト再計算
+        unsafe {
+            let mut rect = windows::Win32::Foundation::RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
+            crate::presentation::windows::main_window_layout::MainWindowLayout::layout(
+                hwnd,
+                state,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+        }
+
+        // ツリービューを表示した場合は現在パスと同期
+        if want_tree && !have_tree {
+            TreeController::sync_tree_with_current_path(state, hwnd);
+        } else if !want_tree {
+            LayoutController::restore_active_pane_focus(state);
+        }
+
         return Some(LRESULT(0));
     }
 

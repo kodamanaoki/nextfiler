@@ -47,6 +47,7 @@ struct DialogState {
     owned_font: Option<HFONT>,
     dpi: u32,
     config_store: Arc<dyn ConfigStore>,
+    parent_hwnd: HWND,
     hwnd_language_combo: HWND,
     hwnd_dual_pane_check: HWND,
     hwnd_tree_view_check: HWND,
@@ -427,6 +428,17 @@ impl DialogHandler for DialogState {
 
             if let Err(e) = self.config_store.save(&config) {
                 log::error!("Failed to save config: {}", e);
+            } else {
+                unsafe {
+                    let wm = windows::Win32::UI::WindowsAndMessaging::WM_APP
+                        + crate::presentation::constants::msg::WM_APP_OFFSET_SETTINGS_CHANGED;
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(self.parent_hwnd),
+                        wm,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
             }
 
             DialogHelper::restore_parent_and_close(window);
@@ -643,6 +655,7 @@ impl SettingsDialog {
             owned_font: None,
             dpi,
             config_store: self.config_store.clone(),
+            parent_hwnd: self.parent,
             hwnd_language_combo: HWND(null_mut()),
             hwnd_dual_pane_check: HWND(null_mut()),
             hwnd_tree_view_check: HWND(null_mut()),
