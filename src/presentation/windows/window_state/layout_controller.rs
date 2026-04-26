@@ -12,6 +12,19 @@ pub struct LayoutController;
 impl LayoutController {
     /// 全コントロールに現在のテーマとフォントを適用する
     pub fn apply_theme_all(state: &mut WindowState, window: HWND) {
+        // アプリ全体のダークモード設定を更新しメニューのテーマをリフレッシュ
+        {
+            use crate::presentation::dark_mode::{self, app_mode};
+            use crate::presentation::theme::ThemeMode;
+            let preferred = match state.ui.theme_state.theme.get_current_mode() {
+                ThemeMode::Dark => app_mode::FORCE_DARK,
+                ThemeMode::Light => app_mode::FORCE_LIGHT,
+                ThemeMode::System => app_mode::ALLOW_DARK,
+            };
+            dark_mode::set_preferred_app_mode(preferred);
+            dark_mode::flush_menu_themes();
+        }
+
         // メインウィンドウのタイトルバーにダークモードを適用（DWM）
         if !window.0.is_null() {
             state.ui.theme_state.theme.apply_dark_titlebar(window);
