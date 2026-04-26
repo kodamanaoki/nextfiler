@@ -8,22 +8,21 @@ use crate::presentation::windows::window_state::{PaneController, SearchControlle
 use std::path::PathBuf;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DrawTextW,
-    FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL,
-    HDC, RestoreDC, SaveDC, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    CreateFontW, DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, FONT_CHARSET,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, HDC, RestoreDC, SaveDC,
+    SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
-use windows::core::PCWSTR;
 use windows::Win32::UI::Controls::{
-    CDDS_ITEMPREPAINT, CDDS_ITEMPOSTPAINT, CDDS_PREPAINT, CDRF_DODEFAULT,
-    CDRF_NOTIFYITEMDRAW, CDRF_NOTIFYPOSTPAINT, LVM_GETITEMRECT,
-    LVM_GETITEMW, LVM_GETTEXTCOLOR, LVN_ITEMCHANGING, LVN_KEYDOWN, LVIF_PARAM,
-    LVIR_ICON, LVITEMW, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RETURN, NM_SETFOCUS,
-    NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
+    CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
+    CDRF_NOTIFYPOSTPAINT, LVIF_PARAM, LVIR_ICON, LVITEMW, LVM_GETITEMRECT, LVM_GETITEMW,
+    LVM_GETTEXTCOLOR, LVN_ITEMCHANGING, LVN_KEYDOWN, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RETURN,
+    NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_COMMAND,
 };
+use windows::core::PCWSTR;
 
 /// # Safety
 ///
@@ -366,9 +365,17 @@ unsafe fn draw_checkmark(hdc: HDC, rect: &RECT, color: COLORREF) {
         // U+2714 HEAVY CHECK MARK
         let mut check_str: Vec<u16> = "\u{2714}".encode_utf16().collect();
         let mut draw_rect = *rect;
-        let _ = DrawTextW(hdc, &mut check_str, &mut draw_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        let _ = DrawTextW(
+            hdc,
+            &mut check_str,
+            &mut draw_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
 
-        SetBkMode(hdc, windows::Win32::Graphics::Gdi::BACKGROUND_MODE(old_bkmode as u32));
+        SetBkMode(
+            hdc,
+            windows::Win32::Graphics::Gdi::BACKGROUND_MODE(old_bkmode as u32),
+        );
         SetTextColor(hdc, old_color);
         SelectObject(hdc, old_font);
         let _ = DeleteObject(hfont.into());
