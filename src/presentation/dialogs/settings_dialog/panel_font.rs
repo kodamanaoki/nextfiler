@@ -71,7 +71,7 @@ pub fn create(
         .id(ID_FONT_SIZE_SPIN)
         .build()?;
 
-    let font_size_init = theme_config.font_size.unwrap_or(12);
+    let font_size_init = theme_config.font_size.unwrap_or(11);
     unsafe {
         SendMessageW(
             hwnd_size_spin,

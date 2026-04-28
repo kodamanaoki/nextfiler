@@ -116,18 +116,14 @@ impl Theme {
         let family = self.font_family.as_deref().unwrap_or("Segoe UI");
         let wide_family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
 
-        // 9pt (default) -> height = -pt * dpi / 72.
-        let size = self.font_size.unwrap_or(9);
+        // 11pt (default) -> height = -pt * dpi / 72.
+        let size = self.font_size.unwrap_or(11);
 
         let height = -((size * self.dpi as i32) / 72);
 
-        // Limit font height to avoid UI overflow (around 11pt equivalent at 96dpi)
-        let max_height = -((11 * self.dpi as i32) / 72);
-        let final_height = height.min(0).max(max_height); // height is negative
-
         unsafe {
             Ok(CreateFontW(
-                final_height,
+                height,
                 0,
                 0,
                 0,
