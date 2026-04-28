@@ -56,7 +56,7 @@ impl LayoutController {
                 }
             }
             if let Some(tc) = &mut pane.tab_control {
-                tc.apply_theme(&state.ui.theme_state.theme, h_font);
+                tc.apply_theme(&state.ui.theme_state.theme, ui_font);
                 tc.set_dpi(state.ui.theme_state.theme.dpi);
             }
         }
