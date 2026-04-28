@@ -336,10 +336,10 @@ impl PaneController {
                     .view_factory
                     .create_tab_control(window, crate::presentation::constants::id::TAB_CONTROL_2)
                 {
-                    if let Some(h_font) = state.ui.theme_state.h_font {
-                        boxed_tc.apply_theme(&state.ui.theme_state.theme, h_font);
-                    } else if let Some(ui_font) = state.ui.theme_state.ui_font {
+                    if let Some(ui_font) = state.ui.theme_state.ui_font {
                         boxed_tc.apply_theme(&state.ui.theme_state.theme, ui_font);
+                    } else if let Some(h_font) = state.ui.theme_state.h_font {
+                        boxed_tc.apply_theme(&state.ui.theme_state.theme, h_font);
                     }
                     boxed_tc.set_dpi(state.ui.theme_state.theme.dpi);
 

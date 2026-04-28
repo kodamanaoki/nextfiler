@@ -17,14 +17,14 @@ impl ViewHandler {
         let id_val = id as usize;
 
         if id_val == menu::IDM_SETTINGS_OPEN {
-            let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+            let ui_font = state.ui.theme_state.ui_font.unwrap_or_default();
             if let Some(repo) = &state.services.config_repository {
                 let dialog = SettingsDialog::new(
                     window,
                     repo.clone(),
                     state.services.registered_folder_manager.clone(),
                 );
-                let _ = dialog.show(h_font);
+                let _ = dialog.show(ui_font);
             }
             return Some(LRESULT(0));
         }
