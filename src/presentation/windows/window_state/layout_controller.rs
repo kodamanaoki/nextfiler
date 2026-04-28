@@ -16,7 +16,7 @@ impl LayoutController {
         {
             use crate::presentation::dark_mode::{self, app_mode};
             use crate::presentation::theme::ThemeMode;
-            let preferred = match state.ui.theme_state.theme.get_current_mode() {
+            let preferred = match state.ui.theme_state.theme.mode {
                 ThemeMode::Dark => app_mode::FORCE_DARK,
                 ThemeMode::Light => app_mode::FORCE_LIGHT,
                 ThemeMode::System => app_mode::ALLOW_DARK,
