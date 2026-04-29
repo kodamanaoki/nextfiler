@@ -8,6 +8,7 @@ pub(crate) mod graph_api_utils;
 pub mod i18n;
 pub mod local_filesystem;
 pub mod onedrive_filesystem;
+pub mod sevenz_provider;
 pub mod sharepoint_filesystem;
 pub mod shell_filesystem;
 pub mod smb_connection_repository;
