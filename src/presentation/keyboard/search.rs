@@ -101,8 +101,9 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         }
 
-        // Ctrlなし: 検索中なら文字追加として処理
-        if state.ui.search_state.is_searching {
+        // Ctrlなし: 検索中かつShiftなしなら文字追加として処理
+        // Shift+アルファベットはコマンドとして扱うため検索入力に消費させない
+        if state.ui.search_state.is_searching && !shift_pressed {
             Self::handle_search_input(state, window, c);
             return Some(LRESULT(0));
         }
