@@ -10,6 +10,11 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
+fn is_archive_extension(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".zip") || lower.ends_with(".7z")
+}
+
 /// Win32 の GetLongPathNameW を使ってファイルシステム上の実際のパス表記に正規化する。
 /// GetLongPathNameW はフォルダー名のケーシングを実際のファイルシステム情報で正規化するが、
 /// ドライブレターのケーシングは変更しない仕様のため、別途大文字化する。
@@ -126,7 +131,7 @@ pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
 
                 let file_type = if is_directory {
                     FileType::Directory
-                } else if name.to_lowercase().ends_with(".zip") {
+                } else if is_archive_extension(&name) {
                     FileType::Archive
                 } else if is_reparse_point {
                     FileType::Symlink
@@ -224,7 +229,7 @@ pub fn get_item(path: &Path) -> Result<FileItem, AppError> {
 
         let file_type = if is_directory {
             FileType::Directory
-        } else if name.to_lowercase().ends_with(".zip") {
+        } else if is_archive_extension(&name) {
             FileType::Archive
         } else if is_reparse_point {
             FileType::Symlink

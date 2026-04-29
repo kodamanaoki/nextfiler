@@ -1,0 +1,315 @@
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::error::AppError;
+use sevenz_rust2::{ArchiveReader, Password};
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::SystemTime;
+
+#[derive(Default)]
+pub struct SevenZArchiveProvider;
+
+fn normalize_path(name: &str) -> String {
+    name.replace('\\', "/")
+}
+
+impl ArchiveProvider for SevenZArchiveProvider {
+    fn supported_extensions(&self) -> &[&str] {
+        &["7z"]
+    }
+
+    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+        let reader = ArchiveReader::open(archive_path, Password::empty())
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+        let entries = reader
+            .archive()
+            .files
+            .iter()
+            .map(|e| {
+                let path = normalize_path(e.name());
+                let last_modified = if e.has_last_modified_date {
+                    Some(SystemTime::from(e.last_modified_date()))
+                } else {
+                    None
+                };
+                ArchiveEntry {
+                    name: path.clone(),
+                    path,
+                    is_dir: e.is_directory(),
+                    size: e.size(),
+                    compressed_size: e.compressed_size,
+                    last_modified,
+                }
+            })
+            .collect();
+
+        Ok(entries)
+    }
+
+    fn list_directory(
+        &self,
+        archive_path: &Path,
+        internal_path: &Path,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
+        let reader = ArchiveReader::open(archive_path, Password::empty())
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+        let target_dir = normalize_path(&internal_path.to_string_lossy());
+        let target_dir = target_dir.trim_end_matches('/').to_string();
+        let target_prefix = if target_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", target_dir)
+        };
+
+        let raw_entries: Vec<(String, bool, u64, u64)> = reader
+            .archive()
+            .files
+            .iter()
+            .filter_map(|e| {
+                let path = normalize_path(e.name());
+                let path = path.trim_end_matches('/').to_string();
+                if path.is_empty() {
+                    return None;
+                }
+                if !target_prefix.is_empty() && !path.starts_with(&target_prefix) {
+                    return None;
+                }
+                Some((path, e.is_directory(), e.size(), e.compressed_size))
+            })
+            .collect();
+
+        let mut entries = raw_entries
+            .into_iter()
+            .filter_map(|(full_path, is_dir_entry, size, compressed_size)| {
+                let relative_path = &full_path[target_prefix.len()..];
+                if relative_path.is_empty() {
+                    return None;
+                }
+
+                if let Some(idx) = relative_path.find('/') {
+                    let entry_name = &relative_path[0..idx];
+                    if entry_name.is_empty() {
+                        None
+                    } else {
+                        Some(ArchiveEntry {
+                            name: entry_name.to_string(),
+                            path: format!("{}{}", target_prefix, entry_name),
+                            is_dir: true,
+                            size: 0,
+                            compressed_size: 0,
+                            last_modified: None,
+                        })
+                    }
+                } else {
+                    Some(ArchiveEntry {
+                        name: relative_path.to_string(),
+                        path: full_path,
+                        is_dir: is_dir_entry,
+                        size,
+                        compressed_size,
+                        last_modified: None,
+                    })
+                }
+            })
+            .fold(
+                (HashSet::new(), Vec::new()),
+                |(mut seen, mut acc), entry| {
+                    if seen.insert(entry.name.clone()) {
+                        acc.push(entry);
+                    }
+                    (seen, acc)
+                },
+            )
+            .1;
+
+        entries.sort_by(|a, b| {
+            if a.is_dir != b.is_dir {
+                return b.is_dir.cmp(&a.is_dir);
+            }
+            a.name.cmp(&b.name)
+        });
+
+        Ok(entries)
+    }
+
+    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+        let reader = match ArchiveReader::open(archive_path, Password::empty()) {
+            Ok(r) => r,
+            Err(_) => return false,
+        };
+
+        let path_str = normalize_path(&entry_path.to_string_lossy());
+        let path_str = path_str.trim_end_matches('/').to_string();
+
+        if path_str.is_empty() {
+            return true;
+        }
+
+        let dir_prefix = format!("{}/", path_str);
+
+        reader.archive().files.iter().any(|e| {
+            let name = normalize_path(e.name());
+            let name_trimmed = name.trim_end_matches('/');
+            name_trimmed == path_str || name.starts_with(&dir_prefix)
+        })
+    }
+
+    #[cfg(feature = "file-viewer")]
+    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
+        let mut reader = ArchiveReader::open(archive_path, Password::empty())
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+        let path_str = normalize_path(&entry_path.to_string_lossy());
+
+        // read_file does exact name match against the index built from entry.name,
+        // so find the original name (may differ from normalized form on some archives).
+        let original_name = reader
+            .archive()
+            .files
+            .iter()
+            .find(|e| normalize_path(e.name()) == path_str)
+            .map(|e| e.name().to_string())
+            .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}")))?;
+
+        reader
+            .read_file(&original_name)
+            .map_err(|e| AppError::ArchiveError(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sevenz_rust2::{ArchiveEntry as SzEntry, ArchiveWriter};
+    use std::io::Cursor;
+
+    fn make_test_7z(archive_path: &Path) {
+        let mut writer = ArchiveWriter::create(archive_path).expect("create writer");
+
+        writer
+            .push_archive_entry(
+                SzEntry::new_file("hello.txt"),
+                Some(Cursor::new(b"Hello World".to_vec())),
+            )
+            .expect("push hello.txt");
+
+        writer
+            .push_archive_entry::<Cursor<Vec<u8>>>(SzEntry::new_directory("folder"), None)
+            .expect("push folder/");
+
+        writer
+            .push_archive_entry(
+                SzEntry::new_file("folder/inner.txt"),
+                Some(Cursor::new(b"Inner".to_vec())),
+            )
+            .expect("push folder/inner.txt");
+
+        writer.finish().expect("finish");
+    }
+
+    #[test]
+    fn test_sevenz_provider_integration() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.7z");
+        make_test_7z(&archive_path);
+
+        let provider = SevenZArchiveProvider;
+
+        // list_entries
+        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+        assert!(entries.iter().any(|e| e.name == "folder" && e.is_dir));
+
+        // exists
+        assert!(provider.exists(&archive_path, Path::new("hello.txt")));
+        assert!(provider.exists(&archive_path, Path::new("folder")));
+        assert!(provider.exists(&archive_path, Path::new("folder/inner.txt")));
+        assert!(!provider.exists(&archive_path, Path::new("nonexistent")));
+
+        // list_directory (root)
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .expect("list root");
+        assert!(root.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
+        assert!(root.iter().any(|e| e.name == "folder" && e.is_dir));
+        assert_eq!(root.len(), 2);
+
+        // list_directory (subfolder)
+        let sub = provider
+            .list_directory(&archive_path, Path::new("folder"))
+            .expect("list folder");
+        assert!(sub.iter().any(|e| e.name == "inner.txt" && !e.is_dir));
+        assert_eq!(sub.len(), 1);
+
+        // read_entry
+        #[cfg(feature = "file-viewer")]
+        {
+            let content = provider
+                .read_entry(&archive_path, Path::new("hello.txt"))
+                .expect("read hello.txt");
+            assert_eq!(content, b"Hello World");
+
+            let inner = provider
+                .read_entry(&archive_path, Path::new("folder/inner.txt"))
+                .expect("read folder/inner.txt");
+            assert_eq!(inner, b"Inner");
+        }
+    }
+
+    #[test]
+    fn test_sevenz_provider_implicit_directories() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("implicit.7z");
+
+        // Archive without explicit directory entries
+        let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+        writer
+            .push_archive_entry(
+                SzEntry::new_file("a/b/c.txt"),
+                Some(Cursor::new(b"content".to_vec())),
+            )
+            .expect("push a/b/c.txt");
+        writer.finish().expect("finish");
+
+        let provider = SevenZArchiveProvider;
+
+        // exists
+        assert!(
+            provider.exists(&archive_path, Path::new("a")),
+            "Implicit dir 'a' should exist"
+        );
+        assert!(
+            provider.exists(&archive_path, Path::new("a/b")),
+            "Implicit dir 'a/b' should exist"
+        );
+        assert!(
+            provider.exists(&archive_path, Path::new("a/b/c.txt")),
+            "File 'a/b/c.txt' should exist"
+        );
+
+        // list_directory - root
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .unwrap();
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0].name, "a");
+        assert!(root[0].is_dir);
+
+        // list_directory - a
+        let a = provider
+            .list_directory(&archive_path, Path::new("a"))
+            .unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].name, "b");
+        assert!(a[0].is_dir);
+
+        // list_directory - a/b
+        let ab = provider
+            .list_directory(&archive_path, Path::new("a/b"))
+            .unwrap();
+        assert_eq!(ab.len(), 1);
+        assert_eq!(ab[0].name, "c.txt");
+        assert!(!ab[0].is_dir);
+    }
+}
