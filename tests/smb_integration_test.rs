@@ -1,6 +1,6 @@
 #[cfg(target_os = "windows")]
 mod smb_integration {
-    use nextfiler::domain::file_system::{FileItem, FileSystem, FileType, WritableFileSystem};
+    use nextfiler::domain::file_system::{FileItem, FileSystem, FileType};
     use nextfiler::infrastructure::smb_filesystem::SmbConnectionManager;
     use nextfiler::tests::mocks::MockFileSystem;
     use std::io::{Read, Write};
