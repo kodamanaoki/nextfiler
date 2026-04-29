@@ -3,18 +3,18 @@ use i18n_embed::DesktopLanguageRequester;
 use i18n_embed::fluent::{FluentLanguageLoader, fluent_language_loader};
 use rust_embed::RustEmbed;
 use std::str::FromStr;
-use std::sync::OnceLock;
+use std::sync::RwLock;
 use unic_langid::LanguageIdentifier;
 
 #[derive(RustEmbed)]
 #[folder = "assets/i18n"]
 struct Localizations;
 
-pub static LOADER: OnceLock<FluentLanguageLoader> = OnceLock::new();
+pub static LOADER: RwLock<Option<FluentLanguageLoader>> = RwLock::new(None);
 
 pub use crate::presentation::constants::APP_NAME;
 
-pub fn init(language: Option<String>) -> Result<(), AppError> {
+fn build_loader(language: Option<String>) -> Result<FluentLanguageLoader, AppError> {
     let loader = fluent_language_loader!();
 
     let requested_languages = if let Some(lang_code) = language {
@@ -33,42 +33,68 @@ pub fn init(language: Option<String>) -> Result<(), AppError> {
         DesktopLanguageRequester::requested_languages()
     };
     let _ = i18n_embed::select(&loader, &Localizations, &requested_languages);
+    loader.set_use_isolating(false);
 
-    // Set fallback language to English if not found
-    loader.set_use_isolating(false); // Optional: disable isolation characters if causing issues
+    Ok(loader)
+}
 
-    LOADER
-        .set(loader)
-        .map_err(|_| AppError::InternalError("I18N LOADER already initialized".into()))?;
+pub fn init(language: Option<String>) -> Result<(), AppError> {
+    let loader = build_loader(language)?;
+    let mut guard = LOADER
+        .write()
+        .map_err(|_| AppError::InternalError("I18N LOADER lock poisoned".into()))?;
+    if guard.is_some() {
+        return Err(AppError::InternalError(
+            "I18N LOADER already initialized".into(),
+        ));
+    }
+    *guard = Some(loader);
+    Ok(())
+}
+
+/// 実行時に言語を切り替える。既存のローダーを新しい言語設定で置き換える。
+pub fn change_language(language: Option<String>) -> Result<(), AppError> {
+    let loader = build_loader(language)?;
+    let mut guard = LOADER
+        .write()
+        .map_err(|_| AppError::InternalError("I18N LOADER lock poisoned".into()))?;
+    *guard = Some(loader);
     Ok(())
 }
 
 /// 現在ロードされている言語コードを返す（例: "ja", "en"）。
 /// i18n 未初期化の場合は None。
 pub fn current_language_code() -> Option<String> {
-    LOADER.get().and_then(|loader| {
-        loader
-            .current_languages()
-            .into_iter()
-            .next()
-            .map(|l| l.language.to_string())
-    })
+    LOADER
+        .read()
+        .ok()?
+        .as_ref()?
+        .current_languages()
+        .into_iter()
+        .next()
+        .map(|l| l.language.to_string())
 }
 
 /// Helper macro to get localized string
 #[macro_export]
 macro_rules! fl {
     ($message_id:literal) => {{
-        match $crate::infrastructure::i18n::LOADER.get() {
-            Some(loader) => i18n_embed_fl::fl!(loader, $message_id),
-            None => $message_id.to_string(),
+        match $crate::infrastructure::i18n::LOADER.read() {
+            Ok(guard) => match guard.as_ref() {
+                Some(loader) => i18n_embed_fl::fl!(loader, $message_id),
+                None => $message_id.to_string(),
+            },
+            Err(_) => $message_id.to_string(),
         }
     }};
 
     ($message_id:literal, $($args:expr),*) => {{
-        match $crate::infrastructure::i18n::LOADER.get() {
-            Some(loader) => i18n_embed_fl::fl!(loader, $message_id, $($args),*),
-            None => $message_id.to_string(),
+        match $crate::infrastructure::i18n::LOADER.read() {
+            Ok(guard) => match guard.as_ref() {
+                Some(loader) => i18n_embed_fl::fl!(loader, $message_id, $($args),*),
+                None => $message_id.to_string(),
+            },
+            Err(_) => $message_id.to_string(),
         }
     }};
 }

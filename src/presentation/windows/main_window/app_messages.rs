@@ -466,6 +466,41 @@ pub unsafe fn handle(
             LayoutController::restore_active_pane_focus(state);
         }
 
+        // 言語変更の即時反映
+        let new_lang = config.language.clone();
+        let old_lang = state.ui.theme_state.language.clone();
+        if new_lang != old_lang {
+            state.ui.theme_state.language = new_lang.clone();
+            if let Err(e) = crate::infrastructure::i18n::change_language(new_lang) {
+                log::error!("Failed to change language: {}", e);
+            } else {
+                // メニューの再構築
+                unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        DestroyMenu, DrawMenuBar, GetMenu,
+                    };
+                    let old_menu = GetMenu(hwnd);
+                    if let Err(e) = crate::presentation::components::menu::create_menu(hwnd) {
+                        log::error!("Failed to rebuild menu after language change: {}", e);
+                    } else {
+                        if !old_menu.0.is_null() {
+                            let _ = DestroyMenu(old_menu);
+                        }
+                        let _ = DrawMenuBar(hwnd);
+                    }
+                }
+
+                // ListView カラムヘッダーのテキストのみ更新（アイテムデータを破壊しない）
+                for pane in state.ui.pane_manager.panes.iter() {
+                    for tab in &pane.tabs {
+                        if let Some(lv) = &tab.list_view {
+                            lv.update_column_headers(&state.ui.theme_state.theme);
+                        }
+                    }
+                }
+            }
+        }
+
         return Some(LRESULT(0));
     }
 
