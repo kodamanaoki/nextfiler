@@ -135,9 +135,9 @@ pub fn allow_dark_mode_for_window(hwnd: HWND, allow: bool) {
             let f: FnAllowDarkModeForWindow = std::mem::transmute(f);
             let result = f(hwnd, allow);
             if allow && !result {
-                log::warn!(
+                log::trace!(
                     "[dark_mode] AllowDarkModeForWindow returned false for hwnd={:?} \
-                     (g_darkModeSupported may be false — OS dark mode support unavailable)",
+                     (expected before message loop start; PostMessage retry will succeed)",
                     hwnd.0
                 );
             }
