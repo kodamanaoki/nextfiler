@@ -11,6 +11,7 @@ pub trait ListViewOperation {
     fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     fn set_visible(&self, visible: bool);
     fn set_columns(&self, theme: &Theme);
+    fn update_column_headers(&self, theme: &Theme);
     fn add_item(
         &self,
         index: i32,

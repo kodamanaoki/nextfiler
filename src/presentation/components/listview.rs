@@ -198,6 +198,10 @@ impl super::specs::ListViewOperation for ListView {
         renderer::set_columns(self.handle, theme);
     }
 
+    fn update_column_headers(&self, theme: &Theme) {
+        renderer::update_column_headers(self.handle, theme);
+    }
+
     fn add_item(
         &self,
         index: i32,

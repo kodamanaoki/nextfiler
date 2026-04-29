@@ -9,8 +9,8 @@ use windows::Win32::UI::Controls::{
     ILC_COLOR24, ILC_MASK, ImageList_AddMasked, ImageList_Create, ImageList_Destroy, LVCF_FMT,
     LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE,
     LVIF_PARAM, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETECOLUMN, LVM_GETITEMW,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW,
-    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETCOLUMNW,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXSMICON, SendMessageW, WM_SETFONT,
@@ -74,6 +74,32 @@ pub(super) fn set_columns(handle: HWND, theme: &Theme) {
             let _ = SendMessageW(
                 handle,
                 LVM_INSERTCOLUMNW,
+                Some(WPARAM(index)),
+                Some(LPARAM(&mut col as *mut _ as isize)),
+            );
+        }
+    }
+}
+
+pub(super) fn update_column_headers(handle: HWND, _theme: &Theme) {
+    let columns = [
+        crate::fl!("label-col-name"),
+        crate::fl!("label-col-size"),
+        crate::fl!("label-col-type"),
+        crate::fl!("label-col-modified"),
+    ];
+    unsafe {
+        for (index, name) in columns.iter().enumerate() {
+            let mut text: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut col = LVCOLUMNW {
+                mask: LVCF_TEXT,
+                pszText: PWSTR(text.as_mut_ptr()),
+                cchTextMax: text.len() as i32,
+                ..Default::default()
+            };
+            let _ = SendMessageW(
+                handle,
+                LVM_SETCOLUMNW,
                 Some(WPARAM(index)),
                 Some(LPARAM(&mut col as *mut _ as isize)),
             );

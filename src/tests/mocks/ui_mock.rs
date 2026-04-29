@@ -66,6 +66,12 @@ impl ListViewOperation for MockListView {
     fn set_columns(&self, _: &Theme) {
         self.calls.lock().unwrap().push("set_columns".to_string());
     }
+    fn update_column_headers(&self, _: &Theme) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push("update_column_headers".to_string());
+    }
     fn add_item(
         &self,
         index: i32,

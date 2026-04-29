@@ -485,11 +485,11 @@ pub unsafe fn handle(
                     }
                 }
 
-                // ListView カラムヘッダーの再構築
+                // ListView カラムヘッダーのテキストのみ更新（アイテムデータを破壊しない）
                 for pane in state.ui.pane_manager.panes.iter() {
                     for tab in &pane.tabs {
                         if let Some(lv) = &tab.list_view {
-                            lv.set_columns(&state.ui.theme_state.theme);
+                            lv.update_column_headers(&state.ui.theme_state.theme);
                         }
                     }
                 }

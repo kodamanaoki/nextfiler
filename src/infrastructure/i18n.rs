@@ -44,7 +44,9 @@ pub fn init(language: Option<String>) -> Result<(), AppError> {
         .write()
         .map_err(|_| AppError::InternalError("I18N LOADER lock poisoned".into()))?;
     if guard.is_some() {
-        return Err(AppError::InternalError("I18N LOADER already initialized".into()));
+        return Err(AppError::InternalError(
+            "I18N LOADER already initialized".into(),
+        ));
     }
     *guard = Some(loader);
     Ok(())
