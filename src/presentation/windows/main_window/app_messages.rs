@@ -476,12 +476,17 @@ pub unsafe fn handle(
             } else {
                 // メニューの再構築
                 unsafe {
-                    use windows::Win32::UI::WindowsAndMessaging::{DestroyMenu, GetMenu};
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        DestroyMenu, DrawMenuBar, GetMenu,
+                    };
                     let old_menu = GetMenu(hwnd);
                     if let Err(e) = crate::presentation::components::menu::create_menu(hwnd) {
                         log::error!("Failed to rebuild menu after language change: {}", e);
-                    } else if !old_menu.0.is_null() {
-                        let _ = DestroyMenu(old_menu);
+                    } else {
+                        if !old_menu.0.is_null() {
+                            let _ = DestroyMenu(old_menu);
+                        }
+                        let _ = DrawMenuBar(hwnd);
                     }
                 }
 
