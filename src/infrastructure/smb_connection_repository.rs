@@ -1,6 +1,7 @@
 use crate::domain::error::AppError;
 use crate::infrastructure::smb_filesystem::SmbConnectionConfig;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// 接続設定メタデータの保存先（パスワードを除く）。
 fn default_connections_path() -> PathBuf {
@@ -27,9 +28,54 @@ fn password_key(server: &str, share: &str) -> String {
     format!("smb_{}_{}", sanitize(server), sanitize(share))
 }
 
+// ── PasswordStorage trait ─────────────────────────────────────────────────────
+
+pub(crate) trait PasswordStorage: Send + Sync {
+    fn save_password(&self, key: &str, password: &str) -> Result<(), AppError>;
+    fn load_password(&self, key: &str) -> Result<Option<String>, AppError>;
+    fn delete_password(&self, key: &str) -> Result<(), AppError>;
+}
+
+// ── 本番実装: DPAPI ───────────────────────────────────────────────────────────
+
+pub(crate) struct DpapiPasswordStorage;
+
+impl PasswordStorage for DpapiPasswordStorage {
+    fn save_password(&self, key: &str, password: &str) -> Result<(), AppError> {
+        use crate::domain::auth::{AuthToken, TokenStorage};
+        use crate::infrastructure::auth::dpapi_token_storage::DpapiTokenStorage;
+        let storage = DpapiTokenStorage::with_key(key);
+        let token = AuthToken {
+            access_token: password.to_string(),
+            refresh_token: None,
+            expires_at: None,
+            user_display_name: None,
+            user_email: None,
+        };
+        storage.save(&token)
+    }
+
+    fn load_password(&self, key: &str) -> Result<Option<String>, AppError> {
+        use crate::domain::auth::TokenStorage;
+        use crate::infrastructure::auth::dpapi_token_storage::DpapiTokenStorage;
+        let storage = DpapiTokenStorage::with_key(key);
+        Ok(storage.load()?.map(|t| t.access_token))
+    }
+
+    fn delete_password(&self, key: &str) -> Result<(), AppError> {
+        use crate::domain::auth::TokenStorage;
+        use crate::infrastructure::auth::dpapi_token_storage::DpapiTokenStorage;
+        let storage = DpapiTokenStorage::with_key(key);
+        storage.clear()
+    }
+}
+
+// ── リポジトリ ────────────────────────────────────────────────────────────────
+
 /// 接続設定の永続化を担当するリポジトリ。
 pub struct SmbConnectionRepository {
     connections_path: PathBuf,
+    password_storage: Arc<dyn PasswordStorage>,
 }
 
 impl Default for SmbConnectionRepository {
@@ -42,6 +88,7 @@ impl SmbConnectionRepository {
     pub fn new() -> Self {
         Self {
             connections_path: default_connections_path(),
+            password_storage: Arc::new(DpapiPasswordStorage),
         }
     }
 
@@ -50,6 +97,16 @@ impl SmbConnectionRepository {
     pub fn with_path(path: PathBuf) -> Self {
         Self {
             connections_path: path,
+            password_storage: Arc::new(DpapiPasswordStorage),
+        }
+    }
+
+    /// テスト用: パスとパスワードストレージを注入する。
+    #[cfg(test)]
+    pub fn with_path_and_storage(path: PathBuf, storage: Arc<dyn PasswordStorage>) -> Self {
+        Self {
+            connections_path: path,
+            password_storage: storage,
         }
     }
 
@@ -80,31 +137,16 @@ impl SmbConnectionRepository {
     }
 
     /// パスワードを DPAPI で暗号化して保存する。
-    pub fn save_password(server: &str, share: &str, password: &str) -> Result<(), AppError> {
-        use crate::domain::auth::{AuthToken, TokenStorage};
-        use crate::infrastructure::auth::dpapi_token_storage::DpapiTokenStorage;
+    pub fn save_password(&self, server: &str, share: &str, password: &str) -> Result<(), AppError> {
         let key = password_key(server, share);
-        let storage = DpapiTokenStorage::with_key(&key);
-        // AuthToken の access_token フィールドにパスワードを仮置きする
-        let token = AuthToken {
-            access_token: password.to_string(),
-            refresh_token: None,
-            expires_at: None,
-            user_display_name: None,
-            user_email: None,
-        };
-        storage.save(&token)
+        self.password_storage.save_password(&key, password)
     }
 
     /// 保存済みパスワードを復号して返す。
-    pub fn load_password(server: &str, share: &str) -> Option<String> {
-        use crate::domain::auth::TokenStorage;
-        use crate::infrastructure::auth::dpapi_token_storage::DpapiTokenStorage;
+    pub fn load_password(&self, server: &str, share: &str) -> Option<String> {
         let key = password_key(server, share);
-        let storage = DpapiTokenStorage::with_key(&key);
-        match storage.load() {
-            Ok(Some(token)) => Some(token.access_token),
-            Ok(None) => None,
+        match self.password_storage.load_password(&key) {
+            Ok(result) => result,
             Err(e) => {
                 log::warn!(
                     "Failed to load SMB password for \\\\{}\\{}: {}",
@@ -118,12 +160,9 @@ impl SmbConnectionRepository {
     }
 
     /// 保存済みパスワードを削除する。
-    pub fn delete_password(server: &str, share: &str) -> Result<(), AppError> {
-        use crate::domain::auth::TokenStorage;
-        use crate::infrastructure::auth::dpapi_token_storage::DpapiTokenStorage;
+    pub fn delete_password(&self, server: &str, share: &str) -> Result<(), AppError> {
         let key = password_key(server, share);
-        let storage = DpapiTokenStorage::with_key(&key);
-        storage.clear()
+        self.password_storage.delete_password(&key)
     }
 }
 
@@ -131,6 +170,29 @@ impl SmbConnectionRepository {
 mod tests {
     use super::*;
     use crate::infrastructure::smb_filesystem::SmbConnectionConfig;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    // ── MockPasswordStorage ───────────────────────────────────────────────────
+
+    #[derive(Default)]
+    struct MockPasswordStorage(RefCell<HashMap<String, String>>);
+
+    impl PasswordStorage for MockPasswordStorage {
+        fn save_password(&self, key: &str, password: &str) -> Result<(), AppError> {
+            self.0.borrow_mut().insert(key.to_string(), password.to_string());
+            Ok(())
+        }
+
+        fn load_password(&self, key: &str) -> Result<Option<String>, AppError> {
+            Ok(self.0.borrow().get(key).cloned())
+        }
+
+        fn delete_password(&self, key: &str) -> Result<(), AppError> {
+            self.0.borrow_mut().remove(key);
+            Ok(())
+        }
+    }
 
     fn make_config(server: &str, share: &str) -> SmbConnectionConfig {
         SmbConnectionConfig {
@@ -140,6 +202,15 @@ mod tests {
             username: Some("user".to_string()),
             domain: None,
         }
+    }
+
+    fn make_repo_with_mock(dir: &tempfile::TempDir) -> (SmbConnectionRepository, Arc<MockPasswordStorage>) {
+        let mock = Arc::new(MockPasswordStorage::default());
+        let repo = SmbConnectionRepository::with_path_and_storage(
+            dir.path().join("smb_connections.json"),
+            Arc::clone(&mock) as Arc<dyn PasswordStorage>,
+        );
+        (repo, mock)
     }
 
     // ── password_key ──────────────────────────────────────────────────────────
@@ -236,41 +307,66 @@ mod tests {
         assert!(repo.load_all().is_empty());
     }
 
-    // ── save_password / load_password (DPAPI, Windows のみ) ──────────────────
+    // ── save_password / load_password (MockPasswordStorage) ──────────────────
 
     #[test]
     fn test_save_and_load_password_roundtrip() {
-        let server = "test_repo_srv_roundtrip";
-        let share = "test_share";
-        let password = "s3cr3t!";
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _mock) = make_repo_with_mock(&dir);
 
-        SmbConnectionRepository::save_password(server, share, password).unwrap();
-        let loaded = SmbConnectionRepository::load_password(server, share);
-        SmbConnectionRepository::delete_password(server, share).unwrap();
+        repo.save_password("srv", "share", "s3cr3t!").unwrap();
+        let loaded = repo.load_password("srv", "share");
+        repo.delete_password("srv", "share").unwrap();
 
-        assert_eq!(loaded.as_deref(), Some(password));
+        assert_eq!(loaded.as_deref(), Some("s3cr3t!"));
     }
 
     #[test]
     fn test_save_password_twice_load_returns_latest() {
-        let server = "test_repo_srv_overwrite";
-        let share = "test_share";
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _mock) = make_repo_with_mock(&dir);
 
-        SmbConnectionRepository::save_password(server, share, "first_pass").unwrap();
-        SmbConnectionRepository::save_password(server, share, "second_pass").unwrap();
-        let loaded = SmbConnectionRepository::load_password(server, share);
-        SmbConnectionRepository::delete_password(server, share).unwrap();
+        repo.save_password("srv", "share", "first_pass").unwrap();
+        repo.save_password("srv", "share", "second_pass").unwrap();
+        let loaded = repo.load_password("srv", "share");
+        repo.delete_password("srv", "share").unwrap();
 
         assert_eq!(loaded.as_deref(), Some("second_pass"));
     }
 
     #[test]
     fn test_load_password_nonexistent_returns_none() {
-        // 保存していないキーは None を返す
-        let result = SmbConnectionRepository::load_password(
-            "test_repo_srv_never_saved_xyz987",
-            "share_xyz987",
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _mock) = make_repo_with_mock(&dir);
+
+        let result = repo.load_password("never_saved_server", "share");
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_delete_password_removes_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, _mock) = make_repo_with_mock(&dir);
+
+        repo.save_password("srv", "share", "pass").unwrap();
+        repo.delete_password("srv", "share").unwrap();
+        assert!(repo.load_password("srv", "share").is_none());
+    }
+
+    // ── DPAPI 実 roundtrip（Windows 対話セッションが必要） ───────────────────
+
+    #[test]
+    #[ignore = "Requires Windows DPAPI access for the current interactive user"]
+    fn test_save_and_load_password_roundtrip_with_real_dpapi() {
+        let repo = SmbConnectionRepository::new();
+        let server = "test_dpapi_srv_roundtrip";
+        let share = "test_share";
+        let password = "s3cr3t!";
+
+        repo.save_password(server, share, password).unwrap();
+        let loaded = repo.load_password(server, share);
+        repo.delete_password(server, share).unwrap();
+
+        assert_eq!(loaded.as_deref(), Some(password));
     }
 }

@@ -40,13 +40,13 @@ impl SmbStore for RealSmbStore {
         self.repo.save_all(configs)
     }
     fn save_password(&self, server: &str, share: &str, password: &str) -> Result<(), AppError> {
-        SmbConnectionRepository::save_password(server, share, password)
+        self.repo.save_password(server, share, password)
     }
     fn load_password(&self, server: &str, share: &str) -> Option<String> {
-        SmbConnectionRepository::load_password(server, share)
+        self.repo.load_password(server, share)
     }
     fn delete_password(&self, server: &str, share: &str) -> Result<(), AppError> {
-        SmbConnectionRepository::delete_password(server, share)
+        self.repo.delete_password(server, share)
     }
 }
 
