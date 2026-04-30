@@ -439,7 +439,14 @@ impl KeyboardHandler {
             .active_tab()
             .navigator
             .get_current_path();
-        if let Some(p) = current_path.as_physical_path()
+        let physical = match &current_path {
+            crate::domain::virtual_path::VirtualPath::Physical(p) => Some(p),
+            crate::domain::virtual_path::VirtualPath::Archive { archive_path, .. } => {
+                Some(archive_path)
+            }
+            _ => None,
+        };
+        if let Some(p) = physical
             && let Some(root_path) = p.ancestors().last()
         {
             let root_buf = root_path.to_path_buf();
