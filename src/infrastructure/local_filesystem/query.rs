@@ -14,6 +14,7 @@ fn is_archive_extension(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.ends_with(".zip")
         || lower.ends_with(".7z")
+        || lower.ends_with(".rar")
         || lower.ends_with(".tar.gz")
         || lower.ends_with(".tgz")
         || lower.ends_with(".tar.bz2")
