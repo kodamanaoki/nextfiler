@@ -103,7 +103,7 @@ impl SmbConnectionRepository {
 
     /// テスト用: パスとパスワードストレージを注入する。
     #[cfg(test)]
-    pub fn with_path_and_storage(path: PathBuf, storage: Arc<dyn PasswordStorage>) -> Self {
+    pub(crate) fn with_path_and_storage(path: PathBuf, storage: Arc<dyn PasswordStorage>) -> Self {
         Self {
             connections_path: path,
             password_storage: storage,
@@ -170,26 +170,29 @@ impl SmbConnectionRepository {
 mod tests {
     use super::*;
     use crate::infrastructure::smb_filesystem::SmbConnectionConfig;
-    use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::sync::Mutex;
 
     // ── MockPasswordStorage ───────────────────────────────────────────────────
 
     #[derive(Default)]
-    struct MockPasswordStorage(RefCell<HashMap<String, String>>);
+    struct MockPasswordStorage(Mutex<HashMap<String, String>>);
 
     impl PasswordStorage for MockPasswordStorage {
         fn save_password(&self, key: &str, password: &str) -> Result<(), AppError> {
-            self.0.borrow_mut().insert(key.to_string(), password.to_string());
+            self.0
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), password.to_string());
             Ok(())
         }
 
         fn load_password(&self, key: &str) -> Result<Option<String>, AppError> {
-            Ok(self.0.borrow().get(key).cloned())
+            Ok(self.0.lock().unwrap().get(key).cloned())
         }
 
         fn delete_password(&self, key: &str) -> Result<(), AppError> {
-            self.0.borrow_mut().remove(key);
+            self.0.lock().unwrap().remove(key);
             Ok(())
         }
     }
@@ -204,7 +207,9 @@ mod tests {
         }
     }
 
-    fn make_repo_with_mock(dir: &tempfile::TempDir) -> (SmbConnectionRepository, Arc<MockPasswordStorage>) {
+    fn make_repo_with_mock(
+        dir: &tempfile::TempDir,
+    ) -> (SmbConnectionRepository, Arc<MockPasswordStorage>) {
         let mock = Arc::new(MockPasswordStorage::default());
         let repo = SmbConnectionRepository::with_path_and_storage(
             dir.path().join("smb_connections.json"),
