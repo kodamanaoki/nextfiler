@@ -57,7 +57,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let zip_provider = Arc::new(ZipArchiveProvider);
     let sevenz_provider = Arc::new(SevenZArchiveProvider);
     let tar_provider = Arc::new(TarArchiveProvider);
-    let providers: Vec<Arc<dyn ArchiveProvider>> = vec![zip_provider, sevenz_provider, tar_provider];
+    let providers: Vec<Arc<dyn ArchiveProvider>> =
+        vec![zip_provider, sevenz_provider, tar_provider];
 
     let config_store = Arc::new(config_repo);
 
