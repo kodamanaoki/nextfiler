@@ -10,6 +10,7 @@ pub mod local_filesystem;
 pub mod onedrive_filesystem;
 pub mod sevenz_provider;
 pub mod sharepoint_filesystem;
+pub mod tar_provider;
 pub mod shell_filesystem;
 pub mod smb_connection_repository;
 pub mod smb_filesystem;

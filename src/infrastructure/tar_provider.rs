@@ -1,0 +1,503 @@
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::error::AppError;
+use bzip2::read::BzDecoder;
+use flate2::read::GzDecoder;
+use std::collections::HashSet;
+use std::fs::File;
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+use xz2::read::XzDecoder;
+#[cfg(feature = "file-viewer")]
+use std::io::Read;
+
+#[derive(Default)]
+pub struct TarArchiveProvider;
+
+fn normalize_path(name: &str) -> String {
+    name.replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn ext_of(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?.to_lowercase();
+    for ext in ["tar.gz", "tar.bz2", "tar.xz", "tar.zst"] {
+        if name.ends_with(&format!(".{ext}")) {
+            return Some(ext.to_string());
+        }
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+}
+
+fn open_tar(archive_path: &Path) -> Result<tar::Archive<Box<dyn std::io::Read>>, AppError> {
+    let ext = ext_of(archive_path)
+        .ok_or_else(|| AppError::ArchiveError("Unknown archive extension".to_string()))?;
+    let file = File::open(archive_path).map_err(AppError::Io)?;
+    let reader: Box<dyn std::io::Read> = match ext.as_str() {
+        "tar.gz" | "tgz" => Box::new(GzDecoder::new(file)),
+        "tar.bz2" | "tbz2" => Box::new(BzDecoder::new(file)),
+        "tar.xz" | "txz" => Box::new(XzDecoder::new(file)),
+        "tar.zst" => Box::new(zstd::Decoder::new(file).map_err(AppError::Io)?),
+        _ => return Err(AppError::ArchiveError(format!("Unsupported extension: {ext}"))),
+    };
+    Ok(tar::Archive::new(reader))
+}
+
+impl ArchiveProvider for TarArchiveProvider {
+    fn supported_extensions(&self) -> &[&str] {
+        &["tar.gz", "tgz", "tar.bz2", "tbz2", "tar.xz", "txz", "tar.zst"]
+    }
+
+    // デフォルト実装は path.extension() で単一拡張子しか見ないため複合拡張子用にオーバーライド
+    fn supports(&self, path: &Path) -> bool {
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let file_name = file_name.to_lowercase();
+        self.supported_extensions()
+            .iter()
+            .any(|ext| file_name.ends_with(&format!(".{ext}")))
+    }
+
+    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+        let mut archive = open_tar(archive_path)?;
+        let mut entries = Vec::new();
+
+        for entry in archive.entries().map_err(|e| AppError::ArchiveError(e.to_string()))? {
+            let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            let path = entry.path().map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            let name = normalize_path(&path.to_string_lossy());
+            if name.is_empty() {
+                continue;
+            }
+            let is_dir = entry.header().entry_type().is_dir();
+            let size = entry.header().size().unwrap_or(0);
+            let last_modified = entry
+                .header()
+                .mtime()
+                .ok()
+                .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+
+            entries.push(ArchiveEntry {
+                name: name.clone(),
+                path: name,
+                is_dir,
+                size,
+                compressed_size: 0, // tar は全体圧縮のためエントリ単位の圧縮サイズなし
+                last_modified,
+            });
+        }
+
+        Ok(entries)
+    }
+
+    fn list_directory(
+        &self,
+        archive_path: &Path,
+        internal_path: &Path,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
+        let mut archive = open_tar(archive_path)?;
+
+        let target_dir = normalize_path(&internal_path.to_string_lossy());
+        let target_prefix = if target_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", target_dir)
+        };
+
+        let mut raw_entries: Vec<(String, bool, u64)> = Vec::new();
+        for entry in archive.entries().map_err(|e| AppError::ArchiveError(e.to_string()))? {
+            let entry = entry.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            let path = entry.path().map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            let name = normalize_path(&path.to_string_lossy());
+            if name.is_empty() {
+                continue;
+            }
+            if !target_prefix.is_empty() && !name.starts_with(&target_prefix) {
+                continue;
+            }
+            let is_dir = entry.header().entry_type().is_dir();
+            let size = entry.header().size().unwrap_or(0);
+            raw_entries.push((name, is_dir, size));
+        }
+
+        let mut entries = raw_entries
+            .into_iter()
+            .filter_map(|(full_path, is_dir_entry, size)| {
+                let relative_path = &full_path[target_prefix.len()..];
+                if relative_path.is_empty() {
+                    return None;
+                }
+
+                if let Some(idx) = relative_path.find('/') {
+                    let entry_name = &relative_path[0..idx];
+                    if entry_name.is_empty() {
+                        None
+                    } else {
+                        Some(ArchiveEntry {
+                            name: entry_name.to_string(),
+                            path: format!("{}{}", target_prefix, entry_name),
+                            is_dir: true,
+                            size: 0,
+                            compressed_size: 0,
+                            last_modified: None,
+                        })
+                    }
+                } else {
+                    Some(ArchiveEntry {
+                        name: relative_path.to_string(),
+                        path: full_path,
+                        is_dir: is_dir_entry,
+                        size,
+                        compressed_size: 0,
+                        last_modified: None,
+                    })
+                }
+            })
+            .fold(
+                (HashSet::new(), Vec::new()),
+                |(mut seen, mut acc), entry| {
+                    if seen.insert(entry.name.clone()) {
+                        acc.push(entry);
+                    }
+                    (seen, acc)
+                },
+            )
+            .1;
+
+        entries.sort_by(|a, b| {
+            if a.is_dir != b.is_dir {
+                return b.is_dir.cmp(&a.is_dir);
+            }
+            a.name.cmp(&b.name)
+        });
+
+        Ok(entries)
+    }
+
+    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+        let mut archive = match open_tar(archive_path) {
+            Ok(a) => a,
+            Err(_) => return false,
+        };
+
+        let path_str = normalize_path(&entry_path.to_string_lossy());
+        if path_str.is_empty() {
+            return true;
+        }
+
+        let dir_prefix = format!("{}/", path_str);
+
+        let Ok(entries_iter) = archive.entries() else {
+            return false;
+        };
+        for entry in entries_iter {
+            let Ok(entry) = entry else { continue };
+            let Ok(entry_path) = entry.path() else { continue };
+            let name = normalize_path(&entry_path.to_string_lossy());
+            if name == path_str || name.starts_with(&dir_prefix) {
+                return true;
+            }
+        }
+
+        false
+    }
+
+    #[cfg(feature = "file-viewer")]
+    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
+        let mut archive = open_tar(archive_path)?;
+        let path_str = normalize_path(&entry_path.to_string_lossy());
+
+        for entry in archive.entries().map_err(|e| AppError::ArchiveError(e.to_string()))? {
+            let mut entry = entry.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            let name = {
+                let p = entry.path().map_err(|e| AppError::ArchiveError(e.to_string()))?;
+                normalize_path(&p.to_string_lossy())
+            };
+            if name == path_str {
+                let mut buffer = Vec::new();
+                entry.read_to_end(&mut buffer).map_err(AppError::Io)?;
+                return Ok(buffer);
+            }
+        }
+
+        Err(AppError::ArchiveError(format!("Entry not found: {path_str}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::Write;
+
+    fn make_raw_tar() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+
+        let data = b"Hello World";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, "hello.txt", &data[..]).unwrap();
+
+        let mut dir_header = tar::Header::new_gnu();
+        dir_header.set_entry_type(tar::EntryType::Directory);
+        dir_header.set_size(0);
+        dir_header.set_mode(0o755);
+        dir_header.set_cksum();
+        builder
+            .append_data(&mut dir_header, "folder/", std::io::empty())
+            .unwrap();
+
+        let inner_data = b"Inner";
+        let mut inner_header = tar::Header::new_gnu();
+        inner_header.set_size(inner_data.len() as u64);
+        inner_header.set_mode(0o644);
+        inner_header.set_cksum();
+        builder
+            .append_data(&mut inner_header, "folder/inner.txt", &inner_data[..])
+            .unwrap();
+
+        builder.into_inner().unwrap()
+    }
+
+    fn make_raw_tar_implicit_dirs() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+
+        let data = b"content";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "a/b/c.txt", &data[..])
+            .unwrap();
+
+        builder.into_inner().unwrap()
+    }
+
+    fn create_tar_gz(path: &Path, raw_tar: &[u8]) {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        let file = File::create(path).unwrap();
+        let mut enc = GzEncoder::new(file, Compression::default());
+        enc.write_all(raw_tar).unwrap();
+        enc.finish().unwrap();
+    }
+
+    fn create_tar_bz2(path: &Path, raw_tar: &[u8]) {
+        use bzip2::Compression;
+        use bzip2::write::BzEncoder;
+        let file = File::create(path).unwrap();
+        let mut enc = BzEncoder::new(file, Compression::default());
+        enc.write_all(raw_tar).unwrap();
+        enc.finish().unwrap();
+    }
+
+    fn create_tar_xz(path: &Path, raw_tar: &[u8]) {
+        use xz2::write::XzEncoder;
+        let file = File::create(path).unwrap();
+        let mut enc = XzEncoder::new(file, 6);
+        enc.write_all(raw_tar).unwrap();
+        enc.finish().unwrap();
+    }
+
+    fn create_tar_zst(path: &Path, raw_tar: &[u8]) {
+        let file = File::create(path).unwrap();
+        let mut enc = zstd::Encoder::new(file, 0).unwrap();
+        enc.write_all(raw_tar).unwrap();
+        enc.finish().unwrap();
+    }
+
+    #[test]
+    fn test_tar_gz_integration() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.tar.gz");
+        create_tar_gz(&archive_path, &make_raw_tar());
+
+        let provider = TarArchiveProvider;
+
+        // list_entries
+        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        assert!(entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
+        assert!(entries.iter().any(|e| e.name == "folder" && e.is_dir));
+        assert!(entries.iter().any(|e| e.name == "folder/inner.txt" && !e.is_dir));
+
+        // exists
+        assert!(provider.exists(&archive_path, Path::new("hello.txt")));
+        assert!(provider.exists(&archive_path, Path::new("folder")));
+        assert!(provider.exists(&archive_path, Path::new("folder/inner.txt")));
+        assert!(!provider.exists(&archive_path, Path::new("nonexistent")));
+
+        // list_directory (root)
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .expect("list root");
+        assert_eq!(root.len(), 2);
+        assert!(root.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
+        assert!(root.iter().any(|e| e.name == "folder" && e.is_dir));
+
+        // list_directory (subfolder)
+        let sub = provider
+            .list_directory(&archive_path, Path::new("folder"))
+            .expect("list folder");
+        assert_eq!(sub.len(), 1);
+        assert!(sub.iter().any(|e| e.name == "inner.txt" && !e.is_dir));
+
+        // read_entry
+        #[cfg(feature = "file-viewer")]
+        {
+            let content = provider
+                .read_entry(&archive_path, Path::new("hello.txt"))
+                .expect("read hello.txt");
+            assert_eq!(content, b"Hello World");
+
+            let inner = provider
+                .read_entry(&archive_path, Path::new("folder/inner.txt"))
+                .expect("read inner.txt");
+            assert_eq!(inner, b"Inner");
+        }
+    }
+
+    #[test]
+    fn test_tgz_extension() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.tgz");
+        create_tar_gz(&archive_path, &make_raw_tar());
+
+        let provider = TarArchiveProvider;
+        assert!(provider.supports(&archive_path));
+        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+    }
+
+    #[test]
+    fn test_tar_bz2() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.tar.bz2");
+        create_tar_bz2(&archive_path, &make_raw_tar());
+
+        let provider = TarArchiveProvider;
+        assert!(provider.supports(&archive_path));
+        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+        assert!(entries.iter().any(|e| e.name == "folder/inner.txt"));
+    }
+
+    #[test]
+    fn test_tbz2_extension() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.tbz2");
+        create_tar_bz2(&archive_path, &make_raw_tar());
+
+        let provider = TarArchiveProvider;
+        assert!(provider.supports(&archive_path));
+        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+    }
+
+    #[test]
+    fn test_tar_xz() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.tar.xz");
+        create_tar_xz(&archive_path, &make_raw_tar());
+
+        let provider = TarArchiveProvider;
+        assert!(provider.supports(&archive_path));
+        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+        assert!(entries.iter().any(|e| e.name == "folder/inner.txt"));
+    }
+
+    #[test]
+    fn test_txz_extension() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.txz");
+        create_tar_xz(&archive_path, &make_raw_tar());
+
+        let provider = TarArchiveProvider;
+        assert!(provider.supports(&archive_path));
+        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+    }
+
+    #[test]
+    fn test_tar_zst() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.tar.zst");
+        create_tar_zst(&archive_path, &make_raw_tar());
+
+        let provider = TarArchiveProvider;
+        assert!(provider.supports(&archive_path));
+        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+        assert!(entries.iter().any(|e| e.name == "folder/inner.txt"));
+    }
+
+    #[test]
+    fn test_implicit_directories() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("implicit.tar.gz");
+        create_tar_gz(&archive_path, &make_raw_tar_implicit_dirs());
+
+        let provider = TarArchiveProvider;
+
+        assert!(
+            provider.exists(&archive_path, Path::new("a")),
+            "Implicit dir 'a' should exist"
+        );
+        assert!(
+            provider.exists(&archive_path, Path::new("a/b")),
+            "Implicit dir 'a/b' should exist"
+        );
+        assert!(provider.exists(&archive_path, Path::new("a/b/c.txt")));
+
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .unwrap();
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0].name, "a");
+        assert!(root[0].is_dir);
+
+        let a = provider
+            .list_directory(&archive_path, Path::new("a"))
+            .unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].name, "b");
+        assert!(a[0].is_dir);
+
+        let ab = provider
+            .list_directory(&archive_path, Path::new("a/b"))
+            .unwrap();
+        assert_eq!(ab.len(), 1);
+        assert_eq!(ab[0].name, "c.txt");
+        assert!(!ab[0].is_dir);
+    }
+
+    #[test]
+    fn test_supports_compound_extensions() {
+        let provider = TarArchiveProvider;
+
+        assert!(provider.supports(Path::new("file.tar.gz")));
+        assert!(provider.supports(Path::new("file.tgz")));
+        assert!(provider.supports(Path::new("file.tar.bz2")));
+        assert!(provider.supports(Path::new("file.tbz2")));
+        assert!(provider.supports(Path::new("file.tar.xz")));
+        assert!(provider.supports(Path::new("file.txz")));
+        assert!(provider.supports(Path::new("file.tar.zst")));
+
+        // Case-insensitive
+        assert!(provider.supports(Path::new("file.TAR.GZ")));
+        assert!(provider.supports(Path::new("file.TGZ")));
+        assert!(provider.supports(Path::new("file.TAR.BZ2")));
+
+        // Non-matching
+        assert!(!provider.supports(Path::new("file.zip")));
+        assert!(!provider.supports(Path::new("file.gz")));  // 単純な.gzはtar系ではない
+        assert!(!provider.supports(Path::new("file.tar")));  // 非圧縮tarは対象外
+        assert!(!provider.supports(Path::new("file.txt")));
+    }
+}

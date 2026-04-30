@@ -12,6 +12,7 @@ use nextfiler::infrastructure::auth::oauth_token_provider::OAuthTokenProvider;
 use nextfiler::infrastructure::config_repository::ConfigRepository;
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
 use nextfiler::infrastructure::sevenz_provider::SevenZArchiveProvider;
+use nextfiler::infrastructure::tar_provider::TarArchiveProvider;
 use nextfiler::infrastructure::zip_provider::ZipArchiveProvider;
 use nextfiler::presentation::windows::main_window::MainWindow;
 use std::sync::Arc;
@@ -55,7 +56,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let factory = Box::new(ArchiveFileSystemFactoryImpl);
     let zip_provider = Arc::new(ZipArchiveProvider);
     let sevenz_provider = Arc::new(SevenZArchiveProvider);
-    let providers: Vec<Arc<dyn ArchiveProvider>> = vec![zip_provider, sevenz_provider];
+    let tar_provider = Arc::new(TarArchiveProvider);
+    let providers: Vec<Arc<dyn ArchiveProvider>> = vec![zip_provider, sevenz_provider, tar_provider];
 
     let config_store = Arc::new(config_repo);
 

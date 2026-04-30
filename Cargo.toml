@@ -32,7 +32,17 @@ resvg = "0.47.0"
 tiny-skia = "0.12.0"
 tokio = { version = "1.49.0", features = ["full"] }
 crossbeam-channel = "0.5.15"
-zip = "8.1.0"
+zip = { version = "8.1.0", default-features = false, features = [
+    "aes-crypto",
+    "bzip2",
+    "deflate-flate2",
+    "deflate64",
+    "lzma",
+    "ppmd",
+    "time",
+    "zstd",
+    "xz",
+] }
 walkdir = "2.5.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0"
@@ -57,7 +67,7 @@ dirs = "6.0"
 sevenz-rust2 = "0.21.0"
 unrar = "0.5.8"
 tar = "0.4.45"
-flate2 = "1.1.9"
+flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
 bzip2 = "0.6.1"
 xz2 = "0.1.7"
 zstd = "0.13.3"
