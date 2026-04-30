@@ -23,8 +23,9 @@ Infrastructure
   GzArchiveProvider                src/infrastructure/gz_provider.rs
 
 Application
-  FileSystemRouter                 src/application/file_system_router.rs
+  FileSystemRouter                 src/application/navigator/filesystem_router.rs
     └── Arc<dyn ArchiveProvider> のリストを保持し、拡張子でプロバイダーを選択。
+    └── プロバイダー一覧は src/main.rs でインスタンス化してコンストラクタ注入される。
 ```
 
 ### データフロー
@@ -141,15 +142,25 @@ impl ArchiveProvider for XarArchiveProvider {
 pub mod xar_provider;
 ```
 
-### 3. FileSystemRouter に登録する
+### 3. プロバイダーを登録する
 
-`src/application/file_system_router.rs` でプロバイダーをリストに追加する:
+プロバイダーのリストは `src/main.rs` でインスタンス化され、`FileSystemRouter`
+（`src/application/navigator/filesystem_router.rs`）にコンストラクタ注入される。
+`src/main.rs` の providers 初期化ブロックに追加する:
 
 ```rust
-use crate::infrastructure::xar_provider::XarArchiveProvider;
+// src/main.rs
+use nextfiler::infrastructure::xar_provider::XarArchiveProvider;
 
-// providers リストの初期化部分に追加
-providers.push(Arc::new(XarArchiveProvider));
+let xar_provider = Arc::new(XarArchiveProvider);
+let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
+    zip_provider,
+    sevenz_provider,
+    tar_provider,
+    rar_provider,
+    gz_provider,
+    xar_provider, // 追加
+];
 ```
 
 ### 4. Cargo.toml に依存クレートを追加する

@@ -7,9 +7,17 @@ use std::sync::Arc;
 ///
 /// `ArchiveProvider::list_entries` / `list_directory` の返却値として使用される。
 /// パスの区切り文字は常に `/` で統一する。
+///
+/// # `name` フィールドの意味について
+/// `name` の内容は呼び出したメソッドによって異なる:
+/// - `list_entries` が返す場合: アーカイブルートからのフルパス（`path` と同値、例: `"folder/file.txt"`）
+/// - `list_directory` が返す場合: 直下エントリ名のみ（例: `"file.txt"`）
+///
+/// この非対称性は既存の全プロバイダー実装に共通している。
+/// 新しいプロバイダーを実装する際は同じ慣習に従うこと。
 #[derive(Debug, Clone)]
 pub struct ArchiveEntry {
-    /// エントリ名（ファイル名またはディレクトリ名のみ、パスは含まない）
+    /// エントリ名。`list_entries` ではフルパス、`list_directory` ではエントリ名のみ（上記を参照）。
     pub name: String,
     /// アーカイブ内のフルパス（ルートからの相対パス、区切り文字は `/`）
     pub path: String,
