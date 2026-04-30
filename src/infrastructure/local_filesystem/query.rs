@@ -22,6 +22,8 @@ fn is_archive_extension(name: &str) -> bool {
         || lower.ends_with(".tar.xz")
         || lower.ends_with(".txz")
         || lower.ends_with(".tar.zst")
+        || lower.ends_with(".gz")
+        || lower.ends_with(".bz2")
 }
 
 /// Win32 の GetLongPathNameW を使ってファイルシステム上の実際のパス表記に正規化する。
