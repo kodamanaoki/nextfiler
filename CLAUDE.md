@@ -32,8 +32,36 @@ Nextfiler is a Windows-native file manager written in Rust using Win32 APIs dire
 
 - **`src/domain/`** — Core models and traits: `FileSystem` trait, `FileItem`, `VirtualPath`, `AppError`, `Config`. No external dependencies.
 - **`src/application/`** — Use cases: `FileService` (async file ops), `AuthService` (OAuth), `Navigator`, `HistoryManager`. Depends only on domain traits.
-- **`src/infrastructure/`** — Concrete implementations: `local_filesystem/` (Win32 file ops), `sharepoint_filesystem.rs` (SharePoint client), `archive_filesystem.rs` (ZIP), `auth/` (DPAPI token storage + OAuth), `config_repository.rs`, `i18n.rs`.
+- **`src/infrastructure/`** — Concrete implementations: `local_filesystem/` (Win32 file ops), `sharepoint_filesystem.rs` (SharePoint client), `archive_filesystem.rs` + `*_provider.rs` (ZIP / RAR / 7z / tar / gz), `auth/` (DPAPI token storage + OAuth), `config_repository.rs`, `i18n.rs`.
 - **`src/presentation/`** — Win32 UI: `windows/` (main window + dialogs), `components/` (listview, treeview, tabs, address bar), `keyboard/` (key bindings and handlers), `command_handler/` (command dispatch).
+
+## Archive File System Architecture
+
+Nextfiler browses inside archive files as if they were directories. The design follows the same Clean Architecture layering:
+
+```text
+Domain        ArchiveProvider (trait) ─── ArchiveEntry
+              ArchiveFileSystemFactory (trait)
+                     │
+Infrastructure ┌─────┴──────────────────────────────────────┐
+               │  ZipArchiveProvider   (zip_provider.rs)     │
+               │  RarArchiveProvider   (rar_provider.rs)     │
+               │  SevenZArchiveProvider (sevenz_provider.rs) │
+               │  TarArchiveProvider   (tar_provider.rs)     │  ──► ArchiveFileSystem
+               │  GzArchiveProvider    (gz_provider.rs)      │
+               └─────────────────────────────────────────────┘
+Application   FileSystemRouter ── holds all providers, selects by file extension
+```
+
+**Key points:**
+
+- `ArchiveFileSystem` is read-only — `as_writable()` and `as_compressible()` always return `None`.
+- `FileSystemRouter` holds a list of `Arc<dyn ArchiveProvider>` and picks the right one via `provider.supports(path)`.
+- Archive-internal paths use `/` as separator; the root is an empty string or `"."`.
+- `TarArchiveProvider` overrides `supports()` to handle compound extensions (`.tar.gz`, `.tar.bz2`, etc.).
+- `GzArchiveProvider` handles bare `.gz` / `.bz2` files (single-entry archives) and excludes `.tar.gz`.
+
+For adding a new archive format, see `docs/development/archive-providers.md`.
 
 ## Key Design Rules
 

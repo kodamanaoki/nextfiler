@@ -3,30 +3,51 @@ use crate::domain::error::AppError;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// 圧縮アーカイブ内のエントリ情報
+/// 圧縮アーカイブ内のエントリ情報。
+///
+/// `ArchiveProvider::list_entries` / `list_directory` の返却値として使用される。
+/// パスの区切り文字は常に `/` で統一する。
+///
+/// # `name` フィールドの意味について
+/// `name` の内容は呼び出したメソッドによって異なる:
+/// - `list_entries` が返す場合: アーカイブルートからのフルパス（`path` と同値、例: `"folder/file.txt"`）
+/// - `list_directory` が返す場合: 直下エントリ名のみ（例: `"file.txt"`）
+///
+/// この非対称性は既存の全プロバイダー実装に共通している。
+/// 新しいプロバイダーを実装する際は同じ慣習に従うこと。
 #[derive(Debug, Clone)]
 pub struct ArchiveEntry {
-    /// エントリ名（ファイル名またはディレクトリ名）
+    /// エントリ名。`list_entries` ではフルパス、`list_directory` ではエントリ名のみ（上記を参照）。
     pub name: String,
-    /// アーカイブ内のフルパス（相対パス）
+    /// アーカイブ内のフルパス（ルートからの相対パス、区切り文字は `/`）
     pub path: String,
-    /// ディレクトリかどうか
+    /// `true` の場合はディレクトリ、`false` の場合はファイル
     pub is_dir: bool,
-    /// 圧縮前サイズ
+    /// 展開後のサイズ（バイト）
     pub size: u64,
-    /// 圧縮後サイズ
+    /// アーカイブ内での圧縮後サイズ（バイト）。不明な場合は 0。
     pub compressed_size: u64,
-    /// 最終更新日時
+    /// エントリの最終更新日時。アーカイブ形式によっては `None` になる。
     pub last_modified: Option<std::time::SystemTime>,
 }
 
-/// 圧縮形式プロバイダーのトレイト
-/// 各圧縮形式（ZIP, 7z, RAR等）はこのトレイトを実装する
+/// 圧縮形式プロバイダーのトレイト。
+///
+/// ZIP / RAR / 7z / tar 系 / gz 系など各圧縮形式がこのトレイトを実装する。
+/// `ArchiveFileSystem` はこのトレイトを通じて形式を問わずアーカイブを操作する。
+///
+/// 新しい圧縮形式を追加する場合は `docs/development/archive-providers.md` を参照。
 pub trait ArchiveProvider: Send + Sync {
-    /// 対応する拡張子のリストを返す
+    /// このプロバイダーが対応する拡張子の一覧を返す。
+    ///
+    /// 単純な末尾拡張子でマッチングされるため、`.tar.gz` のような複合拡張子は
+    /// [`supports`] をオーバーライドして対応する（`TarArchiveProvider` を参照）。
     fn supported_extensions(&self) -> &[&str];
 
-    /// 指定した拡張子をサポートしているか
+    /// 指定したパスの拡張子をこのプロバイダーが処理できるか返す。
+    ///
+    /// デフォルト実装は `supported_extensions` との大文字小文字非区別マッチングを行う。
+    /// `.tar.gz` など複合拡張子を持つプロバイダーはこのメソッドをオーバーライドする。
     fn supports(&self, path: &Path) -> bool {
         path.extension()
             .and_then(|e| e.to_str())
@@ -38,32 +59,48 @@ pub trait ArchiveProvider: Send + Sync {
             .unwrap_or(false)
     }
 
-    /// アーカイブ内の全エントリを列挙
+    /// アーカイブ内の全エントリをフラットに列挙する。
+    ///
+    /// ディレクトリエントリが明示されていないアーカイブ（暗黙的ディレクトリ）でも
+    /// ファイルパスから親ディレクトリを推定して返す実装が望ましい。
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError>;
 
-    /// 指定パス配下のエントリを列挙（ディレクトリ内容取得）
-    /// internal_path: アーカイブ内の相対パス（ルートの場合は空文字列）
+    /// `internal_path` 直下のエントリを列挙する（ディレクトリ内容の取得）。
+    ///
+    /// `internal_path` が空文字列またはルートを示す場合はアーカイブのルート直下を返す。
+    /// 返却するエントリの `path` フィールドはアーカイブルートからの相対パス（`/` 区切り）。
     fn list_directory(
         &self,
         archive_path: &Path,
         internal_path: &Path,
     ) -> Result<Vec<ArchiveEntry>, AppError>;
 
-    /// エントリが存在するか確認
+    /// `entry_path` に対応するエントリがアーカイブ内に存在するか返す。
+    ///
+    /// ファイルとしての一致、ディレクトリとしての一致（末尾 `/` 付き）、
+    /// 暗黙的ディレクトリ（子エントリの存在による推定）を順に確認する実装が望ましい。
     fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool;
 
-    /// エントリの内容を読み取る（file-viewer feature が有効な場合のみ使用）
+    /// `entry_path` のエントリ内容をバイト列として読み取る。
+    ///
+    /// この機能は `file-viewer` feature が有効な場合のみコンパイルされる。
     #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError>;
 }
 
-/// ArchiveFileSystemを生成するファクトリ
+/// `ArchiveFileSystem` を生成するファクトリトレイト。
+///
+/// `FileSystemRouter` が保持し、アーカイブを開く際に `ArchiveFileSystem` インスタンスを
+/// 生成するために使用される。テスト時はモック実装に差し替え可能。
 pub trait ArchiveFileSystemFactory: Send + Sync {
+    /// 指定したアーカイブパスとプロバイダーから `FileSystem` を生成する。
     fn create(
         &self,
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
     ) -> Arc<dyn FileSystem>;
+
+    /// トレイトオブジェクトとしてクローンするためのヘルパー。
     fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory>;
 }
 
