@@ -12,7 +12,15 @@ use windows::core::PCWSTR;
 
 fn is_archive_extension(name: &str) -> bool {
     let lower = name.to_lowercase();
-    lower.ends_with(".zip") || lower.ends_with(".7z")
+    lower.ends_with(".zip")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tbz2")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".txz")
+        || lower.ends_with(".tar.zst")
 }
 
 /// Win32 の GetLongPathNameW を使ってファイルシステム上の実際のパス表記に正規化する。
