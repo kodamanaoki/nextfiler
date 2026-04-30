@@ -56,19 +56,18 @@ impl ArchiveProvider for RarArchiveProvider {
             format!("{}/", target_dir)
         };
 
-        let raw_entries: Vec<(String, bool, u64)> = archive
-            .filter_map(|result| {
-                let header = result.ok()?;
-                let path = normalize_path(&header.filename.to_string_lossy());
-                if path.is_empty() {
-                    return None;
-                }
-                if !target_prefix.is_empty() && !path.starts_with(&target_prefix) {
-                    return None;
-                }
-                Some((path, header.is_directory(), header.unpacked_size))
-            })
-            .collect();
+        let mut raw_entries: Vec<(String, bool, u64)> = Vec::new();
+        for result in archive {
+            let header = result.map_err(|e| AppError::ArchiveError(e.to_string()))?;
+            let path = normalize_path(&header.filename.to_string_lossy());
+            if path.is_empty() {
+                continue;
+            }
+            if !target_prefix.is_empty() && !path.starts_with(&target_prefix) {
+                continue;
+            }
+            raw_entries.push((path, header.is_directory(), header.unpacked_size));
+        }
 
         let mut entries = raw_entries
             .into_iter()
