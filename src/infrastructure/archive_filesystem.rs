@@ -4,6 +4,18 @@ use crate::domain::{FileItem, FileSystem, FileType};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// アーカイブファイルを `FileSystem` トレイトとして扱うアダプター。
+///
+/// `ArchiveProvider` に処理を委譲することで、ZIP / RAR / 7z / tar 系など
+/// 複数の圧縮形式をファイルシステムとして統一的にナビゲートできる。
+///
+/// # 読み取り専用
+/// 書き込み操作（`as_writable`）および圧縮操作（`as_compressible`）は常に `None` を返す。
+/// アーカイブ内のファイルは展開せずに閲覧専用として扱われる。
+///
+/// # パス規則
+/// アーカイブ内パスは `/` 区切りの相対パスで表現する。
+/// ルートは空文字列または `"."` で表す。
 pub struct ArchiveFileSystem {
     archive_path: PathBuf,
     provider: Arc<dyn ArchiveProvider>,
@@ -19,6 +31,10 @@ impl ArchiveFileSystem {
 }
 
 impl FileSystem for ArchiveFileSystem {
+    /// `path` 直下のエントリを列挙する。先頭に `".."` エントリを必ず付加する。
+    ///
+    /// `path` が空文字列または `"."` の場合はルートとみなし、`".."` の `path` フィールドを
+    /// `".."` に設定する。それ以外は `path.parent()` を `".."` のパスとして使用する。
     fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
         let entries = self.provider.list_directory(&self.archive_path, path)?;
 
@@ -61,14 +77,21 @@ impl FileSystem for ArchiveFileSystem {
         Ok(items)
     }
 
+    /// `path` に対応するエントリが存在するか返す。判定は `ArchiveProvider` に委譲する。
     fn exists(&self, path: &Path) -> bool {
         self.provider.exists(&self.archive_path, path)
     }
 
+    /// アーカイブ内にドライブの概念はないため、常に空ベクターを返す。
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(Vec::new())
     }
 
+    /// `path` に対応する `FileItem` を返す。
+    ///
+    /// `".."` は `ParentDir` として即座に返す。それ以外は `ArchiveProvider::exists` で
+    /// 存在確認し、末尾が `/` または `\` の場合は `Directory`、それ以外は `File` として扱う。
+    /// サイズ・更新日時は取得コストを避けるため 0 / `None` を返す。
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         // アーカイブ内での ".." は特殊な ParentDir として扱う必要はない（親の物理パスやアーカイブ内フォルダになる）
         // ただし、list_directory で ".." を作っているのと整合性を取る
@@ -116,6 +139,7 @@ impl FileSystem for ArchiveFileSystem {
         ))
     }
 
+    /// パスの最終コンポーネントを表示名として返す。
     fn get_display_name(&self, path: &Path) -> Option<String> {
         path.file_name().map(|n| n.to_string_lossy().to_string())
     }
@@ -125,6 +149,9 @@ impl FileSystem for ArchiveFileSystem {
     }
 }
 
+/// `ArchiveFileSystemFactory` の本番実装。
+///
+/// `FileSystemRouter` に登録され、アーカイブを開く際に `ArchiveFileSystem` を生成する。
 pub struct ArchiveFileSystemFactoryImpl;
 
 impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
