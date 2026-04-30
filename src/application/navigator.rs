@@ -191,6 +191,10 @@ impl Navigator {
     fn inject_onedrive_business_fs(&mut self, fs: Arc<dyn FileSystem>) {
         self.router.inject_onedrive_business_fs(fs);
     }
+
+    pub fn set_current_path_for_test(&mut self, path: VirtualPath) {
+        self.current_path = path;
+    }
 }
 
 #[cfg(test)]

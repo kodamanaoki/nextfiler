@@ -269,7 +269,8 @@ impl LayoutController {
 }
 
 /// ローカル (Physical) パスのみを残すフィルタ。
-/// SharePoint / Shell / Archive / SMB(UNC) パスは除外される。
+/// SharePoint / Shell / SMB(UNC) パスは除外される。
+/// Archive パスは get_tab_paths() 側で親ディレクトリに変換済みのため、ここでは Physical として扱われる。
 fn filter_local_tabs(tab_paths: &[String]) -> Vec<String> {
     tab_paths
         .iter()

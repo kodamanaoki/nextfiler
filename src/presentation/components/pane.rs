@@ -183,7 +183,16 @@ impl Pane {
     pub fn get_tab_paths(&self) -> Vec<String> {
         self.tabs
             .iter()
-            .map(|t| t.navigator.get_current_path().to_string_lossy().to_string())
+            .map(|t| {
+                let path = t.navigator.get_current_path();
+                match path {
+                    VirtualPath::Archive { archive_path, .. } => archive_path
+                        .parent()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| archive_path.to_string_lossy().to_string()),
+                    _ => path.to_string_lossy(),
+                }
+            })
             .collect()
     }
 }
@@ -345,6 +354,36 @@ mod tests {
         assert_eq!(paths.len(), 2);
         assert_eq!(paths[0], "C:\\");
         assert_eq!(paths[1], "D:\\");
+    }
+
+    #[test]
+    fn test_get_tab_paths_archive_returns_parent_dir() {
+        let mut pane = create_dummy_pane();
+        pane.active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Archive {
+                archive_path: PathBuf::from("C:\\docs\\archive.zip"),
+                internal_path: PathBuf::from("folder\\sub"),
+            });
+
+        let paths = pane.get_tab_paths();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0], "C:\\docs");
+    }
+
+    #[test]
+    fn test_get_tab_paths_archive_root_returns_parent_dir() {
+        let mut pane = create_dummy_pane();
+        pane.active_tab_mut()
+            .navigator
+            .set_current_path_for_test(VirtualPath::Archive {
+                archive_path: PathBuf::from("C:\\archive.zip"),
+                internal_path: PathBuf::new(),
+            });
+
+        let paths = pane.get_tab_paths();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0], "C:\\");
     }
     #[test]
     fn test_switch_tab_updates_active_path() {
