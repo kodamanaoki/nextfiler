@@ -11,6 +11,7 @@ use nextfiler::infrastructure::auth::dpapi_token_storage::{
 use nextfiler::infrastructure::auth::oauth_token_provider::OAuthTokenProvider;
 use nextfiler::infrastructure::config_repository::ConfigRepository;
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
+use nextfiler::infrastructure::rar_provider::RarArchiveProvider;
 use nextfiler::infrastructure::sevenz_provider::SevenZArchiveProvider;
 use nextfiler::infrastructure::tar_provider::TarArchiveProvider;
 use nextfiler::infrastructure::zip_provider::ZipArchiveProvider;
@@ -57,8 +58,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let zip_provider = Arc::new(ZipArchiveProvider);
     let sevenz_provider = Arc::new(SevenZArchiveProvider);
     let tar_provider = Arc::new(TarArchiveProvider);
+    let rar_provider = Arc::new(RarArchiveProvider);
     let providers: Vec<Arc<dyn ArchiveProvider>> =
-        vec![zip_provider, sevenz_provider, tar_provider];
+        vec![zip_provider, sevenz_provider, tar_provider, rar_provider];
 
     let config_store = Arc::new(config_repo);
 
