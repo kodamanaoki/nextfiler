@@ -1,7 +1,5 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
-#[cfg(feature = "file-viewer")]
-use std::io::Read;
 use std::io::{Read as _, Seek, SeekFrom};
 use std::path::Path;
 
@@ -10,67 +8,87 @@ use std::path::Path;
 #[derive(Default)]
 pub struct XzArchiveProvider;
 
-/// XZ ストリームフッター→インデックスを解析して展開後の合計サイズを返す。
-/// フォーマット仕様に従いインデックスから読み取るため、完全展開は不要。
+/// XZ ファイル全ストリームの展開後合計サイズを返す。
+/// XZ は複数 stream の連結が有効な形式のため、末尾から全 stream を逆走査して合算する。
 /// 解析できない場合は 0 を返す。
 fn decompressed_size(archive_path: &Path) -> u64 {
-    let Ok(mut file) = std::fs::File::open(archive_path) else {
-        return 0;
-    };
-    let Ok(file_size) = file.seek(SeekFrom::End(0)) else {
-        return 0;
-    };
-    if file_size < 12 {
-        return 0;
-    }
+    decompressed_size_inner(archive_path).unwrap_or(0)
+}
 
-    // XZ ストリームフッター（末尾 12 バイト）
-    // 形式: CRC32(4) + BackwardSize(4) + StreamFlags(2) + Magic "YZ"(2)
-    if file.seek(SeekFrom::End(-12)).is_err() {
-        return 0;
-    }
-    let mut footer = [0u8; 12];
-    if file.read_exact(&mut footer).is_err() {
-        return 0;
-    }
-    if footer[10] != 0x59 || footer[11] != 0x5A {
-        return 0; // Magic bytes 不一致
-    }
+fn decompressed_size_inner(archive_path: &Path) -> Option<u64> {
+    let mut file = std::fs::File::open(archive_path).ok()?;
+    let file_size = file.seek(SeekFrom::End(0)).ok()?;
 
-    // BackwardSize: 格納値は (actual / 4) - 1 なので逆算する
-    let stored = u32::from_le_bytes([footer[4], footer[5], footer[6], footer[7]]);
-    let backward_size = (stored as u64 + 1) * 4;
-    if backward_size + 12 > file_size {
-        return 0;
-    }
-
-    // インデックス先頭へシーク
-    let index_offset = file_size - 12 - backward_size;
-    if file.seek(SeekFrom::Start(index_offset)).is_err() {
-        return 0;
-    }
-
-    // Index Indicator: 0x00
-    let mut indicator = [0u8; 1];
-    if file.read_exact(&mut indicator).is_err() || indicator[0] != 0x00 {
-        return 0;
-    }
-
-    // Number of Records (VLI)
-    let Some(num_records) = read_vli(&mut file) else {
-        return 0;
-    };
-
-    // 各レコードの Uncompressed Size を合算する
     let mut total = 0u64;
-    for _ in 0..num_records {
-        read_vli(&mut file); // Unpadded Size (無視)
-        let Some(uncompressed) = read_vli(&mut file) else {
-            return 0;
-        };
-        total += uncompressed;
+    let mut pos = file_size;
+
+    while pos >= 12 {
+        // Stream Padding（\x00 の 0-3 バイト）をスキップする
+        while pos > 0 {
+            file.seek(SeekFrom::Start(pos - 1)).ok()?;
+            let mut b = [0u8; 1];
+            file.read_exact(&mut b).ok()?;
+            if b[0] != 0x00 {
+                break;
+            }
+            pos -= 1;
+        }
+
+        if pos < 12 {
+            break;
+        }
+
+        // XZ ストリームフッター（12 バイト）
+        // 形式: CRC32(4) + BackwardSize(4) + StreamFlags(2) + Magic "YZ"(2)
+        file.seek(SeekFrom::Start(pos - 12)).ok()?;
+        let mut footer = [0u8; 12];
+        file.read_exact(&mut footer).ok()?;
+        if footer[10] != 0x59 || footer[11] != 0x5A {
+            break; // Magic bytes 不一致: XZ stream でない
+        }
+
+        // BackwardSize: 格納値は (actual / 4) - 1 なので逆算する
+        let stored = u32::from_le_bytes([footer[4], footer[5], footer[6], footer[7]]);
+        let backward_size = (stored as u64 + 1) * 4;
+        if backward_size + 12 > pos {
+            break;
+        }
+
+        // インデックス先頭へシーク
+        let index_start = pos - 12 - backward_size;
+        file.seek(SeekFrom::Start(index_start)).ok()?;
+
+        // Index Indicator: 0x00
+        let mut indicator = [0u8; 1];
+        file.read_exact(&mut indicator).ok()?;
+        if indicator[0] != 0x00 {
+            break;
+        }
+
+        // Number of Records (VLI)
+        let num_records = read_vli(&mut file)?;
+
+        // 各レコードから Unpadded Size と Uncompressed Size を読む
+        let mut block_padded_total = 0u64;
+        let mut stream_uncompressed = 0u64;
+        for _ in 0..num_records {
+            let unpadded_size = read_vli(&mut file)?;
+            let uncompressed_size = read_vli(&mut file)?;
+            // ブロックは 4 バイト境界にパディングされる
+            block_padded_total += (unpadded_size + 3) & !3;
+            stream_uncompressed += uncompressed_size;
+        }
+        total += stream_uncompressed;
+
+        // ストリーム全体のサイズ = Stream Header(12) + Blocks + Index + Stream Footer(12)
+        let stream_size = 12 + block_padded_total + backward_size + 12;
+        if stream_size > pos {
+            break;
+        }
+        pos -= stream_size;
     }
-    total
+
+    Some(total)
 }
 
 /// XZ VLI（Variable-Length Integer）を読み取る。
@@ -88,7 +106,7 @@ fn read_vli(reader: &mut impl std::io::Read) -> Option<u64> {
         }
         shift += 7;
         if shift >= 63 {
-            return None; // オーバーフロー
+            return None;
         }
     }
 }
@@ -171,7 +189,8 @@ impl ArchiveProvider for XzArchiveProvider {
             )));
         }
         let file = std::fs::File::open(archive_path).map_err(AppError::Io)?;
-        let mut decoder = xz2::read::XzDecoder::new(file);
+        // new_multi_decoder: 連結 XZ ストリームも正しく展開する
+        let mut decoder = xz2::read::XzDecoder::new_multi_decoder(file);
         let mut buffer = Vec::new();
         decoder.read_to_end(&mut buffer).map_err(AppError::Io)?;
         Ok(buffer)
@@ -188,6 +207,17 @@ mod tests {
         let mut enc = xz2::write::XzEncoder::new(file, 6);
         enc.write_all(content).unwrap();
         enc.finish().unwrap();
+    }
+
+    /// 2 つの XZ ストリームを連結したファイルを作成する。
+    fn create_xz_concatenated(path: &Path, content1: &[u8], content2: &[u8]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = xz2::write::XzEncoder::new(file, 6);
+        enc.write_all(content1).unwrap();
+        let file = enc.finish().unwrap();
+        let mut enc2 = xz2::write::XzEncoder::new(file, 6);
+        enc2.write_all(content2).unwrap();
+        enc2.finish().unwrap();
     }
 
     #[test]
@@ -220,6 +250,16 @@ mod tests {
         assert_eq!(entries[0].size, 11); // "Hello World" の展開後サイズ
         assert!(entries[0].compressed_size > 0);
         assert!(entries[0].last_modified.is_some());
+    }
+
+    #[test]
+    fn test_xz_decompressed_size_concatenated() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("data.txt.xz");
+        create_xz_concatenated(&archive_path, b"Hello", b" World");
+
+        // 連結ストリームの全展開後サイズを正しく合算できることを確認
+        assert_eq!(decompressed_size(&archive_path), 11);
     }
 
     #[test]
@@ -267,6 +307,20 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         let archive_path = temp_dir.path().join("data.txt.xz");
         create_xz(&archive_path, b"Hello World");
+
+        let provider = XzArchiveProvider;
+        let content = provider
+            .read_entry(&archive_path, Path::new("data.txt"))
+            .unwrap();
+        assert_eq!(content, b"Hello World");
+    }
+
+    #[cfg(feature = "file-viewer")]
+    #[test]
+    fn test_xz_read_entry_concatenated() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("data.txt.xz");
+        create_xz_concatenated(&archive_path, b"Hello", b" World");
 
         let provider = XzArchiveProvider;
         let content = provider
