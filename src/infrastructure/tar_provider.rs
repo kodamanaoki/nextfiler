@@ -19,7 +19,7 @@ fn normalize_path(name: &str) -> String {
 
 fn ext_of(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_str()?.to_lowercase();
-    for ext in ["tar.gz", "tar.bz2", "tar.xz", "tar.zst"] {
+    for ext in ["tar.gz", "tar.bz2", "tar.xz", "tar.zst", "tar.lz4"] {
         if name.ends_with(&format!(".{ext}")) {
             return Some(ext.to_string());
         }
@@ -38,6 +38,7 @@ fn open_tar(archive_path: &Path) -> Result<tar::Archive<Box<dyn std::io::Read>>,
         "tar.bz2" | "tbz2" => Box::new(BzDecoder::new(file)),
         "tar.xz" | "txz" => Box::new(XzDecoder::new(file)),
         "tar.zst" => Box::new(zstd::Decoder::new(file).map_err(AppError::Io)?),
+        "tar.lz4" | "tlz4" => Box::new(lz4_flex::frame::FrameDecoder::new(file)),
         _ => {
             return Err(AppError::ArchiveError(format!(
                 "Unsupported extension: {ext}"
@@ -50,7 +51,7 @@ fn open_tar(archive_path: &Path) -> Result<tar::Archive<Box<dyn std::io::Read>>,
 impl ArchiveProvider for TarArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &[
-            "tar.gz", "tgz", "tar.bz2", "tbz2", "tar.xz", "txz", "tar.zst",
+            "tar.gz", "tgz", "tar.bz2", "tbz2", "tar.xz", "txz", "tar.zst", "tar.lz4", "tlz4",
         ]
     }
 
@@ -337,6 +338,13 @@ mod tests {
         enc.finish().unwrap();
     }
 
+    fn create_tar_lz4(path: &Path, raw_tar: &[u8]) {
+        let file = File::create(path).unwrap();
+        let mut enc = lz4_flex::frame::FrameEncoder::new(file);
+        enc.write_all(raw_tar).unwrap();
+        enc.finish().unwrap();
+    }
+
     #[test]
     fn test_tar_gz_integration() {
         let temp_dir = tempfile::tempdir().unwrap();
@@ -507,6 +515,31 @@ mod tests {
     }
 
     #[test]
+    fn test_tar_lz4() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.tar.lz4");
+        create_tar_lz4(&archive_path, &make_raw_tar());
+
+        let provider = TarArchiveProvider;
+        assert!(provider.supports(&archive_path));
+        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+        assert!(entries.iter().any(|e| e.name == "folder/inner.txt"));
+    }
+
+    #[test]
+    fn test_tlz4_extension() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.tlz4");
+        create_tar_lz4(&archive_path, &make_raw_tar());
+
+        let provider = TarArchiveProvider;
+        assert!(provider.supports(&archive_path));
+        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        assert!(entries.iter().any(|e| e.name == "hello.txt"));
+    }
+
+    #[test]
     fn test_supports_compound_extensions() {
         let provider = TarArchiveProvider;
 
@@ -517,6 +550,8 @@ mod tests {
         assert!(provider.supports(Path::new("file.tar.xz")));
         assert!(provider.supports(Path::new("file.txz")));
         assert!(provider.supports(Path::new("file.tar.zst")));
+        assert!(provider.supports(Path::new("file.tar.lz4")));
+        assert!(provider.supports(Path::new("file.tlz4")));
 
         // Case-insensitive
         assert!(provider.supports(Path::new("file.TAR.GZ")));
