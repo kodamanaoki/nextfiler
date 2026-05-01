@@ -9,6 +9,7 @@ use nextfiler::infrastructure::auth::dpapi_token_storage::{
     DpapiTokenStorage, STORAGE_KEY_MICROSOFT_BUSINESS, STORAGE_KEY_ONEDRIVE_PERSONAL,
 };
 use nextfiler::infrastructure::auth::oauth_token_provider::OAuthTokenProvider;
+use nextfiler::infrastructure::cab_provider::CabArchiveProvider;
 use nextfiler::infrastructure::config_repository::ConfigRepository;
 use nextfiler::infrastructure::gz_provider::GzArchiveProvider;
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
@@ -67,6 +68,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let xz_provider = Arc::new(XzArchiveProvider);
     let zst_provider = Arc::new(ZstArchiveProvider);
     let lz4_provider = Arc::new(Lz4ArchiveProvider);
+    let cab_provider = Arc::new(CabArchiveProvider);
     let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
         zip_provider,
         sevenz_provider,
@@ -76,6 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         xz_provider,
         zst_provider,
         lz4_provider,
+        cab_provider,
     ];
 
     let config_store = Arc::new(config_repo);

@@ -26,6 +26,7 @@ windows = { version = "0.62.2", features = [
     "Win32_Security_Cryptography",
     "Win32_System_Memory",
     "Win32_NetworkManagement_WNet",
+    "Win32_Globalization",
 ] }
 windows-core = "0.62.2"
 resvg = "0.47.0"
@@ -72,6 +73,7 @@ bzip2 = "0.6.1"
 xz2 = "0.1.7"
 zstd = "0.13.3"
 lz4_flex = "0.11"
+cab = "0.6.0"
 
 [features]
 file-viewer = []
