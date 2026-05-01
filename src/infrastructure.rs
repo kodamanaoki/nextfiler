@@ -20,3 +20,4 @@ pub(crate) mod transfer_utils;
 pub(crate) mod upload_config;
 pub mod zip_provider;
 pub mod zip_utils;
+pub mod zst_provider;
