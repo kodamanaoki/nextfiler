@@ -1,0 +1,335 @@
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::error::AppError;
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+#[derive(Default)]
+pub struct CabArchiveProvider;
+
+fn normalize_cab_path(path: &str) -> String {
+    path.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+fn cab_datetime_to_system_time(dt: Option<time::PrimitiveDateTime>) -> Option<SystemTime> {
+    let primitive = dt?;
+    let unix_secs = primitive.assume_utc().unix_timestamp();
+    if unix_secs < 0 {
+        return None;
+    }
+    Some(SystemTime::UNIX_EPOCH + Duration::from_secs(unix_secs as u64))
+}
+
+/// CAB バイナリから生のファイル名バイト列と UTF フラグを直接読み取る。
+///
+/// cab クレートは `_A_NAME_IS_UTF` フラグを無視して常に `from_utf8_lossy` でデコードするため、
+/// OEM コードページ (Shift-JIS) のファイル名が文字化けする。
+/// この関数は raw バイトを保持したまま返し、呼び出し側が正しいデコードを行う。
+fn read_raw_file_names(path: &Path) -> Result<Vec<(Vec<u8>, bool)>, AppError> {
+    let mut f = File::open(path).map_err(AppError::Io)?;
+
+    // CFHEADER 署名検証
+    let mut sig = [0u8; 4];
+    f.read_exact(&mut sig).map_err(AppError::Io)?;
+    if &sig != b"MSCF" {
+        return Err(AppError::ArchiveError("Not a valid CAB file".to_string()));
+    }
+
+    // coffFiles (offset 16): 最初の CFFILE エントリへのオフセット
+    f.seek(SeekFrom::Start(16)).map_err(AppError::Io)?;
+    let mut buf4 = [0u8; 4];
+    f.read_exact(&mut buf4).map_err(AppError::Io)?;
+    let coff_files = u32::from_le_bytes(buf4) as u64;
+
+    // cFiles (offset 28): ファイルエントリ総数
+    f.seek(SeekFrom::Start(28)).map_err(AppError::Io)?;
+    let mut buf2 = [0u8; 2];
+    f.read_exact(&mut buf2).map_err(AppError::Io)?;
+    let c_files = u16::from_le_bytes(buf2) as usize;
+
+    // CFFILE セクションへシーク
+    f.seek(SeekFrom::Start(coff_files)).map_err(AppError::Io)?;
+
+    let mut results = Vec::with_capacity(c_files);
+    for _ in 0..c_files {
+        // cbFile(4) + uoffFolderStart(4) + iFolder(2) + date(2) + time(2) = 14バイトをスキップ
+        let mut skip = [0u8; 14];
+        f.read_exact(&mut skip).map_err(AppError::Io)?;
+
+        // attribs (2バイト): ビット 0x80 = ATTR_NAME_IS_UTF
+        f.read_exact(&mut buf2).map_err(AppError::Io)?;
+        let attribs = u16::from_le_bytes(buf2);
+        let is_utf8 = (attribs & 0x80) != 0;
+
+        // szName: null 終端のファイル名バイト列
+        let mut name_bytes = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            f.read_exact(&mut b).map_err(AppError::Io)?;
+            if b[0] == 0 {
+                break;
+            }
+            name_bytes.push(b[0]);
+        }
+
+        results.push((name_bytes, is_utf8));
+    }
+
+    Ok(results)
+}
+
+/// ファイル名バイト列をエンコーディングに応じてデコードする。
+fn decode_cab_name(bytes: &[u8], is_utf8: bool) -> String {
+    if is_utf8 {
+        String::from_utf8_lossy(bytes).to_string()
+    } else {
+        oem_bytes_to_string(bytes)
+    }
+}
+
+/// OEM コードページ (CP_OEMCP) のバイト列を UTF-8 文字列に変換する。
+/// 日本語 Windows では CP932 (Shift-JIS) が OEM コードページとなる。
+fn oem_bytes_to_string(bytes: &[u8]) -> String {
+    use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+
+    if bytes.is_empty() {
+        return String::new();
+    }
+
+    const CP_OEMCP: u32 = 1;
+
+    unsafe {
+        // 第1呼び出し: 必要なワイド文字バッファサイズを取得
+        let wide_len = MultiByteToWideChar(CP_OEMCP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None);
+        if wide_len <= 0 {
+            return String::from_utf8_lossy(bytes).to_string();
+        }
+
+        // 第2呼び出し: 実際に変換
+        let mut wide_buf = vec![0u16; wide_len as usize];
+        MultiByteToWideChar(
+            CP_OEMCP,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide_buf),
+        );
+
+        String::from_utf16_lossy(&wide_buf)
+    }
+}
+
+fn collect_all_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+    let raw_names = read_raw_file_names(archive_path)?;
+
+    let file = File::open(archive_path).map_err(AppError::Io)?;
+    let cabinet = cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+    let mut entries = Vec::new();
+    let mut name_idx = 0;
+
+    for folder in cabinet.folder_entries() {
+        for file_entry in folder.file_entries() {
+            // cab クレートの name() は OEM 名を文字化けさせるため、生バイトからデコードする
+            let path = raw_names
+                .get(name_idx)
+                .map(|(raw, is_utf8)| normalize_cab_path(&decode_cab_name(raw, *is_utf8)))
+                .unwrap_or_else(|| normalize_cab_path(file_entry.name()));
+            name_idx += 1;
+
+            entries.push(ArchiveEntry {
+                name: path.clone(),
+                path,
+                is_dir: false,
+                size: file_entry.uncompressed_size() as u64,
+                compressed_size: 0,
+                last_modified: cab_datetime_to_system_time(file_entry.datetime()),
+            });
+        }
+    }
+    Ok(entries)
+}
+
+impl ArchiveProvider for CabArchiveProvider {
+    fn supported_extensions(&self) -> &[&str] {
+        &["cab"]
+    }
+
+    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+        collect_all_entries(archive_path)
+    }
+
+    fn list_directory(
+        &self,
+        archive_path: &Path,
+        internal_path: &Path,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
+        let all_entries = collect_all_entries(archive_path)?;
+
+        let target_dir = normalize_cab_path(&internal_path.to_string_lossy());
+        let target_prefix = if target_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", target_dir)
+        };
+
+        let mut entries = all_entries
+            .into_iter()
+            .filter_map(|entry| {
+                let full_path = &entry.path;
+
+                if !target_prefix.is_empty() && !full_path.starts_with(&target_prefix) {
+                    return None;
+                }
+
+                let relative_path = if target_prefix.is_empty() {
+                    full_path.as_str()
+                } else {
+                    &full_path[target_prefix.len()..]
+                };
+
+                if relative_path.is_empty() {
+                    return None;
+                }
+
+                if let Some(idx) = relative_path.find('/') {
+                    let entry_name = &relative_path[0..idx];
+                    if entry_name.is_empty() {
+                        None
+                    } else {
+                        Some(ArchiveEntry {
+                            name: entry_name.to_string(),
+                            path: format!("{}{}", target_prefix, entry_name),
+                            is_dir: true,
+                            size: 0,
+                            compressed_size: 0,
+                            last_modified: None,
+                        })
+                    }
+                } else {
+                    Some(ArchiveEntry {
+                        name: relative_path.to_string(),
+                        path: full_path.clone(),
+                        is_dir: false,
+                        size: entry.size,
+                        compressed_size: 0,
+                        last_modified: entry.last_modified,
+                    })
+                }
+            })
+            .fold(
+                (HashSet::new(), Vec::new()),
+                |(mut seen, mut acc), entry| {
+                    if seen.insert(entry.name.clone()) {
+                        acc.push(entry);
+                    }
+                    (seen, acc)
+                },
+            )
+            .1;
+
+        entries.sort_by(|a, b| {
+            if a.is_dir != b.is_dir {
+                return b.is_dir.cmp(&a.is_dir);
+            }
+            a.name.cmp(&b.name)
+        });
+
+        Ok(entries)
+    }
+
+    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+        let path_str = normalize_cab_path(&entry_path.to_string_lossy());
+        if path_str.is_empty() {
+            return true;
+        }
+
+        let Ok(entries) = collect_all_entries(archive_path) else {
+            return false;
+        };
+
+        if entries.iter().any(|e| e.path == path_str) {
+            return true;
+        }
+
+        let dir_prefix = format!("{}/", path_str);
+        entries.iter().any(|e| e.path.starts_with(&dir_prefix))
+    }
+
+    #[cfg(feature = "file-viewer")]
+    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
+        let raw_names = read_raw_file_names(archive_path)?;
+        let target_path = normalize_cab_path(&entry_path.to_string_lossy());
+
+        // 正しくデコードした名前から、cab クレートが内部で保持するロッシー変換名を特定する
+        let cab_internal_name = {
+            let file = File::open(archive_path).map_err(AppError::Io)?;
+            let cabinet =
+                cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+            let mut found: Option<String> = None;
+            let mut idx = 0;
+            'outer: for folder in cabinet.folder_entries() {
+                for file_entry in folder.file_entries() {
+                    if let Some((raw, is_utf8)) = raw_names.get(idx) {
+                        let decoded = normalize_cab_path(&decode_cab_name(raw, *is_utf8));
+                        if decoded == target_path {
+                            // cab クレートの内部名 (from_utf8_lossy 済み) を使って read_file を呼ぶ
+                            found = Some(file_entry.name().to_string());
+                            break 'outer;
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+
+            found.ok_or_else(|| {
+                AppError::ArchiveError(format!("File not found in archive: {}", target_path))
+            })?
+        };
+
+        let file = File::open(archive_path).map_err(AppError::Io)?;
+        let mut cabinet =
+            cab::Cabinet::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+        let mut reader = cabinet
+            .read_file(&cab_internal_name)
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?;
+
+        let mut buffer = Vec::new();
+        reader.read_to_end(&mut buffer).map_err(AppError::Io)?;
+        Ok(buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_supported_extensions() {
+        let provider = CabArchiveProvider;
+        assert!(provider.supported_extensions().contains(&"cab"));
+    }
+
+    #[test]
+    fn test_normalize_cab_path_backslash() {
+        assert_eq!(normalize_cab_path("folder\\file.txt"), "folder/file.txt");
+        assert_eq!(normalize_cab_path("a\\b\\c.txt"), "a/b/c.txt");
+        assert_eq!(normalize_cab_path("file.txt"), "file.txt");
+    }
+
+    #[test]
+    fn test_normalize_cab_path_trailing_slash() {
+        assert_eq!(normalize_cab_path("folder/"), "folder");
+        assert_eq!(normalize_cab_path("a/b/"), "a/b");
+    }
+
+    #[test]
+    fn test_cab_provider_nonexistent_file() {
+        let provider = CabArchiveProvider;
+        let result = provider.list_entries(Path::new("nonexistent.cab"));
+        assert!(result.is_err());
+    }
+}

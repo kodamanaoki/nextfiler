@@ -29,6 +29,7 @@ fn is_archive_extension(name: &str) -> bool {
         || lower.ends_with(".xz")
         || lower.ends_with(".zst")
         || lower.ends_with(".lz4")
+        || lower.ends_with(".cab")
 }
 
 /// Win32 の GetLongPathNameW を使ってファイルシステム上の実際のパス表記に正規化する。
