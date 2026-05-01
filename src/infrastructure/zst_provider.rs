@@ -1,6 +1,5 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
-#[cfg(feature = "file-viewer")]
 use std::io::Read;
 use std::path::Path;
 
@@ -8,6 +7,22 @@ use std::path::Path;
 /// アーカイブとして開くと、圧縮前のファイル（拡張子を除いた名前）1エントリを返す。
 #[derive(Default)]
 pub struct ZstArchiveProvider;
+
+/// zstd フレームヘッダーからオリジナルの展開後サイズを読み取る。
+/// サイズが埋め込まれていない場合は 0 を返す。
+fn decompressed_size(archive_path: &Path) -> u64 {
+    let Ok(mut file) = std::fs::File::open(archive_path) else {
+        return 0;
+    };
+    // zstd フレームヘッダーの最大サイズ: magic(4) + descriptor(1) + window(1) + dict_id(4) + content_size(8) = 18 bytes
+    let mut header = [0u8; 18];
+    let n = file.read(&mut header).unwrap_or(0);
+    // Ok(Some(n)) = サイズあり / Ok(None) = ヘッダーに未記録 / Err = 不正フレーム
+    match zstd::zstd_safe::get_frame_content_size(&header[..n]) {
+        Ok(Some(n)) => n,
+        _ => 0,
+    }
+}
 
 /// `.zst` 拡張子を除いた内部ファイル名を返す。
 fn inner_name(path: &Path) -> String {
@@ -39,12 +54,14 @@ impl ArchiveProvider for ZstArchiveProvider {
 
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
         let name = inner_name(archive_path);
+        let size = decompressed_size(archive_path);
+        let compressed_size = std::fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
         Ok(vec![ArchiveEntry {
             name: name.clone(),
             path: name,
             is_dir: false,
-            size: 0,
-            compressed_size: 0,
+            size,
+            compressed_size,
             last_modified: None,
         }])
     }
@@ -95,6 +112,8 @@ mod tests {
     fn create_zst(path: &Path, content: &[u8]) {
         let file = std::fs::File::create(path).unwrap();
         let mut enc = zstd::Encoder::new(file, 0).unwrap();
+        // コンテンツサイズをフレームヘッダーに書き込む（zstd コマンドと同挙動）
+        enc.set_pledged_src_size(Some(content.len() as u64)).unwrap();
         enc.write_all(content).unwrap();
         enc.finish().unwrap();
     }
@@ -126,6 +145,8 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "data.txt");
         assert!(!entries[0].is_dir);
+        assert_eq!(entries[0].size, 11); // "Hello World" の展開後サイズ
+        assert!(entries[0].compressed_size > 0);
     }
 
     #[test]
