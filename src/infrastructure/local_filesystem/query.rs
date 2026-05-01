@@ -24,6 +24,7 @@ fn is_archive_extension(name: &str) -> bool {
         || lower.ends_with(".tar.zst")
         || lower.ends_with(".gz")
         || lower.ends_with(".bz2")
+        || lower.ends_with(".xz")
         || lower.ends_with(".zst")
 }
 
