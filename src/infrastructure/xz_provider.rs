@@ -2,12 +2,96 @@ use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
 #[cfg(feature = "file-viewer")]
 use std::io::Read;
+use std::io::{Read as _, Seek, SeekFrom};
 use std::path::Path;
 
 /// 単体 .xz ファイル用プロバイダー。
 /// アーカイブとして開くと、圧縮前のファイル（拡張子を除いた名前）1エントリを返す。
 #[derive(Default)]
 pub struct XzArchiveProvider;
+
+/// XZ ストリームフッター→インデックスを解析して展開後の合計サイズを返す。
+/// フォーマット仕様に従いインデックスから読み取るため、完全展開は不要。
+/// 解析できない場合は 0 を返す。
+fn decompressed_size(archive_path: &Path) -> u64 {
+    let Ok(mut file) = std::fs::File::open(archive_path) else {
+        return 0;
+    };
+    let Ok(file_size) = file.seek(SeekFrom::End(0)) else {
+        return 0;
+    };
+    if file_size < 12 {
+        return 0;
+    }
+
+    // XZ ストリームフッター（末尾 12 バイト）
+    // 形式: CRC32(4) + BackwardSize(4) + StreamFlags(2) + Magic "YZ"(2)
+    if file.seek(SeekFrom::End(-12)).is_err() {
+        return 0;
+    }
+    let mut footer = [0u8; 12];
+    if file.read_exact(&mut footer).is_err() {
+        return 0;
+    }
+    if footer[10] != 0x59 || footer[11] != 0x5A {
+        return 0; // Magic bytes 不一致
+    }
+
+    // BackwardSize: 格納値は (actual / 4) - 1 なので逆算する
+    let stored = u32::from_le_bytes([footer[4], footer[5], footer[6], footer[7]]);
+    let backward_size = (stored as u64 + 1) * 4;
+    if backward_size + 12 > file_size {
+        return 0;
+    }
+
+    // インデックス先頭へシーク
+    let index_offset = file_size - 12 - backward_size;
+    if file.seek(SeekFrom::Start(index_offset)).is_err() {
+        return 0;
+    }
+
+    // Index Indicator: 0x00
+    let mut indicator = [0u8; 1];
+    if file.read_exact(&mut indicator).is_err() || indicator[0] != 0x00 {
+        return 0;
+    }
+
+    // Number of Records (VLI)
+    let Some(num_records) = read_vli(&mut file) else {
+        return 0;
+    };
+
+    // 各レコードの Uncompressed Size を合算する
+    let mut total = 0u64;
+    for _ in 0..num_records {
+        read_vli(&mut file); // Unpadded Size (無視)
+        let Some(uncompressed) = read_vli(&mut file) else {
+            return 0;
+        };
+        total += uncompressed;
+    }
+    total
+}
+
+/// XZ VLI（Variable-Length Integer）を読み取る。
+/// 各バイトの bit7 が 1 なら続きあり、0 なら最終バイト（LEB128 方式）。
+fn read_vli(reader: &mut impl std::io::Read) -> Option<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let mut buf = [0u8; 1];
+        reader.read_exact(&mut buf).ok()?;
+        let b = buf[0];
+        result |= ((b & 0x7F) as u64) << shift;
+        if b & 0x80 == 0 {
+            return Some(result);
+        }
+        shift += 7;
+        if shift >= 63 {
+            return None; // オーバーフロー
+        }
+    }
+}
 
 /// `.xz` 拡張子を除いた内部ファイル名を返す。
 fn inner_name(path: &Path) -> String {
@@ -39,6 +123,7 @@ impl ArchiveProvider for XzArchiveProvider {
 
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
         let name = inner_name(archive_path);
+        let size = decompressed_size(archive_path);
         let compressed_size = std::fs::metadata(archive_path)
             .map(|m| m.len())
             .unwrap_or(0);
@@ -49,7 +134,7 @@ impl ArchiveProvider for XzArchiveProvider {
             name: name.clone(),
             path: name,
             is_dir: false,
-            size: 0,
+            size,
             compressed_size,
             last_modified,
         }])
@@ -132,6 +217,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "data.txt");
         assert!(!entries[0].is_dir);
+        assert_eq!(entries[0].size, 11); // "Hello World" の展開後サイズ
         assert!(entries[0].compressed_size > 0);
         assert!(entries[0].last_modified.is_some());
     }
