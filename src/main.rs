@@ -11,12 +11,12 @@ use nextfiler::infrastructure::auth::dpapi_token_storage::{
 use nextfiler::infrastructure::auth::oauth_token_provider::OAuthTokenProvider;
 use nextfiler::infrastructure::config_repository::ConfigRepository;
 use nextfiler::infrastructure::gz_provider::GzArchiveProvider;
-use nextfiler::infrastructure::zst_provider::ZstArchiveProvider;
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
 use nextfiler::infrastructure::rar_provider::RarArchiveProvider;
 use nextfiler::infrastructure::sevenz_provider::SevenZArchiveProvider;
 use nextfiler::infrastructure::tar_provider::TarArchiveProvider;
 use nextfiler::infrastructure::zip_provider::ZipArchiveProvider;
+use nextfiler::infrastructure::zst_provider::ZstArchiveProvider;
 use nextfiler::presentation::windows::main_window::MainWindow;
 use std::sync::Arc;
 

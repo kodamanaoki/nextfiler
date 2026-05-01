@@ -55,7 +55,9 @@ impl ArchiveProvider for ZstArchiveProvider {
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
         let name = inner_name(archive_path);
         let size = decompressed_size(archive_path);
-        let compressed_size = std::fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
+        let compressed_size = std::fs::metadata(archive_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
         Ok(vec![ArchiveEntry {
             name: name.clone(),
             path: name,
@@ -113,7 +115,8 @@ mod tests {
         let file = std::fs::File::create(path).unwrap();
         let mut enc = zstd::Encoder::new(file, 0).unwrap();
         // コンテンツサイズをフレームヘッダーに書き込む（zstd コマンドと同挙動）
-        enc.set_pledged_src_size(Some(content.len() as u64)).unwrap();
+        enc.set_pledged_src_size(Some(content.len() as u64))
+            .unwrap();
         enc.write_all(content).unwrap();
         enc.finish().unwrap();
     }
