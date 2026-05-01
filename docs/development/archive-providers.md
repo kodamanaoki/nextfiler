@@ -65,8 +65,8 @@ Application
 
 ### TarArchiveProvider
 
-- **対応拡張子**: `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.tar.zst`
-- **依存クレート**: `tar`, `flate2`, `bzip2`, `xz2`, `zstd`
+- **対応拡張子**: `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz2`, `.tar.xz`, `.txz`, `.tar.zst`, `.tar.lz4`, `.tlz4`
+- **依存クレート**: `tar`, `flate2`, `bzip2`, `xz2`, `zstd`, `lz4_flex`
 - **特記事項**: 複合拡張子（`.tar.gz` 等）を処理するため `supports()` をオーバーライドしている。
   末尾の単純拡張子だけでなくパス全体を検査する実装になっている。
 
@@ -83,6 +83,14 @@ Application
 - **依存クレート**: `zstd`
 - **特記事項**: 単体の `.zst` ファイルは内部に 1 エントリのみ持つ「シングルエントリアーカイブ」として扱う。
   `.tar.zst` は `TarArchiveProvider` が担当するため除外される。`GzArchiveProvider` と同仕様。
+
+### Lz4ArchiveProvider
+
+- **対応拡張子**: `.lz4`（ただし `.tar.lz4` は除外）
+- **依存クレート**: `lz4_flex`
+- **特記事項**: 単体の `.lz4` ファイルは内部に 1 エントリのみ持つ「シングルエントリアーカイブ」として扱う。
+  `.tar.lz4` は `TarArchiveProvider` が担当するため除外される。`ZstArchiveProvider` と同仕様。
+  展開後サイズは LZ4 フレームヘッダーを直接解析して取得する（Magic 4 バイト確認 → FLG バイトの C.Size フラグ（bit3）確認 → 立っていれば続く 8 バイトを LE 整数として読む）。lz4 CLI はデフォルトで content_size をヘッダーに書き込まないため、書き込まれていない場合は `0` を返す。
 
 ---
 
