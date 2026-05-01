@@ -90,7 +90,7 @@ Application
 - **依存クレート**: `lz4_flex`
 - **特記事項**: 単体の `.lz4` ファイルは内部に 1 エントリのみ持つ「シングルエントリアーカイブ」として扱う。
   `.tar.lz4` は `TarArchiveProvider` が担当するため除外される。`ZstArchiveProvider` と同仕様。
-  `lz4_flex::frame::FrameDecoder::get_frame_info()` で展開後サイズを取得する。フレームヘッダーに content_size が埋め込まれていない場合は `0` を返す。
+  展開後サイズは LZ4 フレームヘッダーを直接解析して取得する（Magic 4 バイト確認 → FLG バイトの C.Size フラグ（bit3）確認 → 立っていれば続く 8 バイトを LE 整数として読む）。lz4 CLI はデフォルトで content_size をヘッダーに書き込まないため、書き込まれていない場合は `0` を返す。
 
 ---
 
