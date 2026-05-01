@@ -58,13 +58,16 @@ impl ArchiveProvider for ZstArchiveProvider {
         let compressed_size = std::fs::metadata(archive_path)
             .map(|m| m.len())
             .unwrap_or(0);
+        let last_modified = std::fs::metadata(archive_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
         Ok(vec![ArchiveEntry {
             name: name.clone(),
             path: name,
             is_dir: false,
             size,
             compressed_size,
-            last_modified: None,
+            last_modified,
         }])
     }
 
@@ -150,6 +153,7 @@ mod tests {
         assert!(!entries[0].is_dir);
         assert_eq!(entries[0].size, 11); // "Hello World" の展開後サイズ
         assert!(entries[0].compressed_size > 0);
+        assert!(entries[0].last_modified.is_some());
     }
 
     #[test]
