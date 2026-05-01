@@ -1,0 +1,191 @@
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::error::AppError;
+#[cfg(feature = "file-viewer")]
+use std::io::Read;
+use std::path::Path;
+
+/// 単体 .xz ファイル用プロバイダー。
+/// アーカイブとして開くと、圧縮前のファイル（拡張子を除いた名前）1エントリを返す。
+#[derive(Default)]
+pub struct XzArchiveProvider;
+
+/// `.xz` 拡張子を除いた内部ファイル名を返す。
+fn inner_name(path: &Path) -> String {
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let lower = file_name.to_lowercase();
+    if lower.ends_with(".xz") {
+        file_name[..file_name.len() - 3].to_string()
+    } else {
+        file_name.to_string()
+    }
+}
+
+impl ArchiveProvider for XzArchiveProvider {
+    fn supported_extensions(&self) -> &[&str] {
+        &["xz"]
+    }
+
+    // .tar.xz は TarArchiveProvider が担当するため除外する
+    fn supports(&self, path: &Path) -> bool {
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        let lower = file_name.to_lowercase();
+        lower.ends_with(".xz") && !lower.ends_with(".tar.xz")
+    }
+
+    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+        let name = inner_name(archive_path);
+        let compressed_size = std::fs::metadata(archive_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let last_modified = std::fs::metadata(archive_path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        Ok(vec![ArchiveEntry {
+            name: name.clone(),
+            path: name,
+            is_dir: false,
+            size: 0,
+            compressed_size,
+            last_modified,
+        }])
+    }
+
+    fn list_directory(
+        &self,
+        archive_path: &Path,
+        internal_path: &Path,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
+        let target = internal_path.to_string_lossy();
+        if target.is_empty() {
+            self.list_entries(archive_path)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+        let path_str = entry_path.to_string_lossy();
+        if path_str.is_empty() {
+            return true;
+        }
+        path_str == inner_name(archive_path)
+    }
+
+    #[cfg(feature = "file-viewer")]
+    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
+        let expected = inner_name(archive_path);
+        let path_str = entry_path.to_string_lossy();
+        if path_str != expected {
+            return Err(AppError::ArchiveError(format!(
+                "Entry not found: {path_str}"
+            )));
+        }
+        let file = std::fs::File::open(archive_path).map_err(AppError::Io)?;
+        let mut decoder = xz2::read::XzDecoder::new(file);
+        let mut buffer = Vec::new();
+        decoder.read_to_end(&mut buffer).map_err(AppError::Io)?;
+        Ok(buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn create_xz(path: &Path, content: &[u8]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut enc = xz2::write::XzEncoder::new(file, 6);
+        enc.write_all(content).unwrap();
+        enc.finish().unwrap();
+    }
+
+    #[test]
+    fn test_xz_inner_name() {
+        assert_eq!(inner_name(Path::new("data.txt.xz")), "data.txt");
+        assert_eq!(inner_name(Path::new("archive.xz")), "archive");
+        assert_eq!(inner_name(Path::new("DATA.TXT.XZ")), "DATA.TXT");
+    }
+
+    #[test]
+    fn test_supports() {
+        let provider = XzArchiveProvider;
+        assert!(provider.supports(Path::new("file.xz")));
+        assert!(provider.supports(Path::new("file.XZ")));
+        assert!(!provider.supports(Path::new("file.tar.xz"))); // tar.xz は TarArchiveProvider 担当
+        assert!(!provider.supports(Path::new("file.gz")));
+    }
+
+    #[test]
+    fn test_xz_list_entries() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("data.txt.xz");
+        create_xz(&archive_path, b"Hello World");
+
+        let provider = XzArchiveProvider;
+        let entries = provider.list_entries(&archive_path).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "data.txt");
+        assert!(!entries[0].is_dir);
+        assert!(entries[0].compressed_size > 0);
+        assert!(entries[0].last_modified.is_some());
+    }
+
+    #[test]
+    fn test_xz_list_directory_root() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("data.txt.xz");
+        create_xz(&archive_path, b"Hello World");
+
+        let provider = XzArchiveProvider;
+        let entries = provider
+            .list_directory(&archive_path, Path::new(""))
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "data.txt");
+    }
+
+    #[test]
+    fn test_xz_list_directory_subdir_empty() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("data.txt.xz");
+        create_xz(&archive_path, b"Hello World");
+
+        let provider = XzArchiveProvider;
+        let entries = provider
+            .list_directory(&archive_path, Path::new("some/dir"))
+            .unwrap();
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn test_xz_exists() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("data.txt.xz");
+        create_xz(&archive_path, b"Hello World");
+
+        let provider = XzArchiveProvider;
+        assert!(provider.exists(&archive_path, Path::new("")));
+        assert!(provider.exists(&archive_path, Path::new("data.txt")));
+        assert!(!provider.exists(&archive_path, Path::new("other.txt")));
+    }
+
+    #[cfg(feature = "file-viewer")]
+    #[test]
+    fn test_xz_read_entry() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("data.txt.xz");
+        create_xz(&archive_path, b"Hello World");
+
+        let provider = XzArchiveProvider;
+        let content = provider
+            .read_entry(&archive_path, Path::new("data.txt"))
+            .unwrap();
+        assert_eq!(content, b"Hello World");
+    }
+}

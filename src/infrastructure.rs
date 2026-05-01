@@ -18,6 +18,7 @@ pub mod smb_filesystem;
 pub mod tar_provider;
 pub(crate) mod transfer_utils;
 pub(crate) mod upload_config;
+pub mod xz_provider;
 pub mod zip_provider;
 pub mod zip_utils;
 pub mod zst_provider;

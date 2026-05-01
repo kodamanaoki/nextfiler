@@ -15,6 +15,7 @@ use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
 use nextfiler::infrastructure::rar_provider::RarArchiveProvider;
 use nextfiler::infrastructure::sevenz_provider::SevenZArchiveProvider;
 use nextfiler::infrastructure::tar_provider::TarArchiveProvider;
+use nextfiler::infrastructure::xz_provider::XzArchiveProvider;
 use nextfiler::infrastructure::zip_provider::ZipArchiveProvider;
 use nextfiler::infrastructure::zst_provider::ZstArchiveProvider;
 use nextfiler::presentation::windows::main_window::MainWindow;
@@ -62,6 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tar_provider = Arc::new(TarArchiveProvider);
     let rar_provider = Arc::new(RarArchiveProvider);
     let gz_provider = Arc::new(GzArchiveProvider);
+    let xz_provider = Arc::new(XzArchiveProvider);
     let zst_provider = Arc::new(ZstArchiveProvider);
     let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
         zip_provider,
@@ -69,6 +71,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tar_provider,
         rar_provider,
         gz_provider,
+        xz_provider,
         zst_provider,
     ];
 
