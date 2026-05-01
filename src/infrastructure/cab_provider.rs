@@ -275,7 +275,6 @@ impl ArchiveProvider for CabArchiveProvider {
                     if let Some((raw, is_utf8)) = raw_names.get(idx) {
                         let decoded = normalize_cab_path(&decode_cab_name(raw, *is_utf8));
                         if decoded == target_path {
-                            // cab クレートの内部名 (from_utf8_lossy 済み) を使って read_file を呼ぶ
                             found = Some(file_entry.name().to_string());
                             break 'outer;
                         }
@@ -284,9 +283,25 @@ impl ArchiveProvider for CabArchiveProvider {
                 }
             }
 
-            found.ok_or_else(|| {
+            let name = found.ok_or_else(|| {
                 AppError::ArchiveError(format!("File not found in archive: {}", target_path))
-            })?
+            })?;
+
+            // OEM エンコーディングの lossy 変換後に同じ内部名になるファイルが複数存在すると
+            // read_file は最初のエントリを返し誤読みが起きるため、重複時はエラーにする
+            let duplicate_count = cabinet
+                .folder_entries()
+                .flat_map(|f| f.file_entries())
+                .filter(|fe| fe.name() == name)
+                .count();
+            if duplicate_count > 1 {
+                return Err(AppError::ArchiveError(format!(
+                    "Cannot read '{}': OEM-encoded names collide after UTF-8 conversion",
+                    target_path
+                )));
+            }
+
+            name
         };
 
         let file = File::open(archive_path).map_err(AppError::Io)?;
