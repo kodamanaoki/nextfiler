@@ -21,6 +21,7 @@ Infrastructure
   SevenZArchiveProvider            src/infrastructure/sevenz_provider.rs
   TarArchiveProvider               src/infrastructure/tar_provider.rs
   GzArchiveProvider                src/infrastructure/gz_provider.rs
+  ZstArchiveProvider               src/infrastructure/zst_provider.rs
 
 Application
   FileSystemRouter                 src/application/navigator/filesystem_router.rs
@@ -75,6 +76,13 @@ Application
 - **依存クレート**: `flate2`, `bzip2`
 - **特記事項**: 単体の `.gz` / `.bz2` ファイルは内部に 1 エントリのみ持つ「シングルエントリアーカイブ」として扱う。
   `.tar.gz` は `TarArchiveProvider` が担当するため除外される。
+
+### ZstArchiveProvider
+
+- **対応拡張子**: `.zst`（ただし `.tar.zst` は除外）
+- **依存クレート**: `zstd`
+- **特記事項**: 単体の `.zst` ファイルは内部に 1 エントリのみ持つ「シングルエントリアーカイブ」として扱う。
+  `.tar.zst` は `TarArchiveProvider` が担当するため除外される。`GzArchiveProvider` と同仕様。
 
 ---
 
@@ -163,14 +171,31 @@ let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
 ];
 ```
 
-### 4. Cargo.toml に依存クレートを追加する
+### 4. ファイルタイプ判定に拡張子を追加する（必須）
+
+**この手順を省略すると、Enter キーを押してもアーカイブとして認識されず、OS の関連付けダイアログが開く。**
+
+`src/infrastructure/local_filesystem/query.rs` の `is_archive_extension()` 関数に拡張子を追加する:
+
+```rust
+fn is_archive_extension(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".zip")
+        // ... 既存の拡張子 ...
+        || lower.ends_with(".xar")  // 追加
+}
+```
+
+複合拡張子（`.tar.xar` など）がある場合は、単純拡張子より**前**に記述すること（`ends_with` は最初にマッチしたものを使うため、`.tar.xar` を `.xar` より前に書かないと `.tar.xar` が単体扱いになる）。
+
+### 5. Cargo.toml に依存クレートを追加する
 
 ```toml
 [dependencies]
 xar = "x.y.z"  # 実際の xar クレート名・バージョンに合わせる
 ```
 
-### 5. テストを書く
+### 6. テストを書く
 
 #### ユニットテスト（プロバイダーファイル内）
 
@@ -209,7 +234,7 @@ tests/fixtures/implicit_dirs.xar   # 暗黙的ディレクトリを含む構成�
 
 `tests/archive_filesystem_test.rs` に `ArchiveFileSystem` との組み合わせテストを追加できる。
 
-### 6. 動作確認
+### 7. 動作確認
 
 ```bash
 cargo check
