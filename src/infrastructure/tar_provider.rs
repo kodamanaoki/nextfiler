@@ -2,7 +2,7 @@ use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::File;
 #[cfg(feature = "file-viewer")]
 use std::io::Read;
@@ -176,10 +176,16 @@ impl ArchiveProvider for TarArchiveProvider {
                     })
                 }
             })
+            // 重複排除 (同一名のエントリを統合; 明示的エントリの last_modified を優先)
             .fold(
-                (HashSet::new(), Vec::new()),
+                (HashMap::<String, usize>::new(), Vec::<ArchiveEntry>::new()),
                 |(mut seen, mut acc), entry| {
-                    if seen.insert(entry.name.clone()) {
+                    if let Some(&pos) = seen.get(&entry.name) {
+                        if acc[pos].last_modified.is_none() && entry.last_modified.is_some() {
+                            acc[pos].last_modified = entry.last_modified;
+                        }
+                    } else {
+                        seen.insert(entry.name.clone(), acc.len());
                         acc.push(entry);
                     }
                     (seen, acc)
@@ -263,6 +269,36 @@ mod tests {
     use std::io::Write;
 
     const TEST_MTIME: u64 = 1_700_000_000;
+    const DIR_MTIME: u64 = 1_600_000_000;
+
+    // 子ファイルが先、明示的ディレクトリが後に来る tar を生成する
+    fn make_raw_tar_child_before_dir() -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+
+        // 子ファイルを先に追加
+        let data = b"content";
+        let mut file_header = tar::Header::new_gnu();
+        file_header.set_size(data.len() as u64);
+        file_header.set_mode(0o644);
+        file_header.set_mtime(TEST_MTIME);
+        file_header.set_cksum();
+        builder
+            .append_data(&mut file_header, "folder/child.txt", &data[..])
+            .unwrap();
+
+        // 明示的ディレクトリを後に追加
+        let mut dir_header = tar::Header::new_gnu();
+        dir_header.set_entry_type(tar::EntryType::Directory);
+        dir_header.set_size(0);
+        dir_header.set_mode(0o755);
+        dir_header.set_mtime(DIR_MTIME);
+        dir_header.set_cksum();
+        builder
+            .append_data(&mut dir_header, "folder/", std::io::empty())
+            .unwrap();
+
+        builder.into_inner().unwrap()
+    }
 
     fn make_raw_tar() -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
@@ -547,6 +583,26 @@ mod tests {
         assert!(provider.supports(&archive_path));
         let entries = provider.list_entries(&archive_path).expect("list_entries");
         assert!(entries.iter().any(|e| e.name == "hello.txt"));
+    }
+
+    #[test]
+    fn test_list_directory_last_modified_child_before_dir() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.tar.gz");
+        create_tar_gz(&archive_path, &make_raw_tar_child_before_dir());
+
+        let provider = TarArchiveProvider;
+        let expected_dir_mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(DIR_MTIME);
+
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .expect("list root");
+        let dir_entry = root.iter().find(|e| e.name == "folder" && e.is_dir).unwrap();
+        assert_eq!(
+            dir_entry.last_modified,
+            Some(expected_dir_mtime),
+            "explicit dir mtime should be propagated even when child entry comes first in tar"
+        );
     }
 
     #[test]
