@@ -14,10 +14,10 @@ pub struct IsoArchiveProvider;
 /// `;` 以降が全て ASCII 数字の場合のみ除去し、Rock Ridge 名に含まれる
 /// セミコロン（`foo;bar.txt` など）は保持する。
 fn strip_version(name: &str) -> &str {
-    if let Some(idx) = name.rfind(';') {
-        if name[idx + 1..].chars().all(|c| c.is_ascii_digit()) {
-            return &name[..idx];
-        }
+    if let Some(idx) = name.rfind(';')
+        && name[idx + 1..].chars().all(|c| c.is_ascii_digit())
+    {
+        return &name[..idx];
     }
     name
 }
