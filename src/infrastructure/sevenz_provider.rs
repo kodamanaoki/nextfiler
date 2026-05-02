@@ -80,43 +80,51 @@ impl ArchiveProvider for SevenZArchiveProvider {
                 } else {
                     None
                 };
-                Some((path, e.is_directory(), e.size(), e.compressed_size, last_modified))
+                Some((
+                    path,
+                    e.is_directory(),
+                    e.size(),
+                    e.compressed_size,
+                    last_modified,
+                ))
             })
             .collect();
 
         let mut entries = raw_entries
             .into_iter()
-            .filter_map(|(full_path, is_dir_entry, size, compressed_size, last_modified)| {
-                let relative_path = &full_path[target_prefix.len()..];
-                if relative_path.is_empty() {
-                    return None;
-                }
+            .filter_map(
+                |(full_path, is_dir_entry, size, compressed_size, last_modified)| {
+                    let relative_path = &full_path[target_prefix.len()..];
+                    if relative_path.is_empty() {
+                        return None;
+                    }
 
-                if let Some(idx) = relative_path.find('/') {
-                    let entry_name = &relative_path[0..idx];
-                    if entry_name.is_empty() {
-                        None
+                    if let Some(idx) = relative_path.find('/') {
+                        let entry_name = &relative_path[0..idx];
+                        if entry_name.is_empty() {
+                            None
+                        } else {
+                            Some(ArchiveEntry {
+                                name: entry_name.to_string(),
+                                path: format!("{}{}", target_prefix, entry_name),
+                                is_dir: true,
+                                size: 0,
+                                compressed_size: 0,
+                                last_modified: None,
+                            })
+                        }
                     } else {
                         Some(ArchiveEntry {
-                            name: entry_name.to_string(),
-                            path: format!("{}{}", target_prefix, entry_name),
-                            is_dir: true,
-                            size: 0,
-                            compressed_size: 0,
-                            last_modified: None,
+                            name: relative_path.to_string(),
+                            path: full_path,
+                            is_dir: is_dir_entry,
+                            size,
+                            compressed_size,
+                            last_modified,
                         })
                     }
-                } else {
-                    Some(ArchiveEntry {
-                        name: relative_path.to_string(),
-                        path: full_path,
-                        is_dir: is_dir_entry,
-                        size,
-                        compressed_size,
-                        last_modified,
-                    })
-                }
-            })
+                },
+            )
             .fold(
                 (HashSet::new(), Vec::new()),
                 |(mut seen, mut acc), entry| {
