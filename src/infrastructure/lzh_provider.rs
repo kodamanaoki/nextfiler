@@ -77,6 +77,37 @@ fn decode_cp932_path_bytes(data: &[u8]) -> String {
     parts.join("/")
 }
 
+/// CP932 を考慮して単一ファイル名コンポーネントをデコードする。
+///
+/// `EXT_HEADER_FILENAME` はパスではなくファイル名単体を格納するため、
+/// パス区切り文字 (`\`, `/`, `\xFF`) は `_` に置換してコンポーネントの
+/// 分割・パストラバーサルを防ぐ。
+fn decode_cp932_filename_single(data: &[u8]) -> String {
+    let mut sanitized: Vec<u8> = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        let b = data[i];
+        if is_cp932_lead(b) {
+            sanitized.push(b);
+            if i + 1 < data.len() {
+                sanitized.push(data[i + 1]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if b == b'/' || b == b'\\' || b == 0xFF {
+            sanitized.push(b'_');
+            i += 1;
+        } else if b == 0x00 {
+            break;
+        } else {
+            sanitized.push(b);
+            i += 1;
+        }
+    }
+    decode_filename(&sanitized)
+}
+
 /// ヘッダーからアーカイブ内パスを CP932 を考慮してデコードする。
 ///
 /// Level 0/1: `header.filename` に生バイトのフルパスが格納されている。
@@ -100,6 +131,7 @@ fn decode_lzh_path(header: &delharc::LhaHeader) -> String {
 
     if let Some(filename_bytes) = ext_filename {
         // Level 2/3: extra header からファイル名を取得
+        // NUL 終端まで取得してから単一コンポーネントとしてデコード
         let fname = if let Some(nul) = filename_bytes.iter().position(|&b| b == 0) {
             &filename_bytes[..nul]
         } else {
@@ -116,7 +148,7 @@ fn decode_lzh_path(header: &delharc::LhaHeader) -> String {
             if !path.is_empty() {
                 path.push('/');
             }
-            path.push_str(&decode_filename(fname));
+            path.push_str(&decode_cp932_filename_single(fname));
         }
 
         path
@@ -369,6 +401,28 @@ mod tests {
     #[test]
     fn test_decode_cp932_path_bytes_dot_stripped() {
         assert_eq!(decode_cp932_path_bytes(b"./hello.txt"), "hello.txt");
+    }
+
+    // --- decode_cp932_filename_single のユニットテスト ---
+
+    #[test]
+    fn test_decode_cp932_filename_single_plain() {
+        assert_eq!(decode_cp932_filename_single(b"hello.txt"), "hello.txt");
+    }
+
+    #[test]
+    fn test_decode_cp932_filename_single_separator_replaced() {
+        // パス区切りを含む場合は _ に置換（パストラバーサル防止）
+        assert_eq!(decode_cp932_filename_single(b"a/b.txt"), "a_b.txt");
+        assert_eq!(decode_cp932_filename_single(b"a\\b.txt"), "a_b.txt");
+        assert_eq!(decode_cp932_filename_single(b"a\xFFb.txt"), "a_b.txt");
+    }
+
+    #[test]
+    fn test_decode_cp932_filename_single_cp932_0x5c_preserved() {
+        // CP932「表」(0x95 0x5C) の後続バイト 0x5C は _ に置換されてはいけない
+        let bytes: &[u8] = &[0x95, 0x5C, 0x2E, 0x74, 0x78, 0x74]; // 表.txt
+        assert_eq!(decode_cp932_filename_single(bytes), "表.txt");
     }
 
     // --- LzhArchiveProvider の統合テスト ---
