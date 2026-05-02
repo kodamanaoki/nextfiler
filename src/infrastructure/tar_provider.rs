@@ -117,7 +117,7 @@ impl ArchiveProvider for TarArchiveProvider {
             format!("{}/", target_dir)
         };
 
-        let mut raw_entries: Vec<(String, bool, u64)> = Vec::new();
+        let mut raw_entries: Vec<(String, bool, u64, Option<SystemTime>)> = Vec::new();
         for entry in archive
             .entries()
             .map_err(|e| AppError::ArchiveError(e.to_string()))?
@@ -135,12 +135,17 @@ impl ArchiveProvider for TarArchiveProvider {
             }
             let is_dir = entry.header().entry_type().is_dir();
             let size = entry.header().size().unwrap_or(0);
-            raw_entries.push((name, is_dir, size));
+            let last_modified = entry
+                .header()
+                .mtime()
+                .ok()
+                .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs));
+            raw_entries.push((name, is_dir, size, last_modified));
         }
 
         let mut entries = raw_entries
             .into_iter()
-            .filter_map(|(full_path, is_dir_entry, size)| {
+            .filter_map(|(full_path, is_dir_entry, size, last_modified)| {
                 let relative_path = &full_path[target_prefix.len()..];
                 if relative_path.is_empty() {
                     return None;
@@ -167,7 +172,7 @@ impl ArchiveProvider for TarArchiveProvider {
                         is_dir: is_dir_entry,
                         size,
                         compressed_size: 0,
-                        last_modified: None,
+                        last_modified,
                     })
                 }
             })
@@ -257,6 +262,8 @@ mod tests {
     use std::fs::File;
     use std::io::Write;
 
+    const TEST_MTIME: u64 = 1_700_000_000;
+
     fn make_raw_tar() -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());
 
@@ -264,6 +271,7 @@ mod tests {
         let mut header = tar::Header::new_gnu();
         header.set_size(data.len() as u64);
         header.set_mode(0o644);
+        header.set_mtime(TEST_MTIME);
         header.set_cksum();
         builder
             .append_data(&mut header, "hello.txt", &data[..])
@@ -273,6 +281,7 @@ mod tests {
         dir_header.set_entry_type(tar::EntryType::Directory);
         dir_header.set_size(0);
         dir_header.set_mode(0o755);
+        dir_header.set_mtime(TEST_MTIME);
         dir_header.set_cksum();
         builder
             .append_data(&mut dir_header, "folder/", std::io::empty())
@@ -282,6 +291,7 @@ mod tests {
         let mut inner_header = tar::Header::new_gnu();
         inner_header.set_size(inner_data.len() as u64);
         inner_header.set_mode(0o644);
+        inner_header.set_mtime(TEST_MTIME);
         inner_header.set_cksum();
         builder
             .append_data(&mut inner_header, "folder/inner.txt", &inner_data[..])
@@ -537,6 +547,28 @@ mod tests {
         assert!(provider.supports(&archive_path));
         let entries = provider.list_entries(&archive_path).expect("list_entries");
         assert!(entries.iter().any(|e| e.name == "hello.txt"));
+    }
+
+    #[test]
+    fn test_list_directory_last_modified() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.tar.gz");
+        create_tar_gz(&archive_path, &make_raw_tar());
+
+        let provider = TarArchiveProvider;
+        let expected = SystemTime::UNIX_EPOCH + Duration::from_secs(TEST_MTIME);
+
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .expect("list root");
+        let file_entry = root.iter().find(|e| e.name == "hello.txt").unwrap();
+        assert_eq!(file_entry.last_modified, Some(expected));
+
+        let sub = provider
+            .list_directory(&archive_path, Path::new("folder"))
+            .expect("list folder");
+        let inner_entry = sub.iter().find(|e| e.name == "inner.txt").unwrap();
+        assert_eq!(inner_entry.last_modified, Some(expected));
     }
 
     #[test]
