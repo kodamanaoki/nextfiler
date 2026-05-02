@@ -61,7 +61,7 @@ Application   FileSystemRouter ── holds all providers, selects by file exten
 - `TarArchiveProvider` overrides `supports()` to handle compound extensions (`.tar.gz`, `.tar.bz2`, etc.).
 - `GzArchiveProvider` handles bare `.gz` / `.bz2` files (single-entry archives) and excludes `.tar.gz`.
 
-For adding a new archive format, see `docs/development/archive-providers.md`.
+For adding a new archive format, see `docs/development/archive_providers.md`.
 
 ## Key Design Rules
 
