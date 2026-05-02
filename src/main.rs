@@ -13,6 +13,7 @@ use nextfiler::infrastructure::cab_provider::CabArchiveProvider;
 use nextfiler::infrastructure::config_repository::ConfigRepository;
 use nextfiler::infrastructure::gz_provider::GzArchiveProvider;
 use nextfiler::infrastructure::iso_provider::IsoArchiveProvider;
+use nextfiler::infrastructure::lzh_provider::LzhArchiveProvider;
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
 use nextfiler::infrastructure::lz4_provider::Lz4ArchiveProvider;
 use nextfiler::infrastructure::rar_provider::RarArchiveProvider;
@@ -71,6 +72,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lz4_provider = Arc::new(Lz4ArchiveProvider);
     let cab_provider = Arc::new(CabArchiveProvider);
     let iso_provider = Arc::new(IsoArchiveProvider);
+    let lzh_provider = Arc::new(LzhArchiveProvider);
     let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
         zip_provider,
         sevenz_provider,
@@ -82,6 +84,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         lz4_provider,
         cab_provider,
         iso_provider,
+        lzh_provider,
     ];
 
     let config_store = Arc::new(config_repo);
