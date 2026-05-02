@@ -62,7 +62,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
             format!("{}/", target_dir)
         };
 
-        let raw_entries: Vec<(String, bool, u64, u64)> = reader
+        let raw_entries: Vec<(String, bool, u64, u64, Option<SystemTime>)> = reader
             .archive()
             .files
             .iter()
@@ -75,13 +75,18 @@ impl ArchiveProvider for SevenZArchiveProvider {
                 if !target_prefix.is_empty() && !path.starts_with(&target_prefix) {
                     return None;
                 }
-                Some((path, e.is_directory(), e.size(), e.compressed_size))
+                let last_modified = if e.has_last_modified_date {
+                    Some(SystemTime::from(e.last_modified_date()))
+                } else {
+                    None
+                };
+                Some((path, e.is_directory(), e.size(), e.compressed_size, last_modified))
             })
             .collect();
 
         let mut entries = raw_entries
             .into_iter()
-            .filter_map(|(full_path, is_dir_entry, size, compressed_size)| {
+            .filter_map(|(full_path, is_dir_entry, size, compressed_size, last_modified)| {
                 let relative_path = &full_path[target_prefix.len()..];
                 if relative_path.is_empty() {
                     return None;
@@ -108,7 +113,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
                         is_dir: is_dir_entry,
                         size,
                         compressed_size,
-                        last_modified: None,
+                        last_modified,
                     })
                 }
             })
