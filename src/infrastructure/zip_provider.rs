@@ -1,7 +1,7 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
 use crate::infrastructure::zip_utils;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::File;
 #[cfg(feature = "file-viewer")]
 use std::io::Read;
@@ -79,7 +79,16 @@ impl ArchiveProvider for ZipArchiveProvider {
             if let Ok(file) = archive.by_index(i) {
                 let name = file.name().to_string();
                 if !zip_utils::is_macosx_metadata(&name) && name.starts_with(&target_prefix) {
-                    raw_entries.push((name, file.is_dir(), file.size(), file.compressed_size()));
+                    let last_modified = file
+                        .last_modified()
+                        .and_then(zip_utils::zip_datetime_to_system_time);
+                    raw_entries.push((
+                        name,
+                        file.is_dir(),
+                        file.size(),
+                        file.compressed_size(),
+                        last_modified,
+                    ));
                 }
             }
         }
@@ -87,46 +96,58 @@ impl ArchiveProvider for ZipArchiveProvider {
         // 3. パイプライン処理: フィルタリング、相対パス解決、重複排除、エントリ構築
         let mut entries = raw_entries
             .into_iter()
-            .filter_map(|(full_name, is_dir_entry, size, compressed_size)| {
-                let relative_path = &full_name[target_prefix.len()..];
-                if relative_path.is_empty() {
-                    return None;
-                }
+            .filter_map(
+                |(full_name, is_dir_entry, size, compressed_size, last_modified)| {
+                    let relative_path = &full_name[target_prefix.len()..];
+                    if relative_path.is_empty() {
+                        return None;
+                    }
 
-                // 最初の子要素の名前を取り出す (a/b.txt -> a)
-                if let Some(idx) = relative_path.find('/') {
-                    let entry_name = &relative_path[0..idx];
-                    if entry_name.is_empty() {
-                        None
+                    // 最初の子要素の名前を取り出す (a/b.txt -> a)
+                    if let Some(idx) = relative_path.find('/') {
+                        let entry_name = &relative_path[0..idx];
+                        if entry_name.is_empty() {
+                            None
+                        } else {
+                            // idx + 1 == relative_path.len() のとき末尾が '/' だけなので明示的ディレクトリエントリ
+                            // それ以外はパス途中から補完したディレクトリのため日時不明
+                            let entry_last_modified = if idx + 1 == relative_path.len() {
+                                last_modified
+                            } else {
+                                None
+                            };
+                            Some(ArchiveEntry {
+                                name: entry_name.to_string(),
+                                path: format!("{}{}", target_prefix, entry_name),
+                                is_dir: true,
+                                size: 0,
+                                compressed_size: 0,
+                                last_modified: entry_last_modified,
+                            })
+                        }
                     } else {
-                        // 途中のディレクトリ要素なので、最後の更新日時などは親(file)から継承しにくいが
-                        // list_directory では名前とディレクトリ判定が優先される
+                        // 直下のファイルまたは明示的なディレクトリ
                         Some(ArchiveEntry {
-                            name: entry_name.to_string(),
-                            path: format!("{}{}", target_prefix, entry_name),
-                            is_dir: true,
-                            size: 0,
-                            compressed_size: 0,
-                            last_modified: None, // 補完されたディレクトリは日時不明
+                            name: relative_path.to_string(),
+                            path: full_name,
+                            is_dir: is_dir_entry,
+                            size,
+                            compressed_size,
+                            last_modified,
                         })
                     }
-                } else {
-                    // 直下のファイルまたは明示的なディレクトリ
-                    Some(ArchiveEntry {
-                        name: relative_path.to_string(),
-                        path: full_name,
-                        is_dir: is_dir_entry,
-                        size,
-                        compressed_size,
-                        last_modified: None, // 前の走査で取得を省略したので、必要なら raw_entries に積む
-                    })
-                }
-            })
-            // 4. 重複排除 (HashSet を使って同一名のディレクトリ等を弾く)
+                },
+            )
+            // 4. 重複排除 (同一名のエントリを統合; 明示的エントリの last_modified を優先)
             .fold(
-                (HashSet::new(), Vec::new()),
+                (HashMap::<String, usize>::new(), Vec::<ArchiveEntry>::new()),
                 |(mut seen, mut acc), entry| {
-                    if seen.insert(entry.name.clone()) {
+                    if let Some(&pos) = seen.get(&entry.name) {
+                        if acc[pos].last_modified.is_none() && entry.last_modified.is_some() {
+                            acc[pos].last_modified = entry.last_modified;
+                        }
+                    } else {
+                        seen.insert(entry.name.clone(), acc.len());
                         acc.push(entry);
                     }
                     (seen, acc)
@@ -400,5 +421,45 @@ mod tests {
         assert_eq!(root_entries.len(), 2); // readme.txt, data
         assert!(root_entries.iter().any(|e| e.name == "readme.txt"));
         assert!(root_entries.iter().any(|e| e.name == "data"));
+    }
+
+    #[test]
+    fn test_zip_provider_last_modified_in_list_directory() {
+        use std::fs;
+        use std::io::Write;
+        use zip::write::FileOptions;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("dated.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+
+        let mut zip = zip::ZipWriter::new(file);
+        let options =
+            FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+
+        zip.add_directory("subdir/", options).unwrap();
+        zip.start_file("subdir/file.txt", options).unwrap();
+        zip.write_all(b"content").unwrap();
+        zip.start_file("root.txt", options).unwrap();
+        zip.write_all(b"root").unwrap();
+
+        zip.finish().unwrap();
+
+        let provider = ZipArchiveProvider;
+        let entries = provider
+            .list_directory(&zip_path, Path::new(""))
+            .expect("list_directory failed");
+
+        let dir_entry = entries.iter().find(|e| e.name == "subdir").unwrap();
+        assert!(
+            dir_entry.last_modified.is_some(),
+            "explicit directory entry should have last_modified"
+        );
+
+        let file_entry = entries.iter().find(|e| e.name == "root.txt").unwrap();
+        assert!(
+            file_entry.last_modified.is_some(),
+            "file entry should have last_modified"
+        );
     }
 }
