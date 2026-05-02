@@ -1,7 +1,8 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
+use std::time::SystemTime;
 use unrar::Archive;
 
 #[derive(Default)]
@@ -9,6 +10,29 @@ pub struct RarArchiveProvider;
 
 fn normalize_path(name: &str) -> String {
     name.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+// unrar の file_time は DOS date/time 形式 (u32)
+fn dos_datetime_to_system_time(file_time: u32) -> Option<SystemTime> {
+    if file_time == 0 {
+        return None;
+    }
+    let second = (file_time & 0x1f) * 2;
+    let minute = (file_time >> 5) & 0x3f;
+    let hour = (file_time >> 11) & 0x1f;
+    let day = (file_time >> 16) & 0x1f;
+    let month = (file_time >> 21) & 0x0f;
+    let year = ((file_time >> 25) & 0x7f) as i32 + 1980;
+
+    use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
+    let naive_date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let naive_time = chrono::NaiveTime::from_hms_opt(hour, minute, second)?;
+    let naive_dt = NaiveDateTime::new(naive_date, naive_time);
+    match Utc.from_local_datetime(&naive_dt) {
+        chrono::LocalResult::Single(dt) => Some(dt.into()),
+        chrono::LocalResult::Ambiguous(dt, _) => Some(dt.into()),
+        chrono::LocalResult::None => None,
+    }
 }
 
 impl ArchiveProvider for RarArchiveProvider {
@@ -34,7 +58,7 @@ impl ArchiveProvider for RarArchiveProvider {
                 is_dir: header.is_directory(),
                 size: header.unpacked_size,
                 compressed_size: 0,
-                last_modified: None,
+                last_modified: dos_datetime_to_system_time(header.file_time),
             });
         }
         Ok(entries)
@@ -56,7 +80,7 @@ impl ArchiveProvider for RarArchiveProvider {
             format!("{}/", target_dir)
         };
 
-        let mut raw_entries: Vec<(String, bool, u64)> = Vec::new();
+        let mut raw_entries: Vec<(String, bool, u64, Option<SystemTime>)> = Vec::new();
         for result in archive {
             let header = result.map_err(|e| AppError::ArchiveError(e.to_string()))?;
             let path = normalize_path(&header.filename.to_string_lossy());
@@ -66,12 +90,17 @@ impl ArchiveProvider for RarArchiveProvider {
             if !target_prefix.is_empty() && !path.starts_with(&target_prefix) {
                 continue;
             }
-            raw_entries.push((path, header.is_directory(), header.unpacked_size));
+            raw_entries.push((
+                path,
+                header.is_directory(),
+                header.unpacked_size,
+                dos_datetime_to_system_time(header.file_time),
+            ));
         }
 
         let mut entries = raw_entries
             .into_iter()
-            .filter_map(|(full_path, is_dir_entry, size)| {
+            .filter_map(|(full_path, is_dir_entry, size, last_modified)| {
                 let relative_path = &full_path[target_prefix.len()..];
                 if relative_path.is_empty() {
                     return None;
@@ -88,7 +117,7 @@ impl ArchiveProvider for RarArchiveProvider {
                             is_dir: true,
                             size: 0,
                             compressed_size: 0,
-                            last_modified: None,
+                            last_modified: None, // 暗黙ディレクトリ: 日時不明
                         })
                     }
                 } else {
@@ -98,14 +127,20 @@ impl ArchiveProvider for RarArchiveProvider {
                         is_dir: is_dir_entry,
                         size,
                         compressed_size: 0,
-                        last_modified: None,
+                        last_modified, // 直下エントリ: ヘッダの日時を使用
                     })
                 }
             })
+            // 重複排除: 明示的ディレクトリの last_modified で暗黙エントリを補完
             .fold(
-                (HashSet::new(), Vec::new()),
+                (HashMap::<String, usize>::new(), Vec::<ArchiveEntry>::new()),
                 |(mut seen, mut acc), entry| {
-                    if seen.insert(entry.name.clone()) {
+                    if let Some(&pos) = seen.get(&entry.name) {
+                        if acc[pos].last_modified.is_none() && entry.last_modified.is_some() {
+                            acc[pos].last_modified = entry.last_modified;
+                        }
+                    } else {
+                        seen.insert(entry.name.clone(), acc.len());
                         acc.push(entry);
                     }
                     (seen, acc)
@@ -244,6 +279,28 @@ mod tests {
                 .expect("read folder/inner.txt");
             assert_eq!(inner, b"Inner");
         }
+    }
+
+    #[test]
+    fn test_rar_provider_last_modified_in_list_directory() {
+        let archive_path = fixture_path("test.rar");
+        let provider = RarArchiveProvider;
+
+        let entries = provider
+            .list_directory(&archive_path, Path::new(""))
+            .expect("list_directory failed");
+
+        let dir_entry = entries.iter().find(|e| e.name == "folder").unwrap();
+        assert!(
+            dir_entry.last_modified.is_some(),
+            "explicit directory entry should have last_modified"
+        );
+
+        let file_entry = entries.iter().find(|e| e.name == "hello.txt").unwrap();
+        assert!(
+            file_entry.last_modified.is_some(),
+            "file entry should have last_modified"
+        );
     }
 
     #[test]
