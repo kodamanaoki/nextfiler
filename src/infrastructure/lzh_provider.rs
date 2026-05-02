@@ -25,12 +25,13 @@ fn percent_decode(s: &str) -> Vec<u8> {
     let mut result = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                result.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            result.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         result.push(bytes[i]);
         i += 1;
@@ -58,9 +59,7 @@ fn decode_lzh_path(header: &delharc::LhaHeader) -> String {
 
 /// アーカイブ内パスを正規化する（バックスラッシュをスラッシュに変換し末尾スラッシュを除去）。
 fn normalize_path(path: &str) -> String {
-    path.replace('\\', "/")
-        .trim_end_matches('/')
-        .to_string()
+    path.replace('\\', "/").trim_end_matches('/').to_string()
 }
 
 /// `TimestampResult` を `Option<SystemTime>` に変換する。
@@ -70,8 +69,7 @@ fn ts_to_system_time(ts: delharc::TimestampResult) -> Option<SystemTime> {
 
 /// LZH アーカイブの全エントリを列挙して返す。
 fn read_all_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
-    let mut reader =
-        delharc::parse_file(archive_path).map_err(AppError::Io)?;
+    let mut reader = delharc::parse_file(archive_path).map_err(AppError::Io)?;
 
     let mut entries = Vec::new();
 
@@ -94,7 +92,10 @@ fn read_all_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> 
             });
         }
 
-        if !reader.next_file().map_err(|e| AppError::ArchiveError(e.to_string()))? {
+        if !reader
+            .next_file()
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?
+        {
             break;
         }
     }
@@ -116,8 +117,7 @@ impl ArchiveProvider for LzhArchiveProvider {
         archive_path: &Path,
         internal_path: &Path,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let target_dir =
-            normalize_path(&internal_path.to_string_lossy().replace('\\', "/"));
+        let target_dir = normalize_path(&internal_path.to_string_lossy().replace('\\', "/"));
         let target_prefix = if target_dir.is_empty() {
             String::new()
         } else {
@@ -177,8 +177,7 @@ impl ArchiveProvider for LzhArchiveProvider {
     }
 
     fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
-        let path_str =
-            normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
+        let path_str = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
         if path_str.is_empty() {
             return true;
         }
@@ -197,8 +196,7 @@ impl ArchiveProvider for LzhArchiveProvider {
 
     #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        let target =
-            normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
+        let target = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
 
         let mut reader = delharc::parse_file(archive_path).map_err(AppError::Io)?;
 
@@ -211,14 +209,15 @@ impl ArchiveProvider for LzhArchiveProvider {
                 return Ok(buf);
             }
 
-            if !reader.next_file().map_err(|e| AppError::ArchiveError(e.to_string()))? {
+            if !reader
+                .next_file()
+                .map_err(|e| AppError::ArchiveError(e.to_string()))?
+            {
                 break;
             }
         }
 
-        Err(AppError::ArchiveError(format!(
-            "Entry not found: {target}"
-        )))
+        Err(AppError::ArchiveError(format!("Entry not found: {target}")))
     }
 }
 
