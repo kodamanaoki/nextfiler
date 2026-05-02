@@ -23,16 +23,28 @@ fn strip_version(name: &str) -> &str {
 /// DirDateTime は repr(C) で year/month/day/hour/min/sec/tz_offset の順に格納される。
 fn dir_datetime_to_system_time(dt: &DirDateTime) -> Option<SystemTime> {
     // SAFETY: DirDateTime は #[repr(C)] + bytemuck::Pod で、7バイト固定レイアウト。
-    let bytes =
-        unsafe { std::slice::from_raw_parts(dt as *const DirDateTime as *const u8, 7) };
+    let bytes = unsafe { std::slice::from_raw_parts(dt as *const DirDateTime as *const u8, 7) };
     let year = 1900i32 + bytes[0] as i32;
-    naive_to_system_time(year, bytes[1] as u32, bytes[2] as u32, bytes[3] as u32, bytes[4] as u32, bytes[5] as u32)
+    naive_to_system_time(
+        year,
+        bytes[1] as u32,
+        bytes[2] as u32,
+        bytes[3] as u32,
+        bytes[4] as u32,
+        bytes[5] as u32,
+    )
 }
 
-fn naive_to_system_time(year: i32, month: u32, day: u32, h: u32, m: u32, s: u32) -> Option<SystemTime> {
+fn naive_to_system_time(
+    year: i32,
+    month: u32,
+    day: u32,
+    h: u32,
+    m: u32,
+    s: u32,
+) -> Option<SystemTime> {
     use chrono::DateTime;
-    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?
-        .and_hms_opt(h, m, s)?;
+    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(h, m, s)?;
     let utc = DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive, chrono::Utc);
     Some(SystemTime::from(utc))
 }
@@ -48,17 +60,16 @@ fn entry_last_modified(entry: &DirEntry) -> Option<SystemTime> {
     if let Some(ref rrip) = entry.rrip
         && let Some(ref ts) = rrip.timestamps
         && let Some(ref mtime) = ts.modify
-    {
-        if let Some(t) = naive_to_system_time(
+        && let Some(t) = naive_to_system_time(
             mtime.year as i32,
             mtime.month as u32,
             mtime.day as u32,
             mtime.hour as u32,
             mtime.minute as u32,
             mtime.second as u32,
-        ) {
-            return Some(t);
-        }
+        )
+    {
+        return Some(t);
     }
     dir_datetime_to_system_time(&entry.header().date_time)
 }
@@ -177,17 +188,14 @@ impl ArchiveProvider for IsoArchiveProvider {
         archive_path: &Path,
         internal_path: &Path,
     ) -> Result<Vec<ArchiveEntry>, AppError> {
-        let path_str = internal_path
-            .to_string_lossy()
-            .replace('\\', "/");
+        let path_str = internal_path.to_string_lossy().replace('\\', "/");
         let path_str = path_str.trim_matches('/').to_string();
 
         let file = File::open(archive_path).map_err(AppError::Io)?;
         let image = IsoImage::open(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
 
-        let dir = open_dir_at(&image, &path_str).ok_or_else(|| {
-            AppError::ArchiveError(format!("Directory not found: {path_str}"))
-        })?;
+        let dir = open_dir_at(&image, &path_str)
+            .ok_or_else(|| AppError::ArchiveError(format!("Directory not found: {path_str}")))?;
 
         let parent_prefix = if path_str.is_empty() {
             String::new()
@@ -241,9 +249,7 @@ impl ArchiveProvider for IsoArchiveProvider {
     }
 
     fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
-        let path_str = entry_path
-            .to_string_lossy()
-            .replace('\\', "/");
+        let path_str = entry_path.to_string_lossy().replace('\\', "/");
         let path_str = path_str.trim_matches('/').to_string();
 
         if path_str.is_empty() {
@@ -286,9 +292,7 @@ impl ArchiveProvider for IsoArchiveProvider {
 
     #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        let path_str = entry_path
-            .to_string_lossy()
-            .replace('\\', "/");
+        let path_str = entry_path.to_string_lossy().replace('\\', "/");
         let path_str = path_str.trim_matches('/').to_string();
 
         let file = File::open(archive_path).map_err(AppError::Io)?;
@@ -299,12 +303,14 @@ impl ArchiveProvider for IsoArchiveProvider {
             ("".to_string(), components[0].to_string())
         } else {
             let idx = path_str.rfind('/').unwrap();
-            (path_str[..idx].to_string(), components[components.len() - 1].to_string())
+            (
+                path_str[..idx].to_string(),
+                components[components.len() - 1].to_string(),
+            )
         };
 
-        let dir = open_dir_at(&image, &parent_path).ok_or_else(|| {
-            AppError::ArchiveError(format!("Entry not found: {path_str}"))
-        })?;
+        let dir = open_dir_at(&image, &parent_path)
+            .ok_or_else(|| AppError::ArchiveError(format!("Entry not found: {path_str}")))?;
 
         for item in dir.entries() {
             let Ok(item) = item else { continue };
@@ -349,19 +355,21 @@ mod tests {
         let provider = IsoArchiveProvider;
         let entries = provider.list_entries(&iso_path).unwrap();
         assert!(!entries.is_empty(), "ISO should have at least one entry");
-        let has_hello = entries.iter().any(|e| {
-            e.name.to_lowercase().ends_with("hello.txt")
-        });
-        assert!(has_hello, "Should contain hello.txt, entries: {:?}", entries.iter().map(|e| &e.name).collect::<Vec<_>>());
+        let has_hello = entries
+            .iter()
+            .any(|e| e.name.to_lowercase().ends_with("hello.txt"));
+        assert!(
+            has_hello,
+            "Should contain hello.txt, entries: {:?}",
+            entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn test_iso_list_directory_root() {
         let iso_path = fixture_path();
         let provider = IsoArchiveProvider;
-        let entries = provider
-            .list_directory(&iso_path, Path::new(""))
-            .unwrap();
+        let entries = provider.list_directory(&iso_path, Path::new("")).unwrap();
         assert!(!entries.is_empty());
     }
 
@@ -369,9 +377,7 @@ mod tests {
     fn test_iso_list_directory_subdir() {
         let iso_path = fixture_path();
         let provider = IsoArchiveProvider;
-        let root = provider
-            .list_directory(&iso_path, Path::new(""))
-            .unwrap();
+        let root = provider.list_directory(&iso_path, Path::new("")).unwrap();
         if let Some(dir) = root.iter().find(|e| e.is_dir) {
             let _sub = provider
                 .list_directory(&iso_path, Path::new(&dir.path))

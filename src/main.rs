@@ -10,9 +10,9 @@ use nextfiler::infrastructure::auth::dpapi_token_storage::{
 };
 use nextfiler::infrastructure::auth::oauth_token_provider::OAuthTokenProvider;
 use nextfiler::infrastructure::cab_provider::CabArchiveProvider;
-use nextfiler::infrastructure::iso_provider::IsoArchiveProvider;
 use nextfiler::infrastructure::config_repository::ConfigRepository;
 use nextfiler::infrastructure::gz_provider::GzArchiveProvider;
+use nextfiler::infrastructure::iso_provider::IsoArchiveProvider;
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
 use nextfiler::infrastructure::lz4_provider::Lz4ArchiveProvider;
 use nextfiler::infrastructure::rar_provider::RarArchiveProvider;
