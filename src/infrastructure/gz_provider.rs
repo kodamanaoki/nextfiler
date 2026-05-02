@@ -45,14 +45,52 @@ impl ArchiveProvider for GzArchiveProvider {
     }
 
     fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+        use std::io::{Read, Seek, SeekFrom};
+
         let name = inner_name(archive_path);
+        let ext = archive_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+
+        let (size, last_modified) = match ext.as_str() {
+            "gz" => {
+                let mut file = std::fs::File::open(archive_path).map_err(AppError::Io)?;
+                // gzip ヘッダー: bytes 4-7 = MTIME (little-endian u32, Unix timestamp)
+                let mut buf = [0u8; 8];
+                file.read_exact(&mut buf).map_err(AppError::Io)?;
+                let mtime =
+                    u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+                // gzip トレーラー末尾 4 バイト = ISIZE (元ファイルサイズ mod 2^32)
+                file.seek(SeekFrom::End(-4)).map_err(AppError::Io)?;
+                let mut isize_buf = [0u8; 4];
+                file.read_exact(&mut isize_buf).map_err(AppError::Io)?;
+                let size = u32::from_le_bytes(isize_buf) as u64;
+                let last_modified = if mtime != 0 {
+                    use std::time::{Duration, UNIX_EPOCH};
+                    UNIX_EPOCH.checked_add(Duration::from_secs(mtime as u64))
+                } else {
+                    None
+                };
+                (size, last_modified)
+            }
+            _ => {
+                // bz2 はフォーマット上サイズ情報を持たないため、fs メタデータの更新日時をフォールバックに使用
+                let last_modified = std::fs::metadata(archive_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok());
+                (0u64, last_modified)
+            }
+        };
+
         Ok(vec![ArchiveEntry {
             name: name.clone(),
             path: name,
             is_dir: false,
-            size: 0,
+            size,
             compressed_size: 0,
-            last_modified: None,
+            last_modified,
         }])
     }
 
@@ -118,6 +156,16 @@ mod tests {
     fn create_gz(path: &Path, content: &[u8]) {
         let file = File::create(path).unwrap();
         let mut enc = GzEncoder::new(file, Compression::default());
+        enc.write_all(content).unwrap();
+        enc.finish().unwrap();
+    }
+
+    fn create_gz_with_mtime(path: &Path, content: &[u8], mtime: u32) {
+        use flate2::GzBuilder;
+        let file = File::create(path).unwrap();
+        let mut enc = GzBuilder::new()
+            .mtime(mtime)
+            .write(file, Compression::default());
         enc.write_all(content).unwrap();
         enc.finish().unwrap();
     }
@@ -213,6 +261,51 @@ mod tests {
         let entries = provider.list_entries(&archive_path).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "file.txt");
+    }
+
+    #[test]
+    fn test_gz_list_entries_size_and_mtime() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("data.txt.gz");
+        let content = b"Hello World";
+        let mtime: u32 = 1_700_000_000;
+        create_gz_with_mtime(&archive_path, content, mtime);
+
+        let provider = GzArchiveProvider;
+        let entries = provider.list_entries(&archive_path).unwrap();
+        assert_eq!(entries[0].size, content.len() as u64);
+        assert_eq!(
+            entries[0].last_modified,
+            Some(UNIX_EPOCH + Duration::from_secs(mtime as u64))
+        );
+    }
+
+    #[test]
+    fn test_gz_list_entries_mtime_zero_gives_none() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("data.txt.gz");
+        // GzEncoder::new はデフォルトで mtime=0
+        create_gz(&archive_path, b"data");
+
+        let provider = GzArchiveProvider;
+        let entries = provider.list_entries(&archive_path).unwrap();
+        assert_eq!(entries[0].last_modified, None);
+    }
+
+    #[test]
+    fn test_bz2_list_entries_last_modified_from_fs() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("file.txt.bz2");
+        create_bz2(&archive_path, b"BZ2 Content");
+
+        let provider = GzArchiveProvider;
+        let entries = provider.list_entries(&archive_path).unwrap();
+        assert!(
+            entries[0].last_modified.is_some(),
+            "bz2 should fall back to fs metadata for last_modified"
+        );
+        assert_eq!(entries[0].size, 0, "bz2 has no original size metadata");
     }
 
     #[cfg(feature = "file-viewer")]
