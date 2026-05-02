@@ -1,7 +1,7 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
 use sevenz_rust2::{ArchiveReader, Password};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -126,9 +126,17 @@ impl ArchiveProvider for SevenZArchiveProvider {
                 },
             )
             .fold(
-                (HashSet::new(), Vec::new()),
+                (
+                    HashMap::<String, usize>::new(),
+                    Vec::<ArchiveEntry>::new(),
+                ),
                 |(mut seen, mut acc), entry| {
-                    if seen.insert(entry.name.clone()) {
+                    if let Some(&pos) = seen.get(&entry.name) {
+                        if acc[pos].last_modified.is_none() && entry.last_modified.is_some() {
+                            acc[pos].last_modified = entry.last_modified;
+                        }
+                    } else {
+                        seen.insert(entry.name.clone(), acc.len());
                         acc.push(entry);
                     }
                     (seen, acc)
@@ -324,5 +332,60 @@ mod tests {
         assert_eq!(ab.len(), 1);
         assert_eq!(ab[0].name, "c.txt");
         assert!(!ab[0].is_dir);
+    }
+
+    #[test]
+    fn test_sevenz_provider_last_modified_in_list_directory() {
+        use sevenz_rust2::NtTime;
+        use std::time::{Duration, SystemTime};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("dated.7z");
+        let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let nt = NtTime::try_from(mtime).unwrap();
+
+        // ファイルを先に追加 → list_directory が暗黙ディレクトリ (last_modified: None) を生成
+        let mut file_entry = SzEntry::new_file("subdir/file.txt");
+        file_entry.has_last_modified_date = true;
+        file_entry.last_modified_date = nt;
+        writer
+            .push_archive_entry(file_entry, Some(Cursor::new(b"content".to_vec())))
+            .expect("push subdir/file.txt");
+
+        // 明示的ディレクトリをファイルの後に追加 (順序依存バグの再現)
+        let mut dir_entry = SzEntry::new_directory("subdir");
+        dir_entry.has_last_modified_date = true;
+        dir_entry.last_modified_date = nt;
+        writer
+            .push_archive_entry::<Cursor<Vec<u8>>>(dir_entry, None)
+            .expect("push subdir/");
+
+        let mut root_entry = SzEntry::new_file("root.txt");
+        root_entry.has_last_modified_date = true;
+        root_entry.last_modified_date = nt;
+        writer
+            .push_archive_entry(root_entry, Some(Cursor::new(b"root".to_vec())))
+            .expect("push root.txt");
+
+        writer.finish().expect("finish");
+
+        let provider = SevenZArchiveProvider;
+        let entries = provider
+            .list_directory(&archive_path, Path::new(""))
+            .expect("list_directory failed");
+
+        let dir = entries.iter().find(|e| e.name == "subdir").unwrap();
+        assert!(
+            dir.last_modified.is_some(),
+            "explicit directory entry should have last_modified"
+        );
+
+        let file = entries.iter().find(|e| e.name == "root.txt").unwrap();
+        assert!(
+            file.last_modified.is_some(),
+            "file entry should have last_modified"
+        );
     }
 }
