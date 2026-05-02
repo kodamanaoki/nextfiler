@@ -11,12 +11,15 @@ use std::time::SystemTime;
 pub struct IsoArchiveProvider;
 
 /// ISO 9660 ファイル名のバージョン番号サフィックス（`;1` など）を除去する。
+/// `;` 以降が全て ASCII 数字の場合のみ除去し、Rock Ridge 名に含まれる
+/// セミコロン（`foo;bar.txt` など）は保持する。
 fn strip_version(name: &str) -> &str {
     if let Some(idx) = name.rfind(';') {
-        &name[..idx]
-    } else {
-        name
+        if name[idx + 1..].chars().all(|c| c.is_ascii_digit()) {
+            return &name[..idx];
+        }
     }
+    name
 }
 
 /// `DirDateTime`（ISO 9660 の 7 バイト日時形式）を `SystemTime` に変換する。
@@ -25,33 +28,46 @@ fn dir_datetime_to_system_time(dt: &DirDateTime) -> Option<SystemTime> {
     // SAFETY: DirDateTime は #[repr(C)] + bytemuck::Pod で、7バイト固定レイアウト。
     let bytes = unsafe { std::slice::from_raw_parts(dt as *const DirDateTime as *const u8, 7) };
     let year = 1900i32 + bytes[0] as i32;
-    naive_to_system_time(
+    // bytes[6] は 15 分単位の GMT オフセット（符号付き i8）
+    let gmt_offset = bytes[6] as i8;
+    naive_to_system_time_with_offset(
         year,
         bytes[1] as u32,
         bytes[2] as u32,
         bytes[3] as u32,
         bytes[4] as u32,
         bytes[5] as u32,
+        gmt_offset,
     )
 }
 
-fn naive_to_system_time(
+/// 日時フィールドと GMT オフセット（15 分単位の符号付き i8）から `SystemTime` を構築する。
+fn naive_to_system_time_with_offset(
     year: i32,
     month: u32,
     day: u32,
     h: u32,
     m: u32,
     s: u32,
+    gmt_offset: i8,
 ) -> Option<SystemTime> {
-    use chrono::DateTime;
-    let naive = chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(h, m, s)?;
-    let utc = DateTime::<chrono::Utc>::from_naive_utc_and_offset(naive, chrono::Utc);
-    Some(SystemTime::from(utc))
+    use chrono::{FixedOffset, TimeZone};
+    let offset_secs = gmt_offset as i32 * 15 * 60;
+    let tz = FixedOffset::east_opt(offset_secs)?;
+    let dt = tz.with_ymd_and_hms(year, month, day, h, m, s).single()?;
+    Some(SystemTime::from(dt.with_timezone(&chrono::Utc)))
 }
 
-/// エントリの表示名（バージョン番号サフィックスを除去済み）を返す。
+/// エントリの表示名を返す。
+/// RRIP 代替名（NM entry）がある場合はそのまま返す。セミコロンを含む名前も有効なため
+/// strip_version を適用しない。ISO 9660 生名の場合のみバージョン番号サフィックスを除去する。
 fn entry_display_name(entry: &DirEntry) -> String {
-    let raw = entry.display_name();
+    if let Some(ref rrip) = entry.rrip
+        && let Some(ref nm) = rrip.alternate_name
+    {
+        return nm.clone();
+    }
+    let raw = String::from_utf8_lossy(entry.record.name()).into_owned();
     strip_version(&raw).to_string()
 }
 
@@ -60,13 +76,14 @@ fn entry_last_modified(entry: &DirEntry) -> Option<SystemTime> {
     if let Some(ref rrip) = entry.rrip
         && let Some(ref ts) = rrip.timestamps
         && let Some(ref mtime) = ts.modify
-        && let Some(t) = naive_to_system_time(
+        && let Some(t) = naive_to_system_time_with_offset(
             mtime.year as i32,
             mtime.month as u32,
             mtime.day as u32,
             mtime.hour as u32,
             mtime.minute as u32,
             mtime.second as u32,
+            mtime.gmt_offset,
         )
     {
         return Some(t);
