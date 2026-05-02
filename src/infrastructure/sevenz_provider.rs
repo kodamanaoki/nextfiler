@@ -126,10 +126,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
                 },
             )
             .fold(
-                (
-                    HashMap::<String, usize>::new(),
-                    Vec::<ArchiveEntry>::new(),
-                ),
+                (HashMap::<String, usize>::new(), Vec::<ArchiveEntry>::new()),
                 |(mut seen, mut acc), entry| {
                     if let Some(&pos) = seen.get(&entry.name) {
                         if acc[pos].last_modified.is_none() && entry.last_modified.is_some() {
