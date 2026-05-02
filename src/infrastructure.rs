@@ -7,6 +7,7 @@ pub mod config_repository;
 pub mod filetime_utils;
 pub(crate) mod graph_api_utils;
 pub mod gz_provider;
+pub mod iso_provider;
 pub mod i18n;
 pub mod local_filesystem;
 pub mod lz4_provider;

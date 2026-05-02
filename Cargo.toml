@@ -74,6 +74,7 @@ xz2 = "0.1.7"
 zstd = "0.13.3"
 lz4_flex = "0.11"
 cab = "0.6.0"
+hadris-iso = "1"
 
 [features]
 file-viewer = []
