@@ -96,41 +96,43 @@ impl ArchiveProvider for ZipArchiveProvider {
         // 3. パイプライン処理: フィルタリング、相対パス解決、重複排除、エントリ構築
         let mut entries = raw_entries
             .into_iter()
-            .filter_map(|(full_name, is_dir_entry, size, compressed_size, last_modified)| {
-                let relative_path = &full_name[target_prefix.len()..];
-                if relative_path.is_empty() {
-                    return None;
-                }
+            .filter_map(
+                |(full_name, is_dir_entry, size, compressed_size, last_modified)| {
+                    let relative_path = &full_name[target_prefix.len()..];
+                    if relative_path.is_empty() {
+                        return None;
+                    }
 
-                // 最初の子要素の名前を取り出す (a/b.txt -> a)
-                if let Some(idx) = relative_path.find('/') {
-                    let entry_name = &relative_path[0..idx];
-                    if entry_name.is_empty() {
-                        None
+                    // 最初の子要素の名前を取り出す (a/b.txt -> a)
+                    if let Some(idx) = relative_path.find('/') {
+                        let entry_name = &relative_path[0..idx];
+                        if entry_name.is_empty() {
+                            None
+                        } else {
+                            // 途中のディレクトリ要素なので、最後の更新日時などは親(file)から継承しにくいが
+                            // list_directory では名前とディレクトリ判定が優先される
+                            Some(ArchiveEntry {
+                                name: entry_name.to_string(),
+                                path: format!("{}{}", target_prefix, entry_name),
+                                is_dir: true,
+                                size: 0,
+                                compressed_size: 0,
+                                last_modified: None, // 補完されたディレクトリは日時不明
+                            })
+                        }
                     } else {
-                        // 途中のディレクトリ要素なので、最後の更新日時などは親(file)から継承しにくいが
-                        // list_directory では名前とディレクトリ判定が優先される
+                        // 直下のファイルまたは明示的なディレクトリ
                         Some(ArchiveEntry {
-                            name: entry_name.to_string(),
-                            path: format!("{}{}", target_prefix, entry_name),
-                            is_dir: true,
-                            size: 0,
-                            compressed_size: 0,
-                            last_modified: None, // 補完されたディレクトリは日時不明
+                            name: relative_path.to_string(),
+                            path: full_name,
+                            is_dir: is_dir_entry,
+                            size,
+                            compressed_size,
+                            last_modified,
                         })
                     }
-                } else {
-                    // 直下のファイルまたは明示的なディレクトリ
-                    Some(ArchiveEntry {
-                        name: relative_path.to_string(),
-                        path: full_name,
-                        is_dir: is_dir_entry,
-                        size,
-                        compressed_size,
-                        last_modified,
-                    })
-                }
-            })
+                },
+            )
             // 4. 重複排除 (HashSet を使って同一名のディレクトリ等を弾く)
             .fold(
                 (HashSet::new(), Vec::new()),

@@ -67,10 +67,7 @@ fn decode_cp932_path_bytes(data: &[u8]) -> String {
         }
     }
 
-    if !current.is_empty()
-        && current.as_slice() != b"."
-        && current.as_slice() != b".."
-    {
+    if !current.is_empty() && current.as_slice() != b"." && current.as_slice() != b".." {
         parts.push(decode_filename(&current));
     }
 
@@ -357,10 +354,7 @@ mod tests {
 
     #[test]
     fn test_decode_cp932_path_bytes_0xff_separator() {
-        assert_eq!(
-            decode_cp932_path_bytes(b"dir\xFFfile.txt"),
-            "dir/file.txt"
-        );
+        assert_eq!(decode_cp932_path_bytes(b"dir\xFFfile.txt"), "dir/file.txt");
     }
 
     #[test]
