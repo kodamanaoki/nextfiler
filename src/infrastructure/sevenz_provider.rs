@@ -1,7 +1,7 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
 use sevenz_rust2::{ArchiveReader, Password};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -62,7 +62,7 @@ impl ArchiveProvider for SevenZArchiveProvider {
             format!("{}/", target_dir)
         };
 
-        let raw_entries: Vec<(String, bool, u64, u64)> = reader
+        let raw_entries: Vec<(String, bool, u64, u64, Option<SystemTime>)> = reader
             .archive()
             .files
             .iter()
@@ -75,47 +75,65 @@ impl ArchiveProvider for SevenZArchiveProvider {
                 if !target_prefix.is_empty() && !path.starts_with(&target_prefix) {
                     return None;
                 }
-                Some((path, e.is_directory(), e.size(), e.compressed_size))
+                let last_modified = if e.has_last_modified_date {
+                    Some(SystemTime::from(e.last_modified_date()))
+                } else {
+                    None
+                };
+                Some((
+                    path,
+                    e.is_directory(),
+                    e.size(),
+                    e.compressed_size,
+                    last_modified,
+                ))
             })
             .collect();
 
         let mut entries = raw_entries
             .into_iter()
-            .filter_map(|(full_path, is_dir_entry, size, compressed_size)| {
-                let relative_path = &full_path[target_prefix.len()..];
-                if relative_path.is_empty() {
-                    return None;
-                }
+            .filter_map(
+                |(full_path, is_dir_entry, size, compressed_size, last_modified)| {
+                    let relative_path = &full_path[target_prefix.len()..];
+                    if relative_path.is_empty() {
+                        return None;
+                    }
 
-                if let Some(idx) = relative_path.find('/') {
-                    let entry_name = &relative_path[0..idx];
-                    if entry_name.is_empty() {
-                        None
+                    if let Some(idx) = relative_path.find('/') {
+                        let entry_name = &relative_path[0..idx];
+                        if entry_name.is_empty() {
+                            None
+                        } else {
+                            Some(ArchiveEntry {
+                                name: entry_name.to_string(),
+                                path: format!("{}{}", target_prefix, entry_name),
+                                is_dir: true,
+                                size: 0,
+                                compressed_size: 0,
+                                last_modified: None,
+                            })
+                        }
                     } else {
                         Some(ArchiveEntry {
-                            name: entry_name.to_string(),
-                            path: format!("{}{}", target_prefix, entry_name),
-                            is_dir: true,
-                            size: 0,
-                            compressed_size: 0,
-                            last_modified: None,
+                            name: relative_path.to_string(),
+                            path: full_path,
+                            is_dir: is_dir_entry,
+                            size,
+                            compressed_size,
+                            last_modified,
                         })
                     }
-                } else {
-                    Some(ArchiveEntry {
-                        name: relative_path.to_string(),
-                        path: full_path,
-                        is_dir: is_dir_entry,
-                        size,
-                        compressed_size,
-                        last_modified: None,
-                    })
-                }
-            })
+                },
+            )
             .fold(
-                (HashSet::new(), Vec::new()),
+                (HashMap::<String, usize>::new(), Vec::<ArchiveEntry>::new()),
                 |(mut seen, mut acc), entry| {
-                    if seen.insert(entry.name.clone()) {
+                    if let Some(&pos) = seen.get(&entry.name) {
+                        if acc[pos].last_modified.is_none() && entry.last_modified.is_some() {
+                            acc[pos].last_modified = entry.last_modified;
+                        }
+                    } else {
+                        seen.insert(entry.name.clone(), acc.len());
                         acc.push(entry);
                     }
                     (seen, acc)
@@ -311,5 +329,60 @@ mod tests {
         assert_eq!(ab.len(), 1);
         assert_eq!(ab[0].name, "c.txt");
         assert!(!ab[0].is_dir);
+    }
+
+    #[test]
+    fn test_sevenz_provider_last_modified_in_list_directory() {
+        use sevenz_rust2::NtTime;
+        use std::time::{Duration, SystemTime};
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("dated.7z");
+        let mut writer = ArchiveWriter::create(&archive_path).expect("create writer");
+
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let nt = NtTime::try_from(mtime).unwrap();
+
+        // ファイルを先に追加 → list_directory が暗黙ディレクトリ (last_modified: None) を生成
+        let mut file_entry = SzEntry::new_file("subdir/file.txt");
+        file_entry.has_last_modified_date = true;
+        file_entry.last_modified_date = nt;
+        writer
+            .push_archive_entry(file_entry, Some(Cursor::new(b"content".to_vec())))
+            .expect("push subdir/file.txt");
+
+        // 明示的ディレクトリをファイルの後に追加 (順序依存バグの再現)
+        let mut dir_entry = SzEntry::new_directory("subdir");
+        dir_entry.has_last_modified_date = true;
+        dir_entry.last_modified_date = nt;
+        writer
+            .push_archive_entry::<Cursor<Vec<u8>>>(dir_entry, None)
+            .expect("push subdir/");
+
+        let mut root_entry = SzEntry::new_file("root.txt");
+        root_entry.has_last_modified_date = true;
+        root_entry.last_modified_date = nt;
+        writer
+            .push_archive_entry(root_entry, Some(Cursor::new(b"root".to_vec())))
+            .expect("push root.txt");
+
+        writer.finish().expect("finish");
+
+        let provider = SevenZArchiveProvider;
+        let entries = provider
+            .list_directory(&archive_path, Path::new(""))
+            .expect("list_directory failed");
+
+        let dir = entries.iter().find(|e| e.name == "subdir").unwrap();
+        assert!(
+            dir.last_modified.is_some(),
+            "explicit directory entry should have last_modified"
+        );
+
+        let file = entries.iter().find(|e| e.name == "root.txt").unwrap();
+        assert!(
+            file.last_modified.is_some(),
+            "file entry should have last_modified"
+        );
     }
 }
