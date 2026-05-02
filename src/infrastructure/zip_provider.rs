@@ -79,7 +79,16 @@ impl ArchiveProvider for ZipArchiveProvider {
             if let Ok(file) = archive.by_index(i) {
                 let name = file.name().to_string();
                 if !zip_utils::is_macosx_metadata(&name) && name.starts_with(&target_prefix) {
-                    raw_entries.push((name, file.is_dir(), file.size(), file.compressed_size()));
+                    let last_modified = file
+                        .last_modified()
+                        .and_then(zip_utils::zip_datetime_to_system_time);
+                    raw_entries.push((
+                        name,
+                        file.is_dir(),
+                        file.size(),
+                        file.compressed_size(),
+                        last_modified,
+                    ));
                 }
             }
         }
@@ -87,7 +96,7 @@ impl ArchiveProvider for ZipArchiveProvider {
         // 3. パイプライン処理: フィルタリング、相対パス解決、重複排除、エントリ構築
         let mut entries = raw_entries
             .into_iter()
-            .filter_map(|(full_name, is_dir_entry, size, compressed_size)| {
+            .filter_map(|(full_name, is_dir_entry, size, compressed_size, last_modified)| {
                 let relative_path = &full_name[target_prefix.len()..];
                 if relative_path.is_empty() {
                     return None;
@@ -118,7 +127,7 @@ impl ArchiveProvider for ZipArchiveProvider {
                         is_dir: is_dir_entry,
                         size,
                         compressed_size,
-                        last_modified: None, // 前の走査で取得を省略したので、必要なら raw_entries に積む
+                        last_modified,
                     })
                 }
             })
