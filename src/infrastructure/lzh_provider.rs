@@ -6,6 +6,10 @@ use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
 
+// delharc extra header type identifiers
+const EXT_HEADER_FILENAME: u8 = 0x01;
+const EXT_HEADER_PATH: u8 = 0x02;
+
 #[derive(Default)]
 pub struct LzhArchiveProvider;
 
@@ -19,42 +23,107 @@ fn decode_filename(raw: &[u8]) -> String {
     decoded.into_owned()
 }
 
-/// `parse_pathname_to_str()` が出力する `%xx` エスケープを元のバイト列に戻す。
-fn percent_decode(s: &str) -> Vec<u8> {
-    let bytes = s.as_bytes();
-    let mut result = Vec::with_capacity(bytes.len());
+/// CP932 先行バイト (0x81–0x9F, 0xE0–0xFC) かどうかを判定する。
+fn is_cp932_lead(b: u8) -> bool {
+    matches!(b, 0x81..=0x9F | 0xE0..=0xFC)
+}
+
+/// CP932 を考慮してパス区切りで各コンポーネントに分割し、デコードして `/` 結合した文字列を返す。
+///
+/// 区切り文字: `\` (0x5C)、`/` (0x2F)、`\xFF`。
+/// CP932 先行バイト (0x81–0x9F, 0xE0–0xFC) の直後の後続バイトは区切り文字と見なさない。
+/// `.` / `..` コンポーネントはパストラバーサル防止のため除外する。
+fn decode_cp932_path_bytes(data: &[u8]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            result.push((hi << 4) | lo);
-            i += 3;
-            continue;
+
+    while i < data.len() {
+        let b = data[i];
+        if is_cp932_lead(b) {
+            // 先行バイト: 後続バイトと合わせて 1 文字として扱う（後続バイトを区切りと見なさない）
+            current.push(b);
+            if i + 1 < data.len() {
+                current.push(data[i + 1]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if b == b'/' || b == b'\\' || b == 0xFF {
+            let component = std::mem::take(&mut current);
+            if !component.is_empty()
+                && component.as_slice() != b"."
+                && component.as_slice() != b".."
+            {
+                parts.push(decode_filename(&component));
+            }
+            i += 1;
+        } else if b == 0x00 {
+            // NUL 終端: 以降を無視
+            break;
+        } else {
+            current.push(b);
+            i += 1;
         }
-        result.push(bytes[i]);
-        i += 1;
     }
-    result
+
+    if !current.is_empty()
+        && current.as_slice() != b"."
+        && current.as_slice() != b".."
+    {
+        parts.push(decode_filename(&current));
+    }
+
+    parts.join("/")
 }
 
-fn hex_nibble(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// ヘッダーからアーカイブ内パスを取得し、CP932 を考慮してデコードする。
-/// `parse_pathname_to_str()` はすべてのヘッダーレベルで正しいパスを返し、
-/// 非ASCII を `%xx` にエスケープするため、ここでそれを元に戻して再デコードする。
+/// ヘッダーからアーカイブ内パスを CP932 を考慮してデコードする。
+///
+/// Level 0/1: `header.filename` に生バイトのフルパスが格納されている。
+/// Level 2/3: extra headers の `EXT_HEADER_PATH` (0x02) にディレクトリ、
+///            `EXT_HEADER_FILENAME` (0x01) にファイル名が格納される。
 fn decode_lzh_path(header: &delharc::LhaHeader) -> String {
-    let escaped = header.parse_pathname_to_str();
-    let raw = percent_decode(&escaped);
-    decode_filename(&raw)
+    let mut ext_filename: Option<Vec<u8>> = None;
+    let mut ext_path: Option<Vec<u8>> = None;
+
+    for extra in header.iter_extra() {
+        match extra {
+            [EXT_HEADER_FILENAME, data @ ..] => {
+                ext_filename = Some(data.to_vec());
+            }
+            [EXT_HEADER_PATH, data @ ..] => {
+                ext_path = Some(data.to_vec());
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(filename_bytes) = ext_filename {
+        // Level 2/3: extra header からファイル名を取得
+        let fname = if let Some(nul) = filename_bytes.iter().position(|&b| b == 0) {
+            &filename_bytes[..nul]
+        } else {
+            &filename_bytes[..]
+        };
+
+        let mut path = if let Some(ref dir_bytes) = ext_path {
+            decode_cp932_path_bytes(dir_bytes)
+        } else {
+            String::new()
+        };
+
+        if !fname.is_empty() && fname != b"." && fname != b".." {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(&decode_filename(fname));
+        }
+
+        path
+    } else {
+        // Level 0/1: header.filename にフルパスが格納されている
+        decode_cp932_path_bytes(&header.filename)
+    }
 }
 
 /// アーカイブ内パスを正規化する（バックスラッシュをスラッシュに変換し末尾スラッシュを除去）。
@@ -230,6 +299,79 @@ mod tests {
         path.push("tests/fixtures/test.lzh");
         path
     }
+
+    // --- decode_cp932_path_bytes のユニットテスト ---
+
+    #[test]
+    fn test_decode_cp932_path_bytes_ascii() {
+        assert_eq!(decode_cp932_path_bytes(b"hello.txt"), "hello.txt");
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_backslash_separator() {
+        assert_eq!(
+            decode_cp932_path_bytes(b"subdir\\hello.txt"),
+            "subdir/hello.txt"
+        );
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_slash_separator() {
+        assert_eq!(
+            decode_cp932_path_bytes(b"subdir/hello.txt"),
+            "subdir/hello.txt"
+        );
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_0xff_separator() {
+        assert_eq!(
+            decode_cp932_path_bytes(b"dir\xFFfile.txt"),
+            "dir/file.txt"
+        );
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_cp932_0x5c_trail() {
+        // CP932 の「表」= 0x95 0x5C: 後続バイト 0x5C をパス区切りと誤認してはいけない
+        let bytes: &[u8] = &[0x95, 0x5C, 0x2E, 0x74, 0x78, 0x74]; // 表.txt
+        let result = decode_cp932_path_bytes(bytes);
+        assert_eq!(result, "表.txt");
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_cp932_dir_with_0x5c() {
+        // CP932 の「表\hello.txt」: ディレクトリ「表」とファイル「hello.txt」に分かれる
+        // 「表」= 0x95 0x5C, 「\」= 0x5C（パス区切り）
+        // ただし先行バイト 0x95 の後の 0x5C は後続バイトなので区切らない
+        // 次の 0x5C は単独の ASCII バックスラッシュなので区切り
+        let bytes: &[u8] = &[
+            0x95, 0x5C, // 表 (CP932)
+            0x5C, // \ (ASCII パス区切り)
+            b'h', b'e', b'l', b'l', b'o', b'.', b't', b'x', b't',
+        ];
+        let result = decode_cp932_path_bytes(bytes);
+        assert_eq!(result, "表/hello.txt");
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_percent_literal() {
+        // ファイル名に % が含まれる場合: そのまま通過すること（percent decode しない）
+        assert_eq!(decode_cp932_path_bytes(b"a%2Fb.txt"), "a%2Fb.txt");
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_dotdot_stripped() {
+        // .. コンポーネントはパストラバーサル防止のため除外
+        assert_eq!(decode_cp932_path_bytes(b"../etc/passwd"), "etc/passwd");
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_dot_stripped() {
+        assert_eq!(decode_cp932_path_bytes(b"./hello.txt"), "hello.txt");
+    }
+
+    // --- LzhArchiveProvider の統合テスト ---
 
     #[test]
     fn test_supports() {
