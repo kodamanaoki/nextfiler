@@ -1,0 +1,519 @@
+use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
+use crate::domain::error::AppError;
+use std::collections::HashSet;
+#[cfg(feature = "file-viewer")]
+use std::io::Read;
+use std::path::Path;
+use std::time::SystemTime;
+
+// delharc extra header type identifiers
+const EXT_HEADER_FILENAME: u8 = 0x01;
+const EXT_HEADER_PATH: u8 = 0x02;
+
+#[derive(Default)]
+pub struct LzhArchiveProvider;
+
+/// LZH ヘッダーのファイル名バイト列を文字列にデコードする。
+/// まず UTF-8 を試み、失敗した場合は CP932 (Shift-JIS) にフォールバックする。
+fn decode_filename(raw: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_string();
+    }
+    let (decoded, _, _) = encoding_rs::SHIFT_JIS.decode(raw);
+    decoded.into_owned()
+}
+
+/// CP932 先行バイト (0x81–0x9F, 0xE0–0xFC) かどうかを判定する。
+fn is_cp932_lead(b: u8) -> bool {
+    matches!(b, 0x81..=0x9F | 0xE0..=0xFC)
+}
+
+/// CP932 を考慮してパス区切りで各コンポーネントに分割し、デコードして `/` 結合した文字列を返す。
+///
+/// 区切り文字: `\` (0x5C)、`/` (0x2F)、`\xFF`。
+/// CP932 先行バイト (0x81–0x9F, 0xE0–0xFC) の直後の後続バイトは区切り文字と見なさない。
+/// `.` / `..` コンポーネントはパストラバーサル防止のため除外する。
+fn decode_cp932_path_bytes(data: &[u8]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut i = 0;
+
+    while i < data.len() {
+        let b = data[i];
+        if is_cp932_lead(b) {
+            // 先行バイト: 後続バイトと合わせて 1 文字として扱う（後続バイトを区切りと見なさない）
+            current.push(b);
+            if i + 1 < data.len() {
+                current.push(data[i + 1]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if b == b'/' || b == b'\\' || b == 0xFF {
+            let component = std::mem::take(&mut current);
+            if !component.is_empty()
+                && component.as_slice() != b"."
+                && component.as_slice() != b".."
+            {
+                parts.push(decode_filename(&component));
+            }
+            i += 1;
+        } else if b == 0x00 {
+            // NUL 終端: 以降を無視
+            break;
+        } else {
+            current.push(b);
+            i += 1;
+        }
+    }
+
+    if !current.is_empty()
+        && current.as_slice() != b"."
+        && current.as_slice() != b".."
+    {
+        parts.push(decode_filename(&current));
+    }
+
+    parts.join("/")
+}
+
+/// CP932 を考慮して単一ファイル名コンポーネントをデコードする。
+///
+/// `EXT_HEADER_FILENAME` はパスではなくファイル名単体を格納するため、
+/// パス区切り文字 (`\`, `/`, `\xFF`) は `_` に置換してコンポーネントの
+/// 分割・パストラバーサルを防ぐ。
+fn decode_cp932_filename_single(data: &[u8]) -> String {
+    let mut sanitized: Vec<u8> = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        let b = data[i];
+        if is_cp932_lead(b) {
+            sanitized.push(b);
+            if i + 1 < data.len() {
+                sanitized.push(data[i + 1]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if b == b'/' || b == b'\\' || b == 0xFF {
+            sanitized.push(b'_');
+            i += 1;
+        } else if b == 0x00 {
+            break;
+        } else {
+            sanitized.push(b);
+            i += 1;
+        }
+    }
+    decode_filename(&sanitized)
+}
+
+/// ヘッダーからアーカイブ内パスを CP932 を考慮してデコードする。
+///
+/// Level 0/1: `header.filename` に生バイトのフルパスが格納されている。
+/// Level 2/3: extra headers の `EXT_HEADER_PATH` (0x02) にディレクトリ、
+///            `EXT_HEADER_FILENAME` (0x01) にファイル名が格納される。
+fn decode_lzh_path(header: &delharc::LhaHeader) -> String {
+    let mut ext_filename: Option<Vec<u8>> = None;
+    let mut ext_path: Option<Vec<u8>> = None;
+
+    for extra in header.iter_extra() {
+        match extra {
+            [EXT_HEADER_FILENAME, data @ ..] => {
+                ext_filename = Some(data.to_vec());
+            }
+            [EXT_HEADER_PATH, data @ ..] => {
+                ext_path = Some(data.to_vec());
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(filename_bytes) = ext_filename {
+        // Level 2/3: extra header からファイル名を取得
+        // NUL 終端まで取得してから単一コンポーネントとしてデコード
+        let fname = if let Some(nul) = filename_bytes.iter().position(|&b| b == 0) {
+            &filename_bytes[..nul]
+        } else {
+            &filename_bytes[..]
+        };
+
+        let mut path = if let Some(ref dir_bytes) = ext_path {
+            decode_cp932_path_bytes(dir_bytes)
+        } else {
+            String::new()
+        };
+
+        if !fname.is_empty() && fname != b"." && fname != b".." {
+            if !path.is_empty() {
+                path.push('/');
+            }
+            path.push_str(&decode_cp932_filename_single(fname));
+        }
+
+        path
+    } else {
+        // Level 0/1: header.filename にフルパスが格納されている
+        decode_cp932_path_bytes(&header.filename)
+    }
+}
+
+/// アーカイブ内パスを正規化する（バックスラッシュをスラッシュに変換し末尾スラッシュを除去）。
+fn normalize_path(path: &str) -> String {
+    path.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+/// `TimestampResult` を `Option<SystemTime>` に変換する。
+fn ts_to_system_time(ts: delharc::TimestampResult) -> Option<SystemTime> {
+    ts.to_utc().map(SystemTime::from)
+}
+
+/// LZH アーカイブの全エントリを列挙して返す。
+fn read_all_entries(archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+    let mut reader = delharc::parse_file(archive_path).map_err(AppError::Io)?;
+
+    let mut entries = Vec::new();
+
+    loop {
+        let path_str = normalize_path(&decode_lzh_path(reader.header()));
+
+        if !path_str.is_empty() {
+            let is_dir = reader.header().is_directory();
+            let size = reader.header().original_size;
+            let compressed_size = reader.header().compressed_size;
+            let last_modified = ts_to_system_time(reader.header().parse_last_modified());
+
+            entries.push(ArchiveEntry {
+                name: path_str.clone(),
+                path: path_str,
+                is_dir,
+                size,
+                compressed_size,
+                last_modified,
+            });
+        }
+
+        if !reader
+            .next_file()
+            .map_err(|e| AppError::ArchiveError(e.to_string()))?
+        {
+            break;
+        }
+    }
+
+    Ok(entries)
+}
+
+impl ArchiveProvider for LzhArchiveProvider {
+    fn supported_extensions(&self) -> &[&str] {
+        &["lzh", "lha"]
+    }
+
+    fn list_entries(&self, archive_path: &Path) -> Result<Vec<ArchiveEntry>, AppError> {
+        read_all_entries(archive_path)
+    }
+
+    fn list_directory(
+        &self,
+        archive_path: &Path,
+        internal_path: &Path,
+    ) -> Result<Vec<ArchiveEntry>, AppError> {
+        let target_dir = normalize_path(&internal_path.to_string_lossy().replace('\\', "/"));
+        let target_prefix = if target_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", target_dir)
+        };
+
+        let all_entries = read_all_entries(archive_path)?;
+        let mut seen = HashSet::new();
+        let mut entries: Vec<ArchiveEntry> = all_entries
+            .into_iter()
+            .filter_map(|entry| {
+                let full = &entry.path;
+                if !target_prefix.is_empty() && !full.starts_with(&target_prefix) {
+                    return None;
+                }
+
+                let relative = &full[target_prefix.len()..];
+                if relative.is_empty() {
+                    return None;
+                }
+
+                if let Some(slash_pos) = relative.find('/') {
+                    let dir_name = &relative[..slash_pos];
+                    if dir_name.is_empty() {
+                        return None;
+                    }
+                    Some(ArchiveEntry {
+                        name: dir_name.to_string(),
+                        path: format!("{}{}", target_prefix, dir_name),
+                        is_dir: true,
+                        size: 0,
+                        compressed_size: 0,
+                        last_modified: None,
+                    })
+                } else {
+                    Some(ArchiveEntry {
+                        name: relative.to_string(),
+                        path: full.clone(),
+                        is_dir: entry.is_dir,
+                        size: entry.size,
+                        compressed_size: entry.compressed_size,
+                        last_modified: entry.last_modified,
+                    })
+                }
+            })
+            .filter(|e| seen.insert(e.name.clone()))
+            .collect();
+
+        entries.sort_by(|a, b| {
+            if a.is_dir != b.is_dir {
+                return b.is_dir.cmp(&a.is_dir);
+            }
+            a.name.cmp(&b.name)
+        });
+
+        Ok(entries)
+    }
+
+    fn exists(&self, archive_path: &Path, entry_path: &Path) -> bool {
+        let path_str = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
+        if path_str.is_empty() {
+            return true;
+        }
+
+        let Ok(entries) = read_all_entries(archive_path) else {
+            return false;
+        };
+
+        if entries.iter().any(|e| e.path == path_str) {
+            return true;
+        }
+
+        let dir_prefix = format!("{}/", path_str);
+        entries.iter().any(|e| e.path.starts_with(&dir_prefix))
+    }
+
+    #[cfg(feature = "file-viewer")]
+    fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
+        let target = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
+
+        let mut reader = delharc::parse_file(archive_path).map_err(AppError::Io)?;
+
+        loop {
+            let path_str = normalize_path(&decode_lzh_path(reader.header()));
+
+            if path_str == target {
+                let mut buf = Vec::new();
+                reader.read_to_end(&mut buf).map_err(AppError::Io)?;
+                return Ok(buf);
+            }
+
+            if !reader
+                .next_file()
+                .map_err(|e| AppError::ArchiveError(e.to_string()))?
+            {
+                break;
+            }
+        }
+
+        Err(AppError::ArchiveError(format!("Entry not found: {target}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_path() -> std::path::PathBuf {
+        let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        path.push("tests/fixtures/test.lzh");
+        path
+    }
+
+    // --- decode_cp932_path_bytes のユニットテスト ---
+
+    #[test]
+    fn test_decode_cp932_path_bytes_ascii() {
+        assert_eq!(decode_cp932_path_bytes(b"hello.txt"), "hello.txt");
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_backslash_separator() {
+        assert_eq!(
+            decode_cp932_path_bytes(b"subdir\\hello.txt"),
+            "subdir/hello.txt"
+        );
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_slash_separator() {
+        assert_eq!(
+            decode_cp932_path_bytes(b"subdir/hello.txt"),
+            "subdir/hello.txt"
+        );
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_0xff_separator() {
+        assert_eq!(
+            decode_cp932_path_bytes(b"dir\xFFfile.txt"),
+            "dir/file.txt"
+        );
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_cp932_0x5c_trail() {
+        // CP932 の「表」= 0x95 0x5C: 後続バイト 0x5C をパス区切りと誤認してはいけない
+        let bytes: &[u8] = &[0x95, 0x5C, 0x2E, 0x74, 0x78, 0x74]; // 表.txt
+        let result = decode_cp932_path_bytes(bytes);
+        assert_eq!(result, "表.txt");
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_cp932_dir_with_0x5c() {
+        // CP932 の「表\hello.txt」: ディレクトリ「表」とファイル「hello.txt」に分かれる
+        // 「表」= 0x95 0x5C, 「\」= 0x5C（パス区切り）
+        // ただし先行バイト 0x95 の後の 0x5C は後続バイトなので区切らない
+        // 次の 0x5C は単独の ASCII バックスラッシュなので区切り
+        let bytes: &[u8] = &[
+            0x95, 0x5C, // 表 (CP932)
+            0x5C, // \ (ASCII パス区切り)
+            b'h', b'e', b'l', b'l', b'o', b'.', b't', b'x', b't',
+        ];
+        let result = decode_cp932_path_bytes(bytes);
+        assert_eq!(result, "表/hello.txt");
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_percent_literal() {
+        // ファイル名に % が含まれる場合: そのまま通過すること（percent decode しない）
+        assert_eq!(decode_cp932_path_bytes(b"a%2Fb.txt"), "a%2Fb.txt");
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_dotdot_stripped() {
+        // .. コンポーネントはパストラバーサル防止のため除外
+        assert_eq!(decode_cp932_path_bytes(b"../etc/passwd"), "etc/passwd");
+    }
+
+    #[test]
+    fn test_decode_cp932_path_bytes_dot_stripped() {
+        assert_eq!(decode_cp932_path_bytes(b"./hello.txt"), "hello.txt");
+    }
+
+    // --- decode_cp932_filename_single のユニットテスト ---
+
+    #[test]
+    fn test_decode_cp932_filename_single_plain() {
+        assert_eq!(decode_cp932_filename_single(b"hello.txt"), "hello.txt");
+    }
+
+    #[test]
+    fn test_decode_cp932_filename_single_separator_replaced() {
+        // パス区切りを含む場合は _ に置換（パストラバーサル防止）
+        assert_eq!(decode_cp932_filename_single(b"a/b.txt"), "a_b.txt");
+        assert_eq!(decode_cp932_filename_single(b"a\\b.txt"), "a_b.txt");
+        assert_eq!(decode_cp932_filename_single(b"a\xFFb.txt"), "a_b.txt");
+    }
+
+    #[test]
+    fn test_decode_cp932_filename_single_cp932_0x5c_preserved() {
+        // CP932「表」(0x95 0x5C) の後続バイト 0x5C は _ に置換されてはいけない
+        let bytes: &[u8] = &[0x95, 0x5C, 0x2E, 0x74, 0x78, 0x74]; // 表.txt
+        assert_eq!(decode_cp932_filename_single(bytes), "表.txt");
+    }
+
+    // --- LzhArchiveProvider の統合テスト ---
+
+    #[test]
+    fn test_supports() {
+        let provider = LzhArchiveProvider;
+        assert!(provider.supports(Path::new("archive.lzh")));
+        assert!(provider.supports(Path::new("archive.lha")));
+        assert!(provider.supports(Path::new("ARCHIVE.LZH")));
+        assert!(!provider.supports(Path::new("file.zip")));
+    }
+
+    #[test]
+    fn test_lzh_list_entries() {
+        let path = fixture_path();
+        let provider = LzhArchiveProvider;
+        let entries = provider.list_entries(&path).unwrap();
+        assert!(!entries.is_empty(), "LZH should have at least one entry");
+        let has_hello = entries
+            .iter()
+            .any(|e| e.name.to_lowercase().ends_with("hello.txt"));
+        assert!(
+            has_hello,
+            "Should contain hello.txt, entries: {:?}",
+            entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_lzh_list_directory_root() {
+        let path = fixture_path();
+        let provider = LzhArchiveProvider;
+        let entries = provider.list_directory(&path, Path::new("")).unwrap();
+        assert!(!entries.is_empty());
+    }
+
+    #[test]
+    fn test_lzh_list_directory_subdir() {
+        let path = fixture_path();
+        let provider = LzhArchiveProvider;
+        let root = provider.list_directory(&path, Path::new("")).unwrap();
+        if let Some(dir) = root.iter().find(|e| e.is_dir) {
+            let sub = provider
+                .list_directory(&path, Path::new(&dir.path))
+                .unwrap();
+            assert!(!sub.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_lzh_exists_root() {
+        let path = fixture_path();
+        let provider = LzhArchiveProvider;
+        assert!(provider.exists(&path, Path::new("")));
+    }
+
+    #[test]
+    fn test_lzh_exists_entry() {
+        let path = fixture_path();
+        let provider = LzhArchiveProvider;
+        let entries = provider.list_entries(&path).unwrap();
+        if let Some(entry) = entries.first() {
+            assert!(provider.exists(&path, Path::new(&entry.path)));
+        }
+        assert!(!provider.exists(&path, Path::new("NONEXISTENT_XYZ.TXT")));
+    }
+
+    #[test]
+    fn test_lzh_implicit_directories() {
+        let path = fixture_path();
+        let provider = LzhArchiveProvider;
+        let entries = provider.list_entries(&path).unwrap();
+        if entries.iter().any(|e| e.path.contains('/')) {
+            let root = provider.list_directory(&path, Path::new("")).unwrap();
+            let dirs: Vec<_> = root.iter().filter(|e| e.is_dir).collect();
+            assert!(!dirs.is_empty(), "Should have at least one directory entry");
+        }
+    }
+
+    #[cfg(feature = "file-viewer")]
+    #[test]
+    fn test_lzh_read_entry() {
+        let path = fixture_path();
+        let provider = LzhArchiveProvider;
+        let entries = provider.list_entries(&path).unwrap();
+        if let Some(file_entry) = entries.iter().find(|e| !e.is_dir) {
+            let content = provider
+                .read_entry(&path, Path::new(&file_entry.path))
+                .unwrap();
+            assert!(!content.is_empty());
+        }
+    }
+}

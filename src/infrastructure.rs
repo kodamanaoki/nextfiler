@@ -11,6 +11,7 @@ pub mod i18n;
 pub mod iso_provider;
 pub mod local_filesystem;
 pub mod lz4_provider;
+pub mod lzh_provider;
 pub mod onedrive_filesystem;
 pub mod rar_provider;
 pub mod sevenz_provider;
