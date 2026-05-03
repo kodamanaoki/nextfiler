@@ -702,7 +702,10 @@ mod tests {
         let root = provider
             .list_directory(&archive_path, Path::new(""))
             .unwrap();
-        let dir_entry = root.iter().find(|e| e.name == "folder" && e.is_dir).unwrap();
+        let dir_entry = root
+            .iter()
+            .find(|e| e.name == "folder" && e.is_dir)
+            .unwrap();
         assert_eq!(
             dir_entry.last_modified,
             Some(UNIX_EPOCH + Duration::from_secs(TEST_MTIME)),
