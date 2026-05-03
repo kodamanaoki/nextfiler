@@ -584,33 +584,63 @@ mod tests {
         let archive_path = temp_dir.path().join("test.tar.gz");
         create_tar_gz(&archive_path, &make_raw_tar());
         let provider = TarArchiveProvider;
-        let root = provider.list_directory(&archive_path, Path::new("")).unwrap();
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .unwrap();
         let file_entry = root.iter().find(|e| e.name == "hello.txt").unwrap();
-        assert_eq!(file_entry.last_modified, Some(expected_mtime), "tar.gz file last_modified");
-        let sub = provider.list_directory(&archive_path, Path::new("folder")).unwrap();
+        assert_eq!(
+            file_entry.last_modified,
+            Some(expected_mtime),
+            "tar.gz file last_modified"
+        );
+        let sub = provider
+            .list_directory(&archive_path, Path::new("folder"))
+            .unwrap();
         let inner = sub.iter().find(|e| e.name == "inner.txt").unwrap();
-        assert_eq!(inner.last_modified, Some(expected_mtime), "tar.gz subdir file last_modified");
+        assert_eq!(
+            inner.last_modified,
+            Some(expected_mtime),
+            "tar.gz subdir file last_modified"
+        );
 
         // tar.bz2
         let archive_path = temp_dir.path().join("test.tar.bz2");
         create_tar_bz2(&archive_path, &make_raw_tar());
-        let root = provider.list_directory(&archive_path, Path::new("")).unwrap();
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .unwrap();
         let file_entry = root.iter().find(|e| e.name == "hello.txt").unwrap();
-        assert_eq!(file_entry.last_modified, Some(expected_mtime), "tar.bz2 file last_modified");
+        assert_eq!(
+            file_entry.last_modified,
+            Some(expected_mtime),
+            "tar.bz2 file last_modified"
+        );
 
         // tar.xz
         let archive_path = temp_dir.path().join("test.tar.xz");
         create_tar_xz(&archive_path, &make_raw_tar());
-        let root = provider.list_directory(&archive_path, Path::new("")).unwrap();
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .unwrap();
         let file_entry = root.iter().find(|e| e.name == "hello.txt").unwrap();
-        assert_eq!(file_entry.last_modified, Some(expected_mtime), "tar.xz file last_modified");
+        assert_eq!(
+            file_entry.last_modified,
+            Some(expected_mtime),
+            "tar.xz file last_modified"
+        );
 
         // tar.zst
         let archive_path = temp_dir.path().join("test.tar.zst");
         create_tar_zst(&archive_path, &make_raw_tar());
-        let root = provider.list_directory(&archive_path, Path::new("")).unwrap();
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .unwrap();
         let file_entry = root.iter().find(|e| e.name == "hello.txt").unwrap();
-        assert_eq!(file_entry.last_modified, Some(expected_mtime), "tar.zst file last_modified");
+        assert_eq!(
+            file_entry.last_modified,
+            Some(expected_mtime),
+            "tar.zst file last_modified"
+        );
     }
 
     #[test]
@@ -620,7 +650,9 @@ mod tests {
         create_tar_gz(&archive_path, &make_raw_tar_implicit_dirs());
 
         let provider = TarArchiveProvider;
-        let root = provider.list_directory(&archive_path, Path::new("")).unwrap();
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .unwrap();
         // 暗黙ディレクトリはヘッダーを持たないため last_modified は None
         let dir_entry = root.iter().find(|e| e.name == "a" && e.is_dir).unwrap();
         assert_eq!(dir_entry.last_modified, None);
