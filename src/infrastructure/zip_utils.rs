@@ -10,6 +10,100 @@ pub fn normalize_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
+/// ZIP エントリ名のバイト列を文字列にデコードする。
+///
+/// 1. UTF-8 として妥当 (UTF-8 フラグありか ASCII のみ) → そのまま UTF-8 として返す
+/// 2. それ以外 → 実行環境の ANSI コードページ (CP_ACP) でデコードする
+///
+/// ZIP 仕様はファイル名のエンコーディングを規定しておらず、UTF-8 フラグ (汎用ビット 11) が
+/// 立っていない場合は作成側 OS のロケールに依存する。日本語 Windows で作られた ZIP は
+/// CP932 (Shift-JIS) でエンコードされていることが多いが、英語 Windows なら CP1252 など
+/// ロケール依存となるため、ハードコードせず実行環境の ACP に委ねる。
+pub fn decode_entry_name(raw: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_string();
+    }
+    acp_bytes_to_string(raw)
+}
+
+/// 実行環境の ANSI コードページ (CP_ACP) のバイト列を UTF-8 文字列に変換する。
+fn acp_bytes_to_string(bytes: &[u8]) -> String {
+    use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+
+    if bytes.is_empty() {
+        return String::new();
+    }
+
+    const CP_ACP: u32 = 0;
+
+    unsafe {
+        let wide_len = MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None);
+        if wide_len <= 0 {
+            return String::from_utf8_lossy(bytes).to_string();
+        }
+
+        let mut wide_buf = vec![0u16; wide_len as usize];
+        MultiByteToWideChar(
+            CP_ACP,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide_buf),
+        );
+
+        String::from_utf16_lossy(&wide_buf)
+    }
+}
+
+/// UTF-16 文字列を実行環境の ANSI コードページ (CP_ACP) のバイト列に変換する。
+/// テストで実行環境のロケールに合わせてエンコードされたバイト列を生成するために使用する。
+///
+/// 「best fit」フォールバック (近似文字への置換) は信頼できないため `WC_NO_BEST_FIT_CHARS` を
+/// 指定し、未マッピング文字があれば `None` を返す。
+#[cfg(test)]
+pub(crate) fn string_to_acp_bytes(s: &str) -> Option<Vec<u8>> {
+    use windows::Win32::Globalization::{WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
+    use windows::core::PCSTR;
+
+    if s.is_empty() {
+        return Some(Vec::new());
+    }
+
+    const CP_ACP: u32 = 0;
+
+    let wide: Vec<u16> = s.encode_utf16().collect();
+
+    unsafe {
+        // windows-0.62 の `windows_core::BOOL` は `i32` 型エイリアス。0 が FALSE。
+        let mut used_default: windows::core::BOOL = 0;
+        let needed = WideCharToMultiByte(
+            CP_ACP,
+            WC_NO_BEST_FIT_CHARS,
+            &wide,
+            None,
+            PCSTR::null(),
+            Some(&mut used_default as *mut _),
+        );
+        if needed <= 0 || used_default != 0 {
+            return None;
+        }
+
+        let mut buf = vec![0u8; needed as usize];
+        let written = WideCharToMultiByte(
+            CP_ACP,
+            WC_NO_BEST_FIT_CHARS,
+            &wide,
+            Some(&mut buf),
+            PCSTR::null(),
+            Some(&mut used_default as *mut _),
+        );
+        if written <= 0 || used_default != 0 {
+            return None;
+        }
+        buf.truncate(written as usize);
+        Some(buf)
+    }
+}
+
 /// zip::DateTime を SystemTime に変換する
 pub fn zip_datetime_to_system_time(dt: zip::DateTime) -> Option<SystemTime> {
     use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
@@ -63,5 +157,37 @@ mod tests {
             normalize_path("path/already/normalized"),
             "path/already/normalized"
         );
+    }
+
+    #[test]
+    fn test_decode_entry_name_ascii() {
+        assert_eq!(decode_entry_name(b"hello.txt"), "hello.txt");
+    }
+
+    #[test]
+    fn test_decode_entry_name_valid_utf8() {
+        // UTF-8 で表現された日本語ファイル名 (UTF-8 フラグ付き ZIP 相当)
+        let utf8 = "日本語.txt".as_bytes();
+        assert_eq!(decode_entry_name(utf8), "日本語.txt");
+    }
+
+    #[test]
+    fn test_decode_entry_name_acp_round_trip() {
+        // 実行環境の ACP で表現可能な文字を選ぶ。"Café" は CP1252 / CP932 / CP936 等で表現可能。
+        // ACP で表現できないロケールではテストをスキップする (string_to_acp_bytes が None を返す)。
+        let original = "Café.txt";
+        let Some(acp_bytes) = super::string_to_acp_bytes(original) else {
+            eprintln!("skip: 実行環境の ACP では '{}' を表現できない", original);
+            return;
+        };
+
+        // ACP バイト列が UTF-8 として無効でなければテストの前提を満たさない (ACP=UTF-8 環境)。
+        // 無効 UTF-8 のときのみ ACP デコード経路を検証できる。
+        if std::str::from_utf8(&acp_bytes).is_ok() {
+            eprintln!("skip: ACP=UTF-8 環境のためフォールバック経路を検証できない");
+            return;
+        }
+
+        assert_eq!(decode_entry_name(&acp_bytes), original);
     }
 }
