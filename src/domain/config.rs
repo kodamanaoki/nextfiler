@@ -38,6 +38,16 @@ pub struct AppConfig {
     pub sharepoint: Option<SharePointConfig>,
     pub onedrive: Option<OneDriveConfig>,
     pub registered_folders: Option<Vec<RegisteredFolder>>,
+    /// ZIP のエントリ名復号に使う Windows コードページ番号。
+    ///
+    /// ZIP 仕様は UTF-8 フラグ未設定時のファイル名エンコーディングを規定しておらず、
+    /// 作成側 OS のロケールに依存する (日本語 Windows なら CP932、英語 Windows なら CP1252 など)。
+    /// 閲覧者の実行環境 (`CP_ACP`) を毎回参照するとロケールに暗黙依存してしまうため、
+    /// 明示的に設定として保持する。
+    ///
+    /// `None` の場合、初回起動時にシステムの ANSI コードページを取得してこのフィールドに
+    /// 保存する。例: 932 (CP932/Shift-JIS), 437 (CP437), 1252 (Windows-1252), 65001 (UTF-8)。
+    pub zip_filename_encoding: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

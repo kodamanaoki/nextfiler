@@ -8,8 +8,28 @@ use std::io::Read;
 use std::path::Path;
 use zip::read::ZipArchive;
 
-#[derive(Default)]
-pub struct ZipArchiveProvider;
+/// UTF-8 を表す Windows コードページ番号 (`CP_UTF8`)。
+/// `ZipArchiveProvider` のデフォルト値および設定未指定時のフォールバックに使用する。
+const CP_UTF8: u32 = 65001;
+
+pub struct ZipArchiveProvider {
+    /// UTF-8 フラグ未設定エントリ名の復号に使うコードページ番号。
+    code_page: u32,
+}
+
+impl ZipArchiveProvider {
+    pub fn new(code_page: u32) -> Self {
+        Self { code_page }
+    }
+}
+
+impl Default for ZipArchiveProvider {
+    /// 設定なしで構築されるテスト・後方互換用フォールバック。
+    /// UTF-8 を仮定するため、ASCII / UTF-8 ファイル名のみで構成された ZIP は問題なく扱える。
+    fn default() -> Self {
+        Self::new(CP_UTF8)
+    }
+}
 
 impl ArchiveProvider for ZipArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
@@ -28,8 +48,8 @@ impl ArchiveProvider for ZipArchiveProvider {
                 .map_err(|e| AppError::ArchiveError(e.to_string()))?;
             // UTF-8 フラグのない Shift-JIS 等のエントリ名にも対応するため、
             // name() (zip クレートが CP437 で復号した文字列) ではなく
-            // 生バイト列を取得して実行環境の ACP / UTF-8 で復号する。
-            let name = zip_utils::decode_entry_name(file.name_raw());
+            // 生バイト列を取得して設定済みコードページ / UTF-8 で復号する。
+            let name = zip_utils::decode_entry_name(file.name_raw(), self.code_page);
 
             // Ignore macOS metadata
             if zip_utils::is_macosx_metadata(&name) {
@@ -80,7 +100,7 @@ impl ArchiveProvider for ZipArchiveProvider {
         let mut raw_entries = Vec::new();
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name = zip_utils::decode_entry_name(file.name_raw());
+                let name = zip_utils::decode_entry_name(file.name_raw(), self.code_page);
                 if !zip_utils::is_macosx_metadata(&name) && name.starts_with(&target_prefix) {
                     let last_modified = file
                         .last_modified()
@@ -196,7 +216,7 @@ impl ArchiveProvider for ZipArchiveProvider {
         // のいずれかに該当するか確認する。
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name = zip_utils::decode_entry_name(file.name_raw());
+                let name = zip_utils::decode_entry_name(file.name_raw(), self.code_page);
                 if name == path_str || name == dir_path || name.starts_with(&dir_path) {
                     return true;
                 }
@@ -219,7 +239,7 @@ impl ArchiveProvider for ZipArchiveProvider {
         let mut found_index: Option<usize> = None;
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name = zip_utils::decode_entry_name(file.name_raw());
+                let name = zip_utils::decode_entry_name(file.name_raw(), self.code_page);
                 if name == path_str {
                     found_index = Some(i);
                     break;
@@ -271,7 +291,7 @@ mod tests {
         zip.finish().unwrap();
 
         // Test Provider
-        let provider = ZipArchiveProvider;
+        let provider = ZipArchiveProvider::default();
 
         // list_entries
         let entries = provider
@@ -337,7 +357,7 @@ mod tests {
         zip.finish().unwrap();
 
         // Test Provider
-        let provider = ZipArchiveProvider;
+        let provider = ZipArchiveProvider::default();
 
         // exists
         assert!(
@@ -408,7 +428,7 @@ mod tests {
         zip.finish().unwrap();
 
         // Test Provider
-        let provider = ZipArchiveProvider;
+        let provider = ZipArchiveProvider::default();
 
         // 1. list_entries should not contain __MACOSX
         let all_entries = provider.list_entries(&zip_path).unwrap();
@@ -540,7 +560,7 @@ mod tests {
         zip.write_all(b"content").unwrap();
         zip.finish().unwrap();
 
-        let provider = ZipArchiveProvider;
+        let provider = ZipArchiveProvider::default();
 
         let entries = provider.list_entries(&zip_path).unwrap();
         assert!(
@@ -556,38 +576,34 @@ mod tests {
     }
 
     #[test]
-    fn test_zip_provider_acp_encoded_filename() {
-        // UTF-8 フラグなしで実行環境の ACP に従ってエンコードされたファイル名が
-        // 正しく UTF-8 文字列に復号されることを確認する。
-        // ACP=UTF-8 環境 (Windows 11 の一部設定) や、ACP で表現できない文字の環境では
-        // 検証経路がないためテストをスキップする。
+    fn test_zip_provider_cp932_encoded_filename() {
+        // UTF-8 フラグなしで CP932 (Shift-JIS) でエンコードされた "日本語.txt" の固定バイト列を
+        // 含む ZIP を組み立て、CP932 設定の ZipArchiveProvider が UTF-8 文字列に復号することを
+        // 確認する (実行環境のロケールに依存しない)。
         use std::fs;
 
-        let original = "Café.txt";
-        let Some(acp_bytes) = zip_utils::string_to_acp_bytes(original) else {
-            eprintln!("skip: 実行環境の ACP では '{}' を表現できない", original);
-            return;
-        };
-        if std::str::from_utf8(&acp_bytes).is_ok() {
-            eprintln!("skip: ACP=UTF-8 環境のためフォールバック経路を検証できない");
-            return;
-        }
+        // 日(0x93 0xFA) 本(0x96 0x7B) 語(0x8C 0xEA) .txt
+        let cp932_name: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea.txt";
+        assert!(
+            std::str::from_utf8(cp932_name).is_err(),
+            "前提: CP932 バイト列は UTF-8 として無効"
+        );
 
         let content: &[u8] = b"hello";
-        let zip_bytes = build_legacy_zip(&[(acp_bytes.as_slice(), content)]);
+        let zip_bytes = build_legacy_zip(&[(cp932_name, content)]);
 
         let temp_dir = tempfile::tempdir().unwrap();
-        let zip_path = temp_dir.path().join("acp.zip");
+        let zip_path = temp_dir.path().join("cp932.zip");
         fs::write(&zip_path, &zip_bytes).unwrap();
 
-        let provider = ZipArchiveProvider;
+        let provider = ZipArchiveProvider::new(932);
 
         // list_entries
         let entries = provider
             .list_entries(&zip_path)
             .expect("list_entries failed");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, original);
+        assert_eq!(entries[0].name, "日本語.txt");
         assert!(!entries[0].is_dir);
         assert_eq!(entries[0].size, content.len() as u64);
 
@@ -596,20 +612,49 @@ mod tests {
             .list_directory(&zip_path, Path::new(""))
             .expect("list_directory failed");
         assert_eq!(root.len(), 1);
-        assert_eq!(root[0].name, original);
+        assert_eq!(root[0].name, "日本語.txt");
 
-        // exists: 完全一致 / 存在しないエントリ
-        assert!(provider.exists(&zip_path, Path::new(original)));
+        // exists / read_entry も復号後の名前で動作する
+        assert!(provider.exists(&zip_path, Path::new("日本語.txt")));
         assert!(!provider.exists(&zip_path, Path::new("nonexistent.txt")));
 
-        // read_entry: 内容が読み出せること
         #[cfg(feature = "file-viewer")]
         {
             let read = provider
-                .read_entry(&zip_path, Path::new(original))
+                .read_entry(&zip_path, Path::new("日本語.txt"))
                 .expect("read_entry failed");
             assert_eq!(read, content);
         }
+    }
+
+    #[test]
+    fn test_zip_provider_cp437_box_drawing_filename() {
+        // UTF-8 フラグなしで CP437 でエンコードされた罫線文字 0xB3 = '│' を含むファイル名の
+        // 旧来の DOS-era ZIP を CP437 設定の Provider が復号できることを確認する。
+        use std::fs;
+
+        // 罫線文字 '│' (CP437 0xB3) + ".txt"
+        let cp437_name: &[u8] = b"\xb3.txt";
+        assert!(
+            std::str::from_utf8(cp437_name).is_err(),
+            "前提: CP437 0xB3 は UTF-8 として無効"
+        );
+
+        let zip_bytes = build_legacy_zip(&[(cp437_name, b"hi")]);
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("cp437.zip");
+        fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let provider = ZipArchiveProvider::new(437);
+
+        let entries = provider
+            .list_entries(&zip_path)
+            .expect("list_entries failed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "│.txt");
+
+        assert!(provider.exists(&zip_path, Path::new("│.txt")));
     }
 
     #[test]
@@ -634,7 +679,7 @@ mod tests {
 
         zip.finish().unwrap();
 
-        let provider = ZipArchiveProvider;
+        let provider = ZipArchiveProvider::default();
         let entries = provider
             .list_directory(&zip_path, Path::new(""))
             .expect("list_directory failed");
