@@ -34,6 +34,7 @@ fn open_tar(archive_path: &Path) -> Result<tar::Archive<Box<dyn std::io::Read>>,
         .ok_or_else(|| AppError::ArchiveError("Unknown archive extension".to_string()))?;
     let file = File::open(archive_path).map_err(AppError::Io)?;
     let reader: Box<dyn std::io::Read> = match ext.as_str() {
+        "tar" => Box::new(file),
         "tar.gz" | "tgz" => Box::new(GzDecoder::new(file)),
         "tar.bz2" | "tbz2" => Box::new(BzDecoder::new(file)),
         "tar.xz" | "txz" => Box::new(XzDecoder::new(file)),
@@ -51,7 +52,8 @@ fn open_tar(archive_path: &Path) -> Result<tar::Archive<Box<dyn std::io::Read>>,
 impl ArchiveProvider for TarArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
         &[
-            "tar.gz", "tgz", "tar.bz2", "tbz2", "tar.xz", "txz", "tar.zst", "tar.lz4", "tlz4",
+            "tar", "tar.gz", "tgz", "tar.bz2", "tbz2", "tar.xz", "txz", "tar.zst", "tar.lz4",
+            "tlz4",
         ]
     }
 
@@ -555,6 +557,41 @@ mod tests {
     }
 
     #[test]
+    fn test_tar_plain_integration() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.tar");
+        let raw = make_raw_tar();
+        std::fs::write(&archive_path, &raw).unwrap();
+
+        let provider = TarArchiveProvider;
+
+        assert!(provider.supports(&archive_path));
+
+        let entries = provider.list_entries(&archive_path).expect("list_entries");
+        assert!(entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
+        assert!(entries.iter().any(|e| e.name == "folder" && e.is_dir));
+        assert!(entries.iter().any(|e| e.name == "folder/inner.txt" && !e.is_dir));
+
+        assert!(provider.exists(&archive_path, Path::new("hello.txt")));
+        assert!(provider.exists(&archive_path, Path::new("folder")));
+        assert!(provider.exists(&archive_path, Path::new("folder/inner.txt")));
+        assert!(!provider.exists(&archive_path, Path::new("nonexistent")));
+
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .expect("list root");
+        assert_eq!(root.len(), 2);
+        assert!(root.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
+        assert!(root.iter().any(|e| e.name == "folder" && e.is_dir));
+
+        let sub = provider
+            .list_directory(&archive_path, Path::new("folder"))
+            .expect("list folder");
+        assert_eq!(sub.len(), 1);
+        assert!(sub.iter().any(|e| e.name == "inner.txt" && !e.is_dir));
+    }
+
+    #[test]
     fn test_supports_compound_extensions() {
         let provider = TarArchiveProvider;
 
@@ -576,7 +613,7 @@ mod tests {
         // Non-matching
         assert!(!provider.supports(Path::new("file.zip")));
         assert!(!provider.supports(Path::new("file.gz"))); // 単純な.gzはtar系ではない
-        assert!(!provider.supports(Path::new("file.tar"))); // 非圧縮tarは対象外
+        assert!(provider.supports(Path::new("file.tar")));
         assert!(!provider.supports(Path::new("file.txt")));
     }
 
