@@ -570,7 +570,11 @@ mod tests {
         let entries = provider.list_entries(&archive_path).expect("list_entries");
         assert!(entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
         assert!(entries.iter().any(|e| e.name == "folder" && e.is_dir));
-        assert!(entries.iter().any(|e| e.name == "folder/inner.txt" && !e.is_dir));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.name == "folder/inner.txt" && !e.is_dir)
+        );
 
         assert!(provider.exists(&archive_path, Path::new("hello.txt")));
         assert!(provider.exists(&archive_path, Path::new("folder")));
