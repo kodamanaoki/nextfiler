@@ -2,7 +2,7 @@ use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
 use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::File;
 #[cfg(feature = "file-viewer")]
 use std::io::Read;
@@ -177,9 +177,15 @@ impl ArchiveProvider for TarArchiveProvider {
                 }
             })
             .fold(
-                (HashSet::new(), Vec::new()),
+                (HashMap::<String, usize>::new(), Vec::<ArchiveEntry>::new()),
                 |(mut seen, mut acc), entry| {
-                    if seen.insert(entry.name.clone()) {
+                    if let Some(&pos) = seen.get(&entry.name) {
+                        // 暗黙ディレクトリが先に登録された場合、明示エントリの日時で補完
+                        if acc[pos].last_modified.is_none() && entry.last_modified.is_some() {
+                            acc[pos].last_modified = entry.last_modified;
+                        }
+                    } else {
+                        seen.insert(entry.name.clone(), acc.len());
                         acc.push(entry);
                     }
                     (seen, acc)
@@ -656,5 +662,51 @@ mod tests {
         // 暗黙ディレクトリはヘッダーを持たないため last_modified は None
         let dir_entry = root.iter().find(|e| e.name == "a" && e.is_dir).unwrap();
         assert_eq!(dir_entry.last_modified, None);
+    }
+
+    #[test]
+    fn test_explicit_dir_after_file_gets_mtime() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        // file が dir エントリより先に来る tar を手動で構築
+        let mut builder = tar::Builder::new(Vec::new());
+
+        // 1. folder/inner.txt を先に追加
+        let inner_data = b"Inner";
+        let mut inner_header = tar::Header::new_gnu();
+        inner_header.set_size(inner_data.len() as u64);
+        inner_header.set_mode(0o644);
+        inner_header.set_mtime(TEST_MTIME);
+        inner_header.set_cksum();
+        builder
+            .append_data(&mut inner_header, "folder/inner.txt", &inner_data[..])
+            .unwrap();
+
+        // 2. 明示的な folder/ エントリを後から追加
+        let mut dir_header = tar::Header::new_gnu();
+        dir_header.set_entry_type(tar::EntryType::Directory);
+        dir_header.set_size(0);
+        dir_header.set_mode(0o755);
+        dir_header.set_mtime(TEST_MTIME);
+        dir_header.set_cksum();
+        builder
+            .append_data(&mut dir_header, "folder/", std::io::empty())
+            .unwrap();
+
+        let raw_tar = builder.into_inner().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let archive_path = temp_dir.path().join("test.tar.gz");
+        create_tar_gz(&archive_path, &raw_tar);
+
+        let provider = TarArchiveProvider;
+        let root = provider
+            .list_directory(&archive_path, Path::new(""))
+            .unwrap();
+        let dir_entry = root.iter().find(|e| e.name == "folder" && e.is_dir).unwrap();
+        assert_eq!(
+            dir_entry.last_modified,
+            Some(UNIX_EPOCH + Duration::from_secs(TEST_MTIME)),
+            "明示的ディレクトリエントリの日時が後から補完されるべき"
+        );
     }
 }
