@@ -8,8 +8,28 @@ use std::io::Read;
 use std::path::Path;
 use zip::read::ZipArchive;
 
-#[derive(Default)]
-pub struct ZipArchiveProvider;
+/// UTF-8 を表す Windows コードページ番号 (`CP_UTF8`)。
+/// `ZipArchiveProvider` のデフォルト値および設定未指定時のフォールバックに使用する。
+const CP_UTF8: u32 = 65001;
+
+pub struct ZipArchiveProvider {
+    /// UTF-8 フラグ未設定エントリ名の復号に使うコードページ番号。
+    code_page: u32,
+}
+
+impl ZipArchiveProvider {
+    pub fn new(code_page: u32) -> Self {
+        Self { code_page }
+    }
+}
+
+impl Default for ZipArchiveProvider {
+    /// 設定なしで構築されるテスト・後方互換用フォールバック。
+    /// UTF-8 を仮定するため、ASCII / UTF-8 ファイル名のみで構成された ZIP は問題なく扱える。
+    fn default() -> Self {
+        Self::new(CP_UTF8)
+    }
+}
 
 impl ArchiveProvider for ZipArchiveProvider {
     fn supported_extensions(&self) -> &[&str] {
@@ -26,10 +46,12 @@ impl ArchiveProvider for ZipArchiveProvider {
             let file = archive
                 .by_index(i)
                 .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-            let name = file.name();
+            // UTF-8 フラグの有無に応じて、フラグありなら zip クレートの復号結果を採用、
+            // なしなら設定済みコードページで再復号する (詳細は decode_entry_name の doc 参照)。
+            let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
 
             // Ignore macOS metadata
-            if zip_utils::is_macosx_metadata(name) {
+            if zip_utils::is_macosx_metadata(&name) {
                 continue;
             }
 
@@ -38,8 +60,8 @@ impl ArchiveProvider for ZipArchiveProvider {
             let compressed_size = file.compressed_size();
 
             entries.push(ArchiveEntry {
-                name: name.to_string(), // ここでのnameはフルパス
-                path: name.to_string(),
+                name: name.clone(), // ここでのnameはフルパス
+                path: name,
                 is_dir,
                 size,
                 compressed_size,
@@ -77,7 +99,8 @@ impl ArchiveProvider for ZipArchiveProvider {
         let mut raw_entries = Vec::new();
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name = file.name().to_string();
+                let name =
+                    zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
                 if !zip_utils::is_macosx_metadata(&name) && name.starts_with(&target_prefix) {
                     let last_modified = file
                         .last_modified()
@@ -181,29 +204,23 @@ impl ArchiveProvider for ZipArchiveProvider {
             return true;
         }
 
-        // 1. 完全一致チェック
-        if archive.by_name(&path_str).is_ok() {
-            return true;
-        }
-
-        // 2. ディレクトリとしてのチェック（/を付与してチェック）
         let dir_path = if path_str.ends_with('/') {
             path_str.clone()
         } else {
             format!("{}/", path_str)
         };
 
-        if archive.by_name(&dir_path).is_ok() {
-            return true;
-        }
-
-        // 3. 暗黙的ディレクトリのチェック（サブエントリがあるか）
-        // 大きなアーカイブでは遅い可能性があるが、正確性のために全走査
+        // ZipArchive::by_name() は zip クレートが CP437 で復号した名前に対する検索のため、
+        // Shift-JIS 等の非 UTF-8 エントリには到達できない。
+        // 全エントリを走査してデコード後の名前で完全一致 / ディレクトリ一致 / 暗黙的ディレクトリ
+        // のいずれかに該当するか確認する。
         for i in 0..archive.len() {
-            if let Ok(file) = archive.by_index(i)
-                && file.name().starts_with(&dir_path)
-            {
-                return true;
+            if let Ok(file) = archive.by_index(i) {
+                let name =
+                    zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
+                if name == path_str || name == dir_path || name.starts_with(&dir_path) {
+                    return true;
+                }
             }
         }
 
@@ -217,8 +234,25 @@ impl ArchiveProvider for ZipArchiveProvider {
             ZipArchive::new(file).map_err(|e| AppError::ArchiveError(e.to_string()))?;
 
         let path_str = zip_utils::normalize_path(&entry_path.to_string_lossy());
+
+        // ZipArchive::by_name() は CP437 復号後の名前で検索されるため、Shift-JIS 等の
+        // エントリには到達できない。デコード後の名前と一致するインデックスを探す。
+        let mut found_index: Option<usize> = None;
+        for i in 0..archive.len() {
+            if let Ok(file) = archive.by_index(i) {
+                let name =
+                    zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
+                if name == path_str {
+                    found_index = Some(i);
+                    break;
+                }
+            }
+        }
+
+        let index = found_index
+            .ok_or_else(|| AppError::ArchiveError(format!("entry not found: {}", path_str)))?;
         let mut file = archive
-            .by_name(&path_str)
+            .by_index(index)
             .map_err(|e| AppError::ArchiveError(e.to_string()))?;
 
         let mut buffer = Vec::new();
@@ -259,7 +293,7 @@ mod tests {
         zip.finish().unwrap();
 
         // Test Provider
-        let provider = ZipArchiveProvider;
+        let provider = ZipArchiveProvider::default();
 
         // list_entries
         let entries = provider
@@ -325,7 +359,7 @@ mod tests {
         zip.finish().unwrap();
 
         // Test Provider
-        let provider = ZipArchiveProvider;
+        let provider = ZipArchiveProvider::default();
 
         // exists
         assert!(
@@ -396,7 +430,7 @@ mod tests {
         zip.finish().unwrap();
 
         // Test Provider
-        let provider = ZipArchiveProvider;
+        let provider = ZipArchiveProvider::default();
 
         // 1. list_entries should not contain __MACOSX
         let all_entries = provider.list_entries(&zip_path).unwrap();
@@ -423,6 +457,208 @@ mod tests {
         assert!(root_entries.iter().any(|e| e.name == "data"));
     }
 
+    /// 標準的な CRC-32 (ISO 3309 / ITU-T V.42 / 多項式 0xEDB88320) を計算する。
+    /// テストで生のバイナリ ZIP を組み立てるために使用する。
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFFFFFF;
+        for &byte in data {
+            crc ^= byte as u32;
+            for _ in 0..8 {
+                let mask = 0u32.wrapping_sub(crc & 1);
+                crc = (crc >> 1) ^ (0xEDB88320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// UTF-8 フラグ (汎用ビット 11) を立てずに、Stored 圧縮で ZIP バイナリを組み立てる。
+    /// `zip` クレートの書き込み API は UTF-8 フラグを自動で立ててしまうため、
+    /// 非 UTF-8 ファイル名の検証には生のバイナリを構築する必要がある。
+    fn build_legacy_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut data = Vec::new();
+        // (lfh_offset, crc, size, name)
+        let mut cd_records: Vec<(u32, u32, u32, &[u8])> = Vec::new();
+
+        for &(name, content) in entries {
+            let lfh_offset = data.len() as u32;
+            let crc = crc32(content);
+            let size = content.len() as u32;
+
+            // Local File Header
+            data.extend_from_slice(&0x04034b50u32.to_le_bytes()); // signature
+            data.extend_from_slice(&0x0014u16.to_le_bytes()); // version needed (2.0)
+            data.extend_from_slice(&0x0000u16.to_le_bytes()); // gp bit flag (UTF-8 OFF)
+            data.extend_from_slice(&0x0000u16.to_le_bytes()); // compression Stored
+            data.extend_from_slice(&0x0000u16.to_le_bytes()); // mod time
+            data.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date (1980-01-01)
+            data.extend_from_slice(&crc.to_le_bytes());
+            data.extend_from_slice(&size.to_le_bytes()); // compressed size
+            data.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+            data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes()); // extra length
+            data.extend_from_slice(name);
+            data.extend_from_slice(content);
+
+            cd_records.push((lfh_offset, crc, size, name));
+        }
+
+        let cd_offset = data.len() as u32;
+
+        for &(lfh_offset, crc, size, name) in &cd_records {
+            // Central Directory File Header
+            data.extend_from_slice(&0x02014b50u32.to_le_bytes()); // signature
+            data.extend_from_slice(&0x0014u16.to_le_bytes()); // version made by
+            data.extend_from_slice(&0x0014u16.to_le_bytes()); // version needed
+            data.extend_from_slice(&0x0000u16.to_le_bytes()); // gp bit flag (UTF-8 OFF)
+            data.extend_from_slice(&0x0000u16.to_le_bytes()); // compression Stored
+            data.extend_from_slice(&0x0000u16.to_le_bytes()); // mod time
+            data.extend_from_slice(&0x0021u16.to_le_bytes()); // mod date
+            data.extend_from_slice(&crc.to_le_bytes());
+            data.extend_from_slice(&size.to_le_bytes());
+            data.extend_from_slice(&size.to_le_bytes());
+            data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            data.extend_from_slice(&0u16.to_le_bytes()); // extra length
+            data.extend_from_slice(&0u16.to_le_bytes()); // comment length
+            data.extend_from_slice(&0u16.to_le_bytes()); // disk number
+            data.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            data.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+            data.extend_from_slice(&lfh_offset.to_le_bytes());
+            data.extend_from_slice(name);
+        }
+
+        let cd_size = data.len() as u32 - cd_offset;
+        let n_records = cd_records.len() as u16;
+
+        // End of Central Directory Record
+        data.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes()); // this disk
+        data.extend_from_slice(&0u16.to_le_bytes()); // disk where CD starts
+        data.extend_from_slice(&n_records.to_le_bytes()); // CD records on this disk
+        data.extend_from_slice(&n_records.to_le_bytes()); // total CD records
+        data.extend_from_slice(&cd_size.to_le_bytes());
+        data.extend_from_slice(&cd_offset.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes()); // comment length
+
+        data
+    }
+
+    #[test]
+    fn test_zip_provider_utf8_flag_japanese_filename() {
+        // zip クレートは非 ASCII ファイル名で UTF-8 フラグを自動で立てる。
+        // この場合は name_raw() が UTF-8 バイト列を返すため、ロケールに関わらず正しく復号できる。
+        use std::fs;
+        use std::io::Write;
+        use zip::write::FileOptions;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("utf8.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+
+        let mut zip = zip::ZipWriter::new(file);
+        let options =
+            FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+
+        zip.start_file("日本語.txt", options).unwrap();
+        zip.write_all(b"content").unwrap();
+        zip.finish().unwrap();
+
+        let provider = ZipArchiveProvider::default();
+
+        let entries = provider.list_entries(&zip_path).unwrap();
+        assert!(
+            entries.iter().any(|e| e.name == "日本語.txt"),
+            "UTF-8 フラグ付きの日本語ファイル名が復号されること: got {:?}",
+            entries.iter().map(|e| &e.name).collect::<Vec<_>>()
+        );
+
+        let root = provider.list_directory(&zip_path, Path::new("")).unwrap();
+        assert!(root.iter().any(|e| e.name == "日本語.txt"));
+
+        assert!(provider.exists(&zip_path, Path::new("日本語.txt")));
+    }
+
+    #[test]
+    fn test_zip_provider_cp932_encoded_filename() {
+        // UTF-8 フラグなしで CP932 (Shift-JIS) でエンコードされた "日本語.txt" の固定バイト列を
+        // 含む ZIP を組み立て、CP932 設定の ZipArchiveProvider が UTF-8 文字列に復号することを
+        // 確認する (実行環境のロケールに依存しない)。
+        use std::fs;
+
+        // 日(0x93 0xFA) 本(0x96 0x7B) 語(0x8C 0xEA) .txt
+        let cp932_name: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea.txt";
+        assert!(
+            std::str::from_utf8(cp932_name).is_err(),
+            "前提: CP932 バイト列は UTF-8 として無効"
+        );
+
+        let content: &[u8] = b"hello";
+        let zip_bytes = build_legacy_zip(&[(cp932_name, content)]);
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("cp932.zip");
+        fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let provider = ZipArchiveProvider::new(932);
+
+        // list_entries
+        let entries = provider
+            .list_entries(&zip_path)
+            .expect("list_entries failed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "日本語.txt");
+        assert!(!entries[0].is_dir);
+        assert_eq!(entries[0].size, content.len() as u64);
+
+        // list_directory (root)
+        let root = provider
+            .list_directory(&zip_path, Path::new(""))
+            .expect("list_directory failed");
+        assert_eq!(root.len(), 1);
+        assert_eq!(root[0].name, "日本語.txt");
+
+        // exists / read_entry も復号後の名前で動作する
+        assert!(provider.exists(&zip_path, Path::new("日本語.txt")));
+        assert!(!provider.exists(&zip_path, Path::new("nonexistent.txt")));
+
+        #[cfg(feature = "file-viewer")]
+        {
+            let read = provider
+                .read_entry(&zip_path, Path::new("日本語.txt"))
+                .expect("read_entry failed");
+            assert_eq!(read, content);
+        }
+    }
+
+    #[test]
+    fn test_zip_provider_cp437_box_drawing_filename() {
+        // UTF-8 フラグなしで CP437 でエンコードされた罫線文字 0xB3 = '│' を含むファイル名の
+        // 旧来の DOS-era ZIP を CP437 設定の Provider が復号できることを確認する。
+        use std::fs;
+
+        // 罫線文字 '│' (CP437 0xB3) + ".txt"
+        let cp437_name: &[u8] = b"\xb3.txt";
+        assert!(
+            std::str::from_utf8(cp437_name).is_err(),
+            "前提: CP437 0xB3 は UTF-8 として無効"
+        );
+
+        let zip_bytes = build_legacy_zip(&[(cp437_name, b"hi")]);
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("cp437.zip");
+        fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let provider = ZipArchiveProvider::new(437);
+
+        let entries = provider
+            .list_entries(&zip_path)
+            .expect("list_entries failed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "│.txt");
+
+        assert!(provider.exists(&zip_path, Path::new("│.txt")));
+    }
+
     #[test]
     fn test_zip_provider_last_modified_in_list_directory() {
         use std::fs;
@@ -445,7 +681,7 @@ mod tests {
 
         zip.finish().unwrap();
 
-        let provider = ZipArchiveProvider;
+        let provider = ZipArchiveProvider::default();
         let entries = provider
             .list_directory(&zip_path, Path::new(""))
             .expect("list_directory failed");

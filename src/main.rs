@@ -34,7 +34,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
     let config_path = exe_dir.join("config.toml");
     let config_repo = ConfigRepository::new(config_path.to_str().unwrap_or("config.toml"));
-    let config = config_repo.load();
+    let mut config = config_repo.load();
+
+    // ZIP ファイル名復号用のコードページ初期値を確定する。
+    // 初回起動時はシステムの ANSI コードページ (`GetACP()`) を取得し、設定として保存する。
+    // 以後は保存済みの値を使うため、閲覧者の OS ロケールに暗黙依存しない。
+    if config.zip_filename_encoding.is_none() {
+        let acp = unsafe { windows::Win32::Globalization::GetACP() };
+        config.zip_filename_encoding = Some(acp);
+        if let Err(e) = config_repo.save(&config) {
+            log::warn!(
+                "Failed to persist initial zip_filename_encoding ({}) to config: {:?}",
+                acp,
+                e
+            );
+        }
+    }
 
     infrastructure::i18n::init(config.language.clone())?;
 
@@ -62,7 +77,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let registered_folder_manager = Arc::new(RegisteredFolderManager::new());
 
     let factory = Box::new(ArchiveFileSystemFactoryImpl);
-    let zip_provider = Arc::new(ZipArchiveProvider);
+    // 初回起動時の初期化で常に `Some(_)` になるが、保険として UTF-8 (65001) にフォールバック。
+    let zip_code_page = config.zip_filename_encoding.unwrap_or(65001);
+    let zip_provider = Arc::new(ZipArchiveProvider::new(zip_code_page));
     let sevenz_provider = Arc::new(SevenZArchiveProvider);
     let tar_provider = Arc::new(TarArchiveProvider);
     let rar_provider = Arc::new(RarArchiveProvider);

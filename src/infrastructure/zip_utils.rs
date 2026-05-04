@@ -10,6 +10,56 @@ pub fn normalize_path(path: &str) -> String {
     path.replace('\\', "/")
 }
 
+/// ZIP エントリ名を文字列にデコードする。
+///
+/// ZIP 仕様ではファイル名のエンコーディングは **汎用ビットフラグ 11 (UTF-8 フラグ)** で
+/// 決定される。`zip` クレートの `ZipFile::name()` はこのフラグを反映して復号した文字列を
+/// 返す (フラグ ON → UTF-8、OFF → CP437)。一方 `name_raw()` は生バイト列を返す。
+///
+/// したがって `decoded_by_zip.as_bytes() == raw` が成立するのは
+/// 「UTF-8 フラグ ON で raw が UTF-8 として妥当」または「ASCII のみ」の場合に限られ、
+/// これを UTF-8 フラグの有無の判定に使える。フラグ OFF の場合は zip クレートの CP437
+/// 復号結果ではなく、設定コードページで raw を再復号する。
+///
+/// `from_utf8(raw)` だけで判定すると、UTF-8 フラグ OFF で作成された CP437/CP932/CP1252 等の
+/// バイト列が偶発的に有効な UTF-8 になっているケース (例: CP437 の `b"\xC2\xA9.txt"` は
+/// 「┬⌐.txt」だが UTF-8 として読むと「©.txt」) で設定コードページが無視されてしまう。
+pub fn decode_entry_name(raw: &[u8], decoded_by_zip: &str, code_page: u32) -> String {
+    // UTF-8 フラグ ON (または ASCII のみ): zip クレートが復号済みの結果をそのまま使う
+    if decoded_by_zip.as_bytes() == raw {
+        return decoded_by_zip.to_string();
+    }
+    // UTF-8 フラグ OFF: 設定コードページで再復号
+    decode_with_code_page(raw, code_page)
+}
+
+/// 指定された Windows コードページのバイト列を UTF-8 文字列に変換する。
+fn decode_with_code_page(bytes: &[u8], code_page: u32) -> String {
+    use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
+
+    if bytes.is_empty() {
+        return String::new();
+    }
+
+    unsafe {
+        let wide_len =
+            MultiByteToWideChar(code_page, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None);
+        if wide_len <= 0 {
+            return String::from_utf8_lossy(bytes).to_string();
+        }
+
+        let mut wide_buf = vec![0u16; wide_len as usize];
+        MultiByteToWideChar(
+            code_page,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide_buf),
+        );
+
+        String::from_utf16_lossy(&wide_buf)
+    }
+}
+
 /// zip::DateTime を SystemTime に変換する
 pub fn zip_datetime_to_system_time(dt: zip::DateTime) -> Option<SystemTime> {
     use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
@@ -62,6 +112,88 @@ mod tests {
         assert_eq!(
             normalize_path("path/already/normalized"),
             "path/already/normalized"
+        );
+    }
+
+    /// CP932 (Windows コードページ番号)
+    const CP932: u32 = 932;
+    /// CP437 (Windows コードページ番号)
+    const CP437: u32 = 437;
+    /// UTF-8 (Windows コードページ番号)
+    const CP_UTF8: u32 = 65001;
+
+    #[test]
+    fn test_decode_entry_name_ascii_uses_zip_decoded_result() {
+        // ASCII のみの場合は decoded_by_zip == raw (UTF-8 として一致) のため
+        // フラグの有無に関わらず zip クレートの結果をそのまま使う
+        let raw: &[u8] = b"hello.txt";
+        let decoded = "hello.txt";
+        assert_eq!(decode_entry_name(raw, decoded, CP932), "hello.txt");
+        assert_eq!(decode_entry_name(raw, decoded, CP437), "hello.txt");
+        assert_eq!(decode_entry_name(raw, decoded, CP_UTF8), "hello.txt");
+    }
+
+    #[test]
+    fn test_decode_entry_name_utf8_flag_on_japanese() {
+        // UTF-8 フラグ ON: zip クレートが UTF-8 として復号 → name().as_bytes() == raw
+        // → code_page に関わらず復号済み文字列をそのまま使う
+        let raw: &[u8] = "日本語.txt".as_bytes();
+        let decoded = "日本語.txt"; // zip crate がフラグ ON なら UTF-8 復号
+        assert_eq!(decoded.as_bytes(), raw, "前提: フラグ ON で raw == decoded");
+        assert_eq!(decode_entry_name(raw, decoded, CP437), "日本語.txt");
+        assert_eq!(decode_entry_name(raw, decoded, CP932), "日本語.txt");
+    }
+
+    #[test]
+    fn test_decode_entry_name_cp932_japanese_with_flag_off() {
+        // UTF-8 フラグ OFF + CP932 バイト列
+        // raw: 日(0x93 0xFA) 本(0x96 0x7B) 語(0x8C 0xEA) .txt
+        // zip クレートはフラグ OFF のため raw を CP437 として復号する
+        let raw: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea.txt";
+        // CP437 復号: 0x93→ô 0xFA→· 0x96→û 0x7B→{ 0x8C→î 0xEA→Ω → "ô·û{îΩ.txt"
+        let decoded_via_cp437 = "ô·û{îΩ.txt";
+        assert_ne!(
+            decoded_via_cp437.as_bytes(),
+            raw,
+            "前提: フラグ OFF で raw != decoded"
+        );
+        assert_eq!(
+            decode_entry_name(raw, decoded_via_cp437, CP932),
+            "日本語.txt"
+        );
+    }
+
+    #[test]
+    fn test_decode_entry_name_cp437_box_drawing_with_flag_off() {
+        // UTF-8 フラグ OFF + CP437 の罫線文字 0xB3 = '│' (U+2502)
+        // 旧来の DOS-era ZIP 互換性: zip クレートも CP437 で復号するため raw != decoded
+        let raw: &[u8] = b"\xb3.txt";
+        let decoded_via_cp437 = "│.txt";
+        assert_ne!(decoded_via_cp437.as_bytes(), raw);
+        assert_eq!(decode_entry_name(raw, decoded_via_cp437, CP437), "│.txt");
+    }
+
+    #[test]
+    fn test_decode_entry_name_valid_utf8_bytes_with_flag_off_uses_code_page() {
+        // 重要: バイト列が偶発的に有効な UTF-8 でも、UTF-8 フラグ OFF なら設定コードページを優先する。
+        // 例: \xC2\xA9.txt は UTF-8 として「©.txt」だが、CP437 設定なら CP437 として「┬⌐.txt」と
+        // 解釈すべき。zip クレートはフラグ OFF なら CP437 として復号する (= raw != decoded)。
+        let raw: &[u8] = b"\xc2\xa9.txt";
+        assert!(
+            std::str::from_utf8(raw).is_ok(),
+            "前提: raw は偶発的に有効な UTF-8"
+        );
+        // CP437 復号: 0xC2→┬ 0xA9→⌐ → "┬⌐.txt"
+        let decoded_via_cp437 = "┬⌐.txt";
+        assert_ne!(
+            decoded_via_cp437.as_bytes(),
+            raw,
+            "前提: フラグ OFF で raw != decoded"
+        );
+        assert_eq!(
+            decode_entry_name(raw, decoded_via_cp437, CP437),
+            "┬⌐.txt",
+            "UTF-8 フラグ OFF のときは raw が UTF-8 妥当でも code_page を使うべき"
         );
     }
 }
