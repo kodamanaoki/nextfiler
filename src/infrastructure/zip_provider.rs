@@ -46,10 +46,9 @@ impl ArchiveProvider for ZipArchiveProvider {
             let file = archive
                 .by_index(i)
                 .map_err(|e| AppError::ArchiveError(e.to_string()))?;
-            // UTF-8 フラグのない Shift-JIS 等のエントリ名にも対応するため、
-            // name() (zip クレートが CP437 で復号した文字列) ではなく
-            // 生バイト列を取得して設定済みコードページ / UTF-8 で復号する。
-            let name = zip_utils::decode_entry_name(file.name_raw(), self.code_page);
+            // UTF-8 フラグの有無に応じて、フラグありなら zip クレートの復号結果を採用、
+            // なしなら設定済みコードページで再復号する (詳細は decode_entry_name の doc 参照)。
+            let name = zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
 
             // Ignore macOS metadata
             if zip_utils::is_macosx_metadata(&name) {
@@ -100,7 +99,8 @@ impl ArchiveProvider for ZipArchiveProvider {
         let mut raw_entries = Vec::new();
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name = zip_utils::decode_entry_name(file.name_raw(), self.code_page);
+                let name =
+                    zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
                 if !zip_utils::is_macosx_metadata(&name) && name.starts_with(&target_prefix) {
                     let last_modified = file
                         .last_modified()
@@ -216,7 +216,8 @@ impl ArchiveProvider for ZipArchiveProvider {
         // のいずれかに該当するか確認する。
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name = zip_utils::decode_entry_name(file.name_raw(), self.code_page);
+                let name =
+                    zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
                 if name == path_str || name == dir_path || name.starts_with(&dir_path) {
                     return true;
                 }
@@ -239,7 +240,8 @@ impl ArchiveProvider for ZipArchiveProvider {
         let mut found_index: Option<usize> = None;
         for i in 0..archive.len() {
             if let Ok(file) = archive.by_index(i) {
-                let name = zip_utils::decode_entry_name(file.name_raw(), self.code_page);
+                let name =
+                    zip_utils::decode_entry_name(file.name_raw(), file.name(), self.code_page);
                 if name == path_str {
                     found_index = Some(i);
                     break;
