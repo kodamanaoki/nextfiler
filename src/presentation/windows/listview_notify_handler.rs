@@ -142,7 +142,13 @@ pub unsafe fn handle(
                                 .active_tab()
                                 .navigator
                                 .get_current_path();
-                            current.join(&item.name)
+                            if matches!(current, VirtualPath::GoogleDrive { .. }) {
+                                VirtualPath::GoogleDrive {
+                                    file_id: item.path.to_string_lossy().to_string(),
+                                }
+                            } else {
+                                current.join(&item.name)
+                            }
                         };
 
                         if let Ok(items) = PaneController::set_path(state, active_idx, target_path)

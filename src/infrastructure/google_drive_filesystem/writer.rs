@@ -45,14 +45,8 @@ impl Write for DriveWriter {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Drop for DriveWriter {
-    fn drop(&mut self) {
         if self.buf.is_empty() {
-            return;
+            return Ok(());
         }
         let data = std::mem::take(&mut self.buf);
         let total = data.len() as u64;
@@ -62,11 +56,11 @@ impl Drop for DriveWriter {
         let base_url = self.base_url.clone();
         let progress_callback = self.progress_callback.clone();
 
-        // ブロッキングアップロード（drop は同期コンテキストのため）
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .build();
-        let Ok(rt) = rt else { return };
+            .build()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+
         rt.block_on(async move {
             let url = format!(
                 "{}/upload/drive/v3/files/{}?uploadType=media",
@@ -78,13 +72,22 @@ impl Drop for DriveWriter {
                 .bearer_auth(&token)
                 .body(data)
                 .send()
-                .await;
-            if let Ok(resp) = resp {
-                let _ = check_drive_response(resp, "upload").await;
-            }
+                .await
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            check_drive_response(resp, "upload")
+                .await
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
             if let Some(cb) = progress_callback {
                 cb(total);
             }
-        });
+            Ok(())
+        })
+    }
+}
+
+impl Drop for DriveWriter {
+    fn drop(&mut self) {
+        // flush() が呼ばれていれば buf は空。未呼び出し時のベストエフォート。
+        let _ = self.flush();
     }
 }
