@@ -6,6 +6,7 @@ pub(crate) mod chunk_uploader;
 pub mod config_repository;
 pub mod filetime_utils;
 pub(crate) mod graph_api_utils;
+pub mod google_drive_filesystem;
 pub mod gz_provider;
 pub mod i18n;
 pub mod iso_provider;
