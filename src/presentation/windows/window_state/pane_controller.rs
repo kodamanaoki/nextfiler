@@ -326,8 +326,7 @@ impl PaneController {
                     state.services.onedrive_business_auth_service.clone();
                 let onedrive_personal_auth_service =
                     state.services.onedrive_personal_auth_service.clone();
-                let google_drive_auth_service =
-                    state.services.google_drive_auth_service.clone();
+                let google_drive_auth_service = state.services.google_drive_auth_service.clone();
                 let factory = state.services.archive_factory.clone_box();
                 let providers = state.services.archive_providers.clone();
                 let mut pane = crate::presentation::components::pane::Pane::new(

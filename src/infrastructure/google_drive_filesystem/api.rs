@@ -1,5 +1,5 @@
 use super::GoogleDriveFileSystem;
-use super::models::{DriveFile, FileListResponse, FOLDER_MIME};
+use super::models::{DriveFile, FOLDER_MIME, FileListResponse};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, ProgressInfo};
 use std::path::{Path, PathBuf};
@@ -36,10 +36,7 @@ pub(super) async fn check_drive_response(
 
 impl GoogleDriveFileSystem {
     /// `path` が示す file_id フォルダーの子アイテム一覧を取得する。
-    pub(super) async fn list_children_async(
-        &self,
-        path: &Path,
-    ) -> Result<Vec<FileItem>, AppError> {
+    pub(super) async fn list_children_async(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
         let file_id = path.to_string_lossy();
         let token = self.get_token()?;
         let mut items: Vec<FileItem> = Vec::new();
@@ -69,12 +66,9 @@ impl GoogleDriveFileSystem {
                 .await
                 .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
             let resp = check_drive_response(resp, "list_children").await?;
-            let page: FileListResponse = resp
-                .json()
-                .await
-                .map_err(|e: reqwest::Error| {
-                    AppError::GoogleDriveError(format!("JSON parse error: {}", e))
-                })?;
+            let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
+                AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+            })?;
 
             items.extend(page.files.iter().map(|f| f.to_file_item()));
 
@@ -106,12 +100,9 @@ impl GoogleDriveFileSystem {
             .await
             .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
         let resp = check_drive_response(resp, "get_file").await?;
-        let file: DriveFile = resp
-            .json()
-            .await
-            .map_err(|e: reqwest::Error| {
-                AppError::GoogleDriveError(format!("JSON parse error: {}", e))
-            })?;
+        let file: DriveFile = resp.json().await.map_err(|e: reqwest::Error| {
+            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+        })?;
         Ok(file.to_file_item())
     }
 
@@ -167,20 +158,13 @@ impl GoogleDriveFileSystem {
             .await
             .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
         let resp = check_drive_response(resp, "create_file").await?;
-        let file: DriveFile = resp
-            .json()
-            .await
-            .map_err(|e: reqwest::Error| {
-                AppError::GoogleDriveError(format!("JSON parse error: {}", e))
-            })?;
+        let file: DriveFile = resp.json().await.map_err(|e: reqwest::Error| {
+            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+        })?;
         Ok(PathBuf::from(file.id))
     }
 
-    pub(super) async fn rename_async(
-        &self,
-        target: &Path,
-        new_name: &str,
-    ) -> Result<(), AppError> {
+    pub(super) async fn rename_async(&self, target: &Path, new_name: &str) -> Result<(), AppError> {
         let file_id = target.to_string_lossy();
         let token = self.get_token()?;
         let body = serde_json::json!({ "name": new_name });
@@ -308,10 +292,7 @@ impl GoogleDriveFileSystem {
             let file_id = src.to_string_lossy();
 
             // 現在の親を取得
-            let url = format!(
-                "{}/files/{}?fields=parents",
-                self.base_url, file_id
-            );
+            let url = format!("{}/files/{}?fields=parents", self.base_url, file_id);
             let meta_resp = self
                 .client
                 .get(&url)
@@ -320,12 +301,9 @@ impl GoogleDriveFileSystem {
                 .await
                 .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
             let meta_resp = check_drive_response(meta_resp, "move: get parents").await?;
-            let meta: serde_json::Value = meta_resp
-                .json()
-                .await
-                .map_err(|e: reqwest::Error| {
-                    AppError::GoogleDriveError(format!("JSON parse error: {}", e))
-                })?;
+            let meta: serde_json::Value = meta_resp.json().await.map_err(|e: reqwest::Error| {
+                AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+            })?;
             let current_parents = meta["parents"]
                 .as_array()
                 .map(|arr| {

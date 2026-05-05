@@ -88,8 +88,9 @@ impl Read for DriveStreamingReader {
                 let remaining = chunk.len() - self.pending_offset;
                 if remaining > 0 {
                     let to_copy = remaining.min(buf.len());
-                    buf[..to_copy]
-                        .copy_from_slice(&chunk[self.pending_offset..self.pending_offset + to_copy]);
+                    buf[..to_copy].copy_from_slice(
+                        &chunk[self.pending_offset..self.pending_offset + to_copy],
+                    );
                     self.pending_offset += to_copy;
                     if self.pending_offset >= chunk.len() {
                         self.pending = None;
