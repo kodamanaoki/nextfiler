@@ -31,9 +31,9 @@ windows = { version = "0.62.2", features = [
 windows-core = "0.62.2"
 resvg = "0.47.0"
 tiny-skia = "0.12.0"
-tokio = { version = "1.49.0", features = ["full"] }
+tokio = { version = "1.52.1", features = ["full"] }
 crossbeam-channel = "0.5.15"
-zip = { version = "8.1.0", default-features = false, features = [
+zip = { version = "8.6.0", default-features = false, features = [
     "aes-crypto",
     "bzip2",
     "deflate-flate2",
@@ -47,9 +47,9 @@ zip = { version = "8.1.0", default-features = false, features = [
 walkdir = "2.5.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0"
-toml = "1.0.3"
+toml = "1.1.2"
 log = "0.4.29"
-chrono = "0.4.43"
+chrono = "0.4.44"
 i18n-embed = { version = "0.16", features = ["fluent-system", "desktop-requester"] }
 i18n-embed-fl = "0.10.0"
 rust-embed = "8.11.0"
@@ -72,7 +72,7 @@ flate2 = { version = "1.1.9", default-features = false, features = ["rust_backen
 bzip2 = "0.6.1"
 xz2 = "0.1.7"
 zstd = "0.13.3"
-lz4_flex = "0.11"
+lz4_flex = "0.13"
 cab = "0.6.0"
 hadris-iso = "1"
 delharc = { version = "0.6.1", features = ["lhx"] }
@@ -82,9 +82,9 @@ encoding_rs = "0.8"
 file-viewer = []
 
 [dev-dependencies]
-tempfile = "3.25.0"
-mockito = "1.4.0"
+tempfile = "3.27.0"
+mockito = "1.7.2"
 
 [build-dependencies]
 winres = "0.1.12"
-embed-resource = "3.0.6"
+embed-resource = "3.0.9"

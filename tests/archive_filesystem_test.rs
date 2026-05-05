@@ -265,7 +265,7 @@ fn test_archive_fs_with_zip_provider_list_root() {
     let zip_path = dir.path().join("test.zip");
     make_test_zip(&zip_path);
 
-    let provider = Arc::new(ZipArchiveProvider);
+    let provider = Arc::new(ZipArchiveProvider::default());
     let fs = ArchiveFileSystem::new(zip_path, provider);
 
     let items = fs.list_directory(Path::new("")).expect("list root");
@@ -294,7 +294,7 @@ fn test_archive_fs_with_zip_provider_list_subdir() {
     let zip_path = dir.path().join("test.zip");
     make_test_zip(&zip_path);
 
-    let provider = Arc::new(ZipArchiveProvider);
+    let provider = Arc::new(ZipArchiveProvider::default());
     let fs = ArchiveFileSystem::new(zip_path, provider);
 
     let items = fs.list_directory(Path::new("folder")).expect("list folder");
@@ -314,7 +314,7 @@ fn test_archive_fs_with_zip_provider_exists() {
     let zip_path = dir.path().join("test.zip");
     make_test_zip(&zip_path);
 
-    let provider = Arc::new(ZipArchiveProvider);
+    let provider = Arc::new(ZipArchiveProvider::default());
     let fs = ArchiveFileSystem::new(zip_path, provider);
 
     assert!(fs.exists(Path::new("readme.txt")));
@@ -338,7 +338,7 @@ fn test_archive_fs_with_zip_provider_nested_subdirs() {
         zip.finish().unwrap();
     }
 
-    let provider = Arc::new(ZipArchiveProvider);
+    let provider = Arc::new(ZipArchiveProvider::default());
     let fs = ArchiveFileSystem::new(zip_path, provider);
 
     // Root: ".." + "a"
@@ -369,7 +369,7 @@ fn test_archive_fs_open_read_not_supported() {
     let zip_path = dir.path().join("test.zip");
     make_test_zip(&zip_path);
 
-    let provider = Arc::new(ZipArchiveProvider);
+    let provider = Arc::new(ZipArchiveProvider::default());
     let fs = ArchiveFileSystem::new(zip_path, provider);
 
     // ArchiveFileSystem does not implement open_read; default returns Unsupported
