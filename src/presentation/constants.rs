@@ -76,6 +76,10 @@ pub mod msg {
     pub const WM_APP_OFFSET_ODP_TOKEN_REFRESHED: u32 = 17;
     pub const WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED: u32 = 18;
     pub const WM_APP_OFFSET_TAB_SELECTED: u32 = 19;
+    pub const WM_APP_OFFSET_GD_LOGIN_SUCCESS: u32 = 24;
+    pub const WM_APP_OFFSET_GD_LOGIN_ERROR: u32 = 25;
+    pub const WM_APP_OFFSET_GD_TOKEN_REFRESHED: u32 = 26;
+    pub const WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED: u32 = 27;
     pub const WM_APP_OFFSET_APPLY_THEME: u32 = 20;
     pub const WM_APP_OFFSET_AUTH_DIALOG_CLOSED: u32 = 21;
     pub const WM_APP_OFFSET_TREE_CHILDREN_LOADED: u32 = 22;
@@ -112,6 +116,7 @@ pub mod timer {
     pub const TOKEN_REFRESH_TIMER_ID: usize = 2;
     pub const ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID: usize = 3;
     pub const ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID: usize = 4;
+    pub const GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID: usize = 5;
 }
 
 pub mod shell {

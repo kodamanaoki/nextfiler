@@ -33,6 +33,7 @@ pub struct WindowServices {
     pub sharepoint_fs: Option<Arc<dyn FileSystem>>,
     pub onedrive_business_fs: Option<Arc<dyn FileSystem>>,
     pub onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
+    pub google_drive_fs: Option<Arc<dyn FileSystem>>,
     pub file_operation_notifier: Arc<dyn FileOperationNotifier>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,

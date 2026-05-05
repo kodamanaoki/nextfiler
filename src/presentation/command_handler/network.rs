@@ -44,6 +44,16 @@ impl NetworkHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_NET_GD_LOGIN {
+            Self::handle_gd_login(window, state);
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_NET_GD_LOGOUT {
+            Self::handle_gd_logout(window, state);
+            return Some(LRESULT(0));
+        }
+
         None
     }
 
@@ -237,6 +247,55 @@ impl NetworkHandler {
             }
 
             state.services.onedrive_personal_fs = None;
+        }
+    }
+
+    fn handle_gd_login(window: HWND, state: &mut WindowState) {
+        if let Some(auth) = state.services.google_drive_auth_service.clone() {
+            if auth.is_authenticated().unwrap_or_else(|e| {
+                log::error!("is_authenticated failed: {e}");
+                false
+            }) {
+                log::info!("Google Drive is already logged in, skipping login flow.");
+                return;
+            }
+
+            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+            use crate::presentation::constants::msg::{
+                WM_APP_OFFSET_GD_LOGIN_ERROR, WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+            AuthenticationOrchestrator::run_login(
+                window.0 as isize,
+                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                auth,
+                "Google Drive",
+                WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+                WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+            );
+        }
+    }
+
+    fn handle_gd_logout(window: HWND, state: &mut WindowState) {
+        if let Some(ref auth) = state.services.google_drive_auth_service {
+            if let Err(e) = auth.logout() {
+                log::error!("Google Drive logout failed: {}", e);
+            }
+
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(window),
+                    crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
+                )
+            };
+            log::info!("Google Drive token refresh timer stopped on logout");
+
+            if let Some(sb) = &state.ui.ui_components.status_bar {
+                sb.set_part_text(3, "");
+            }
+
+            state.services.google_drive_fs = None;
         }
     }
 }

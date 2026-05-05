@@ -532,4 +532,34 @@ mod tests {
             "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize"
         );
     }
+
+    #[test]
+    fn test_token_endpoint_url_google_drive() {
+        use crate::domain::auth::ServiceType;
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "unused".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::GoogleDrive,
+        };
+        assert_eq!(
+            OAuthTokenProvider::token_endpoint_url(&config),
+            "https://oauth2.googleapis.com/token"
+        );
+    }
+
+    #[test]
+    fn test_auth_endpoint_url_google_drive() {
+        use crate::domain::auth::ServiceType;
+        let config = AuthConfig {
+            client_id: "c".to_string(),
+            tenant_id: "unused".to_string(),
+            scopes: vec![],
+            service_type: ServiceType::GoogleDrive,
+        };
+        assert_eq!(
+            OAuthTokenProvider::auth_endpoint_url(&config),
+            "https://accounts.google.com/o/oauth2/v2/auth"
+        );
+    }
 }

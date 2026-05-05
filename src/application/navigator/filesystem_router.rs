@@ -555,4 +555,33 @@ mod tests {
             .expect("expected error");
         assert!(matches!(err, AppError::OneDriveError(_)));
     }
+
+    // ─── Google Drive ─────────────────────────────────────────────────────
+
+    #[test]
+    fn google_drive_injected_returns_fs() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let mock_gd: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        router.inject_google_drive_fs(mock_gd.clone());
+        let path = VirtualPath::GoogleDrive {
+            file_id: "root".to_string(),
+        };
+        let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
+        assert!(Arc::ptr_eq(&result, &mock_gd));
+    }
+
+    #[test]
+    fn google_drive_unauthenticated_returns_error() {
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::GoogleDrive {
+            file_id: "root".to_string(),
+        };
+        let err = router
+            .resolve(&path, &local, &dummy_physical())
+            .err()
+            .expect("expected error");
+        assert!(matches!(err, AppError::GoogleDriveError(_)));
+    }
 }

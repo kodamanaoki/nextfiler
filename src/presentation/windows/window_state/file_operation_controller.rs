@@ -150,6 +150,7 @@ mod tests {
             sharepoint_fs: None,
             onedrive_business_fs: None,
             onedrive_personal_fs: None,
+            google_drive_fs: None,
             file_operation_notifier: Arc::new(
                 crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
             ),
