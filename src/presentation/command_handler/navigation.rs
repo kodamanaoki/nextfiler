@@ -29,15 +29,14 @@ impl NavigationHandler {
                 match item.file_type {
                     crate::domain::FileType::Directory => {
                         let current = active_pane.active_tab().navigator.get_current_path();
-                        target_virtual_path = Some(
-                            if matches!(current, VirtualPath::GoogleDrive { .. }) {
+                        target_virtual_path =
+                            Some(if matches!(current, VirtualPath::GoogleDrive { .. }) {
                                 VirtualPath::GoogleDrive {
                                     file_id: item.path.to_string_lossy().to_string(),
                                 }
                             } else {
                                 current.join(&item.name)
-                            },
-                        );
+                            });
                     }
                     crate::domain::FileType::Archive => {
                         let path = item.path.clone();

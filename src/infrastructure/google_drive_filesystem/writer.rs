@@ -59,7 +59,7 @@ impl Write for DriveWriter {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+            .map_err(io::Error::other)?;
 
         rt.block_on(async move {
             let url = format!(
@@ -73,10 +73,10 @@ impl Write for DriveWriter {
                 .body(data)
                 .send()
                 .await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                .map_err(io::Error::other)?;
             check_drive_response(resp, "upload")
                 .await
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+                .map_err(io::Error::other)?;
             if let Some(cb) = progress_callback {
                 cb(total);
             }
