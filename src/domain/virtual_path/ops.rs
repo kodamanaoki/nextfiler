@@ -78,6 +78,7 @@ impl VirtualPathOps for VirtualPath {
                     None
                 }
             }
+            Self::GoogleDrive { .. } => None,
             Self::SharePoint { url } => {
                 let (site_url, library, item_path) = Self::parse_sharepoint_url_parts(url)?;
                 if item_path.is_empty() {
@@ -179,6 +180,10 @@ impl VirtualPathOps for VirtualPath {
                     urlencoding::encode(child)
                 ),
             },
+            // child は子フォルダーの file_id
+            Self::GoogleDrive { .. } => Self::GoogleDrive {
+                file_id: child.to_string(),
+            },
         }
     }
 
@@ -206,6 +211,7 @@ impl VirtualPathOps for VirtualPath {
                 // 正確にはCOMが必要
                 s.rsplit('\\').next().map(|n| n.to_string())
             }
+            Self::GoogleDrive { file_id } => Some(file_id.clone()),
             Self::SharePoint { url } | Self::OneDrive { url } => {
                 url.trim_end_matches('/').rsplit('/').next().map(|s| {
                     // SharePoint / OneDrive URL のセグメントはパーセントエンコードされているため、
@@ -229,6 +235,7 @@ impl VirtualPathOps for VirtualPath {
                 internal_path: normalize_path_buf(internal_path),
             },
             Self::Shell(s) => Self::Shell(s.clone()),
+            Self::GoogleDrive { .. } => self.clone(),
             Self::SharePoint { url } => {
                 // 共有リンク（/:f:/s/ 等）は normalize をスキップする
                 // parse_sharepoint_url_parts が `:f:` をライブラリ名として誤解釈し、

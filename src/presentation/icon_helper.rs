@@ -95,9 +95,9 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                 }
                 load_stock_icon_copy(SIID_DESKTOPPC)
             }
-            VirtualPath::SharePoint { .. } | VirtualPath::OneDrive { .. } => {
-                load_stock_icon_copy(SIID_MYNETWORK)
-            }
+            VirtualPath::SharePoint { .. }
+            | VirtualPath::OneDrive { .. }
+            | VirtualPath::GoogleDrive { .. } => load_stock_icon_copy(SIID_MYNETWORK),
         }
     }
 }

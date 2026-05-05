@@ -101,6 +101,7 @@ error-archive = Archive error: {$message}
 error-config = Configuration error: {$message}
 error-sharepoint = SharePoint error occurred: {$message}
 error-onedrive = OneDrive error occurred: {$message}
+error-google-drive = Google Drive error occurred: {$message}
 error-unknown = Unknown error: {$message}
 error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}

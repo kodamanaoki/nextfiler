@@ -14,6 +14,12 @@ impl VirtualPath {
     /// ユーザー入力のエンコード済み・未エンコードのどちらの https:// URL も受け入れる。
     pub fn from_string(path_str: &str) -> Self {
         debug!("[VirtualPath::from_string] input: {:?}", path_str);
+        if let Some(file_id) = path_str.strip_prefix("gdrive://") {
+            debug!("[VirtualPath::from_string] → GoogleDrive branch");
+            return Self::GoogleDrive {
+                file_id: file_id.to_string(),
+            };
+        }
         if Self::is_shell_parsing_name(path_str) {
             debug!("[VirtualPath::from_string] → Shell");
             Self::Shell(path_str.to_string())

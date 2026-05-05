@@ -129,6 +129,9 @@ impl FileSystemRouter {
                 Ok(sp_fs.clone())
             }
 
+            VirtualPath::GoogleDrive { .. } => Err(AppError::GoogleDriveError(
+                "Google Drive is not configured or not logged in".to_string(),
+            )),
             VirtualPath::OneDrive { url } => {
                 // URL でビジネス / 個人を判別する
                 // 個人: onedrive.live.com, 1drv.ms（個人用短縮共有リンク）
