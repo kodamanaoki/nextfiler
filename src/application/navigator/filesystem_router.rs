@@ -290,6 +290,7 @@ mod tests {
         };
         let config = AuthConfig {
             client_id: "test-client".to_string(),
+            client_secret: None,
             tenant_id: "test-tenant".to_string(),
             scopes: vec![],
             service_type: ServiceType::SharePoint,

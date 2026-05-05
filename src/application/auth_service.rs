@@ -274,6 +274,7 @@ mod tests {
     fn make_service(access_token: &str, service_type: ServiceType) -> AuthService {
         let config = AuthConfig {
             client_id: "test-client".to_string(),
+            client_secret: None,
             tenant_id: "test-tenant".to_string(),
             scopes: vec![],
             service_type,
@@ -531,6 +532,7 @@ mod tests {
     ) -> AuthService {
         let config = AuthConfig {
             client_id: "test-client".to_string(),
+            client_secret: None,
             tenant_id: "test-tenant".to_string(),
             scopes: vec![],
             service_type,
@@ -746,6 +748,7 @@ mod tests {
             MockCountingProvider::new_with_count(login_at, refresh_at, expires_in_secs, delay_ms);
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "t".to_string(),
             scopes: vec![],
             service_type: ServiceType::SharePoint,
@@ -775,6 +778,7 @@ mod tests {
         // refresh_token=None + needs_refresh()=true → AuthenticationError
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "t".to_string(),
             scopes: vec![],
             service_type: ServiceType::SharePoint,
@@ -803,6 +807,7 @@ mod tests {
             MockCountingProvider::new_with_count("login-token", "refreshed-token", 300, 50);
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "t".to_string(),
             scopes: vec![],
             service_type: ServiceType::SharePoint,
@@ -844,6 +849,7 @@ mod tests {
             MockCountingProvider::new_with_count("login-token", "refreshed-token", 300, 0);
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "t".to_string(),
             scopes: vec![],
             service_type: ServiceType::SharePoint,
@@ -875,6 +881,7 @@ mod tests {
         // refresh_token=None + needs_refresh()=true → AuthenticationError
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "t".to_string(),
             scopes: vec![],
             service_type: ServiceType::SharePoint,
@@ -901,12 +908,14 @@ mod tests {
 
         let sp_config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "t".to_string(),
             scopes: vec![],
             service_type: ServiceType::SharePoint,
         };
         let od_config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "t".to_string(),
             scopes: vec![],
             service_type: ServiceType::OneDriveBusiness,

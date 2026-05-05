@@ -168,6 +168,7 @@ fn create_test_fs(url: &str, drive_type: OneDriveType) -> OneDriveFileSystem {
         Arc::new(DummyStorage),
         AuthConfig {
             client_id: "dummy".to_string(),
+            client_secret: None,
             tenant_id: "dummy".to_string(),
             scopes: vec![],
             service_type: ServiceType::OneDrivePersonal,
@@ -316,6 +317,7 @@ fn create_test_fs_refreshable(url: &str) -> OneDriveFileSystem {
         Arc::new(DummyStorage),
         AuthConfig {
             client_id: "dummy".to_string(),
+            client_secret: None,
             tenant_id: "dummy".to_string(),
             scopes: vec![],
             service_type: ServiceType::OneDrivePersonal,
@@ -379,6 +381,7 @@ async fn test_list_directory_no_refresh_token_returns_auth_error() {
         Arc::new(DummyStorage),
         AuthConfig {
             client_id: "dummy".to_string(),
+            client_secret: None,
             tenant_id: "dummy".to_string(),
             scopes: vec![],
             service_type: ServiceType::OneDrivePersonal,

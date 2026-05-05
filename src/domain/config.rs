@@ -80,6 +80,7 @@ pub struct OneDriveConfig {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct GoogleDriveConfig {
     pub client_id: Option<String>,
+    pub client_secret: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

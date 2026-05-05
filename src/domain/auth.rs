@@ -60,6 +60,7 @@ pub enum ServiceType {
 #[derive(Debug, Clone)]
 pub struct AuthConfig {
     pub client_id: String,
+    pub client_secret: Option<String>,
     pub tenant_id: String,
     pub scopes: Vec<String>,
     pub service_type: ServiceType,
@@ -84,6 +85,7 @@ impl AuthConfig {
                     .client_id
                     .clone()
                     .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+                client_secret: None,
                 tenant_id: c
                     .tenant_id
                     .clone()
@@ -103,6 +105,7 @@ impl AuthConfig {
                     .client_id
                     .clone()
                     .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+                client_secret: None,
                 tenant_id: c
                     .tenant_id
                     .clone()
@@ -133,6 +136,7 @@ impl AuthConfig {
                     .client_id
                     .clone()
                     .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+                client_secret: None,
                 tenant_id: c
                     .tenant_id
                     .clone()
@@ -162,6 +166,7 @@ impl AuthConfig {
                     .client_id
                     .clone()
                     .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+                client_secret: None,
                 // MSA は OneDriveConfig の tenant_id を無視して "consumers" に固定
                 tenant_id: DEFAULT_TENANT_ID.to_string(),
                 scopes: ONEDRIVE_PERSONAL_SCOPES
@@ -188,6 +193,7 @@ impl AuthConfig {
                 .as_ref()
                 .and_then(|c| c.client_id.clone())
                 .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+            client_secret: gd.as_ref().and_then(|c| c.client_secret.clone()),
             tenant_id: String::new(),
             scopes: GOOGLE_DRIVE_SCOPES.iter().map(|s| s.to_string()).collect(),
             service_type: ServiceType::GoogleDrive,
@@ -199,6 +205,7 @@ impl Default for AuthConfig {
     fn default() -> Self {
         Self {
             client_id: DEFAULT_CLIENT_ID.to_string(),
+            client_secret: None,
             tenant_id: DEFAULT_TENANT_ID.to_string(),
             scopes: MICROSOFT_BUSINESS_SCOPES
                 .iter()
@@ -410,6 +417,7 @@ mod tests {
     fn test_tenant_segment_sharepoint_uses_tenant_id() {
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "contoso".to_string(),
             scopes: vec![],
             service_type: ServiceType::SharePoint,
@@ -421,6 +429,7 @@ mod tests {
     fn test_tenant_segment_onedrive_business_uses_tenant_id() {
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "mybiz".to_string(),
             scopes: vec![],
             service_type: ServiceType::OneDriveBusiness,
@@ -432,6 +441,7 @@ mod tests {
     fn test_tenant_segment_onedrive_personal_uses_consumers() {
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "anything".to_string(),
             scopes: vec![],
             service_type: ServiceType::OneDrivePersonal,

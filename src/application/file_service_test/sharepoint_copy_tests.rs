@@ -50,6 +50,7 @@ fn create_sp_fs(base_url: &str) -> SharePointFileSystem {
         Arc::new(DummyStorage),
         AuthConfig {
             client_id: "dummy".to_string(),
+            client_secret: None,
             tenant_id: "dummy".to_string(),
             scopes: vec![],
             service_type: crate::domain::auth::ServiceType::SharePoint,

@@ -369,6 +369,7 @@ mod tests {
                 sharepoint_fs: None,
                 onedrive_business_fs: None,
                 onedrive_personal_fs: None,
+                google_drive_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),

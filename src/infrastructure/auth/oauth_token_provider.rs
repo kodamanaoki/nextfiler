@@ -81,14 +81,20 @@ impl OAuthTokenProvider {
         let token_url = Self::token_endpoint_url(config);
 
         let client = reqwest::Client::new();
-        let params = [
+        let scope = config.scopes.join(" ");
+        let mut params = vec![
             ("client_id", config.client_id.as_str()),
-            ("scope", &config.scopes.join(" ")),
+            ("scope", scope.as_str()),
             ("code", code),
             ("redirect_uri", redirect_uri),
             ("grant_type", "authorization_code"),
             ("code_verifier", code_verifier),
         ];
+        let secret_owned;
+        if let Some(secret) = &config.client_secret {
+            secret_owned = secret.clone();
+            params.push(("client_secret", secret_owned.as_str()));
+        }
 
         let response = client
             .post(&token_url)
@@ -253,12 +259,18 @@ impl OAuthTokenProvider {
     ) -> Result<AuthToken, AppError> {
         let token_url = Self::token_endpoint_url(config);
         let client = reqwest::Client::new();
-        let params = [
+        let scope = config.scopes.join(" ");
+        let mut params = vec![
             ("client_id", config.client_id.as_str()),
-            ("scope", &config.scopes.join(" ")),
+            ("scope", scope.as_str()),
             ("refresh_token", refresh_token),
             ("grant_type", "refresh_token"),
         ];
+        let secret_owned;
+        if let Some(secret) = &config.client_secret {
+            secret_owned = secret.clone();
+            params.push(("client_secret", secret_owned.as_str()));
+        }
         let response = client
             .post(&token_url)
             .form(&params)
@@ -478,6 +490,7 @@ mod tests {
         use crate::domain::auth::ServiceType;
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "contoso".to_string(),
             scopes: vec![],
             service_type: ServiceType::SharePoint,
@@ -493,6 +506,7 @@ mod tests {
         use crate::domain::auth::ServiceType;
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "mybiz".to_string(),
             scopes: vec![],
             service_type: ServiceType::OneDriveBusiness,
@@ -508,6 +522,7 @@ mod tests {
         use crate::domain::auth::ServiceType;
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "anything".to_string(),
             scopes: vec![],
             service_type: ServiceType::OneDrivePersonal,
@@ -523,6 +538,7 @@ mod tests {
         use crate::domain::auth::ServiceType;
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "anything".to_string(),
             scopes: vec![],
             service_type: ServiceType::OneDrivePersonal,
@@ -538,6 +554,7 @@ mod tests {
         use crate::domain::auth::ServiceType;
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "unused".to_string(),
             scopes: vec![],
             service_type: ServiceType::GoogleDrive,
@@ -553,6 +570,7 @@ mod tests {
         use crate::domain::auth::ServiceType;
         let config = AuthConfig {
             client_id: "c".to_string(),
+            client_secret: None,
             tenant_id: "unused".to_string(),
             scopes: vec![],
             service_type: ServiceType::GoogleDrive,
