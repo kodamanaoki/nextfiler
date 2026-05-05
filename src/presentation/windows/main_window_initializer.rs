@@ -61,7 +61,7 @@ impl MainWindowInitializer {
                 .history_manager
                 .get_history()
                 .unwrap_or_default();
-            for h in history {
+            for h in history.into_iter().rev() {
                 ab.add_history(&h);
             }
             let registered = state.services.registered_folder_manager.get();
