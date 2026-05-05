@@ -97,10 +97,13 @@ menu-microsoft365-login = &Microsoft 365 Login
 menu-microsoft365-logout = Microsoft 365 &Logout
 menu-onedrive-personal-login = OneDrive (&Personal) Login
 menu-onedrive-personal-logout = OneDrive (Personal) Lo&gout
+menu-google-drive-login = &Google Drive Login
+menu-google-drive-logout = Google Drive Lo&gout
 error-archive = Archive error: {$message}
 error-config = Configuration error: {$message}
 error-sharepoint = SharePoint error occurred: {$message}
 error-onedrive = OneDrive error occurred: {$message}
+error-google-drive = Google Drive error occurred: {$message}
 error-unknown = Unknown error: {$message}
 error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
@@ -178,6 +181,14 @@ error-odp-login-message = Failed to login to OneDrive Personal. Please try again
 # OneDrive Personal status bar
 status-odp-connected = OneDrive (Personal): {$user}
 status-odp-connected-anonymous = OneDrive (Personal): Connected
+
+# Google Drive login error dialogs
+error-gd-login-title = Google Drive Login Error
+error-gd-login-message = Failed to login to Google Drive. Please try again.
+
+# Google Drive status bar
+status-gd-connected = Google Drive: {$user}
+status-gd-connected-anonymous = Google Drive: Connected
 
 # SMB Connect Dialog
 menu-smb-connect = Connect to SMB Share(&S)...

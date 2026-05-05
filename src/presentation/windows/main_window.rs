@@ -49,6 +49,7 @@ impl MainWindow {
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
         onedrive_business_auth_service: Arc<crate::application::auth_service::AuthService>,
         onedrive_personal_auth_service: Arc<crate::application::auth_service::AuthService>,
+        google_drive_auth_service: Arc<crate::application::auth_service::AuthService>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
     ) -> Result<Self, windows::core::Error> {
@@ -112,6 +113,7 @@ impl MainWindow {
                 Some(auth_service),
                 Some(onedrive_business_auth_service),
                 Some(onedrive_personal_auth_service),
+                Some(google_drive_auth_service),
                 onedrive_business_fs,
                 onedrive_personal_fs,
             ));
@@ -359,6 +361,39 @@ impl MainWindow {
                                                 let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                                                     Some(hwnd_clone),
                                                     crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED,
+                                                    WPARAM(0),
+                                                    LPARAM(Box::into_raw(err_box) as isize),
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            } else if timer_id
+                                == crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID
+                            {
+                                let state = &*state_ptr;
+                                if let Some(auth_service) = state.services.google_drive_auth_service.clone() {
+                                    let hwnd_val = hwnd.0 as isize;
+                                    std::thread::spawn(move || {
+                                        let hwnd_clone = windows::Win32::Foundation::HWND(
+                                            hwnd_val as *mut std::ffi::c_void,
+                                        );
+                                        match auth_service.try_background_refresh() {
+                                            Ok(true) => {
+                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                                    Some(hwnd_clone),
+                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_GD_TOKEN_REFRESHED,
+                                                    WPARAM(0),
+                                                    LPARAM(0),
+                                                );
+                                            }
+                                            Ok(false) => {}
+                                            Err(e) => {
+                                                let err_str = e.to_string();
+                                                let err_box = Box::new(err_str);
+                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                                    Some(hwnd_clone),
+                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED,
                                                     WPARAM(0),
                                                     LPARAM(Box::into_raw(err_box) as isize),
                                                 );

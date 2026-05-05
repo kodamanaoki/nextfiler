@@ -270,6 +270,27 @@ impl PaneController {
                     sb.set_part_text(2, "");
                 }
             }
+
+            // Part 3: Google Drive connection status
+            if let Some(auth) = &state.services.google_drive_auth_service {
+                if auth.is_authenticated().unwrap_or_else(|e| {
+                    log::error!("is_authenticated failed: {e}");
+                    false
+                }) {
+                    let msg = if let Some(user_display) =
+                        auth.get_user_display().unwrap_or_else(|e| {
+                            log::error!("get_user_display failed: {e}");
+                            None
+                        }) {
+                        crate::fl!("status-gd-connected", user = user_display)
+                    } else {
+                        crate::fl!("status-gd-connected-anonymous")
+                    };
+                    sb.set_part_text(3, &msg);
+                } else {
+                    sb.set_part_text(3, "");
+                }
+            }
         }
     }
 
@@ -305,6 +326,7 @@ impl PaneController {
                     state.services.onedrive_business_auth_service.clone();
                 let onedrive_personal_auth_service =
                     state.services.onedrive_personal_auth_service.clone();
+                let google_drive_auth_service = state.services.google_drive_auth_service.clone();
                 let factory = state.services.archive_factory.clone_box();
                 let providers = state.services.archive_providers.clone();
                 let mut pane = crate::presentation::components::pane::Pane::new(
@@ -315,6 +337,7 @@ impl PaneController {
                     auth_service,
                     onedrive_business_auth_service,
                     onedrive_personal_auth_service,
+                    google_drive_auth_service,
                     factory,
                     providers,
                 );
@@ -558,6 +581,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -582,6 +606,7 @@ mod tests {
                 auth_service: None,
                 onedrive_business_auth_service: None,
                 onedrive_personal_auth_service: None,
+                google_drive_auth_service: None,
                 history_manager,
                 registered_folder_manager: Arc::new(
                     crate::application::registered_folder_manager::RegisteredFolderManager::new(),
@@ -592,6 +617,7 @@ mod tests {
                 sharepoint_fs: None,
                 onedrive_business_fs: None,
                 onedrive_personal_fs: None,
+                google_drive_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),
@@ -623,6 +649,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -647,6 +674,7 @@ mod tests {
                 auth_service: None,
                 onedrive_business_auth_service: None,
                 onedrive_personal_auth_service: None,
+                google_drive_auth_service: None,
                 history_manager,
                 registered_folder_manager: Arc::new(
                     crate::application::registered_folder_manager::RegisteredFolderManager::new(),
@@ -657,6 +685,7 @@ mod tests {
                 sharepoint_fs: None,
                 onedrive_business_fs: None,
                 onedrive_personal_fs: None,
+                google_drive_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),

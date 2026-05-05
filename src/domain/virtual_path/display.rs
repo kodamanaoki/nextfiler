@@ -31,6 +31,7 @@ impl VirtualPathDisplay for VirtualPath {
             Self::Shell(s) => s.clone(),
             Self::SharePoint { url } => url.clone(),
             Self::OneDrive { url } => url.clone(),
+            Self::GoogleDrive { file_id } => format!("gdrive://{}", file_id),
         }
     }
 

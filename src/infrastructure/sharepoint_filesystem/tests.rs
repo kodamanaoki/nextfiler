@@ -42,6 +42,7 @@ fn create_test_fs(url: &str) -> SharePointFileSystem {
         Arc::new(DummyStorage),
         AuthConfig {
             client_id: "dummy".to_string(),
+            client_secret: None,
             tenant_id: "dummy".to_string(),
             scopes: vec![],
             service_type: crate::domain::auth::ServiceType::SharePoint,
@@ -522,6 +523,7 @@ fn test_list_directory_unauthenticated() {
         Arc::new(DummyStorage),
         crate::domain::auth::AuthConfig {
             client_id: "dummy".to_string(),
+            client_secret: None,
             tenant_id: "dummy".to_string(),
             scopes: vec![],
             service_type: crate::domain::auth::ServiceType::SharePoint,
@@ -941,6 +943,7 @@ fn create_test_fs_refreshable(url: &str) -> SharePointFileSystem {
         Arc::new(DummyStorage),
         crate::domain::auth::AuthConfig {
             client_id: "dummy".to_string(),
+            client_secret: None,
             tenant_id: "dummy".to_string(),
             scopes: vec![],
             service_type: crate::domain::auth::ServiceType::SharePoint,

@@ -22,6 +22,8 @@ pub const IDM_NET_ODP_LOGIN: usize = 155;
 pub const IDM_NET_ODP_LOGOUT: usize = 156;
 pub const IDM_NET_SMB_CONNECT: usize = 157;
 pub const IDM_NET_SMB_CONNECTIONS: usize = 158;
+pub const IDM_NET_GD_LOGIN: usize = 162;
+pub const IDM_NET_GD_LOGOUT: usize = 163;
 pub const IDM_HELP_ABOUT: usize = 191;
 
 // Context Menu Specific IDs
@@ -65,7 +67,8 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
             .add_item(
                 IDM_NET_ODP_LOGIN,
                 &crate::fl!("menu-onedrive-personal-login"),
-            );
+            )
+            .add_item(IDM_NET_GD_LOGIN, &crate::fl!("menu-google-drive-login"));
         builder = builder.add_submenu(net_menu, &crate::fl!("menu-network"));
 
         // 4. Edit (編集)

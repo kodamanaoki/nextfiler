@@ -1,0 +1,163 @@
+use crate::application::auth_service::AuthService;
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileItem, FileSystem, ProgressInfo, WritableFileSystem};
+use crate::infrastructure::async_utils::block_on_async;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
+
+pub mod api;
+pub mod models;
+pub(crate) mod reader;
+pub(crate) mod writer;
+
+/// Google Drive REST API v3 のベース URL
+pub const BASE_URL: &str = "https://www.googleapis.com/drive/v3";
+
+pub struct GoogleDriveFileSystem {
+    pub(super) auth_service: Arc<AuthService>,
+    pub(super) client: reqwest::Client,
+    pub(super) base_url: String,
+}
+
+impl GoogleDriveFileSystem {
+    pub fn new(auth_service: Arc<AuthService>) -> Self {
+        Self {
+            auth_service,
+            client: reqwest::Client::new(),
+            base_url: BASE_URL.to_string(),
+        }
+    }
+
+    /// テスト用にベース URL を差し替える
+    pub fn with_base_url(mut self, url: &str) -> Self {
+        self.base_url = url.to_string();
+        self
+    }
+
+    pub(super) fn get_token(&self) -> Result<String, AppError> {
+        self.auth_service.get_access_token()
+    }
+}
+
+// ─── FileSystem トレイト実装 ───────────────────────────────────────────────
+
+impl FileSystem for GoogleDriveFileSystem {
+    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
+        block_on_async(self.list_children_async(path))?
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        block_on_async(self.get_file_async(path))
+            .ok()
+            .and_then(|r| r.ok())
+            .is_some()
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        Ok(vec![])
+    }
+
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        block_on_async(self.get_file_async(path))?
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        reader::open_read(self, path)
+    }
+
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        Some(self)
+    }
+
+    fn fs_type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+}
+
+// ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
+
+impl WritableFileSystem for GoogleDriveFileSystem {
+    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<(), AppError> {
+        block_on_async(self.create_dir_async(parent_path))?
+    }
+
+    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+        block_on_async(self.create_file_async(parent_path, base_name))?
+    }
+
+    fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
+        block_on_async(self.rename_async(target, new_name))?
+    }
+
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        _owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        block_on_async(self.delete_items_async(paths, progress_callback, cancellation_token))?
+    }
+
+    fn copy_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        _owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        block_on_async(self.copy_items_async(srcs, dest, progress_callback, cancellation_token))?
+    }
+
+    fn move_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        _owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        block_on_async(self.move_items_async(srcs, dest, progress_callback, cancellation_token))?
+    }
+
+    fn duplicate_item(
+        &self,
+        src: &Path,
+        new_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        let dest_parent = src.parent().unwrap_or_else(|| Path::new("root"));
+        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name)))?
+    }
+
+    fn update_timestamps(
+        &self,
+        path: &Path,
+        _created: Option<SystemTime>,
+        modified: Option<SystemTime>,
+        _accessed: Option<SystemTime>,
+        _owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        let Some(mtime) = modified else {
+            return Ok(());
+        };
+        block_on_async(self.update_modified_time_async(path, mtime))?
+    }
+
+    fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
+        Err(AppError::Unsupported)
+    }
+
+    fn open_write(
+        &self,
+        path: &Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        writer::open_write(self, path, size_hint, progress_callback, cancellation_token)
+    }
+}

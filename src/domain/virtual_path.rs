@@ -32,6 +32,10 @@ pub enum VirtualPath {
     /// Consumer 例: "https://onedrive.live.com/Documents/folder"
     /// Business 例: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
     OneDrive { url: String },
+    /// Google Drive のパス（ファイル ID ベース）
+    /// ルート例: GoogleDrive { file_id: "root" }
+    /// フォルダー例: GoogleDrive { file_id: "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgVE2upms" }
+    GoogleDrive { file_id: String },
 }
 
 impl VirtualPath {
@@ -77,6 +81,11 @@ impl VirtualPath {
         matches!(self, Self::OneDrive { .. })
     }
 
+    /// Google Drive 関連かどうか
+    pub fn is_google_drive(&self) -> bool {
+        matches!(self, Self::GoogleDrive { .. })
+    }
+
     /// SMB/UNCパス（\\server\share 形式）かどうかを返す
     pub fn is_smb(&self) -> bool {
         match self {
@@ -102,6 +111,7 @@ impl VirtualPath {
             VirtualPath::Shell(_) => None,
             VirtualPath::SharePoint { .. } => None,
             VirtualPath::OneDrive { .. } => None,
+            VirtualPath::GoogleDrive { .. } => None,
         }
     }
 
@@ -113,6 +123,7 @@ impl VirtualPath {
             VirtualPath::Archive { internal_path, .. } => internal_path.clone(),
             VirtualPath::Shell(s) => PathBuf::from(s),
             VirtualPath::SharePoint { url } | VirtualPath::OneDrive { url } => PathBuf::from(url),
+            VirtualPath::GoogleDrive { file_id } => PathBuf::from(file_id),
         }
     }
 
@@ -135,6 +146,7 @@ impl VirtualPath {
             VirtualPath::Shell(s) => PathBuf::from(s),
             VirtualPath::SharePoint { .. } => PathBuf::from(self.display_path()),
             VirtualPath::OneDrive { .. } => PathBuf::from(self.display_path()),
+            VirtualPath::GoogleDrive { file_id } => PathBuf::from(file_id),
         }
     }
 

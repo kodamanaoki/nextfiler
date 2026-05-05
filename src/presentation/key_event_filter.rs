@@ -332,6 +332,7 @@ mod tests {
             None, // auth_service
             None, // onedrive_business_auth_service
             None, // onedrive_personal_auth_service
+            None, // google_drive_auth_service
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -357,6 +358,7 @@ mod tests {
                 auth_service: None,
                 onedrive_business_auth_service: None,
                 onedrive_personal_auth_service: None,
+                google_drive_auth_service: None,
                 history_manager,
                 registered_folder_manager: Arc::new(
                     crate::application::registered_folder_manager::RegisteredFolderManager::new(),
@@ -367,6 +369,7 @@ mod tests {
                 sharepoint_fs: None,
                 onedrive_business_fs: None,
                 onedrive_personal_fs: None,
+                google_drive_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),

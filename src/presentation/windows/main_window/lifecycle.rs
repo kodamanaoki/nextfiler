@@ -21,8 +21,8 @@ pub unsafe fn handle(
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
     use crate::presentation::components::menu::{
-        IDM_NET_M365_LOGIN, IDM_NET_M365_LOGOUT, IDM_NET_ODP_LOGIN, IDM_NET_ODP_LOGOUT,
-        IDM_TOGGLE_REGISTERED_FOLDER,
+        IDM_NET_GD_LOGIN, IDM_NET_GD_LOGOUT, IDM_NET_M365_LOGIN, IDM_NET_M365_LOGOUT,
+        IDM_NET_ODP_LOGIN, IDM_NET_ODP_LOGOUT, IDM_TOGGLE_REGISTERED_FOLDER,
     };
     use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
@@ -125,6 +125,48 @@ pub unsafe fn handle(
                                 IDM_NET_ODP_LOGOUT as u32,
                                 MF_BYCOMMAND | MF_STRING,
                                 IDM_NET_ODP_LOGIN,
+                                windows::core::PCWSTR(wide_text.as_ptr()),
+                            );
+                        }
+                    }
+                }
+
+                // Google Drive
+                if let Some(gd_auth) = &state.services.google_drive_auth_service {
+                    let is_gd_auth = gd_auth.is_authenticated().unwrap_or_else(|e| {
+                        log::error!("is_authenticated failed: {e}");
+                        false
+                    });
+                    let gd_login_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_GD_LOGIN as u32, MF_BYCOMMAND) };
+                    let gd_logout_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_GD_LOGOUT as u32, MF_BYCOMMAND) };
+
+                    if is_gd_auth {
+                        if gd_login_state != 0xFFFFFFFF {
+                            let text = crate::fl!("menu-google-drive-logout");
+                            let wide_text: Vec<u16> =
+                                text.encode_utf16().chain(std::iter::once(0)).collect();
+                            unsafe {
+                                let _ = ModifyMenuW(
+                                    hmenu,
+                                    IDM_NET_GD_LOGIN as u32,
+                                    MF_BYCOMMAND | MF_STRING,
+                                    IDM_NET_GD_LOGOUT,
+                                    windows::core::PCWSTR(wide_text.as_ptr()),
+                                );
+                            }
+                        }
+                    } else if gd_logout_state != 0xFFFFFFFF {
+                        let text = crate::fl!("menu-google-drive-login");
+                        let wide_text: Vec<u16> =
+                            text.encode_utf16().chain(std::iter::once(0)).collect();
+                        unsafe {
+                            let _ = ModifyMenuW(
+                                hmenu,
+                                IDM_NET_GD_LOGOUT as u32,
+                                MF_BYCOMMAND | MF_STRING,
+                                IDM_NET_GD_LOGIN,
                                 windows::core::PCWSTR(wide_text.as_ptr()),
                             );
                         }
