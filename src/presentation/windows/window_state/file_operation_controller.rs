@@ -139,6 +139,7 @@ mod tests {
             auth_service: None,
             onedrive_business_auth_service: None,
             onedrive_personal_auth_service: None,
+            google_drive_auth_service: None,
             history_manager: history_manager.clone(),
             registered_folder_manager: Arc::new(
                 crate::application::registered_folder_manager::RegisteredFolderManager::new(),
@@ -164,6 +165,7 @@ mod tests {
             PathBuf::from("C:\\"),
             file_system.clone(),
             file_system.clone(),
+            None,
             None,
             None,
             None,
@@ -308,6 +310,7 @@ mod tests {
             PathBuf::from("C:\\"),
             state.services.file_system.clone(),
             state.services.file_system.clone(),
+            None,
             None,
             None,
             None,

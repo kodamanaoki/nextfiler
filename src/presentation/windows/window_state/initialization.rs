@@ -50,6 +50,7 @@ impl WindowState {
         auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         onedrive_business_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         onedrive_personal_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
+        google_drive_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
     ) -> Self {
@@ -74,6 +75,7 @@ impl WindowState {
                 auth_service.clone(),
                 onedrive_business_auth_service.clone(),
                 onedrive_personal_auth_service.clone(),
+                google_drive_auth_service.clone(),
                 factory.clone_box(),
                 providers.clone(),
             );
@@ -97,6 +99,7 @@ impl WindowState {
                 auth_service.clone(),
                 onedrive_business_auth_service.clone(),
                 onedrive_personal_auth_service.clone(),
+                google_drive_auth_service.clone(),
                 factory.clone_box(),
                 providers.clone(),
             )
@@ -125,6 +128,7 @@ impl WindowState {
                     auth_service.clone(),
                     onedrive_business_auth_service.clone(),
                     onedrive_personal_auth_service.clone(),
+                    google_drive_auth_service.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 );
@@ -146,6 +150,7 @@ impl WindowState {
                     auth_service.clone(),
                     onedrive_business_auth_service.clone(),
                     onedrive_personal_auth_service.clone(),
+                    google_drive_auth_service.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 )
@@ -193,6 +198,7 @@ impl WindowState {
             auth_service,
             onedrive_business_auth_service,
             onedrive_personal_auth_service,
+            google_drive_auth_service,
             history_manager,
             registered_folder_manager,
             config_repository: Some(config_store),

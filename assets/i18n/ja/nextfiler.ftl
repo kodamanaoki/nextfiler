@@ -97,6 +97,8 @@ menu-microsoft365-login = Microsoft 365 ログイン(&M)
 menu-microsoft365-logout = Microsoft 365 ログアウト(&M)
 menu-onedrive-personal-login = OneDrive (個人) ログイン(&P)
 menu-onedrive-personal-logout = OneDrive (個人) ログアウト(&P)
+menu-google-drive-login = Google Drive ログイン(&G)
+menu-google-drive-logout = Google Drive ログアウト(&G)
 error-archive = アーカイブエラーが発生しました: {$message}
 error-config = 設定エラーが発生しました: {$message}
 error-sharepoint = SharePointエラーが発生しました: {$message}
@@ -179,6 +181,14 @@ error-odp-login-message = OneDrive (個人) へのログインに失敗しまし
 # OneDrive Personal status bar
 status-odp-connected = OneDrive (個人): {$user}
 status-odp-connected-anonymous = OneDrive (個人): 接続済み
+
+# Google Drive ログインエラーダイアログ
+error-gd-login-title = Google Drive ログインエラー
+error-gd-login-message = Google Drive へのログインに失敗しました。もう一度お試しください。
+
+# Google Drive ステータスバー
+status-gd-connected = Google Drive: {$user}
+status-gd-connected-anonymous = Google Drive: 接続済み
 
 # SMB接続ダイアログ
 menu-smb-connect = SMB共有に接続(&S)...

@@ -6,7 +6,8 @@ use nextfiler::domain::config::ConfigStore;
 use nextfiler::infrastructure;
 use nextfiler::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl;
 use nextfiler::infrastructure::auth::dpapi_token_storage::{
-    DpapiTokenStorage, STORAGE_KEY_MICROSOFT_BUSINESS, STORAGE_KEY_ONEDRIVE_PERSONAL,
+    DpapiTokenStorage, STORAGE_KEY_GOOGLE_DRIVE, STORAGE_KEY_MICROSOFT_BUSINESS,
+    STORAGE_KEY_ONEDRIVE_PERSONAL,
 };
 use nextfiler::infrastructure::auth::oauth_token_provider::OAuthTokenProvider;
 use nextfiler::infrastructure::cab_provider::CabArchiveProvider;
@@ -125,6 +126,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         odp_auth_config,
     ));
 
+    // Initialize Google Drive Authentication
+    let gd_auth_config =
+        nextfiler::domain::auth::AuthConfig::from_google_drive_config(&config.google_drive);
+    let gd_auth_service = Arc::new(AuthService::new(
+        Arc::new(OAuthTokenProvider::new()),
+        Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_GOOGLE_DRIVE)),
+        gd_auth_config,
+    ));
+
     // Try to restore sessions
     // Microsoft Business 認証が復元できた場合は SharePoint と OneDrive Business の両方を有効化
     let mut sharepoint_fs = None;
@@ -157,6 +167,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
+    if let Ok(true) = gd_auth_service.try_restore_session() {
+        log::info!("Google Drive authentication session restored");
+    }
+
     let window = MainWindow::new(
         infrastructure::i18n::APP_NAME,
         fs,
@@ -170,6 +184,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sharepoint_fs,
         ms_business_auth_service, // SharePoint と同一インスタンスを共有
         odp_auth_service,
+        gd_auth_service,
         onedrive_business_fs,
         onedrive_personal_fs,
     )?;

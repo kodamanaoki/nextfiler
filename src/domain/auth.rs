@@ -182,9 +182,12 @@ impl AuthConfig {
     }
 
     /// Google Drive 用 AuthConfig を生成
-    pub fn from_google_drive_config(client_id: Option<String>) -> Self {
+    pub fn from_google_drive_config(gd: &Option<super::config::GoogleDriveConfig>) -> Self {
         Self {
-            client_id: client_id.unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+            client_id: gd
+                .as_ref()
+                .and_then(|c| c.client_id.clone())
+                .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
             tenant_id: String::new(),
             scopes: GOOGLE_DRIVE_SCOPES.iter().map(|s| s.to_string()).collect(),
             service_type: ServiceType::GoogleDrive,

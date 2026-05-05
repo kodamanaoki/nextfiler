@@ -14,9 +14,11 @@ pub struct FileSystemRouter {
     sharepoint_fs: Option<Arc<dyn FileSystem>>,
     onedrive_business_fs: Option<Arc<dyn FileSystem>>,
     onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
+    google_drive_fs: Option<Arc<dyn FileSystem>>,
     auth_service: Option<Arc<AuthService>>,
     onedrive_business_auth_service: Option<Arc<AuthService>>,
     onedrive_personal_auth_service: Option<Arc<AuthService>>,
+    google_drive_auth_service: Option<Arc<AuthService>>,
     providers: Vec<Arc<dyn ArchiveProvider>>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
 }
@@ -30,6 +32,7 @@ impl FileSystemRouter {
         auth_service: Option<Arc<AuthService>>,
         onedrive_business_auth_service: Option<Arc<AuthService>>,
         onedrive_personal_auth_service: Option<Arc<AuthService>>,
+        google_drive_auth_service: Option<Arc<AuthService>>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -39,9 +42,11 @@ impl FileSystemRouter {
             sharepoint_fs,
             onedrive_business_fs: None,
             onedrive_personal_fs: None,
+            google_drive_fs: None,
             auth_service,
             onedrive_business_auth_service,
             onedrive_personal_auth_service,
+            google_drive_auth_service,
             providers,
             archive_fs_factory,
         }
@@ -129,9 +134,25 @@ impl FileSystemRouter {
                 Ok(sp_fs.clone())
             }
 
-            VirtualPath::GoogleDrive { .. } => Err(AppError::GoogleDriveError(
-                "Google Drive is not configured or not logged in".to_string(),
-            )),
+            VirtualPath::GoogleDrive { .. } => {
+                if self.google_drive_fs.is_none()
+                    && let Some(auth) = self.google_drive_auth_service.as_ref()
+                    && auth.is_authenticated()?
+                {
+                    let gd_fs =
+                        crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem::new(
+                            auth.clone(),
+                        );
+                    self.google_drive_fs = Some(Arc::new(gd_fs));
+                }
+
+                let gd_fs = self.google_drive_fs.as_ref().ok_or_else(|| {
+                    AppError::GoogleDriveError(
+                        "Google Drive is not configured or not logged in".to_string(),
+                    )
+                })?;
+                Ok(gd_fs.clone())
+            }
             VirtualPath::OneDrive { url } => {
                 // URL でビジネス / 個人を判別する
                 // 個人: onedrive.live.com, 1drv.ms（個人用短縮共有リンク）
@@ -188,6 +209,11 @@ impl FileSystemRouter {
     #[cfg(test)]
     pub fn inject_onedrive_business_fs(&mut self, fs: Arc<dyn FileSystem>) {
         self.onedrive_business_fs = Some(fs);
+    }
+
+    #[cfg(test)]
+    pub fn inject_google_drive_fs(&mut self, fs: Arc<dyn FileSystem>) {
+        self.google_drive_fs = Some(fs);
     }
 }
 
@@ -292,6 +318,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         )
@@ -328,6 +355,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -360,6 +388,7 @@ mod tests {
         let mut router = FileSystemRouter::new(
             local_fs.clone(),
             Arc::new(MockFileSystem::new(vec![])),
+            None,
             None,
             None,
             None,
@@ -455,6 +484,7 @@ mod tests {
             shell_fs,
             None,
             Some(make_auth_service(false)), // 未ログイン
+            None,
             None,
             None,
             Box::new(MockFactory),

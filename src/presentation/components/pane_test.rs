@@ -16,6 +16,8 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
             factory,
             providers,
         )

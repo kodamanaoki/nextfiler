@@ -305,6 +305,8 @@ impl PaneController {
                     state.services.onedrive_business_auth_service.clone();
                 let onedrive_personal_auth_service =
                     state.services.onedrive_personal_auth_service.clone();
+                let google_drive_auth_service =
+                    state.services.google_drive_auth_service.clone();
                 let factory = state.services.archive_factory.clone_box();
                 let providers = state.services.archive_providers.clone();
                 let mut pane = crate::presentation::components::pane::Pane::new(
@@ -315,6 +317,7 @@ impl PaneController {
                     auth_service,
                     onedrive_business_auth_service,
                     onedrive_personal_auth_service,
+                    google_drive_auth_service,
                     factory,
                     providers,
                 );
@@ -558,6 +561,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -582,6 +586,7 @@ mod tests {
                 auth_service: None,
                 onedrive_business_auth_service: None,
                 onedrive_personal_auth_service: None,
+                google_drive_auth_service: None,
                 history_manager,
                 registered_folder_manager: Arc::new(
                     crate::application::registered_folder_manager::RegisteredFolderManager::new(),
@@ -623,6 +628,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -647,6 +653,7 @@ mod tests {
                 auth_service: None,
                 onedrive_business_auth_service: None,
                 onedrive_personal_auth_service: None,
+                google_drive_auth_service: None,
                 history_manager,
                 registered_folder_manager: Arc::new(
                     crate::application::registered_folder_manager::RegisteredFolderManager::new(),

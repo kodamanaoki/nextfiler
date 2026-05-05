@@ -1,4 +1,4 @@
-use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider};
+use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType};
 use crate::domain::error::AppError;
 use base64::Engine;
 use rand::RngExt;
@@ -49,18 +49,26 @@ impl OAuthTokenProvider {
 
     /// トークンエンドポイント URL を返す
     fn token_endpoint_url(config: &AuthConfig) -> String {
-        format!(
-            "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
-            config.tenant_segment()
-        )
+        if config.service_type == ServiceType::GoogleDrive {
+            "https://oauth2.googleapis.com/token".to_string()
+        } else {
+            format!(
+                "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
+                config.tenant_segment()
+            )
+        }
     }
 
     /// 認可エンドポイント URL を返す
     fn auth_endpoint_url(config: &AuthConfig) -> String {
-        format!(
-            "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
-            config.tenant_segment()
-        )
+        if config.service_type == ServiceType::GoogleDrive {
+            "https://accounts.google.com/o/oauth2/v2/auth".to_string()
+        } else {
+            format!(
+                "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
+                config.tenant_segment()
+            )
+        }
     }
 
     /// authorization_code をトークンに交換
@@ -126,7 +134,7 @@ impl OAuthTokenProvider {
         };
 
         // ユーザー情報を取得（失敗してもトークン自体は有効なので無視する）
-        let user_info = Self::fetch_user_info(&token.access_token).await;
+        let user_info = Self::fetch_user_info(&config.service_type, &token.access_token).await;
         if let Ok((name, email)) = user_info {
             token.user_display_name = name;
             token.user_email = email;
@@ -135,11 +143,43 @@ impl OAuthTokenProvider {
         Ok(token)
     }
 
-    /// Graph API (/me) からユーザー情報を取得
+    /// サービス種別に応じたエンドポイントからユーザー情報を取得
     async fn fetch_user_info(
+        service_type: &ServiceType,
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>), AppError> {
-        Self::fetch_user_info_with_base("https://graph.microsoft.com/v1.0", access_token).await
+        if *service_type == ServiceType::GoogleDrive {
+            Self::fetch_google_user_info(access_token).await
+        } else {
+            Self::fetch_user_info_with_base("https://graph.microsoft.com/v1.0", access_token).await
+        }
+    }
+
+    /// Google OAuth2 userinfo エンドポイントからユーザー情報を取得
+    async fn fetch_google_user_info(
+        access_token: &str,
+    ) -> Result<(Option<String>, Option<String>), AppError> {
+        let client = reqwest::Client::new();
+        let response = client
+            .get("https://www.googleapis.com/oauth2/v2/userinfo")
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            return Ok((None, None));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+
+        let name = json.get("name").and_then(|v| v.as_str()).map(String::from);
+        let email = json.get("email").and_then(|v| v.as_str()).map(String::from);
+
+        Ok((name, email))
     }
 
     async fn fetch_user_info_with_base(
@@ -262,7 +302,7 @@ impl OAuthTokenProvider {
         };
 
         // ユーザー情報を取得（失敗してもトークン自体は有効なので無視する）
-        let user_info = Self::fetch_user_info(&token.access_token).await;
+        let user_info = Self::fetch_user_info(&config.service_type, &token.access_token).await;
         if let Ok((name, email)) = user_info {
             token.user_display_name = name;
             token.user_email = email;
@@ -290,15 +330,21 @@ impl AuthTokenProvider for OAuthTokenProvider {
             let redirect_uri = format!("http://localhost:{}", port);
 
             // 2. 認証URLを構築してブラウザを開く
+            let extra_params = if config.service_type == ServiceType::GoogleDrive {
+                "&access_type=offline&prompt=consent"
+            } else {
+                ""
+            };
             let auth_url = format!(
                 "{}?\
                  client_id={}&response_type=code&redirect_uri={}&scope={}\
-                 &code_challenge={}&code_challenge_method=S256",
+                 &code_challenge={}&code_challenge_method=S256{}",
                 Self::auth_endpoint_url(config),
                 config.client_id,
                 urlencoding::encode(&redirect_uri),
                 urlencoding::encode(&config.scopes.join(" ")),
-                challenge
+                challenge,
+                extra_params
             );
             Self::open_browser(&auth_url)?;
 

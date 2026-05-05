@@ -49,6 +49,7 @@ impl MainWindow {
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
         onedrive_business_auth_service: Arc<crate::application::auth_service::AuthService>,
         onedrive_personal_auth_service: Arc<crate::application::auth_service::AuthService>,
+        google_drive_auth_service: Arc<crate::application::auth_service::AuthService>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
     ) -> Result<Self, windows::core::Error> {
@@ -112,6 +113,7 @@ impl MainWindow {
                 Some(auth_service),
                 Some(onedrive_business_auth_service),
                 Some(onedrive_personal_auth_service),
+                Some(google_drive_auth_service),
                 onedrive_business_fs,
                 onedrive_personal_fs,
             ));

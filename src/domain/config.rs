@@ -37,6 +37,7 @@ pub struct AppConfig {
     pub history: Option<HistoryConfig>,
     pub sharepoint: Option<SharePointConfig>,
     pub onedrive: Option<OneDriveConfig>,
+    pub google_drive: Option<GoogleDriveConfig>,
     pub registered_folders: Option<Vec<RegisteredFolder>>,
     /// ZIP のエントリ名復号に使う Windows コードページ番号。
     ///
@@ -74,6 +75,11 @@ pub struct SharePointConfig {
 pub struct OneDriveConfig {
     pub client_id: Option<String>,
     pub tenant_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct GoogleDriveConfig {
+    pub client_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
