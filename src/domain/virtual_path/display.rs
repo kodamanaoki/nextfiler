@@ -64,6 +64,15 @@ impl VirtualPathDisplay for VirtualPath {
                     url.clone()
                 }
             }
+            Self::Physical(_) => {
+                let s = VirtualPathDisplay::display_path(self);
+                // ドライブルート "C:\" (len==3) は末尾 \ を保持する
+                if s.len() > 3 && s.ends_with('\\') {
+                    s.trim_end_matches('\\').to_string()
+                } else {
+                    s
+                }
+            }
             _ => VirtualPathDisplay::display_path(self),
         }
     }

@@ -129,9 +129,10 @@ fn update_bytes_bar(bar: HWND, info: &ProgressInfo) {
     if bar.0.is_null() {
         return;
     }
-    let (range, pos) = if info.total_bytes > 0 {
-        let pos = (info.processed_bytes.min(info.total_bytes) * 1000 / info.total_bytes) as usize;
-        (1000usize, pos)
+    let (range, pos) = if let Some(pos) =
+        (info.processed_bytes.min(info.total_bytes) * 1000).checked_div(info.total_bytes)
+    {
+        (1000usize, pos as usize)
     } else {
         (0, 0)
     };

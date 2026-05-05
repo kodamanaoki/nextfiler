@@ -469,6 +469,14 @@ fn test_address_bar_path_decodes_url() {
     let phys = VirtualPath::Physical(PathBuf::from("C:\\foo\\bar"));
     assert_eq!(phys.address_bar_path(), "C:\\foo\\bar");
 
+    // 末尾 \ は除去される
+    let phys_trailing = VirtualPath::Physical(PathBuf::from("C:\\foo\\bar\\"));
+    assert_eq!(phys_trailing.address_bar_path(), "C:\\foo\\bar");
+
+    // ドライブルートの末尾 \ は保持される
+    let drive_root = VirtualPath::Physical(PathBuf::from("C:\\"));
+    assert_eq!(drive_root.address_bar_path(), "C:\\");
+
     // エンコードなしのURLはそのまま返る（冪等）
     let sp_plain = VirtualPath::SharePoint {
         url: "https://contoso.sharepoint.com/sites/team/Library".to_string(),
