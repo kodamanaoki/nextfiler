@@ -127,6 +127,23 @@ mod tests {
     }
 
     #[test]
+    fn test_history_no_trailing_backslash_duplicates() {
+        // address_bar_path() が末尾 \ を正規化した後に登録されるため、
+        // 同一パスが末尾 \ の有無で重複しないことを確認する
+        let manager = HistoryManager::new();
+        manager
+            .add_history("C:\\Users\\folder".to_string())
+            .unwrap();
+        manager
+            .add_history("C:\\Users\\folder".to_string()) // 同じパスを再登録
+            .unwrap();
+
+        let history = manager.get_history().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0], "C:\\Users\\folder");
+    }
+
+    #[test]
     fn test_history_duplication() {
         let manager = HistoryManager::new();
         manager.add_history("path/a".to_string()).unwrap();

@@ -330,15 +330,6 @@ impl KeyboardHandler {
                 }
             }
 
-            state
-                .services
-                .history_manager
-                .add_history(target_path.clone())
-                .ok();
-            if let Some(ab) = &state.ui.ui_components.address_bar {
-                ab.add_history(&target_path);
-            }
-
             let virtual_path = {
                 let candidate = crate::domain::virtual_path::VirtualPath::from_string(&target_path);
                 if matches!(

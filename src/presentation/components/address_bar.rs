@@ -1,8 +1,8 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_ADDSTRING, CB_SETEDITSEL, CBS_DROPDOWN, CreateWindowExW, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
-    WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
+    CB_DELETESTRING, CB_FINDSTRINGEXACT, CB_INSERTSTRING, CB_SETEDITSEL, CBS_DROPDOWN,
+    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, HMENU, SendMessageW, SetWindowTextW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -122,9 +122,24 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
     fn add_history(&self, path: &str) {
         unsafe {
             let path_wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            // 既存エントリを削除してから先頭に追加（重複防止 + LRU 順序維持）
+            let existing = SendMessageW(
+                self.handle,
+                CB_FINDSTRINGEXACT,
+                Some(WPARAM(usize::MAX)),
+                Some(LPARAM(path_wide.as_ptr() as isize)),
+            );
+            if existing.0 >= 0 {
+                SendMessageW(
+                    self.handle,
+                    CB_DELETESTRING,
+                    Some(WPARAM(existing.0 as usize)),
+                    None,
+                );
+            }
             SendMessageW(
                 self.handle,
-                CB_ADDSTRING,
+                CB_INSERTSTRING,
                 Some(WPARAM(0)),
                 Some(LPARAM(path_wide.as_ptr() as isize)),
             );
