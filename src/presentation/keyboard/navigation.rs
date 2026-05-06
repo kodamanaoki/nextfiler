@@ -2,6 +2,7 @@ use super::KeyboardHandler;
 use super::constants::*;
 use crate::application::smb_connection_service::SmbConnectionService;
 use crate::domain::file_system::FileType;
+use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
@@ -94,6 +95,32 @@ impl KeyboardHandler {
                         .history_manager
                         .add_history(normalized_path)
                         .ok();
+
+                    // SharePoint ナビゲーション成功時: 登録フォルダーへ追加して永続化・ツリー更新
+                    let current_path = state.ui.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .navigator
+                        .get_current_path()
+                        .clone();
+                    if let VirtualPath::SharePoint { ref url } = current_path {
+                        let url_str = url.clone();
+                        let already_registered = state
+                            .services
+                            .registered_folder_manager
+                            .get()
+                            .iter()
+                            .any(|f| f.path == url_str);
+                        if !already_registered {
+                            state.services.registered_folder_manager.add(url_str.clone());
+                            if let Some(repo) = &state.services.config_repository {
+                                let mut config = repo.load();
+                                config.registered_folders =
+                                    Some(state.services.registered_folder_manager.to_vec());
+                                let _ = repo.save(&config);
+                            }
+                            TreeController::add_sharepoint_site_to_tree(state, &url_str);
+                        }
+                    }
 
                     let _ = PaneController::apply_items_to_active_pane(state, items, None);
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]

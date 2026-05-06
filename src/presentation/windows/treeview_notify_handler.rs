@@ -34,8 +34,12 @@ pub unsafe fn handle(
                 let lossy = path.to_string_lossy();
                 let vpath = if VirtualPath::is_shell_parsing_name(&lossy) {
                     VirtualPath::Shell(lossy.into_owned())
+                } else if lossy == "sharepoint-root://" {
+                    // SharePoint 親ノード自体はコンテナのみ、ナビゲートしない
+                    return Some(LRESULT(0));
                 } else {
-                    VirtualPath::from_physical(path)
+                    // SharePoint URL 等を正しく VirtualPath に変換する
+                    VirtualPath::from_string(&lossy)
                 };
                 if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
                     if state.ui.search_state.is_searching {

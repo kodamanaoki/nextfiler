@@ -257,3 +257,6 @@ shell-users-files = User's Files
 shell-this-pc = This PC
 shell-network = Network
 shell-recycle-bin = Recycle Bin
+
+# Tree view node labels
+tree-sharepoint = SharePoint

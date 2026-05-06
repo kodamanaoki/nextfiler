@@ -198,6 +198,16 @@ impl MainWindowInitializer {
                 tv.expand(h_pc);
             }
 
+            // SharePoint 親ノードを追加する（認証状態を問わず常に表示）
+            let sp_label = crate::fl!("tree-sharepoint");
+            let h_sp = tv.insert_item(&sp_label, None, 0, -1);
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .insert(h_sp, std::path::PathBuf::from("sharepoint-root://"));
+            tv.insert_item("", Some(h_sp), 0, -1);
+
             state.ui.tree_view_state.view = Some(tv);
         }
 

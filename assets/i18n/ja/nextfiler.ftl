@@ -257,3 +257,6 @@ shell-users-files = ユーザーのファイル
 shell-this-pc = PC
 shell-network = ネットワーク
 shell-recycle-bin = ごみ箱
+
+# ツリービューノードのラベル
+tree-sharepoint = SharePoint
