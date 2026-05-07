@@ -34,8 +34,8 @@ pub unsafe fn handle(
                 let lossy = path.to_string_lossy();
                 let vpath = if VirtualPath::is_shell_parsing_name(&lossy) {
                     VirtualPath::Shell(lossy.into_owned())
-                } else if lossy == "sharepoint-root://" {
-                    // SharePoint 親ノード自体はコンテナのみ、ナビゲートしない
+                } else if lossy == "sharepoint-root://" || lossy.starts_with("sharepoint-site://") {
+                    // SharePoint コンテナノードはナビゲートしない
                     return Some(LRESULT(0));
                 } else {
                     // SharePoint URL 等を正しく VirtualPath に変換する
