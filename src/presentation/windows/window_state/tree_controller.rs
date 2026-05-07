@@ -6,6 +6,11 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 pub const SHAREPOINT_ROOT_PATH: &str = "sharepoint-root://";
+pub const SHAREPOINT_SITE_PREFIX: &str = "sharepoint-site://";
+
+fn site_display_name(site_url: &str) -> &str {
+    site_url.rsplit('/').next().unwrap_or(site_url)
+}
 
 pub struct TreeController;
 
@@ -53,8 +58,17 @@ impl TreeController {
                 paths_to_expand.push(pc_vpath.to_path_buf());
             }
 
-            // SharePoint パスの場合は sharepoint-root:// を親として追加する
+            // SharePoint パスの場合は sharepoint-root:// と（通常サイトなら）サイトノードを親として追加する
             if matches!(current_vpath, VirtualPath::SharePoint { .. }) {
+                let url = current_vpath.to_path_buf().to_string_lossy().into_owned();
+                if let Some((site_url, _, _)) = VirtualPath::parse_sharepoint_url_parts(&url)
+                    && site_url.contains('/')
+                {
+                    paths_to_expand.push(PathBuf::from(format!(
+                        "{}{}",
+                        SHAREPOINT_SITE_PREFIX, site_url
+                    )));
+                }
                 paths_to_expand.push(PathBuf::from(SHAREPOINT_ROOT_PATH));
             }
 
@@ -75,7 +89,7 @@ impl TreeController {
                         async_load_triggered = true;
                     }
 
-                    // SharePoint URL が item_map にない場合: sharepoint-root:// から同期展開する
+                    // SharePoint URL が item_map にない場合: 上位ノードを同期展開する
                     if matches!(
                         VirtualPath::from_string(&path.to_string_lossy()),
                         VirtualPath::SharePoint { .. }
@@ -83,6 +97,17 @@ impl TreeController {
                         let sp_root = PathBuf::from(SHAREPOINT_ROOT_PATH);
                         if let Some(h_sp) = Self::find_tree_item_by_path(state, &sp_root) {
                             Self::populate_sharepoint_root_children(state, h_sp);
+                        }
+                        // 通常サイトの場合はサイトノードも同期展開する
+                        if let Some((site_url, _, _)) =
+                            VirtualPath::parse_sharepoint_url_parts(&path.to_string_lossy())
+                            && site_url.contains('/')
+                        {
+                            let site_path =
+                                PathBuf::from(format!("{}{}", SHAREPOINT_SITE_PREFIX, site_url));
+                            if let Some(h_site) = Self::find_tree_item_by_path(state, &site_path) {
+                                Self::populate_sharepoint_site_children(state, h_site, &site_url);
+                            }
                         }
                     }
 
@@ -133,8 +158,14 @@ impl TreeController {
     /// 読み込み完了後、WM_APP_TREE_CHILDREN_LOADED メッセージで UI スレッドに通知する。
     pub fn populate_tree_children(state: &mut WindowState, hwnd: HWND, h_item: isize, path: &Path) {
         // SharePoint 親ノードは登録済みサイトを同期的に展開する
-        if path.to_string_lossy() == SHAREPOINT_ROOT_PATH {
+        let path_str = path.to_string_lossy();
+        if path_str == SHAREPOINT_ROOT_PATH {
             Self::populate_sharepoint_root_children(state, h_item);
+            return;
+        }
+        if let Some(site_url) = path_str.strip_prefix(SHAREPOINT_SITE_PREFIX) {
+            let site_url = site_url.to_string();
+            Self::populate_sharepoint_site_children(state, h_item, &site_url);
             return;
         }
         // ダミー子アイテムの存在確認
@@ -324,10 +355,10 @@ impl TreeController {
         }
     }
 
-    /// SharePoint 親ノードの子要素（登録済みサイト/ドライブ）を同期的に挿入する。
-    /// バックグラウンドスレッドを使わず RegisteredFolderManager から直接読み込む。
+    /// SharePoint 親ノードの子要素を同期的に挿入する。
+    /// - デフォルトサイト（/sites/ なし）: ライブラリを SP 直下に配置
+    /// - 通常サイト: サイトノード（sharepoint-site://）を挿入し、ライブラリはその下に遅延展開
     pub fn populate_sharepoint_root_children(state: &mut WindowState, h_item: isize) {
-        // ダミー子アイテムの存在確認
         let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
             let h_child = tv.get_child(h_item);
             if h_child == 0 {
@@ -337,7 +368,6 @@ impl TreeController {
         } else {
             return;
         };
-
         if !has_dummy {
             return;
         }
@@ -355,21 +385,115 @@ impl TreeController {
             })
             .collect();
 
+        // 挿入するアイテムを事前に収集する: (label, path, has_dummy_child)
+        // ノードはサイト/ライブラリ単位で重複排除し、パスをライブラリルートに正規化する。
+        let mut items: Vec<(String, PathBuf, bool)> = Vec::new();
+
+        for folder in &folders {
+            let Some((site_url, library, _)) =
+                VirtualPath::parse_sharepoint_url_parts(&folder.path)
+            else {
+                continue;
+            };
+            if site_url.contains('/') {
+                // 通常サイト: 1サイト1ノード
+                let site_path = PathBuf::from(format!("{}{}", SHAREPOINT_SITE_PREFIX, site_url));
+                if items.iter().any(|(_, p, _)| p == &site_path) {
+                    continue;
+                }
+                let display_name = site_display_name(&site_url).to_string();
+                items.push((display_name, site_path, true));
+            } else {
+                // デフォルトサイト: ライブラリルートURLで重複排除して SP 直下に配置
+                let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, "");
+                let library_root_path = PathBuf::from(&library_root_url);
+                if items.iter().any(|(_, p, _)| p == &library_root_path) {
+                    continue;
+                }
+                let label = folder.label.clone().unwrap_or_else(|| library.clone());
+                items.push((label, library_root_path, false));
+            }
+        }
+
         if let Some(tv) = &state.ui.tree_view_state.view {
             tv.delete_children(h_item);
-            for folder in &folders {
-                let label = folder.display_label().to_string();
-                let h_child = tv.insert_item(&label, Some(h_item), 0, -1);
+            for (label, path, has_dummy_child) in &items {
+                let h_child = tv.insert_item(label, Some(h_item), 0, -1);
+                if *has_dummy_child {
+                    tv.insert_item("", Some(h_child), 0, -1);
+                }
                 state
                     .ui
                     .tree_view_state
                     .item_map
-                    .insert(h_child, PathBuf::from(&folder.path));
+                    .insert(h_child, path.clone());
             }
         }
     }
 
-    /// SharePoint 親ノードが展開済みの場合に新しいサイトノードを直接追加する。
+    /// SharePoint サイトノード（sharepoint-site://）の子ライブラリを同期的に挿入する。
+    fn populate_sharepoint_site_children(state: &mut WindowState, h_item: isize, site_url: &str) {
+        let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
+            let h_child = tv.get_child(h_item);
+            if h_child == 0 {
+                return;
+            }
+            tv.get_item_text(h_child).is_empty()
+        } else {
+            return;
+        };
+        if !has_dummy {
+            return;
+        }
+
+        let folders: Vec<_> = state
+            .services
+            .registered_folder_manager
+            .get()
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    VirtualPath::from_string(&f.path),
+                    VirtualPath::SharePoint { .. }
+                )
+            })
+            .filter(|f| {
+                VirtualPath::parse_sharepoint_url_parts(&f.path)
+                    .map(|(su, _, _)| su == site_url)
+                    .unwrap_or(false)
+            })
+            .collect();
+
+        // ライブラリルートURLで重複排除: (label, library_root_path) を事前収集
+        let mut items: Vec<(String, PathBuf)> = Vec::new();
+        for folder in &folders {
+            let Some((_, library, _)) = VirtualPath::parse_sharepoint_url_parts(&folder.path)
+            else {
+                continue;
+            };
+            let library_root_url = VirtualPath::build_sharepoint_url(site_url, &library, "");
+            let library_root_path = PathBuf::from(&library_root_url);
+            if items.iter().any(|(_, p)| p == &library_root_path) {
+                continue;
+            }
+            let label = folder.label.clone().unwrap_or_else(|| library.clone());
+            items.push((label, library_root_path));
+        }
+
+        if let Some(tv) = &state.ui.tree_view_state.view {
+            tv.delete_children(h_item);
+            for (label, path) in &items {
+                let h_child = tv.insert_item(label, Some(h_item), 0, -1);
+                state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .insert(h_child, path.clone());
+            }
+        }
+    }
+
+    /// SharePoint 親ノードが展開済みの場合に新しいサイト/ライブラリノードを追加する。
     /// 未展開の場合は何もしない（次回展開時に populate_sharepoint_root_children が読み込む）。
     pub fn add_sharepoint_site_to_tree(state: &mut WindowState, url: &str) {
         let sp_root = PathBuf::from(SHAREPOINT_ROOT_PATH);
@@ -377,34 +501,72 @@ impl TreeController {
             return;
         };
 
-        // 既に子ノードとして登録済みなら追加しない
-        if Self::find_tree_item_by_path(state, &PathBuf::from(url)).is_some() {
-            return;
-        }
-
-        // ダミー子（空テキスト）がある場合のみ未展開。h_child == 0 は展開済み・子なし
-        let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
+        // SP ルートが未展開（ダミー子あり）なら何もしない
+        let sp_has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
             let h_child = tv.get_child(h_sp);
             h_child != 0 && tv.get_item_text(h_child).is_empty()
         } else {
             return;
         };
-
-        if has_dummy {
+        if sp_has_dummy {
             return;
         }
 
-        let label = crate::domain::config::RegisteredFolder::new(url.to_string())
-            .display_label()
-            .to_string();
+        let Some((site_url, library, _)) = VirtualPath::parse_sharepoint_url_parts(url) else {
+            return;
+        };
 
-        if let Some(tv) = &state.ui.tree_view_state.view {
-            let h_new = tv.insert_item(&label, Some(h_sp), 0, -1);
-            state
-                .ui
-                .tree_view_state
-                .item_map
-                .insert(h_new, PathBuf::from(url));
+        // ライブラリルートURLに正規化（サブフォルダ登録時もライブラリ単位で重複排除）
+        let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, "");
+        let library_root_path = PathBuf::from(&library_root_url);
+
+        if !site_url.contains('/') {
+            // デフォルトサイト: SP 直下にライブラリルートを追加
+            if Self::find_tree_item_by_path(state, &library_root_path).is_some() {
+                return;
+            }
+            if let Some(tv) = &state.ui.tree_view_state.view {
+                let h_new = tv.insert_item(&library, Some(h_sp), 0, -1);
+                state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .insert(h_new, library_root_path);
+            }
+        } else {
+            // 通常サイト
+            let site_path = PathBuf::from(format!("{}{}", SHAREPOINT_SITE_PREFIX, site_url));
+            if let Some(h_site) = Self::find_tree_item_by_path(state, &site_path) {
+                // サイトノードが存在: 展開済みならライブラリを追加、未展開なら何もしない
+                let site_has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
+                    let h_child = tv.get_child(h_site);
+                    h_child != 0 && tv.get_item_text(h_child).is_empty()
+                } else {
+                    return;
+                };
+                if site_has_dummy {
+                    return;
+                }
+                if Self::find_tree_item_by_path(state, &library_root_path).is_some() {
+                    return;
+                }
+                if let Some(tv) = &state.ui.tree_view_state.view {
+                    let h_new = tv.insert_item(&library, Some(h_site), 0, -1);
+                    state
+                        .ui
+                        .tree_view_state
+                        .item_map
+                        .insert(h_new, library_root_path);
+                }
+            } else {
+                // サイトノードが未存在: SP 直下に新規サイトノードを追加
+                let display_name = site_display_name(&site_url).to_string();
+                if let Some(tv) = &state.ui.tree_view_state.view {
+                    let h_site = tv.insert_item(&display_name, Some(h_sp), 0, -1);
+                    tv.insert_item("", Some(h_site), 0, -1);
+                    state.ui.tree_view_state.item_map.insert(h_site, site_path);
+                }
+            }
         }
     }
 
