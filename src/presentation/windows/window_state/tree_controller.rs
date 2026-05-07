@@ -5,6 +5,8 @@ use crate::presentation::components::specs::TreeViewOperation;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
+pub const SHAREPOINT_ROOT_PATH: &str = "sharepoint-root://";
+
 pub struct TreeController;
 
 impl TreeController {
@@ -51,6 +53,11 @@ impl TreeController {
                 paths_to_expand.push(pc_vpath.to_path_buf());
             }
 
+            // SharePoint パスの場合は sharepoint-root:// を親として追加する
+            if matches!(current_vpath, VirtualPath::SharePoint { .. }) {
+                paths_to_expand.push(PathBuf::from(SHAREPOINT_ROOT_PATH));
+            }
+
             paths_to_expand.reverse();
 
             // 非同期読み込みを起動したかどうか（起動した場合は完了後にリトライが必要）
@@ -66,6 +73,17 @@ impl TreeController {
                     {
                         Self::populate_tree_children(state, hwnd, h_parent, parent_path);
                         async_load_triggered = true;
+                    }
+
+                    // SharePoint URL が item_map にない場合: sharepoint-root:// から同期展開する
+                    if matches!(
+                        VirtualPath::from_string(&path.to_string_lossy()),
+                        VirtualPath::SharePoint { .. }
+                    ) {
+                        let sp_root = PathBuf::from(SHAREPOINT_ROOT_PATH);
+                        if let Some(h_sp) = Self::find_tree_item_by_path(state, &sp_root) {
+                            Self::populate_sharepoint_root_children(state, h_sp);
+                        }
                     }
 
                     // 特別に「このPC」の子供としてドライブ（C:\等）を探すケースを考慮
@@ -114,6 +132,11 @@ impl TreeController {
     /// 指定されたツリー項目の子要素をバックグラウンドスレッドで読み込む。
     /// 読み込み完了後、WM_APP_TREE_CHILDREN_LOADED メッセージで UI スレッドに通知する。
     pub fn populate_tree_children(state: &mut WindowState, hwnd: HWND, h_item: isize, path: &Path) {
+        // SharePoint 親ノードは登録済みサイトを同期的に展開する
+        if path.to_string_lossy() == SHAREPOINT_ROOT_PATH {
+            Self::populate_sharepoint_root_children(state, h_item);
+            return;
+        }
         // ダミー子アイテムの存在確認
         let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
             let h_child = tv.get_child(h_item);
@@ -298,6 +321,90 @@ impl TreeController {
             }
             // Ensure expanded
             tv.expand(h_item);
+        }
+    }
+
+    /// SharePoint 親ノードの子要素（登録済みサイト/ドライブ）を同期的に挿入する。
+    /// バックグラウンドスレッドを使わず RegisteredFolderManager から直接読み込む。
+    pub fn populate_sharepoint_root_children(state: &mut WindowState, h_item: isize) {
+        // ダミー子アイテムの存在確認
+        let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
+            let h_child = tv.get_child(h_item);
+            if h_child == 0 {
+                return;
+            }
+            tv.get_item_text(h_child).is_empty()
+        } else {
+            return;
+        };
+
+        if !has_dummy {
+            return;
+        }
+
+        let folders: Vec<_> = state
+            .services
+            .registered_folder_manager
+            .get()
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    VirtualPath::from_string(&f.path),
+                    VirtualPath::SharePoint { .. }
+                )
+            })
+            .collect();
+
+        if let Some(tv) = &state.ui.tree_view_state.view {
+            tv.delete_children(h_item);
+            for folder in &folders {
+                let label = folder.display_label().to_string();
+                let h_child = tv.insert_item(&label, Some(h_item), 0, -1);
+                state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .insert(h_child, PathBuf::from(&folder.path));
+            }
+        }
+    }
+
+    /// SharePoint 親ノードが展開済みの場合に新しいサイトノードを直接追加する。
+    /// 未展開の場合は何もしない（次回展開時に populate_sharepoint_root_children が読み込む）。
+    pub fn add_sharepoint_site_to_tree(state: &mut WindowState, url: &str) {
+        let sp_root = PathBuf::from(SHAREPOINT_ROOT_PATH);
+        let Some(h_sp) = Self::find_tree_item_by_path(state, &sp_root) else {
+            return;
+        };
+
+        // 既に子ノードとして登録済みなら追加しない
+        if Self::find_tree_item_by_path(state, &PathBuf::from(url)).is_some() {
+            return;
+        }
+
+        // ダミー子（空テキスト）がある場合のみ未展開。h_child == 0 は展開済み・子なし
+        let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
+            let h_child = tv.get_child(h_sp);
+            h_child != 0 && tv.get_item_text(h_child).is_empty()
+        } else {
+            return;
+        };
+
+        if has_dummy {
+            return;
+        }
+
+        let label = crate::domain::config::RegisteredFolder::new(url.to_string())
+            .display_label()
+            .to_string();
+
+        if let Some(tv) = &state.ui.tree_view_state.view {
+            let h_new = tv.insert_item(&label, Some(h_sp), 0, -1);
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .insert(h_new, PathBuf::from(url));
         }
     }
 
