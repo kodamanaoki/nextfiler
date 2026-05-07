@@ -111,7 +111,10 @@ impl KeyboardHandler {
                             .iter()
                             .any(|f| f.path == url_str);
                         if !already_registered {
-                            state.services.registered_folder_manager.add(url_str.clone());
+                            state
+                                .services
+                                .registered_folder_manager
+                                .add(url_str.clone());
                             if let Some(repo) = &state.services.config_repository {
                                 let mut config = repo.load();
                                 config.registered_folders =

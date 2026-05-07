@@ -331,7 +331,12 @@ impl TreeController {
             .registered_folder_manager
             .get()
             .into_iter()
-            .filter(|f| matches!(VirtualPath::from_string(&f.path), VirtualPath::SharePoint { .. }))
+            .filter(|f| {
+                matches!(
+                    VirtualPath::from_string(&f.path),
+                    VirtualPath::SharePoint { .. }
+                )
+            })
             .collect();
 
         if let Some(tv) = &state.ui.tree_view_state.view {
