@@ -103,16 +103,10 @@ impl TreeController {
                             VirtualPath::parse_sharepoint_url_parts(&path.to_string_lossy())
                             && site_url.contains('/')
                         {
-                            let site_path = PathBuf::from(format!(
-                                "{}{}",
-                                SHAREPOINT_SITE_PREFIX, site_url
-                            ));
-                            if let Some(h_site) =
-                                Self::find_tree_item_by_path(state, &site_path)
-                            {
-                                Self::populate_sharepoint_site_children(
-                                    state, h_site, &site_url,
-                                );
+                            let site_path =
+                                PathBuf::from(format!("{}{}", SHAREPOINT_SITE_PREFIX, site_url));
+                            if let Some(h_site) = Self::find_tree_item_by_path(state, &site_path) {
+                                Self::populate_sharepoint_site_children(state, h_site, &site_url);
                             }
                         }
                     }
@@ -392,34 +386,32 @@ impl TreeController {
             .collect();
 
         // 挿入するアイテムを事前に収集する: (label, path, has_dummy_child)
+        // ノードはサイト/ライブラリ単位で重複排除し、パスをライブラリルートに正規化する。
         let mut items: Vec<(String, PathBuf, bool)> = Vec::new();
-        let mut seen_sites: Vec<String> = Vec::new();
 
         for folder in &folders {
-            let Some((site_url, library, item_path)) =
+            let Some((site_url, library, _)) =
                 VirtualPath::parse_sharepoint_url_parts(&folder.path)
             else {
                 continue;
             };
             if site_url.contains('/') {
-                // 通常サイト: まだ挿入していなければサイトノードを追加
-                if !seen_sites.contains(&site_url) {
-                    seen_sites.push(site_url.clone());
-                    let display_name = site_display_name(&site_url).to_string();
-                    let site_path =
-                        PathBuf::from(format!("{}{}", SHAREPOINT_SITE_PREFIX, site_url));
-                    items.push((display_name, site_path, true));
+                // 通常サイト: 1サイト1ノード
+                let site_path = PathBuf::from(format!("{}{}", SHAREPOINT_SITE_PREFIX, site_url));
+                if items.iter().any(|(_, p, _)| p == &site_path) {
+                    continue;
                 }
+                let display_name = site_display_name(&site_url).to_string();
+                items.push((display_name, site_path, true));
             } else {
-                // デフォルトサイト: ライブラリを SP 直下に配置
-                let label = folder.label.clone().unwrap_or_else(|| {
-                    if item_path.is_empty() {
-                        library
-                    } else {
-                        format!("{}/{}", library, item_path)
-                    }
-                });
-                items.push((label, PathBuf::from(&folder.path), false));
+                // デフォルトサイト: ライブラリルートURLで重複排除して SP 直下に配置
+                let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, "");
+                let library_root_path = PathBuf::from(&library_root_url);
+                if items.iter().any(|(_, p, _)| p == &library_root_path) {
+                    continue;
+                }
+                let label = folder.label.clone().unwrap_or_else(|| library.clone());
+                items.push((label, library_root_path, false));
             }
         }
 
@@ -472,28 +464,31 @@ impl TreeController {
             })
             .collect();
 
+        // ライブラリルートURLで重複排除: (label, library_root_path) を事前収集
+        let mut items: Vec<(String, PathBuf)> = Vec::new();
+        for folder in &folders {
+            let Some((_, library, _)) = VirtualPath::parse_sharepoint_url_parts(&folder.path)
+            else {
+                continue;
+            };
+            let library_root_url = VirtualPath::build_sharepoint_url(site_url, &library, "");
+            let library_root_path = PathBuf::from(&library_root_url);
+            if items.iter().any(|(_, p)| p == &library_root_path) {
+                continue;
+            }
+            let label = folder.label.clone().unwrap_or_else(|| library.clone());
+            items.push((label, library_root_path));
+        }
+
         if let Some(tv) = &state.ui.tree_view_state.view {
             tv.delete_children(h_item);
-            for folder in &folders {
-                let label = if let Some(l) = &folder.label {
-                    l.clone()
-                } else if let Some((_, library, item_path)) =
-                    VirtualPath::parse_sharepoint_url_parts(&folder.path)
-                {
-                    if item_path.is_empty() {
-                        library
-                    } else {
-                        format!("{}/{}", library, item_path)
-                    }
-                } else {
-                    folder.display_label().to_string()
-                };
-                let h_child = tv.insert_item(&label, Some(h_item), 0, -1);
+            for (label, path) in &items {
+                let h_child = tv.insert_item(label, Some(h_item), 0, -1);
                 state
                     .ui
                     .tree_view_state
                     .item_map
-                    .insert(h_child, PathBuf::from(&folder.path));
+                    .insert(h_child, path.clone());
             }
         }
     }
@@ -517,29 +512,26 @@ impl TreeController {
             return;
         }
 
-        let Some((site_url, library, item_path)) = VirtualPath::parse_sharepoint_url_parts(url)
-        else {
+        let Some((site_url, library, _)) = VirtualPath::parse_sharepoint_url_parts(url) else {
             return;
         };
 
-        let lib_label = if item_path.is_empty() {
-            library
-        } else {
-            format!("{}/{}", library, item_path)
-        };
+        // ライブラリルートURLに正規化（サブフォルダ登録時もライブラリ単位で重複排除）
+        let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, "");
+        let library_root_path = PathBuf::from(&library_root_url);
 
         if !site_url.contains('/') {
-            // デフォルトサイト: SP 直下にライブラリを追加
-            if Self::find_tree_item_by_path(state, &PathBuf::from(url)).is_some() {
+            // デフォルトサイト: SP 直下にライブラリルートを追加
+            if Self::find_tree_item_by_path(state, &library_root_path).is_some() {
                 return;
             }
             if let Some(tv) = &state.ui.tree_view_state.view {
-                let h_new = tv.insert_item(&lib_label, Some(h_sp), 0, -1);
+                let h_new = tv.insert_item(&library, Some(h_sp), 0, -1);
                 state
                     .ui
                     .tree_view_state
                     .item_map
-                    .insert(h_new, PathBuf::from(url));
+                    .insert(h_new, library_root_path);
             }
         } else {
             // 通常サイト
@@ -555,16 +547,16 @@ impl TreeController {
                 if site_has_dummy {
                     return;
                 }
-                if Self::find_tree_item_by_path(state, &PathBuf::from(url)).is_some() {
+                if Self::find_tree_item_by_path(state, &library_root_path).is_some() {
                     return;
                 }
                 if let Some(tv) = &state.ui.tree_view_state.view {
-                    let h_new = tv.insert_item(&lib_label, Some(h_site), 0, -1);
+                    let h_new = tv.insert_item(&library, Some(h_site), 0, -1);
                     state
                         .ui
                         .tree_view_state
                         .item_map
-                        .insert(h_new, PathBuf::from(url));
+                        .insert(h_new, library_root_path);
                 }
             } else {
                 // サイトノードが未存在: SP 直下に新規サイトノードを追加
