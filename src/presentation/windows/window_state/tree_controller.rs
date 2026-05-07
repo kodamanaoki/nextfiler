@@ -53,6 +53,11 @@ impl TreeController {
                 paths_to_expand.push(pc_vpath.to_path_buf());
             }
 
+            // SharePoint パスの場合は sharepoint-root:// を親として追加する
+            if matches!(current_vpath, VirtualPath::SharePoint { .. }) {
+                paths_to_expand.push(PathBuf::from(SHAREPOINT_ROOT_PATH));
+            }
+
             paths_to_expand.reverse();
 
             // 非同期読み込みを起動したかどうか（起動した場合は完了後にリトライが必要）
@@ -68,6 +73,17 @@ impl TreeController {
                     {
                         Self::populate_tree_children(state, hwnd, h_parent, parent_path);
                         async_load_triggered = true;
+                    }
+
+                    // SharePoint URL が item_map にない場合: sharepoint-root:// から同期展開する
+                    if matches!(
+                        VirtualPath::from_string(&path.to_string_lossy()),
+                        VirtualPath::SharePoint { .. }
+                    ) {
+                        let sp_root = PathBuf::from(SHAREPOINT_ROOT_PATH);
+                        if let Some(h_sp) = Self::find_tree_item_by_path(state, &sp_root) {
+                            Self::populate_sharepoint_root_children(state, h_sp);
+                        }
                     }
 
                     // 特別に「このPC」の子供としてドライブ（C:\等）を探すケースを考慮
@@ -366,16 +382,15 @@ impl TreeController {
             return;
         }
 
-        // 親ノードが展開済み（実データあり）かを確認
-        let is_expanded = if let Some(tv) = &state.ui.tree_view_state.view {
+        // ダミー子（空テキスト）がある場合のみ未展開。h_child == 0 は展開済み・子なし
+        let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
             let h_child = tv.get_child(h_sp);
-            // ダミー子（空テキスト）でなければ展開済み
-            h_child != 0 && !tv.get_item_text(h_child).is_empty()
+            h_child != 0 && tv.get_item_text(h_child).is_empty()
         } else {
-            false
+            return;
         };
 
-        if !is_expanded {
+        if has_dummy {
             return;
         }
 
