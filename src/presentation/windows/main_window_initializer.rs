@@ -200,7 +200,8 @@ impl MainWindowInitializer {
 
             // SharePoint 親ノードを追加する（認証状態を問わず常に表示）
             let sp_label = crate::fl!("tree-sharepoint");
-            let h_sp = tv.insert_item(&sp_label, None, 0, -1);
+            let sp_icon = crate::presentation::icon_helper::add_sharepoint_icon_to_image_list();
+            let h_sp = tv.insert_item(&sp_label, None, 0, sp_icon);
             state
                 .ui
                 .tree_view_state

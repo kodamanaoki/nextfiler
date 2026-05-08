@@ -4,14 +4,14 @@ use std::path::Path;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
 };
-use windows::Win32::UI::Controls::HIMAGELIST;
+use windows::Win32::UI::Controls::{HIMAGELIST, ImageList_ReplaceIcon};
 use windows::Win32::UI::Shell::{
     Common::ITEMIDLIST, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON,
     SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_SMALLICON, SHGetFileInfoW,
     SHGetStockIconInfo, SHParseDisplayName, SHSTOCKICONID, SHSTOCKICONINFO, SIID_DESKTOPPC,
     SIID_MYNETWORK,
 };
-use windows::Win32::UI::WindowsAndMessaging::HICON;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
 use windows::core::PCWSTR;
 
 pub fn get_system_image_list(small: bool) -> HIMAGELIST {
@@ -151,6 +151,22 @@ pub fn get_file_icon_index_virtual(file_type: &FileType, name: &str) -> i32 {
         );
 
         shfi.iIcon
+    }
+}
+
+/// SharePoint SVG リソース (ID=107) をシステムイメージリストに追加してインデックスを返す。
+/// 失敗した場合は -1 を返す（アイコンなし）。
+pub fn add_sharepoint_icon_to_image_list() -> i32 {
+    let h_icon = match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(107, 16, 16) {
+        Ok(icon) => icon,
+        Err(_) => return -1,
+    };
+    unsafe {
+        let image_list = get_system_image_list(true);
+        // ImageList_AddIcon は C マクロ (= ImageList_ReplaceIcon(himl, -1, hicon))
+        let index = ImageList_ReplaceIcon(image_list, -1, h_icon);
+        let _ = DestroyIcon(h_icon);
+        index
     }
 }
 
