@@ -17,7 +17,7 @@ impl RegisteredFolder {
     }
 
     /// UI表示に使う文字列を返す。label が None の場合はパスの末尾コンポーネントを使う。
-    /// https:// URL のセグメントはパーセントデコードして返す。
+    /// https:// URL のセグメントはパーセントデコードして返す。それ以外のパスは変換しない。
     pub fn display_label(&self) -> String {
         if let Some(label) = &self.label {
             return label.clone();
@@ -27,9 +27,13 @@ impl RegisteredFolder {
             .rsplit(['\\', '/'])
             .find(|s| !s.is_empty())
             .unwrap_or(&self.path);
-        urlencoding::decode(seg)
-            .map(|s| s.into_owned())
-            .unwrap_or_else(|_| seg.to_string())
+        if self.path.starts_with("https://") {
+            urlencoding::decode(seg)
+                .map(|s| s.into_owned())
+                .unwrap_or_else(|_| seg.to_string())
+        } else {
+            seg.to_string()
+        }
     }
 }
 
@@ -283,6 +287,13 @@ mod tests {
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents".to_string(),
         );
         assert_eq!(f.display_label(), "Shared Documents");
+    }
+
+    #[test]
+    fn test_registered_folder_display_label_local_path_not_decoded() {
+        // ローカルパスのパーセント記号は変換しない（実在ディレクトリ名を変えない）
+        let f = RegisteredFolder::new("C:\\Projects\\foo%20bar".to_string());
+        assert_eq!(f.display_label(), "foo%20bar");
     }
 
     #[test]
