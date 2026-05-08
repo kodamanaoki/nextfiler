@@ -272,9 +272,8 @@ mod tests {
 
     #[test]
     fn test_registered_folder_display_label_decodes_percent_encoding() {
-        let f = RegisteredFolder::new(
-            "https://tenant.sharepoint.com/Shared%20Documents".to_string(),
-        );
+        let f =
+            RegisteredFolder::new("https://tenant.sharepoint.com/Shared%20Documents".to_string());
         assert_eq!(f.display_label(), "Shared Documents");
     }
 
