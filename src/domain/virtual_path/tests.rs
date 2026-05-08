@@ -1607,3 +1607,52 @@ fn test_from_string_sharing_link_various_prefixes_stored_as_is() {
         );
     }
 }
+
+// ─── parse_sharepoint_url_parts デコードテスト ─────────────────────────────
+
+#[test]
+fn test_parse_sharepoint_url_parts_decodes_default_site_library() {
+    // デフォルトサイト（/sites/ なし）のライブラリ名がデコードされること
+    let (site_url, library, item_path) =
+        VirtualPath::parse_sharepoint_url_parts("https://tenant.sharepoint.com/Shared%20Documents")
+            .expect("Should parse");
+    assert_eq!(site_url, "tenant.sharepoint.com");
+    assert_eq!(library, "Shared Documents", "library must be decoded");
+    assert_eq!(item_path, "");
+}
+
+#[test]
+fn test_parse_sharepoint_url_parts_decodes_normal_site_library() {
+    // 通常サイトのライブラリ名がデコードされること
+    let (site_url, library, item_path) = VirtualPath::parse_sharepoint_url_parts(
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
+    )
+    .expect("Should parse");
+    assert_eq!(site_url, "contoso.sharepoint.com/sites/Team");
+    assert_eq!(library, "Shared Documents", "library must be decoded");
+    assert_eq!(item_path, "");
+}
+
+#[test]
+fn test_parse_sharepoint_url_parts_decodes_item_path() {
+    // アイテムパスのセグメントもデコードされること
+    let (_, library, item_path) = VirtualPath::parse_sharepoint_url_parts(
+        "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/My%20Report.xlsx",
+    )
+    .expect("Should parse");
+    assert_eq!(library, "Shared Documents");
+    assert_eq!(item_path, "My Report.xlsx", "item_path must be decoded");
+}
+
+#[test]
+fn test_parse_sharepoint_url_parts_decodes_site_name() {
+    // サイト名にスペースが含まれる場合もデコードされること
+    let (site_url, _, _) = VirtualPath::parse_sharepoint_url_parts(
+        "https://contoso.sharepoint.com/sites/Team%20Site/Documents",
+    )
+    .expect("Should parse");
+    assert_eq!(
+        site_url, "contoso.sharepoint.com/sites/Team Site",
+        "site_url must be decoded"
+    );
+}
