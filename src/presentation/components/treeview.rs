@@ -1,25 +1,38 @@
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{
-    ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, TVE_EXPAND, TVGN_CARET,
-    TVGN_CHILD, TVGN_ROOT, TVI_LAST, TVI_ROOT, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE,
-    TVIF_TEXT, TVINSERTSTRUCTW, TVITEMW, TVM_DELETEITEM, TVM_EXPAND, TVM_GETNEXTITEM,
-    TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETBKCOLOR, TVM_SETEXTENDEDSTYLE, TVM_SETIMAGELIST,
-    TVM_SETTEXTCOLOR, TVS_EX_DOUBLEBUFFER, TVS_HASBUTTONS, TVS_LINESATROOT, TVS_SHOWSELALWAYS,
-    TVSIL_NORMAL, WC_TREEVIEWW,
+    HIMAGELIST, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, ImageList_Destroy, ImageList_Duplicate,
+    ImageList_ReplaceIcon, InitCommonControlsEx, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_ROOT,
+    TVI_LAST, TVI_ROOT, TVIF_IMAGE, TVIF_PARAM, TVIF_SELECTEDIMAGE, TVIF_TEXT, TVINSERTSTRUCTW,
+    TVITEMW, TVM_DELETEITEM, TVM_EXPAND, TVM_GETNEXTITEM, TVM_INSERTITEMW, TVM_SELECTITEM,
+    TVM_SETBKCOLOR, TVM_SETEXTENDEDSTYLE, TVM_SETIMAGELIST, TVM_SETTEXTCOLOR, TVS_EX_DOUBLEBUFFER,
+    TVS_HASBUTTONS, TVS_LINESATROOT, TVS_SHOWSELALWAYS, TVSIL_NORMAL, WC_TREEVIEWW,
 };
 
 use crate::presentation::icon_helper;
 use crate::presentation::theme::Theme;
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_CHILD,
-    WS_VISIBLE,
+    CreateWindowExW, HICON, HMENU, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER,
+    WS_CHILD, WS_VISIBLE,
 };
 use windows::core::w;
 
 pub struct TreeView {
     handle: HWND,
+    /// システムイメージリストの複製（所有権あり）。
+    /// None の場合はシステムリストを直接使用しており、Drop 時に解放しない。
+    custom_image_list: Option<HIMAGELIST>,
+}
+
+impl Drop for TreeView {
+    fn drop(&mut self) {
+        if let Some(list) = self.custom_image_list {
+            unsafe {
+                let _ = ImageList_Destroy(Some(list));
+            }
+        }
+    }
 }
 
 impl TreeView {
@@ -55,13 +68,21 @@ impl TreeView {
                 None,
             )?;
 
-            // Set System Image List
-            let image_list = icon_helper::get_system_image_list(true);
+            // システムイメージリストを複製して TreeView 専用リストとして使用する。
+            // システムイメージリストは読み取り専用として扱うべきため、
+            // 複製に対してのみアイコン追加を行う。
+            let sys_list = icon_helper::get_system_image_list(true);
+            let dup_list = ImageList_Duplicate(sys_list);
+            let (list_to_use, custom_image_list) = if dup_list.0 != 0 {
+                (dup_list, Some(dup_list))
+            } else {
+                (sys_list, None)
+            };
             SendMessageW(
                 handle,
                 TVM_SETIMAGELIST,
                 Some(WPARAM(TVSIL_NORMAL as usize)),
-                Some(LPARAM(image_list.0)),
+                Some(LPARAM(list_to_use.0)),
             );
 
             // ダブルバッファリングを有効化
@@ -72,7 +93,21 @@ impl TreeView {
                 Some(LPARAM(TVS_EX_DOUBLEBUFFER as isize)),
             );
 
-            Ok(Self { handle })
+            Ok(Self {
+                handle,
+                custom_image_list,
+            })
+        }
+    }
+}
+
+impl TreeView {
+    /// カスタムアイコンを複製イメージリストに追加してインデックスを返す。
+    /// 複製リストが存在しない場合は -1 を返す。
+    pub fn add_icon_to_list(&self, h_icon: HICON) -> i32 {
+        match self.custom_image_list {
+            Some(list) => unsafe { ImageList_ReplaceIcon(list, -1, h_icon) },
+            None => -1,
         }
     }
 }
