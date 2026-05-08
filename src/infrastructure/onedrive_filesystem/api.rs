@@ -274,6 +274,37 @@ impl OneDriveFileSystem {
         }
     }
 
+    /// ドライブルートの webUrl を取得する（Business OneDrive のツリーノード URL 解決用）。
+    /// `GET /me/drive/root` → `webUrl` フィールドを返す。
+    pub async fn get_drive_root_url(&self) -> Result<String, AppError> {
+        #[derive(Deserialize)]
+        struct DriveRoot {
+            #[serde(rename = "webUrl")]
+            web_url: String,
+        }
+
+        let token = self.get_token()?;
+        let url = format!("{}/me/drive/root", self.base_url);
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+        let response = graph_api_utils::check_graph_response(
+            response,
+            "Graph API error",
+            AppError::OneDriveError,
+        )
+        .await?;
+        let root: DriveRoot = response
+            .json()
+            .await
+            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+        Ok(root.web_url)
+    }
+
     // ─── #54: list_directory ──────────────────────────────────────────────
 
     pub(super) async fn list_directory_async(

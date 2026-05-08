@@ -260,3 +260,4 @@ shell-recycle-bin = ごみ箱
 
 # ツリービューノードのラベル
 tree-sharepoint = SharePoint
+tree-onedrive = OneDrive

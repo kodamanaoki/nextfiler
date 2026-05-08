@@ -1,12 +1,15 @@
 use super::WindowState;
-use crate::domain::file_system::FileItem;
+use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::presentation::components::specs::TreeViewOperation;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 pub const SHAREPOINT_ROOT_PATH: &str = "sharepoint-root://";
 pub const SHAREPOINT_SITE_PREFIX: &str = "sharepoint-site://";
+pub const ONEDRIVE_ROOT_PATH: &str = "onedrive-root://";
 
 fn site_display_name(site_url: &str) -> &str {
     site_url.rsplit('/').next().unwrap_or(site_url)
@@ -70,6 +73,10 @@ impl TreeController {
                     )));
                 }
                 paths_to_expand.push(PathBuf::from(SHAREPOINT_ROOT_PATH));
+            }
+
+            if matches!(current_vpath, VirtualPath::OneDrive { .. }) {
+                paths_to_expand.push(PathBuf::from(ONEDRIVE_ROOT_PATH));
             }
 
             paths_to_expand.reverse();
@@ -166,6 +173,139 @@ impl TreeController {
         if let Some(site_url) = path_str.strip_prefix(SHAREPOINT_SITE_PREFIX) {
             let site_url = site_url.to_string();
             Self::populate_sharepoint_site_children(state, h_item, &site_url);
+            return;
+        }
+        if path_str == ONEDRIVE_ROOT_PATH {
+            Self::populate_onedrive_root_children(state, hwnd, h_item);
+            return;
+        }
+        // OneDrive Personal/Business ドライブルート URL の展開
+        if matches!(
+            VirtualPath::from_string(&path_str),
+            VirtualPath::OneDrive { .. }
+        ) {
+            let fs = if path_str.contains("onedrive.live.com") {
+                state.services.onedrive_personal_fs.clone()
+            } else {
+                state.services.onedrive_business_fs.clone()
+            };
+            if let Some(fs) = fs {
+                let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
+                    let h_child = tv.get_child(h_item);
+                    if h_child == 0 {
+                        return;
+                    }
+                    tv.get_item_text(h_child).is_empty()
+                } else {
+                    return;
+                };
+                if !has_dummy {
+                    return;
+                }
+                if state.ui.tree_view_state.loading_items.contains(&h_item) {
+                    return;
+                }
+                state.ui.tree_view_state.loading_items.insert(h_item);
+
+                let path_buf = path.to_path_buf();
+                let hwnd_val = hwnd.0 as isize;
+
+                std::thread::spawn(move || {
+                    let dirs = match fs.list_directory(&path_buf) {
+                        Ok(items) => {
+                            let mut dirs: Vec<FileItem> =
+                                items.into_iter().filter(|i| i.file_type.is_dir()).collect();
+                            dirs.sort_by(|a, b| a.name.cmp(&b.name));
+                            dirs
+                        }
+                        Err(_) => Vec::new(),
+                    };
+                    let payload = Box::new(dirs);
+                    let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
+                    let ptr = Box::into_raw(payload);
+                    let result = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(hwnd_clone),
+                            crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                            WPARAM(h_item as usize),
+                            LPARAM(ptr as isize),
+                        )
+                    };
+                    if result.is_err() {
+                        drop(unsafe { Box::from_raw(ptr) });
+                        let _ = unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                Some(hwnd_clone),
+                                crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                                WPARAM(h_item as usize),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                });
+            }
+            return;
+        }
+        // SharePoint URL (ライブラリルート/サブフォルダ) の展開
+        if matches!(
+            VirtualPath::from_string(&path_str),
+            VirtualPath::SharePoint { .. }
+        ) {
+            if let Some(fs) = state.services.sharepoint_fs.clone() {
+                let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
+                    let h_child = tv.get_child(h_item);
+                    if h_child == 0 {
+                        return;
+                    }
+                    tv.get_item_text(h_child).is_empty()
+                } else {
+                    return;
+                };
+                if !has_dummy {
+                    return;
+                }
+                if state.ui.tree_view_state.loading_items.contains(&h_item) {
+                    return;
+                }
+                state.ui.tree_view_state.loading_items.insert(h_item);
+
+                let path_buf = path.to_path_buf();
+                let hwnd_val = hwnd.0 as isize;
+
+                std::thread::spawn(move || {
+                    let dirs = match fs.list_directory(&path_buf) {
+                        Ok(items) => {
+                            let mut dirs: Vec<FileItem> =
+                                items.into_iter().filter(|i| i.file_type.is_dir()).collect();
+                            dirs.sort_by(|a, b| a.name.cmp(&b.name));
+                            dirs
+                        }
+                        Err(_) => Vec::new(),
+                    };
+                    let payload = Box::new(dirs);
+                    let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
+                    let ptr = Box::into_raw(payload);
+                    let result = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(hwnd_clone),
+                            crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                            WPARAM(h_item as usize),
+                            LPARAM(ptr as isize),
+                        )
+                    };
+                    if result.is_err() {
+                        drop(unsafe { Box::from_raw(ptr) });
+                        let _ = unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                Some(hwnd_clone),
+                                crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                                WPARAM(h_item as usize),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                });
+            }
             return;
         }
         // ダミー子アイテムの存在確認
@@ -287,7 +427,16 @@ impl TreeController {
                 if dir.name == "." || dir.name == ".." {
                     continue;
                 }
-                let icon_index = crate::presentation::icon_helper::get_file_icon_index(&dir.path);
+                // URL パスはローカル FS へのアクセスが無効なため仮想アイコン取得を使う
+                let icon_index =
+                    if dir.path.to_string_lossy().starts_with("https://") {
+                        crate::presentation::icon_helper::get_file_icon_index_virtual(
+                            &dir.file_type,
+                            &dir.name,
+                        )
+                    } else {
+                        crate::presentation::icon_helper::get_file_icon_index(&dir.path)
+                    };
                 let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
                 state
                     .ui
@@ -372,6 +521,14 @@ impl TreeController {
             return;
         }
 
+        // 未認証の場合はダミーを削除して展開不可の状態にする
+        if state.services.sharepoint_fs.is_none() {
+            if let Some(tv) = &state.ui.tree_view_state.view {
+                tv.delete_children(h_item);
+            }
+            return;
+        }
+
         let folders: Vec<_> = state
             .services
             .registered_folder_manager
@@ -411,14 +568,16 @@ impl TreeController {
                     continue;
                 }
                 let label = folder.label.clone().unwrap_or_else(|| library.clone());
-                items.push((label, library_root_path, false));
+                items.push((label, library_root_path, true));
             }
         }
 
+        let folder_icon =
+            crate::presentation::icon_helper::get_file_icon_index_virtual(&FileType::Directory, "");
         if let Some(tv) = &state.ui.tree_view_state.view {
             tv.delete_children(h_item);
             for (label, path, has_dummy_child) in &items {
-                let h_child = tv.insert_item(label, Some(h_item), 0, -1);
+                let h_child = tv.insert_item(label, Some(h_item), 0, folder_icon);
                 if *has_dummy_child {
                     tv.insert_item("", Some(h_child), 0, -1);
                 }
@@ -480,10 +639,13 @@ impl TreeController {
             items.push((label, library_root_path));
         }
 
+        let folder_icon =
+            crate::presentation::icon_helper::get_file_icon_index_virtual(&FileType::Directory, "");
         if let Some(tv) = &state.ui.tree_view_state.view {
             tv.delete_children(h_item);
             for (label, path) in &items {
-                let h_child = tv.insert_item(label, Some(h_item), 0, -1);
+                let h_child = tv.insert_item(label, Some(h_item), 0, folder_icon);
+                tv.insert_item("", Some(h_child), 0, -1);
                 state
                     .ui
                     .tree_view_state
@@ -520,13 +682,16 @@ impl TreeController {
         let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, "");
         let library_root_path = PathBuf::from(&library_root_url);
 
+        let folder_icon =
+            crate::presentation::icon_helper::get_file_icon_index_virtual(&FileType::Directory, "");
         if !site_url.contains('/') {
             // デフォルトサイト: SP 直下にライブラリルートを追加
             if Self::find_tree_item_by_path(state, &library_root_path).is_some() {
                 return;
             }
             if let Some(tv) = &state.ui.tree_view_state.view {
-                let h_new = tv.insert_item(&library, Some(h_sp), 0, -1);
+                let h_new = tv.insert_item(&library, Some(h_sp), 0, folder_icon);
+                tv.insert_item("", Some(h_new), 0, -1);
                 state
                     .ui
                     .tree_view_state
@@ -551,7 +716,8 @@ impl TreeController {
                     return;
                 }
                 if let Some(tv) = &state.ui.tree_view_state.view {
-                    let h_new = tv.insert_item(&library, Some(h_site), 0, -1);
+                    let h_new = tv.insert_item(&library, Some(h_site), 0, folder_icon);
+                    tv.insert_item("", Some(h_new), 0, -1);
                     state
                         .ui
                         .tree_view_state
@@ -562,12 +728,103 @@ impl TreeController {
                 // サイトノードが未存在: SP 直下に新規サイトノードを追加
                 let display_name = site_display_name(&site_url).to_string();
                 if let Some(tv) = &state.ui.tree_view_state.view {
-                    let h_site = tv.insert_item(&display_name, Some(h_sp), 0, -1);
+                    let h_site = tv.insert_item(&display_name, Some(h_sp), 0, folder_icon);
                     tv.insert_item("", Some(h_site), 0, -1);
                     state.ui.tree_view_state.item_map.insert(h_site, site_path);
                 }
             }
         }
+    }
+
+    /// OneDrive 親ノードの子要素として登録済み OneDrive フォルダーを挿入する。
+    pub fn populate_onedrive_root_children(state: &mut WindowState, hwnd: HWND, h_item: isize) {
+        let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
+            let h_child = tv.get_child(h_item);
+            if h_child == 0 {
+                return;
+            }
+            tv.get_item_text(h_child).is_empty()
+        } else {
+            return;
+        };
+        if !has_dummy {
+            return;
+        }
+
+        if state.ui.tree_view_state.loading_items.contains(&h_item) {
+            return;
+        }
+        state.ui.tree_view_state.loading_items.insert(h_item);
+
+        let personal_auth = state.services.onedrive_personal_auth_service.clone();
+        let business_auth = state.services.onedrive_business_auth_service.clone();
+        let hwnd_val = hwnd.0 as isize;
+
+        std::thread::spawn(move || {
+            let mut items: Vec<FileItem> = Vec::new();
+
+            if let Some(auth) = personal_auth {
+                if auth.is_authenticated().unwrap_or(false) {
+                    let label = auth
+                        .get_user_display()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "OneDrive".to_string());
+                    items.push(FileItem::new(
+                        label,
+                        PathBuf::from("https://onedrive.live.com"),
+                        FileType::Directory,
+                        0,
+                        None,
+                        0,
+                    ));
+                }
+            }
+
+            if let Some(auth) = business_auth {
+                if auth.is_authenticated().unwrap_or(false) {
+                    let od_fs = OneDriveFileSystem::new(auth.clone(), OneDriveType::Business);
+                    if let Ok(Ok(web_url)) = block_on_async(od_fs.get_drive_root_url()) {
+                        let label = auth
+                            .get_user_display()
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| "OneDrive for Business".to_string());
+                        items.push(FileItem::new(
+                            label,
+                            PathBuf::from(web_url),
+                            FileType::Directory,
+                            0,
+                            None,
+                            0,
+                        ));
+                    }
+                }
+            }
+
+            let payload = Box::new(items);
+            let ptr = Box::into_raw(payload);
+            let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
+            let result = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                    Some(hwnd_clone),
+                    crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                    WPARAM(h_item as usize),
+                    LPARAM(ptr as isize),
+                )
+            };
+            if result.is_err() {
+                drop(unsafe { Box::from_raw(ptr) });
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(hwnd_clone),
+                        crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                        WPARAM(h_item as usize),
+                        LPARAM(0),
+                    )
+                };
+            }
+        });
     }
 
     /// ツリービューで選択されているアイテムのパスを取得する
