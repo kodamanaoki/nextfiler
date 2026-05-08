@@ -17,14 +17,22 @@ impl RegisteredFolder {
     }
 
     /// UI表示に使う文字列を返す。label が None の場合はパスの末尾コンポーネントを使う。
-    pub fn display_label(&self) -> &str {
+    /// https:// URL のセグメントはパーセントデコードして返す。それ以外のパスは変換しない。
+    pub fn display_label(&self) -> String {
         if let Some(label) = &self.label {
-            label
+            return label.clone();
+        }
+        let seg = self
+            .path
+            .rsplit(['\\', '/'])
+            .find(|s| !s.is_empty())
+            .unwrap_or(&self.path);
+        if self.path.starts_with("https://") {
+            urlencoding::decode(seg)
+                .map(|s| s.into_owned())
+                .unwrap_or_else(|_| seg.to_string())
         } else {
-            self.path
-                .rsplit(['\\', '/'])
-                .find(|s| !s.is_empty())
-                .unwrap_or(&self.path)
+            seg.to_string()
         }
     }
 }
@@ -264,6 +272,28 @@ mod tests {
     fn test_registered_folder_display_label_no_label_forward_slash() {
         let f = RegisteredFolder::new("sharepoint://sites/data".to_string());
         assert_eq!(f.display_label(), "data");
+    }
+
+    #[test]
+    fn test_registered_folder_display_label_decodes_percent_encoding() {
+        let f =
+            RegisteredFolder::new("https://tenant.sharepoint.com/Shared%20Documents".to_string());
+        assert_eq!(f.display_label(), "Shared Documents");
+    }
+
+    #[test]
+    fn test_registered_folder_display_label_decodes_site_library() {
+        let f = RegisteredFolder::new(
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents".to_string(),
+        );
+        assert_eq!(f.display_label(), "Shared Documents");
+    }
+
+    #[test]
+    fn test_registered_folder_display_label_local_path_not_decoded() {
+        // ローカルパスのパーセント記号は変換しない（実在ディレクトリ名を変えない）
+        let f = RegisteredFolder::new("C:\\Projects\\foo%20bar".to_string());
+        assert_eq!(f.display_label(), "foo%20bar");
     }
 
     #[test]
