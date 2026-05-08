@@ -428,15 +428,14 @@ impl TreeController {
                     continue;
                 }
                 // URL パスはローカル FS へのアクセスが無効なため仮想アイコン取得を使う
-                let icon_index =
-                    if dir.path.to_string_lossy().starts_with("https://") {
-                        crate::presentation::icon_helper::get_file_icon_index_virtual(
-                            &dir.file_type,
-                            &dir.name,
-                        )
-                    } else {
-                        crate::presentation::icon_helper::get_file_icon_index(&dir.path)
-                    };
+                let icon_index = if dir.path.to_string_lossy().starts_with("https://") {
+                    crate::presentation::icon_helper::get_file_icon_index_virtual(
+                        &dir.file_type,
+                        &dir.name,
+                    )
+                } else {
+                    crate::presentation::icon_helper::get_file_icon_index(&dir.path)
+                };
                 let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
                 state
                     .ui
@@ -763,42 +762,42 @@ impl TreeController {
         std::thread::spawn(move || {
             let mut items: Vec<FileItem> = Vec::new();
 
-            if let Some(auth) = personal_auth {
-                if auth.is_authenticated().unwrap_or(false) {
+            if let Some(auth) = personal_auth
+                && auth.is_authenticated().unwrap_or(false)
+            {
+                let label = auth
+                    .get_user_display()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "OneDrive".to_string());
+                items.push(FileItem::new(
+                    label,
+                    PathBuf::from("https://onedrive.live.com"),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ));
+            }
+
+            if let Some(auth) = business_auth
+                && auth.is_authenticated().unwrap_or(false)
+            {
+                let od_fs = OneDriveFileSystem::new(auth.clone(), OneDriveType::Business);
+                if let Ok(Ok(web_url)) = block_on_async(od_fs.get_drive_root_url()) {
                     let label = auth
                         .get_user_display()
                         .ok()
                         .flatten()
-                        .unwrap_or_else(|| "OneDrive".to_string());
+                        .unwrap_or_else(|| "OneDrive for Business".to_string());
                     items.push(FileItem::new(
                         label,
-                        PathBuf::from("https://onedrive.live.com"),
+                        PathBuf::from(web_url),
                         FileType::Directory,
                         0,
                         None,
                         0,
                     ));
-                }
-            }
-
-            if let Some(auth) = business_auth {
-                if auth.is_authenticated().unwrap_or(false) {
-                    let od_fs = OneDriveFileSystem::new(auth.clone(), OneDriveType::Business);
-                    if let Ok(Ok(web_url)) = block_on_async(od_fs.get_drive_root_url()) {
-                        let label = auth
-                            .get_user_display()
-                            .ok()
-                            .flatten()
-                            .unwrap_or_else(|| "OneDrive for Business".to_string());
-                        items.push(FileItem::new(
-                            label,
-                            PathBuf::from(web_url),
-                            FileType::Directory,
-                            0,
-                            None,
-                            0,
-                        ));
-                    }
                 }
             }
 
