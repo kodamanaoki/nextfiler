@@ -157,10 +157,11 @@ pub fn get_file_icon_index_virtual(file_type: &FileType, name: &str) -> i32 {
 /// SharePoint SVG リソース (ID=107) をシステムイメージリストに追加してインデックスを返す。
 /// 失敗した場合は -1 を返す（アイコンなし）。
 pub fn add_sharepoint_icon_to_image_list() -> i32 {
-    let h_icon = match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(107, 16, 16) {
-        Ok(icon) => icon,
-        Err(_) => return -1,
-    };
+    let h_icon =
+        match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(107, 16, 16) {
+            Ok(icon) => icon,
+            Err(_) => return -1,
+        };
     unsafe {
         let image_list = get_system_image_list(true);
         // ImageList_AddIcon は C マクロ (= ImageList_ReplaceIcon(himl, -1, hicon))
