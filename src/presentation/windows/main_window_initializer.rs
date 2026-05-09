@@ -220,6 +220,28 @@ impl MainWindowInitializer {
                 .insert(h_sp, std::path::PathBuf::from("sharepoint-root://"));
             tv.insert_item("", Some(h_sp), 0, -1);
 
+            // OneDrive 親ノードを追加する（認証状態を問わず常に表示）
+            let od_label = crate::fl!("tree-onedrive");
+            let od_icon = match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(
+                108, 16, 16,
+            ) {
+                Ok(h_icon) => {
+                    let idx = tv.add_icon_to_list(h_icon);
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
+                    }
+                    idx
+                }
+                Err(_) => -1,
+            };
+            let h_od = tv.insert_item(&od_label, None, 0, od_icon);
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .insert(h_od, std::path::PathBuf::from("onedrive-root://"));
+            tv.insert_item("", Some(h_od), 0, -1);
+
             state.ui.tree_view_state.view = Some(tv);
         }
 
