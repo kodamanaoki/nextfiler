@@ -51,6 +51,7 @@ impl PasswordStorage for DpapiPasswordStorage {
             expires_at: None,
             user_display_name: None,
             user_email: None,
+            organization_name: None,
         };
         storage.save(&token)
     }

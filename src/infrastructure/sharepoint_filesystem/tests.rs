@@ -15,6 +15,7 @@ impl AuthTokenProvider for DummyProvider {
             refresh_token: None,
             expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
             user_email: None,
+            organization_name: None,
             user_display_name: None,
         })
     }
@@ -919,6 +920,7 @@ impl crate::domain::auth::AuthTokenProvider for RefreshableDummyProvider {
             refresh_token: Some("refresh_token_value".to_string()),
             expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
             user_email: None,
+            organization_name: None,
             user_display_name: None,
         })
     }
@@ -932,6 +934,7 @@ impl crate::domain::auth::AuthTokenProvider for RefreshableDummyProvider {
             refresh_token: Some("refresh_token_value2".to_string()),
             expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
             user_email: None,
+            organization_name: None,
             user_display_name: None,
         })
     }

@@ -192,6 +192,28 @@ impl AuthService {
             .as_ref()
             .and_then(|t| t.user_display_name.clone().or_else(|| t.user_email.clone())))
     }
+
+    /// Business ノード表示用の組織名を返す。
+    /// 優先順位: companyName → userPrincipalName のドメイン部分 → "Business"
+    pub fn get_organization_display(&self) -> Result<String, AppError> {
+        let guard = self.lock_token()?;
+        if let Some(token) = guard.as_ref() {
+            if let Some(name) = &token.organization_name {
+                return Ok(name.clone());
+            }
+            if let Some(email) = &token.user_email
+                && let Some((_, domain)) = email.split_once('@')
+                && !domain.is_empty()
+            {
+                let label = domain
+                    .strip_suffix(".onmicrosoft.com")
+                    .unwrap_or(domain)
+                    .to_string();
+                return Ok(label);
+            }
+        }
+        Ok("Business".to_string())
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +244,7 @@ mod tests {
                     expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
                     user_display_name: None,
                     user_email: None,
+                    organization_name: None,
                 },
             }
         }
@@ -495,6 +518,7 @@ mod tests {
                     expires_at: login_expiry,
                     user_display_name: None,
                     user_email: None,
+                    organization_name: None,
                 },
                 refreshed_token: AuthToken {
                     access_token: refresh_at.to_string(),
@@ -502,6 +526,7 @@ mod tests {
                     expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
                     user_display_name: None,
                     user_email: None,
+                    organization_name: None,
                 },
             }
         }
@@ -637,6 +662,7 @@ mod tests {
                     ),
                     user_display_name: None,
                     user_email: None,
+                    organization_name: None,
                 },
                 refreshed_token: AuthToken {
                     access_token: refresh_at.to_string(),
@@ -644,6 +670,7 @@ mod tests {
                     expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
                     user_display_name: None,
                     user_email: None,
+                    organization_name: None,
                 },
                 refresh_count: count.clone(),
                 refresh_delay_ms,
@@ -689,6 +716,7 @@ mod tests {
                 expires_at: Some(SystemTime::now() + Duration::from_secs(300)), // needs_refresh()=true
                 user_display_name: None,
                 user_email: None,
+                organization_name: None,
             })
         }
 
