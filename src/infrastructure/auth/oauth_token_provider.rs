@@ -431,7 +431,10 @@ mod tests {
         let url = server.url();
 
         let _m = server
-            .mock("GET", "/me?$select=displayName,mail,userPrincipalName,companyName")
+            .mock(
+                "GET",
+                "/me?$select=displayName,mail,userPrincipalName,companyName",
+            )
             .match_header("authorization", "Bearer test-token")
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -459,7 +462,10 @@ mod tests {
         let url = server.url();
 
         let _m = server
-            .mock("GET", "/me?$select=displayName,mail,userPrincipalName,companyName")
+            .mock(
+                "GET",
+                "/me?$select=displayName,mail,userPrincipalName,companyName",
+            )
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
@@ -486,7 +492,10 @@ mod tests {
         let url = server.url();
 
         let _m = server
-            .mock("GET", "/me?$select=displayName,mail,userPrincipalName,companyName")
+            .mock(
+                "GET",
+                "/me?$select=displayName,mail,userPrincipalName,companyName",
+            )
             .with_status(401)
             .create_async()
             .await;
@@ -506,7 +515,10 @@ mod tests {
         let url = server.url();
 
         let _m = server
-            .mock("GET", "/me?$select=displayName,mail,userPrincipalName,companyName")
+            .mock(
+                "GET",
+                "/me?$select=displayName,mail,userPrincipalName,companyName",
+            )
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
