@@ -130,6 +130,7 @@ pub unsafe fn handle(
                     OneDriveType::Business,
                 )));
                 PaneController::update_ui_state(state);
+                TreeController::restore_onedrive_dummy_if_empty(state);
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
 
@@ -181,6 +182,7 @@ pub unsafe fn handle(
                     OneDriveType::Personal,
                 )));
                 PaneController::update_ui_state(state);
+                TreeController::restore_onedrive_dummy_if_empty(state);
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
 

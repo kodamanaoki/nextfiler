@@ -142,6 +142,16 @@ impl TreeController {
                 if let Some(tv) = &state.ui.tree_view_state.view {
                     tv.expand(h_item);
                 }
+                // OneDrive ルート/ドライブの展開は非同期のためリトライを設定する
+                let path_str = path.to_string_lossy();
+                if path_str == ONEDRIVE_ROOT_PATH
+                    || matches!(
+                        VirtualPath::from_string(&path_str),
+                        VirtualPath::OneDrive { .. }
+                    )
+                {
+                    async_load_triggered = true;
+                }
             }
 
             // 最後に選択
@@ -824,6 +834,21 @@ impl TreeController {
                 };
             }
         });
+    }
+
+    /// OneDrive 親ノードが子なし状態（ログイン前展開でダミーが削除済み）であればダミーを再追加する。
+    /// ログイン成功時に呼び出すことで、再ログイン後に展開できるようにする。
+    pub fn restore_onedrive_dummy_if_empty(state: &mut WindowState) {
+        let od_root = PathBuf::from(ONEDRIVE_ROOT_PATH);
+        let Some(h_od) = Self::find_tree_item_by_path(state, &od_root) else {
+            return;
+        };
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
+        if tv.get_child(h_od) == 0 {
+            tv.insert_item("", Some(h_od), 0, -1);
+        }
     }
 
     /// ツリービューで選択されているアイテムのパスを取得する
