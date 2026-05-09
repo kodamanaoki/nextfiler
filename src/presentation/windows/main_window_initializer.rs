@@ -242,6 +242,28 @@ impl MainWindowInitializer {
                 .insert(h_od, std::path::PathBuf::from("onedrive-root://"));
             tv.insert_item("", Some(h_od), 0, -1);
 
+            // Google Drive 親ノードを追加する（認証状態を問わず常に表示）
+            let gd_label = crate::fl!("tree-google-drive");
+            let gd_icon = match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(
+                109, 16, 16,
+            ) {
+                Ok(h_icon) => {
+                    let idx = tv.add_icon_to_list(h_icon);
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
+                    }
+                    idx
+                }
+                Err(_) => -1,
+            };
+            let h_gd = tv.insert_item(&gd_label, None, 0, gd_icon);
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .insert(h_gd, std::path::PathBuf::from("gdrive://root"));
+            tv.insert_item("", Some(h_gd), 0, -1);
+
             state.ui.tree_view_state.view = Some(tv);
         }
 

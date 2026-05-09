@@ -79,6 +79,10 @@ impl TreeController {
                 paths_to_expand.push(PathBuf::from(ONEDRIVE_ROOT_PATH));
             }
 
+            if matches!(current_vpath, VirtualPath::GoogleDrive { .. }) {
+                paths_to_expand.push(PathBuf::from("gdrive://root"));
+            }
+
             paths_to_expand.reverse();
 
             // 非同期読み込みを起動したかどうか（起動した場合は完了後にリトライが必要）
@@ -148,6 +152,10 @@ impl TreeController {
                     || matches!(
                         VirtualPath::from_string(&path_str),
                         VirtualPath::OneDrive { .. }
+                    )
+                    || matches!(
+                        VirtualPath::from_string(&path_str),
+                        VirtualPath::GoogleDrive { .. }
                     )
                 {
                     async_load_triggered = true;
@@ -284,6 +292,69 @@ impl TreeController {
 
                 std::thread::spawn(move || {
                     let dirs = match fs.list_directory(&path_buf) {
+                        Ok(items) => {
+                            let mut dirs: Vec<FileItem> =
+                                items.into_iter().filter(|i| i.file_type.is_dir()).collect();
+                            dirs.sort_by(|a, b| a.name.cmp(&b.name));
+                            dirs
+                        }
+                        Err(_) => Vec::new(),
+                    };
+                    let payload = Box::new(dirs);
+                    let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
+                    let ptr = Box::into_raw(payload);
+                    let result = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(hwnd_clone),
+                            crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                            WPARAM(h_item as usize),
+                            LPARAM(ptr as isize),
+                        )
+                    };
+                    if result.is_err() {
+                        drop(unsafe { Box::from_raw(ptr) });
+                        let _ = unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                Some(hwnd_clone),
+                                crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                                WPARAM(h_item as usize),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                });
+            }
+            return;
+        }
+        // Google Drive フォルダの展開
+        if matches!(
+            VirtualPath::from_string(&path_str),
+            VirtualPath::GoogleDrive { .. }
+        ) {
+            if let Some(fs) = state.services.google_drive_fs.clone() {
+                let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
+                    let h_child = tv.get_child(h_item);
+                    if h_child == 0 {
+                        return;
+                    }
+                    tv.get_item_text(h_child).is_empty()
+                } else {
+                    return;
+                };
+                if !has_dummy {
+                    return;
+                }
+                if state.ui.tree_view_state.loading_items.contains(&h_item) {
+                    return;
+                }
+                state.ui.tree_view_state.loading_items.insert(h_item);
+
+                // "gdrive://root" → PathBuf::from("root") に変換してから FS に渡す
+                let fs_path = VirtualPath::from_string(&path_str).to_fs_path();
+                let hwnd_val = hwnd.0 as isize;
+
+                std::thread::spawn(move || {
+                    let dirs = match fs.list_directory(&fs_path) {
                         Ok(items) => {
                             let mut dirs: Vec<FileItem> =
                                 items.into_iter().filter(|i| i.file_type.is_dir()).collect();

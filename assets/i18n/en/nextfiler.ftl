@@ -261,3 +261,4 @@ shell-recycle-bin = Recycle Bin
 # Tree view node labels
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
+tree-google-drive = Google Drive
