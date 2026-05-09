@@ -195,7 +195,10 @@ impl OAuthTokenProvider {
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
         let client = reqwest::Client::new();
-        let url = format!("{}/me", base_url);
+        let url = format!(
+            "{}/me?$select=displayName,mail,userPrincipalName,companyName",
+            base_url
+        );
         let response = client
             .get(&url)
             .bearer_auth(access_token)
@@ -428,7 +431,7 @@ mod tests {
         let url = server.url();
 
         let _m = server
-            .mock("GET", "/me")
+            .mock("GET", "/me?$select=displayName,mail,userPrincipalName,companyName")
             .match_header("authorization", "Bearer test-token")
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -456,7 +459,7 @@ mod tests {
         let url = server.url();
 
         let _m = server
-            .mock("GET", "/me")
+            .mock("GET", "/me?$select=displayName,mail,userPrincipalName,companyName")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
@@ -483,7 +486,7 @@ mod tests {
         let url = server.url();
 
         let _m = server
-            .mock("GET", "/me")
+            .mock("GET", "/me?$select=displayName,mail,userPrincipalName,companyName")
             .with_status(401)
             .create_async()
             .await;
@@ -503,7 +506,7 @@ mod tests {
         let url = server.url();
 
         let _m = server
-            .mock("GET", "/me")
+            .mock("GET", "/me?$select=displayName,mail,userPrincipalName,companyName")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
