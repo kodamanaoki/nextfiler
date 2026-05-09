@@ -225,6 +225,8 @@ pub struct AuthToken {
     pub expires_at: Option<SystemTime>,
     pub user_display_name: Option<String>,
     pub user_email: Option<String>,
+    #[serde(default)]
+    pub organization_name: Option<String>,
 }
 
 impl AuthToken {

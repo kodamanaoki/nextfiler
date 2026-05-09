@@ -23,6 +23,7 @@ impl AuthTokenProvider for DummyProvider {
             refresh_token: None,
             expires_at: Some(std::time::SystemTime::now() + std::time::Duration::from_secs(3600)),
             user_email: None,
+            organization_name: None,
             user_display_name: None,
         })
     }

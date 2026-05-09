@@ -141,6 +141,7 @@ impl AuthTokenProvider for DummyProvider {
             refresh_token: None,
             expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
             user_email: None,
+            organization_name: None,
             user_display_name: None,
         })
     }
@@ -297,6 +298,7 @@ impl AuthTokenProvider for RefreshableProvider {
             // needs_refresh() = true になるよう有効期限を5分後に設定
             expires_at: Some(SystemTime::now() + Duration::from_secs(300)),
             user_email: None,
+            organization_name: None,
             user_display_name: None,
         })
     }
@@ -306,6 +308,7 @@ impl AuthTokenProvider for RefreshableProvider {
             refresh_token: Some("new_refresh_token".to_string()),
             expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
             user_email: None,
+            organization_name: None,
             user_display_name: None,
         })
     }
@@ -364,6 +367,7 @@ impl AuthTokenProvider for NoRefreshTokenProvider {
             refresh_token: None, // リフレッシュトークンなし
             expires_at: Some(SystemTime::now() + Duration::from_secs(300)),
             user_email: None,
+            organization_name: None,
             user_display_name: None,
         })
     }

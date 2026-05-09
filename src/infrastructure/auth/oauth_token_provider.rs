@@ -137,13 +137,15 @@ impl OAuthTokenProvider {
             expires_at,
             user_display_name: None,
             user_email: None,
+            organization_name: None,
         };
 
         // ユーザー情報を取得（失敗してもトークン自体は有効なので無視する）
         let user_info = Self::fetch_user_info(&config.service_type, &token.access_token).await;
-        if let Ok((name, email)) = user_info {
+        if let Ok((name, email, org)) = user_info {
             token.user_display_name = name;
             token.user_email = email;
+            token.organization_name = org;
         }
 
         Ok(token)
@@ -153,7 +155,7 @@ impl OAuthTokenProvider {
     async fn fetch_user_info(
         service_type: &ServiceType,
         access_token: &str,
-    ) -> Result<(Option<String>, Option<String>), AppError> {
+    ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
         if *service_type == ServiceType::GoogleDrive {
             Self::fetch_google_user_info(access_token).await
         } else {
@@ -164,7 +166,7 @@ impl OAuthTokenProvider {
     /// Google OAuth2 userinfo エンドポイントからユーザー情報を取得
     async fn fetch_google_user_info(
         access_token: &str,
-    ) -> Result<(Option<String>, Option<String>), AppError> {
+    ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
         let client = reqwest::Client::new();
         let response = client
             .get("https://www.googleapis.com/oauth2/v2/userinfo")
@@ -174,7 +176,7 @@ impl OAuthTokenProvider {
             .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
 
         if !response.status().is_success() {
-            return Ok((None, None));
+            return Ok((None, None, None));
         }
 
         let json: serde_json::Value = response
@@ -185,15 +187,18 @@ impl OAuthTokenProvider {
         let name = json.get("name").and_then(|v| v.as_str()).map(String::from);
         let email = json.get("email").and_then(|v| v.as_str()).map(String::from);
 
-        Ok((name, email))
+        Ok((name, email, None))
     }
 
     async fn fetch_user_info_with_base(
         base_url: &str,
         access_token: &str,
-    ) -> Result<(Option<String>, Option<String>), AppError> {
+    ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
         let client = reqwest::Client::new();
-        let url = format!("{}/me", base_url);
+        let url = format!(
+            "{}/me?$select=displayName,mail,userPrincipalName,companyName",
+            base_url
+        );
         let response = client
             .get(&url)
             .bearer_auth(access_token)
@@ -202,7 +207,7 @@ impl OAuthTokenProvider {
             .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
 
         if !response.status().is_success() {
-            return Ok((None, None));
+            return Ok((None, None, None));
         }
 
         let json: serde_json::Value = response
@@ -219,8 +224,13 @@ impl OAuthTokenProvider {
             .and_then(|v| v.as_str())
             .or_else(|| json.get("userPrincipalName").and_then(|v| v.as_str()))
             .map(String::from);
+        let organization_name = json
+            .get("companyName")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
 
-        Ok((display_name, email))
+        Ok((display_name, email, organization_name))
     }
 
     /// ShellExecuteW でブラウザを開く
@@ -311,13 +321,15 @@ impl OAuthTokenProvider {
             expires_at,
             user_display_name: None,
             user_email: None,
+            organization_name: None,
         };
 
         // ユーザー情報を取得（失敗してもトークン自体は有効なので無視する）
         let user_info = Self::fetch_user_info(&config.service_type, &token.access_token).await;
-        if let Ok((name, email)) = user_info {
+        if let Ok((name, email, org)) = user_info {
             token.user_display_name = name;
             token.user_email = email;
+            token.organization_name = org;
         }
 
         Ok(token)
@@ -419,7 +431,10 @@ mod tests {
         let url = server.url();
 
         let _m = server
-            .mock("GET", "/me")
+            .mock(
+                "GET",
+                "/me?$select=displayName,mail,userPrincipalName,companyName",
+            )
             .match_header("authorization", "Bearer test-token")
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -432,12 +447,13 @@ mod tests {
             .create_async()
             .await;
 
-        let (name, email) = OAuthTokenProvider::fetch_user_info_with_base(&url, "test-token")
+        let (name, email, org) = OAuthTokenProvider::fetch_user_info_with_base(&url, "test-token")
             .await
             .unwrap();
 
         assert_eq!(name, Some("Test User".to_string()));
         assert_eq!(email, Some("test@example.com".to_string()));
+        assert_eq!(org, None);
     }
 
     #[tokio::test]
@@ -446,7 +462,10 @@ mod tests {
         let url = server.url();
 
         let _m = server
-            .mock("GET", "/me")
+            .mock(
+                "GET",
+                "/me?$select=displayName,mail,userPrincipalName,companyName",
+            )
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
@@ -458,12 +477,13 @@ mod tests {
             .create_async()
             .await;
 
-        let (name, email) = OAuthTokenProvider::fetch_user_info_with_base(&url, "test-token")
+        let (name, email, org) = OAuthTokenProvider::fetch_user_info_with_base(&url, "test-token")
             .await
             .unwrap();
 
         assert_eq!(name, Some("Test User".to_string()));
         assert_eq!(email, Some("upn@example.com".to_string()));
+        assert_eq!(org, None);
     }
 
     #[tokio::test]
@@ -472,17 +492,52 @@ mod tests {
         let url = server.url();
 
         let _m = server
-            .mock("GET", "/me")
+            .mock(
+                "GET",
+                "/me?$select=displayName,mail,userPrincipalName,companyName",
+            )
             .with_status(401)
             .create_async()
             .await;
 
-        let (name, email) = OAuthTokenProvider::fetch_user_info_with_base(&url, "test-token")
+        let (name, email, org) = OAuthTokenProvider::fetch_user_info_with_base(&url, "test-token")
             .await
             .unwrap();
 
         assert_eq!(name, None);
         assert_eq!(email, None);
+        assert_eq!(org, None);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_user_info_company_name() {
+        let mut server = Server::new_async().await;
+        let url = server.url();
+
+        let _m = server
+            .mock(
+                "GET",
+                "/me?$select=displayName,mail,userPrincipalName,companyName",
+            )
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{
+                "displayName": "Test User",
+                "mail": "test@contoso.com",
+                "companyName": "Contoso"
+            }"#,
+            )
+            .create_async()
+            .await;
+
+        let (name, email, org) = OAuthTokenProvider::fetch_user_info_with_base(&url, "test-token")
+            .await
+            .unwrap();
+
+        assert_eq!(name, Some("Test User".to_string()));
+        assert_eq!(email, Some("test@contoso.com".to_string()));
+        assert_eq!(org, Some("Contoso".to_string()));
     }
 
     #[test]

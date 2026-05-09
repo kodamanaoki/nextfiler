@@ -287,6 +287,7 @@ mod tests {
             expires_at: Some(SystemTime::now() + Duration::from_secs(3600)),
             user_display_name: None,
             user_email: None,
+            organization_name: None,
         };
         let config = AuthConfig {
             client_id: "test-client".to_string(),

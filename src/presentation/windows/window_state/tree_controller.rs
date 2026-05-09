@@ -775,11 +775,12 @@ impl TreeController {
             if let Some(auth) = personal_auth
                 && auth.is_authenticated().unwrap_or(false)
             {
-                let label = auth
+                let display = auth
                     .get_user_display()
                     .ok()
                     .flatten()
                     .unwrap_or_else(|| "OneDrive".to_string());
+                let label = format!("{} - Personal", display);
                 items.push(FileItem::new(
                     label,
                     PathBuf::from("https://onedrive.live.com"),
@@ -795,11 +796,15 @@ impl TreeController {
             {
                 let od_fs = OneDriveFileSystem::new(auth.clone(), OneDriveType::Business);
                 if let Ok(Ok(web_url)) = block_on_async(od_fs.get_drive_root_url()) {
-                    let label = auth
+                    let display = auth
                         .get_user_display()
                         .ok()
                         .flatten()
-                        .unwrap_or_else(|| "OneDrive for Business".to_string());
+                        .unwrap_or_else(|| "OneDrive".to_string());
+                    let suffix = auth
+                        .get_organization_display()
+                        .unwrap_or_else(|_| "Business".to_string());
+                    let label = format!("{} - {}", display, suffix);
                     items.push(FileItem::new(
                         label,
                         PathBuf::from(web_url),
