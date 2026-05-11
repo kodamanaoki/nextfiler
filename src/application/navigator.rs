@@ -122,6 +122,13 @@ impl Navigator {
     }
 
     pub fn get_display_name(&self) -> String {
+        if let VirtualPath::GoogleDrive { .. } = &self.current_path {
+            return self
+                .current_path
+                .file_name()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "Google Drive".to_string());
+        }
         let path = self.current_path.to_fs_path();
         let name = self
             .current_fs

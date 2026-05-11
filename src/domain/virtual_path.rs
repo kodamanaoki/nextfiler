@@ -11,7 +11,7 @@ pub use url_normalizer::normalize_path_buf;
 
 /// 仮想パスを表す列挙型
 /// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum VirtualPath {
     /// 通常の物理ファイルシステム上のパス
     Physical(PathBuf),
@@ -32,11 +32,42 @@ pub enum VirtualPath {
     /// Consumer 例: "https://onedrive.live.com/Documents/folder"
     /// Business 例: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
     OneDrive { url: String },
-    /// Google Drive のパス（ファイル ID ベース）
-    /// ルート例: GoogleDrive { file_id: "root" }
-    /// フォルダー例: GoogleDrive { file_id: "1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgVE2upms" }
-    GoogleDrive { file_id: String },
+    /// Google Drive のパス（ルートからの file_id + 表示名のチェーン）
+    /// ルート例: GoogleDrive { segments: vec![("root".into(), "Google Drive".into())] }
+    /// フォルダー例: GoogleDrive { segments: vec![
+    ///     ("root".into(), "Google Drive".into()),
+    ///     ("abc123".into(), "フォルダ1".into()),
+    /// ]}
+    GoogleDrive { segments: Vec<(String, String)> },
 }
+
+impl PartialEq for VirtualPath {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Physical(a), Self::Physical(b)) => a == b,
+            (
+                Self::Archive {
+                    archive_path: ap1,
+                    internal_path: ip1,
+                },
+                Self::Archive {
+                    archive_path: ap2,
+                    internal_path: ip2,
+                },
+            ) => ap1 == ap2 && ip1 == ip2,
+            (Self::Shell(a), Self::Shell(b)) => a == b,
+            (Self::SharePoint { url: a }, Self::SharePoint { url: b }) => a == b,
+            (Self::OneDrive { url: a }, Self::OneDrive { url: b }) => a == b,
+            // file_id チェーンのみで比較（表示名は無視）
+            (Self::GoogleDrive { segments: a }, Self::GoogleDrive { segments: b }) => {
+                a.iter().map(|(id, _)| id).eq(b.iter().map(|(id, _)| id))
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for VirtualPath {}
 
 impl VirtualPath {
     // ─── コンストラクタ ───────────────────────────────────────────────────
@@ -107,11 +138,24 @@ impl VirtualPath {
     pub fn as_physical_path(&self) -> Option<&PathBuf> {
         match self {
             VirtualPath::Physical(p) => Some(p),
-            VirtualPath::Archive { .. } => None,
-            VirtualPath::Shell(_) => None,
-            VirtualPath::SharePoint { .. } => None,
-            VirtualPath::OneDrive { .. } => None,
-            VirtualPath::GoogleDrive { .. } => None,
+            VirtualPath::Archive { .. }
+            | VirtualPath::Shell(_)
+            | VirtualPath::SharePoint { .. }
+            | VirtualPath::OneDrive { .. }
+            | VirtualPath::GoogleDrive { .. } => None,
+        }
+    }
+
+    /// Google Drive 専用: 現在のパスに子フォルダを追加した新しい VirtualPath を返す
+    pub fn google_drive_child(&self, file_id: &str, display_name: &str) -> Option<Self> {
+        if let Self::GoogleDrive { segments } = self {
+            let mut new_segments = segments.clone();
+            new_segments.push((file_id.to_string(), display_name.to_string()));
+            Some(Self::GoogleDrive {
+                segments: new_segments,
+            })
+        } else {
+            None
         }
     }
 
@@ -123,7 +167,10 @@ impl VirtualPath {
             VirtualPath::Archive { internal_path, .. } => internal_path.clone(),
             VirtualPath::Shell(s) => PathBuf::from(s),
             VirtualPath::SharePoint { url } | VirtualPath::OneDrive { url } => PathBuf::from(url),
-            VirtualPath::GoogleDrive { file_id } => PathBuf::from(file_id),
+            VirtualPath::GoogleDrive { segments } => segments
+                .last()
+                .map(|(id, _)| PathBuf::from(id))
+                .unwrap_or_default(),
         }
     }
 
@@ -146,7 +193,7 @@ impl VirtualPath {
             VirtualPath::Shell(s) => PathBuf::from(s),
             VirtualPath::SharePoint { .. } => PathBuf::from(self.display_path()),
             VirtualPath::OneDrive { .. } => PathBuf::from(self.display_path()),
-            VirtualPath::GoogleDrive { file_id } => PathBuf::from(file_id),
+            VirtualPath::GoogleDrive { .. } => PathBuf::from(self.display_path()),
         }
     }
 

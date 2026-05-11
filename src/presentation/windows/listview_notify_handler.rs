@@ -143,9 +143,16 @@ pub unsafe fn handle(
                                 .navigator
                                 .get_current_path();
                             if matches!(current, VirtualPath::GoogleDrive { .. }) {
-                                VirtualPath::GoogleDrive {
-                                    file_id: item.path.to_string_lossy().to_string(),
-                                }
+                                let file_id_cow = item.path.to_string_lossy();
+                                let file_id = file_id_cow
+                                    .strip_prefix("gdrive://")
+                                    .unwrap_or(&file_id_cow)
+                                    .to_string();
+                                current
+                                    .google_drive_child(&file_id, &item.name)
+                                    .unwrap_or_else(|| {
+                                        VirtualPath::from_string(&item.path.to_string_lossy())
+                                    })
                             } else {
                                 current.join(&item.name)
                             }

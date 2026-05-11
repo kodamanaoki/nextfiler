@@ -53,6 +53,7 @@ impl WindowState {
         google_drive_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
+        google_drive_fs: Option<Arc<dyn FileSystem>>,
     ) -> Self {
         // ... (existing pane initialization logic)
         let start_path = config
@@ -207,7 +208,7 @@ impl WindowState {
             sharepoint_fs,
             onedrive_business_fs,
             onedrive_personal_fs,
-            google_drive_fs: None,
+            google_drive_fs,
             file_operation_notifier: notifier,
             archive_factory: factory,
             archive_providers: providers,

@@ -500,6 +500,21 @@ impl TreeController {
             return;
         }
 
+        // Google Drive の場合は親パスから segments 付き子 VirtualPath を生成するため事前に取得する
+        let parent_gdrive_vpath: Option<VirtualPath> = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&h_item)
+            .and_then(|p| {
+                let vp = VirtualPath::from_string(&p.to_string_lossy());
+                if matches!(vp, VirtualPath::GoogleDrive { .. }) {
+                    Some(vp)
+                } else {
+                    None
+                }
+            });
+
         if let Some(tv) = &state.ui.tree_view_state.view {
             // ダミープレースホルダーを削除
             tv.delete_children(h_item);
@@ -508,8 +523,11 @@ impl TreeController {
                 if dir.name == "." || dir.name == ".." {
                     continue;
                 }
-                // URL パスはローカル FS へのアクセスが無効なため仮想アイコン取得を使う
-                let icon_index = if dir.path.to_string_lossy().starts_with("https://") {
+                // URL / クラウドパスはローカル FS へのアクセスが無効なため仮想アイコン取得を使う
+                let path_str = dir.path.to_string_lossy();
+                let icon_index = if path_str.starts_with("https://")
+                    || path_str.starts_with("gdrive://")
+                {
                     crate::presentation::icon_helper::get_file_icon_index_virtual(
                         &dir.file_type,
                         &dir.name,
@@ -517,12 +535,28 @@ impl TreeController {
                 } else {
                     crate::presentation::icon_helper::get_file_icon_index(&dir.path)
                 };
+
+                // Google Drive の場合: 親の segments に file_id と表示名を追加した VirtualPath を登録する
+                let child_path = if let Some(ref parent_vpath) = parent_gdrive_vpath {
+                    let file_id_cow = dir.path.to_string_lossy();
+                    let file_id = file_id_cow
+                        .strip_prefix("gdrive://")
+                        .unwrap_or(&file_id_cow)
+                        .to_string();
+                    parent_vpath
+                        .google_drive_child(&file_id, &dir.name)
+                        .map(|vp| vp.to_path_buf())
+                        .unwrap_or_else(|| dir.path.clone())
+                } else {
+                    dir.path.clone()
+                };
+
                 let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
                 state
                     .ui
                     .tree_view_state
                     .item_map
-                    .insert(h_new, dir.path.clone());
+                    .insert(h_new, child_path);
                 // 子アイテムにダミーを追加（展開ボタン表示用）
                 tv.insert_item("", Some(h_new), 0, -1);
             }

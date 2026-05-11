@@ -56,7 +56,7 @@ impl DriveFile {
             });
         FileItem {
             name: self.name.clone(),
-            path: PathBuf::from(&self.id),
+            path: PathBuf::from(format!("gdrive://{}", self.id)),
             file_type,
             size: self.size,
             last_modified,

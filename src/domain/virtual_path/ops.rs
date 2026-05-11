@@ -78,7 +78,17 @@ impl VirtualPathOps for VirtualPath {
                     None
                 }
             }
-            Self::GoogleDrive { .. } => None,
+            Self::GoogleDrive { segments } => {
+                if segments.len() <= 1 {
+                    None
+                } else {
+                    let mut parent_segments = segments.clone();
+                    parent_segments.pop();
+                    Some(Self::GoogleDrive {
+                        segments: parent_segments,
+                    })
+                }
+            }
             Self::SharePoint { url } => {
                 let (site_url, library, item_path) = Self::parse_sharepoint_url_parts(url)?;
                 if item_path.is_empty() {
@@ -180,10 +190,13 @@ impl VirtualPathOps for VirtualPath {
                     urlencoding::encode(child)
                 ),
             },
-            // child は子フォルダーの file_id
-            Self::GoogleDrive { .. } => Self::GoogleDrive {
-                file_id: child.to_string(),
-            },
+            Self::GoogleDrive { segments } => {
+                let mut new_segments = segments.clone();
+                new_segments.push((child.to_string(), String::new()));
+                Self::GoogleDrive {
+                    segments: new_segments,
+                }
+            }
         }
     }
 
@@ -211,7 +224,17 @@ impl VirtualPathOps for VirtualPath {
                 // 正確にはCOMが必要
                 s.rsplit('\\').next().map(|n| n.to_string())
             }
-            Self::GoogleDrive { file_id } => Some(file_id.clone()),
+            Self::GoogleDrive { segments } => segments.last().map(|(id, name)| {
+                if name.is_empty() {
+                    if id == "root" {
+                        "Google Drive".to_string()
+                    } else {
+                        id.clone()
+                    }
+                } else {
+                    name.clone()
+                }
+            }),
             Self::SharePoint { url } | Self::OneDrive { url } => {
                 url.trim_end_matches('/').rsplit('/').next().map(|s| {
                     // SharePoint / OneDrive URL のセグメントはパーセントエンコードされているため、
