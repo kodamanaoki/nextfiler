@@ -125,6 +125,7 @@ mod tests {
     use crate::tests::mocks::file_system_mock::MockFileSystem;
     use crate::tests::mocks::service_mock::MockDialogService;
     use crate::tests::mocks::ui_mock::MockViewFactory;
+    use crate::domain::virtual_path::VirtualPath;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -163,7 +164,7 @@ mod tests {
         };
 
         let initial_pane = crate::presentation::components::pane::Pane::new(
-            PathBuf::from("C:\\"),
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
             file_system.clone(),
             file_system.clone(),
             None,
@@ -308,7 +309,7 @@ mod tests {
 
         // Set up 2 panes with same path
         let pane2 = crate::presentation::components::pane::Pane::new(
-            PathBuf::from("C:\\"),
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
             state.services.file_system.clone(),
             state.services.file_system.clone(),
             None,

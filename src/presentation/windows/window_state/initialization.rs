@@ -10,9 +10,9 @@ use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
 use crate::domain::config::AppConfig;
 
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::theme::Theme;
-use std::path::PathBuf;
 use std::sync::Arc;
 use windows::Win32::Graphics::Gdi::DeleteObject;
 
@@ -67,9 +67,8 @@ impl WindowState {
         let pane = if let Some(tabs) = &config.window.left_tabs
             && !tabs.is_empty()
         {
-            let first_path = PathBuf::from(&tabs[0]);
             let mut p = Pane::new(
-                first_path,
+                VirtualPath::from_string(&tabs[0]),
                 fs.clone(),
                 shell_fs.clone(),
                 sharepoint_fs.clone(),
@@ -82,7 +81,7 @@ impl WindowState {
             );
 
             for path_str in tabs.iter().skip(1) {
-                p.add_tab(PathBuf::from(path_str));
+                p.add_tab(VirtualPath::from_string(path_str));
             }
 
             if let Some(index) = config.window.left_active_tab_index
@@ -93,7 +92,7 @@ impl WindowState {
             p
         } else {
             Pane::new(
-                start_path.clone(),
+                VirtualPath::from_physical(start_path.clone()),
                 fs.clone(),
                 shell_fs.clone(),
                 sharepoint_fs.clone(),
@@ -120,9 +119,8 @@ impl WindowState {
             let pane2 = if let Some(tabs) = &config.window.right_tabs
                 && !tabs.is_empty()
             {
-                let first_path = PathBuf::from(&tabs[0]);
                 let mut p = Pane::new(
-                    first_path,
+                    VirtualPath::from_string(&tabs[0]),
                     fs.clone(),
                     shell_fs.clone(),
                     sharepoint_fs.clone(),
@@ -134,7 +132,7 @@ impl WindowState {
                     providers.clone(),
                 );
                 for path_str in tabs.iter().skip(1) {
-                    p.add_tab(PathBuf::from(path_str));
+                    p.add_tab(VirtualPath::from_string(path_str));
                 }
                 if let Some(index) = config.window.right_active_tab_index
                     && index < p.tabs.len()
@@ -144,7 +142,7 @@ impl WindowState {
                 p
             } else {
                 Pane::new(
-                    start_path2,
+                    VirtualPath::from_physical(start_path2),
                     fs.clone(),
                     shell_fs.clone(),
                     sharepoint_fs.clone(),

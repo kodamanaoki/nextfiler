@@ -312,6 +312,7 @@ mod tests {
         use crate::presentation::windows::window_state::theme_state::ThemeState;
         use crate::presentation::windows::window_state::tree_view_state::TreeViewState;
         use crate::presentation::windows::window_state::ui_components::UIComponents;
+        use crate::domain::virtual_path::VirtualPath;
         use crate::presentation::windows::window_state::{UIState, WindowServices};
         use std::path::PathBuf;
 
@@ -325,7 +326,7 @@ mod tests {
         );
 
         let pane = Pane::new(
-            PathBuf::from("C:\\"),
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
             local_fs.clone(),
             local_fs.clone(),
             None, // sharepoint_fs
