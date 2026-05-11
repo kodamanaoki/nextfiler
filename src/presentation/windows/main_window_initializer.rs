@@ -1,4 +1,5 @@
 use crate::application::file_service::FileService;
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::{
     AddressBarOperation, DriveBarOperation, ListViewOperation, TreeViewOperation,
@@ -166,7 +167,7 @@ impl MainWindowInitializer {
                     .unwrap_or_else(|| fallback.clone());
                 let icon_index = crate::presentation::icon_helper::get_file_icon_index(&path);
                 let h_item = tv.insert_item(&display_name, None, 0, icon_index);
-                state.ui.tree_view_state.item_map.insert(h_item, path);
+                state.ui.tree_view_state.item_map.insert(h_item, VirtualPath::Shell(parsing_name.to_string()));
                 tv.insert_item("", Some(h_item), 0, -1);
 
                 if *parsing_name == "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}" {
@@ -191,7 +192,7 @@ impl MainWindowInitializer {
                             .ui
                             .tree_view_state
                             .item_map
-                            .insert(h_drive, path.to_path_buf());
+                            .insert(h_drive, VirtualPath::Physical(path.to_path_buf()));
                         tv.insert_item("", Some(h_drive), 0, -1);
                     }
                 }
@@ -217,7 +218,7 @@ impl MainWindowInitializer {
                 .ui
                 .tree_view_state
                 .item_map
-                .insert(h_sp, std::path::PathBuf::from("sharepoint-root://"));
+                .insert(h_sp, VirtualPath::Physical(std::path::PathBuf::from("sharepoint-root://")));
             tv.insert_item("", Some(h_sp), 0, -1);
 
             // OneDrive 親ノードを追加する（認証状態を問わず常に表示）
@@ -239,7 +240,7 @@ impl MainWindowInitializer {
                 .ui
                 .tree_view_state
                 .item_map
-                .insert(h_od, std::path::PathBuf::from("onedrive-root://"));
+                .insert(h_od, VirtualPath::Physical(std::path::PathBuf::from("onedrive-root://")));
             tv.insert_item("", Some(h_od), 0, -1);
 
             // Google Drive 親ノードを追加する（認証状態を問わず常に表示）
@@ -261,7 +262,9 @@ impl MainWindowInitializer {
                 .ui
                 .tree_view_state
                 .item_map
-                .insert(h_gd, std::path::PathBuf::from("gdrive://root"));
+                .insert(h_gd, VirtualPath::GoogleDrive {
+                    segments: vec![("root".into(), "Google Drive".into())],
+                });
             tv.insert_item("", Some(h_gd), 0, -1);
 
             state.ui.tree_view_state.view = Some(tv);
