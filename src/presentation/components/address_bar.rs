@@ -1,6 +1,6 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_DELETESTRING, CB_FINDSTRINGEXACT, CB_GETITEMDATA, CB_GETLBTEXT, CB_GETLBTEXTLEN,
+    CB_DELETESTRING, CB_GETCOUNT, CB_GETITEMDATA, CB_GETLBTEXT, CB_GETLBTEXTLEN,
     CB_INSERTSTRING, CB_SETEDITSEL, CB_SETITEMDATA, CBS_DROPDOWN, CreateWindowExW,
     GetWindowTextLengthW, GetWindowTextW, HMENU, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
@@ -138,33 +138,28 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
 
     fn add_history_display(&self, display: &str, nav: &str) {
         unsafe {
-            let display_wide: Vec<u16> = display.encode_utf16().chain(std::iter::once(0)).collect();
-            // 既存エントリを表示テキストで検索して削除（重複防止 + LRU 順序維持）
-            let existing = SendMessageW(
-                self.handle,
-                CB_FINDSTRINGEXACT,
-                Some(WPARAM(usize::MAX)),
-                Some(LPARAM(display_wide.as_ptr() as isize)),
-            );
-            if existing.0 >= 0 {
-                // 既存アイテムの nav_path メモリを解放
-                let old_data = SendMessageW(
+            // nav ベースで重複排除（display が同じでも nav が異なるエントリを誤削除しない）
+            let count = SendMessageW(self.handle, CB_GETCOUNT, None, None).0;
+            for i in (0..count).rev() {
+                let data = SendMessageW(
                     self.handle,
                     CB_GETITEMDATA,
-                    Some(WPARAM(existing.0 as usize)),
+                    Some(WPARAM(i as usize)),
                     None,
                 );
-                if old_data.0 > 0 {
-                    drop(Box::from_raw(old_data.0 as *mut String));
+                if data.0 > 0 && (&*(data.0 as *const String)).as_str() == nav {
+                    drop(Box::from_raw(data.0 as *mut String));
+                    SendMessageW(
+                        self.handle,
+                        CB_DELETESTRING,
+                        Some(WPARAM(i as usize)),
+                        None,
+                    );
+                    break;
                 }
-                SendMessageW(
-                    self.handle,
-                    CB_DELETESTRING,
-                    Some(WPARAM(existing.0 as usize)),
-                    None,
-                );
             }
             // 先頭に追加
+            let display_wide: Vec<u16> = display.encode_utf16().chain(std::iter::once(0)).collect();
             SendMessageW(
                 self.handle,
                 CB_INSERTSTRING,

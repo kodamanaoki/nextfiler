@@ -193,7 +193,10 @@ impl VirtualPath {
             VirtualPath::Shell(s) => PathBuf::from(s),
             VirtualPath::SharePoint { .. } => PathBuf::from(self.display_path()),
             VirtualPath::OneDrive { .. } => PathBuf::from(self.display_path()),
-            VirtualPath::GoogleDrive { .. } => PathBuf::from(self.display_path()),
+            VirtualPath::GoogleDrive { segments } => segments
+                .last()
+                .map(|(id, _)| PathBuf::from(id))
+                .unwrap_or_else(|| PathBuf::from("root")),
         }
     }
 

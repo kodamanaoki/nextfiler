@@ -580,10 +580,16 @@ impl TreeController {
         {
             tv.delete_children(h_item);
             // Clean up map: path の子孫エントリを削除（自身は残す）
-            let path_str = path.to_string_lossy().to_string();
+            // セパレータ付きプレフィックスで比較してコンポーネント境界を保つ
+            let path_str = vpath.display_path();
+            let sep = match &vpath {
+                VirtualPath::Physical(_) => '\\',
+                _ => '/',
+            };
+            let path_prefix = format!("{}{}", path_str, sep);
             state.ui.tree_view_state.item_map.retain(|_, vp| {
                 let vp_str = vp.display_path();
-                !vp_str.starts_with(&path_str) || vp_str == path_str
+                vp_str == path_str || !vp_str.starts_with(&path_prefix)
             });
 
             // Repopulate
