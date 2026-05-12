@@ -26,7 +26,7 @@ pub struct Pane {
 impl Pane {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        start_path: PathBuf,
+        start_path: VirtualPath,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
@@ -133,7 +133,7 @@ impl Pane {
         }
     }
 
-    pub fn add_tab(&mut self, path: PathBuf) -> usize {
+    pub fn add_tab(&mut self, path: VirtualPath) -> usize {
         let new_tab = Tab::new(
             path,
             self.fs.clone(),
@@ -218,7 +218,7 @@ mod tests {
         let factory = Box::new(MockFactory);
         let providers = vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>];
         Pane::new(
-            PathBuf::from("C:\\"),
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
             fs,
             shell_fs,
             sharepoint_fs,
@@ -259,7 +259,7 @@ mod tests {
         pane.sync_tabs();
         calls.lock().unwrap().clear();
 
-        pane.add_tab(PathBuf::from("D:\\"));
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
 
         let calls = calls.lock().unwrap();
         // Index 1 (second tab)
@@ -275,7 +275,7 @@ mod tests {
         pane.sync_tabs();
 
         // Add a second tab so we can remove one
-        pane.add_tab(PathBuf::from("D:\\"));
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
 
         // Clear history to focus on remove_tab
         calls.lock().unwrap().clear();
@@ -354,7 +354,7 @@ mod tests {
     #[test]
     fn test_get_tab_paths() {
         let mut pane = create_dummy_pane();
-        pane.add_tab(PathBuf::from("D:\\"));
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
 
         let paths = pane.get_tab_paths();
         assert_eq!(paths.len(), 2);
@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn test_switch_tab_updates_active_path() {
         let mut pane = create_dummy_pane(); // Initial tab is C:\
-        pane.add_tab(PathBuf::from("D:\\"));
+        pane.add_tab(VirtualPath::from_physical(PathBuf::from("D:\\")));
 
         // Initial active tab is 0 (C:\)
         assert_eq!(pane.active_tab_index, 0);

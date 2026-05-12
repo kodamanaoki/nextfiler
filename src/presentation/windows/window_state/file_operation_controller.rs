@@ -114,6 +114,7 @@ unsafe fn recover_boxed_ptr<T>(ptr: isize) -> Box<T> {
 mod tests {
     use super::*;
     use crate::application::history_manager::HistoryManager;
+    use crate::domain::virtual_path::VirtualPath;
     use crate::presentation::windows::window_state::FocusedPane;
     use crate::presentation::windows::window_state::layout_state::LayoutState;
     use crate::presentation::windows::window_state::pane_manager::PaneManager;
@@ -163,7 +164,7 @@ mod tests {
         };
 
         let initial_pane = crate::presentation::components::pane::Pane::new(
-            PathBuf::from("C:\\"),
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
             file_system.clone(),
             file_system.clone(),
             None,
@@ -308,7 +309,7 @@ mod tests {
 
         // Set up 2 panes with same path
         let pane2 = crate::presentation::components::pane::Pane::new(
-            PathBuf::from("C:\\"),
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
             state.services.file_system.clone(),
             state.services.file_system.clone(),
             None,

@@ -317,7 +317,7 @@ impl PaneController {
                 let current_path = state.ui.pane_manager.panes
                     [state.ui.pane_manager.active_pane_index]
                     .get_current_path()
-                    .to_path_buf();
+                    .clone();
                 let fs = state.services.file_system.clone();
                 let shell_fs = state.services.shell_fs.clone();
                 let sharepoint_fs = state.services.sharepoint_fs.clone();
@@ -574,7 +574,7 @@ mod tests {
         let archive_factory = Box::new(MockFactory {});
 
         let pane = Pane::new(
-            PathBuf::from("C:\\"),
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
             fs.clone(),
             fs.clone(),
             None,
@@ -642,7 +642,7 @@ mod tests {
 
         // Use the SAME fs for both Pane and WindowServices
         let pane = Pane::new(
-            PathBuf::from("C:\\"),
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
             fs.clone(),
             fs.clone(),
             None,

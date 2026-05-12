@@ -13,7 +13,6 @@ use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider}
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
-use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct Navigator {
@@ -35,9 +34,9 @@ impl Navigator {
         google_drive_auth_service: Option<Arc<AuthService>>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
-        start_path: PathBuf,
+        start_path: VirtualPath,
     ) -> Self {
-        let initial_path = VirtualPath::from_physical(start_path);
+        let initial_path = start_path;
         let router = FileSystemRouter::new(
             local_fs.clone(),
             shell_fs,
@@ -122,6 +121,13 @@ impl Navigator {
     }
 
     pub fn get_display_name(&self) -> String {
+        if let VirtualPath::GoogleDrive { .. } = &self.current_path {
+            return self
+                .current_path
+                .file_name()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "Google Drive".to_string());
+        }
         let path = self.current_path.to_fs_path();
         let name = self
             .current_fs
@@ -221,7 +227,7 @@ mod tests {
             None,
             Box::new(MockFactory),
             providers,
-            PathBuf::from(start_path),
+            VirtualPath::from_physical(PathBuf::from(start_path)),
         )
     }
 
@@ -542,7 +548,7 @@ mod tests {
             None,
             Box::new(MockFactory),
             vec![],
-            PathBuf::from("C:\\"),
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
         );
 
         let result = nav.set_path(VirtualPath::Shell("::{unknown-guid}".to_string()));
@@ -565,7 +571,7 @@ mod tests {
             None,
             Box::new(MockFactory),
             vec![],
-            PathBuf::from("C:\\"),
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
         );
 
         let result = nav.set_path(VirtualPath::Shell(shell_guid.to_string()));

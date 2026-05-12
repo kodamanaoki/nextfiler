@@ -94,6 +94,13 @@ pub trait AddressBarOperation {
     fn get_selected_history(&self) -> Option<String>;
     fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     fn add_history(&self, path: &str);
+    /// 表示テキスト（display）とナビゲーション値（nav）を分けて履歴に追加する。
+    /// display はドロップダウンに表示する文字列、nav は from_string() でパース可能な文字列。
+    /// デフォルト実装は nav のみを使う（後方互換）。
+    fn add_history_display(&self, display: &str, nav: &str) {
+        let _ = display;
+        self.add_history(nav);
+    }
     fn select_all(&self);
     fn apply_font(&self, font: HFONT);
     fn set_item_height(&self, index: i32, height: i32);

@@ -261,3 +261,4 @@ shell-recycle-bin = ごみ箱
 # ツリービューノードのラベル
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
+tree-google-drive = Google Drive

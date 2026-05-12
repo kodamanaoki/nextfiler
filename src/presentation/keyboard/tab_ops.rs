@@ -26,7 +26,7 @@ pub unsafe fn handle(
 
         {
             let pane = &mut state.ui.pane_manager.panes[pane_idx];
-            let current_path = pane.get_current_path().to_path_buf();
+            let current_path = pane.get_current_path().clone();
             new_tab_index = pane.add_tab(current_path);
 
             // Hide current list view

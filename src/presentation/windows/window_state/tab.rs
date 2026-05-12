@@ -3,8 +3,8 @@ use crate::application::navigator::Navigator;
 use crate::domain::FileItem;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::ListViewOperation;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 pub struct Tab {
@@ -17,7 +17,7 @@ pub struct Tab {
 impl Tab {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        start_path: PathBuf,
+        start_path: VirtualPath,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         sharepoint_fs: Option<Arc<dyn FileSystem>>,

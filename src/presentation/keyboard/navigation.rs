@@ -81,20 +81,21 @@ impl KeyboardHandler {
             let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
             match PaneController::set_path(state, active_idx, virtual_path) {
                 Ok(items) => {
-                    let normalized_path = state.ui.pane_manager.panes[active_idx]
+                    let nav_path = state.ui.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .navigator
+                        .get_current_path()
+                        .display_path();
+                    let display_path = state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .navigator
                         .get_current_path()
                         .address_bar_path();
 
                     if let Some(ab) = &state.ui.ui_components.address_bar {
-                        ab.add_history(&normalized_path);
+                        ab.add_history_display(&display_path, &nav_path);
                     }
-                    state
-                        .services
-                        .history_manager
-                        .add_history(normalized_path)
-                        .ok();
+                    state.services.history_manager.add_history(nav_path).ok();
 
                     // SharePoint ナビゲーション成功時: 登録フォルダーへ追加して永続化・ツリー更新
                     let current_path = state.ui.pane_manager.panes[active_idx]
@@ -383,7 +384,12 @@ impl KeyboardHandler {
 
             match PaneController::set_path(state, active_idx, virtual_path) {
                 Ok(items) => {
-                    let normalized_path = state.ui.pane_manager.panes[active_idx]
+                    let nav_path = state.ui.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .navigator
+                        .get_current_path()
+                        .display_path();
+                    let display_path = state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .navigator
                         .get_current_path()
@@ -392,10 +398,10 @@ impl KeyboardHandler {
                     state
                         .services
                         .history_manager
-                        .add_history(normalized_path.clone())
+                        .add_history(nav_path.clone())
                         .ok();
                     if let Some(ab) = &state.ui.ui_components.address_bar {
-                        ab.add_history(&normalized_path);
+                        ab.add_history_display(&display_path, &nav_path);
                     }
 
                     let _ = PaneController::apply_items_to_active_pane(state, items, None);

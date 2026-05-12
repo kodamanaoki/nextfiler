@@ -52,6 +52,7 @@ impl MainWindow {
         google_drive_auth_service: Arc<crate::application::auth_service::AuthService>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
+        google_drive_fs: Option<Arc<dyn FileSystem>>,
     ) -> Result<Self, windows::core::Error> {
         unsafe {
             // UIスレッドでCOMを初期化する。これにより WM_CREATE 内での
@@ -116,6 +117,7 @@ impl MainWindow {
                 Some(google_drive_auth_service),
                 onedrive_business_fs,
                 onedrive_personal_fs,
+                google_drive_fs,
             ));
             state.services.config_repository = Some(config_store);
 

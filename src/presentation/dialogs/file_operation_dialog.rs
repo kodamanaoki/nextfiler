@@ -14,6 +14,7 @@ use windows::core::{PCWSTR, w};
 
 use crate::application::history_manager::HistoryManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
@@ -157,12 +158,13 @@ impl DialogState {
                             }
                             let saved_text = Self::get_edit_text(edit_handle);
                             let first = state.history[0].clone();
+                            let first_display = VirtualPath::from_string(&first).address_bar_path();
                             state.mode = DialogMode::History {
                                 cursor: 0,
                                 saved_text,
                             };
                             drop(state);
-                            Self::set_edit_text(edit_handle, &first);
+                            Self::set_edit_text(edit_handle, &first_display);
                         } else {
                             // 登録フォルダーモードへ遷移
                             let folders = state.registered_folder_manager.get();
@@ -171,12 +173,13 @@ impl DialogState {
                             }
                             let saved_text = Self::get_edit_text(edit_handle);
                             let first = folders[0].path.clone();
+                            let first_display = VirtualPath::from_string(&first).address_bar_path();
                             state.mode = DialogMode::RegisteredFolder {
                                 cursor: 0,
                                 saved_text,
                             };
                             drop(state);
-                            Self::set_edit_text(edit_handle, &first);
+                            Self::set_edit_text(edit_handle, &first_display);
                         }
                     }
 
@@ -190,12 +193,13 @@ impl DialogState {
                             if cursor + 1 < history_len {
                                 let new_cursor = cursor + 1;
                                 let path = state.history[new_cursor].clone();
+                                let display = VirtualPath::from_string(&path).address_bar_path();
                                 state.mode = DialogMode::History {
                                     cursor: new_cursor,
                                     saved_text,
                                 };
                                 drop(state);
-                                Self::set_edit_text(edit_handle, &path);
+                                Self::set_edit_text(edit_handle, &display);
                             }
                         } else {
                             // 新しい履歴へ、または Normal に戻る
@@ -206,12 +210,13 @@ impl DialogState {
                             } else {
                                 let new_cursor = cursor - 1;
                                 let path = state.history[new_cursor].clone();
+                                let display = VirtualPath::from_string(&path).address_bar_path();
                                 state.mode = DialogMode::History {
                                     cursor: new_cursor,
                                     saved_text,
                                 };
                                 drop(state);
-                                Self::set_edit_text(edit_handle, &path);
+                                Self::set_edit_text(edit_handle, &display);
                             }
                         }
                     }
@@ -226,12 +231,13 @@ impl DialogState {
                             if cursor + 1 < folders.len() {
                                 let new_cursor = cursor + 1;
                                 let path = folders[new_cursor].path.clone();
+                                let display = VirtualPath::from_string(&path).address_bar_path();
                                 state.mode = DialogMode::RegisteredFolder {
                                     cursor: new_cursor,
                                     saved_text,
                                 };
                                 drop(state);
-                                Self::set_edit_text(edit_handle, &path);
+                                Self::set_edit_text(edit_handle, &display);
                             }
                         } else {
                             // 前の登録フォルダーへ、または Normal に戻る
@@ -242,12 +248,13 @@ impl DialogState {
                             } else {
                                 let new_cursor = cursor - 1;
                                 let path = folders[new_cursor].path.clone();
+                                let display = VirtualPath::from_string(&path).address_bar_path();
                                 state.mode = DialogMode::RegisteredFolder {
                                     cursor: new_cursor,
                                     saved_text,
                                 };
                                 drop(state);
-                                Self::set_edit_text(edit_handle, &path);
+                                Self::set_edit_text(edit_handle, &display);
                             }
                         }
                     }
@@ -450,17 +457,23 @@ impl DialogHandler for DialogState {
         use crate::presentation::constants::id as const_id;
 
         if id == const_id::ID_OK {
-            // OK
-            let edit_handle = self.edit_handle;
-            unsafe {
-                let len = GetWindowTextLengthW(edit_handle);
-                let mut buffer = vec![0u16; (len + 1) as usize];
-                let _ = GetWindowTextW(edit_handle, &mut buffer);
-                let result = String::from_utf16_lossy(&buffer[..len as usize]);
-
-                self.result_path = Some(result);
-                DialogHelper::restore_parent_and_close(window);
-            }
+            // 履歴/登録フォルダー循環中は nav_path（display_path 形式）を返す
+            let result = match &self.mode {
+                DialogMode::History { cursor, .. } => self
+                    .history
+                    .get(*cursor)
+                    .cloned()
+                    .unwrap_or_else(|| Self::get_edit_text(self.edit_handle)),
+                DialogMode::RegisteredFolder { cursor, .. } => self
+                    .registered_folder_manager
+                    .get()
+                    .get(*cursor)
+                    .map(|f| f.path.clone())
+                    .unwrap_or_else(|| Self::get_edit_text(self.edit_handle)),
+                DialogMode::Normal => Self::get_edit_text(self.edit_handle),
+            };
+            self.result_path = Some(result);
+            DialogHelper::restore_parent_and_close(window);
         } else if id == const_id::ID_CANCEL {
             // Cancel
             self.result_path = None;

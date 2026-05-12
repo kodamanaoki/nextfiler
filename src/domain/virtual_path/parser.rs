@@ -14,11 +14,35 @@ impl VirtualPath {
     /// ユーザー入力のエンコード済み・未エンコードのどちらの https:// URL も受け入れる。
     pub fn from_string(path_str: &str) -> Self {
         debug!("[VirtualPath::from_string] input: {:?}", path_str);
-        if let Some(file_id) = path_str.strip_prefix("gdrive://") {
+        if let Some(path_part) = path_str.strip_prefix("gdrive://") {
             debug!("[VirtualPath::from_string] → GoogleDrive branch");
-            return Self::GoogleDrive {
-                file_id: file_id.to_string(),
-            };
+            let ids: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
+            if ids.is_empty() {
+                return Self::GoogleDrive {
+                    segments: vec![("root".into(), "Google Drive".into())],
+                };
+            }
+            let segments = ids
+                .iter()
+                .map(|seg| {
+                    if let Some(colon_pos) = seg.find(':') {
+                        let id = seg[..colon_pos].to_string();
+                        let name = urlencoding::decode(&seg[colon_pos + 1..])
+                            .map(|s| s.into_owned())
+                            .unwrap_or_default();
+                        (id, name)
+                    } else {
+                        // 後方互換: id のみ（display_name なし）
+                        let name = if *seg == "root" {
+                            "Google Drive".to_string()
+                        } else {
+                            String::new()
+                        };
+                        (seg.to_string(), name)
+                    }
+                })
+                .collect();
+            return Self::GoogleDrive { segments };
         }
         if Self::is_shell_parsing_name(path_str) {
             debug!("[VirtualPath::from_string] → Shell");

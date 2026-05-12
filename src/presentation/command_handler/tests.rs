@@ -52,6 +52,7 @@ impl TestSetup {
             None, // google_drive_auth_service
             None, // onedrive_business_fs
             None, // onedrive_personal_fs
+            None, // google_drive_fs
         );
 
         Self {

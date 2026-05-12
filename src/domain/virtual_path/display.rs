@@ -31,12 +31,33 @@ impl VirtualPathDisplay for VirtualPath {
             Self::Shell(s) => s.clone(),
             Self::SharePoint { url } => url.clone(),
             Self::OneDrive { url } => url.clone(),
-            Self::GoogleDrive { file_id } => format!("gdrive://{}", file_id),
+            Self::GoogleDrive { segments } => {
+                let parts: Vec<String> = segments
+                    .iter()
+                    .map(|(id, name)| {
+                        if name.is_empty() {
+                            id.clone()
+                        } else {
+                            format!("{}:{}", id, urlencoding::encode(name))
+                        }
+                    })
+                    .collect();
+                format!("gdrive://{}", parts.join("/"))
+            }
         }
     }
 
     fn address_bar_path(&self) -> String {
         match self {
+            Self::GoogleDrive { segments } => {
+                let names: Vec<&str> = segments.iter().map(|(_, name)| name.as_str()).collect();
+                let joined = names.join(" / ");
+                if joined.is_empty() {
+                    "Google Drive".to_string()
+                } else {
+                    joined
+                }
+            }
             Self::SharePoint { url } | Self::OneDrive { url } => {
                 if let Ok(parsed) = url::Url::parse(url) {
                     let host = match parsed.host_str() {

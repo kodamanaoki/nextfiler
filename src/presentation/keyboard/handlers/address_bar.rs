@@ -1,4 +1,5 @@
 use super::{KeyHandler, KeyboardStateProvider};
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
@@ -51,6 +52,10 @@ impl KeyHandler for AddressBarKeyHandler {
 
         // Enter / Tab / Ctrl+Backspace: モードリセット後に通常処理
         if vkey == VK_RETURN.0 || vkey == VK_TAB.0 || (ctrl_pressed && vkey == VK_BACK.0) {
+            // Enter キーのとき、履歴/登録フォルダー循環中なら nav_path をアドレスバーにセット
+            if vkey == VK_RETURN.0 {
+                self.restore_nav_path_for_enter(state);
+            }
             self.reset_mode();
             provider.send_message(
                 self.main_hwnd,
@@ -87,6 +92,36 @@ impl AddressBarKeyHandler {
     fn reset_mode(&self) {
         if let Ok(mut ms) = self.mode_state.lock() {
             ms.mode = AddressBarMode::Normal;
+        }
+    }
+
+    /// 履歴/登録フォルダー循環中に Enter が押された場合、表示テキストを nav_path に置き換える。
+    /// これにより main_window の handle_return_key が from_string() でパース可能な文字列を受け取る。
+    fn restore_nav_path_for_enter(&self, state: &WindowState) {
+        let Ok(ms) = self.mode_state.lock() else {
+            return;
+        };
+        let nav = match &ms.mode {
+            AddressBarMode::History { cursor, .. } => state
+                .services
+                .history_manager
+                .get_history()
+                .unwrap_or_default()
+                .get(*cursor)
+                .cloned(),
+            AddressBarMode::RegisteredFolder { cursor, .. } => state
+                .services
+                .registered_folder_manager
+                .get()
+                .get(*cursor)
+                .map(|f| f.path.clone()),
+            AddressBarMode::Normal => None,
+        };
+        drop(ms);
+        if let Some(nav) = nav
+            && let Some(ab) = &state.ui.ui_components.address_bar
+        {
+            ab.set_path(&nav);
         }
     }
 
@@ -127,12 +162,13 @@ impl AddressBarKeyHandler {
                     }
                     let saved_text = get_address_bar_text(state);
                     let first = history[0].clone();
+                    let first_display = VirtualPath::from_string(&first).address_bar_path();
                     ms.mode = AddressBarMode::History {
                         cursor: 0,
                         saved_text,
                     };
                     drop(ms);
-                    set_address_bar_text(state, &first);
+                    set_address_bar_text(state, &first_display);
                 } else {
                     // 登録フォルダーモードへ遷移（0 件なら何もしない）
                     let folders = state.services.registered_folder_manager.get();
@@ -141,12 +177,13 @@ impl AddressBarKeyHandler {
                     }
                     let saved_text = get_address_bar_text(state);
                     let first = folders[0].path.clone();
+                    let first_display = VirtualPath::from_string(&first).address_bar_path();
                     ms.mode = AddressBarMode::RegisteredFolder {
                         cursor: 0,
                         saved_text,
                     };
                     drop(ms);
-                    set_address_bar_text(state, &first);
+                    set_address_bar_text(state, &first_display);
                 }
                 true
             }
@@ -165,12 +202,13 @@ impl AddressBarKeyHandler {
                     if cursor + 1 < history.len() {
                         let new_cursor = cursor + 1;
                         let path = history[new_cursor].clone();
+                        let display = VirtualPath::from_string(&path).address_bar_path();
                         ms.mode = AddressBarMode::History {
                             cursor: new_cursor,
                             saved_text,
                         };
                         drop(ms);
-                        set_address_bar_text(state, &path);
+                        set_address_bar_text(state, &display);
                     }
                     // 末尾なら何もしない
                 } else {
@@ -182,12 +220,13 @@ impl AddressBarKeyHandler {
                     } else {
                         let new_cursor = cursor - 1;
                         let path = history[new_cursor].clone();
+                        let display = VirtualPath::from_string(&path).address_bar_path();
                         ms.mode = AddressBarMode::History {
                             cursor: new_cursor,
                             saved_text,
                         };
                         drop(ms);
-                        set_address_bar_text(state, &path);
+                        set_address_bar_text(state, &display);
                     }
                 }
                 true
@@ -203,12 +242,13 @@ impl AddressBarKeyHandler {
                     if cursor + 1 < folders.len() {
                         let new_cursor = cursor + 1;
                         let path = folders[new_cursor].path.clone();
+                        let display = VirtualPath::from_string(&path).address_bar_path();
                         ms.mode = AddressBarMode::RegisteredFolder {
                             cursor: new_cursor,
                             saved_text,
                         };
                         drop(ms);
-                        set_address_bar_text(state, &path);
+                        set_address_bar_text(state, &display);
                     }
                     // 末尾なら何もしない
                 } else {
@@ -220,12 +260,13 @@ impl AddressBarKeyHandler {
                     } else {
                         let new_cursor = cursor - 1;
                         let path = folders[new_cursor].path.clone();
+                        let display = VirtualPath::from_string(&path).address_bar_path();
                         ms.mode = AddressBarMode::RegisteredFolder {
                             cursor: new_cursor,
                             saved_text,
                         };
                         drop(ms);
-                        set_address_bar_text(state, &path);
+                        set_address_bar_text(state, &display);
                     }
                 }
                 true

@@ -167,8 +167,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
+    let mut google_drive_fs = None;
     if let Ok(true) = gd_auth_service.try_restore_session() {
         log::info!("Google Drive authentication session restored");
+        google_drive_fs = Some(Arc::new(
+            nextfiler::infrastructure::google_drive_filesystem::GoogleDriveFileSystem::new(
+                gd_auth_service.clone(),
+            ),
+        ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
     let window = MainWindow::new(
@@ -187,6 +193,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         gd_auth_service,
         onedrive_business_fs,
         onedrive_personal_fs,
+        google_drive_fs,
     )?;
     window.run()?;
 

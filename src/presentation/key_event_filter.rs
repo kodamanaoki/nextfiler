@@ -304,6 +304,7 @@ mod tests {
     /// テスト用のダミー WindowState を作成
     fn create_dummy_window_state(_hwnd: HWND) -> WindowState {
         use crate::application::history_manager::HistoryManager;
+        use crate::domain::virtual_path::VirtualPath;
         use crate::presentation::components::pane::Pane;
         use crate::presentation::theme::Theme;
         use crate::presentation::windows::window_state::layout_state::LayoutState;
@@ -325,7 +326,7 @@ mod tests {
         );
 
         let pane = Pane::new(
-            PathBuf::from("C:\\"),
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
             local_fs.clone(),
             local_fs.clone(),
             None, // sharepoint_fs

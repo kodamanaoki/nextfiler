@@ -567,7 +567,7 @@ mod tests {
         let mock_gd: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         router.inject_google_drive_fs(mock_gd.clone());
         let path = VirtualPath::GoogleDrive {
-            file_id: "root".to_string(),
+            segments: vec![("root".to_string(), "Google Drive".to_string())],
         };
         let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
         assert!(Arc::ptr_eq(&result, &mock_gd));
@@ -578,7 +578,7 @@ mod tests {
         let mut router = make_router(None);
         let local = router.local_fs();
         let path = VirtualPath::GoogleDrive {
-            file_id: "root".to_string(),
+            segments: vec![("root".to_string(), "Google Drive".to_string())],
         };
         let err = router
             .resolve(&path, &local, &dummy_physical())

@@ -18,13 +18,22 @@ fn site_display_name(site_url: &str) -> &str {
 pub struct TreeController;
 
 impl TreeController {
-    pub fn find_tree_item_by_path(state: &WindowState, path: &Path) -> Option<isize> {
+    pub fn find_tree_item_by_virtual_path(
+        state: &WindowState,
+        vpath: &VirtualPath,
+    ) -> Option<isize> {
         for (h_item, p) in &state.ui.tree_view_state.item_map {
-            if p == path {
+            if p == vpath {
                 return Some(*h_item);
             }
         }
         None
+    }
+
+    /// 後方互換: PathBuf を VirtualPath に変換して検索する
+    pub fn find_tree_item_by_path(state: &WindowState, path: &Path) -> Option<isize> {
+        let vpath = VirtualPath::from_string(&path.to_string_lossy());
+        Self::find_tree_item_by_virtual_path(state, &vpath)
     }
 
     pub fn sync_tree_with_current_path(state: &mut WindowState, hwnd: HWND) {
@@ -40,15 +49,15 @@ impl TreeController {
         if state.ui.tree_view_state.view.is_some() {
             state.ui.tree_view_state.ignore_selection_change = true;
 
-            // 展開すべきパスのリストを作成する
-            let mut paths_to_expand = Vec::new();
+            // 展開すべき VirtualPath のリストを作成する
+            let mut paths_to_expand: Vec<VirtualPath> = Vec::new();
             let mut temp_path = current_vpath.clone();
 
-            paths_to_expand.push(temp_path.to_path_buf());
+            paths_to_expand.push(temp_path.clone());
 
             // 親を辿る
             while let Some(parent) = temp_path.parent() {
-                paths_to_expand.push(parent.to_path_buf());
+                paths_to_expand.push(parent.clone());
                 temp_path = parent;
             }
 
@@ -58,25 +67,31 @@ impl TreeController {
             {
                 let pc_vpath =
                     VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
-                paths_to_expand.push(pc_vpath.to_path_buf());
+                paths_to_expand.push(pc_vpath);
             }
 
             // SharePoint パスの場合は sharepoint-root:// と（通常サイトなら）サイトノードを親として追加する
             if matches!(current_vpath, VirtualPath::SharePoint { .. }) {
-                let url = current_vpath.to_path_buf().to_string_lossy().into_owned();
+                let url = current_vpath.display_path();
                 if let Some((site_url, _, _)) = VirtualPath::parse_sharepoint_url_parts(&url)
                     && site_url.contains('/')
                 {
-                    paths_to_expand.push(PathBuf::from(format!(
+                    paths_to_expand.push(VirtualPath::Physical(PathBuf::from(format!(
                         "{}{}",
                         SHAREPOINT_SITE_PREFIX, site_url
-                    )));
+                    ))));
                 }
-                paths_to_expand.push(PathBuf::from(SHAREPOINT_ROOT_PATH));
+                paths_to_expand.push(VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH)));
             }
 
             if matches!(current_vpath, VirtualPath::OneDrive { .. }) {
-                paths_to_expand.push(PathBuf::from(ONEDRIVE_ROOT_PATH));
+                paths_to_expand.push(VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH)));
+            }
+
+            if matches!(current_vpath, VirtualPath::GoogleDrive { .. }) {
+                paths_to_expand.push(VirtualPath::GoogleDrive {
+                    segments: vec![("root".into(), "Google Drive".into())],
+                });
             }
 
             paths_to_expand.reverse();
@@ -84,57 +99,59 @@ impl TreeController {
             // 非同期読み込みを起動したかどうか（起動した場合は完了後にリトライが必要）
             let mut async_load_triggered = false;
 
-            for path in paths_to_expand {
-                let h_item = if let Some(h) = Self::find_tree_item_by_path(state, &path) {
+            for path in &paths_to_expand {
+                let h_item = if let Some(h) = Self::find_tree_item_by_virtual_path(state, path) {
                     h
                 } else {
                     // 親ノードを展開して子を追加（非同期）
                     if let Some(parent_path) = path.parent()
-                        && let Some(h_parent) = Self::find_tree_item_by_path(state, parent_path)
+                        && let Some(h_parent) =
+                            Self::find_tree_item_by_virtual_path(state, &parent_path)
                     {
-                        Self::populate_tree_children(state, hwnd, h_parent, parent_path);
+                        Self::populate_tree_children(
+                            state,
+                            hwnd,
+                            h_parent,
+                            &parent_path.to_path_buf(),
+                        );
                         async_load_triggered = true;
                     }
 
                     // SharePoint URL が item_map にない場合: 上位ノードを同期展開する
-                    if matches!(
-                        VirtualPath::from_string(&path.to_string_lossy()),
-                        VirtualPath::SharePoint { .. }
-                    ) {
-                        let sp_root = PathBuf::from(SHAREPOINT_ROOT_PATH);
-                        if let Some(h_sp) = Self::find_tree_item_by_path(state, &sp_root) {
+                    if matches!(path, VirtualPath::SharePoint { .. }) {
+                        let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
+                        if let Some(h_sp) = Self::find_tree_item_by_virtual_path(state, &sp_root) {
                             Self::populate_sharepoint_root_children(state, h_sp);
                         }
                         // 通常サイトの場合はサイトノードも同期展開する
-                        if let Some((site_url, _, _)) =
-                            VirtualPath::parse_sharepoint_url_parts(&path.to_string_lossy())
+                        if let VirtualPath::SharePoint { url } = path
+                            && let Some((site_url, _, _)) =
+                                VirtualPath::parse_sharepoint_url_parts(url)
                             && site_url.contains('/')
                         {
-                            let site_path =
-                                PathBuf::from(format!("{}{}", SHAREPOINT_SITE_PREFIX, site_url));
-                            if let Some(h_site) = Self::find_tree_item_by_path(state, &site_path) {
+                            let site_vpath = VirtualPath::Physical(PathBuf::from(format!(
+                                "{}{}",
+                                SHAREPOINT_SITE_PREFIX, site_url
+                            )));
+                            if let Some(h_site) =
+                                Self::find_tree_item_by_virtual_path(state, &site_vpath)
+                            {
                                 Self::populate_sharepoint_site_children(state, h_site, &site_url);
                             }
                         }
                     }
 
                     // 特別に「このPC」の子供としてドライブ（C:\等）を探すケースを考慮
-                    if let Some(h_pc) = Self::find_tree_item_by_path(
-                        state,
-                        &PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
-                    ) {
-                        Self::populate_tree_children(
-                            state,
-                            hwnd,
-                            h_pc,
-                            &PathBuf::from("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
-                        );
+                    let pc_vpath =
+                        VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
+                    if let Some(h_pc) = Self::find_tree_item_by_virtual_path(state, &pc_vpath) {
+                        Self::populate_tree_children(state, hwnd, h_pc, &pc_vpath.to_path_buf());
                         async_load_triggered = true;
                     }
 
                     // 非同期読み込み中のため、子はまだ挿入されていない。
                     // 読み込み完了後に handle_tree_children_loaded 経由でリトライされる。
-                    match Self::find_tree_item_by_path(state, &path) {
+                    match Self::find_tree_item_by_virtual_path(state, path) {
                         Some(h) => h,
                         None => continue,
                     }
@@ -143,20 +160,16 @@ impl TreeController {
                     tv.expand(h_item);
                 }
                 // OneDrive ルート/ドライブの展開は非同期のためリトライを設定する
-                let path_str = path.to_string_lossy();
-                if path_str == ONEDRIVE_ROOT_PATH
-                    || matches!(
-                        VirtualPath::from_string(&path_str),
-                        VirtualPath::OneDrive { .. }
-                    )
+                if matches!(path, VirtualPath::Physical(p) if p.to_string_lossy() == ONEDRIVE_ROOT_PATH)
+                    || matches!(path, VirtualPath::OneDrive { .. })
+                    || matches!(path, VirtualPath::GoogleDrive { .. })
                 {
                     async_load_triggered = true;
                 }
             }
 
             // 最後に選択
-            let final_path = current_vpath.to_path_buf();
-            if let Some(h_item) = Self::find_tree_item_by_path(state, &final_path)
+            if let Some(h_item) = Self::find_tree_item_by_virtual_path(state, &current_vpath)
                 && let Some(tv) = &state.ui.tree_view_state.view
             {
                 tv.select_item(h_item);
@@ -166,7 +179,7 @@ impl TreeController {
 
             // 非同期読み込みが起動された場合は、完了後にこの関数が再呼び出しされるよう記録する
             if async_load_triggered {
-                state.ui.tree_view_state.pending_selection_path = Some(current_vpath.to_path_buf());
+                state.ui.tree_view_state.pending_selection_path = Some(current_vpath);
             }
         }
     }
@@ -318,6 +331,69 @@ impl TreeController {
             }
             return;
         }
+        // Google Drive フォルダの展開
+        if matches!(
+            VirtualPath::from_string(&path_str),
+            VirtualPath::GoogleDrive { .. }
+        ) {
+            if let Some(fs) = state.services.google_drive_fs.clone() {
+                let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
+                    let h_child = tv.get_child(h_item);
+                    if h_child == 0 {
+                        return;
+                    }
+                    tv.get_item_text(h_child).is_empty()
+                } else {
+                    return;
+                };
+                if !has_dummy {
+                    return;
+                }
+                if state.ui.tree_view_state.loading_items.contains(&h_item) {
+                    return;
+                }
+                state.ui.tree_view_state.loading_items.insert(h_item);
+
+                // "gdrive://root" → PathBuf::from("root") に変換してから FS に渡す
+                let fs_path = VirtualPath::from_string(&path_str).to_fs_path();
+                let hwnd_val = hwnd.0 as isize;
+
+                std::thread::spawn(move || {
+                    let dirs = match fs.list_directory(&fs_path) {
+                        Ok(items) => {
+                            let mut dirs: Vec<FileItem> =
+                                items.into_iter().filter(|i| i.file_type.is_dir()).collect();
+                            dirs.sort_by(|a, b| a.name.cmp(&b.name));
+                            dirs
+                        }
+                        Err(_) => Vec::new(),
+                    };
+                    let payload = Box::new(dirs);
+                    let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
+                    let ptr = Box::into_raw(payload);
+                    let result = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(hwnd_clone),
+                            crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                            WPARAM(h_item as usize),
+                            LPARAM(ptr as isize),
+                        )
+                    };
+                    if result.is_err() {
+                        drop(unsafe { Box::from_raw(ptr) });
+                        let _ = unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                Some(hwnd_clone),
+                                crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                                WPARAM(h_item as usize),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                });
+            }
+            return;
+        }
         // ダミー子アイテムの存在確認
         let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
             let h_child = tv.get_child(h_item);
@@ -429,6 +505,20 @@ impl TreeController {
             return;
         }
 
+        // Google Drive の場合は親 VirtualPath を直接取得する（name 情報が保持される）
+        let parent_gdrive_vpath: Option<VirtualPath> = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&h_item)
+            .and_then(|vp| {
+                if matches!(vp, VirtualPath::GoogleDrive { .. }) {
+                    Some(vp.clone())
+                } else {
+                    None
+                }
+            });
+
         if let Some(tv) = &state.ui.tree_view_state.view {
             // ダミープレースホルダーを削除
             tv.delete_children(h_item);
@@ -437,21 +527,34 @@ impl TreeController {
                 if dir.name == "." || dir.name == ".." {
                     continue;
                 }
-                // URL パスはローカル FS へのアクセスが無効なため仮想アイコン取得を使う
-                let icon_index = if dir.path.to_string_lossy().starts_with("https://") {
-                    crate::presentation::icon_helper::get_file_icon_index_virtual(
-                        &dir.file_type,
-                        &dir.name,
-                    )
+                // URL / クラウドパスはローカル FS へのアクセスが無効なため仮想アイコン取得を使う
+                let path_str = dir.path.to_string_lossy();
+                let icon_index =
+                    if path_str.starts_with("https://") || path_str.starts_with("gdrive://") {
+                        crate::presentation::icon_helper::get_file_icon_index_virtual(
+                            &dir.file_type,
+                            &dir.name,
+                        )
+                    } else {
+                        crate::presentation::icon_helper::get_file_icon_index(&dir.path)
+                    };
+
+                // Google Drive の場合: 親の segments に file_id と表示名を追加した VirtualPath を登録する
+                let child_vpath = if let Some(ref parent_vpath) = parent_gdrive_vpath {
+                    let file_id_cow = dir.path.to_string_lossy();
+                    let file_id = file_id_cow
+                        .strip_prefix("gdrive://")
+                        .unwrap_or(&file_id_cow)
+                        .to_string();
+                    parent_vpath
+                        .google_drive_child(&file_id, &dir.name)
+                        .unwrap_or_else(|| VirtualPath::from_string(&dir.path.to_string_lossy()))
                 } else {
-                    crate::presentation::icon_helper::get_file_icon_index(&dir.path)
+                    VirtualPath::from_string(&dir.path.to_string_lossy())
                 };
+
                 let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
-                state
-                    .ui
-                    .tree_view_state
-                    .item_map
-                    .insert(h_new, dir.path.clone());
+                state.ui.tree_view_state.item_map.insert(h_new, child_vpath);
                 // 子アイテムにダミーを追加（展開ボタン表示用）
                 tv.insert_item("", Some(h_new), 0, -1);
             }
@@ -471,16 +574,23 @@ impl TreeController {
     }
 
     pub fn refresh_tree_path(state: &mut WindowState, path: &Path) {
-        if let Some(h_item) = Self::find_tree_item_by_path(state, path)
+        let vpath = VirtualPath::from_string(&path.to_string_lossy());
+        if let Some(h_item) = Self::find_tree_item_by_virtual_path(state, &vpath)
             && let Some(tv) = &state.ui.tree_view_state.view
         {
             tv.delete_children(h_item);
-            // Clean up map
-            state
-                .ui
-                .tree_view_state
-                .item_map
-                .retain(|_, p| !p.starts_with(path) || p == path);
+            // Clean up map: path の子孫エントリを削除（自身は残す）
+            // セパレータ付きプレフィックスで比較してコンポーネント境界を保つ
+            let path_str = vpath.display_path();
+            let sep = match &vpath {
+                VirtualPath::Physical(_) => '\\',
+                _ => '/',
+            };
+            let path_prefix = format!("{}{}", path_str, sep);
+            state.ui.tree_view_state.item_map.retain(|_, vp| {
+                let vp_str = vp.display_path();
+                vp_str == path_str || !vp_str.starts_with(&path_prefix)
+            });
 
             // Repopulate
             let fs = if VirtualPath::is_shell_parsing_name(&path.to_string_lossy()) {
@@ -503,7 +613,7 @@ impl TreeController {
                         .ui
                         .tree_view_state
                         .item_map
-                        .insert(h_new, dir.path.clone());
+                        .insert(h_new, VirtualPath::from_string(&dir.path.to_string_lossy()));
                     // Add dummy to child
                     tv.insert_item("", Some(h_new), 0, -1);
                 }
@@ -551,9 +661,9 @@ impl TreeController {
             })
             .collect();
 
-        // 挿入するアイテムを事前に収集する: (label, path, has_dummy_child)
+        // 挿入するアイテムを事前に収集する: (label, vpath, has_dummy_child)
         // ノードはサイト/ライブラリ単位で重複排除し、パスをライブラリルートに正規化する。
-        let mut items: Vec<(String, PathBuf, bool)> = Vec::new();
+        let mut items: Vec<(String, VirtualPath, bool)> = Vec::new();
 
         for folder in &folders {
             let Some((site_url, library, _)) =
@@ -563,21 +673,24 @@ impl TreeController {
             };
             if site_url.contains('/') {
                 // 通常サイト: 1サイト1ノード
-                let site_path = PathBuf::from(format!("{}{}", SHAREPOINT_SITE_PREFIX, site_url));
-                if items.iter().any(|(_, p, _)| p == &site_path) {
+                let site_vpath = VirtualPath::Physical(PathBuf::from(format!(
+                    "{}{}",
+                    SHAREPOINT_SITE_PREFIX, site_url
+                )));
+                if items.iter().any(|(_, p, _)| p == &site_vpath) {
                     continue;
                 }
                 let display_name = site_display_name(&site_url).to_string();
-                items.push((display_name, site_path, true));
+                items.push((display_name, site_vpath, true));
             } else {
                 // デフォルトサイト: ライブラリルートURLで重複排除して SP 直下に配置
                 let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, "");
-                let library_root_path = PathBuf::from(&library_root_url);
-                if items.iter().any(|(_, p, _)| p == &library_root_path) {
+                let library_root_vpath = VirtualPath::from_string(&library_root_url);
+                if items.iter().any(|(_, p, _)| p == &library_root_vpath) {
                     continue;
                 }
                 let label = folder.label.clone().unwrap_or_else(|| library.clone());
-                items.push((label, library_root_path, true));
+                items.push((label, library_root_vpath, true));
             }
         }
 
@@ -585,16 +698,12 @@ impl TreeController {
             crate::presentation::icon_helper::get_file_icon_index_virtual(&FileType::Directory, "");
         if let Some(tv) = &state.ui.tree_view_state.view {
             tv.delete_children(h_item);
-            for (label, path, has_dummy_child) in &items {
-                let h_child = tv.insert_item(label, Some(h_item), 0, folder_icon);
-                if *has_dummy_child {
+            for (label, vpath, has_dummy_child) in items {
+                let h_child = tv.insert_item(&label, Some(h_item), 0, folder_icon);
+                if has_dummy_child {
                     tv.insert_item("", Some(h_child), 0, -1);
                 }
-                state
-                    .ui
-                    .tree_view_state
-                    .item_map
-                    .insert(h_child, path.clone());
+                state.ui.tree_view_state.item_map.insert(h_child, vpath);
             }
         }
     }
@@ -632,34 +741,30 @@ impl TreeController {
             })
             .collect();
 
-        // ライブラリルートURLで重複排除: (label, library_root_path) を事前収集
-        let mut items: Vec<(String, PathBuf)> = Vec::new();
+        // ライブラリルートURLで重複排除: (label, vpath) を事前収集
+        let mut items: Vec<(String, VirtualPath)> = Vec::new();
         for folder in &folders {
             let Some((_, library, _)) = VirtualPath::parse_sharepoint_url_parts(&folder.path)
             else {
                 continue;
             };
             let library_root_url = VirtualPath::build_sharepoint_url(site_url, &library, "");
-            let library_root_path = PathBuf::from(&library_root_url);
-            if items.iter().any(|(_, p)| p == &library_root_path) {
+            let library_root_vpath = VirtualPath::from_string(&library_root_url);
+            if items.iter().any(|(_, p)| p == &library_root_vpath) {
                 continue;
             }
             let label = folder.label.clone().unwrap_or_else(|| library.clone());
-            items.push((label, library_root_path));
+            items.push((label, library_root_vpath));
         }
 
         let folder_icon =
             crate::presentation::icon_helper::get_file_icon_index_virtual(&FileType::Directory, "");
         if let Some(tv) = &state.ui.tree_view_state.view {
             tv.delete_children(h_item);
-            for (label, path) in &items {
-                let h_child = tv.insert_item(label, Some(h_item), 0, folder_icon);
+            for (label, vpath) in items {
+                let h_child = tv.insert_item(&label, Some(h_item), 0, folder_icon);
                 tv.insert_item("", Some(h_child), 0, -1);
-                state
-                    .ui
-                    .tree_view_state
-                    .item_map
-                    .insert(h_child, path.clone());
+                state.ui.tree_view_state.item_map.insert(h_child, vpath);
             }
         }
     }
@@ -667,8 +772,8 @@ impl TreeController {
     /// SharePoint 親ノードが展開済みの場合に新しいサイト/ライブラリノードを追加する。
     /// 未展開の場合は何もしない（次回展開時に populate_sharepoint_root_children が読み込む）。
     pub fn add_sharepoint_site_to_tree(state: &mut WindowState, url: &str) {
-        let sp_root = PathBuf::from(SHAREPOINT_ROOT_PATH);
-        let Some(h_sp) = Self::find_tree_item_by_path(state, &sp_root) else {
+        let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
+        let Some(h_sp) = Self::find_tree_item_by_virtual_path(state, &sp_root) else {
             return;
         };
 
@@ -689,13 +794,13 @@ impl TreeController {
 
         // ライブラリルートURLに正規化（サブフォルダ登録時もライブラリ単位で重複排除）
         let library_root_url = VirtualPath::build_sharepoint_url(&site_url, &library, "");
-        let library_root_path = PathBuf::from(&library_root_url);
+        let library_root_vpath = VirtualPath::from_string(&library_root_url);
 
         let folder_icon =
             crate::presentation::icon_helper::get_file_icon_index_virtual(&FileType::Directory, "");
         if !site_url.contains('/') {
             // デフォルトサイト: SP 直下にライブラリルートを追加
-            if Self::find_tree_item_by_path(state, &library_root_path).is_some() {
+            if Self::find_tree_item_by_virtual_path(state, &library_root_vpath).is_some() {
                 return;
             }
             if let Some(tv) = &state.ui.tree_view_state.view {
@@ -705,12 +810,15 @@ impl TreeController {
                     .ui
                     .tree_view_state
                     .item_map
-                    .insert(h_new, library_root_path);
+                    .insert(h_new, library_root_vpath);
             }
         } else {
             // 通常サイト
-            let site_path = PathBuf::from(format!("{}{}", SHAREPOINT_SITE_PREFIX, site_url));
-            if let Some(h_site) = Self::find_tree_item_by_path(state, &site_path) {
+            let site_vpath = VirtualPath::Physical(PathBuf::from(format!(
+                "{}{}",
+                SHAREPOINT_SITE_PREFIX, site_url
+            )));
+            if let Some(h_site) = Self::find_tree_item_by_virtual_path(state, &site_vpath) {
                 // サイトノードが存在: 展開済みならライブラリを追加、未展開なら何もしない
                 let site_has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
                     let h_child = tv.get_child(h_site);
@@ -721,7 +829,7 @@ impl TreeController {
                 if site_has_dummy {
                     return;
                 }
-                if Self::find_tree_item_by_path(state, &library_root_path).is_some() {
+                if Self::find_tree_item_by_virtual_path(state, &library_root_vpath).is_some() {
                     return;
                 }
                 if let Some(tv) = &state.ui.tree_view_state.view {
@@ -731,7 +839,7 @@ impl TreeController {
                         .ui
                         .tree_view_state
                         .item_map
-                        .insert(h_new, library_root_path);
+                        .insert(h_new, library_root_vpath);
                 }
             } else {
                 // サイトノードが未存在: SP 直下に新規サイトノードを追加
@@ -739,7 +847,7 @@ impl TreeController {
                 if let Some(tv) = &state.ui.tree_view_state.view {
                     let h_site = tv.insert_item(&display_name, Some(h_sp), 0, folder_icon);
                     tv.insert_item("", Some(h_site), 0, -1);
-                    state.ui.tree_view_state.item_map.insert(h_site, site_path);
+                    state.ui.tree_view_state.item_map.insert(h_site, site_vpath);
                 }
             }
         }
@@ -844,8 +952,8 @@ impl TreeController {
     /// OneDrive 親ノードが子なし状態（ログイン前展開でダミーが削除済み）であればダミーを再追加する。
     /// ログイン成功時に呼び出すことで、再ログイン後に展開できるようにする。
     pub fn restore_onedrive_dummy_if_empty(state: &mut WindowState) {
-        let od_root = PathBuf::from(ONEDRIVE_ROOT_PATH);
-        let Some(h_od) = Self::find_tree_item_by_path(state, &od_root) else {
+        let od_root = VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH));
+        let Some(h_od) = Self::find_tree_item_by_virtual_path(state, &od_root) else {
             return;
         };
         let Some(tv) = &state.ui.tree_view_state.view else {
@@ -863,6 +971,11 @@ impl TreeController {
         if h_item == 0 {
             return None;
         }
-        state.ui.tree_view_state.item_map.get(&h_item).cloned()
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&h_item)
+            .map(|vp| vp.to_path_buf())
     }
 }

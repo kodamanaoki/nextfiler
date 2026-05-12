@@ -1,4 +1,5 @@
 use crate::application::file_service::FileService;
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::{
     AddressBarOperation, DriveBarOperation, ListViewOperation, TreeViewOperation,
@@ -62,11 +63,13 @@ impl MainWindowInitializer {
                 .get_history()
                 .unwrap_or_default();
             for h in history.into_iter().rev() {
-                ab.add_history(&h);
+                let vp = crate::domain::virtual_path::VirtualPath::from_string(&h);
+                ab.add_history_display(&vp.address_bar_path(), &h);
             }
             let registered = state.services.registered_folder_manager.get();
             for r in registered {
-                ab.add_history(&r.path);
+                let vp = crate::domain::virtual_path::VirtualPath::from_string(&r.path);
+                ab.add_history_display(&vp.address_bar_path(), &r.path);
             }
             state.ui.ui_components.address_bar = Some(ab);
         }
@@ -166,7 +169,11 @@ impl MainWindowInitializer {
                     .unwrap_or_else(|| fallback.clone());
                 let icon_index = crate::presentation::icon_helper::get_file_icon_index(&path);
                 let h_item = tv.insert_item(&display_name, None, 0, icon_index);
-                state.ui.tree_view_state.item_map.insert(h_item, path);
+                state
+                    .ui
+                    .tree_view_state
+                    .item_map
+                    .insert(h_item, VirtualPath::Shell(parsing_name.to_string()));
                 tv.insert_item("", Some(h_item), 0, -1);
 
                 if *parsing_name == "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}" {
@@ -191,7 +198,7 @@ impl MainWindowInitializer {
                             .ui
                             .tree_view_state
                             .item_map
-                            .insert(h_drive, path.to_path_buf());
+                            .insert(h_drive, VirtualPath::Physical(path.to_path_buf()));
                         tv.insert_item("", Some(h_drive), 0, -1);
                     }
                 }
@@ -213,11 +220,10 @@ impl MainWindowInitializer {
                 Err(_) => -1,
             };
             let h_sp = tv.insert_item(&sp_label, None, 0, sp_icon);
-            state
-                .ui
-                .tree_view_state
-                .item_map
-                .insert(h_sp, std::path::PathBuf::from("sharepoint-root://"));
+            state.ui.tree_view_state.item_map.insert(
+                h_sp,
+                VirtualPath::Physical(std::path::PathBuf::from("sharepoint-root://")),
+            );
             tv.insert_item("", Some(h_sp), 0, -1);
 
             // OneDrive 親ノードを追加する（認証状態を問わず常に表示）
@@ -235,12 +241,34 @@ impl MainWindowInitializer {
                 Err(_) => -1,
             };
             let h_od = tv.insert_item(&od_label, None, 0, od_icon);
-            state
-                .ui
-                .tree_view_state
-                .item_map
-                .insert(h_od, std::path::PathBuf::from("onedrive-root://"));
+            state.ui.tree_view_state.item_map.insert(
+                h_od,
+                VirtualPath::Physical(std::path::PathBuf::from("onedrive-root://")),
+            );
             tv.insert_item("", Some(h_od), 0, -1);
+
+            // Google Drive 親ノードを追加する（認証状態を問わず常に表示）
+            let gd_label = crate::fl!("tree-google-drive");
+            let gd_icon = match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(
+                109, 16, 16,
+            ) {
+                Ok(h_icon) => {
+                    let idx = tv.add_icon_to_list(h_icon);
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
+                    }
+                    idx
+                }
+                Err(_) => -1,
+            };
+            let h_gd = tv.insert_item(&gd_label, None, 0, gd_icon);
+            state.ui.tree_view_state.item_map.insert(
+                h_gd,
+                VirtualPath::GoogleDrive {
+                    segments: vec![("root".into(), "Google Drive".into())],
+                },
+            );
+            tv.insert_item("", Some(h_gd), 0, -1);
 
             state.ui.tree_view_state.view = Some(tv);
         }

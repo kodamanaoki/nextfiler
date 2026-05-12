@@ -104,12 +104,13 @@ impl KeyboardHandler {
             if let Some(res) = Self::handle_tree_ops(state, window, ctx.vkey) {
                 return res;
             }
-            // ツリービューで未処理のコマンドキー（K, N, X, B 以外）はリストビューに流さない
+            // ツリービューで未処理のコマンドキー（K, N, X, B, Q 以外）はリストビューに流さない
             if is_command_key(ctx.vkey)
                 && ctx.vkey != constants::KEY_K
                 && ctx.vkey != constants::KEY_N
                 && ctx.vkey != constants::KEY_X
                 && ctx.vkey != constants::KEY_B
+                && ctx.vkey != constants::KEY_Q
             {
                 return LRESULT(0);
             }

@@ -51,6 +51,7 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
         None, // google_drive_auth_service
         None, // onedrive_business_fs
         None, // onedrive_personal_fs
+        None, // google_drive_fs
     );
     state.services.dialog_service = dialog_service.clone();
 
@@ -168,7 +169,7 @@ fn test_close_last_tab_dual_pane_left() {
     let factory = Box::new(MockFactory);
     let providers = vec![];
     let pane2 = nextfiler::presentation::components::pane::Pane::new(
-        PathBuf::from("D:\\"),
+        nextfiler::domain::virtual_path::VirtualPath::Physical(PathBuf::from("D:\\")),
         fs.clone(),
         fs.clone(),
         None, // sharepoint_fs
@@ -211,7 +212,7 @@ fn test_close_last_tab_dual_pane_right() {
     let factory = Box::new(MockFactory);
     let providers = vec![];
     let pane2 = nextfiler::presentation::components::pane::Pane::new(
-        PathBuf::from("D:\\"),
+        nextfiler::domain::virtual_path::VirtualPath::Physical(PathBuf::from("D:\\")),
         fs.clone(),
         fs.clone(),
         None, // sharepoint_fs
