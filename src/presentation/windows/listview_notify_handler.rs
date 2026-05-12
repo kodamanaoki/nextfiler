@@ -1,5 +1,6 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
+use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::constants::id;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::keyboard::constants::KEY_R;
@@ -162,6 +163,19 @@ pub unsafe fn handle(
                         {
                             let _ =
                                 PaneController::apply_items_to_active_pane(state, items, Some(""));
+                            let history_path = state.ui.pane_manager.panes[active_idx]
+                                .active_tab()
+                                .navigator
+                                .get_current_path()
+                                .display_path();
+                            state
+                                .services
+                                .history_manager
+                                .add_history(history_path.clone())
+                                .ok();
+                            if let Some(ab) = &state.ui.ui_components.address_bar {
+                                ab.add_history(&history_path);
+                            }
                             TreeController::sync_tree_with_current_path(state, window);
                         }
                     }

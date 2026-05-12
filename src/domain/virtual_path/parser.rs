@@ -27,13 +27,22 @@ impl VirtualPath {
             }
             let segments = ids
                 .iter()
-                .map(|id| {
-                    let name = if *id == "root" {
-                        "Google Drive".to_string()
+                .map(|seg| {
+                    if let Some(colon_pos) = seg.find(':') {
+                        let id = seg[..colon_pos].to_string();
+                        let name = urlencoding::decode(&seg[colon_pos + 1..])
+                            .map(|s| s.into_owned())
+                            .unwrap_or_default();
+                        (id, name)
                     } else {
-                        String::new()
-                    };
-                    (id.to_string(), name)
+                        // 後方互換: id のみ（display_name なし）
+                        let name = if *seg == "root" {
+                            "Google Drive".to_string()
+                        } else {
+                            String::new()
+                        };
+                        (seg.to_string(), name)
+                    }
                 })
                 .collect();
             return Self::GoogleDrive { segments };

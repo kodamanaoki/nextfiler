@@ -32,8 +32,17 @@ impl VirtualPathDisplay for VirtualPath {
             Self::SharePoint { url } => url.clone(),
             Self::OneDrive { url } => url.clone(),
             Self::GoogleDrive { segments } => {
-                let ids: Vec<&str> = segments.iter().map(|(id, _)| id.as_str()).collect();
-                format!("gdrive://{}", ids.join("/"))
+                let parts: Vec<String> = segments
+                    .iter()
+                    .map(|(id, name)| {
+                        if name.is_empty() {
+                            id.clone()
+                        } else {
+                            format!("{}:{}", id, urlencoding::encode(name))
+                        }
+                    })
+                    .collect();
+                format!("gdrive://{}", parts.join("/"))
             }
         }
     }

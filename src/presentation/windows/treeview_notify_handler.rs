@@ -1,5 +1,5 @@
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::specs::TreeViewOperation;
+use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
 use crate::presentation::windows::window_state::{
     PaneController, SearchController, TreeController, WindowState,
 };
@@ -45,6 +45,19 @@ pub unsafe fn handle(
                         SearchController::end_search(state, window);
                     }
                     let _ = PaneController::apply_items_to_active_pane(state, items, None);
+                    let history_path = state.ui.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .navigator
+                        .get_current_path()
+                        .display_path();
+                    state
+                        .services
+                        .history_manager
+                        .add_history(history_path.clone())
+                        .ok();
+                    if let Some(ab) = &state.ui.ui_components.address_bar {
+                        ab.add_history(&history_path);
+                    }
                 }
             }
         }
