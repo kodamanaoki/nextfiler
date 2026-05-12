@@ -1,9 +1,9 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_DELETESTRING, CB_GETCOUNT, CB_GETITEMDATA, CB_GETLBTEXT, CB_GETLBTEXTLEN,
-    CB_INSERTSTRING, CB_SETEDITSEL, CB_SETITEMDATA, CBS_DROPDOWN, CreateWindowExW,
-    GetWindowTextLengthW, GetWindowTextW, HMENU, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
+    CB_DELETESTRING, CB_GETCOUNT, CB_GETITEMDATA, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_INSERTSTRING,
+    CB_SETEDITSEL, CB_SETITEMDATA, CBS_DROPDOWN, CreateWindowExW, GetWindowTextLengthW,
+    GetWindowTextW, HMENU, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
+    WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -141,20 +141,11 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
             // nav ベースで重複排除（display が同じでも nav が異なるエントリを誤削除しない）
             let count = SendMessageW(self.handle, CB_GETCOUNT, None, None).0;
             for i in (0..count).rev() {
-                let data = SendMessageW(
-                    self.handle,
-                    CB_GETITEMDATA,
-                    Some(WPARAM(i as usize)),
-                    None,
-                );
+                let data =
+                    SendMessageW(self.handle, CB_GETITEMDATA, Some(WPARAM(i as usize)), None);
                 if data.0 > 0 && (&*(data.0 as *const String)).as_str() == nav {
                     drop(Box::from_raw(data.0 as *mut String));
-                    SendMessageW(
-                        self.handle,
-                        CB_DELETESTRING,
-                        Some(WPARAM(i as usize)),
-                        None,
-                    );
+                    SendMessageW(self.handle, CB_DELETESTRING, Some(WPARAM(i as usize)), None);
                     break;
                 }
             }
