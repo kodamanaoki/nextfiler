@@ -16,10 +16,7 @@ impl VirtualPath {
         debug!("[VirtualPath::from_string] input: {:?}", path_str);
         if let Some(path_part) = path_str.strip_prefix("gdrive://") {
             debug!("[VirtualPath::from_string] → GoogleDrive branch");
-            let ids: Vec<&str> = path_part
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .collect();
+            let ids: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
             if ids.is_empty() {
                 return Self::GoogleDrive {
                     segments: vec![("root".into(), "Google Drive".into())],

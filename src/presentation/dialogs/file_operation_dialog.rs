@@ -158,8 +158,7 @@ impl DialogState {
                             }
                             let saved_text = Self::get_edit_text(edit_handle);
                             let first = state.history[0].clone();
-                            let first_display =
-                                VirtualPath::from_string(&first).address_bar_path();
+                            let first_display = VirtualPath::from_string(&first).address_bar_path();
                             state.mode = DialogMode::History {
                                 cursor: 0,
                                 saved_text,
@@ -174,8 +173,7 @@ impl DialogState {
                             }
                             let saved_text = Self::get_edit_text(edit_handle);
                             let first = folders[0].path.clone();
-                            let first_display =
-                                VirtualPath::from_string(&first).address_bar_path();
+                            let first_display = VirtualPath::from_string(&first).address_bar_path();
                             state.mode = DialogMode::RegisteredFolder {
                                 cursor: 0,
                                 saved_text,

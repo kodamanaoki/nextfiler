@@ -95,11 +95,7 @@ impl KeyboardHandler {
                     if let Some(ab) = &state.ui.ui_components.address_bar {
                         ab.add_history_display(&display_path, &nav_path);
                     }
-                    state
-                        .services
-                        .history_manager
-                        .add_history(nav_path)
-                        .ok();
+                    state.services.history_manager.add_history(nav_path).ok();
 
                     // SharePoint ナビゲーション成功時: 登録フォルダーへ追加して永続化・ツリー更新
                     let current_path = state.ui.pane_manager.panes[active_idx]

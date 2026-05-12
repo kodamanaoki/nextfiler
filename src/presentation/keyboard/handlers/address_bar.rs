@@ -118,10 +118,10 @@ impl AddressBarKeyHandler {
             AddressBarMode::Normal => None,
         };
         drop(ms);
-        if let Some(nav) = nav {
-            if let Some(ab) = &state.ui.ui_components.address_bar {
-                ab.set_path(&nav);
-            }
+        if let Some(nav) = nav
+            && let Some(ab) = &state.ui.ui_components.address_bar
+        {
+            ab.set_path(&nav);
         }
     }
 

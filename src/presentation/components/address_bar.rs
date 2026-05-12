@@ -138,8 +138,7 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
 
     fn add_history_display(&self, display: &str, nav: &str) {
         unsafe {
-            let display_wide: Vec<u16> =
-                display.encode_utf16().chain(std::iter::once(0)).collect();
+            let display_wide: Vec<u16> = display.encode_utf16().chain(std::iter::once(0)).collect();
             // 既存エントリを表示テキストで検索して削除（重複防止 + LRU 順序維持）
             let existing = SendMessageW(
                 self.handle,

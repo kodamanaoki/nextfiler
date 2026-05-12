@@ -304,6 +304,7 @@ mod tests {
     /// テスト用のダミー WindowState を作成
     fn create_dummy_window_state(_hwnd: HWND) -> WindowState {
         use crate::application::history_manager::HistoryManager;
+        use crate::domain::virtual_path::VirtualPath;
         use crate::presentation::components::pane::Pane;
         use crate::presentation::theme::Theme;
         use crate::presentation::windows::window_state::layout_state::LayoutState;
@@ -312,7 +313,6 @@ mod tests {
         use crate::presentation::windows::window_state::theme_state::ThemeState;
         use crate::presentation::windows::window_state::tree_view_state::TreeViewState;
         use crate::presentation::windows::window_state::ui_components::UIComponents;
-        use crate::domain::virtual_path::VirtualPath;
         use crate::presentation::windows::window_state::{UIState, WindowServices};
         use std::path::PathBuf;
 

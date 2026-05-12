@@ -114,6 +114,7 @@ unsafe fn recover_boxed_ptr<T>(ptr: isize) -> Box<T> {
 mod tests {
     use super::*;
     use crate::application::history_manager::HistoryManager;
+    use crate::domain::virtual_path::VirtualPath;
     use crate::presentation::windows::window_state::FocusedPane;
     use crate::presentation::windows::window_state::layout_state::LayoutState;
     use crate::presentation::windows::window_state::pane_manager::PaneManager;
@@ -125,7 +126,6 @@ mod tests {
     use crate::tests::mocks::file_system_mock::MockFileSystem;
     use crate::tests::mocks::service_mock::MockDialogService;
     use crate::tests::mocks::ui_mock::MockViewFactory;
-    use crate::domain::virtual_path::VirtualPath;
     use std::path::PathBuf;
     use std::sync::Arc;
 

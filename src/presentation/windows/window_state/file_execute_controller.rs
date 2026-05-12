@@ -15,8 +15,13 @@ impl FileExecuteController {
     }
 
     pub fn handle_execute_file(state: &mut WindowState, active_idx: usize, _window: HWND) {
-        let item_data = PaneController::get_focused_item(state, active_idx)
-            .map(|item| (item.path.clone(), item.name.clone(), item.file_type.is_dir()));
+        let item_data = PaneController::get_focused_item(state, active_idx).map(|item| {
+            (
+                item.path.clone(),
+                item.name.clone(),
+                item.file_type.is_dir(),
+            )
+        });
 
         if let Some((path, name, is_dir)) = item_data {
             if is_dir {
