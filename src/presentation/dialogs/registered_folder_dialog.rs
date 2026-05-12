@@ -109,7 +109,10 @@ impl DialogState {
             let _ = SendMessageW(listbox, LB_RESETCONTENT, None, None);
         }
         for (i, folder) in manager.get().iter().enumerate() {
-            let name = folder.label.clone().unwrap_or_else(|| folder.path.clone());
+            let name = folder.label.clone().unwrap_or_else(|| {
+                crate::domain::virtual_path::VirtualPath::from_string(&folder.path)
+                    .address_bar_path()
+            });
             let display = if i < 9 {
                 format!("{}  {}", i + 1, name)
             } else {

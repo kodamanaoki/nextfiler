@@ -56,7 +56,12 @@ pub unsafe fn handle(
                         .add_history(history_path.clone())
                         .ok();
                     if let Some(ab) = &state.ui.ui_components.address_bar {
-                        ab.add_history(&history_path);
+                        let display = state.ui.pane_manager.panes[active_idx]
+                            .active_tab()
+                            .navigator
+                            .get_current_path()
+                            .address_bar_path();
+                        ab.add_history_display(&display, &history_path);
                     }
                 }
             }

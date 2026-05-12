@@ -63,11 +63,13 @@ impl MainWindowInitializer {
                 .get_history()
                 .unwrap_or_default();
             for h in history.into_iter().rev() {
-                ab.add_history(&h);
+                let vp = crate::domain::virtual_path::VirtualPath::from_string(&h);
+                ab.add_history_display(&vp.address_bar_path(), &h);
             }
             let registered = state.services.registered_folder_manager.get();
             for r in registered {
-                ab.add_history(&r.path);
+                let vp = crate::domain::virtual_path::VirtualPath::from_string(&r.path);
+                ab.add_history_display(&vp.address_bar_path(), &r.path);
             }
             state.ui.ui_components.address_bar = Some(ab);
         }
