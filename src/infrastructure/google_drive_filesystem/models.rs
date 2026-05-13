@@ -17,6 +17,8 @@ pub struct DriveFile {
     pub size: u64,
     #[serde(rename = "modifiedTime", default)]
     pub modified_time: Option<String>,
+    #[serde(default)]
+    pub parents: Vec<String>,
 }
 
 fn deserialize_size<'de, D>(deserializer: D) -> Result<u64, D::Error>

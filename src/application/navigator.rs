@@ -101,6 +101,10 @@ impl Navigator {
         // 共有リンクのまま current_path に格納すると parent() が誤解析してしまうため。
         let path = SharingUrlResolver::resolve(path, &self.current_fs);
 
+        // 単一セグメントの GoogleDrive パス（アドレスバー直接入力等）に
+        // 親フォルダー情報を API で補完し、go_up() が機能するようにする。
+        let path = self.current_fs.resolve_virtual_path(path);
+
         self.history.push(path.clone());
         self.current_path = path;
 

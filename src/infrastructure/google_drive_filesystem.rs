@@ -1,6 +1,7 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, ProgressInfo, WritableFileSystem};
+use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,6 +70,52 @@ impl FileSystem for GoogleDriveFileSystem {
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         Some(self)
+    }
+
+    fn resolve_virtual_path(&self, path: VirtualPath) -> VirtualPath {
+        let VirtualPath::GoogleDrive { ref segments } = path else {
+            return path;
+        };
+        if segments.len() != 1 {
+            return path;
+        }
+        let (folder_id, _) = &segments[0];
+        if folder_id == "root" {
+            return path;
+        }
+        let folder_id = folder_id.clone();
+
+        let file = match block_on_async(self.get_drive_file_async(&folder_id))
+            .ok()
+            .and_then(|r| r.ok())
+        {
+            Some(f) => f,
+            None => return path,
+        };
+
+        let current_name = file.name.clone();
+        let parent_id = match file.parents.into_iter().next() {
+            Some(id) => id,
+            None => {
+                return VirtualPath::GoogleDrive {
+                    segments: vec![(folder_id, current_name)],
+                };
+            }
+        };
+
+        let parent_name = if parent_id == "root" {
+            "Google Drive".to_string()
+        } else {
+            block_on_async(self.get_drive_file_async(&parent_id))
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|f| f.name)
+                .unwrap_or_default()
+        };
+
+        VirtualPath::GoogleDrive {
+            segments: vec![(parent_id, parent_name), (folder_id, current_name)],
+        }
     }
 
     fn fs_type_id(&self) -> std::any::TypeId {

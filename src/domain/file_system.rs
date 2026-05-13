@@ -1,4 +1,5 @@
 use super::error::AppError;
+use super::virtual_path::VirtualPath;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -144,6 +145,12 @@ pub trait FileSystem: Send + Sync {
     /// Get as shell actionable file system if supported
     fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
         None
+    }
+
+    /// VirtualPath を補完して返す。デフォルトはそのまま返す。
+    /// Google Drive など、パスに親情報が必要な FS がオーバーライドする。
+    fn resolve_virtual_path(&self, path: VirtualPath) -> VirtualPath {
+        path
     }
 
     /// Return the concrete type identifier of this filesystem implementation.
