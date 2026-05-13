@@ -131,7 +131,14 @@ impl MainWindowInitializer {
         }
         if let Ok(sb) = status_bar {
             sb.set_parts(&[-1]);
+            let sb_handle = sb.get_handle();
             state.ui.ui_components.status_bar = Some(sb);
+            // クラウドアイコンコンポーネントを初期化
+            let dpi = state.ui.theme_state.theme.dpi;
+            state.ui.ui_components.cloud_status_icons =
+                crate::presentation::components::cloud_status_icons::CloudStatusIcons::create(
+                    window, sb_handle, dpi,
+                );
         }
 
         if let Ok(tv) = tree_view {

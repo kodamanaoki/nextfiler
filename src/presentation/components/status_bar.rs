@@ -1,5 +1,5 @@
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Controls::{SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::UI::Controls::{SB_GETRECT, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, HMENU, SWP_NOZORDER, SendMessageW, SetWindowPos, WS_CHILD, WS_VISIBLE,
 };
@@ -62,6 +62,30 @@ impl StatusBar {
 
     pub fn set_text(&self, text: &str) {
         self.set_part_text(0, text);
+    }
+
+    pub fn set_part_owner_draw(&self, part: usize) {
+        unsafe {
+            SendMessageW(
+                self.handle,
+                SB_SETTEXTW,
+                Some(WPARAM(part | 0x1000)), // 0x1000 = SBT_OWNERDRAW
+                Some(LPARAM(0)),
+            );
+        }
+    }
+
+    pub fn get_part_rect(&self, part: usize) -> RECT {
+        let mut rect = RECT::default();
+        unsafe {
+            SendMessageW(
+                self.handle,
+                SB_GETRECT,
+                Some(WPARAM(part)),
+                Some(LPARAM(&mut rect as *mut _ as isize)),
+            );
+        }
+        rect
     }
 
     pub fn get_handle(&self) -> HWND {

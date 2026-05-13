@@ -229,68 +229,11 @@ impl PaneController {
                 sb.set_text(&text);
             }
 
-            // Part 1: Microsoft 365 connection status (SharePoint + OneDrive for Business)
-            if let Some(auth) = &state.services.auth_service {
-                if auth.is_authenticated().unwrap_or_else(|e| {
-                    log::error!("is_authenticated failed: {e}");
-                    false
-                }) {
-                    let msg = if let Some(user_display) =
-                        auth.get_user_display().unwrap_or_else(|e| {
-                            log::error!("get_user_display failed: {e}");
-                            None
-                        }) {
-                        crate::fl!("status-m365-connected", user = user_display)
-                    } else {
-                        crate::fl!("status-m365-connected-anonymous")
-                    };
-                    sb.set_part_text(1, &msg);
-                } else {
-                    sb.set_part_text(1, "");
-                }
-            }
+        }
 
-            // Part 2: OneDrive Personal connection status
-            if let Some(auth) = &state.services.onedrive_personal_auth_service {
-                if auth.is_authenticated().unwrap_or_else(|e| {
-                    log::error!("is_authenticated failed: {e}");
-                    false
-                }) {
-                    let msg = if let Some(user_display) =
-                        auth.get_user_display().unwrap_or_else(|e| {
-                            log::error!("get_user_display failed: {e}");
-                            None
-                        }) {
-                        crate::fl!("status-odp-connected", user = user_display)
-                    } else {
-                        crate::fl!("status-odp-connected-anonymous")
-                    };
-                    sb.set_part_text(2, &msg);
-                } else {
-                    sb.set_part_text(2, "");
-                }
-            }
-
-            // Part 3: Google Drive connection status
-            if let Some(auth) = &state.services.google_drive_auth_service {
-                if auth.is_authenticated().unwrap_or_else(|e| {
-                    log::error!("is_authenticated failed: {e}");
-                    false
-                }) {
-                    let msg = if let Some(user_display) =
-                        auth.get_user_display().unwrap_or_else(|e| {
-                            log::error!("get_user_display failed: {e}");
-                            None
-                        }) {
-                        crate::fl!("status-gd-connected", user = user_display)
-                    } else {
-                        crate::fl!("status-gd-connected-anonymous")
-                    };
-                    sb.set_part_text(3, &msg);
-                } else {
-                    sb.set_part_text(3, "");
-                }
-            }
+        // Part 1: クラウドサービス接続アイコン（オーナードロー）
+        if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
+            icons.update_state(&state.services);
         }
     }
 

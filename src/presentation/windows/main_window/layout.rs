@@ -97,6 +97,11 @@ pub unsafe fn handle(
                 let _ = tb.update_icons(dpi);
             }
 
+            // 5c. Update cloud status icons
+            if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
+                icons.on_dpi_change(dpi);
+            }
+
             // 5b. Update toast manager DPI
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.update_dpi(dpi);

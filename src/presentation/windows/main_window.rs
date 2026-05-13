@@ -12,10 +12,11 @@ use crate::presentation::windows::window_state::{
 };
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, DRAWITEMSTRUCT_CTL_TYPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW,
-    RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_NOTIFY, WM_TIMER,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_DRAWITEM, WM_NOTIFY,
+    WM_TIMER, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -250,6 +251,22 @@ impl MainWindow {
             } else {
                 // 5. Special common messages
                 match msg {
+                    WM_DRAWITEM => {
+                        if !state_ptr.is_null() {
+                            let state = &*state_ptr;
+                            let dis = lparam.0 as *const DRAWITEMSTRUCT;
+                            // ODT_STATUS = 5: ステータスバーのオーナードローパート
+                            if !dis.is_null() && (*dis).CtlType == DRAWITEMSTRUCT_CTL_TYPE(5) {
+                                if let Some(icons) = &state.ui.ui_components.cloud_status_icons {
+                                    icons.draw(dis);
+                                    return LRESULT(1);
+                                }
+                            }
+                        }
+                        windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+                            hwnd, msg, wparam, lparam,
+                        )
+                    }
                     WM_NOTIFY => {
                         use crate::presentation::windows::main_window_actions::MainWindowActions;
                         if !state_ptr.is_null() {
