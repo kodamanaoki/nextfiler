@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 const FIELDS: &str = "id,name,mimeType,size,modifiedTime";
+const FIELDS_WITH_PARENTS: &str = "id,name,mimeType,size,modifiedTime,parents";
 
 // ─── HTTP ユーティリティ ──────────────────────────────────────────────────────
 
@@ -104,6 +105,29 @@ impl GoogleDriveFileSystem {
             AppError::GoogleDriveError(format!("JSON parse error: {}", e))
         })?;
         Ok(file.to_file_item())
+    }
+
+    /// `file_id` の DriveFile メタデータを取得する（parents フィールドを含む）。
+    /// resolve_virtual_path での親フォルダー情報解決に使用する。
+    pub(super) async fn get_drive_file_async(&self, file_id: &str) -> Result<DriveFile, AppError> {
+        let token = self.get_token()?;
+        let url = format!(
+            "{}/files/{}?fields={}",
+            self.base_url,
+            file_id,
+            urlencoding::encode(FIELDS_WITH_PARENTS),
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+        let resp = check_drive_response(resp, "get_drive_file").await?;
+        resp.json().await.map_err(|e: reqwest::Error| {
+            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+        })
     }
 
     // ─── 書き込み操作 ──────────────────────────────────────────────────────
