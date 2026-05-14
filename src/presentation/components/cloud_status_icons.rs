@@ -1,15 +1,13 @@
 use std::mem;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CreateSolidBrush, DeleteObject, FillRect, GetBkColor, InvalidateRect,
-};
+use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, FillRect, GetSysColorBrush, InvalidateRect};
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, SB_GETRECT, TTTOOLINFOW, TOOLTIPS_CLASSW, TOOLTIP_FLAGS, TTF_SUBCLASS,
     TTM_ADDTOOLW, TTM_SETTOOLINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, DI_FLAGS, DI_NORMAL, DestroyIcon, DestroyWindow, DrawIconEx, HICON,
-    SendMessageW, WINDOW_STYLE, WS_EX_TOPMOST, WS_POPUP,
+    CW_USEDEFAULT, DI_FLAGS, DI_NORMAL, DestroyIcon, DestroyWindow, DrawIconEx,
+    HICON, SendMessageW, WINDOW_STYLE, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::presentation::image_loader::ImageLoader;
@@ -21,7 +19,7 @@ const RES_GD: u16 = 109;
 
 const ICON_SIZE_DIP: f32 = 16.0;
 const ICON_GAP: i32 = 4;
-const ICON_MARGIN_RIGHT: i32 = 6;
+const ICON_MARGIN_RIGHT: i32 = 5;
 
 /// ステータスバー右端に表示するクラウドサービス接続状態アイコン。
 /// [0]=M365, [1]=OneDrive Personal, [2]=Google Drive の順で管理する。
@@ -75,6 +73,7 @@ impl CloudStatusIcons {
         }
 
         // アイコン位置を右から左に計算（GD=右端, ODP=中, M365=左）
+        // SB_GETRECT はサイズグリップ幅を除いた right を返すのでそのまま使う。
         let mut x = part_rect.right - ICON_MARGIN_RIGHT;
         let part_h = part_rect.bottom - part_rect.top;
         let y = part_rect.top + (part_h - self.icon_size).max(0) / 2;
@@ -106,10 +105,7 @@ impl CloudStatusIcons {
     pub fn draw(&self, dis: *const DRAWITEMSTRUCT) {
         unsafe {
             let dis = &*dis;
-            let bk_color = GetBkColor(dis.hDC);
-            let brush = CreateSolidBrush(bk_color);
-            FillRect(dis.hDC, &dis.rcItem, brush);
-            let _ = DeleteObject(brush.into());
+            FillRect(dis.hDC, &dis.rcItem, GetSysColorBrush(COLOR_BTNFACE));
 
             for i in 0..3 {
                 if self.connected[i] {

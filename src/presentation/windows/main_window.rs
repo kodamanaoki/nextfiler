@@ -163,6 +163,10 @@ impl MainWindow {
                     if let Some(tb) = &mut state.ui.ui_components.toolbar {
                         let _ = tb.update_icons(dpi);
                     }
+                    // Update cloud status icons for detected DPI
+                    if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
+                        icons.on_dpi_change(dpi);
+                    }
                 }
                 LayoutController::apply_theme_all(state, handle);
 

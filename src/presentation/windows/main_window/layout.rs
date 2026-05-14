@@ -119,6 +119,11 @@ pub unsafe fn handle(
                 );
             }
 
+            // 6b. Recompute cloud icon positions and trigger redraw at new DPI
+            if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
+                icons.update_state(&state.services);
+            }
+
             Some(LRESULT(0))
         }
         WM_SETTINGCHANGE => {
