@@ -30,6 +30,12 @@ pub unsafe fn handle(
                     ((lparam.0 >> 16) & 0xFFFF) as i32,
                 );
             }
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
+                    icons.update_state(&state.services);
+                }
+            }
             Some(LRESULT(0))
         }
         WM_PAINT => {

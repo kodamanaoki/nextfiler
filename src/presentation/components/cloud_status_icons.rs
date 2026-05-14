@@ -30,6 +30,7 @@ pub struct CloudStatusIcons {
     icon_size: i32,
     icon_rects: [RECT; 3],
     connected: [bool; 3],
+    tooltip_texts: [Vec<u16>; 3],
 }
 
 impl CloudStatusIcons {
@@ -45,6 +46,7 @@ impl CloudStatusIcons {
             icon_size,
             icon_rects: [RECT::default(); 3],
             connected: [false; 3],
+            tooltip_texts: [vec![0u16], vec![0u16], vec![0u16]],
         })
     }
 
@@ -133,7 +135,7 @@ impl CloudStatusIcons {
         self.tooltip
     }
 
-    fn update_tooltips(&self, services: &WindowServices) {
+    fn update_tooltips(&mut self, services: &WindowServices) {
         let texts = [
             build_tooltip_text(
                 services.auth_service.as_deref(),
@@ -153,10 +155,7 @@ impl CloudStatusIcons {
         ];
 
         for (i, text) in texts.iter().enumerate() {
-            let text_wide: Vec<u16> = text
-                .encode_utf16()
-                .chain(std::iter::once(0u16))
-                .collect();
+            self.tooltip_texts[i] = text.encode_utf16().chain(std::iter::once(0u16)).collect();
             unsafe {
                 let ti = TTTOOLINFOW {
                     cbSize: mem::size_of::<TTTOOLINFOW>() as u32,
@@ -164,7 +163,7 @@ impl CloudStatusIcons {
                     hwnd: self.status_bar,
                     uId: i,
                     rect: self.icon_rects[i],
-                    lpszText: windows::core::PWSTR(text_wide.as_ptr() as *mut u16),
+                    lpszText: windows::core::PWSTR(self.tooltip_texts[i].as_ptr() as *mut u16),
                     ..Default::default()
                 };
                 SendMessageW(
