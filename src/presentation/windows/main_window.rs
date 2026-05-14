@@ -269,11 +269,11 @@ impl MainWindow {
                                     .as_ref()
                                     .map(|sb| sb.get_handle() == (*dis).hwndItem)
                                     .unwrap_or(false);
-                            if is_status_bar {
-                                if let Some(icons) = &state.ui.ui_components.cloud_status_icons {
-                                    icons.draw(dis);
-                                    return LRESULT(1);
-                                }
+                            if is_status_bar
+                                && let Some(icons) = &state.ui.ui_components.cloud_status_icons
+                            {
+                                icons.draw(dis);
+                                return LRESULT(1);
                             }
                         }
                         windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(

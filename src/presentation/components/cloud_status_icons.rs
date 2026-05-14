@@ -2,12 +2,12 @@ use std::mem;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, FillRect, GetSysColorBrush, InvalidateRect};
 use windows::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, SB_GETRECT, TTTOOLINFOW, TOOLTIPS_CLASSW, TOOLTIP_FLAGS, TTF_SUBCLASS,
-    TTM_ADDTOOLW, TTM_SETTOOLINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX,
+    DRAWITEMSTRUCT, SB_GETRECT, TOOLTIP_FLAGS, TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW,
+    TTM_SETTOOLINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, DI_FLAGS, DI_NORMAL, DestroyIcon, DestroyWindow, DrawIconEx,
-    HICON, SendMessageW, WINDOW_STYLE, WS_EX_TOPMOST, WS_POPUP,
+    CW_USEDEFAULT, DI_FLAGS, DI_NORMAL, DestroyIcon, DestroyWindow, DrawIconEx, HICON,
+    SendMessageW, WINDOW_STYLE, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::presentation::image_loader::ImageLoader;
@@ -102,26 +102,28 @@ impl CloudStatusIcons {
     }
 
     /// WM_DRAWITEM ハンドラから呼ぶ。
-    pub fn draw(&self, dis: *const DRAWITEMSTRUCT) {
+    ///
+    /// # Safety
+    ///
+    /// `dis` must point to a valid `DRAWITEMSTRUCT` for the lifetime of this call.
+    pub unsafe fn draw(&self, dis: *const DRAWITEMSTRUCT) {
         unsafe {
             let dis = &*dis;
             FillRect(dis.hDC, &dis.rcItem, GetSysColorBrush(COLOR_BTNFACE));
 
             for i in 0..3 {
-                if self.connected[i] {
-                    if let Some(icon) = self.icons[i] {
-                        let _ = DrawIconEx(
-                            dis.hDC,
-                            self.icon_rects[i].left,
-                            self.icon_rects[i].top,
-                            icon,
-                            self.icon_size,
-                            self.icon_size,
-                            0,
-                            None,
-                            DI_NORMAL,
-                        );
-                    }
+                if self.connected[i] && let Some(icon) = self.icons[i] {
+                    let _ = DrawIconEx(
+                        dis.hDC,
+                        self.icon_rects[i].left,
+                        self.icon_rects[i].top,
+                        icon,
+                        self.icon_size,
+                        self.icon_size,
+                        0,
+                        None,
+                        DI_NORMAL,
+                    );
                 }
             }
         }
@@ -150,8 +152,8 @@ impl CloudStatusIcons {
             ),
         ];
 
-        for i in 0..3 {
-            let text_wide: Vec<u16> = texts[i]
+        for (i, text) in texts.iter().enumerate() {
+            let text_wide: Vec<u16> = text
                 .encode_utf16()
                 .chain(std::iter::once(0u16))
                 .collect();

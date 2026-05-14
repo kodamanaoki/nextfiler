@@ -228,7 +228,6 @@ impl PaneController {
                 let text = crate::fl!("status-items", count = count);
                 sb.set_text(&text);
             }
-
         }
 
         // Part 1: クラウドサービス接続アイコン（オーナードロー）
