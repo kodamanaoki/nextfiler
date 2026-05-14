@@ -111,21 +111,13 @@ impl CloudStatusIcons {
             FillRect(dis.hDC, &dis.rcItem, brush);
             let _ = DeleteObject(brush.into());
 
-            // icon_rects の事前計算に頼らず rcItem から直接位置を算出する。
-            // これにより SB_GETRECT が 0 を返すタイミング（セッション復元直後等）でも
-            // WM_DRAWITEM 到達時には正しい矩形が dis.rcItem に渡されるため描画できる。
-            let part_h = dis.rcItem.bottom - dis.rcItem.top;
-            let y = dis.rcItem.top + (part_h - self.icon_size).max(0) / 2;
-            let mut x = dis.rcItem.right - ICON_MARGIN_RIGHT;
-
-            for i in (0..3).rev() {
+            for i in 0..3 {
                 if self.connected[i] {
                     if let Some(icon) = self.icons[i] {
-                        x -= self.icon_size;
                         let _ = DrawIconEx(
                             dis.hDC,
-                            x,
-                            y,
+                            self.icon_rects[i].left,
+                            self.icon_rects[i].top,
                             icon,
                             self.icon_size,
                             self.icon_size,
@@ -133,7 +125,6 @@ impl CloudStatusIcons {
                             None,
                             DI_NORMAL,
                         );
-                        x -= ICON_GAP;
                     }
                 }
             }
