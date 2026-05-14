@@ -12,7 +12,7 @@ use crate::presentation::windows::window_state::{
 };
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, DRAWITEMSTRUCT_CTL_TYPE};
+use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW,
     RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_DRAWITEM, WM_NOTIFY,
@@ -255,8 +255,17 @@ impl MainWindow {
                         if !state_ptr.is_null() {
                             let state = &*state_ptr;
                             let dis = lparam.0 as *const DRAWITEMSTRUCT;
-                            // ODT_STATUS = 5: ステータスバーのオーナードローパート
-                            if !dis.is_null() && (*dis).CtlType == DRAWITEMSTRUCT_CTL_TYPE(5) {
+                            // CtlType ではなく hwndItem でステータスバーを判別する。
+                            // Common Control のステータスバーは CtlType=0 を送るため ODT_STATUS(5) では一致しない。
+                            let is_status_bar = !dis.is_null()
+                                && state
+                                    .ui
+                                    .ui_components
+                                    .status_bar
+                                    .as_ref()
+                                    .map(|sb| sb.get_handle() == (*dis).hwndItem)
+                                    .unwrap_or(false);
+                            if is_status_bar {
                                 if let Some(icons) = &state.ui.ui_components.cloud_status_icons {
                                     icons.draw(dis);
                                     return LRESULT(1);
