@@ -114,7 +114,9 @@ impl CloudStatusIcons {
             FillRect(dis.hDC, &dis.rcItem, GetSysColorBrush(COLOR_BTNFACE));
 
             for i in 0..3 {
-                if self.connected[i] && let Some(icon) = self.icons[i] {
+                if self.connected[i]
+                    && let Some(icon) = self.icons[i]
+                {
                     let _ = DrawIconEx(
                         dis.hDC,
                         self.icon_rects[i].left,
