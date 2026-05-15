@@ -122,6 +122,8 @@ impl NetworkHandler {
 
             state.services.sharepoint_fs = None;
             state.services.onedrive_business_fs = None;
+
+            PaneController::update_status_bar(state);
         }
     }
 
@@ -247,6 +249,8 @@ impl NetworkHandler {
             }
 
             state.services.onedrive_personal_fs = None;
+
+            PaneController::update_status_bar(state);
         }
     }
 
@@ -296,6 +300,8 @@ impl NetworkHandler {
             }
 
             state.services.google_drive_fs = None;
+
+            PaneController::update_status_bar(state);
         }
     }
 }

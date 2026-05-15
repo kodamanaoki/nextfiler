@@ -30,6 +30,12 @@ pub unsafe fn handle(
                     ((lparam.0 >> 16) & 0xFFFF) as i32,
                 );
             }
+            if !state_ptr.is_null() {
+                let state = unsafe { &mut *state_ptr };
+                if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
+                    icons.update_state(&state.services);
+                }
+            }
             Some(LRESULT(0))
         }
         WM_PAINT => {
@@ -97,6 +103,11 @@ pub unsafe fn handle(
                 let _ = tb.update_icons(dpi);
             }
 
+            // 5c. Update cloud status icons
+            if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
+                icons.on_dpi_change(dpi);
+            }
+
             // 5b. Update toast manager DPI
             if let Some(toast) = &mut state.ui.toast_manager {
                 toast.update_dpi(dpi);
@@ -112,6 +123,11 @@ pub unsafe fn handle(
                     client_rect.right - client_rect.left,
                     client_rect.bottom - client_rect.top,
                 );
+            }
+
+            // 6b. Recompute cloud icon positions and trigger redraw at new DPI
+            if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
+                icons.update_state(&state.services);
             }
 
             Some(LRESULT(0))

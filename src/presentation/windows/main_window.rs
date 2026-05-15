@@ -12,10 +12,11 @@ use crate::presentation::windows::window_state::{
 };
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW,
-    RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_NOTIFY, WM_TIMER,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WM_COMMAND, WM_DRAWITEM, WM_NOTIFY,
+    WM_TIMER, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -162,6 +163,10 @@ impl MainWindow {
                     if let Some(tb) = &mut state.ui.ui_components.toolbar {
                         let _ = tb.update_icons(dpi);
                     }
+                    // Update cloud status icons for detected DPI
+                    if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
+                        icons.on_dpi_change(dpi);
+                    }
                 }
                 LayoutController::apply_theme_all(state, handle);
 
@@ -250,6 +255,31 @@ impl MainWindow {
             } else {
                 // 5. Special common messages
                 match msg {
+                    WM_DRAWITEM => {
+                        if !state_ptr.is_null() {
+                            let state = &*state_ptr;
+                            let dis = lparam.0 as *const DRAWITEMSTRUCT;
+                            // CtlType ではなく hwndItem でステータスバーを判別する。
+                            // Common Control のステータスバーは CtlType=0 を送るため ODT_STATUS(5) では一致しない。
+                            let is_status_bar = !dis.is_null()
+                                && state
+                                    .ui
+                                    .ui_components
+                                    .status_bar
+                                    .as_ref()
+                                    .map(|sb| sb.get_handle() == (*dis).hwndItem)
+                                    .unwrap_or(false);
+                            if is_status_bar
+                                && let Some(icons) = &state.ui.ui_components.cloud_status_icons
+                            {
+                                icons.draw(dis);
+                                return LRESULT(1);
+                            }
+                        }
+                        windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+                            hwnd, msg, wparam, lparam,
+                        )
+                    }
                     WM_NOTIFY => {
                         use crate::presentation::windows::main_window_actions::MainWindowActions;
                         if !state_ptr.is_null() {

@@ -11,7 +11,6 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 /// トークンリフレッシュ失敗時の共通処理。
 /// `log_prefix`: ログに出力するサービス名プレフィックス
 /// `timer_id`: 停止するタイマーの ID
-/// `status_bar_part`: 「再認証が必要」を表示するステータスバーのパート番号
 /// `clear_fs`: サービスの fs フィールドをクリアするクロージャ
 ///
 /// # Safety
@@ -22,7 +21,6 @@ unsafe fn handle_token_refresh_failed(
     state_ptr: *mut WindowState,
     log_prefix: &str,
     timer_id: usize,
-    status_bar_part: usize,
     clear_fs: impl FnOnce(&mut WindowState),
 ) -> LRESULT {
     let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
@@ -32,10 +30,8 @@ unsafe fn handle_token_refresh_failed(
         let state = unsafe { &mut *state_ptr };
         clear_fs(state);
         let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), timer_id) };
-        if let Some(sb) = &state.ui.ui_components.status_bar {
-            let msg = crate::fl!("status-reauth-required");
-            sb.set_part_text(status_bar_part, &msg);
-        }
+        // アイコンはクラウド接続状態が変わると update_state() で自動的に消える
+        PaneController::update_status_bar(state);
     }
     LRESULT(0)
 }
@@ -103,7 +99,6 @@ pub unsafe fn handle(
                 state_ptr,
                 "Background token refresh failed",
                 crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
-                1,
                 |state| {
                     state.services.sharepoint_fs = None;
                     state.services.onedrive_business_fs = None;
@@ -234,7 +229,6 @@ pub unsafe fn handle(
                 state_ptr,
                 "OneDrive for Business background token refresh failed",
                 crate::presentation::constants::timer::ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID,
-                1,
                 |state| {
                     state.services.onedrive_business_fs = None;
                 },
@@ -259,7 +253,6 @@ pub unsafe fn handle(
                 state_ptr,
                 "OneDrive Personal background token refresh failed",
                 crate::presentation::constants::timer::ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
-                2,
                 |state| {
                     state.services.onedrive_personal_fs = None;
                 },
@@ -328,7 +321,6 @@ pub unsafe fn handle(
                 state_ptr,
                 "Google Drive background token refresh failed",
                 crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
-                3,
                 |state| {
                     state.services.google_drive_fs = None;
                 },
