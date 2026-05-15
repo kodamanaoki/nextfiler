@@ -331,11 +331,22 @@ impl TreeController {
             }
             return;
         }
-        // Google Drive フォルダの展開
-        if matches!(
-            VirtualPath::from_string(&path_str),
-            VirtualPath::GoogleDrive { .. }
-        ) {
+        // Google Drive フォルダの展開:
+        // path_str は to_path_buf() により file_id のみ（例: "root"）になり、
+        // from_string() では Physical と誤判定されるため item_map から直接 VirtualPath を取得する。
+        let gdrive_fs_path = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&h_item)
+            .and_then(|vp| {
+                if matches!(vp, VirtualPath::GoogleDrive { .. }) {
+                    Some(vp.to_fs_path())
+                } else {
+                    None
+                }
+            });
+        if let Some(fs_path) = gdrive_fs_path {
             if let Some(fs) = state.services.google_drive_fs.clone() {
                 let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
                     let h_child = tv.get_child(h_item);
@@ -354,8 +365,6 @@ impl TreeController {
                 }
                 state.ui.tree_view_state.loading_items.insert(h_item);
 
-                // "gdrive://root" → PathBuf::from("root") に変換してから FS に渡す
-                let fs_path = VirtualPath::from_string(&path_str).to_fs_path();
                 let hwnd_val = hwnd.0 as isize;
 
                 std::thread::spawn(move || {
