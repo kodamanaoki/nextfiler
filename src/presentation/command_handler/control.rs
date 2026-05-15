@@ -1,6 +1,7 @@
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
 use crate::presentation::windows::window_state::{
     WindowState, pane_controller::PaneController, search_controller::SearchController,
+    tree_controller::TreeController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::WindowsAndMessaging::{CBN_SELCHANGE, CBN_SETFOCUS};
@@ -67,6 +68,7 @@ impl ControlEventHandler {
                             SearchController::end_search(state, window);
                         }
                         let _ = PaneController::apply_items_to_active_pane(state, items, None);
+                        TreeController::sync_tree_with_current_path(state, window);
                         if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                             .active_tab()
                             .list_view
