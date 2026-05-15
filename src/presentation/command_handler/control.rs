@@ -1,8 +1,6 @@
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
 use crate::presentation::windows::window_state::{
-    WindowState,
-    pane_controller::PaneController,
-    search_controller::SearchController,
+    WindowState, pane_controller::PaneController, search_controller::SearchController,
     tree_controller::TreeController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
