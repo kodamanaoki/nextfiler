@@ -567,7 +567,7 @@ Google Drive は `id:encodedName` の形式でルートからのチェーンを 
 
 ```
 内部 (display_path):   gdrive://root:Google%20Drive/abc123:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%801
-表示 (address_bar_path): Google Drive / フォルダ1
+表示 (address_bar_path): Google Drive/フォルダ1
 ```
 
 SharePoint は API の URL をそのまま使用する:
