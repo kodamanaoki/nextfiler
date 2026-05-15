@@ -485,6 +485,22 @@ fn test_address_bar_path_decodes_url() {
         sp_plain.address_bar_path(),
         "https://contoso.sharepoint.com/sites/team/Library"
     );
+
+    // Google Drive: スラッシュ区切り（スペースなし）
+    let gd = VirtualPath::GoogleDrive {
+        segments: vec![
+            ("root".to_string(), "Google Drive".to_string()),
+            ("abc123".to_string(), "My Folder".to_string()),
+            ("def456".to_string(), "Sub Folder".to_string()),
+        ],
+    };
+    assert_eq!(gd.address_bar_path(), "Google Drive/My Folder/Sub Folder");
+
+    // Google Drive ルートのみ
+    let gd_root = VirtualPath::GoogleDrive {
+        segments: vec![("root".to_string(), "Google Drive".to_string())],
+    };
+    assert_eq!(gd_root.address_bar_path(), "Google Drive");
 }
 
 #[test]

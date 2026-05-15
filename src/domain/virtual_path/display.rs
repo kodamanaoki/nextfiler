@@ -51,7 +51,7 @@ impl VirtualPathDisplay for VirtualPath {
         match self {
             Self::GoogleDrive { segments } => {
                 let names: Vec<&str> = segments.iter().map(|(_, name)| name.as_str()).collect();
-                let joined = names.join(" / ");
+                let joined = names.join("/");
                 if joined.is_empty() {
                     "Google Drive".to_string()
                 } else {
