@@ -331,9 +331,7 @@ impl TreeController {
             }
             return;
         }
-        // Google Drive フォルダの展開:
-        // path_str は to_path_buf() により file_id のみ（例: "root"）になり、
-        // from_string() では Physical と誤判定されるため item_map から直接 VirtualPath を取得する。
+        // Google Drive: path は to_path_buf() で file_id のみになり from_string() が Physical と誤判定するため item_map から取得する
         let gdrive_fs_path = state
             .ui
             .tree_view_state
