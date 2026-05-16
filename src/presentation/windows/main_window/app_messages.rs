@@ -155,13 +155,11 @@ pub unsafe fn handle(
                     .ok()
                     .and_then(|r| r.ok());
                     if let Some(root_url) = root_url_opt {
-                        let vpath = crate::domain::virtual_path::VirtualPath::OneDrive {
-                            url: root_url,
-                        };
+                        let vpath =
+                            crate::domain::virtual_path::VirtualPath::OneDrive { url: root_url };
                         let active_idx = state.ui.pane_manager.active_pane_index;
                         if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
-                            let _ =
-                                PaneController::apply_items_to_active_pane(state, items, None);
+                            let _ = PaneController::apply_items_to_active_pane(state, items, None);
                         }
                     }
                 }
@@ -173,7 +171,10 @@ pub unsafe fn handle(
                     } else {
                         Some(label)
                     };
-                    state.services.registered_folder_manager.add_with_label(url, label_opt);
+                    state
+                        .services
+                        .registered_folder_manager
+                        .add_with_label(url, label_opt);
                     use crate::presentation::windows::window_state::LayoutController;
                     LayoutController::save_config(state, None);
                     // SP ルートのダミー経由で再展開

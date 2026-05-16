@@ -114,7 +114,9 @@ impl KeyboardHandler {
                 let gd_root_display = gd_root.address_bar_path();
                 let gd_prefix = format!("{}/", gd_root_display);
                 if path_str == gd_root_display || path_str.starts_with(&gd_prefix) {
-                    let gd_target = {
+                    let gd_target = if path_str == gd_root_display {
+                        gd_root.clone()
+                    } else {
                         let tab = state.ui.pane_manager.panes[active_idx].active_tab();
                         let resolved = resolve_gd_display_path(
                             &path_str,
@@ -127,7 +129,10 @@ impl KeyboardHandler {
                                 DialogHelper::show_error_message(
                                     window,
                                     &crate::fl!("error-invalid-path-title"),
-                                    &crate::fl!("error-invalid-path", message = path_str.as_str()),
+                                    &crate::fl!(
+                                        "error-invalid-path",
+                                        message = path_str.as_str()
+                                    ),
                                 );
                                 return Some(LRESULT(0));
                             }

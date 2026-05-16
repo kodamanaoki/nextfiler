@@ -842,7 +842,10 @@ impl TreeController {
                 if items.iter().any(|(_, p, _)| p == &site_vpath) {
                     continue;
                 }
-                let display_name = site_display_name(&site_url).to_string();
+                let display_name = folder
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| site_display_name(&site_url).to_string());
                 items.push((display_name, site_vpath, true));
             } else {
                 // デフォルトサイト: ライブラリルートURLで重複排除して SP 直下に配置
@@ -1005,7 +1008,18 @@ impl TreeController {
                 }
             } else {
                 // サイトノードが未存在: SP 直下に新規サイトノードを追加
-                let display_name = site_display_name(&site_url).to_string();
+                let display_name = state
+                    .services
+                    .registered_folder_manager
+                    .get()
+                    .into_iter()
+                    .find(|f| {
+                        VirtualPath::parse_sharepoint_url_parts(&f.path)
+                            .map(|(su, _, _)| su == site_url)
+                            .unwrap_or(false)
+                    })
+                    .and_then(|f| f.label.clone())
+                    .unwrap_or_else(|| site_display_name(&site_url).to_string());
                 if let Some(tv) = &state.ui.tree_view_state.view {
                     let h_site = tv.insert_item(&display_name, Some(h_sp), 0, folder_icon);
                     tv.insert_item("", Some(h_site), 0, -1);
