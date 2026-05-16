@@ -114,17 +114,18 @@ impl KeyboardHandler {
                 let gd_root_display = gd_root.address_bar_path();
                 let gd_prefix = format!("{}/", gd_root_display);
                 if path_str == gd_root_display || path_str.starts_with(&gd_prefix) {
-                    let gd_target = state
-                        .ui
-                        .tree_view_state
-                        .item_map
-                        .values()
-                        .find(|vp| {
-                            matches!(vp, VirtualPath::GoogleDrive { .. })
-                                && vp.address_bar_path() == path_str
-                        })
-                        .cloned()
-                        .unwrap_or(gd_root);
+                    let current_path = state.ui.pane_manager.panes[active_idx]
+                        .active_tab()
+                        .navigator
+                        .get_current_path();
+                    let gd_target =
+                        if matches!(current_path, VirtualPath::GoogleDrive { .. })
+                            && current_path.address_bar_path() == path_str
+                        {
+                            current_path.clone()
+                        } else {
+                            gd_root
+                        };
                     if state.services.google_drive_fs.is_none() {
                         if DialogHelper::show_login_confirm(window, "Google Drive") {
                             if let Some(auth) = state.services.google_drive_auth_service.clone() {
