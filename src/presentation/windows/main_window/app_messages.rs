@@ -125,7 +125,24 @@ pub unsafe fn handle(
                     OneDriveType::Business,
                 )));
                 PaneController::update_ui_state(state);
-                TreeController::restore_onedrive_dummy_if_empty(state);
+                // OneDrive ツリーノードを最新の認証状態でリフレッシュ
+                TreeController::refresh_onedrive_root_children(state);
+                // Business ナビゲーション保留はクリアのみ（URL 取得に API が必要なため自動ナビゲートしない）
+                state.ui.tree_view_state.pending_onedrive_nav.take();
+                // SharePoint サイト登録ペンディングがあれば処理する
+                if let Some((url, _label)) = state.ui.tree_view_state.pending_sharepoint_site.take() {
+                    state.services.registered_folder_manager.add(url);
+                    use crate::presentation::windows::window_state::LayoutController;
+                    LayoutController::save_config(state, None);
+                    // SP ルートのダミー経由で再展開
+                    use crate::domain::virtual_path::VirtualPath;
+                    use crate::presentation::windows::window_state::tree_controller::SHAREPOINT_ROOT_PATH;
+                    use std::path::PathBuf;
+                    let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
+                    if let Some(h_sp) = TreeController::find_tree_item_by_virtual_path(state, &sp_root) {
+                        TreeController::populate_sharepoint_root_children(state, hwnd, h_sp);
+                    }
+                }
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
 
@@ -177,7 +194,18 @@ pub unsafe fn handle(
                     OneDriveType::Personal,
                 )));
                 PaneController::update_ui_state(state);
-                TreeController::restore_onedrive_dummy_if_empty(state);
+                // OneDrive ツリーノードを最新の認証状態でリフレッシュ
+                TreeController::refresh_onedrive_root_children(state);
+                // Personal ペンディングナビゲーション
+                use crate::presentation::windows::window_state::tree_view_state::OneDrivePending;
+                if let Some(OneDrivePending::Personal) = state.ui.tree_view_state.pending_onedrive_nav.take() {
+                    use crate::domain::virtual_path::VirtualPath;
+                    let vpath = VirtualPath::OneDrive { url: "https://onedrive.live.com".to_string() };
+                    let active_idx = state.ui.pane_manager.active_pane_index;
+                    if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
+                        let _ = PaneController::apply_items_to_active_pane(state, items, None);
+                    }
+                }
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
 

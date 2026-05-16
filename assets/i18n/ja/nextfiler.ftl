@@ -262,3 +262,15 @@ shell-recycle-bin = ごみ箱
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
 tree-google-drive = Google Drive
+tree-onedrive-personal = OneDrive Personal
+tree-onedrive-business = OneDrive Business
+
+# クラウドログイン確認ダイアログ
+login-confirm-title = ログインが必要です
+login-confirm-message = { $service } にログインしていません。ログインしますか？
+
+# SharePoint サイト登録ダイアログ
+sharepoint-site-dialog-title = SharePoint サイトの追加
+sharepoint-site-url-label = サイト URL:
+sharepoint-site-name-label = 表示名（省略可）:
+sharepoint-site-dialog-error-empty-url = SharePoint サイトの URL を入力してください。

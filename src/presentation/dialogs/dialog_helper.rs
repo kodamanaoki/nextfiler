@@ -386,4 +386,28 @@ impl DialogHelper {
             );
         }
     }
+
+    /// ログイン確認ダイアログを表示する。OK なら true を返す。
+    pub fn show_login_confirm(parent: HWND, service_name: &str) -> bool {
+        use crate::utils::windows::to_pcwstr;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IDOK, MB_ICONQUESTION, MB_OKCANCEL, MessageBoxW,
+        };
+
+        let title = crate::fl!("login-confirm-title");
+        let message = crate::fl!("login-confirm-message", service = service_name);
+
+        let title_wide = to_pcwstr(&title);
+        let msg_wide = to_pcwstr(&message);
+
+        let result = unsafe {
+            MessageBoxW(
+                Some(parent),
+                PCWSTR(msg_wide.as_ptr()),
+                PCWSTR(title_wide.as_ptr()),
+                MB_OKCANCEL | MB_ICONQUESTION,
+            )
+        };
+        result == IDOK
+    }
 }
