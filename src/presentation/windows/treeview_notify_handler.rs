@@ -52,9 +52,7 @@ pub unsafe fn handle(
                                 window,
                                 "SharePoint",
                             );
-                            if confirmed
-                                && let Some(auth) = state.services.auth_service.clone()
-                            {
+                            if confirmed && let Some(auth) = state.services.auth_service.clone() {
                                 state.ui.tree_view_state.pending_sharepoint_root_expand = true;
                                 use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                                 use crate::presentation::constants::msg::*;
@@ -111,9 +109,7 @@ pub unsafe fn handle(
                             .unwrap_or(false);
                         if !is_authed {
                             let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(window, "OneDrive Business");
-                            if confirmed
-                                && let Some(auth) = state.services.auth_service.clone()
-                            {
+                            if confirmed && let Some(auth) = state.services.auth_service.clone() {
                                 state.ui.tree_view_state.pending_onedrive_nav =
                                     Some(OneDrivePending::Business);
                                 use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;

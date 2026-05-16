@@ -252,9 +252,7 @@ impl TreeController {
                         hwnd,
                         "OneDrive Business",
                     );
-                if confirmed
-                    && let Some(auth) = state.services.auth_service.clone()
-                {
+                if confirmed && let Some(auth) = state.services.auth_service.clone() {
                     state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Business);
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                     use crate::presentation::constants::msg::*;
@@ -421,9 +419,7 @@ impl TreeController {
                         hwnd,
                         "Google Drive",
                     );
-                if confirmed
-                    && let Some(auth) = state.services.google_drive_auth_service.clone()
-                {
+                if confirmed && let Some(auth) = state.services.google_drive_auth_service.clone() {
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                     use crate::presentation::constants::msg::*;
                     use windows::Win32::UI::WindowsAndMessaging::WM_APP;
@@ -759,9 +755,7 @@ impl TreeController {
                 tv.delete_children(h_item);
                 tv.insert_item("", Some(h_item), 0, -1);
             }
-            if confirmed
-                && let Some(auth) = state.services.auth_service.clone()
-            {
+            if confirmed && let Some(auth) = state.services.auth_service.clone() {
                 state.ui.tree_view_state.pending_sharepoint_root_expand = true;
                 use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                 use crate::presentation::constants::msg::*;
@@ -816,9 +810,7 @@ impl TreeController {
                 .services
                 .registered_folder_manager
                 .add_with_label(url, label_opt);
-            crate::presentation::windows::window_state::LayoutController::save_config(
-                state, None,
-            );
+            crate::presentation::windows::window_state::LayoutController::save_config(state, None);
             Self::populate_sharepoint_root_children(state, hwnd, h_item);
             return;
         }
