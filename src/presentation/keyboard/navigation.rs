@@ -1,7 +1,7 @@
 use super::KeyboardHandler;
 use super::constants::*;
 use crate::application::smb_connection_service::SmbConnectionService;
-use crate::domain::file_system::FileType;
+use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
@@ -114,18 +114,11 @@ impl KeyboardHandler {
                 let gd_root_display = gd_root.address_bar_path();
                 let gd_prefix = format!("{}/", gd_root_display);
                 if path_str == gd_root_display || path_str.starts_with(&gd_prefix) {
-                    let current_path = state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .navigator
-                        .get_current_path();
-                    let gd_target =
-                        if matches!(current_path, VirtualPath::GoogleDrive { .. })
-                            && current_path.address_bar_path() == path_str
-                        {
-                            current_path.clone()
-                        } else {
-                            gd_root
-                        };
+                    let gd_target = {
+                        let tab = state.ui.pane_manager.panes[active_idx].active_tab();
+                        resolve_gd_display_path(&path_str, tab.navigator.get_current_path(), &tab.current_items)
+                            .unwrap_or(gd_root)
+                    };
                     if state.services.google_drive_fs.is_none() {
                         if DialogHelper::show_login_confirm(window, "Google Drive") {
                             if let Some(auth) = state.services.google_drive_auth_service.clone() {
@@ -710,4 +703,56 @@ impl KeyboardHandler {
         }
         Some(LRESULT(0))
     }
+}
+
+/// 表示形式パス ("Google Drive/ABC") を、現在ペインの情報だけで GD VirtualPath に解決する。
+///
+/// - 完全一致: current_path をそのまま返す
+/// - 祖先パス: current_path の segments を切り詰めて返す
+/// - 直接子パス: current_items から一致する FileItem の ID を使って返す
+/// - 解決不能: None（呼び出し元が gd_root にフォールバック）
+fn resolve_gd_display_path(
+    path_str: &str,
+    current_path: &VirtualPath,
+    current_items: &[FileItem],
+) -> Option<VirtualPath> {
+    let VirtualPath::GoogleDrive { segments: current_segs } = current_path else {
+        return None;
+    };
+
+    // 完全一致
+    if current_path.address_bar_path() == path_str {
+        return Some(current_path.clone());
+    }
+
+    // 祖先パス: target の "/" 区切り数が current より少ない
+    let target_depth = path_str.split('/').count();
+    if target_depth < current_segs.len() {
+        let candidate = VirtualPath::GoogleDrive {
+            segments: current_segs[..target_depth].to_vec(),
+        };
+        if candidate.address_bar_path() == path_str {
+            return Some(candidate);
+        }
+    }
+
+    // 直接子パス: current_display + "/" で始まり、さらに "/" を含まない
+    let current_display = current_path.address_bar_path();
+    let gd_prefix = format!("{}/", current_display);
+    if let Some(child_name) = path_str.strip_prefix(&gd_prefix) {
+        if !child_name.contains('/') {
+            if let Some(item) = current_items.iter().find(|i| i.name == child_name) {
+                let raw_path = item.path.to_string_lossy();
+                let child_id = raw_path
+                    .strip_prefix("gdrive://")
+                    .unwrap_or(&raw_path)
+                    .to_string();
+                let mut new_segs = current_segs.clone();
+                new_segs.push((child_id, child_name.to_string()));
+                return Some(VirtualPath::GoogleDrive { segments: new_segs });
+            }
+        }
+    }
+
+    None
 }
