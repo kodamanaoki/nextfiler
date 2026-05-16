@@ -755,8 +755,44 @@ impl TreeController {
             })
             .collect();
 
-        // 登録済みサイトが0件のとき: URL 入力ダイアログを表示
+        // 登録済みサイトが0件のとき
         if folders.is_empty() {
+            // 未認証なら先にログインを促す
+            let is_authed = state
+                .services
+                .auth_service
+                .as_ref()
+                .and_then(|a| a.is_authenticated().ok())
+                .unwrap_or(false);
+            if !is_authed {
+                let confirmed =
+                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                        hwnd,
+                        "SharePoint",
+                    );
+                if let Some(tv) = &state.ui.tree_view_state.view {
+                    tv.delete_children(h_item);
+                    tv.insert_item("", Some(h_item), 0, -1);
+                }
+                if confirmed
+                    && let Some(auth) = state.services.auth_service.clone()
+                {
+                    state.ui.tree_view_state.pending_sharepoint_root_expand = true;
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        hwnd.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "SharePoint/OneDrive Business",
+                        WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                    );
+                }
+                return;
+            }
+            // 認証済み: URL 入力ダイアログを表示
             let h_font = state.ui.theme_state.h_font.unwrap_or_default();
             let result =
                 crate::presentation::dialogs::sharepoint_site_dialog::SharepointSiteDialog::show(
@@ -770,55 +806,19 @@ impl TreeController {
                 }
                 return;
             };
-            // 認証済みであれば即座に登録してツリーに反映する
-            let is_authed = state
-                .services
-                .auth_service
-                .as_ref()
-                .and_then(|a| a.is_authenticated().ok())
-                .unwrap_or(false);
-            if is_authed {
-                let label_opt = if label.is_empty() || label == url {
-                    None
-                } else {
-                    Some(label)
-                };
-                state
-                    .services
-                    .registered_folder_manager
-                    .add_with_label(url, label_opt);
-                crate::presentation::windows::window_state::LayoutController::save_config(
-                    state, None,
-                );
-                Self::populate_sharepoint_root_children(state, hwnd, h_item);
+            let label_opt = if label.is_empty() || label == url {
+                None
             } else {
-                // 未ログイン: 確認ダイアログを挟んでログインを促す
-                let confirmed =
-                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                        hwnd,
-                        "SharePoint",
-                    );
-                if let Some(tv) = &state.ui.tree_view_state.view {
-                    tv.delete_children(h_item);
-                    tv.insert_item("", Some(h_item), 0, -1);
-                }
-                if confirmed
-                    && let Some(auth) = state.services.auth_service.clone()
-                {
-                    state.ui.tree_view_state.pending_sharepoint_site = Some((url, label));
-                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::constants::msg::*;
-                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                    AuthenticationOrchestrator::run_login(
-                        hwnd.0 as isize,
-                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                        auth,
-                        "SharePoint",
-                        WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-                        WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
-                    );
-                }
-            }
+                Some(label)
+            };
+            state
+                .services
+                .registered_folder_manager
+                .add_with_label(url, label_opt);
+            crate::presentation::windows::window_state::LayoutController::save_config(
+                state, None,
+            );
+            Self::populate_sharepoint_root_children(state, hwnd, h_item);
             return;
         }
 
