@@ -127,6 +127,17 @@ pub unsafe fn handle(
                 PaneController::update_ui_state(state);
                 // OneDrive ツリーノードを最新の認証状態でリフレッシュ
                 TreeController::refresh_onedrive_root_children(state);
+                // OneDrive ルートノードの Personal/Business を再展開
+                {
+                    use crate::domain::virtual_path::VirtualPath;
+                    use crate::presentation::windows::window_state::tree_controller::ONEDRIVE_ROOT_PATH;
+                    let od_root = VirtualPath::Physical(std::path::PathBuf::from(ONEDRIVE_ROOT_PATH));
+                    if let Some(h_od) =
+                        TreeController::find_tree_item_by_virtual_path(state, &od_root)
+                    {
+                        TreeController::populate_onedrive_root_children(state, hwnd, h_od);
+                    }
+                }
                 // Business ナビゲーション保留はクリアのみ（URL 取得に API が必要なため自動ナビゲートしない）
                 state.ui.tree_view_state.pending_onedrive_nav.take();
                 // SharePoint サイト登録ペンディングがあれば処理する
@@ -196,6 +207,17 @@ pub unsafe fn handle(
                 PaneController::update_ui_state(state);
                 // OneDrive ツリーノードを最新の認証状態でリフレッシュ
                 TreeController::refresh_onedrive_root_children(state);
+                // OneDrive ルートノードの Personal/Business を再展開
+                {
+                    use crate::domain::virtual_path::VirtualPath;
+                    use crate::presentation::windows::window_state::tree_controller::ONEDRIVE_ROOT_PATH;
+                    let od_root = VirtualPath::Physical(std::path::PathBuf::from(ONEDRIVE_ROOT_PATH));
+                    if let Some(h_od) =
+                        TreeController::find_tree_item_by_virtual_path(state, &od_root)
+                    {
+                        TreeController::populate_onedrive_root_children(state, hwnd, h_od);
+                    }
+                }
                 // Personal ペンディングナビゲーション
                 use crate::presentation::windows::window_state::tree_view_state::OneDrivePending;
                 if let Some(OneDrivePending::Personal) = state.ui.tree_view_state.pending_onedrive_nav.take() {
@@ -298,6 +320,23 @@ pub unsafe fn handle(
                 state.services.google_drive_fs =
                     Some(Arc::new(GoogleDriveFileSystem::new(auth.clone())));
                 PaneController::update_ui_state(state);
+                // GD ルートノードの子ロードとペインナビゲーション
+                {
+                    use crate::domain::virtual_path::VirtualPath;
+                    let gd_root = VirtualPath::GoogleDrive {
+                        segments: vec![("root".into(), "Google Drive".into())],
+                    };
+                    if let Some(h_gd) =
+                        TreeController::find_tree_item_by_virtual_path(state, &gd_root)
+                    {
+                        let path = gd_root.to_path_buf();
+                        TreeController::populate_tree_children(state, hwnd, h_gd, &path);
+                    }
+                    let active_idx = state.ui.pane_manager.active_pane_index;
+                    if let Ok(items) = PaneController::set_path(state, active_idx, gd_root) {
+                        let _ = PaneController::apply_items_to_active_pane(state, items, None);
+                    }
+                }
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
 
