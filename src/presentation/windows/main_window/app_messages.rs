@@ -396,6 +396,7 @@ pub unsafe fn handle(
                     if let Ok(items) = PaneController::set_path(state, active_idx, nav_target) {
                         let _ = PaneController::apply_items_to_active_pane(state, items, None);
                     }
+                    TreeController::sync_tree_with_current_path(state, hwnd);
                 }
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
