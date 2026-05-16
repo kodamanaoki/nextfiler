@@ -274,3 +274,21 @@ sharepoint-site-dialog-title = Add SharePoint Site
 sharepoint-site-url-label = Site URL:
 sharepoint-site-name-label = Display Name (optional):
 sharepoint-site-dialog-error-empty-url = Please enter the SharePoint site URL.
+
+# Cloud connections management dialog
+menu-cloud-manage = Manage Cloud Connections...
+cloud-connections-dialog-title = Manage Cloud Storage Connections
+cloud-connections-col-service = Service
+cloud-connections-col-label = Name
+cloud-connections-col-path = Path / URL
+cloud-connections-btn-add = Add
+cloud-connections-btn-edit = Edit
+cloud-connections-btn-delete = Delete
+cloud-connection-edit-title-add = Add Connection
+cloud-connection-edit-title-edit = Edit Connection
+cloud-connection-edit-label-url = URL:
+cloud-connection-edit-label-name = Display Name (optional):
+cloud-connections-service-sharepoint = SharePoint
+cloud-connections-service-onedrive = OneDrive
+cloud-connections-service-google-drive = Google Drive
+cloud-connections-service-other = Other

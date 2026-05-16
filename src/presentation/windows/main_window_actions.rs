@@ -8,6 +8,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, GetCursorPos, SendMessageW, WM_COMMAND,
 };
 
+fn is_cloud_root_vpath(vpath: &VirtualPath) -> bool {
+    match vpath {
+        VirtualPath::Physical(p) => {
+            let s = p.to_string_lossy();
+            s == "sharepoint-root://" || s == "onedrive-root://"
+        }
+        VirtualPath::GoogleDrive { segments } => segments.len() == 1,
+        _ => false,
+    }
+}
+
 pub struct MainWindowActions;
 
 impl MainWindowActions {
@@ -147,8 +158,41 @@ impl MainWindowActions {
                     }
                 }
             }
+
+            // ツリービュー右クリック: クラウドルートノードなら「接続先の管理」を表示
+            if active_pane_idx.is_none() {
+                if let Some(tv) = &state.ui.tree_view_state.view
+                    && tv.get_handle() == hwnd_target
+                {
+                    let h_sel = tv.get_selected_item();
+                    if h_sel != 0 {
+                        if let Some(vpath) = state.ui.tree_view_state.item_map.get(&h_sel) {
+                            if is_cloud_root_vpath(vpath) {
+                                let mut point = POINT::default();
+                                let _ = GetCursorPos(&mut point);
+                                use crate::presentation::components::menu_builder::MenuBuilder;
+                                if let Ok(builder) = MenuBuilder::new_popup() {
+                                    let builder = builder.add_item(
+                                        menu::IDM_CLOUD_MANAGE,
+                                        &crate::fl!("menu-cloud-manage"),
+                                    );
+                                    if let Ok(cmd) = builder.show_popup(hwnd_target, point.x, point.y) {
+                                        let _ = DestroyMenu(builder.build());
+                                        if cmd != 0 {
+                                            SendMessageW(window, WM_COMMAND, Some(WPARAM(cmd)), Some(LPARAM(0)));
+                                        }
+                                    } else {
+                                        let _ = DestroyMenu(builder.build());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            LRESULT(0)
         }
-        LRESULT(0)
     }
 
     /// # Safety

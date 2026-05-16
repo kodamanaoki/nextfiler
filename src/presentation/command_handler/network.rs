@@ -2,10 +2,12 @@ use crate::application::smb_connection_service::SmbConnectionService;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::AddressBarOperation;
+use crate::presentation::dialogs::cloud_connections_dialog::CloudConnectionsDialog;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
-use crate::presentation::windows::window_state::{PaneController, WindowState};
+use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
+use crate::presentation::windows::window_state::tree_controller::TreeController;
 use windows::Win32::Foundation::{HWND, LRESULT};
 
 pub struct NetworkHandler;
@@ -51,6 +53,11 @@ impl NetworkHandler {
 
         if id_val == menu::IDM_NET_GD_LOGOUT {
             Self::handle_gd_logout(window, state);
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_CLOUD_MANAGE {
+            Self::handle_cloud_manage(window, state);
             return Some(LRESULT(0));
         }
 
@@ -279,6 +286,16 @@ impl NetworkHandler {
                 WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
             );
         }
+    }
+
+    fn handle_cloud_manage(window: HWND, state: &mut WindowState) {
+        let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+        let changed = CloudConnectionsDialog::show(window, h_font, &state.services.registered_folder_manager);
+        if changed {
+            LayoutController::save_config(state, None);
+            TreeController::refresh_cloud_roots(state);
+        }
+        LayoutController::restore_active_pane_focus(state);
     }
 
     fn handle_gd_logout(window: HWND, state: &mut WindowState) {

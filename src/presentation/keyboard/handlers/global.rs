@@ -1,9 +1,11 @@
 use super::{KeyHandler, KeyboardStateProvider};
+use crate::presentation::components::menu::IDM_CLOUD_MANAGE;
+use crate::presentation::keyboard::constants::KEY_Q;
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR, VK_TAB};
-use windows::Win32::UI::WindowsAndMessaging::MSG;
+use windows::Win32::UI::WindowsAndMessaging::{MSG, WM_COMMAND};
 
 pub struct GlobalKeyHandler {
     main_hwnd: HWND,
@@ -24,6 +26,13 @@ impl KeyHandler for GlobalKeyHandler {
         message: &MSG,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
+        // Shift+Q → クラウドストレージ接続先の管理ダイアログ
+        let shift_pressed = provider.get_key_state(0x10) < 0;
+        if vkey == KEY_Q && shift_pressed && !ctrl_pressed {
+            provider.send_message(self.main_hwnd, WM_COMMAND, WPARAM(IDM_CLOUD_MANAGE), LPARAM(0));
+            return true;
+        }
+
         // Tab キーの処理
         if vkey == VK_TAB.0 {
             provider.send_message(

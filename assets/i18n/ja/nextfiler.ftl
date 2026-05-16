@@ -274,3 +274,21 @@ sharepoint-site-dialog-title = SharePoint サイトの追加
 sharepoint-site-url-label = サイト URL:
 sharepoint-site-name-label = 表示名（省略可）:
 sharepoint-site-dialog-error-empty-url = SharePoint サイトの URL を入力してください。
+
+# クラウドストレージ接続先管理ダイアログ
+menu-cloud-manage = 接続先の管理(&M)...
+cloud-connections-dialog-title = クラウドストレージ接続先の管理
+cloud-connections-col-service = サービス
+cloud-connections-col-label = 名前
+cloud-connections-col-path = パス / URL
+cloud-connections-btn-add = 追加
+cloud-connections-btn-edit = 編集
+cloud-connections-btn-delete = 削除
+cloud-connection-edit-title-add = 接続先を追加
+cloud-connection-edit-title-edit = 接続先を編集
+cloud-connection-edit-label-url = URL:
+cloud-connection-edit-label-name = 表示名（省略可）:
+cloud-connections-service-sharepoint = SharePoint
+cloud-connections-service-onedrive = OneDrive
+cloud-connections-service-google-drive = Google Drive
+cloud-connections-service-other = その他
