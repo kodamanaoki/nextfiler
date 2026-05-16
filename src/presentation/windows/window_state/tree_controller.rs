@@ -1149,8 +1149,13 @@ impl TreeController {
         let Some(tv) = &state.ui.tree_view_state.view else {
             return;
         };
+        // delete_children は1件ずつ削除するため、選択中ノードが削除されると Win32 が
+        // 次の兄弟に選択を移して TVN_SELCHANGEDW を発火する。ログインダイアログが
+        // 連鎖しないよう、削除中は選択変更を無視する。
+        state.ui.tree_view_state.ignore_selection_change = true;
         tv.delete_children(h_od);
         tv.insert_item("", Some(h_od), 0, -1);
+        state.ui.tree_view_state.ignore_selection_change = false;
     }
 
     /// ツリービューで選択されているアイテムのパスを取得する

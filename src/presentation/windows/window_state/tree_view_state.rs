@@ -23,6 +23,8 @@ pub struct TreeViewState {
     pub pending_onedrive_nav: Option<OneDrivePending>,
     /// アドレスバー等からログイン後にナビゲートするクラウドパス
     pub pending_cloud_nav: Option<VirtualPath>,
+    /// SharePoint ログイン後に SP ルートノードを展開するフラグ
+    pub pending_sharepoint_root_expand: bool,
 }
 
 impl TreeViewState {

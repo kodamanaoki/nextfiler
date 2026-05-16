@@ -187,6 +187,19 @@ pub unsafe fn handle(
                         TreeController::populate_sharepoint_root_children(state, hwnd, h_sp);
                     }
                 }
+                // SP ルートノード選択からのログインなら SP ルートを展開する
+                if state.ui.tree_view_state.pending_sharepoint_root_expand {
+                    state.ui.tree_view_state.pending_sharepoint_root_expand = false;
+                    use crate::domain::virtual_path::VirtualPath;
+                    use crate::presentation::windows::window_state::tree_controller::SHAREPOINT_ROOT_PATH;
+                    use std::path::PathBuf;
+                    let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
+                    if let Some(h_sp) =
+                        TreeController::find_tree_item_by_virtual_path(state, &sp_root)
+                    {
+                        TreeController::populate_sharepoint_root_children(state, hwnd, h_sp);
+                    }
+                }
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
 
