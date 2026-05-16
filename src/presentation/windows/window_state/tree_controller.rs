@@ -213,22 +213,26 @@ impl TreeController {
                 .and_then(|a| a.is_authenticated().ok())
                 .unwrap_or(false);
             if !is_authed {
-                let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(hwnd, "OneDrive Personal");
-                if confirmed {
-                    if let Some(auth) = state.services.onedrive_personal_auth_service.clone() {
-                        state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Personal);
-                        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                        use crate::presentation::constants::msg::*;
-                        use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                        AuthenticationOrchestrator::run_login(
-                            hwnd.0 as isize,
-                            state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                            auth,
-                            "OneDrive Personal",
-                            WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
-                            WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
-                        );
-                    }
+                let confirmed =
+                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                        hwnd,
+                        "OneDrive Personal",
+                    );
+                if confirmed
+                    && let Some(auth) = state.services.onedrive_personal_auth_service.clone()
+                {
+                    state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Personal);
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        hwnd.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "OneDrive Personal",
+                        WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
+                    );
                 }
             }
             // ダミーをそのまま残す（ログイン後に再展開できるよう）
@@ -243,22 +247,26 @@ impl TreeController {
                 .and_then(|a| a.is_authenticated().ok())
                 .unwrap_or(false);
             if !is_authed {
-                let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(hwnd, "OneDrive Business");
-                if confirmed {
-                    if let Some(auth) = state.services.auth_service.clone() {
-                        state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Business);
-                        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                        use crate::presentation::constants::msg::*;
-                        use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                        AuthenticationOrchestrator::run_login(
-                            hwnd.0 as isize,
-                            state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                            auth,
-                            "SharePoint/OneDrive Business",
-                            WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-                            WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
-                        );
-                    }
+                let confirmed =
+                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                        hwnd,
+                        "OneDrive Business",
+                    );
+                if confirmed
+                    && let Some(auth) = state.services.auth_service.clone()
+                {
+                    state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Business);
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        hwnd.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "SharePoint/OneDrive Business",
+                        WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                    );
                 }
             }
             return;
@@ -408,21 +416,25 @@ impl TreeController {
         if let Some(fs_path) = gdrive_fs_path {
             // Google Drive が未ログインの場合はログイン確認を表示する
             if state.services.google_drive_fs.is_none() {
-                let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(hwnd, "Google Drive");
-                if confirmed {
-                    if let Some(auth) = state.services.google_drive_auth_service.clone() {
-                        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                        use crate::presentation::constants::msg::*;
-                        use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                        AuthenticationOrchestrator::run_login(
-                            hwnd.0 as isize,
-                            state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                            auth,
-                            "Google Drive",
-                            WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
-                            WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
-                        );
-                    }
+                let confirmed =
+                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                        hwnd,
+                        "Google Drive",
+                    );
+                if confirmed
+                    && let Some(auth) = state.services.google_drive_auth_service.clone()
+                {
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        hwnd.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "Google Drive",
+                        WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                    );
                 }
                 // ダミーをそのまま残す
                 return;
@@ -746,7 +758,10 @@ impl TreeController {
         // 登録済みサイトが0件のとき: URL 入力ダイアログを表示
         if folders.is_empty() {
             let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-            let result = crate::presentation::dialogs::sharepoint_site_dialog::SharepointSiteDialog::show(hwnd, h_font);
+            let result =
+                crate::presentation::dialogs::sharepoint_site_dialog::SharepointSiteDialog::show(
+                    hwnd, h_font,
+                );
             let Some((url, label)) = result else {
                 // キャンセル: ダミーを再挿入して展開ボタンを維持する
                 if let Some(tv) = &state.ui.tree_view_state.view {
@@ -764,33 +779,39 @@ impl TreeController {
                 .unwrap_or(false);
             if is_authed {
                 state.services.registered_folder_manager.add(url.clone());
-                crate::presentation::windows::window_state::LayoutController::save_config(state, None);
+                crate::presentation::windows::window_state::LayoutController::save_config(
+                    state, None,
+                );
                 // ダミーを削除して通常展開ロジックへフォールスルーするため、
                 // folders を再取得して再帰呼び出し
                 state.services.registered_folder_manager.add(url);
                 Self::populate_sharepoint_root_children(state, hwnd, h_item);
             } else {
                 // 未ログイン: 確認ダイアログを挟んでログインを促す
-                let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(hwnd, "SharePoint");
+                let confirmed =
+                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                        hwnd,
+                        "SharePoint",
+                    );
                 if let Some(tv) = &state.ui.tree_view_state.view {
                     tv.delete_children(h_item);
                     tv.insert_item("", Some(h_item), 0, -1);
                 }
-                if confirmed {
-                    if let Some(auth) = state.services.auth_service.clone() {
-                        state.ui.tree_view_state.pending_sharepoint_site = Some((url, label));
-                        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                        use crate::presentation::constants::msg::*;
-                        use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                        AuthenticationOrchestrator::run_login(
-                            hwnd.0 as isize,
-                            state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                            auth,
-                            "SharePoint",
-                            WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-                            WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
-                        );
-                    }
+                if confirmed
+                    && let Some(auth) = state.services.auth_service.clone()
+                {
+                    state.ui.tree_view_state.pending_sharepoint_site = Some((url, label));
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        hwnd.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "SharePoint",
+                        WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                    );
                 }
             }
             return;
@@ -1025,25 +1046,24 @@ impl TreeController {
             let mut items: Vec<FileItem> = Vec::new();
 
             // Personal: 認証済みなら実ユーザー名ラベル + 実 URL、未ログインならプレースホルダー
-            let (personal_label, personal_path) =
-                if let Some(auth) = personal_auth
-                    && auth.is_authenticated().unwrap_or(false)
-                {
-                    let display = auth
-                        .get_user_display()
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| "OneDrive".to_string());
-                    (
-                        format!("{} - Personal", display),
-                        "https://onedrive.live.com".to_string(),
-                    )
-                } else {
-                    (
-                        crate::fl!("tree-onedrive-personal"),
-                        ONEDRIVE_PERSONAL_PATH.to_string(),
-                    )
-                };
+            let (personal_label, personal_path) = if let Some(auth) = personal_auth
+                && auth.is_authenticated().unwrap_or(false)
+            {
+                let display = auth
+                    .get_user_display()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "OneDrive".to_string());
+                (
+                    format!("{} - Personal", display),
+                    "https://onedrive.live.com".to_string(),
+                )
+            } else {
+                (
+                    crate::fl!("tree-onedrive-personal"),
+                    ONEDRIVE_PERSONAL_PATH.to_string(),
+                )
+            };
             items.push(FileItem::new(
                 personal_label,
                 PathBuf::from(personal_path),
@@ -1054,33 +1074,32 @@ impl TreeController {
             ));
 
             // Business: 認証済みなら実 URL を API 取得、未ログインならプレースホルダー
-            let (business_label, business_path) =
-                if let Some(auth) = business_auth
-                    && auth.is_authenticated().unwrap_or(false)
-                {
-                    let od_fs = OneDriveFileSystem::new(auth.clone(), OneDriveType::Business);
-                    if let Ok(Ok(web_url)) = block_on_async(od_fs.get_drive_root_url()) {
-                        let display = auth
-                            .get_user_display()
-                            .ok()
-                            .flatten()
-                            .unwrap_or_else(|| "OneDrive".to_string());
-                        let suffix = auth
-                            .get_organization_display()
-                            .unwrap_or_else(|_| "Business".to_string());
-                        (format!("{} - {}", display, suffix), web_url)
-                    } else {
-                        (
-                            crate::fl!("tree-onedrive-business"),
-                            ONEDRIVE_BUSINESS_PATH.to_string(),
-                        )
-                    }
+            let (business_label, business_path) = if let Some(auth) = business_auth
+                && auth.is_authenticated().unwrap_or(false)
+            {
+                let od_fs = OneDriveFileSystem::new(auth.clone(), OneDriveType::Business);
+                if let Ok(Ok(web_url)) = block_on_async(od_fs.get_drive_root_url()) {
+                    let display = auth
+                        .get_user_display()
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| "OneDrive".to_string());
+                    let suffix = auth
+                        .get_organization_display()
+                        .unwrap_or_else(|_| "Business".to_string());
+                    (format!("{} - {}", display, suffix), web_url)
                 } else {
                     (
                         crate::fl!("tree-onedrive-business"),
                         ONEDRIVE_BUSINESS_PATH.to_string(),
                     )
-                };
+                }
+            } else {
+                (
+                    crate::fl!("tree-onedrive-business"),
+                    ONEDRIVE_BUSINESS_PATH.to_string(),
+                )
+            };
             items.push(FileItem::new(
                 business_label,
                 PathBuf::from(business_path),

@@ -1,12 +1,12 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
-use crate::presentation::windows::window_state::{
-    PaneController, SearchController, TreeController, WindowState,
-};
 use crate::presentation::windows::window_state::tree_controller::{
     ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
 };
 use crate::presentation::windows::window_state::tree_view_state::OneDrivePending;
+use crate::presentation::windows::window_state::{
+    PaneController, SearchController, TreeController, WindowState,
+};
 use windows::Win32::Foundation::{LPARAM, LRESULT};
 use windows::Win32::UI::Controls::{
     NM_SETFOCUS, NMHDR, NMTREEVIEWW, TVE_EXPAND, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
@@ -52,21 +52,23 @@ pub unsafe fn handle(
                             .unwrap_or(false);
                         if !is_authed {
                             let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(window, "OneDrive Personal");
-                            if confirmed {
-                                if let Some(auth) = state.services.onedrive_personal_auth_service.clone() {
-                                    state.ui.tree_view_state.pending_onedrive_nav = Some(OneDrivePending::Personal);
-                                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                                    use crate::presentation::constants::msg::*;
-                                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                                    AuthenticationOrchestrator::run_login(
-                                        window.0 as isize,
-                                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                        auth,
-                                        "OneDrive Personal",
-                                        WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
-                                        WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
-                                    );
-                                }
+                            if confirmed
+                                && let Some(auth) =
+                                    state.services.onedrive_personal_auth_service.clone()
+                            {
+                                state.ui.tree_view_state.pending_onedrive_nav =
+                                    Some(OneDrivePending::Personal);
+                                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                                use crate::presentation::constants::msg::*;
+                                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                                AuthenticationOrchestrator::run_login(
+                                    window.0 as isize,
+                                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                                    auth,
+                                    "OneDrive Personal",
+                                    WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
+                                    WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
+                                );
                             }
                         }
                         return Some(LRESULT(0));
@@ -80,21 +82,22 @@ pub unsafe fn handle(
                             .unwrap_or(false);
                         if !is_authed {
                             let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(window, "OneDrive Business");
-                            if confirmed {
-                                if let Some(auth) = state.services.auth_service.clone() {
-                                    state.ui.tree_view_state.pending_onedrive_nav = Some(OneDrivePending::Business);
-                                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                                    use crate::presentation::constants::msg::*;
-                                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                                    AuthenticationOrchestrator::run_login(
-                                        window.0 as isize,
-                                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                        auth,
-                                        "SharePoint/OneDrive Business",
-                                        WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-                                        WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
-                                    );
-                                }
+                            if confirmed
+                                && let Some(auth) = state.services.auth_service.clone()
+                            {
+                                state.ui.tree_view_state.pending_onedrive_nav =
+                                    Some(OneDrivePending::Business);
+                                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                                use crate::presentation::constants::msg::*;
+                                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                                AuthenticationOrchestrator::run_login(
+                                    window.0 as isize,
+                                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                                    auth,
+                                    "SharePoint/OneDrive Business",
+                                    WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+                                    WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                                );
                             }
                         }
                         return Some(LRESULT(0));

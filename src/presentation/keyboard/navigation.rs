@@ -85,21 +85,21 @@ impl KeyboardHandler {
                 && state.services.google_drive_fs.is_none()
                 && state.services.google_drive_auth_service.is_some()
             {
-                if DialogHelper::show_login_confirm(window, "Google Drive") {
-                    if let Some(auth) = state.services.google_drive_auth_service.clone() {
-                        state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
-                        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                        use crate::presentation::constants::msg::*;
-                        use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                        AuthenticationOrchestrator::run_login(
-                            window.0 as isize,
-                            state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                            auth,
-                            "Google Drive",
-                            WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
-                            WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
-                        );
-                    }
+                if DialogHelper::show_login_confirm(window, "Google Drive")
+                    && let Some(auth) = state.services.google_drive_auth_service.clone()
+                {
+                    state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        window.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "Google Drive",
+                        WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                    );
                 }
                 return Some(LRESULT(0));
             }
@@ -116,25 +116,29 @@ impl KeyboardHandler {
                 if path_str == gd_root_display || path_str.starts_with(&gd_prefix) {
                     let gd_target = {
                         let tab = state.ui.pane_manager.panes[active_idx].active_tab();
-                        resolve_gd_display_path(&path_str, tab.navigator.get_current_path(), &tab.current_items)
-                            .unwrap_or(gd_root)
+                        resolve_gd_display_path(
+                            &path_str,
+                            tab.navigator.get_current_path(),
+                            &tab.current_items,
+                        )
+                        .unwrap_or(gd_root)
                     };
                     if state.services.google_drive_fs.is_none() {
-                        if DialogHelper::show_login_confirm(window, "Google Drive") {
-                            if let Some(auth) = state.services.google_drive_auth_service.clone() {
-                                state.ui.tree_view_state.pending_cloud_nav = Some(gd_target);
-                                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                                use crate::presentation::constants::msg::*;
-                                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                                AuthenticationOrchestrator::run_login(
-                                    window.0 as isize,
-                                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                    auth,
-                                    "Google Drive",
-                                    WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
-                                    WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
-                                );
-                            }
+                        if DialogHelper::show_login_confirm(window, "Google Drive")
+                            && let Some(auth) = state.services.google_drive_auth_service.clone()
+                        {
+                            state.ui.tree_view_state.pending_cloud_nav = Some(gd_target);
+                            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                            use crate::presentation::constants::msg::*;
+                            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                            AuthenticationOrchestrator::run_login(
+                                window.0 as isize,
+                                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                                auth,
+                                "Google Drive",
+                                WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+                                WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                            );
                         }
                         return Some(LRESULT(0));
                     }
@@ -717,7 +721,10 @@ fn resolve_gd_display_path(
     current_path: &VirtualPath,
     current_items: &[FileItem],
 ) -> Option<VirtualPath> {
-    let VirtualPath::GoogleDrive { segments: current_segs } = current_path else {
+    let VirtualPath::GoogleDrive {
+        segments: current_segs,
+    } = current_path
+    else {
         return None;
     };
 
@@ -740,19 +747,18 @@ fn resolve_gd_display_path(
     // 直接子パス: current_display + "/" で始まり、さらに "/" を含まない
     let current_display = current_path.address_bar_path();
     let gd_prefix = format!("{}/", current_display);
-    if let Some(child_name) = path_str.strip_prefix(&gd_prefix) {
-        if !child_name.contains('/') {
-            if let Some(item) = current_items.iter().find(|i| i.name == child_name) {
-                let raw_path = item.path.to_string_lossy();
-                let child_id = raw_path
-                    .strip_prefix("gdrive://")
-                    .unwrap_or(&raw_path)
-                    .to_string();
-                let mut new_segs = current_segs.clone();
-                new_segs.push((child_id, child_name.to_string()));
-                return Some(VirtualPath::GoogleDrive { segments: new_segs });
-            }
-        }
+    if let Some(child_name) = path_str.strip_prefix(&gd_prefix)
+        && !child_name.contains('/')
+        && let Some(item) = current_items.iter().find(|i| i.name == child_name)
+    {
+        let raw_path = item.path.to_string_lossy();
+        let child_id = raw_path
+            .strip_prefix("gdrive://")
+            .unwrap_or(&raw_path)
+            .to_string();
+        let mut new_segs = current_segs.clone();
+        new_segs.push((child_id, child_name.to_string()));
+        return Some(VirtualPath::GoogleDrive { segments: new_segs });
     }
 
     None

@@ -65,26 +65,28 @@ impl ControlEventHandler {
                     let vpath = crate::domain::virtual_path::VirtualPath::from_string(&history);
 
                     // Google Drive: 未ログイン時はログイン確認ダイアログを表示する
-                    if matches!(vpath, crate::domain::virtual_path::VirtualPath::GoogleDrive { .. })
-                        && state.services.google_drive_fs.is_none()
+                    if matches!(
+                        vpath,
+                        crate::domain::virtual_path::VirtualPath::GoogleDrive { .. }
+                    ) && state.services.google_drive_fs.is_none()
                         && state.services.google_drive_auth_service.is_some()
                     {
                         use crate::presentation::dialogs::dialog_helper::DialogHelper;
-                        if DialogHelper::show_login_confirm(window, "Google Drive") {
-                            if let Some(auth) = state.services.google_drive_auth_service.clone() {
-                                state.ui.tree_view_state.pending_cloud_nav = Some(vpath);
-                                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                                use crate::presentation::constants::msg::*;
-                                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                                AuthenticationOrchestrator::run_login(
-                                    window.0 as isize,
-                                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                    auth,
-                                    "Google Drive",
-                                    WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
-                                    WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
-                                );
-                            }
+                        if DialogHelper::show_login_confirm(window, "Google Drive")
+                            && let Some(auth) = state.services.google_drive_auth_service.clone()
+                        {
+                            state.ui.tree_view_state.pending_cloud_nav = Some(vpath);
+                            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                            use crate::presentation::constants::msg::*;
+                            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                            AuthenticationOrchestrator::run_login(
+                                window.0 as isize,
+                                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                                auth,
+                                "Google Drive",
+                                WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+                                WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                            );
                         }
                         return Some(LRESULT(0));
                     }

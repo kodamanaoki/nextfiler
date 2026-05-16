@@ -131,7 +131,8 @@ pub unsafe fn handle(
                 {
                     use crate::domain::virtual_path::VirtualPath;
                     use crate::presentation::windows::window_state::tree_controller::ONEDRIVE_ROOT_PATH;
-                    let od_root = VirtualPath::Physical(std::path::PathBuf::from(ONEDRIVE_ROOT_PATH));
+                    let od_root =
+                        VirtualPath::Physical(std::path::PathBuf::from(ONEDRIVE_ROOT_PATH));
                     if let Some(h_od) =
                         TreeController::find_tree_item_by_virtual_path(state, &od_root)
                     {
@@ -141,7 +142,8 @@ pub unsafe fn handle(
                 // Business ナビゲーション保留はクリアのみ（URL 取得に API が必要なため自動ナビゲートしない）
                 state.ui.tree_view_state.pending_onedrive_nav.take();
                 // SharePoint サイト登録ペンディングがあれば処理する
-                if let Some((url, _label)) = state.ui.tree_view_state.pending_sharepoint_site.take() {
+                if let Some((url, _label)) = state.ui.tree_view_state.pending_sharepoint_site.take()
+                {
                     state.services.registered_folder_manager.add(url);
                     use crate::presentation::windows::window_state::LayoutController;
                     LayoutController::save_config(state, None);
@@ -150,7 +152,9 @@ pub unsafe fn handle(
                     use crate::presentation::windows::window_state::tree_controller::SHAREPOINT_ROOT_PATH;
                     use std::path::PathBuf;
                     let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
-                    if let Some(h_sp) = TreeController::find_tree_item_by_virtual_path(state, &sp_root) {
+                    if let Some(h_sp) =
+                        TreeController::find_tree_item_by_virtual_path(state, &sp_root)
+                    {
                         TreeController::populate_sharepoint_root_children(state, hwnd, h_sp);
                     }
                 }
@@ -211,7 +215,8 @@ pub unsafe fn handle(
                 {
                     use crate::domain::virtual_path::VirtualPath;
                     use crate::presentation::windows::window_state::tree_controller::ONEDRIVE_ROOT_PATH;
-                    let od_root = VirtualPath::Physical(std::path::PathBuf::from(ONEDRIVE_ROOT_PATH));
+                    let od_root =
+                        VirtualPath::Physical(std::path::PathBuf::from(ONEDRIVE_ROOT_PATH));
                     if let Some(h_od) =
                         TreeController::find_tree_item_by_virtual_path(state, &od_root)
                     {
@@ -220,9 +225,13 @@ pub unsafe fn handle(
                 }
                 // Personal ペンディングナビゲーション
                 use crate::presentation::windows::window_state::tree_view_state::OneDrivePending;
-                if let Some(OneDrivePending::Personal) = state.ui.tree_view_state.pending_onedrive_nav.take() {
+                if let Some(OneDrivePending::Personal) =
+                    state.ui.tree_view_state.pending_onedrive_nav.take()
+                {
                     use crate::domain::virtual_path::VirtualPath;
-                    let vpath = VirtualPath::OneDrive { url: "https://onedrive.live.com".to_string() };
+                    let vpath = VirtualPath::OneDrive {
+                        url: "https://onedrive.live.com".to_string(),
+                    };
                     let active_idx = state.ui.pane_manager.active_pane_index;
                     if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
                         let _ = PaneController::apply_items_to_active_pane(state, items, None);
