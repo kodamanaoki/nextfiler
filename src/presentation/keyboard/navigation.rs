@@ -104,41 +104,53 @@ impl KeyboardHandler {
                 return Some(LRESULT(0));
             }
 
-            // 表示形式 "Google Drive/..." → item_map から GD VirtualPath を探すフォールバック
-            if matches!(virtual_path, VirtualPath::Physical(_))
-                && state.services.google_drive_fs.is_none()
+            // 表示形式 "Google Drive/..." → GD VirtualPath に変換（ログイン済み・未済共通）
+            let virtual_path = if matches!(virtual_path, VirtualPath::Physical(_))
                 && state.services.google_drive_auth_service.is_some()
             {
-                if let Some(gd_vpath) = state
-                    .ui
-                    .tree_view_state
-                    .item_map
-                    .values()
-                    .find(|vp| {
-                        matches!(vp, VirtualPath::GoogleDrive { .. })
-                            && vp.address_bar_path() == path_str
-                    })
-                    .cloned()
-                {
-                    if DialogHelper::show_login_confirm(window, "Google Drive") {
-                        if let Some(auth) = state.services.google_drive_auth_service.clone() {
-                            state.ui.tree_view_state.pending_cloud_nav = Some(gd_vpath);
-                            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                            use crate::presentation::constants::msg::*;
-                            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                            AuthenticationOrchestrator::run_login(
-                                window.0 as isize,
-                                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                auth,
-                                "Google Drive",
-                                WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
-                                WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
-                            );
+                let gd_root = VirtualPath::GoogleDrive {
+                    segments: vec![("root".into(), "Google Drive".into())],
+                };
+                let gd_root_display = gd_root.address_bar_path();
+                let gd_prefix = format!("{}/", gd_root_display);
+                if path_str == gd_root_display || path_str.starts_with(&gd_prefix) {
+                    let gd_target = state
+                        .ui
+                        .tree_view_state
+                        .item_map
+                        .values()
+                        .find(|vp| {
+                            matches!(vp, VirtualPath::GoogleDrive { .. })
+                                && vp.address_bar_path() == path_str
+                        })
+                        .cloned()
+                        .unwrap_or(gd_root);
+                    if state.services.google_drive_fs.is_none() {
+                        if DialogHelper::show_login_confirm(window, "Google Drive") {
+                            if let Some(auth) = state.services.google_drive_auth_service.clone() {
+                                state.ui.tree_view_state.pending_cloud_nav = Some(gd_target);
+                                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                                use crate::presentation::constants::msg::*;
+                                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                                AuthenticationOrchestrator::run_login(
+                                    window.0 as isize,
+                                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                                    auth,
+                                    "Google Drive",
+                                    WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+                                    WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                                );
+                            }
                         }
+                        return Some(LRESULT(0));
                     }
-                    return Some(LRESULT(0));
+                    gd_target
+                } else {
+                    virtual_path
                 }
-            }
+            } else {
+                virtual_path
+            };
 
             match PaneController::set_path(state, active_idx, virtual_path) {
                 Ok(items) => {
