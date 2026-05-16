@@ -79,6 +79,31 @@ impl KeyboardHandler {
 
             let active_idx = state.ui.pane_manager.active_pane_index;
             let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
+
+            // Google Drive: 未ログイン時はログイン確認ダイアログを表示する
+            if matches!(virtual_path, VirtualPath::GoogleDrive { .. })
+                && state.services.google_drive_fs.is_none()
+                && state.services.google_drive_auth_service.is_some()
+            {
+                if DialogHelper::show_login_confirm(window, "Google Drive") {
+                    if let Some(auth) = state.services.google_drive_auth_service.clone() {
+                        state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
+                        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                        use crate::presentation::constants::msg::*;
+                        use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                        AuthenticationOrchestrator::run_login(
+                            window.0 as isize,
+                            state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                            auth,
+                            "Google Drive",
+                            WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+                            WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                        );
+                    }
+                }
+                return Some(LRESULT(0));
+            }
+
             match PaneController::set_path(state, active_idx, virtual_path) {
                 Ok(items) => {
                     let nav_path = state.ui.pane_manager.panes[active_idx]

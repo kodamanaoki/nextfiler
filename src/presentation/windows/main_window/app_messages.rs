@@ -332,8 +332,16 @@ pub unsafe fn handle(
                         let path = gd_root.to_path_buf();
                         TreeController::populate_tree_children(state, hwnd, h_gd, &path);
                     }
+                    // アドレスバー履歴からのペンディングナビゲーションがあればそこへ、なければ GD ルート
+                    let nav_target = state
+                        .ui
+                        .tree_view_state
+                        .pending_cloud_nav
+                        .take()
+                        .filter(|p| matches!(p, VirtualPath::GoogleDrive { .. }))
+                        .unwrap_or(gd_root);
                     let active_idx = state.ui.pane_manager.active_pane_index;
-                    if let Ok(items) = PaneController::set_path(state, active_idx, gd_root) {
+                    if let Ok(items) = PaneController::set_path(state, active_idx, nav_target) {
                         let _ = PaneController::apply_items_to_active_pane(state, items, None);
                     }
                 }

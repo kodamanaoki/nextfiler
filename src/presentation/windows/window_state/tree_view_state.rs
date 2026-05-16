@@ -21,6 +21,8 @@ pub struct TreeViewState {
     pub pending_sharepoint_site: Option<(String, String)>,
     /// OneDrive ログイン後にナビゲートする種別
     pub pending_onedrive_nav: Option<OneDrivePending>,
+    /// アドレスバー等からログイン後にナビゲートするクラウドパス
+    pub pending_cloud_nav: Option<VirtualPath>,
 }
 
 impl TreeViewState {
