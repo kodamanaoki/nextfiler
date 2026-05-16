@@ -29,6 +29,16 @@ impl RegisteredFolderManager {
         }
     }
 
+    /// 表示名付きで登録フォルダーを追加する。同一パスが既にある場合は追加しない。
+    pub fn add_with_label(&self, path: String, label: Option<String>) {
+        let mut folders = self.folders.lock().unwrap_or_else(|e| e.into_inner());
+        if !folders.iter().any(|f| f.path == path) {
+            let mut folder = RegisteredFolder::new(path);
+            folder.label = label;
+            folders.push(folder);
+        }
+    }
+
     /// 登録フォルダーの一覧を返す。
     pub fn get(&self) -> Vec<RegisteredFolder> {
         self.folders

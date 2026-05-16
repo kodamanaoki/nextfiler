@@ -778,13 +778,18 @@ impl TreeController {
                 .and_then(|a| a.is_authenticated().ok())
                 .unwrap_or(false);
             if is_authed {
-                state.services.registered_folder_manager.add(url.clone());
+                let label_opt = if label.is_empty() || label == url {
+                    None
+                } else {
+                    Some(label)
+                };
+                state
+                    .services
+                    .registered_folder_manager
+                    .add_with_label(url, label_opt);
                 crate::presentation::windows::window_state::LayoutController::save_config(
                     state, None,
                 );
-                // ダミーを削除して通常展開ロジックへフォールスルーするため、
-                // folders を再取得して再帰呼び出し
-                state.services.registered_folder_manager.add(url);
                 Self::populate_sharepoint_root_children(state, hwnd, h_item);
             } else {
                 // 未ログイン: 確認ダイアログを挟んでログインを促す

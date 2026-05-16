@@ -116,12 +116,22 @@ impl KeyboardHandler {
                 if path_str == gd_root_display || path_str.starts_with(&gd_prefix) {
                     let gd_target = {
                         let tab = state.ui.pane_manager.panes[active_idx].active_tab();
-                        resolve_gd_display_path(
+                        let resolved = resolve_gd_display_path(
                             &path_str,
                             tab.navigator.get_current_path(),
                             &tab.current_items,
-                        )
-                        .unwrap_or(gd_root)
+                        );
+                        match resolved {
+                            Some(vp) => vp,
+                            None => {
+                                DialogHelper::show_error_message(
+                                    window,
+                                    &crate::fl!("error-invalid-path-title"),
+                                    &crate::fl!("error-invalid-path", message = path_str.as_str()),
+                                );
+                                return Some(LRESULT(0));
+                            }
+                        }
                     };
                     if state.services.google_drive_fs.is_none() {
                         if DialogHelper::show_login_confirm(window, "Google Drive")

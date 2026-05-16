@@ -139,12 +139,41 @@ pub unsafe fn handle(
                         TreeController::populate_onedrive_root_children(state, hwnd, h_od);
                     }
                 }
-                // Business ナビゲーション保留はクリアのみ（URL 取得に API が必要なため自動ナビゲートしない）
-                state.ui.tree_view_state.pending_onedrive_nav.take();
-                // SharePoint サイト登録ペンディングがあれば処理する
-                if let Some((url, _label)) = state.ui.tree_view_state.pending_sharepoint_site.take()
+                // Business ペンディングナビゲーション: ルート URL を API で取得してナビゲート
+                use crate::presentation::windows::window_state::tree_view_state::OneDrivePending;
+                if let Some(OneDrivePending::Business) =
+                    state.ui.tree_view_state.pending_onedrive_nav.take()
+                    && let Some(auth) = state.services.auth_service.clone()
                 {
-                    state.services.registered_folder_manager.add(url);
+                    use crate::infrastructure::onedrive_filesystem::{
+                        OneDriveFileSystem, OneDriveType,
+                    };
+                    let odb_fs = OneDriveFileSystem::new(auth, OneDriveType::Business);
+                    let root_url_opt = crate::infrastructure::async_utils::block_on_async(
+                        odb_fs.get_drive_root_url(),
+                    )
+                    .ok()
+                    .and_then(|r| r.ok());
+                    if let Some(root_url) = root_url_opt {
+                        let vpath = crate::domain::virtual_path::VirtualPath::OneDrive {
+                            url: root_url,
+                        };
+                        let active_idx = state.ui.pane_manager.active_pane_index;
+                        if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
+                            let _ =
+                                PaneController::apply_items_to_active_pane(state, items, None);
+                        }
+                    }
+                }
+                // SharePoint サイト登録ペンディングがあれば処理する
+                if let Some((url, label)) = state.ui.tree_view_state.pending_sharepoint_site.take()
+                {
+                    let label_opt = if label.is_empty() || label == url {
+                        None
+                    } else {
+                        Some(label)
+                    };
+                    state.services.registered_folder_manager.add_with_label(url, label_opt);
                     use crate::presentation::windows::window_state::LayoutController;
                     LayoutController::save_config(state, None);
                     // SP ルートのダミー経由で再展開
