@@ -10,6 +10,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 pub const SHAREPOINT_ROOT_PATH: &str = "sharepoint-root://";
 pub const SHAREPOINT_SITE_PREFIX: &str = "sharepoint-site://";
 pub const ONEDRIVE_ROOT_PATH: &str = "onedrive-root://";
+pub const ONEDRIVE_PERSONAL_PATH: &str = "onedrive-personal://";
+pub const ONEDRIVE_BUSINESS_PATH: &str = "onedrive-business://";
 
 fn site_display_name(site_url: &str) -> &str {
     site_url.rsplit('/').next().unwrap_or(site_url)
@@ -121,7 +123,7 @@ impl TreeController {
                     if matches!(path, VirtualPath::SharePoint { .. }) {
                         let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
                         if let Some(h_sp) = Self::find_tree_item_by_virtual_path(state, &sp_root) {
-                            Self::populate_sharepoint_root_children(state, h_sp);
+                            Self::populate_sharepoint_root_children(state, hwnd, h_sp);
                         }
                         // 通常サイトの場合はサイトノードも同期展開する
                         if let VirtualPath::SharePoint { url } = path
@@ -190,7 +192,7 @@ impl TreeController {
         // SharePoint 親ノードは登録済みサイトを同期的に展開する
         let path_str = path.to_string_lossy();
         if path_str == SHAREPOINT_ROOT_PATH {
-            Self::populate_sharepoint_root_children(state, h_item);
+            Self::populate_sharepoint_root_children(state, hwnd, h_item);
             return;
         }
         if let Some(site_url) = path_str.strip_prefix(SHAREPOINT_SITE_PREFIX) {
@@ -200,6 +202,71 @@ impl TreeController {
         }
         if path_str == ONEDRIVE_ROOT_PATH {
             Self::populate_onedrive_root_children(state, hwnd, h_item);
+            return;
+        }
+        // OneDrive Personal プレースホルダー: 未ログインならログイン確認、ログイン済みなら実 URL へ委譲
+        if path_str == ONEDRIVE_PERSONAL_PATH {
+            let is_authed = state
+                .services
+                .onedrive_personal_auth_service
+                .as_ref()
+                .and_then(|a| a.is_authenticated().ok())
+                .unwrap_or(false);
+            if !is_authed {
+                let confirmed =
+                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                        hwnd,
+                        "OneDrive Personal",
+                    );
+                if confirmed
+                    && let Some(auth) = state.services.onedrive_personal_auth_service.clone()
+                {
+                    state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Personal);
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        hwnd.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "OneDrive Personal",
+                        WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
+                    );
+                }
+            }
+            // ダミーをそのまま残す（ログイン後に再展開できるよう）
+            return;
+        }
+        // OneDrive Business プレースホルダー: 未ログインならログイン確認
+        if path_str == ONEDRIVE_BUSINESS_PATH {
+            let is_authed = state
+                .services
+                .onedrive_business_auth_service
+                .as_ref()
+                .and_then(|a| a.is_authenticated().ok())
+                .unwrap_or(false);
+            if !is_authed {
+                let confirmed =
+                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                        hwnd,
+                        "OneDrive Business",
+                    );
+                if confirmed && let Some(auth) = state.services.auth_service.clone() {
+                    state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Business);
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        hwnd.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "SharePoint/OneDrive Business",
+                        WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                    );
+                }
+            }
             return;
         }
         // OneDrive Personal/Business ドライブルート URL の展開
@@ -345,6 +412,29 @@ impl TreeController {
                 }
             });
         if let Some(fs_path) = gdrive_fs_path {
+            // Google Drive が未ログインの場合はログイン確認を表示する
+            if state.services.google_drive_fs.is_none() {
+                let confirmed =
+                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                        hwnd,
+                        "Google Drive",
+                    );
+                if confirmed && let Some(auth) = state.services.google_drive_auth_service.clone() {
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        hwnd.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "Google Drive",
+                        WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                    );
+                }
+                // ダミーをそのまま残す
+                return;
+            }
             if let Some(fs) = state.services.google_drive_fs.clone() {
                 let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
                     let h_child = tv.get_child(h_item);
@@ -631,9 +721,10 @@ impl TreeController {
     }
 
     /// SharePoint 親ノードの子要素を同期的に挿入する。
+    /// - 登録済みサイトが0件かつ未認証: URL 入力ダイアログを表示してログインを促す
     /// - デフォルトサイト（/sites/ なし）: ライブラリを SP 直下に配置
     /// - 通常サイト: サイトノード（sharepoint-site://）を挿入し、ライブラリはその下に遅延展開
-    pub fn populate_sharepoint_root_children(state: &mut WindowState, h_item: isize) {
+    pub fn populate_sharepoint_root_children(state: &mut WindowState, hwnd: HWND, h_item: isize) {
         let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
             let h_child = tv.get_child(h_item);
             if h_child == 0 {
@@ -647,14 +738,41 @@ impl TreeController {
             return;
         }
 
-        // 未認証の場合はダミーを削除して展開不可の状態にする
-        if state.services.sharepoint_fs.is_none() {
+        // 未認証なら登録済みサイトの有無に関わらずログインを促す
+        let is_authed = state
+            .services
+            .auth_service
+            .as_ref()
+            .and_then(|a| a.is_authenticated().ok())
+            .unwrap_or(false);
+        if !is_authed {
+            let confirmed =
+                crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                    hwnd,
+                    "SharePoint",
+                );
             if let Some(tv) = &state.ui.tree_view_state.view {
                 tv.delete_children(h_item);
+                tv.insert_item("", Some(h_item), 0, -1);
+            }
+            if confirmed && let Some(auth) = state.services.auth_service.clone() {
+                state.ui.tree_view_state.pending_sharepoint_root_expand = true;
+                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                use crate::presentation::constants::msg::*;
+                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                AuthenticationOrchestrator::run_login(
+                    hwnd.0 as isize,
+                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                    auth,
+                    "SharePoint/OneDrive Business",
+                    WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+                    WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                );
             }
             return;
         }
 
+        // 認証済み: 登録済みサイトを収集
         let folders: Vec<_> = state
             .services
             .registered_folder_manager
@@ -667,6 +785,43 @@ impl TreeController {
                 )
             })
             .collect();
+
+        // 登録済みサイトが0件のとき: URL 入力ダイアログを表示
+        if folders.is_empty() {
+            let h_font = state.ui.theme_state.h_font.unwrap_or_default();
+            let result =
+                crate::presentation::dialogs::sharepoint_site_dialog::SharepointSiteDialog::show(
+                    hwnd, h_font,
+                );
+            let Some((url, label)) = result else {
+                // キャンセル: ダミーを再挿入して展開ボタンを維持する
+                if let Some(tv) = &state.ui.tree_view_state.view {
+                    tv.delete_children(h_item);
+                    tv.insert_item("", Some(h_item), 0, -1);
+                }
+                return;
+            };
+            let label_opt = if label.is_empty() || label == url {
+                None
+            } else {
+                Some(label)
+            };
+            state
+                .services
+                .registered_folder_manager
+                .add_with_label(url, label_opt);
+            crate::presentation::windows::window_state::LayoutController::save_config(state, None);
+            Self::populate_sharepoint_root_children(state, hwnd, h_item);
+            return;
+        }
+
+        // 安全弁: sharepoint_fs が未初期化なら展開を中止する
+        if state.services.sharepoint_fs.is_none() {
+            if let Some(tv) = &state.ui.tree_view_state.view {
+                tv.delete_children(h_item);
+            }
+            return;
+        }
 
         // 挿入するアイテムを事前に収集する: (label, vpath, has_dummy_child)
         // ノードはサイト/ライブラリ単位で重複排除し、パスをライブラリルートに正規化する。
@@ -687,7 +842,10 @@ impl TreeController {
                 if items.iter().any(|(_, p, _)| p == &site_vpath) {
                     continue;
                 }
-                let display_name = site_display_name(&site_url).to_string();
+                let display_name = folder
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| site_display_name(&site_url).to_string());
                 items.push((display_name, site_vpath, true));
             } else {
                 // デフォルトサイト: ライブラリルートURLで重複排除して SP 直下に配置
@@ -850,7 +1008,18 @@ impl TreeController {
                 }
             } else {
                 // サイトノードが未存在: SP 直下に新規サイトノードを追加
-                let display_name = site_display_name(&site_url).to_string();
+                let display_name = state
+                    .services
+                    .registered_folder_manager
+                    .get()
+                    .into_iter()
+                    .find(|f| {
+                        VirtualPath::parse_sharepoint_url_parts(&f.path)
+                            .map(|(su, _, _)| su == site_url)
+                            .unwrap_or(false)
+                    })
+                    .and_then(|f| f.label.clone())
+                    .unwrap_or_else(|| site_display_name(&site_url).to_string());
                 if let Some(tv) = &state.ui.tree_view_state.view {
                     let h_site = tv.insert_item(&display_name, Some(h_sp), 0, folder_icon);
                     tv.insert_item("", Some(h_site), 0, -1);
@@ -860,7 +1029,8 @@ impl TreeController {
         }
     }
 
-    /// OneDrive 親ノードの子要素として登録済み OneDrive フォルダーを挿入する。
+    /// OneDrive 親ノードの子要素を挿入する。
+    /// Personal / Business ノードを常時表示する。未ログイン時はプレースホルダーパスを使う。
     pub fn populate_onedrive_root_children(state: &mut WindowState, hwnd: HWND, h_item: isize) {
         let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
             let h_child = tv.get_child(h_item);
@@ -887,7 +1057,8 @@ impl TreeController {
         std::thread::spawn(move || {
             let mut items: Vec<FileItem> = Vec::new();
 
-            if let Some(auth) = personal_auth
+            // Personal: 認証済みなら実ユーザー名ラベル + 実 URL、未ログインならプレースホルダー
+            let (personal_label, personal_path) = if let Some(auth) = personal_auth
                 && auth.is_authenticated().unwrap_or(false)
             {
                 let display = auth
@@ -895,18 +1066,27 @@ impl TreeController {
                     .ok()
                     .flatten()
                     .unwrap_or_else(|| "OneDrive".to_string());
-                let label = format!("{} - Personal", display);
-                items.push(FileItem::new(
-                    label,
-                    PathBuf::from("https://onedrive.live.com"),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ));
-            }
+                (
+                    format!("{} - Personal", display),
+                    "https://onedrive.live.com".to_string(),
+                )
+            } else {
+                (
+                    crate::fl!("tree-onedrive-personal"),
+                    ONEDRIVE_PERSONAL_PATH.to_string(),
+                )
+            };
+            items.push(FileItem::new(
+                personal_label,
+                PathBuf::from(personal_path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ));
 
-            if let Some(auth) = business_auth
+            // Business: 認証済みなら実 URL を API 取得、未ログインならプレースホルダー
+            let (business_label, business_path) = if let Some(auth) = business_auth
                 && auth.is_authenticated().unwrap_or(false)
             {
                 let od_fs = OneDriveFileSystem::new(auth.clone(), OneDriveType::Business);
@@ -919,17 +1099,27 @@ impl TreeController {
                     let suffix = auth
                         .get_organization_display()
                         .unwrap_or_else(|_| "Business".to_string());
-                    let label = format!("{} - {}", display, suffix);
-                    items.push(FileItem::new(
-                        label,
-                        PathBuf::from(web_url),
-                        FileType::Directory,
-                        0,
-                        None,
-                        0,
-                    ));
+                    (format!("{} - {}", display, suffix), web_url)
+                } else {
+                    (
+                        crate::fl!("tree-onedrive-business"),
+                        ONEDRIVE_BUSINESS_PATH.to_string(),
+                    )
                 }
-            }
+            } else {
+                (
+                    crate::fl!("tree-onedrive-business"),
+                    ONEDRIVE_BUSINESS_PATH.to_string(),
+                )
+            };
+            items.push(FileItem::new(
+                business_label,
+                PathBuf::from(business_path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ));
 
             let payload = Box::new(items);
             let ptr = Box::into_raw(payload);
@@ -956,9 +1146,9 @@ impl TreeController {
         });
     }
 
-    /// OneDrive 親ノードが子なし状態（ログイン前展開でダミーが削除済み）であればダミーを再追加する。
-    /// ログイン成功時に呼び出すことで、再ログイン後に展開できるようにする。
-    pub fn restore_onedrive_dummy_if_empty(state: &mut WindowState) {
+    /// OneDrive 親ノードの子ノードをリセットしてダミーを再挿入する。
+    /// ログイン成功時に呼び出すことで、再展開時に最新の認証状態が反映される。
+    pub fn refresh_onedrive_root_children(state: &mut WindowState) {
         let od_root = VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH));
         let Some(h_od) = Self::find_tree_item_by_virtual_path(state, &od_root) else {
             return;
@@ -966,9 +1156,13 @@ impl TreeController {
         let Some(tv) = &state.ui.tree_view_state.view else {
             return;
         };
-        if tv.get_child(h_od) == 0 {
-            tv.insert_item("", Some(h_od), 0, -1);
-        }
+        // delete_children は1件ずつ削除するため、選択中ノードが削除されると Win32 が
+        // 次の兄弟に選択を移して TVN_SELCHANGEDW を発火する。ログインダイアログが
+        // 連鎖しないよう、削除中は選択変更を無視する。
+        state.ui.tree_view_state.ignore_selection_change = true;
+        tv.delete_children(h_od);
+        tv.insert_item("", Some(h_od), 0, -1);
+        state.ui.tree_view_state.ignore_selection_change = false;
     }
 
     /// ツリービューで選択されているアイテムのパスを取得する

@@ -1,5 +1,9 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
+use crate::presentation::windows::window_state::tree_controller::{
+    ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
+};
+use crate::presentation::windows::window_state::tree_view_state::OneDrivePending;
 use crate::presentation::windows::window_state::{
     PaneController, SearchController, TreeController, WindowState,
 };
@@ -29,13 +33,98 @@ pub unsafe fn handle(
             let vpath_opt = state.ui.tree_view_state.item_map.get(&h_item.0).cloned();
             if let Some(vpath) = vpath_opt {
                 let active_idx = state.ui.pane_manager.active_pane_index;
-                // コンテナノード（sharepoint-root:// 等）はナビゲートしない
+                // コンテナノード（sharepoint-site:// 等）はナビゲートしない
                 if let VirtualPath::Physical(p) = &vpath {
                     let s = p.to_string_lossy();
-                    if s == "sharepoint-root://"
-                        || s.starts_with("sharepoint-site://")
-                        || s == "onedrive-root://"
-                    {
+                    if s.starts_with("sharepoint-site://") || s == "onedrive-root://" {
+                        return Some(LRESULT(0));
+                    }
+                    // SharePoint ルート: 未ログイン時はログイン確認を表示
+                    if s == "sharepoint-root://" {
+                        let is_authed = state
+                            .services
+                            .auth_service
+                            .as_ref()
+                            .and_then(|a| a.is_authenticated().ok())
+                            .unwrap_or(false);
+                        if !is_authed {
+                            let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                                window,
+                                "SharePoint",
+                            );
+                            if confirmed && let Some(auth) = state.services.auth_service.clone() {
+                                state.ui.tree_view_state.pending_sharepoint_root_expand = true;
+                                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                                use crate::presentation::constants::msg::*;
+                                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                                AuthenticationOrchestrator::run_login(
+                                    window.0 as isize,
+                                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                                    auth,
+                                    "SharePoint/OneDrive Business",
+                                    WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+                                    WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                                );
+                            }
+                        }
+                        return Some(LRESULT(0));
+                    }
+                    // OneDrive プレースホルダーノード: 未ログイン時はログイン確認を表示
+                    if s == ONEDRIVE_PERSONAL_PATH {
+                        let is_authed = state
+                            .services
+                            .onedrive_personal_auth_service
+                            .as_ref()
+                            .and_then(|a| a.is_authenticated().ok())
+                            .unwrap_or(false);
+                        if !is_authed {
+                            let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(window, "OneDrive Personal");
+                            if confirmed
+                                && let Some(auth) =
+                                    state.services.onedrive_personal_auth_service.clone()
+                            {
+                                state.ui.tree_view_state.pending_onedrive_nav =
+                                    Some(OneDrivePending::Personal);
+                                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                                use crate::presentation::constants::msg::*;
+                                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                                AuthenticationOrchestrator::run_login(
+                                    window.0 as isize,
+                                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                                    auth,
+                                    "OneDrive Personal",
+                                    WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
+                                    WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
+                                );
+                            }
+                        }
+                        return Some(LRESULT(0));
+                    }
+                    if s == ONEDRIVE_BUSINESS_PATH {
+                        let is_authed = state
+                            .services
+                            .onedrive_business_auth_service
+                            .as_ref()
+                            .and_then(|a| a.is_authenticated().ok())
+                            .unwrap_or(false);
+                        if !is_authed {
+                            let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(window, "OneDrive Business");
+                            if confirmed && let Some(auth) = state.services.auth_service.clone() {
+                                state.ui.tree_view_state.pending_onedrive_nav =
+                                    Some(OneDrivePending::Business);
+                                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                                use crate::presentation::constants::msg::*;
+                                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                                AuthenticationOrchestrator::run_login(
+                                    window.0 as isize,
+                                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                                    auth,
+                                    "SharePoint/OneDrive Business",
+                                    WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+                                    WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                                );
+                            }
+                        }
                         return Some(LRESULT(0));
                     }
                 }

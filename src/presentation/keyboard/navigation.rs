@@ -1,7 +1,7 @@
 use super::KeyboardHandler;
 use super::constants::*;
 use crate::application::smb_connection_service::SmbConnectionService;
-use crate::domain::file_system::FileType;
+use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
@@ -53,7 +53,7 @@ impl KeyboardHandler {
         }
 
         if let Some(raw_path) = path_to_navigate {
-            let path_str = Self::normalize_drive_letter_input(&raw_path);
+            let path_str = Self::normalize_drive_letter_input(raw_path.trim_end_matches('/'));
 
             // UNCパス（\\server\share）の場合は SMB 接続チェックを行う
             if path_str.starts_with(r"\\") || path_str.starts_with("//") {
@@ -79,6 +79,89 @@ impl KeyboardHandler {
 
             let active_idx = state.ui.pane_manager.active_pane_index;
             let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
+
+            // Google Drive: 未ログイン時はログイン確認ダイアログを表示する
+            if matches!(virtual_path, VirtualPath::GoogleDrive { .. })
+                && state.services.google_drive_fs.is_none()
+                && state.services.google_drive_auth_service.is_some()
+            {
+                if DialogHelper::show_login_confirm(window, "Google Drive")
+                    && let Some(auth) = state.services.google_drive_auth_service.clone()
+                {
+                    state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        window.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "Google Drive",
+                        WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                    );
+                }
+                return Some(LRESULT(0));
+            }
+
+            // 表示形式 "Google Drive/..." → GD VirtualPath に変換（ログイン済み・未済共通）
+            let virtual_path = if matches!(virtual_path, VirtualPath::Physical(_))
+                && state.services.google_drive_auth_service.is_some()
+            {
+                let gd_root = VirtualPath::GoogleDrive {
+                    segments: vec![("root".into(), "Google Drive".into())],
+                };
+                let gd_root_display = gd_root.address_bar_path();
+                let gd_prefix = format!("{}/", gd_root_display);
+                if path_str == gd_root_display || path_str.starts_with(&gd_prefix) {
+                    let gd_target = if path_str == gd_root_display {
+                        gd_root.clone()
+                    } else {
+                        let tab = state.ui.pane_manager.panes[active_idx].active_tab();
+                        let resolved = resolve_gd_display_path(
+                            &path_str,
+                            tab.navigator.get_current_path(),
+                            &tab.current_items,
+                        );
+                        match resolved {
+                            Some(vp) => vp,
+                            None => {
+                                DialogHelper::show_error_message(
+                                    window,
+                                    &crate::fl!("error-invalid-path-title"),
+                                    &crate::fl!("error-invalid-path", message = path_str.as_str()),
+                                );
+                                return Some(LRESULT(0));
+                            }
+                        }
+                    };
+                    if state.services.google_drive_fs.is_none() {
+                        if DialogHelper::show_login_confirm(window, "Google Drive")
+                            && let Some(auth) = state.services.google_drive_auth_service.clone()
+                        {
+                            state.ui.tree_view_state.pending_cloud_nav = Some(gd_target);
+                            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                            use crate::presentation::constants::msg::*;
+                            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                            AuthenticationOrchestrator::run_login(
+                                window.0 as isize,
+                                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                                auth,
+                                "Google Drive",
+                                WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+                                WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                            );
+                        }
+                        return Some(LRESULT(0));
+                    }
+                    gd_target
+                } else {
+                    virtual_path
+                }
+            } else {
+                virtual_path
+            };
+
             match PaneController::set_path(state, active_idx, virtual_path) {
                 Ok(items) => {
                     let nav_path = state.ui.pane_manager.panes[active_idx]
@@ -127,6 +210,7 @@ impl KeyboardHandler {
                     }
 
                     let _ = PaneController::apply_items_to_active_pane(state, items, None);
+                    TreeController::sync_tree_with_current_path(state, window);
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .list_view
@@ -636,4 +720,58 @@ impl KeyboardHandler {
         }
         Some(LRESULT(0))
     }
+}
+
+/// 表示形式パス ("Google Drive/ABC") を、現在ペインの情報だけで GD VirtualPath に解決する。
+///
+/// - 完全一致: current_path をそのまま返す
+/// - 祖先パス: current_path の segments を切り詰めて返す
+/// - 直接子パス: current_items から一致する FileItem の ID を使って返す
+/// - 解決不能: None（呼び出し元が gd_root にフォールバック）
+fn resolve_gd_display_path(
+    path_str: &str,
+    current_path: &VirtualPath,
+    current_items: &[FileItem],
+) -> Option<VirtualPath> {
+    let VirtualPath::GoogleDrive {
+        segments: current_segs,
+    } = current_path
+    else {
+        return None;
+    };
+
+    // 完全一致
+    if current_path.address_bar_path() == path_str {
+        return Some(current_path.clone());
+    }
+
+    // 祖先パス: target の "/" 区切り数が current より少ない
+    let target_depth = path_str.split('/').count();
+    if target_depth < current_segs.len() {
+        let candidate = VirtualPath::GoogleDrive {
+            segments: current_segs[..target_depth].to_vec(),
+        };
+        if candidate.address_bar_path() == path_str {
+            return Some(candidate);
+        }
+    }
+
+    // 直接子パス: current_display + "/" で始まり、さらに "/" を含まない
+    let current_display = current_path.address_bar_path();
+    let gd_prefix = format!("{}/", current_display);
+    if let Some(child_name) = path_str.strip_prefix(&gd_prefix)
+        && !child_name.contains('/')
+        && let Some(item) = current_items.iter().find(|i| i.name == child_name)
+    {
+        let raw_path = item.path.to_string_lossy();
+        let child_id = raw_path
+            .strip_prefix("gdrive://")
+            .unwrap_or(&raw_path)
+            .to_string();
+        let mut new_segs = current_segs.clone();
+        new_segs.push((child_id, child_name.to_string()));
+        return Some(VirtualPath::GoogleDrive { segments: new_segs });
+    }
+
+    None
 }
