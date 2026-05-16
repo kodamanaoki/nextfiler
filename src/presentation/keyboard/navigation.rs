@@ -129,10 +129,7 @@ impl KeyboardHandler {
                                 DialogHelper::show_error_message(
                                     window,
                                     &crate::fl!("error-invalid-path-title"),
-                                    &crate::fl!(
-                                        "error-invalid-path",
-                                        message = path_str.as_str()
-                                    ),
+                                    &crate::fl!("error-invalid-path", message = path_str.as_str()),
                                 );
                                 return Some(LRESULT(0));
                             }
