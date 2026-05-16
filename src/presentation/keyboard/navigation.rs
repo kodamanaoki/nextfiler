@@ -53,7 +53,7 @@ impl KeyboardHandler {
         }
 
         if let Some(raw_path) = path_to_navigate {
-            let path_str = Self::normalize_drive_letter_input(&raw_path);
+            let path_str = Self::normalize_drive_letter_input(raw_path.trim_end_matches('/'));
 
             // UNCパス（\\server\share）の場合は SMB 接続チェックを行う
             if path_str.starts_with(r"\\") || path_str.starts_with("//") {
@@ -194,6 +194,7 @@ impl KeyboardHandler {
                     }
 
                     let _ = PaneController::apply_items_to_active_pane(state, items, None);
+                    TreeController::sync_tree_with_current_path(state, window);
                     if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .list_view
