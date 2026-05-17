@@ -5,9 +5,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_FMT, LVCF_TEXT,
-    LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETSELECTEDCOUNT,
-    LVM_GETSELECTIONMARK, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LIST_VIEW_ITEM_STATE_FLAGS, LVM_DELETEALLITEMS,
+    LVM_GETITEMCOUNT, LVM_GETSELECTEDCOUNT, LVM_GETSELECTIONMARK, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
+    LVM_SETITEMW, LVIS_FOCUSED, LVIS_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
     LVS_REPORT, LVS_SHOWSELALWAYS, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -68,6 +69,19 @@ fn service_name(path: &str) -> String {
         VirtualPath::GoogleDrive { .. } => crate::fl!("cloud-connections-service-google-drive"),
         _ => crate::fl!("cloud-connections-service-other"),
     }
+}
+
+/// Google Drive パスを web URL 形式に変換する。その他のパスはそのまま返す。
+fn cloud_path_display(folder: &RegisteredFolder) -> String {
+    if let VirtualPath::GoogleDrive { segments } = VirtualPath::from_string(&folder.path) {
+        if let Some((id, _)) = segments.last() {
+            if id == "root" {
+                return "https://drive.google.com/drive/my-drive".to_string();
+            }
+            return format!("https://drive.google.com/drive/folders/{}", id);
+        }
+    }
+    folder.path.clone()
 }
 
 /// label が設定されている場合はそれを優先。Google Drive は id:name 形式から name を抽出する。
@@ -234,7 +248,7 @@ impl DialogState {
             for (row, (_, folder)) in entries.iter().enumerate() {
                 let svc = service_name(&folder.path);
                 let label = cloud_display_name(folder);
-                let path = folder.path.clone();
+                let path = cloud_path_display(folder);
 
                 let cols = [svc, label, path];
                 for (col_idx, text) in cols.iter().enumerate() {
@@ -275,6 +289,28 @@ impl DialogState {
             }
         }
         Self::update_button_states(window);
+    }
+
+    fn select_item(window: HWND, row: usize) {
+        unsafe {
+            let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else { return };
+            let count = SendMessageW(lv, LVM_GETITEMCOUNT, None, None).0;
+            if count <= 0 || row >= count as usize {
+                return;
+            }
+            let flags = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+            let mut item = LVITEMW {
+                stateMask: flags,
+                state: flags,
+                ..Default::default()
+            };
+            SendMessageW(
+                lv,
+                LVM_SETITEMSTATE,
+                Some(WPARAM(row)),
+                Some(LPARAM(&mut item as *mut _ as isize)),
+            );
+        }
     }
 
     fn update_button_states(window: HWND) {
@@ -385,6 +421,7 @@ impl DialogHandler for DialogState {
         }
         self.resize_controls(window);
         self.refresh_list(window);
+        Self::select_item(window, 0);
         LRESULT(0)
     }
 
