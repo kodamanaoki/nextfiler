@@ -24,7 +24,6 @@ const ID_URL_LABEL: i32 = 101;
 const ID_URL_EDIT: i32 = 102;
 const ID_NAME_LABEL: i32 = 103;
 const ID_NAME_EDIT: i32 = 104;
-const ID_NAME_HINT: i32 = 105;
 const ID_OK_BTN: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
@@ -33,24 +32,23 @@ const MARGIN: i32 = 20;
 const FIELD_X: i32 = MARGIN;
 const FIELD_W: i32 = DIALOG_WIDTH - MARGIN * 2;
 const EDIT_H: i32 = 22;
-const LABEL_H: i32 = 16;
+const LABEL_H: i32 = 18;
+/// ラベルとエディットの縦方向ギャップ
+const LABEL_EDIT_GAP: i32 = 4;
 
 const URL_LABEL_Y: i32 = 12;
-const URL_EDIT_Y: i32 = URL_LABEL_Y + LABEL_H + 2;
+const URL_EDIT_Y: i32 = URL_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
 const NAME_LABEL_Y: i32 = URL_EDIT_Y + EDIT_H + 14;
-const NAME_EDIT_Y: i32 = NAME_LABEL_Y + LABEL_H + 2;
-const HINT_Y: i32 = NAME_EDIT_Y + EDIT_H + 6;
-const HINT_H: i32 = 30;
-const BUTTON_Y: i32 = HINT_Y + HINT_H + 12;
+const NAME_EDIT_Y: i32 = NAME_LABEL_Y + LABEL_H + LABEL_EDIT_GAP;
+const BUTTON_Y: i32 = NAME_EDIT_Y + EDIT_H + 20;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12;
 
-const ALL_CONTROL_IDS: [i32; 7] = [
+const ALL_CONTROL_IDS: [i32; 6] = [
     ID_URL_LABEL,
     ID_URL_EDIT,
     ID_NAME_LABEL,
     ID_NAME_EDIT,
-    ID_NAME_HINT,
     ID_OK_BTN,
     ID_CANCEL_BTN,
 ];
@@ -96,12 +94,6 @@ impl DialogState {
             .style(edit_style)
             .rect(FIELD_X, NAME_EDIT_Y, FIELD_W, EDIT_H)
             .id(ID_NAME_EDIT)
-            .build()?;
-        // ヒントテキスト
-        ControlBuilder::new(window, dpi)
-            .text(&crate::fl!("cloud-connection-edit-name-hint"))
-            .rect(FIELD_X, HINT_Y, FIELD_W, HINT_H)
-            .id(ID_NAME_HINT)
             .build()?;
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
@@ -252,7 +244,6 @@ impl DialogHandler for DialogState {
             (ID_URL_EDIT,   FIELD_X, URL_EDIT_Y,   FIELD_W, EDIT_H),
             (ID_NAME_LABEL, FIELD_X, NAME_LABEL_Y, FIELD_W, LABEL_H),
             (ID_NAME_EDIT,  FIELD_X, NAME_EDIT_Y,  FIELD_W, EDIT_H),
-            (ID_NAME_HINT,  FIELD_X, HINT_Y,       FIELD_W, HINT_H),
         ];
 
         unsafe {

@@ -288,7 +288,6 @@ cloud-connection-edit-title-add = 接続先を追加
 cloud-connection-edit-title-edit = 接続先を編集
 cloud-connection-edit-label-url = URL:
 cloud-connection-edit-label-name = 表示名（省略可）:
-cloud-connection-edit-name-hint = ツリービューのノード名として表示されます。空欄の場合は URL から自動生成されます。
 cloud-connections-service-sharepoint = SharePoint
 cloud-connections-service-onedrive = OneDrive
 cloud-connections-service-google-drive = Google Drive

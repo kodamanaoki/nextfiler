@@ -288,7 +288,6 @@ cloud-connection-edit-title-add = Add Connection
 cloud-connection-edit-title-edit = Edit Connection
 cloud-connection-edit-label-url = URL:
 cloud-connection-edit-label-name = Display Name (optional):
-cloud-connection-edit-name-hint = Shown as the node label in the tree view. Derived from the URL if left empty.
 cloud-connections-service-sharepoint = SharePoint
 cloud-connections-service-onedrive = OneDrive
 cloud-connections-service-google-drive = Google Drive
