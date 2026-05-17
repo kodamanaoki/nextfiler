@@ -422,6 +422,11 @@ impl DialogHandler for DialogState {
         self.resize_controls(window);
         self.refresh_list(window);
         Self::select_item(window, 0);
+        unsafe {
+            if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(lv));
+            }
+        }
         LRESULT(0)
     }
 
