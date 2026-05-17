@@ -1157,6 +1157,17 @@ impl TreeController {
             if let Some(tv) = &state.ui.tree_view_state.view {
                 state.ui.tree_view_state.ignore_selection_change = true;
                 tv.delete_children(h_sp);
+                // 展開済みノードを明示的に折りたたんでからダミー挿入（expanded状態で空行が残るのを防ぐ）
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                        tv.get_handle(),
+                        windows::Win32::UI::Controls::TVM_EXPAND,
+                        Some(windows::Win32::Foundation::WPARAM(
+                            windows::Win32::UI::Controls::TVE_COLLAPSE.0 as usize,
+                        )),
+                        Some(windows::Win32::Foundation::LPARAM(h_sp)),
+                    );
+                }
                 tv.insert_item("", Some(h_sp), 0, -1);
                 state.ui.tree_view_state.ignore_selection_change = false;
             }
@@ -1171,6 +1182,16 @@ impl TreeController {
             if let Some(tv) = &state.ui.tree_view_state.view {
                 state.ui.tree_view_state.ignore_selection_change = true;
                 tv.delete_children(h_gd);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                        tv.get_handle(),
+                        windows::Win32::UI::Controls::TVM_EXPAND,
+                        Some(windows::Win32::Foundation::WPARAM(
+                            windows::Win32::UI::Controls::TVE_COLLAPSE.0 as usize,
+                        )),
+                        Some(windows::Win32::Foundation::LPARAM(h_gd)),
+                    );
+                }
                 tv.insert_item("", Some(h_gd), 0, -1);
                 state.ui.tree_view_state.ignore_selection_change = false;
             }
@@ -1190,6 +1211,16 @@ impl TreeController {
         // 連鎖しないよう、削除中は選択変更を無視する。
         state.ui.tree_view_state.ignore_selection_change = true;
         tv.delete_children(h_od);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                tv.get_handle(),
+                windows::Win32::UI::Controls::TVM_EXPAND,
+                Some(windows::Win32::Foundation::WPARAM(
+                    windows::Win32::UI::Controls::TVE_COLLAPSE.0 as usize,
+                )),
+                Some(windows::Win32::Foundation::LPARAM(h_od)),
+            );
+        }
         tv.insert_item("", Some(h_od), 0, -1);
         state.ui.tree_view_state.ignore_selection_change = false;
     }
