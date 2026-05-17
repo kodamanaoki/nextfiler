@@ -24,25 +24,33 @@ const ID_URL_LABEL: i32 = 101;
 const ID_URL_EDIT: i32 = 102;
 const ID_NAME_LABEL: i32 = 103;
 const ID_NAME_EDIT: i32 = 104;
+const ID_NAME_HINT: i32 = 105;
 const ID_OK_BTN: i32 = id::ID_OK;
 const ID_CANCEL_BTN: i32 = id::ID_CANCEL;
 
-const MARGIN_LEFT: i32 = 20;
-const LABEL_WIDTH: i32 = 120;
-const EDIT_X: i32 = 148;
-const EDIT_WIDTH: i32 = DIALOG_WIDTH - 12 - EDIT_X;
-const EDIT_HEIGHT: i32 = 22;
-const URL_Y: i32 = 20;
-const NAME_Y: i32 = 55;
-const BUTTON_Y: i32 = 103;
+const MARGIN: i32 = 20;
+/// ラベル・エディット共通の x 座標と幅
+const FIELD_X: i32 = MARGIN;
+const FIELD_W: i32 = DIALOG_WIDTH - MARGIN * 2;
+const EDIT_H: i32 = 22;
+const LABEL_H: i32 = 16;
+
+const URL_LABEL_Y: i32 = 12;
+const URL_EDIT_Y: i32 = URL_LABEL_Y + LABEL_H + 2;
+const NAME_LABEL_Y: i32 = URL_EDIT_Y + EDIT_H + 14;
+const NAME_EDIT_Y: i32 = NAME_LABEL_Y + LABEL_H + 2;
+const HINT_Y: i32 = NAME_EDIT_Y + EDIT_H + 6;
+const HINT_H: i32 = 30;
+const BUTTON_Y: i32 = HINT_Y + HINT_H + 12;
 const BUTTON_AREA_TOP: i32 = BUTTON_Y - BUTTON_AREA_TOP_MARGIN;
 const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + 30 + 12;
 
-const ALL_CONTROL_IDS: [i32; 6] = [
+const ALL_CONTROL_IDS: [i32; 7] = [
     ID_URL_LABEL,
     ID_URL_EDIT,
     ID_NAME_LABEL,
     ID_NAME_EDIT,
+    ID_NAME_HINT,
     ID_OK_BTN,
     ID_CANCEL_BTN,
 ];
@@ -60,30 +68,40 @@ impl DialogState {
     fn create_controls(window: HWND, h_font: HFONT, dpi: u32) -> anyhow::Result<()> {
         let edit_style = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
 
+        // URL ラベル（フィールド上）
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("cloud-connection-edit-label-url"))
-            .rect(MARGIN_LEFT, URL_Y + 2, LABEL_WIDTH, 20)
+            .rect(FIELD_X, URL_LABEL_Y, FIELD_W, LABEL_H)
             .id(ID_URL_LABEL)
             .build()?;
+        // URL エディット
         ControlBuilder::new(window, dpi)
             .class(w!("EDIT"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
             .style(edit_style)
-            .rect(EDIT_X, URL_Y, EDIT_WIDTH, EDIT_HEIGHT)
+            .rect(FIELD_X, URL_EDIT_Y, FIELD_W, EDIT_H)
             .id(ID_URL_EDIT)
             .build()?;
 
+        // 表示名ラベル（フィールド上）
         ControlBuilder::new(window, dpi)
             .text(&crate::fl!("cloud-connection-edit-label-name"))
-            .rect(MARGIN_LEFT, NAME_Y + 2, LABEL_WIDTH, 20)
+            .rect(FIELD_X, NAME_LABEL_Y, FIELD_W, LABEL_H)
             .id(ID_NAME_LABEL)
             .build()?;
+        // 表示名エディット
         ControlBuilder::new(window, dpi)
             .class(w!("EDIT"))
             .ex_style(WINDOW_EX_STYLE(WS_EX_CLIENTEDGE.0))
             .style(edit_style)
-            .rect(EDIT_X, NAME_Y, EDIT_WIDTH, EDIT_HEIGHT)
+            .rect(FIELD_X, NAME_EDIT_Y, FIELD_W, EDIT_H)
             .id(ID_NAME_EDIT)
+            .build()?;
+        // ヒントテキスト
+        ControlBuilder::new(window, dpi)
+            .text(&crate::fl!("cloud-connection-edit-name-hint"))
+            .rect(FIELD_X, HINT_Y, FIELD_W, HINT_H)
+            .id(ID_NAME_HINT)
             .build()?;
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_WIDTH, dpi), 2, dpi);
@@ -230,10 +248,11 @@ impl DialogHandler for DialogState {
         let (x_ok, x_cancel) = (btn_xs[0], btn_xs[1]);
 
         let controls: &[(i32, i32, i32, i32, i32)] = &[
-            (ID_URL_LABEL, MARGIN_LEFT, URL_Y + 2, LABEL_WIDTH, 20),
-            (ID_URL_EDIT, EDIT_X, URL_Y, EDIT_WIDTH, EDIT_HEIGHT),
-            (ID_NAME_LABEL, MARGIN_LEFT, NAME_Y + 2, LABEL_WIDTH, 20),
-            (ID_NAME_EDIT, EDIT_X, NAME_Y, EDIT_WIDTH, EDIT_HEIGHT),
+            (ID_URL_LABEL,  FIELD_X, URL_LABEL_Y,  FIELD_W, LABEL_H),
+            (ID_URL_EDIT,   FIELD_X, URL_EDIT_Y,   FIELD_W, EDIT_H),
+            (ID_NAME_LABEL, FIELD_X, NAME_LABEL_Y, FIELD_W, LABEL_H),
+            (ID_NAME_EDIT,  FIELD_X, NAME_EDIT_Y,  FIELD_W, EDIT_H),
+            (ID_NAME_HINT,  FIELD_X, HINT_Y,       FIELD_W, HINT_H),
         ];
 
         unsafe {
@@ -252,23 +271,15 @@ impl DialogHandler for DialogState {
             }
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_OK_BTN) {
                 let _ = SetWindowPos(
-                    ctrl,
-                    None,
-                    x_ok,
-                    s(BUTTON_Y, dpi),
-                    s(96, dpi),
-                    s(30, dpi),
+                    ctrl, None,
+                    x_ok, s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_CANCEL_BTN) {
                 let _ = SetWindowPos(
-                    ctrl,
-                    None,
-                    x_cancel,
-                    s(BUTTON_Y, dpi),
-                    s(96, dpi),
-                    s(30, dpi),
+                    ctrl, None,
+                    x_cancel, s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }

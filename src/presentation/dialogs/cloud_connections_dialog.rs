@@ -13,9 +13,9 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_NOTIFY, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    GetClientRect, GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY, WM_SIZE, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -41,10 +41,14 @@ const LISTVIEW_Y: i32 = 12;
 const LISTVIEW_WIDTH: i32 = DIALOG_CLIENT_WIDTH - MARGIN_H * 2;
 const LISTVIEW_HEIGHT: i32 = 200;
 const LISTVIEW_COL_WIDTHS: [i32; 3] = [100, 140, 220];
-const BUTTON_AREA_TOP_Y: i32 = LISTVIEW_Y + LISTVIEW_HEIGHT + 12;
-const BUTTON_Y: i32 = BUTTON_AREA_TOP_Y + 12;
 const BUTTON_H: i32 = 30;
-const DIALOG_CLIENT_HEIGHT: i32 = BUTTON_Y + BUTTON_H + 12;
+/// ボタン下マージン
+const BUTTON_BOTTOM: i32 = 12;
+/// ボタン上のセパレータ〜ボタン間マージン
+const BUTTON_TOP_MARGIN: i32 = 12;
+/// 初期ダイアログ高さ
+const DIALOG_CLIENT_HEIGHT: i32 =
+    LISTVIEW_Y + LISTVIEW_HEIGHT + BUTTON_TOP_MARGIN + BUTTON_TOP_MARGIN + BUTTON_H + BUTTON_BOTTOM;
 
 const ALL_CONTROL_IDS: [i32; 5] = [
     ID_LISTVIEW, ID_BTN_ADD, ID_BTN_EDIT, ID_BTN_DELETE, ID_BTN_CLOSE,
@@ -66,6 +70,21 @@ fn service_name(path: &str) -> String {
     }
 }
 
+/// label が設定されている場合はそれを優先。Google Drive は id:name 形式から name を抽出する。
+fn cloud_display_name(folder: &RegisteredFolder) -> String {
+    if let Some(label) = &folder.label {
+        return label.clone();
+    }
+    if let VirtualPath::GoogleDrive { segments } = VirtualPath::from_string(&folder.path) {
+        if let Some((_, name)) = segments.last() {
+            if !name.is_empty() {
+                return name.clone();
+            }
+        }
+    }
+    folder.display_label()
+}
+
 /// cloud エントリのみを working_folders から抽出し (working_index, folder) のペアを返す。
 fn cloud_entries(folders: &[RegisteredFolder]) -> Vec<(usize, RegisteredFolder)> {
     folders
@@ -82,6 +101,8 @@ struct DialogState {
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
+    client_w: i32,
+    client_h: i32,
 }
 
 impl DialogState {
@@ -150,18 +171,56 @@ impl DialogState {
             (crate::fl!("cloud-connections-btn-delete"), ID_BTN_DELETE),
             (crate::fl!("common-close"), ID_BTN_CLOSE),
         ];
+        let btn_y = s(DIALOG_CLIENT_HEIGHT - BUTTON_BOTTOM - BUTTON_H, dpi);
         for ((label, ctrl_id), x) in btn_labels.iter().zip(btn_xs.iter()) {
             ControlBuilder::new(window, dpi)
                 .class(w!("BUTTON"))
                 .text(label)
                 .style(WS_CHILD | WS_VISIBLE | WS_TABSTOP)
-                .rect_raw(*x, s(BUTTON_Y, dpi), s(96, dpi), s(BUTTON_H, dpi))
+                .rect_raw(*x, btn_y, s(96, dpi), s(BUTTON_H, dpi))
                 .id(*ctrl_id)
                 .build()?;
         }
 
         DialogHelper::apply_font_to_controls(window, &ALL_CONTROL_IDS, h_font);
         Ok(())
+    }
+
+    /// ウィンドウサイズ変更時にコントロールを再配置する。
+    fn resize_controls(&self, window: HWND) {
+        let dpi = self.dpi;
+        let client_w = self.client_w;
+        let client_h = self.client_h;
+        if client_w == 0 || client_h == 0 {
+            return;
+        }
+        let button_bar_h = s(BUTTON_H + BUTTON_BOTTOM + BUTTON_TOP_MARGIN, dpi);
+        let lv_h = (client_h - s(LISTVIEW_Y, dpi) - button_bar_h).max(s(20, dpi));
+        let lv_w = client_w - s(MARGIN_H * 2, dpi);
+        let btn_y = client_h - s(BUTTON_H + BUTTON_BOTTOM, dpi);
+
+        unsafe {
+            if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
+                let _ = SetWindowPos(
+                    lv, None,
+                    s(LISTVIEW_X, dpi), s(LISTVIEW_Y, dpi),
+                    lv_w, lv_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let btn_xs = DialogHelper::calc_right_aligned_buttons(client_w, 4, dpi);
+            let btn_ids = [ID_BTN_ADD, ID_BTN_EDIT, ID_BTN_DELETE, ID_BTN_CLOSE];
+            for (ctrl_id, x) in btn_ids.iter().zip(btn_xs.iter()) {
+                if let Ok(btn) = GetDlgItem(Some(window), *ctrl_id) {
+                    let _ = SetWindowPos(
+                        btn, None,
+                        *x, btn_y,
+                        s(96, dpi), s(BUTTON_H, dpi),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
     }
 
     fn refresh_list(&self, window: HWND) {
@@ -174,7 +233,7 @@ impl DialogState {
             let entries = cloud_entries(&self.working_folders);
             for (row, (_, folder)) in entries.iter().enumerate() {
                 let svc = service_name(&folder.path);
-                let label = folder.display_label().to_string();
+                let label = cloud_display_name(folder);
                 let path = folder.path.clone();
 
                 let cols = [svc, label, path];
@@ -251,7 +310,6 @@ impl DialogState {
         if let Some((new_path, new_label)) =
             CloudConnectionEditDialog::show(window, self.h_font, None, None)
         {
-            // 重複チェック
             if self.working_folders.iter().any(|f| f.path == new_path) {
                 return;
             }
@@ -277,7 +335,6 @@ impl DialogState {
             Some(&folder.path),
             Some(initial_label),
         ) {
-            // パスが変わった場合、別エントリと重複していないか確認
             if new_path != self.working_folders[working_idx].path
                 && self.working_folders.iter().any(|f| f.path == new_path)
             {
@@ -307,7 +364,10 @@ impl DialogHandler for DialogState {
     }
 
     fn button_area_top(&self) -> Option<i32> {
-        Some(s(BUTTON_AREA_TOP_Y, self.dpi))
+        if self.client_h == 0 {
+            return None;
+        }
+        Some(self.client_h - s(BUTTON_H + BUTTON_BOTTOM + BUTTON_TOP_MARGIN, self.dpi))
     }
 
     fn on_create(&mut self, window: HWND) -> LRESULT {
@@ -316,6 +376,14 @@ impl DialogHandler for DialogState {
             DialogHelper::restore_parent_and_close(window);
             return LRESULT(0);
         }
+        unsafe {
+            let mut rect = RECT::default();
+            if GetClientRect(window, &mut rect).is_ok() {
+                self.client_w = rect.right - rect.left;
+                self.client_h = rect.bottom - rect.top;
+            }
+        }
+        self.resize_controls(window);
         self.refresh_list(window);
         LRESULT(0)
     }
@@ -364,46 +432,17 @@ impl DialogHandler for DialogState {
                 suggested_rect.bottom - suggested_rect.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-        }
-
-        let dpi = new_dpi;
-        unsafe {
+            // WM_SIZE がコントロール再配置を行うので、列幅のみここで更新する
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
-                let _ = SetWindowPos(
-                    lv,
-                    None,
-                    s(LISTVIEW_X, dpi),
-                    s(LISTVIEW_Y, dpi),
-                    s(LISTVIEW_WIDTH, dpi),
-                    s(LISTVIEW_HEIGHT, dpi),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
                 for (i, &w) in LISTVIEW_COL_WIDTHS.iter().enumerate() {
                     SendMessageW(
                         lv,
                         LVM_SETCOLUMNWIDTH,
                         Some(WPARAM(i)),
-                        Some(LPARAM(s(w, dpi) as isize)),
+                        Some(LPARAM(s(w, new_dpi) as isize)),
                     );
                 }
             }
-
-            let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 4, dpi);
-            let btn_ids = [ID_BTN_ADD, ID_BTN_EDIT, ID_BTN_DELETE, ID_BTN_CLOSE];
-            for (ctrl_id, x) in btn_ids.iter().zip(btn_xs.iter()) {
-                if let Ok(btn) = GetDlgItem(Some(window), *ctrl_id) {
-                    let _ = SetWindowPos(
-                        btn,
-                        None,
-                        *x,
-                        s(BUTTON_Y, dpi),
-                        s(96, dpi),
-                        s(BUTTON_H, dpi),
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                }
-            }
-            let _ = InvalidateRect(Some(window), None, true);
         }
 
         LRESULT(0)
@@ -423,10 +462,24 @@ impl DialogHandler for DialogState {
         window: HWND,
         message: u32,
         _wparam: WPARAM,
-        _lparam: LPARAM,
+        lparam: LPARAM,
     ) -> Option<LRESULT> {
         if message == WM_NOTIFY {
             Self::update_button_states(window);
+            return None;
+        }
+        if message == WM_SIZE {
+            let new_w = (lparam.0 & 0xFFFF) as i32;
+            let new_h = ((lparam.0 >> 16) & 0xFFFF) as i32;
+            if new_w > 0 && new_h > 0 {
+                self.client_w = new_w;
+                self.client_h = new_h;
+                self.resize_controls(window);
+                unsafe {
+                    let _ = InvalidateRect(Some(window), None, true);
+                }
+            }
+            return Some(LRESULT(0));
         }
         None
     }
@@ -448,6 +501,8 @@ impl CloudConnectionsDialog {
             h_font,
             owned_font: None,
             dpi,
+            client_w: 0,
+            client_h: 0,
         }));
         let state_ptr = Rc::into_raw(state.clone());
         let title = crate::fl!("cloud-connections-dialog-title");
@@ -458,7 +513,7 @@ impl CloudConnectionsDialog {
             title: &title,
             width: s(DIALOG_CLIENT_WIDTH, dpi),
             height: s(DIALOG_CLIENT_HEIGHT, dpi),
-            style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_BORDER,
+            style: WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_THICKFRAME,
             ex_style: WINDOW_EX_STYLE::default(),
             wnd_proc: dialog_wnd_proc::<DialogState>,
             state_ptr: state_ptr as *mut _,
