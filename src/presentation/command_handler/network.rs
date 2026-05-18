@@ -6,8 +6,8 @@ use crate::presentation::dialogs::cloud_connections_dialog::CloudConnectionsDial
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::dialogs::smb_connections_dialog::SmbConnectionsDialog;
-use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
 use crate::presentation::windows::window_state::tree_controller::TreeController;
+use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
 use windows::Win32::Foundation::{HWND, LRESULT};
 
 pub struct NetworkHandler;
@@ -290,7 +290,8 @@ impl NetworkHandler {
 
     fn handle_cloud_manage(window: HWND, state: &mut WindowState) {
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
-        let changed = CloudConnectionsDialog::show(window, h_font, &state.services.registered_folder_manager);
+        let changed =
+            CloudConnectionsDialog::show(window, h_font, &state.services.registered_folder_manager);
         if changed {
             LayoutController::save_config(state, None);
             TreeController::refresh_cloud_roots(state);

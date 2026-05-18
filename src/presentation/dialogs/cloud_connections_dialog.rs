@@ -4,19 +4,19 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HFONT, InvalidateRect};
 use windows::Win32::UI::Controls::{
-    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LVCF_FMT, LVCF_TEXT,
-    LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVITEMW, LIST_VIEW_ITEM_STATE_FLAGS, LVM_DELETEALLITEMS,
-    LVM_GETITEMCOUNT, LVM_GETSELECTEDCOUNT, LVM_GETSELECTIONMARK, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE,
-    LVM_SETITEMW, LVIS_FOCUSED, LVIS_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
-    LVS_REPORT, LVS_SHOWSELALWAYS, WC_LISTVIEWW,
+    ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
+    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
+    LVM_DELETEALLITEMS, LVM_GETITEMCOUNT, LVM_GETSELECTEDCOUNT, LVM_GETSELECTIONMARK,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMSTATE, LVM_SETITEMW, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_REPORT,
+    LVS_SHOWSELALWAYS, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetWindowPos,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY, WM_SIZE, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_NOTIFY, WM_SIZE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_THICKFRAME, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -26,7 +26,9 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::id;
 use crate::presentation::dialogs::cloud_connection_edit_dialog::CloudConnectionEditDialog;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
-use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreateParams, scale_to_dpi as s};
+use crate::presentation::dialogs::dialog_helper::{
+    DialogHelper, WindowCreateParams, scale_to_dpi as s,
+};
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
 const ID_LISTVIEW: i32 = 101;
@@ -52,13 +54,19 @@ const DIALOG_CLIENT_HEIGHT: i32 =
     LISTVIEW_Y + LISTVIEW_HEIGHT + BUTTON_TOP_MARGIN + BUTTON_TOP_MARGIN + BUTTON_H + BUTTON_BOTTOM;
 
 const ALL_CONTROL_IDS: [i32; 5] = [
-    ID_LISTVIEW, ID_BTN_ADD, ID_BTN_EDIT, ID_BTN_DELETE, ID_BTN_CLOSE,
+    ID_LISTVIEW,
+    ID_BTN_ADD,
+    ID_BTN_EDIT,
+    ID_BTN_DELETE,
+    ID_BTN_CLOSE,
 ];
 
 fn is_cloud_path(path: &str) -> bool {
     matches!(
         VirtualPath::from_string(path),
-        VirtualPath::SharePoint { .. } | VirtualPath::OneDrive { .. } | VirtualPath::GoogleDrive { .. }
+        VirtualPath::SharePoint { .. }
+            | VirtualPath::OneDrive { .. }
+            | VirtualPath::GoogleDrive { .. }
     )
 }
 
@@ -73,13 +81,13 @@ fn service_name(path: &str) -> String {
 
 /// Google Drive パスを web URL 形式に変換する。その他のパスはそのまま返す。
 fn cloud_path_display(folder: &RegisteredFolder) -> String {
-    if let VirtualPath::GoogleDrive { segments } = VirtualPath::from_string(&folder.path) {
-        if let Some((id, _)) = segments.last() {
-            if id == "root" {
-                return "https://drive.google.com/drive/my-drive".to_string();
-            }
-            return format!("https://drive.google.com/drive/folders/{}", id);
+    if let VirtualPath::GoogleDrive { segments } = VirtualPath::from_string(&folder.path)
+        && let Some((id, _)) = segments.last()
+    {
+        if id == "root" {
+            return "https://drive.google.com/drive/my-drive".to_string();
         }
+        return format!("https://drive.google.com/drive/folders/{}", id);
     }
     folder.path.clone()
 }
@@ -89,12 +97,11 @@ fn cloud_display_name(folder: &RegisteredFolder) -> String {
     if let Some(label) = &folder.label {
         return label.clone();
     }
-    if let VirtualPath::GoogleDrive { segments } = VirtualPath::from_string(&folder.path) {
-        if let Some((_, name)) = segments.last() {
-            if !name.is_empty() {
-                return name.clone();
-            }
-        }
+    if let VirtualPath::GoogleDrive { segments } = VirtualPath::from_string(&folder.path)
+        && let Some((_, name)) = segments.last()
+        && !name.is_empty()
+    {
+        return name.clone();
     }
     folder.display_label()
 }
@@ -129,9 +136,8 @@ impl DialogState {
             let _ = InitCommonControlsEx(&icce);
         }
 
-        let lv_style = WINDOW_STYLE(
-            WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS,
-        );
+        let lv_style =
+            WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_BORDER.0 | LVS_REPORT | LVS_SHOWSELALWAYS);
         ControlBuilder::new(window, dpi)
             .class(WC_LISTVIEWW)
             .style(lv_style)
@@ -153,9 +159,18 @@ impl DialogState {
         }
 
         let col_defs: &[(&str, i32)] = &[
-            (&crate::fl!("cloud-connections-col-service"), s(LISTVIEW_COL_WIDTHS[0], dpi)),
-            (&crate::fl!("cloud-connections-col-label"), s(LISTVIEW_COL_WIDTHS[1], dpi)),
-            (&crate::fl!("cloud-connections-col-path"), s(LISTVIEW_COL_WIDTHS[2], dpi)),
+            (
+                &crate::fl!("cloud-connections-col-service"),
+                s(LISTVIEW_COL_WIDTHS[0], dpi),
+            ),
+            (
+                &crate::fl!("cloud-connections-col-label"),
+                s(LISTVIEW_COL_WIDTHS[1], dpi),
+            ),
+            (
+                &crate::fl!("cloud-connections-col-path"),
+                s(LISTVIEW_COL_WIDTHS[2], dpi),
+            ),
         ];
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
@@ -216,9 +231,12 @@ impl DialogState {
         unsafe {
             if let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) {
                 let _ = SetWindowPos(
-                    lv, None,
-                    s(LISTVIEW_X, dpi), s(LISTVIEW_Y, dpi),
-                    lv_w, lv_h,
+                    lv,
+                    None,
+                    s(LISTVIEW_X, dpi),
+                    s(LISTVIEW_Y, dpi),
+                    lv_w,
+                    lv_h,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
@@ -227,9 +245,12 @@ impl DialogState {
             for (ctrl_id, x) in btn_ids.iter().zip(btn_xs.iter()) {
                 if let Ok(btn) = GetDlgItem(Some(window), *ctrl_id) {
                     let _ = SetWindowPos(
-                        btn, None,
-                        *x, btn_y,
-                        s(96, dpi), s(BUTTON_H, dpi),
+                        btn,
+                        None,
+                        *x,
+                        btn_y,
+                        s(96, dpi),
+                        s(BUTTON_H, dpi),
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
@@ -293,7 +314,9 @@ impl DialogState {
 
     fn select_item(window: HWND, row: usize) {
         unsafe {
-            let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else { return };
+            let Ok(lv) = GetDlgItem(Some(window), ID_LISTVIEW) else {
+                return;
+            };
             let count = SendMessageW(lv, LVM_GETITEMCOUNT, None, None).0;
             if count <= 0 || row >= count as usize {
                 return;

@@ -7,7 +7,7 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_DEFPUSHBUTTON, GetDlgItem, GetWindowTextLengthW, GetWindowTextW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowTextW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
+    SWP_NOZORDER, SetWindowPos, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::w;
@@ -121,11 +121,17 @@ impl DialogState {
     fn set_initial_text(window: HWND, initial_url: &str, initial_label: &str) {
         unsafe {
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_URL_EDIT) {
-                let encoded: Vec<u16> = initial_url.encode_utf16().chain(std::iter::once(0)).collect();
+                let encoded: Vec<u16> = initial_url
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
                 let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(encoded.as_ptr()));
             }
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_NAME_EDIT) {
-                let encoded: Vec<u16> = initial_label.encode_utf16().chain(std::iter::once(0)).collect();
+                let encoded: Vec<u16> = initial_label
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
                 let _ = SetWindowTextW(ctrl, windows::core::PCWSTR(encoded.as_ptr()));
             }
         }
@@ -176,7 +182,10 @@ impl DialogHandler for DialogState {
 
     fn on_create(&mut self, window: HWND) -> LRESULT {
         if let Err(e) = Self::create_controls(window, self.h_font, self.dpi) {
-            log::error!("CloudConnectionEditDialog: failed to create controls: {}", e);
+            log::error!(
+                "CloudConnectionEditDialog: failed to create controls: {}",
+                e
+            );
             DialogHelper::restore_parent_and_close(window);
             return LRESULT(0);
         }
@@ -240,10 +249,10 @@ impl DialogHandler for DialogState {
         let (x_ok, x_cancel) = (btn_xs[0], btn_xs[1]);
 
         let controls: &[(i32, i32, i32, i32, i32)] = &[
-            (ID_URL_LABEL,  FIELD_X, URL_LABEL_Y,  FIELD_W, LABEL_H),
-            (ID_URL_EDIT,   FIELD_X, URL_EDIT_Y,   FIELD_W, EDIT_H),
+            (ID_URL_LABEL, FIELD_X, URL_LABEL_Y, FIELD_W, LABEL_H),
+            (ID_URL_EDIT, FIELD_X, URL_EDIT_Y, FIELD_W, EDIT_H),
             (ID_NAME_LABEL, FIELD_X, NAME_LABEL_Y, FIELD_W, LABEL_H),
-            (ID_NAME_EDIT,  FIELD_X, NAME_EDIT_Y,  FIELD_W, EDIT_H),
+            (ID_NAME_EDIT, FIELD_X, NAME_EDIT_Y, FIELD_W, EDIT_H),
         ];
 
         unsafe {
@@ -262,15 +271,23 @@ impl DialogHandler for DialogState {
             }
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_OK_BTN) {
                 let _ = SetWindowPos(
-                    ctrl, None,
-                    x_ok, s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi),
+                    ctrl,
+                    None,
+                    x_ok,
+                    s(BUTTON_Y, dpi),
+                    s(96, dpi),
+                    s(30, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
             if let Ok(ctrl) = GetDlgItem(Some(window), ID_CANCEL_BTN) {
                 let _ = SetWindowPos(
-                    ctrl, None,
-                    x_cancel, s(BUTTON_Y, dpi), s(96, dpi), s(30, dpi),
+                    ctrl,
+                    None,
+                    x_cancel,
+                    s(BUTTON_Y, dpi),
+                    s(96, dpi),
+                    s(30, dpi),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }

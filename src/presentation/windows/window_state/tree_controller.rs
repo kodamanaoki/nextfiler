@@ -1153,24 +1153,24 @@ impl TreeController {
     pub fn refresh_cloud_roots(state: &mut WindowState) {
         // SharePoint root
         let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
-        if let Some(h_sp) = Self::find_tree_item_by_virtual_path(state, &sp_root) {
-            if let Some(tv) = &state.ui.tree_view_state.view {
-                state.ui.tree_view_state.ignore_selection_change = true;
-                tv.delete_children(h_sp);
-                // 展開済みノードを明示的に折りたたんでからダミー挿入（expanded状態で空行が残るのを防ぐ）
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                        tv.get_handle(),
-                        windows::Win32::UI::Controls::TVM_EXPAND,
-                        Some(windows::Win32::Foundation::WPARAM(
-                            windows::Win32::UI::Controls::TVE_COLLAPSE.0 as usize,
-                        )),
-                        Some(windows::Win32::Foundation::LPARAM(h_sp)),
-                    );
-                }
-                tv.insert_item("", Some(h_sp), 0, -1);
-                state.ui.tree_view_state.ignore_selection_change = false;
+        if let Some(h_sp) = Self::find_tree_item_by_virtual_path(state, &sp_root)
+            && let Some(tv) = &state.ui.tree_view_state.view
+        {
+            state.ui.tree_view_state.ignore_selection_change = true;
+            tv.delete_children(h_sp);
+            // 展開済みノードを明示的に折りたたんでからダミー挿入（expanded状態で空行が残るのを防ぐ）
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    tv.get_handle(),
+                    windows::Win32::UI::Controls::TVM_EXPAND,
+                    Some(windows::Win32::Foundation::WPARAM(
+                        windows::Win32::UI::Controls::TVE_COLLAPSE.0 as usize,
+                    )),
+                    Some(windows::Win32::Foundation::LPARAM(h_sp)),
+                );
             }
+            tv.insert_item("", Some(h_sp), 0, -1);
+            state.ui.tree_view_state.ignore_selection_change = false;
         }
         // OneDrive root (既存メソッドを再利用)
         Self::refresh_onedrive_root_children(state);
@@ -1178,23 +1178,23 @@ impl TreeController {
         let gd_root = VirtualPath::GoogleDrive {
             segments: vec![("root".to_string(), "Google Drive".to_string())],
         };
-        if let Some(h_gd) = Self::find_tree_item_by_virtual_path(state, &gd_root) {
-            if let Some(tv) = &state.ui.tree_view_state.view {
-                state.ui.tree_view_state.ignore_selection_change = true;
-                tv.delete_children(h_gd);
-                unsafe {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
-                        tv.get_handle(),
-                        windows::Win32::UI::Controls::TVM_EXPAND,
-                        Some(windows::Win32::Foundation::WPARAM(
-                            windows::Win32::UI::Controls::TVE_COLLAPSE.0 as usize,
-                        )),
-                        Some(windows::Win32::Foundation::LPARAM(h_gd)),
-                    );
-                }
-                tv.insert_item("", Some(h_gd), 0, -1);
-                state.ui.tree_view_state.ignore_selection_change = false;
+        if let Some(h_gd) = Self::find_tree_item_by_virtual_path(state, &gd_root)
+            && let Some(tv) = &state.ui.tree_view_state.view
+        {
+            state.ui.tree_view_state.ignore_selection_change = true;
+            tv.delete_children(h_gd);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    tv.get_handle(),
+                    windows::Win32::UI::Controls::TVM_EXPAND,
+                    Some(windows::Win32::Foundation::WPARAM(
+                        windows::Win32::UI::Controls::TVE_COLLAPSE.0 as usize,
+                    )),
+                    Some(windows::Win32::Foundation::LPARAM(h_gd)),
+                );
             }
+            tv.insert_item("", Some(h_gd), 0, -1);
+            state.ui.tree_view_state.ignore_selection_change = false;
         }
     }
 

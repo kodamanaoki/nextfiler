@@ -29,7 +29,12 @@ impl KeyHandler for GlobalKeyHandler {
         // Shift+Q → クラウドストレージ接続先の管理ダイアログ
         let shift_pressed = provider.get_key_state(0x10) < 0;
         if vkey == KEY_Q && shift_pressed && !ctrl_pressed {
-            provider.send_message(self.main_hwnd, WM_COMMAND, WPARAM(IDM_CLOUD_MANAGE), LPARAM(0));
+            provider.send_message(
+                self.main_hwnd,
+                WM_COMMAND,
+                WPARAM(IDM_CLOUD_MANAGE),
+                LPARAM(0),
+            );
             return true;
         }
 
