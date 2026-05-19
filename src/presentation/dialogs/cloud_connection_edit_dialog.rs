@@ -366,6 +366,7 @@ impl CloudConnectionEditDialog {
         match handle {
             Ok(hwnd) => {
                 DialogHelper::run_modal_loop(parent, hwnd);
+                let state = unsafe { Rc::from_raw(state_ptr) };
                 state.borrow_mut().result.take()
             }
             Err(e) => {

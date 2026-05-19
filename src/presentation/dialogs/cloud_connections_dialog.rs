@@ -369,6 +369,15 @@ impl DialogState {
         if let Some((new_path, new_label)) =
             CloudConnectionEditDialog::show(window, self.h_font, None, None)
         {
+            if !is_cloud_path(&new_path) {
+                use crate::presentation::dialogs::dialog_helper::DialogHelper;
+                DialogHelper::show_error_message(
+                    window,
+                    &crate::fl!("cloud-connection-edit-title-add"),
+                    &crate::fl!("cloud-connection-edit-error-invalid-url"),
+                );
+                return;
+            }
             if self.working_folders.iter().any(|f| f.path == new_path) {
                 return;
             }
@@ -394,6 +403,15 @@ impl DialogState {
             Some(&folder.path),
             Some(initial_label),
         ) {
+            if !is_cloud_path(&new_path) {
+                use crate::presentation::dialogs::dialog_helper::DialogHelper;
+                DialogHelper::show_error_message(
+                    window,
+                    &crate::fl!("cloud-connection-edit-title-edit"),
+                    &crate::fl!("cloud-connection-edit-error-invalid-url"),
+                );
+                return;
+            }
             if new_path != self.working_folders[working_idx].path
                 && self.working_folders.iter().any(|f| f.path == new_path)
             {
@@ -588,6 +606,7 @@ impl CloudConnectionsDialog {
         match handle {
             Ok(hwnd) => {
                 DialogHelper::run_modal_loop(parent, hwnd);
+                let state = unsafe { Rc::from_raw(state_ptr) };
                 let st = state.borrow();
                 if st.changed {
                     manager.load_state(&st.working_folders);

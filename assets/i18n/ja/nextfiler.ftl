@@ -292,3 +292,4 @@ cloud-connections-service-sharepoint = SharePoint
 cloud-connections-service-onedrive = OneDrive
 cloud-connections-service-google-drive = Google Drive
 cloud-connections-service-other = その他
+cloud-connection-edit-error-invalid-url = このURLはクラウドストレージとして認識できません。SharePoint（.sharepoint.com/sites/…）またはOneDrive（onedrive.live.com 等）のURLを入力してください。Google DriveのパスはツリービューのGoogle Driveフォルダーから右クリックで登録してください。
