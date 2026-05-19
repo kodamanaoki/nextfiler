@@ -369,7 +369,13 @@ impl DialogState {
         if let Some((new_path, new_label)) =
             CloudConnectionEditDialog::show(window, self.h_font, None, None)
         {
-            if !is_cloud_path(&new_path) {
+            let vpath = VirtualPath::from_string(&new_path);
+            if !matches!(
+                vpath,
+                VirtualPath::SharePoint { .. }
+                    | VirtualPath::OneDrive { .. }
+                    | VirtualPath::GoogleDrive { .. }
+            ) {
                 use crate::presentation::dialogs::dialog_helper::DialogHelper;
                 DialogHelper::show_error_message(
                     window,
@@ -378,10 +384,11 @@ impl DialogState {
                 );
                 return;
             }
-            if self.working_folders.iter().any(|f| f.path == new_path) {
+            let normalized = vpath.display_path();
+            if self.working_folders.iter().any(|f| f.path == normalized) {
                 return;
             }
-            let mut folder = RegisteredFolder::new(new_path);
+            let mut folder = RegisteredFolder::new(normalized);
             folder.label = new_label;
             self.working_folders.push(folder);
             self.changed = true;
@@ -403,7 +410,13 @@ impl DialogState {
             Some(&folder.path),
             Some(initial_label),
         ) {
-            if !is_cloud_path(&new_path) {
+            let vpath = VirtualPath::from_string(&new_path);
+            if !matches!(
+                vpath,
+                VirtualPath::SharePoint { .. }
+                    | VirtualPath::OneDrive { .. }
+                    | VirtualPath::GoogleDrive { .. }
+            ) {
                 use crate::presentation::dialogs::dialog_helper::DialogHelper;
                 DialogHelper::show_error_message(
                     window,
@@ -412,12 +425,13 @@ impl DialogState {
                 );
                 return;
             }
-            if new_path != self.working_folders[working_idx].path
-                && self.working_folders.iter().any(|f| f.path == new_path)
+            let normalized = vpath.display_path();
+            if normalized != self.working_folders[working_idx].path
+                && self.working_folders.iter().any(|f| f.path == normalized)
             {
                 return;
             }
-            self.working_folders[working_idx].path = new_path;
+            self.working_folders[working_idx].path = normalized;
             self.working_folders[working_idx].label = new_label;
             self.changed = true;
         }
