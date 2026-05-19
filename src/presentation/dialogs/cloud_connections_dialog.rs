@@ -371,7 +371,7 @@ impl DialogState {
         {
             let vpath = VirtualPath::from_string(&new_path);
             if !matches!(
-                vpath,
+                &vpath,
                 VirtualPath::SharePoint { .. }
                     | VirtualPath::OneDrive { .. }
                     | VirtualPath::GoogleDrive { .. }
@@ -412,7 +412,7 @@ impl DialogState {
         ) {
             let vpath = VirtualPath::from_string(&new_path);
             if !matches!(
-                vpath,
+                &vpath,
                 VirtualPath::SharePoint { .. }
                     | VirtualPath::OneDrive { .. }
                     | VirtualPath::GoogleDrive { .. }
