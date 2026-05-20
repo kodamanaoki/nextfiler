@@ -8,6 +8,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, GetCursorPos, SendMessageW, WM_COMMAND,
 };
 
+fn is_cloud_root_vpath(vpath: &VirtualPath) -> bool {
+    match vpath {
+        VirtualPath::Physical(p) => {
+            let s = p.to_string_lossy();
+            s == "sharepoint-root://" || s == "onedrive-root://"
+        }
+        VirtualPath::GoogleDrive { segments } => segments.len() == 1,
+        _ => false,
+    }
+}
+
 pub struct MainWindowActions;
 
 impl MainWindowActions {
@@ -147,8 +158,56 @@ impl MainWindowActions {
                     }
                 }
             }
+
+            // ツリービュー右クリック: クラウドルートノードなら「接続先の管理」を表示
+            if active_pane_idx.is_none()
+                && let Some(tv) = &state.ui.tree_view_state.view
+                && tv.get_handle() == hwnd_target
+            {
+                // TVM_HITTEST でカーソル位置のアイテムを特定する（選択アイテムとは異なる場合がある）
+                let mut screen_pt = POINT::default();
+                let _ = GetCursorPos(&mut screen_pt);
+                let tv_hwnd = tv.get_handle();
+                let mut client_pt = screen_pt;
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(tv_hwnd, &mut client_pt);
+                let mut ht = windows::Win32::UI::Controls::TVHITTESTINFO {
+                    pt: client_pt,
+                    ..Default::default()
+                };
+                let h_hit = SendMessageW(
+                    tv_hwnd,
+                    windows::Win32::UI::Controls::TVM_HITTEST,
+                    None,
+                    Some(LPARAM(&mut ht as *mut _ as isize)),
+                );
+                let h_item = h_hit.0 as isize;
+                if h_item != 0
+                    && let Some(vpath) = state.ui.tree_view_state.item_map.get(&h_item)
+                    && is_cloud_root_vpath(vpath)
+                {
+                    use crate::presentation::components::menu_builder::MenuBuilder;
+                    if let Ok(builder) = MenuBuilder::new_popup() {
+                        let builder = builder
+                            .add_item(menu::IDM_CLOUD_MANAGE, &crate::fl!("menu-cloud-manage"));
+                        if let Ok(cmd) = builder.show_popup(hwnd_target, screen_pt.x, screen_pt.y) {
+                            let _ = DestroyMenu(builder.build());
+                            if cmd != 0 {
+                                SendMessageW(
+                                    window,
+                                    WM_COMMAND,
+                                    Some(WPARAM(cmd)),
+                                    Some(LPARAM(0)),
+                                );
+                            }
+                        } else {
+                            let _ = DestroyMenu(builder.build());
+                        }
+                    }
+                }
+            }
+
+            LRESULT(0)
         }
-        LRESULT(0)
     }
 
     /// # Safety

@@ -1148,6 +1148,56 @@ impl TreeController {
 
     /// OneDrive 親ノードの子ノードをリセットしてダミーを再挿入する。
     /// ログイン成功時に呼び出すことで、再展開時に最新の認証状態が反映される。
+    /// SharePoint / OneDrive / Google Drive のルートノードを「折りたたみ状態にリセット」する。
+    /// 登録フォルダーの変更後に呼び出すことで、次回展開時に最新リストが読み込まれる。
+    pub fn refresh_cloud_roots(state: &mut WindowState) {
+        // SharePoint root
+        let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
+        if let Some(h_sp) = Self::find_tree_item_by_virtual_path(state, &sp_root)
+            && let Some(tv) = &state.ui.tree_view_state.view
+        {
+            state.ui.tree_view_state.ignore_selection_change = true;
+            tv.delete_children(h_sp);
+            // 展開済みノードを明示的に折りたたんでからダミー挿入（expanded状態で空行が残るのを防ぐ）
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    tv.get_handle(),
+                    windows::Win32::UI::Controls::TVM_EXPAND,
+                    Some(windows::Win32::Foundation::WPARAM(
+                        windows::Win32::UI::Controls::TVE_COLLAPSE.0 as usize,
+                    )),
+                    Some(windows::Win32::Foundation::LPARAM(h_sp)),
+                );
+            }
+            tv.insert_item("", Some(h_sp), 0, -1);
+            state.ui.tree_view_state.ignore_selection_change = false;
+        }
+        // OneDrive root (既存メソッドを再利用)
+        Self::refresh_onedrive_root_children(state);
+        // Google Drive root
+        let gd_root = VirtualPath::GoogleDrive {
+            segments: vec![("root".to_string(), "Google Drive".to_string())],
+        };
+        if let Some(h_gd) = Self::find_tree_item_by_virtual_path(state, &gd_root)
+            && let Some(tv) = &state.ui.tree_view_state.view
+        {
+            state.ui.tree_view_state.ignore_selection_change = true;
+            tv.delete_children(h_gd);
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    tv.get_handle(),
+                    windows::Win32::UI::Controls::TVM_EXPAND,
+                    Some(windows::Win32::Foundation::WPARAM(
+                        windows::Win32::UI::Controls::TVE_COLLAPSE.0 as usize,
+                    )),
+                    Some(windows::Win32::Foundation::LPARAM(h_gd)),
+                );
+            }
+            tv.insert_item("", Some(h_gd), 0, -1);
+            state.ui.tree_view_state.ignore_selection_change = false;
+        }
+    }
+
     pub fn refresh_onedrive_root_children(state: &mut WindowState) {
         let od_root = VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH));
         let Some(h_od) = Self::find_tree_item_by_virtual_path(state, &od_root) else {
@@ -1161,6 +1211,16 @@ impl TreeController {
         // 連鎖しないよう、削除中は選択変更を無視する。
         state.ui.tree_view_state.ignore_selection_change = true;
         tv.delete_children(h_od);
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                tv.get_handle(),
+                windows::Win32::UI::Controls::TVM_EXPAND,
+                Some(windows::Win32::Foundation::WPARAM(
+                    windows::Win32::UI::Controls::TVE_COLLAPSE.0 as usize,
+                )),
+                Some(windows::Win32::Foundation::LPARAM(h_od)),
+            );
+        }
         tv.insert_item("", Some(h_od), 0, -1);
         state.ui.tree_view_state.ignore_selection_change = false;
     }
