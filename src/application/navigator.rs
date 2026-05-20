@@ -38,7 +38,7 @@ impl Navigator {
         start_path: VirtualPath,
     ) -> Self {
         let initial_path = start_path;
-        let router = FileSystemRouter::new(
+        let mut router = FileSystemRouter::new(
             local_fs.clone(),
             shell_fs,
             sharepoint_fs,
@@ -50,10 +50,13 @@ impl Navigator {
             archive_fs_factory,
             providers,
         );
+        let initial_fs = router
+            .resolve(&initial_path, &local_fs, &initial_path)
+            .unwrap_or_else(|_| local_fs.clone());
         Self {
             router,
             history: NavigationHistory::new(initial_path.clone()),
-            current_fs: local_fs,
+            current_fs: initial_fs,
             current_path: initial_path,
         }
     }

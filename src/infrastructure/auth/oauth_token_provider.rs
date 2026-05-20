@@ -385,7 +385,12 @@ impl AuthTokenProvider for OAuthTokenProvider {
             let challenge = Self::generate_code_challenge(&verifier);
 
             // 1. ローカルサーバー起動（ポート取得のため先に起動）
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            // Dropbox は redirect_uri の完全一致が必要なため固定ポートを使用する
+            let bind_addr = match config.service_type {
+                ServiceType::Dropbox => "127.0.0.1:48484",
+                _ => "127.0.0.1:0",
+            };
+            let listener = tokio::net::TcpListener::bind(bind_addr)
                 .await
                 .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
             let port = listener
