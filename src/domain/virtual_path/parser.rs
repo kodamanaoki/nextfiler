@@ -44,6 +44,12 @@ impl VirtualPath {
                 .collect();
             return Self::GoogleDrive { segments };
         }
+        if is_dropbox_url(path_str) {
+            debug!("[VirtualPath::from_string] → Dropbox branch");
+            return Self::Dropbox {
+                url: path_str.to_string(),
+            };
+        }
         if Self::is_shell_parsing_name(path_str) {
             debug!("[VirtualPath::from_string] → Shell");
             Self::Shell(path_str.to_string())
@@ -171,6 +177,10 @@ impl VirtualPath {
             format!("https://{}/{}/{}", site_url, encoded_library, encoded_path)
         }
     }
+}
+
+fn is_dropbox_url(s: &str) -> bool {
+    s.starts_with("https://www.dropbox.com/")
 }
 
 fn is_onedrive_url(s: &str) -> bool {

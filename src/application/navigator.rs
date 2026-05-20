@@ -32,6 +32,7 @@ impl Navigator {
         onedrive_business_auth_service: Option<Arc<AuthService>>,
         onedrive_personal_auth_service: Option<Arc<AuthService>>,
         google_drive_auth_service: Option<Arc<AuthService>>,
+        dropbox_auth_service: Option<Arc<AuthService>>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
         start_path: VirtualPath,
@@ -45,6 +46,7 @@ impl Navigator {
             onedrive_business_auth_service,
             onedrive_personal_auth_service,
             google_drive_auth_service,
+            dropbox_auth_service,
             archive_fs_factory,
             providers,
         );
@@ -224,6 +226,7 @@ mod tests {
         Navigator::new(
             fs.clone(),
             fs,
+            None,
             None,
             None,
             None,
@@ -550,6 +553,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Box::new(MockFactory),
             vec![],
             VirtualPath::from_physical(PathBuf::from("C:\\")),
@@ -568,6 +572,7 @@ mod tests {
         let mut nav = Navigator::new(
             local_fs,
             shell_fs,
+            None,
             None,
             None,
             None,

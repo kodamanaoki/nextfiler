@@ -56,6 +56,16 @@ impl NetworkHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_NET_DROPBOX_LOGIN {
+            Self::handle_dropbox_login(window, state);
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_NET_DROPBOX_LOGOUT {
+            Self::handle_dropbox_logout(window, state);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_CLOUD_MANAGE {
             Self::handle_cloud_manage(window, state);
             return Some(LRESULT(0));
@@ -297,6 +307,53 @@ impl NetworkHandler {
             TreeController::refresh_cloud_roots(state);
         }
         LayoutController::restore_active_pane_focus(state);
+    }
+
+    fn handle_dropbox_login(window: HWND, state: &mut WindowState) {
+        if let Some(auth) = state.services.dropbox_auth_service.clone() {
+            if auth.is_authenticated().unwrap_or_else(|e| {
+                log::error!("is_authenticated failed: {e}");
+                false
+            }) {
+                log::info!("Dropbox is already logged in, skipping login flow.");
+                return;
+            }
+
+            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+            use crate::presentation::constants::msg::{
+                WM_APP_OFFSET_DROPBOX_LOGIN_ERROR, WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+            AuthenticationOrchestrator::run_login(
+                window.0 as isize,
+                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                auth,
+                "Dropbox",
+                WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
+                WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_ERROR,
+            );
+        }
+    }
+
+    fn handle_dropbox_logout(window: HWND, state: &mut WindowState) {
+        if let Some(ref auth) = state.services.dropbox_auth_service {
+            if let Err(e) = auth.logout() {
+                log::error!("Dropbox logout failed: {}", e);
+            }
+
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(window),
+                    crate::presentation::constants::timer::DROPBOX_TOKEN_REFRESH_TIMER_ID,
+                )
+            };
+            log::info!("Dropbox token refresh timer stopped on logout");
+
+            state.services.dropbox_fs = None;
+
+            PaneController::update_status_bar(state);
+        }
     }
 
     fn handle_gd_logout(window: HWND, state: &mut WindowState) {

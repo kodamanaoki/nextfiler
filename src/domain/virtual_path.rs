@@ -39,6 +39,10 @@ pub enum VirtualPath {
     ///     ("abc123".into(), "フォルダ1".into()),
     /// ]}
     GoogleDrive { segments: Vec<(String, String)> },
+    /// Dropbox のパス（Dropbox Web URL 形式）
+    /// ルート例: "https://www.dropbox.com/home"
+    /// フォルダー例: "https://www.dropbox.com/home/Work/Projects"
+    Dropbox { url: String },
 }
 
 impl PartialEq for VirtualPath {
@@ -62,6 +66,7 @@ impl PartialEq for VirtualPath {
             (Self::GoogleDrive { segments: a }, Self::GoogleDrive { segments: b }) => {
                 a.iter().map(|(id, _)| id).eq(b.iter().map(|(id, _)| id))
             }
+            (Self::Dropbox { url: a }, Self::Dropbox { url: b }) => a == b,
             _ => false,
         }
     }
@@ -117,6 +122,11 @@ impl VirtualPath {
         matches!(self, Self::GoogleDrive { .. })
     }
 
+    /// Dropbox 関連かどうか
+    pub fn is_dropbox(&self) -> bool {
+        matches!(self, Self::Dropbox { .. })
+    }
+
     /// SMB/UNCパス（\\server\share 形式）かどうかを返す
     pub fn is_smb(&self) -> bool {
         match self {
@@ -142,7 +152,8 @@ impl VirtualPath {
             | VirtualPath::Shell(_)
             | VirtualPath::SharePoint { .. }
             | VirtualPath::OneDrive { .. }
-            | VirtualPath::GoogleDrive { .. } => None,
+            | VirtualPath::GoogleDrive { .. }
+            | VirtualPath::Dropbox { .. } => None,
         }
     }
 
@@ -166,11 +177,28 @@ impl VirtualPath {
             VirtualPath::Physical(p) => p.clone(),
             VirtualPath::Archive { internal_path, .. } => internal_path.clone(),
             VirtualPath::Shell(s) => PathBuf::from(s),
-            VirtualPath::SharePoint { url } | VirtualPath::OneDrive { url } => PathBuf::from(url),
+            VirtualPath::SharePoint { url }
+            | VirtualPath::OneDrive { url }
+            | VirtualPath::Dropbox { url } => PathBuf::from(url),
             VirtualPath::GoogleDrive { segments } => segments
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_default(),
+        }
+    }
+
+    /// Dropbox API で使用するパス文字列を返す。
+    /// "https://www.dropbox.com/home/Work" → "/Work"
+    /// "https://www.dropbox.com/home" → ""
+    pub fn dropbox_api_path(&self) -> Option<String> {
+        if let VirtualPath::Dropbox { url } = self {
+            let path_part = url.strip_prefix("https://www.dropbox.com/home")?;
+            let decoded = urlencoding::decode(path_part)
+                .map(|s| s.into_owned())
+                .unwrap_or_else(|_| path_part.to_string());
+            Some(decoded)
+        } else {
+            None
         }
     }
 
@@ -193,6 +221,7 @@ impl VirtualPath {
             VirtualPath::Shell(s) => PathBuf::from(s),
             VirtualPath::SharePoint { .. } => PathBuf::from(self.display_path()),
             VirtualPath::OneDrive { .. } => PathBuf::from(self.display_path()),
+            VirtualPath::Dropbox { .. } => PathBuf::from(self.display_path()),
             VirtualPath::GoogleDrive { segments } => segments
                 .last()
                 .map(|(id, _)| PathBuf::from(id))

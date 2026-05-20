@@ -31,6 +31,7 @@ impl VirtualPathDisplay for VirtualPath {
             Self::Shell(s) => s.clone(),
             Self::SharePoint { url } => url.clone(),
             Self::OneDrive { url } => url.clone(),
+            Self::Dropbox { url } => url.clone(),
             Self::GoogleDrive { segments } => {
                 let parts: Vec<String> = segments
                     .iter()

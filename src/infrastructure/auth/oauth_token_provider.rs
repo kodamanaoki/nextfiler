@@ -49,25 +49,27 @@ impl OAuthTokenProvider {
 
     /// トークンエンドポイント URL を返す
     fn token_endpoint_url(config: &AuthConfig) -> String {
-        if config.service_type == ServiceType::GoogleDrive {
-            "https://oauth2.googleapis.com/token".to_string()
-        } else {
-            format!(
+        match config.service_type {
+            ServiceType::GoogleDrive => "https://oauth2.googleapis.com/token".to_string(),
+            ServiceType::Dropbox => "https://api.dropboxapi.com/oauth2/token".to_string(),
+            _ => format!(
                 "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
                 config.tenant_segment()
-            )
+            ),
         }
     }
 
     /// 認可エンドポイント URL を返す
     fn auth_endpoint_url(config: &AuthConfig) -> String {
-        if config.service_type == ServiceType::GoogleDrive {
-            "https://accounts.google.com/o/oauth2/v2/auth".to_string()
-        } else {
-            format!(
+        match config.service_type {
+            ServiceType::GoogleDrive => {
+                "https://accounts.google.com/o/oauth2/v2/auth".to_string()
+            }
+            ServiceType::Dropbox => "https://www.dropbox.com/oauth2/authorize".to_string(),
+            _ => format!(
                 "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
                 config.tenant_segment()
-            )
+            ),
         }
     }
 
@@ -156,11 +158,50 @@ impl OAuthTokenProvider {
         service_type: &ServiceType,
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
-        if *service_type == ServiceType::GoogleDrive {
-            Self::fetch_google_user_info(access_token).await
-        } else {
-            Self::fetch_user_info_with_base("https://graph.microsoft.com/v1.0", access_token).await
+        match service_type {
+            ServiceType::GoogleDrive => Self::fetch_google_user_info(access_token).await,
+            ServiceType::Dropbox => Self::fetch_dropbox_user_info(access_token).await,
+            _ => {
+                Self::fetch_user_info_with_base(
+                    "https://graph.microsoft.com/v1.0",
+                    access_token,
+                )
+                .await
+            }
         }
+    }
+
+    /// Dropbox users/get_current_account エンドポイントからユーザー情報を取得
+    async fn fetch_dropbox_user_info(
+        access_token: &str,
+    ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
+        let client = reqwest::Client::new();
+        let response = client
+            .post("https://api.dropboxapi.com/2/users/get_current_account")
+            .bearer_auth(access_token)
+            .header("Content-Type", "application/json")
+            .body("null")
+            .send()
+            .await
+            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            return Ok((None, None, None));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+
+        let name = json
+            .get("name")
+            .and_then(|v| v.get("display_name"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let email = json.get("email").and_then(|v| v.as_str()).map(String::from);
+
+        Ok((name, email, None))
     }
 
     /// Google OAuth2 userinfo エンドポイントからユーザー情報を取得
@@ -354,10 +395,10 @@ impl AuthTokenProvider for OAuthTokenProvider {
             let redirect_uri = format!("http://localhost:{}", port);
 
             // 2. 認証URLを構築してブラウザを開く
-            let extra_params = if config.service_type == ServiceType::GoogleDrive {
-                "&access_type=offline&prompt=consent"
-            } else {
-                ""
+            let extra_params = match config.service_type {
+                ServiceType::GoogleDrive => "&access_type=offline&prompt=consent",
+                ServiceType::Dropbox => "&token_access_type=offline",
+                _ => "",
             };
             let auth_url = format!(
                 "{}?\

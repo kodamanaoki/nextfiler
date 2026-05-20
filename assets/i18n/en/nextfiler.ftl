@@ -99,11 +99,14 @@ menu-onedrive-personal-login = OneDrive (&Personal) Login
 menu-onedrive-personal-logout = OneDrive (Personal) Lo&gout
 menu-google-drive-login = &Google Drive Login
 menu-google-drive-logout = Google Drive Lo&gout
+menu-dropbox-login = &Dropbox Login
+menu-dropbox-logout = Dropbox Lo&gout
 error-archive = Archive error: {$message}
 error-config = Configuration error: {$message}
 error-sharepoint = SharePoint error occurred: {$message}
 error-onedrive = OneDrive error occurred: {$message}
 error-google-drive = Google Drive error occurred: {$message}
+error-dropbox = Dropbox error occurred: {$message}
 error-unknown = Unknown error: {$message}
 error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}
@@ -190,6 +193,14 @@ error-gd-login-message = Failed to login to Google Drive. Please try again.
 status-gd-connected = Google Drive: {$user}
 status-gd-connected-anonymous = Google Drive: Connected
 
+# Dropbox login error dialogs
+error-dropbox-login-title = Dropbox Login Error
+error-dropbox-login-message = Failed to login to Dropbox. Please try again.
+
+# Dropbox status bar
+status-dropbox-connected = Dropbox: {$user}
+status-dropbox-connected-anonymous = Dropbox: Connected
+
 # SMB Connect Dialog
 menu-smb-connect = Connect to SMB Share(&S)...
 smb-connect-dialog-title = Connect to SMB Share
@@ -262,6 +273,7 @@ shell-recycle-bin = Recycle Bin
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
 tree-google-drive = Google Drive
+tree-dropbox = Dropbox
 tree-onedrive-personal = OneDrive Personal
 tree-onedrive-business = OneDrive Business
 

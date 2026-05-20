@@ -15,10 +15,12 @@ pub struct FileSystemRouter {
     onedrive_business_fs: Option<Arc<dyn FileSystem>>,
     onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
     google_drive_fs: Option<Arc<dyn FileSystem>>,
+    dropbox_fs: Option<Arc<dyn FileSystem>>,
     auth_service: Option<Arc<AuthService>>,
     onedrive_business_auth_service: Option<Arc<AuthService>>,
     onedrive_personal_auth_service: Option<Arc<AuthService>>,
     google_drive_auth_service: Option<Arc<AuthService>>,
+    dropbox_auth_service: Option<Arc<AuthService>>,
     providers: Vec<Arc<dyn ArchiveProvider>>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
 }
@@ -33,6 +35,7 @@ impl FileSystemRouter {
         onedrive_business_auth_service: Option<Arc<AuthService>>,
         onedrive_personal_auth_service: Option<Arc<AuthService>>,
         google_drive_auth_service: Option<Arc<AuthService>>,
+        dropbox_auth_service: Option<Arc<AuthService>>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -43,10 +46,12 @@ impl FileSystemRouter {
             onedrive_business_fs: None,
             onedrive_personal_fs: None,
             google_drive_fs: None,
+            dropbox_fs: None,
             auth_service,
             onedrive_business_auth_service,
             onedrive_personal_auth_service,
             google_drive_auth_service,
+            dropbox_auth_service,
             providers,
             archive_fs_factory,
         }
@@ -153,6 +158,26 @@ impl FileSystemRouter {
                 })?;
                 Ok(gd_fs.clone())
             }
+            VirtualPath::Dropbox { .. } => {
+                if self.dropbox_fs.is_none()
+                    && let Some(auth) = self.dropbox_auth_service.as_ref()
+                    && auth.is_authenticated()?
+                {
+                    let db_fs =
+                        crate::infrastructure::dropbox_filesystem::DropboxFileSystem::new(
+                            auth.clone(),
+                        );
+                    self.dropbox_fs = Some(Arc::new(db_fs));
+                }
+
+                let db_fs = self.dropbox_fs.as_ref().ok_or_else(|| {
+                    AppError::DropboxError(
+                        "Dropbox is not configured or not logged in".to_string(),
+                    )
+                })?;
+                Ok(db_fs.clone())
+            }
+
             VirtualPath::OneDrive { url } => {
                 // URL でビジネス / 個人を判別する
                 // 個人: onedrive.live.com, 1drv.ms（個人用短縮共有リンク）
@@ -214,6 +239,11 @@ impl FileSystemRouter {
     #[cfg(test)]
     pub fn inject_google_drive_fs(&mut self, fs: Arc<dyn FileSystem>) {
         self.google_drive_fs = Some(fs);
+    }
+
+    #[cfg(test)]
+    pub fn inject_dropbox_fs(&mut self, fs: Arc<dyn FileSystem>) {
+        self.dropbox_fs = Some(fs);
     }
 }
 
@@ -321,6 +351,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         )
@@ -358,6 +389,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -390,6 +422,7 @@ mod tests {
         let mut router = FileSystemRouter::new(
             local_fs.clone(),
             Arc::new(MockFileSystem::new(vec![])),
+            None,
             None,
             None,
             None,
@@ -486,6 +519,7 @@ mod tests {
             shell_fs,
             None,
             Some(make_auth_service(false)), // 未ログイン
+            None,
             None,
             None,
             None,
