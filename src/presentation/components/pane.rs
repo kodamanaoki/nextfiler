@@ -131,8 +131,10 @@ impl Pane {
     pub fn update_active_tab_text(&mut self) {
         let index = self.active_tab_index;
         let name = self.active_tab().get_name();
+        let icon = icon_helper::get_tab_icon(self.active_tab().navigator.get_current_path());
         if let Some(tc) = self.tab_control.as_mut() {
             tc.set_item_text(index, &name);
+            tc.set_tab_icon(index, icon);
             tc.set_current_sel(index);
         }
     }
