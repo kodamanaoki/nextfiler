@@ -187,12 +187,9 @@ impl MainWindowActions {
                 {
                     use crate::presentation::components::menu_builder::MenuBuilder;
                     if let Ok(builder) = MenuBuilder::new_popup() {
-                        let builder = builder.add_item(
-                            menu::IDM_CLOUD_MANAGE,
-                            &crate::fl!("menu-cloud-manage"),
-                        );
-                        if let Ok(cmd) = builder.show_popup(hwnd_target, screen_pt.x, screen_pt.y)
-                        {
+                        let builder = builder
+                            .add_item(menu::IDM_CLOUD_MANAGE, &crate::fl!("menu-cloud-manage"));
+                        if let Ok(cmd) = builder.show_popup(hwnd_target, screen_pt.x, screen_pt.y) {
                             let _ = DestroyMenu(builder.build());
                             if cmd != 0 {
                                 SendMessageW(
