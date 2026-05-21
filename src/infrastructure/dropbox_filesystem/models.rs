@@ -85,6 +85,8 @@ pub fn path_display_to_url(path_display: &str) -> String {
 /// "https://www.dropbox.com/home/Work/Projects" → "/Work/Projects"
 /// "https://www.dropbox.com/home" → ""
 pub fn url_to_api_path(url: &str) -> String {
+    // Windows の PathBuf::join が "\" を挿入することがあるため "/" に正規化する
+    let url = url.replace('\\', "/");
     let path_part = url
         .strip_prefix(DROPBOX_HOME_URL)
         .unwrap_or("");
