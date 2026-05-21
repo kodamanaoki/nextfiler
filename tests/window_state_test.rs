@@ -52,6 +52,8 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
         None, // onedrive_business_fs
         None, // onedrive_personal_fs
         None, // google_drive_fs
+        None, // dropbox_auth_service
+        None, // dropbox_fs
     );
     state.services.dialog_service = dialog_service.clone();
 
@@ -177,6 +179,7 @@ fn test_close_last_tab_dual_pane_left() {
         None, // onedrive_business_auth_service
         None, // onedrive_personal_auth_service
         None, // google_drive_auth_service
+        None, // dropbox_auth_service
         factory.clone_box(),
         providers.clone(),
     );
@@ -220,6 +223,7 @@ fn test_close_last_tab_dual_pane_right() {
         None, // onedrive_business_auth_service
         None, // onedrive_personal_auth_service
         None, // google_drive_auth_service
+        None, // dropbox_auth_service
         factory.clone_box(),
         providers.clone(),
     );

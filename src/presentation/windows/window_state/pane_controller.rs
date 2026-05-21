@@ -526,6 +526,7 @@ mod tests {
             None,
             None,
             None,
+            None, // dropbox_auth_service
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -562,6 +563,8 @@ mod tests {
                 onedrive_business_fs: None,
                 onedrive_personal_fs: None,
                 google_drive_fs: None,
+                dropbox_auth_service: None,
+                dropbox_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),
@@ -594,6 +597,7 @@ mod tests {
             None,
             None,
             None,
+            None, // dropbox_auth_service
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -630,6 +634,8 @@ mod tests {
                 onedrive_business_fs: None,
                 onedrive_personal_fs: None,
                 google_drive_fs: None,
+                dropbox_auth_service: None,
+                dropbox_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),

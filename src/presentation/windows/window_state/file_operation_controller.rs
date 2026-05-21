@@ -153,6 +153,8 @@ mod tests {
             onedrive_business_fs: None,
             onedrive_personal_fs: None,
             google_drive_fs: None,
+            dropbox_auth_service: None,
+            dropbox_fs: None,
             file_operation_notifier: Arc::new(
                 crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
             ),
@@ -173,6 +175,7 @@ mod tests {
             None,
             None,
             None,
+            None, // dropbox_auth_service
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );
@@ -318,6 +321,7 @@ mod tests {
             None,
             None,
             None,
+            None, // dropbox_auth_service
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );
