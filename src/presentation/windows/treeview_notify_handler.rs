@@ -128,6 +128,38 @@ pub unsafe fn handle(
                         return Some(LRESULT(0));
                     }
                 }
+                // Dropbox ルートノード: 未ログイン時はログイン確認を表示
+                if let VirtualPath::Dropbox { .. } = &vpath {
+                    let is_authed = state
+                        .services
+                        .dropbox_auth_service
+                        .as_ref()
+                        .and_then(|a| a.is_authenticated().ok())
+                        .unwrap_or(false);
+                    if !is_authed {
+                        let confirmed =
+                            crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                                window, "Dropbox",
+                            );
+                        if confirmed
+                            && let Some(auth) = state.services.dropbox_auth_service.clone()
+                        {
+                            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                            use crate::presentation::constants::msg::*;
+                            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                            AuthenticationOrchestrator::run_login(
+                                window.0 as isize,
+                                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                                auth,
+                                "Dropbox",
+                                WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
+                                WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_ERROR,
+                            );
+                        }
+                        return Some(LRESULT(0));
+                    }
+                }
+
                 // item_map から VirtualPath を直接使用することで表示名（name）が保持される
                 if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
                     if state.ui.search_state.is_searching {

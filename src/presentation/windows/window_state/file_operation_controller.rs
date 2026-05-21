@@ -81,9 +81,10 @@ impl FileOperationController {
             state.ui.progress_dialog = Some(dialog);
         }
 
-        // 実際の処理が始まったとき（processed > 0）に初めてダイアログを表示する。
+        // 実際の処理が始まったとき（processed > 0 またはファイルサイズが判明）に初めてダイアログを表示する。
         // これにより、上書き確認ダイアログが先に出ている間は進捗ダイアログを非表示にできる。
-        if info.processed_items > 0
+        // total_bytes > 0 はファイル転送開始時点で true になるため、バッファ経由 FS でも即座に表示できる。
+        if (info.processed_items > 0 || info.total_bytes > 0)
             && !state.ui.progress_dialog_shown
             && state.ui.progress_dialog.is_some()
         {
