@@ -83,12 +83,7 @@ impl WritableFileSystem for DropboxFileSystem {
         block_on_async(self.create_file_async(parent_path, base_name))?
     }
 
-    fn rename(
-        &self,
-        target: &Path,
-        new_name: &str,
-        _owner: Option<isize>,
-    ) -> Result<(), AppError> {
+    fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
         block_on_async(self.rename_async(target, new_name))?
     }
 

@@ -163,17 +163,14 @@ impl FileSystemRouter {
                     && let Some(auth) = self.dropbox_auth_service.as_ref()
                     && auth.is_authenticated()?
                 {
-                    let db_fs =
-                        crate::infrastructure::dropbox_filesystem::DropboxFileSystem::new(
-                            auth.clone(),
-                        );
+                    let db_fs = crate::infrastructure::dropbox_filesystem::DropboxFileSystem::new(
+                        auth.clone(),
+                    );
                     self.dropbox_fs = Some(Arc::new(db_fs));
                 }
 
                 let db_fs = self.dropbox_fs.as_ref().ok_or_else(|| {
-                    AppError::DropboxError(
-                        "Dropbox is not configured or not logged in".to_string(),
-                    )
+                    AppError::DropboxError("Dropbox is not configured or not logged in".to_string())
                 })?;
                 Ok(db_fs.clone())
             }

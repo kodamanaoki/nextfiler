@@ -1,7 +1,7 @@
 use super::DropboxFileSystem;
 use super::models::{
-    DropboxEntry, ListFolderContinueResponse, ListFolderResponse,
-    path_display_to_url, url_to_api_path,
+    DropboxEntry, ListFolderContinueResponse, ListFolderResponse, path_display_to_url,
+    url_to_api_path,
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, ProgressInfo};
@@ -106,9 +106,7 @@ impl DropboxFileSystem {
         let status = resp.status();
         if status.as_u16() == 409 {
             // path_not_found
-            return Err(AppError::PathNotFound(
-                path.to_string_lossy().to_string(),
-            ));
+            return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
         }
         let resp = check_dropbox_response(resp, "get_metadata").await?;
         let entry: DropboxEntry = resp
@@ -260,11 +258,8 @@ impl DropboxFileSystem {
         let token = self.get_token()?;
         let from_api = url_to_api_path(&src.to_string_lossy());
         let dest_api = url_to_api_path(&dest_parent.to_string_lossy());
-        let file_name = new_name.unwrap_or_else(|| {
-            src.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("copy")
-        });
+        let file_name =
+            new_name.unwrap_or_else(|| src.file_name().and_then(|n| n.to_str()).unwrap_or("copy"));
         let to_api = if dest_api.is_empty() {
             format!("/{}", file_name)
         } else {
@@ -338,10 +333,7 @@ impl DropboxFileSystem {
                 return Err(AppError::OperationCancelled);
             }
             let from_api = url_to_api_path(&src.to_string_lossy());
-            let file_name = src
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file");
+            let file_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("file");
             let to_api = if dest_api.is_empty() {
                 format!("/{}", file_name)
             } else {

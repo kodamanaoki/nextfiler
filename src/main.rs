@@ -136,8 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     // Initialize Dropbox Authentication
-    let db_auth_config =
-        nextfiler::domain::auth::AuthConfig::from_dropbox_config(&config.dropbox);
+    let db_auth_config = nextfiler::domain::auth::AuthConfig::from_dropbox_config(&config.dropbox);
     let db_auth_service = Arc::new(AuthService::new(
         Arc::new(OAuthTokenProvider::new()),
         Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_DROPBOX)),

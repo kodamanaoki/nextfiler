@@ -515,8 +515,7 @@ impl TreeController {
             if state.services.dropbox_fs.is_none() {
                 let confirmed =
                     crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                        hwnd,
-                        "Dropbox",
+                        hwnd, "Dropbox",
                     );
                 if confirmed && let Some(auth) = state.services.dropbox_auth_service.clone() {
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;

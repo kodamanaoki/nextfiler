@@ -7,10 +7,7 @@ use std::path::Path;
 use std::sync::mpsc;
 
 /// バックグラウンドスレッドでダウンロードしながらパイプで読み取るリーダーを返す。
-pub fn open_read(
-    fs: &DropboxFileSystem,
-    path: &Path,
-) -> Result<Box<dyn Read + Send>, AppError> {
+pub fn open_read(fs: &DropboxFileSystem, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
     let api_path = url_to_api_path(&path.to_string_lossy());
     let content_base_url = fs.content_base_url.clone();
     let token = fs.get_token()?;

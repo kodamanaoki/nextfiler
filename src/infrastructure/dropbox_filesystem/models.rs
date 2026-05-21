@@ -49,10 +49,7 @@ impl DropboxEntry {
             .map(path_display_to_url)
             .unwrap_or_else(|| DROPBOX_HOME_URL.to_string());
 
-        let last_modified = self
-            .server_modified
-            .as_deref()
-            .and_then(parse_dropbox_time);
+        let last_modified = self.server_modified.as_deref().and_then(parse_dropbox_time);
 
         FileItem {
             name: self.name.clone(),
@@ -87,9 +84,7 @@ pub fn path_display_to_url(path_display: &str) -> String {
 pub fn url_to_api_path(url: &str) -> String {
     // Windows の PathBuf::join が "\" を挿入することがあるため "/" に正規化する
     let url = url.replace('\\', "/");
-    let path_part = url
-        .strip_prefix(DROPBOX_HOME_URL)
-        .unwrap_or("");
+    let path_part = url.strip_prefix(DROPBOX_HOME_URL).unwrap_or("");
     urlencoding::decode(path_part)
         .map(|s| s.into_owned())
         .unwrap_or_else(|_| path_part.to_string())

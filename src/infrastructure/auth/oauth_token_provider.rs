@@ -62,9 +62,7 @@ impl OAuthTokenProvider {
     /// 認可エンドポイント URL を返す
     fn auth_endpoint_url(config: &AuthConfig) -> String {
         match config.service_type {
-            ServiceType::GoogleDrive => {
-                "https://accounts.google.com/o/oauth2/v2/auth".to_string()
-            }
+            ServiceType::GoogleDrive => "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
             ServiceType::Dropbox => "https://www.dropbox.com/oauth2/authorize".to_string(),
             _ => format!(
                 "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
@@ -162,11 +160,8 @@ impl OAuthTokenProvider {
             ServiceType::GoogleDrive => Self::fetch_google_user_info(access_token).await,
             ServiceType::Dropbox => Self::fetch_dropbox_user_info(access_token).await,
             _ => {
-                Self::fetch_user_info_with_base(
-                    "https://graph.microsoft.com/v1.0",
-                    access_token,
-                )
-                .await
+                Self::fetch_user_info_with_base("https://graph.microsoft.com/v1.0", access_token)
+                    .await
             }
         }
     }

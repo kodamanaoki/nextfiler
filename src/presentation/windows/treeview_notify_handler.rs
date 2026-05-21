@@ -141,8 +141,7 @@ pub unsafe fn handle(
                             crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
                                 window, "Dropbox",
                             );
-                        if confirmed
-                            && let Some(auth) = state.services.dropbox_auth_service.clone()
+                        if confirmed && let Some(auth) = state.services.dropbox_auth_service.clone()
                         {
                             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                             use crate::presentation::constants::msg::*;
