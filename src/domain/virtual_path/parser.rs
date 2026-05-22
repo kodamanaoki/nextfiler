@@ -44,6 +44,22 @@ impl VirtualPath {
                 .collect();
             return Self::GoogleDrive { segments };
         }
+        if let Some(body) = path_str.strip_prefix("file://") {
+            debug!("[VirtualPath::from_string] → file:// (Physical)");
+            return Self::Physical(url_body_to_physical(body));
+        }
+        if let Some(rest) = path_str.strip_prefix("archive://") {
+            debug!("[VirtualPath::from_string] → archive://");
+            let (body, internal) = rest.split_once("!/").unwrap_or((rest, ""));
+            return Self::Archive {
+                archive_path: url_body_to_physical(body),
+                internal_path: std::path::PathBuf::from(internal.replace('/', "\\")),
+            };
+        }
+        if let Some(rest) = path_str.strip_prefix("shell://") {
+            debug!("[VirtualPath::from_string] → shell://");
+            return Self::Shell(rest.to_string());
+        }
         if is_dropbox_url(path_str) {
             debug!("[VirtualPath::from_string] → Dropbox branch");
             return Self::Dropbox {
@@ -176,6 +192,18 @@ impl VirtualPath {
                 .join("/");
             format!("https://{}/{}/{}", site_url, encoded_library, encoded_path)
         }
+    }
+}
+
+/// `scheme://` を除いた URL ボディを物理パスへ復元する。
+/// `physical_to_url_body()`（display.rs）の逆変換。
+/// - `/C:/Users/foo` → `C:\Users\foo`（ドライブ/ローカル形式）
+/// - `server/share/folder` → `\\server\share\folder`（UNC authority 形式）
+fn url_body_to_physical(body: &str) -> std::path::PathBuf {
+    if let Some(rest) = body.strip_prefix('/') {
+        std::path::PathBuf::from(rest.replace('/', "\\"))
+    } else {
+        std::path::PathBuf::from(format!(r"\\{}", body.replace('/', "\\")))
     }
 }
 

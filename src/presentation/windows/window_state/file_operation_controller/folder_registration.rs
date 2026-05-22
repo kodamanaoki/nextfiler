@@ -15,7 +15,7 @@ impl FileOperationController {
             return;
         }
 
-        let path_str = current_path.display_path();
+        let path_str = current_path.to_canonical_url();
         let already_registered = state
             .services
             .registered_folder_manager
@@ -64,7 +64,7 @@ impl FileOperationController {
             if current.is_shell() {
                 return;
             }
-            current.join(&item.name).display_path()
+            current.join(&item.name).to_canonical_url()
         };
 
         let already_registered = state

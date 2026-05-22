@@ -384,7 +384,7 @@ impl DialogState {
                 );
                 return;
             }
-            let normalized = vpath.display_path();
+            let normalized = vpath.to_canonical_url();
             if self.working_folders.iter().any(|f| f.path == normalized) {
                 return;
             }
@@ -425,7 +425,7 @@ impl DialogState {
                 );
                 return;
             }
-            let normalized = vpath.display_path();
+            let normalized = vpath.to_canonical_url();
             if normalized != self.working_folders[working_idx].path
                 && self.working_folders.iter().any(|f| f.path == normalized)
             {

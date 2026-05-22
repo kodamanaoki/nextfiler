@@ -127,7 +127,7 @@ VirtualPath::parse_sharepoint_url_parts(&url)
 
 | 操作 | 動作 |
 | --- | --- |
-| `display_path()` | url フィールドをそのまま返す |
+| `to_canonical_url()` | url フィールドをそのまま返す（`https://` が正規 URL） |
 | `parent()` | ライブラリルートなら `None`、それ以外は URL の末尾セグメントを除去 |
 | `join(child)` | URL 末尾に `/{child}` を追加 |
 | `file_name()` | URL の最後のパスセグメントを返す |

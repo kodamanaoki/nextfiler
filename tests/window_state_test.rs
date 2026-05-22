@@ -189,7 +189,7 @@ fn test_close_last_tab_dual_pane_left() {
         state.ui.pane_manager.panes[1].tabs[0]
             .navigator
             .get_current_path()
-            .to_string_lossy(),
+            .address_bar_path(),
         "D:\\"
     );
 
@@ -203,7 +203,7 @@ fn test_close_last_tab_dual_pane_left() {
         state.ui.pane_manager.panes[0].tabs[0]
             .navigator
             .get_current_path()
-            .to_string_lossy(),
+            .address_bar_path(),
         "D:\\"
     );
 }
@@ -240,7 +240,7 @@ fn test_close_last_tab_dual_pane_right() {
         state.ui.pane_manager.panes[0].tabs[0]
             .navigator
             .get_current_path()
-            .to_string_lossy(),
+            .address_bar_path(),
         "C:\\"
     );
 }

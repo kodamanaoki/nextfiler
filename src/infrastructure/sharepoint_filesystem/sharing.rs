@@ -81,7 +81,7 @@ pub(super) async fn list_sharing_url_async(
     let parent_url = {
         let vp = VirtualPath::from_string(&folder_web_url);
         vp.parent()
-            .map(|p| p.display_path())
+            .map(|p| p.to_canonical_url())
             .unwrap_or_else(|| folder_web_url.clone())
     };
 

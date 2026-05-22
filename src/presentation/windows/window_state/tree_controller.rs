@@ -74,7 +74,7 @@ impl TreeController {
 
             // SharePoint パスの場合は sharepoint-root:// と（通常サイトなら）サイトノードを親として追加する
             if matches!(current_vpath, VirtualPath::SharePoint { .. }) {
-                let url = current_vpath.display_path();
+                let url = current_vpath.to_canonical_url();
                 if let Some((site_url, _, _)) = VirtualPath::parse_sharepoint_url_parts(&url)
                     && site_url.contains('/')
                 {
@@ -775,14 +775,15 @@ impl TreeController {
             tv.delete_children(h_item);
             // Clean up map: path の子孫エントリを削除（自身は残す）
             // セパレータ付きプレフィックスで比較してコンポーネント境界を保つ
-            let path_str = vpath.display_path();
+            let path_str = vpath.to_canonical_url();
+            // canonical URL の区切り: Shell は parsing name 由来でバックスラッシュ、他は `/`
             let sep = match &vpath {
-                VirtualPath::Physical(_) => '\\',
+                VirtualPath::Shell(_) => '\\',
                 _ => '/',
             };
             let path_prefix = format!("{}{}", path_str, sep);
             state.ui.tree_view_state.item_map.retain(|_, vp| {
-                let vp_str = vp.display_path();
+                let vp_str = vp.to_canonical_url();
                 vp_str == path_str || !vp_str.starts_with(&path_prefix)
             });
 

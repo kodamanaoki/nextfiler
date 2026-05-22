@@ -78,7 +78,7 @@ impl MainWindowActions {
                         let item_path = state.ui.pane_manager.panes[idx]
                             .get_current_path()
                             .join(&item.name)
-                            .display_path();
+                            .to_canonical_url();
                         selected_is_registered = state
                             .services
                             .registered_folder_manager

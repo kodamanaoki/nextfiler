@@ -141,7 +141,7 @@ impl Navigator {
         let name = self
             .current_fs
             .get_display_name(&path)
-            .unwrap_or_else(|| self.current_path.to_string_lossy());
+            .unwrap_or_else(|| self.current_path.address_bar_path());
         // SharePoint/OneDrive のパス名はパーセントエンコードされているためデコードする
         match &self.current_path {
             VirtualPath::SharePoint { .. } | VirtualPath::OneDrive { .. } => {

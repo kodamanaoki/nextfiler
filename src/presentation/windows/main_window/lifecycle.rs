@@ -196,7 +196,7 @@ pub unsafe fn handle(
                                 MENU_ITEM_FLAGS(MF_BYCOMMAND.0 | MF_ENABLED.0),
                             );
                         }
-                        let path_str = current_path.display_path();
+                        let path_str = current_path.to_canonical_url();
                         let already_registered = state
                             .services
                             .registered_folder_manager

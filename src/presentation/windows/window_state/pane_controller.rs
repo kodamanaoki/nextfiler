@@ -191,7 +191,7 @@ impl PaneController {
                         .services
                         .shell_fs
                         .get_display_name(&std::path::PathBuf::from(s))
-                        .unwrap_or_else(|| path.to_string_lossy())
+                        .unwrap_or_else(|| path.address_bar_path())
                 } else {
                     path.address_bar_path()
                 };
@@ -652,7 +652,7 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.panes[0]
                 .get_current_path()
-                .display_path(),
+                .address_bar_path(),
             "C:\\"
         );
 
