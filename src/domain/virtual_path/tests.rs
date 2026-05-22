@@ -15,19 +15,22 @@ impl VirtualPathExt for VirtualPath {
 #[test]
 fn test_display_path() {
     let physical = VirtualPath::Physical(PathBuf::from("C:\\foo\\bar"));
-    assert_eq!(physical.display_path(), "C:\\foo\\bar");
+    assert_eq!(physical.to_canonical_url(), "file:///C:/foo/bar");
 
     let archive = VirtualPath::Archive {
         archive_path: PathBuf::from("C:\\data.zip"),
         internal_path: PathBuf::from("images\\pic.jpg"),
     };
-    assert_eq!(archive.display_path(), "C:\\data.zip\\images\\pic.jpg");
+    assert_eq!(
+        archive.to_canonical_url(),
+        "archive:///C:/data.zip!/images/pic.jpg"
+    );
 
     let archive_root = VirtualPath::Archive {
         archive_path: PathBuf::from("C:\\data.zip"),
         internal_path: PathBuf::from(""),
     };
-    assert_eq!(archive_root.display_path(), "C:\\data.zip");
+    assert_eq!(archive_root.to_canonical_url(), "archive:///C:/data.zip!/");
 }
 
 #[test]
@@ -168,13 +171,19 @@ fn test_to_string_lossy() {
         archive_path: PathBuf::from("C:\\data.zip"),
         internal_path: PathBuf::from("inner\\file.txt"),
     };
-    assert_eq!(a.to_string_lossy(), "C:\\data.zip\\inner\\file.txt");
+    assert_eq!(
+        a.to_string_lossy(),
+        "archive:///C:/data.zip!/inner/file.txt"
+    );
 }
 
 #[test]
 fn test_unc_paths() {
     let unc = VirtualPath::Physical(PathBuf::from("\\\\server\\share\\folder\\file.txt"));
-    assert_eq!(unc.display_path(), "\\\\server\\share\\folder\\file.txt");
+    assert_eq!(
+        unc.to_canonical_url(),
+        "file://server/share/folder/file.txt"
+    );
     assert_eq!(
         unc.parent(),
         Some(VirtualPath::Physical(PathBuf::from(
@@ -188,7 +197,9 @@ fn test_unc_paths() {
 fn test_special_characters() {
     let path_str = "C:\\temp\\!@#$%^&()_+-=[]{};',.~.txt";
     let p = VirtualPath::Physical(PathBuf::from(path_str));
-    assert_eq!(p.display_path(), path_str);
+    // canonical URL ではセグメントがパーセントエンコードされるため、正確な
+    // エンコード結果ではなく往復で元のパスが復元できることを検証する。
+    assert_eq!(VirtualPath::from_string(&p.to_canonical_url()), p);
     assert_eq!(
         p.file_name(),
         Some("!@#$%^&()_+-=[]{};',.~.txt".to_string())
@@ -203,7 +214,10 @@ fn test_very_long_path() {
     }
     long_str.push_str("final_file.txt");
     let p = VirtualPath::Physical(PathBuf::from(&long_str));
-    assert_eq!(p.display_path(), long_str);
+    assert_eq!(
+        p.to_canonical_url(),
+        format!("file:///{}", long_str.replace('\\', "/"))
+    );
     assert_eq!(p.file_name(), Some("final_file.txt".to_string()));
 }
 
@@ -215,7 +229,7 @@ fn test_archive_internal_normalization() {
     };
     // Normalize 実行
     let normalized = a.normalize();
-    assert_eq!(normalized.display_path(), "C:\\data.zip\\a\\c");
+    assert_eq!(normalized.to_canonical_url(), "archive:///C:/data.zip!/a/c");
 
     // joinの挙動確認
     let joined = a.expect_parent("archive parent").join("d").normalize();
@@ -236,11 +250,11 @@ fn test_normalization_physical() {
     // ".." や "." を含む物理パスの正規化テスト
     let p = VirtualPath::Physical(PathBuf::from("C:\\foo\\bar\\..\\baz"));
     let normalized = p.normalize();
-    assert_eq!(normalized.display_path(), "C:\\foo\\baz");
+    assert_eq!(normalized.to_canonical_url(), "file:///C:/foo/baz");
 
     let p2 = VirtualPath::Physical(PathBuf::from("C:\\foo\\.\\bar"));
     let normalized2 = p2.normalize();
-    assert_eq!(normalized2.display_path(), "C:\\foo\\bar");
+    assert_eq!(normalized2.to_canonical_url(), "file:///C:/foo/bar");
 }
 
 #[test]
@@ -255,8 +269,8 @@ fn test_normalization_archive() {
     let normalized = a.normalize();
 
     // Windows環境では \ に統一されることを期待
-    let display = normalized.display_path();
-    assert_eq!(display, "C:\\data.zip\\foo\\baz");
+    let display = normalized.to_canonical_url();
+    assert_eq!(display, "archive:///C:/data.zip!/foo/baz");
 }
 
 #[test]
@@ -265,7 +279,7 @@ fn test_mixed_separators() {
     let p = VirtualPath::Physical(PathBuf::from("C:\\foo/bar\\baz"));
     let normalized = p.normalize();
     // 正規化によりセパレータが統一されることを期待
-    assert_eq!(normalized.display_path(), "C:\\foo\\bar\\baz");
+    assert_eq!(normalized.to_canonical_url(), "file:///C:/foo/bar/baz");
 }
 
 #[test]
@@ -273,7 +287,8 @@ fn test_extended_unc_path() {
     // \\?\ プレフィックス
     let path_str = "\\\\?\\C:\\Very\\Long\\Path\\...";
     let p = VirtualPath::Physical(PathBuf::from(path_str));
-    assert_eq!(p.display_path(), path_str);
+    // canonical URL からの往復で元の物理パスが復元できること
+    assert_eq!(VirtualPath::from_string(&p.to_canonical_url()), p);
 }
 
 #[test]
@@ -281,7 +296,7 @@ fn test_complex_relative_paths() {
     // 複雑な相対パス解決
     let p = VirtualPath::Physical(PathBuf::from("C:\\a\\b\\..\\..\\c"));
     let normalized = p.normalize();
-    assert_eq!(normalized.display_path(), "C:\\c");
+    assert_eq!(normalized.to_canonical_url(), "file:///C:/c");
 
     // ルートを超えて遡ろうとするケース (C:\..\a -> C:\a となるべきかはPathBufの仕様依存だが、通常はルートで止まるかそのまま残る)
     // RustのPathBuf::pushで ".." を処理する場合、ルートを超えるとそのまま ".." が残ることがあるが、
@@ -291,7 +306,7 @@ fn test_complex_relative_paths() {
     // C:\ から pop しても C:\ のまま等の挙動を確認
     // WindowsのPathBufの挙動: PathBuf::from("C:\\").pop() は false (親がない)
     // C:\.. -> C:\ となることを期待
-    assert_eq!(normalized2.display_path(), "C:\\a");
+    assert_eq!(normalized2.to_canonical_url(), "file:///C:/a");
 }
 
 #[test]
@@ -299,17 +314,17 @@ fn test_boundary_conditions() {
     // 空パスの物理パス
     let p_empty = VirtualPath::Physical(PathBuf::from(""));
     let normalized = p_empty.normalize();
-    assert_eq!(normalized.display_path(), "");
+    assert_eq!(normalized.to_canonical_url(), "file:///");
 
     // ドライブレターのみ
     let p_drive = VirtualPath::Physical(PathBuf::from("C:"));
     let normalized_drive = p_drive.normalize();
-    assert_eq!(normalized_drive.display_path(), "C:");
+    assert_eq!(normalized_drive.to_canonical_url(), "file:///C:");
 
     // カレントディレクトリのみ
     let p_dot = VirtualPath::Physical(PathBuf::from("."));
     let normalized_dot = p_dot.normalize();
-    assert_eq!(normalized_dot.display_path(), "");
+    assert_eq!(normalized_dot.to_canonical_url(), "file:///");
 }
 
 #[test]
@@ -318,8 +333,8 @@ fn test_shell_path_creation_and_display() {
         VirtualPath::from_shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
     assert!(shell_path.is_shell());
     assert_eq!(
-        shell_path.display_path(),
-        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+        shell_path.to_canonical_url(),
+        "shell://::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
     );
 }
 
@@ -413,13 +428,13 @@ fn test_normalize_reserved_names() {
         let p = VirtualPath::Physical(PathBuf::from(name));
         let normalized = p.normalize();
         // 予約名はそのまま維持されるべき
-        assert_eq!(normalized.display_path(), name);
+        assert_eq!(normalized.to_canonical_url(), format!("file:///{}", name));
     }
 
     // 親ディレクトリ解決との組み合わせ
     let p = VirtualPath::Physical(PathBuf::from("C:\\foo\\..\\CON"));
     let normalized = p.normalize();
-    assert_eq!(normalized.display_path(), "C:\\CON");
+    assert_eq!(normalized.to_canonical_url(), "file:///C:/CON");
 }
 
 #[test]
@@ -431,7 +446,7 @@ fn test_sharepoint_path_creation_and_display() {
     };
     assert!(sp.is_sharepoint());
     assert_eq!(
-        sp.display_path(),
+        sp.to_canonical_url(),
         "https://contoso.sharepoint.com/sites/team/Shared%20Documents/folder/file.txt"
     );
 
@@ -439,7 +454,7 @@ fn test_sharepoint_path_creation_and_display() {
         url: "https://contoso.sharepoint.com/sites/team/Shared%20Documents".to_string(),
     };
     assert_eq!(
-        sp_root.display_path(),
+        sp_root.to_canonical_url(),
         "https://contoso.sharepoint.com/sites/team/Shared%20Documents"
     );
 }
@@ -706,7 +721,7 @@ fn test_onedrive_display_path() {
         url: "https://onedrive.live.com/Documents/folder".to_string(),
     };
     assert_eq!(
-        od.display_path(),
+        od.to_canonical_url(),
         "https://onedrive.live.com/Documents/folder"
     );
 }
@@ -1196,7 +1211,7 @@ fn test_sharepoint_file_name_is_decoded() {
 #[test]
 fn test_roundtrip_physical() {
     let vp = VirtualPath::Physical(std::path::PathBuf::from("C:\\Users\\foo\\Documents"));
-    assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
 }
 
 #[test]
@@ -1204,7 +1219,7 @@ fn test_roundtrip_sharepoint_normal() {
     let vp = VirtualPath::SharePoint {
         url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports".to_string(),
     };
-    assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
 }
 
 #[test]
@@ -1212,7 +1227,7 @@ fn test_roundtrip_sharepoint_root() {
     let vp = VirtualPath::SharePoint {
         url: "https://contoso.sharepoint.com/sites/Team".to_string(),
     };
-    assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
 }
 
 #[test]
@@ -1221,7 +1236,7 @@ fn test_roundtrip_sharepoint_sharing_link() {
     let vp = VirtualPath::SharePoint {
         url: "https://contoso.sharepoint.com/:f:/s/Team/AbCdEfGhIj?e=xxxx".to_string(),
     };
-    assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
 }
 
 #[test]
@@ -1229,7 +1244,7 @@ fn test_roundtrip_onedrive_consumer() {
     let vp = VirtualPath::OneDrive {
         url: "https://onedrive.live.com/Documents/folder".to_string(),
     };
-    assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
 }
 
 #[test]
@@ -1238,7 +1253,100 @@ fn test_roundtrip_onedrive_business() {
         url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents/folder"
             .to_string(),
     };
-    assert_eq!(VirtualPath::from_string(&vp.display_path()), vp);
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_roundtrip_physical_drive() {
+    let vp = VirtualPath::Physical(std::path::PathBuf::from("C:\\Users\\foo\\My Documents"));
+    // スペースは %20 にエンコードされ、ドライブレターのコロンは保持される。
+    assert_eq!(vp.to_canonical_url(), "file:///C:/Users/foo/My%20Documents");
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_from_string_file_url_decodes_percent_encoding() {
+    // 標準的な percent-encode された file:// URL がデコードされて Physical になる
+    assert_eq!(
+        VirtualPath::from_string("file:///C:/My%20Docs"),
+        VirtualPath::Physical(std::path::PathBuf::from("C:\\My Docs"))
+    );
+}
+
+#[test]
+fn test_roundtrip_archive_bang_in_path() {
+    // 親ディレクトリ名が `!` で終わる合法 Windows パスでも、archive_path 側が
+    // percent-encode されるため `!/` 区切りと衝突せず往復できる。
+    let vp = VirtualPath::Archive {
+        archive_path: std::path::PathBuf::from("C:\\bang!\\data.zip"),
+        internal_path: std::path::PathBuf::from("x"),
+    };
+    assert_eq!(vp.to_canonical_url(), "archive:///C:/bang%21/data.zip!/x");
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_roundtrip_physical_unc() {
+    let vp = VirtualPath::Physical(std::path::PathBuf::from("\\\\server\\share\\folder"));
+    assert_eq!(vp.to_canonical_url(), "file://server/share/folder");
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_roundtrip_archive() {
+    let vp = VirtualPath::Archive {
+        archive_path: std::path::PathBuf::from("C:\\data.zip"),
+        internal_path: std::path::PathBuf::from("folder\\file.txt"),
+    };
+    assert_eq!(
+        vp.to_canonical_url(),
+        "archive:///C:/data.zip!/folder/file.txt"
+    );
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_roundtrip_archive_root() {
+    let vp = VirtualPath::Archive {
+        archive_path: std::path::PathBuf::from("C:\\data.zip"),
+        internal_path: std::path::PathBuf::new(),
+    };
+    assert_eq!(vp.to_canonical_url(), "archive:///C:/data.zip!/");
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_roundtrip_shell() {
+    let vp = VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
+    assert_eq!(
+        vp.to_canonical_url(),
+        "shell://::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"
+    );
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_from_string_accepts_scheme_and_native_forms() {
+    // ネイティブパスは引き続き Physical へ解決される（入力 UX）
+    assert!(matches!(
+        VirtualPath::from_string("C:\\Users\\foo"),
+        VirtualPath::Physical(_)
+    ));
+    // file:// canonical も Physical へ解決される
+    assert_eq!(
+        VirtualPath::from_string("file:///C:/Users/foo"),
+        VirtualPath::Physical(std::path::PathBuf::from("C:\\Users\\foo"))
+    );
+    // shell:// canonical は Shell へ解決される
+    assert!(matches!(
+        VirtualPath::from_string("shell://::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"),
+        VirtualPath::Shell(_)
+    ));
+    // archive:// canonical は Archive へ解決される
+    assert!(matches!(
+        VirtualPath::from_string("archive:///C:/data.zip!/folder"),
+        VirtualPath::Archive { .. }
+    ));
 }
 
 #[test]

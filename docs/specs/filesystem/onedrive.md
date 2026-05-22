@@ -131,7 +131,7 @@ SharePoint (`VirtualPath::SharePoint`) との違い: SharePoint はパーセン�
 
 | 操作 | 動作 |
 | --- | --- |
-| `display_path()` | `url` フィールドをそのまま返す |
+| `to_canonical_url()` | `url` フィールドをそのまま返す（`https://` が正規 URL） |
 | `address_bar_path()` | URL のパスセグメントをデコードして人が読みやすい形式にする |
 | `parent()` | URL の末尾セグメントを除去。`url_prefix` と一致したらドライブルートの親として `None` を返す |
 | `join(child)` | `child` をパーセントエンコードして URL 末尾に `/{encoded_child}` を追加 |

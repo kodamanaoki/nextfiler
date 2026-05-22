@@ -61,7 +61,7 @@ Presentation
 | 2 | `src/infrastructure/auth/dpapi_token_storage.rs` | `STORAGE_KEY_*` 定数を追加 |
 | 2 | `src/main.rs` | `AuthService` インスタンス化とセッション復元を追加 |
 | 3 | `src/domain/virtual_path.rs` | `VirtualPath` バリアントと `is_*()` メソッドを追加 |
-| 3 | `src/domain/virtual_path/display.rs` | `display_path()` と `address_bar_path()` に case を追加 |
+| 3 | `src/domain/virtual_path/display.rs` | `to_canonical_url()` と `address_bar_path()` に case を追加 |
 | 4 | `src/infrastructure/<name>_filesystem.rs` | `FileSystem` / `WritableFileSystem` 実装を作成 |
 | 4 | `src/infrastructure/mod.rs` | `pub mod <name>_filesystem;` を追加 |
 | 5 | `src/application/navigator/filesystem_router.rs` | フィールドと `resolve()` 分岐を追加 |
@@ -186,10 +186,10 @@ impl VirtualPath {
 
 ```rust
 impl VirtualPathDisplay for VirtualPath {
-    fn display_path(&self) -> String {
+    fn to_canonical_url(&self) -> String {
         match self {
             // ... 既存 case ...
-            // 内部用: 履歴・登録フォルダーの保存形式
+            // 永続化用の正規 URL: 履歴・登録フォルダーの保存形式（scheme://path）
             Self::MyService { segments } => {
                 let parts: Vec<String> = segments
                     .iter()
@@ -213,7 +213,7 @@ impl VirtualPathDisplay for VirtualPath {
 ```
 
 **重要**: `address_bar_path()` は必ず人間が読める形式にすること。
-`display_path()` の形式（`myservice://id:Name/...`）をアドレスバーに表示するとユーザーが混乱する。
+`to_canonical_url()` の形式（`myservice://id:Name/...`）をアドレスバーに表示するとユーザーが混乱する。
 
 ---
 
@@ -546,14 +546,14 @@ status-my-service-disconnected = MyService: Not connected
 
 ## パス形式の設計指針
 
-### `display_path()` と `address_bar_path()` の役割
+### `to_canonical_url()` と `address_bar_path()` の役割
 
 | メソッド | 用途 | 形式 |
 |---------|------|------|
-| `display_path()` | 履歴保存、登録フォルダー、内部比較 | サービス固有の一意な形式 |
+| `to_canonical_url()` | 履歴保存、登録フォルダー、内部比較 | `scheme://path` 形式の一意な正規 URL |
 | `address_bar_path()` | アドレスバー、ユーザー向け表示 | 人間が読める形式 |
 
-`display_path()` の形式はパース可能で一意でなければならないが、ユーザーが直接目にする必要はない。
+`to_canonical_url()` の形式はパース可能で一意でなければならないが、ユーザーが直接目にする必要はない。
 `address_bar_path()` は必ず人間が読める形式にする。
 
 ### URL ベース vs. ID チェーン方式
@@ -566,20 +566,22 @@ status-my-service-disconnected = MyService: Not connected
 Google Drive は `id:encodedName` の形式でルートからのチェーンを `gdrive://` スキームで表現する:
 
 ```
-内部 (display_path):   gdrive://root:Google%20Drive/abc123:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%801
+内部 (to_canonical_url):   gdrive://root:Google%20Drive/abc123:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%801
 表示 (address_bar_path): Google Drive/フォルダ1
 ```
 
 SharePoint は API の URL をそのまま使用する:
 
 ```
-内部 (display_path):   https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports
+内部 (to_canonical_url):   https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports
 表示 (address_bar_path): https://contoso.sharepoint.com/sites/Team/Shared Documents/Reports
 ```
 
+ローカル（`file://`）/ アーカイブ（`archive://`）/ シェル（`shell://`）も同様に、正規 URL は `scheme://` 形式、`address_bar_path()` はネイティブ表記（`C:\...` 等）を返す。
+
 ### 登録フォルダーと履歴の保存形式
 
-登録フォルダー（`src/domain/config.rs`）と履歴（`src/application/history_manager.rs`）は `display_path()` の形式で文字列として保存される。
+登録フォルダー（`src/domain/config.rs`）と履歴（`src/application/history_manager.rs`）は `to_canonical_url()` の形式で文字列として保存される。
 起動時に `VirtualPath` に復元するためのパーサーが `src/domain/virtual_path/parser.rs` にある。
 新しい `VirtualPath` バリアントを追加した場合は、このパーサーにも対応する case を追加すること。
 

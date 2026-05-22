@@ -168,7 +168,7 @@ impl KeyboardHandler {
                         .active_tab()
                         .navigator
                         .get_current_path()
-                        .display_path();
+                        .to_canonical_url();
                     let display_path = state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .navigator
@@ -472,7 +472,7 @@ impl KeyboardHandler {
                         .active_tab()
                         .navigator
                         .get_current_path()
-                        .display_path();
+                        .to_canonical_url();
                     let display_path = state.ui.pane_manager.panes[active_idx]
                         .active_tab()
                         .navigator

@@ -41,7 +41,7 @@ archive_path: C:\data.zip
 internal_path: images\pic.jpg
 ```
 
-- `display_path()` は `C:\data.zip\images\pic.jpg` のように連結して返す。
+- `to_canonical_url()` は `archive:///C:/data.zip!/images/pic.jpg`、`address_bar_path()` は `C:\data.zip\images\pic.jpg` を返す。
 - アーカイブルート（`internal_path` が空）の親は、アーカイブファイルのあるフォルダ（`Physical`）になる。
 
 ### 2.3 Shell（シェルネームスペース）
@@ -100,12 +100,14 @@ segments: ["personal", "user_contoso_com", "Documents", "Folder"]
 
 アドレスバーへの入力など、文字列からの生成には `VirtualPath::from_string()` を使う。判定の優先順位は以下の通り:
 
-1. `::{` または `shell:` で始まる → `Shell`
-2. OneDrive URL に該当 → `OneDrive`
-3. SharePoint URL に該当 → `SharePoint`
-4. それ以外 → `Physical`
+1. 正規 URL スキーム → `gdrive://` / `file://` / `archive://` / `shell://` を最優先で判定
+2. `https://www.dropbox.com/` → `Dropbox`
+3. `::{` または `shell:` で始まる → `Shell`
+4. OneDrive URL に該当 → `OneDrive`
+5. SharePoint URL に該当 → `SharePoint`
+6. それ以外（ネイティブパス・UNC 等） → `Physical`
 
-OneDrive / SharePoint の URL は、エンコード済み・未エンコードのどちらの入力も受け付ける（`normalize_https_url_for_input()` で冪等正規化）。
+正規 URL スキーム（`scheme://`）と従来形式（ネイティブパス `C:\...`、実 https URL、`::{GUID}`）の双方を受理する。後者は後方互換ではなくアドレスバー入力 UX のため。OneDrive / SharePoint の URL は、エンコード済み・未エンコードのどちらの入力も受け付ける（`normalize_https_url_for_input()` で冪等正規化）。
 
 ### 3.2 コード内での直接生成
 
@@ -199,15 +201,15 @@ SharePoint / OneDrive の共有リンクは通常の URL と構造が異なる�
 
 | メソッド | 動作 |
 | -------- | ---- |
-| `display_path()` | 内部表現をそのまま文字列化（URL はエンコード済み形式） |
-| `address_bar_path()` | アドレスバー表示用。URL のパスセグメントをデコードして人が読みやすい形式にする |
+| `to_canonical_url()` | 永続化・シリアライズ用の正規 URL（`scheme://path`）を返す。`file://` / `archive://` / `shell://` / `https://` / `gdrive://`。`from_string()` との往復が保証される |
+| `address_bar_path()` | アドレスバー表示用。ローカル/アーカイブ/シェルはネイティブ表記、リモートはデコード済み実 URL |
 | `parent()` | 親パスを返す。ルートの場合は `None` またはシェルパス |
 | `join(child)` | 子パスを連結。URL 系は `child` をエンコードしてから連結 |
 | `file_name()` | 最後のパスセグメントを返す。URL 系はデコードして返す |
 | `normalize()` | `.` / `..` を解決して正規化した新インスタンスを返す |
 | `is_sharepoint()` / `is_onedrive()` / `is_in_archive()` / `is_shell()` | 種別判定 |
 | `as_physical_path()` | `Physical` の場合のみ `&PathBuf` を返す。それ以外は `None` |
-| `to_path_buf()` | `PathBuf` への変換（SharePoint/OneDrive は `display_path()` 経由のロッシー変換） |
+| `to_path_buf()` | `PathBuf` への変換（SharePoint/OneDrive は `to_canonical_url()` 経由のロッシー変換） |
 
 > [!WARNING]
 > `to_path_buf()` は SharePoint / OneDrive パスに対してはロッシーな変換となる。FileSystem 操作で物理パスが必要な場合は `as_physical_path()` を使い、`None` の場合は適切にエラー処理すること。

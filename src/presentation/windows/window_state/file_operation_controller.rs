@@ -513,7 +513,8 @@ mod tests {
 
         let folders = state.services.registered_folder_manager.get();
         assert_eq!(folders.len(), 1);
-        assert_eq!(folders[0].path, "C:\\");
+        // 登録フォルダーは canonical URL 形式で保存される
+        assert_eq!(folders[0].path, "file:///C:/");
     }
 
     #[test]
@@ -521,11 +522,11 @@ mod tests {
         let (mut state, _dialog_service, _fs) = setup_test_state();
         let window = HWND(std::ptr::null_mut());
 
-        // 事前に C:\ を登録しておく
+        // 事前に C:\ を canonical URL 形式で登録しておく
         state
             .services
             .registered_folder_manager
-            .add("C:\\".to_string());
+            .add("file:///C:/".to_string());
         assert_eq!(state.services.registered_folder_manager.get().len(), 1);
 
         // 再度 Q キーで登録解除

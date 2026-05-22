@@ -1,34 +1,82 @@
 use super::VirtualPath;
+use std::path::Path;
 
 /// 表示文字列生成の責務を定義するtrait
 pub trait VirtualPathDisplay {
-    /// 内部表示用のパス文字列を返す。
-    /// SharePoint / OneDrive の URL はパーセントエンコード済み形式で返す。
-    fn display_path(&self) -> String;
+    /// 永続化・シリアライズ用の正規 URL 文字列を返す。
+    /// すべてのバリアントを `scheme://path` 形式で表現する。
+    /// `to_canonical_url()` → `from_string()` の往復で元と同じ `VirtualPath` が復元できる。
+    fn to_canonical_url(&self) -> String;
 
     /// アドレスバー表示用のパス文字列を返す。
-    /// SharePoint / OneDrive URL のパスセグメントをデコードして人が読みやすい形式にする。
+    /// ローカル/アーカイブ/シェルはネイティブ表記、リモートは人間が読める URL を返す。
     fn address_bar_path(&self) -> String;
 }
 
+/// パスセグメントをパーセントエンコードする（スペースや `!` など URL/区切りで
+/// 問題になる文字を `%XX` 化する）。
+fn encode_segment(seg: &str) -> String {
+    urlencoding::encode(seg).into_owned()
+}
+
+/// `C:` のようなドライブレター（英字 + `:`）かどうか。
+fn is_drive_letter(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// 物理パスを `scheme://` の後ろに置く URL ボディへ変換する。
+/// 各セグメントをパーセントエンコードし、ドライブレターのコロンのみ保持する。
+/// - ドライブパス: `C:\Users\My Docs` → `/C:/Users/My%20Docs`
+/// - UNC パス: `\\server\share\folder` → `server/share/folder`（authority 形式）
+fn physical_to_url_body(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\") {
+        rest.split('\\')
+            .map(encode_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    } else {
+        let encoded = s
+            .split('\\')
+            .enumerate()
+            .map(|(i, seg)| {
+                if i == 0 && is_drive_letter(seg) {
+                    seg.to_string()
+                } else {
+                    encode_segment(seg)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("/{}", encoded)
+    }
+}
+
 impl VirtualPathDisplay for VirtualPath {
-    fn display_path(&self) -> String {
+    fn to_canonical_url(&self) -> String {
         match self {
-            Self::Physical(p) => p.to_string_lossy().to_string(),
+            Self::Physical(p) => format!("file://{}", physical_to_url_body(p)),
             Self::Archive {
                 archive_path,
                 internal_path,
             } => {
-                let archive_str = archive_path.to_string_lossy();
-                let internal_str = internal_path.to_string_lossy();
-                if internal_str.is_empty() {
-                    archive_str.to_string()
-                } else {
-                    // Windowsのセパレータを使用
-                    format!("{}\\{}", archive_str, internal_str)
-                }
+                // 内部パスもセグメント単位でエンコードする。archive_path 側の `!` が
+                // `%21` になるため `!/` 区切りが実パスと衝突しない。
+                let internal = internal_path
+                    .to_string_lossy()
+                    .split(['\\', '/'])
+                    .filter(|s| !s.is_empty())
+                    .map(encode_segment)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                format!(
+                    "archive://{}!/{}",
+                    physical_to_url_body(archive_path),
+                    internal
+                )
             }
-            Self::Shell(s) => s.clone(),
+            Self::Shell(s) => format!("shell://{}", s),
             Self::SharePoint { url } => url.clone(),
             Self::OneDrive { url } => url.clone(),
             Self::Dropbox { url } => url.clone(),
@@ -50,6 +98,28 @@ impl VirtualPathDisplay for VirtualPath {
 
     fn address_bar_path(&self) -> String {
         match self {
+            Self::Physical(p) => {
+                let s = p.to_string_lossy().to_string();
+                // ドライブルート "C:\" (len==3) は末尾 \ を保持する
+                if s.len() > 3 && s.ends_with('\\') {
+                    s.trim_end_matches('\\').to_string()
+                } else {
+                    s
+                }
+            }
+            Self::Archive {
+                archive_path,
+                internal_path,
+            } => {
+                let archive_str = archive_path.to_string_lossy();
+                let internal_str = internal_path.to_string_lossy();
+                if internal_str.is_empty() {
+                    archive_str.to_string()
+                } else {
+                    format!("{}\\{}", archive_str, internal_str)
+                }
+            }
+            Self::Shell(s) => s.clone(),
             Self::GoogleDrive { segments } => {
                 let names: Vec<&str> = segments.iter().map(|(_, name)| name.as_str()).collect();
                 let joined = names.join("/");
@@ -87,16 +157,7 @@ impl VirtualPathDisplay for VirtualPath {
                     url.clone()
                 }
             }
-            Self::Physical(_) => {
-                let s = VirtualPathDisplay::display_path(self);
-                // ドライブルート "C:\" (len==3) は末尾 \ を保持する
-                if s.len() > 3 && s.ends_with('\\') {
-                    s.trim_end_matches('\\').to_string()
-                } else {
-                    s
-                }
-            }
-            _ => VirtualPathDisplay::display_path(self),
+            Self::Dropbox { url } => url.clone(),
         }
     }
 }

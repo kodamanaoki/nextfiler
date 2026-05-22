@@ -27,7 +27,13 @@ impl RegisteredFolder {
             .rsplit(['\\', '/'])
             .find(|s| !s.is_empty())
             .unwrap_or(&self.path);
-        if self.path.starts_with("https://") {
+        // scheme:// 形式（https / file / archive）はセグメントがパーセントエンコード
+        // されているためデコードする。ネイティブパス（C:\...）はデコードしない
+        // （実在ディレクトリ名の % を変えないため）。
+        if self.path.starts_with("https://")
+            || self.path.starts_with("file://")
+            || self.path.starts_with("archive://")
+        {
             urlencoding::decode(seg)
                 .map(|s| s.into_owned())
                 .unwrap_or_else(|_| seg.to_string())

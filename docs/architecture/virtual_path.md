@@ -102,15 +102,21 @@ OneDrive Consumer のナビゲーション可能ルートは 1 セグメント�
 
 ## `parser.rs` の文法定義
 
-`VirtualPath::from_string(s)` は以下の優先順位で種別を判定する。
+`VirtualPath::from_string(s)` は以下の優先順位で種別を判定する。  
+正規 URL スキーム（`scheme://`）を最優先で判定し、続いて従来形式（ネイティブパス・実 https URL・`::{GUID}` 等）も受理する。後者は後方互換ではなくアドレスバー入力 UX のため。
 
 ```
 入力文字列 s
   │
-  ├─ starts_with("::{") または starts_with("shell:")
-  │   → Shell(s)
+  ├─ starts_with("gdrive://")  → GoogleDrive
+  ├─ starts_with("file://")    → Physical（/C:/.. → C:\.. / authority → \\..）
+  ├─ starts_with("archive://") → Archive（"!/" で archive_path と internal_path に分割）
+  ├─ starts_with("shell://")   → Shell（プレフィックス除去後の文字列が parsing name）
   │
-  ├─ https://onedrive.live.com/... 
+  ├─ is_dropbox_url(s) (https://www.dropbox.com/) → Dropbox
+  ├─ starts_with("::{") または starts_with("shell:") → Shell(s)
+  │
+  ├─ https://onedrive.live.com/...
   │   または https://1drv.ms/... (Consumer 短縮リンク)
   │   または https://{tenant}-my.sharepoint.com/... かつ /sites/, /teams/ を含まない
   │   → OneDrive { url: normalize(s) }
@@ -248,28 +254,41 @@ URL バリアントの `parent()` は decode → セグメント除去 → encod
 
 ## 表示形式
 
-`VirtualPathDisplay` トレイトが 2 種類の表示形式を提供する。
+`VirtualPathDisplay` トレイトが 2 種類の文字列形式を提供する。
 
-### `display_path()` — 内部表示・シリアライズ用
+### `to_canonical_url()` — 永続化・シリアライズ用（正規 URL）
+
+すべてのバリアントを `scheme://path` 形式で表現する。履歴・登録フォルダー・タブ・ペインパスの保存に使う。
 
 | パス | 出力例 |
 |------|--------|
-| `Physical` | `C:\Users\foo` |
-| `Archive` | `C:\archive.zip\folder\file.txt`（Windows セパレータ） |
-| `Shell` | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}` |
+| `Physical`（ドライブ） | `file:///C:/Users/foo` |
+| `Physical`（UNC） | `file://server/share/folder` |
+| `Archive` | `archive:///C:/data.zip!/folder/file.txt`（jar 風 `!/` 区切り、ルートは末尾 `!/`） |
+| `Shell` | `shell://::{20D04FE0-3AEA-1069-A2D8-08002B30309D}` |
 | `SharePoint` | `https://contoso.sharepoint.com/sites/Team/Shared%20Documents` |
 | `OneDrive` | `https://onedrive.live.com/Documents/folder` |
+| `Dropbox` | `https://www.dropbox.com/home/Work` |
+| `GoogleDrive` | `gdrive://root:Google%20Drive/abc123:Folder1` |
 
-URL はパーセントエンコード済み形式で出力される。  
-`display_path()` → `from_string()` の往復変換で元と同じ `VirtualPath` が復元できることが保証される。
+- `file://` のローカルパスはセパレータを `/` に変換するのみで、パーセントエンコードは行わない（`from_string()` 側はプレフィックス除去とセパレータ復元で逆変換するため、エンコードなしでも往復が保証される）。
+- SharePoint / OneDrive / Dropbox は `https://`（https も正当なスキーム）であり、現状の URL をそのまま正規形とする。
+- `to_canonical_url()` → `from_string()` の往復変換で元と同じ `VirtualPath` が復元できることが保証される。
 
 ### `address_bar_path()` — アドレスバー表示用
 
-URL バリアントのみ動作が異なり、パスセグメントをデコードして人間が読める形で表示する。
+ユーザーに見せる人間可読形式。ローカル系はネイティブ表記、リモートは実 URL を返す。
+
+| パス | 出力例 |
+|------|--------|
+| `Physical` | `C:\Users\foo`（ネイティブ。ドライブルート `C:\` は末尾 `\` 保持） |
+| `Archive` | `C:\data.zip\folder\file.txt`（ネイティブ連結） |
+| `Shell` | `::{20D04FE0-3AEA-1069-A2D8-08002B30309D}`（parsing name そのまま） |
+| `SharePoint` / `OneDrive` | `https://...`（パスセグメントをデコードした実 URL） |
+| `Dropbox` | `https://www.dropbox.com/home/...` |
+| `GoogleDrive` | `Google Drive/Folder1`（パンくず名） |
 
 ```
-内部:          https://contoso.sharepoint.com/Shared%20Documents/Reports
+正規形:        https://contoso.sharepoint.com/Shared%20Documents/Reports
 address_bar(): https://contoso.sharepoint.com/Shared Documents/Reports
 ```
-
-Physical / Archive / Shell は `display_path()` と同じ出力。

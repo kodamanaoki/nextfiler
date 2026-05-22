@@ -168,7 +168,7 @@ impl LayoutController {
                     let tab = pane.active_tab();
                     let (history, index) = tab.navigator.get_history();
                     let history_strings: Vec<String> =
-                        history.iter().map(|p| p.display_path()).collect();
+                        history.iter().map(|p| p.to_canonical_url()).collect();
                     state
                         .services
                         .history_manager

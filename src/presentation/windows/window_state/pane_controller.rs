@@ -191,7 +191,7 @@ impl PaneController {
                         .services
                         .shell_fs
                         .get_display_name(&std::path::PathBuf::from(s))
-                        .unwrap_or_else(|| path.to_string_lossy())
+                        .unwrap_or_else(|| path.address_bar_path())
                 } else {
                     path.address_bar_path()
                 };
@@ -199,10 +199,13 @@ impl PaneController {
                 ab.set_path(&display_name);
 
                 // Synch drive bar
+                // canonical URL ではなくネイティブパス（C:\...）を渡す。
+                // select_drive_from_path は Path::components() の Prefix::Disk から
+                // ドライブを判定するため、file:///C:/ ではドライブを検出できない。
                 if let Some(tb) = &state.ui.ui_components.toolbar
                     && let Some(db) = tb.get_drive_bar()
                 {
-                    db.select_drive_from_path(&path.to_string_lossy());
+                    db.select_drive_from_path(&path.address_bar_path());
                 }
             }
 
@@ -652,7 +655,7 @@ mod tests {
         assert_eq!(
             state.ui.pane_manager.panes[0]
                 .get_current_path()
-                .display_path(),
+                .address_bar_path(),
             "C:\\"
         );
 

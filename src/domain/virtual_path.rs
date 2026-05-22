@@ -219,9 +219,9 @@ impl VirtualPath {
                 p
             }
             VirtualPath::Shell(s) => PathBuf::from(s),
-            VirtualPath::SharePoint { .. } => PathBuf::from(self.display_path()),
-            VirtualPath::OneDrive { .. } => PathBuf::from(self.display_path()),
-            VirtualPath::Dropbox { .. } => PathBuf::from(self.display_path()),
+            VirtualPath::SharePoint { .. } => PathBuf::from(self.to_canonical_url()),
+            VirtualPath::OneDrive { .. } => PathBuf::from(self.to_canonical_url()),
+            VirtualPath::Dropbox { .. } => PathBuf::from(self.to_canonical_url()),
             VirtualPath::GoogleDrive { segments } => segments
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
@@ -230,18 +230,19 @@ impl VirtualPath {
     }
 
     pub fn to_string_lossy(&self) -> String {
-        self.display_path()
+        self.to_canonical_url()
     }
 
     // ─── 後方互換ラッパー（display trait） ───────────────────────────────
     // これらのメソッドは VirtualPathDisplay trait の実装に委譲する。
     // 既存の呼び出し元がトレイトをインポートせずに使えるようにするため残す。
 
-    /// 文字列化されたパスを取得（内部表示用）
-    /// 圧縮ファイル内のパスは "path/to/archive.zip/internal/path" のように連結される
-    /// SharePoint / OneDrive の URL はパーセントエンコード済み形式で返す
-    pub fn display_path(&self) -> String {
-        display::VirtualPathDisplay::display_path(self)
+    /// 永続化・シリアライズ用の正規 URL 文字列を返す（`scheme://path` 形式）。
+    /// すべてのバリアントを統一スキームで表現する:
+    /// `file://` / `archive://` / `shell://` / `https://`(SharePoint/OneDrive/Dropbox) / `gdrive://`
+    /// `to_canonical_url()` → `from_string()` の往復で元の `VirtualPath` が復元できる。
+    pub fn to_canonical_url(&self) -> String {
+        display::VirtualPathDisplay::to_canonical_url(self)
     }
 
     /// アドレスバー表示用のパス文字列を返す。

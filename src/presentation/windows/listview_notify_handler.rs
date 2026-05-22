@@ -167,7 +167,7 @@ pub unsafe fn handle(
                                 .active_tab()
                                 .navigator
                                 .get_current_path()
-                                .display_path();
+                                .to_canonical_url();
                             state
                                 .services
                                 .history_manager

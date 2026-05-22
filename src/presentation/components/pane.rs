@@ -366,8 +366,8 @@ mod tests {
 
         let paths = pane.get_tab_paths();
         assert_eq!(paths.len(), 2);
-        assert_eq!(paths[0], "C:\\");
-        assert_eq!(paths[1], "D:\\");
+        assert_eq!(paths[0], "file:///C:/");
+        assert_eq!(paths[1], "file:///D:/");
     }
 
     #[test]
@@ -406,12 +406,12 @@ mod tests {
 
         // Initial active tab is 0 (C:\)
         assert_eq!(pane.active_tab_index, 0);
-        assert_eq!(pane.get_current_path().display_path(), "C:\\");
+        assert_eq!(pane.get_current_path().address_bar_path(), "C:\\");
 
         // Switch to tab 1 (D:\)
         pane.switch_tab(1);
         assert_eq!(pane.active_tab_index, 1);
-        assert_eq!(pane.get_current_path().display_path(), "D:\\");
+        assert_eq!(pane.get_current_path().address_bar_path(), "D:\\");
     }
 
     #[test]
