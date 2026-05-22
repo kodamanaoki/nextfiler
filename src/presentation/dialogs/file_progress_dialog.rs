@@ -1,4 +1,4 @@
-use crate::application::job_manager::WM_APP_FILE_OP_CANCEL;
+use crate::application::job_manager::{JobId, WM_APP_FILE_OP_CANCEL};
 use crate::domain::file_system::ProgressInfo;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
@@ -116,9 +116,14 @@ fn create_cancel_button(window: HWND, y_base: i32, dpi: u32) -> HWND {
         .unwrap_or_default()
 }
 
-fn handle_cancel_click(item_text: HWND, parent: HWND) {
+fn handle_cancel_click(item_text: HWND, parent: HWND, job_id: JobId) {
     unsafe {
-        let _ = PostMessageW(Some(parent), WM_APP_FILE_OP_CANCEL, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(
+            Some(parent),
+            WM_APP_FILE_OP_CANCEL,
+            WPARAM(job_id.to_raw() as usize),
+            LPARAM(0),
+        );
         let text = crate::fl!("progress-dialog-cancelling");
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let _ = SetWindowTextW(item_text, PCWSTR(wide.as_ptr()));
@@ -178,6 +183,7 @@ struct SingleFileDialogState {
     _operation_label: HWND,
     _cancel_button: HWND,
     parent: HWND,
+    job_id: JobId,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     operation: String,
@@ -209,7 +215,7 @@ impl DialogHandler for SingleFileDialogState {
 
     fn on_command(&mut self, _window: HWND, id: i32) -> LRESULT {
         if id == CANCEL_BUTTON_ID {
-            handle_cancel_click(self.item_text, self.parent);
+            handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
         LRESULT(0)
     }
@@ -344,14 +350,16 @@ impl DialogHandler for SingleFileDialogState {
 
 pub struct SingleFileProgressDialog {
     parent: HWND,
+    job_id: JobId,
     state_ptr: *const RefCell<SingleFileDialogState>,
     pub hwnd: HWND,
 }
 
 impl SingleFileProgressDialog {
-    pub fn new(parent: HWND) -> Self {
+    pub fn new(parent: HWND, job_id: JobId) -> Self {
         Self {
             parent,
+            job_id,
             state_ptr: std::ptr::null(),
             hwnd: HWND::default(),
         }
@@ -372,6 +380,7 @@ impl SingleFileProgressDialog {
             _operation_label: HWND::default(),
             _cancel_button: HWND::default(),
             parent: self.parent,
+            job_id: self.job_id,
             h_font,
             owned_font: None,
             operation: operation.to_string(),
@@ -461,6 +470,7 @@ struct MultiFileDialogState {
     _operation_label: HWND,
     _cancel_button: HWND,
     parent: HWND,
+    job_id: JobId,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     operation: String,
@@ -494,7 +504,7 @@ impl DialogHandler for MultiFileDialogState {
 
     fn on_command(&mut self, _window: HWND, id: i32) -> LRESULT {
         if id == CANCEL_BUTTON_ID {
-            handle_cancel_click(self.item_text, self.parent);
+            handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
         LRESULT(0)
     }
@@ -640,14 +650,16 @@ impl DialogHandler for MultiFileDialogState {
 
 pub struct MultiFileProgressDialog {
     parent: HWND,
+    job_id: JobId,
     state_ptr: *const RefCell<MultiFileDialogState>,
     pub hwnd: HWND,
 }
 
 impl MultiFileProgressDialog {
-    pub fn new(parent: HWND) -> Self {
+    pub fn new(parent: HWND, job_id: JobId) -> Self {
         Self {
             parent,
+            job_id,
             state_ptr: std::ptr::null(),
             hwnd: HWND::default(),
         }
@@ -669,6 +681,7 @@ impl MultiFileProgressDialog {
             _operation_label: HWND::default(),
             _cancel_button: HWND::default(),
             parent: self.parent,
+            job_id: self.job_id,
             h_font,
             owned_font: None,
             operation: operation.to_string(),

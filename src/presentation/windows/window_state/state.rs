@@ -6,11 +6,12 @@ use super::tree_view_state::TreeViewState;
 use super::ui_components::UIComponents;
 use crate::application::auth_service::AuthService;
 use crate::application::history_manager::HistoryManager;
-use crate::application::job_manager::{FileOperationNotifier, JobManager};
+use crate::application::job_manager::{FileOperationNotifier, JobId, JobManager};
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
 use crate::domain::config::ConfigStore;
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,10 +54,16 @@ pub struct UIState {
 
     // File Operation Status
     pub processing_tasks_count: usize,
+    /// 進捗ダイアログ（同時に表示するのは常に 1 つ。Exclusive レーンは直列実行のため）。
     pub progress_dialog: Option<Box<dyn ProgressDialog>>,
+    /// `progress_dialog` がどのジョブのものかを示す。完了通知を正しいダイアログへ振り分けるために使う。
+    pub progress_dialog_job: Option<JobId>,
     /// progress_dialog が ShowWindow(SW_SHOW) 済みかどうか
     pub progress_dialog_shown: bool,
+    /// `with_job_manager` 呼び出し直前にセットする操作ラベル（投入時に `pending_op_labels` へ移送する一時値）。
     pub current_op_label: Option<String>,
+    /// 投入済みジョブごとの操作ラベル。ダイアログ生成時に参照する。
+    pub pending_op_labels: HashMap<JobId, String>,
 
     /// 各ペイン（ListView/TreeView）がフォーカスを得た際に保存されるハンドル。
     /// Tabキー等での復帰に使用する。

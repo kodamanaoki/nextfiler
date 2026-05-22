@@ -1,36 +1,42 @@
 use super::super::*;
 use crate::tests::mocks::{CallLog, MockFileSystem, MockReadOnlyFs};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 // ---- CancellationGuard ----
 
 #[test]
 fn test_cancellation_guard_sets_token_in_store() {
-    let store: CancellationTokenStore = Arc::new(Mutex::new(None));
+    let store: CancellationTokenStore = Arc::new(Mutex::new(HashMap::new()));
+    let id = JobId::from_raw(1);
     {
-        let _guard = CancellationGuard::new(&store);
+        let _guard = CancellationGuard::new(&store, id);
         let locked = store.lock().unwrap();
         assert!(
-            locked.is_some(),
-            "new() 後はストアにトークンが入っているべき"
+            locked.contains_key(&id),
+            "new() 後はストアに当該ジョブのトークンが入っているべき"
         );
     }
 }
 
 #[test]
 fn test_cancellation_guard_clears_store_on_drop() {
-    let store: CancellationTokenStore = Arc::new(Mutex::new(None));
+    let store: CancellationTokenStore = Arc::new(Mutex::new(HashMap::new()));
+    let id = JobId::from_raw(1);
     {
-        let _guard = CancellationGuard::new(&store);
+        let _guard = CancellationGuard::new(&store, id);
     } // Drop
     let locked = store.lock().unwrap();
-    assert!(locked.is_none(), "Drop 後はストアが None になっているべき");
+    assert!(
+        !locked.contains_key(&id),
+        "Drop 後はストアから当該ジョブのトークンが消えているべき"
+    );
 }
 
 #[test]
 fn test_cancellation_guard_token_starts_false() {
-    let store: CancellationTokenStore = Arc::new(Mutex::new(None));
-    let guard = CancellationGuard::new(&store);
+    let store: CancellationTokenStore = Arc::new(Mutex::new(HashMap::new()));
+    let guard = CancellationGuard::new(&store, JobId::from_raw(1));
     assert!(
         !guard.token().load(std::sync::atomic::Ordering::Relaxed),
         "初期値は false であるべき"
@@ -146,4 +152,61 @@ fn test_job_manager_tracks_status() {
 
     assert_eq!(manager.job_status(id), Some(JobStatus::Succeeded));
     assert_eq!(manager.job_status(JobId(99999)), None);
+}
+
+#[test]
+fn test_concurrent_lane_runs_in_parallel() {
+    use crate::tests::mocks::CapturingFileOperationNotifier;
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Concurrent レーンのジョブが本当に並列実行されることを検証する。
+    // 2 ジョブが Barrier(2) で互いの到達を待ち合わせるため、直列実行なら永久に揃わずタイムアウトする。
+    struct BarrierJob {
+        barrier: Arc<Barrier>,
+        counter: Arc<AtomicUsize>,
+    }
+    impl FileJob for BarrierJob {
+        fn op_type(&self) -> usize {
+            crate::presentation::constants::file_op::CREATE_DIR
+        }
+        fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
+            self.barrier.wait();
+            self.counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn lane(&self) -> JobLane {
+            JobLane::Concurrent
+        }
+    }
+
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let manager = JobManager::new(notifier);
+
+    let barrier = Arc::new(Barrier::new(2));
+    let counter = Arc::new(AtomicUsize::new(0));
+
+    let id1 = manager.submit(Box::new(BarrierJob {
+        barrier: barrier.clone(),
+        counter: counter.clone(),
+    }));
+    let id2 = manager.submit(Box::new(BarrierJob {
+        barrier: barrier.clone(),
+        counter: counter.clone(),
+    }));
+
+    // 両ジョブが完了するまで待つ（並列でなければ Barrier で揃わずタイムアウトする）。
+    let mut waited = 0;
+    while counter.load(Ordering::SeqCst) < 2 && waited < 2000 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        waited += 1;
+    }
+
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        2,
+        "両 Concurrent ジョブが並列実行されるべき"
+    );
+    assert_eq!(manager.job_status(id1), Some(JobStatus::Succeeded));
+    assert_eq!(manager.job_status(id2), Some(JobStatus::Succeeded));
 }

@@ -13,14 +13,19 @@ use windows::Win32::Foundation::HWND;
 impl FileOperationController {
     pub(super) fn with_job_manager<F>(state: &mut WindowState, f: F)
     where
-        F: FnOnce(&crate::application::job_manager::JobManager),
+        F: FnOnce(
+            &crate::application::job_manager::JobManager,
+        ) -> Option<crate::application::job_manager::JobId>,
     {
-        if state.services.job_manager.is_some() {
+        // 投入直前にセットされた操作ラベルを取り出し、採番された JobId に紐付ける。
+        let label = state.ui.current_op_label.take();
+        let job_id = state.services.job_manager.as_ref().and_then(f);
+        if let Some(id) = job_id {
             state.ui.processing_tasks_count += 1;
-            PaneController::update_status_bar(state);
-            if let Some(jm) = state.services.job_manager.as_ref() {
-                f(jm);
+            if let Some(label) = label {
+                state.ui.pending_op_labels.insert(id, label);
             }
+            PaneController::update_status_bar(state);
         }
     }
 
@@ -65,7 +70,7 @@ impl FileOperationController {
         {
             Self::with_job_manager(state, |fs| {
                 let new_path = current_path.join(&new_name);
-                fs.request_create_dir(new_path, ctx.active_fs, Some(window));
+                fs.request_create_dir(new_path, ctx.active_fs, Some(window))
             });
         }
         LayoutController::restore_focus(state);
@@ -75,9 +80,7 @@ impl FileOperationController {
         let pane = &state.ui.pane_manager.panes[active_idx];
         let current_path = pane.get_current_path().to_path_buf();
         let active_fs = pane.get_current_fs();
-        Self::with_job_manager(state, |fs| {
-            fs.request_create_file(current_path, active_fs);
-        });
+        Self::with_job_manager(state, |fs| fs.request_create_file(current_path, active_fs));
     }
 
     pub fn handle_delete_path(state: &mut WindowState, path: PathBuf, window: HWND) {
@@ -112,7 +115,7 @@ impl FileOperationController {
 
         state.ui.current_op_label = Some(crate::fl!("progress-operation-delete"));
         Self::with_job_manager(state, |fs| {
-            fs.request_delete_items(paths, active_fs, Some(window));
+            fs.request_delete_items(paths, active_fs, Some(window))
         });
         LayoutController::restore_focus(state);
     }
@@ -158,7 +161,7 @@ impl FileOperationController {
                     new_name_trimmed.to_string(),
                     ctx.active_fs,
                     Some(window),
-                );
+                )
             });
         }
         LayoutController::restore_focus(state);
@@ -261,9 +264,9 @@ impl FileOperationController {
             });
             Self::with_job_manager(state, |fs| {
                 if is_move {
-                    fs.request_move_items(paths, active_fs, target_dir, dest_fs, Some(window));
+                    fs.request_move_items(paths, active_fs, target_dir, dest_fs, Some(window))
                 } else {
-                    fs.request_copy_items(paths, active_fs, target_dir, dest_fs, Some(window));
+                    fs.request_copy_items(paths, active_fs, target_dir, dest_fs, Some(window))
                 }
             });
         }
@@ -345,9 +348,9 @@ impl FileOperationController {
                 });
                 Self::with_job_manager(state, |fs| {
                     if is_move {
-                        fs.request_move_items(paths, active_fs, target_dir, dest_fs, Some(window));
+                        fs.request_move_items(paths, active_fs, target_dir, dest_fs, Some(window))
                     } else {
-                        fs.request_copy_items(paths, active_fs, target_dir, dest_fs, Some(window));
+                        fs.request_copy_items(paths, active_fs, target_dir, dest_fs, Some(window))
                     }
                 });
             }
@@ -400,7 +403,7 @@ impl FileOperationController {
         {
             state.ui.current_op_label = Some(crate::fl!("progress-operation-copy"));
             Self::with_job_manager(state, |fs| {
-                fs.request_duplicate_item(path, new_name, ctx.active_fs, Some(window));
+                fs.request_duplicate_item(path, new_name, ctx.active_fs, Some(window))
             });
         }
         LayoutController::restore_focus(state);
@@ -448,12 +451,7 @@ impl FileOperationController {
         {
             Self::with_job_manager(state, |fs| {
                 let archive_path = current_path.join(archive_name);
-                fs.request_compress_items(
-                    paths,
-                    ctx.active_fs.clone(),
-                    archive_path,
-                    ctx.active_fs,
-                );
+                fs.request_compress_items(paths, ctx.active_fs.clone(), archive_path, ctx.active_fs)
             });
         }
         LayoutController::restore_focus(state);
@@ -511,7 +509,7 @@ impl FileOperationController {
                         _ => PathBuf::from(dest_path_str),
                     };
                     Self::with_job_manager(state, |fs| {
-                        fs.request_extract_items(path, ctx.active_fs, dest_path, dest_fs);
+                        fs.request_extract_items(path, ctx.active_fs, dest_path, dest_fs)
                     });
                 }
                 Err(e) => {
@@ -522,9 +520,12 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    pub fn handle_file_op_cancel(state: &mut WindowState) {
+    pub fn handle_file_op_cancel(
+        state: &mut WindowState,
+        id: crate::application::job_manager::JobId,
+    ) {
         if let Some(jm) = state.services.job_manager.as_ref() {
-            jm.request_cancel();
+            jm.request_cancel(id);
         }
     }
 

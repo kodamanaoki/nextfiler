@@ -5,23 +5,38 @@
 `JobId` を払い出して実行・状態追跡を行う。Dolphin の KIO（`KIO::copy(...)` が `CopyJob` を生成して
 バックエンドへ手渡す構造）を参考にしている。
 
-関連 Issue: #444（親 Epic #443）
+関連 Issue: #444 / #445（親 Epic #443）
 
 ## レイヤー構成
 
 ```text
 Application  JobManager (job_manager.rs)
-               ├── JobId 採番 / submit()
-               ├── 単一ワーカースレッド（直列実行）
+               ├── JobId 採番 / submit()（レーンで振り分け）
+               ├── Exclusive レーン: 単一ワーカースレッド + キュー（直列実行）
+               ├── Concurrent レーン: ジョブごとに spawn（無制限・並列実行）
+               ├── cancellation_tokens: HashMap<JobId, Arc<AtomicBool>>
                └── registry: HashMap<JobId, JobStatus>
                         │ holds / executes
              FileJob (trait, job_manager/jobs.rs)
+               ├── lane() -> JobLane { Exclusive | Concurrent }
                ├── CreateDirJob / CreateFileJob / RenameJob
                ├── ChangeAttributesJob / DeleteJob
                ├── CopyJob / MoveJob / DuplicateJob
                ├── CompressJob / ExtractJob
                └── UpdateTimestampsJob
 ```
+
+## 実行レーン（#445）
+
+ジョブは `FileJob::lane()` が返す `JobLane` に応じて 2 つのレーンへ振り分けられる。
+
+| レーン | 実行方式 | 進捗ダイアログ | 用途 |
+| --- | --- | --- | --- |
+| `Exclusive` | 単一ワーカー + キューで **直列**実行 | 表示する（同時に 1 つ） | ファイル操作全般（コピー/移動/削除/作成/リネーム/属性/圧縮/展開など）。クラウドストレージで時間がかかり得るため全て直列。 |
+| `Concurrent` | ジョブごとに `thread::spawn`（**無制限・並列**） | 表示しない | 一覧取得・ツリー展開など読み取り系（将来の #451 / #452 で追加）。 |
+
+現状の `FileJob` 実装はすべて既定の `Exclusive` を返す。`Concurrent` レーンの実行経路と
+JobId 単位キャンセルは本 Issue で実装済みで、読み取り系ジョブの追加時にそのまま利用できる。
 
 ## FileJob トレイト
 
@@ -31,6 +46,7 @@ Application  JobManager (job_manager.rs)
 pub trait FileJob: Send {
     fn op_type(&self) -> usize;                              // file_op::* （完了通知に載せる種別）
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError>;
+    fn lane(&self) -> JobLane { JobLane::Exclusive }         // 実行レーン（既定は直列）
 }
 
 pub struct JobContext<'a> {
@@ -54,23 +70,25 @@ let status: Option<JobStatus> = job_manager.job_status(id);
 
 - `request_*` メソッドは対応するジョブを生成して `submit()` し、`Option<JobId>` を返す
   （空リスト等で未投入の場合は `None`）。
-- `submit()` は `JobId` を採番し、`registry` に `Queued` で登録してワーカーへ送る。
-- ワーカーは受信したジョブを `Running` → `Succeeded` / `Failed` / `Cancelled` と状態遷移させながら
+- `submit()` は `JobId` を採番し、`registry` に `Queued`・`cancellation_tokens` にトークンを登録した上で、
+  ジョブの `lane()` に応じて Exclusive ワーカーへ送る／Concurrent スレッドを spawn する。
+- 各レーンは受信したジョブを `Running` → `Succeeded` / `Failed` / `Cancelled` と状態遷移させながら
   `execute()` し、完了時に `FileOperationNotifier` で UI スレッドへ通知する。
+- `request_cancel(JobId)` は対象ジョブのトークンを立てる。キュー待機中のジョブも対象で、
+  実行直前にトークンが立っていれば実行せず `Cancelled` として完了する。
 
 ## UI スレッドとの連携（Win32 互換）
 
-実行モデル・メッセージ機構は従来の単一ワーカー方式と同一で、互換を維持している。
-
 - 完了/進捗/キャンセルは `WM_APP_FILE_OP_COMPLETE` / `_PROGRESS` / `_CANCEL` で UI スレッドへ伝達。
-  完了メッセージは `WPARAM = op_type`, `LPARAM = エラーポインタ or 0`。
+- 進捗・完了メッセージは `JobId` を含むペイロード（`ProgressPayload` / `CompletePayload`）を
+  `LPARAM` で転送し、UI 側がジョブを区別してダイアログへ振り分ける。
+- キャンセルメッセージは `WPARAM = JobId` を載せ、UI 側が `request_cancel(JobId)` を呼ぶ。
+- 進捗のスロットリングは `JobId` 単位で行う。
 - 詳細なメッセージフローは [`async_message_flow.md`](async_message_flow.md) を参照。
 
-## 本 Issue (#444) のスコープ外
+## 後続子 Issue のスコープ外
 
-以下は親 Epic #443 の後続子 Issue で扱う。本基盤はその土台となる。
-
-- **ジョブ単位のキャンセル・進捗集約**（#445）— 現状は単一ワーカー・直列実行・単一キャンセル
-  トークンを維持しており、`request_cancel()` は実行中のジョブを対象とする。
 - **UI 委譲インターフェース**（`AskUserActionInterface` 相当, #446）— 競合解決は現状
   `make_conflict_callback` が HWND を直結する方式を踏襲。
+- **読み取り系ジョブの Concurrent レーン移行**（一覧取得 #451 / ツリー展開 #452）— レーンの
+  実行経路は本 Issue で用意済み。実際のジョブ移行は各 Issue で行う。

@@ -1,9 +1,10 @@
 use nextfiler::application::history_manager::HistoryManager;
-use nextfiler::application::job_manager::JobManager;
+use nextfiler::application::job_manager::{JobId, JobManager};
 use nextfiler::application::registered_folder_manager::RegisteredFolderManager;
 use nextfiler::domain::archive_provider::ArchiveFileSystemFactory;
 use nextfiler::domain::config::AppConfig;
 use nextfiler::presentation::constants::file_op;
+use nextfiler::presentation::windows::file_operation_notifier::{CompletePayload, ProgressPayload};
 use nextfiler::presentation::windows::window_state::{
     FileOperationController, PaneController, WindowState,
 };
@@ -69,12 +70,16 @@ fn test_handle_file_op_complete_success() {
     let (mut state, _, _) = setup_window_state();
     state.ui.processing_tasks_count = 1;
 
-    // Simulate completion with success (error_ptr = 0)
+    // Simulate completion with success
+    let payload = Box::new(CompletePayload {
+        job_id: JobId::from_raw(1),
+        op_type: file_op::DELETE_ITEMS,
+        result: Ok(()),
+    });
     FileOperationController::handle_file_op_complete(
         &mut state,
         HWND(std::ptr::null_mut()),
-        file_op::DELETE_ITEMS,
-        0,
+        Box::into_raw(payload) as isize,
     );
 
     assert_eq!(state.ui.processing_tasks_count, 0);
@@ -89,13 +94,16 @@ fn test_handle_file_op_complete_error() {
     // Simulate completion with error (AppError::Io)
     let error =
         nextfiler::domain::error::AppError::Io(std::io::Error::other("Something went wrong"));
-    let error_ptr = Box::into_raw(Box::new(error)) as isize;
+    let payload = Box::new(CompletePayload {
+        job_id: JobId::from_raw(1),
+        op_type: file_op::DELETE_ITEMS,
+        result: Err(error),
+    });
 
     FileOperationController::handle_file_op_complete(
         &mut state,
         HWND(std::ptr::null_mut()),
-        file_op::DELETE_ITEMS,
-        error_ptr,
+        Box::into_raw(payload) as isize,
     );
 
     assert_eq!(state.ui.processing_tasks_count, 0);
@@ -145,19 +153,21 @@ fn test_handle_file_op_progress_creates_dialog() {
     let (mut state, _, _) = setup_window_state();
     assert!(state.ui.progress_dialog.is_none());
 
-    let info = Box::new(nextfiler::domain::file_system::ProgressInfo {
-        total_items: 10,
-        processed_items: 2,
-        total_bytes: 1000,
-        processed_bytes: 200,
-        current_item_name: "file.txt".to_string(),
+    let payload = Box::new(ProgressPayload {
+        job_id: JobId::from_raw(1),
+        info: nextfiler::domain::file_system::ProgressInfo {
+            total_items: 10,
+            processed_items: 2,
+            total_bytes: 1000,
+            processed_bytes: 200,
+            current_item_name: "file.txt".to_string(),
+        },
     });
-    let info_ptr = Box::into_raw(info) as isize;
 
     FileOperationController::handle_file_op_progress(
         &mut state,
         HWND(std::ptr::null_mut()),
-        info_ptr,
+        Box::into_raw(payload) as isize,
     );
 
     assert!(state.ui.progress_dialog.is_some());

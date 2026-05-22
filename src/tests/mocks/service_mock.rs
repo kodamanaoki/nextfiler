@@ -1,4 +1,4 @@
-use crate::application::job_manager::FileOperationNotifier;
+use crate::application::job_manager::{FileOperationNotifier, JobId};
 use crate::domain::ProgressInfo;
 use crate::domain::error::AppError;
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
@@ -32,11 +32,11 @@ unsafe impl Send for CapturingFileOperationNotifier {}
 unsafe impl Sync for CapturingFileOperationNotifier {}
 
 impl FileOperationNotifier for CapturingFileOperationNotifier {
-    fn notify_progress(&self, info: ProgressInfo) {
+    fn notify_progress(&self, _job_id: JobId, info: ProgressInfo) {
         self.progress.lock().unwrap().push(info);
     }
 
-    fn notify_complete(&self, op_type: usize, result: Result<(), AppError>) {
+    fn notify_complete(&self, _job_id: JobId, op_type: usize, result: Result<(), AppError>) {
         let res: Result<(), String> = result.map_err(|e| e.to_string());
         self.completions.lock().unwrap().push((op_type, res));
     }
@@ -154,6 +154,7 @@ impl DialogService for MockDialogService {
         &self,
         _parent: HWND,
         _total_items: usize,
+        _job_id: JobId,
     ) -> Box<dyn ProgressDialog> {
         Box::new(MockProgressDialog)
     }

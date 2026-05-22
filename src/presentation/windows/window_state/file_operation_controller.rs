@@ -4,34 +4,47 @@ mod operations;
 
 use super::file_operation_logic::FileOperationLogic;
 use super::{WindowState, layout_controller::LayoutController, pane_controller::PaneController};
+use crate::domain::error::AppError;
+use crate::presentation::windows::file_operation_notifier::{CompletePayload, ProgressPayload};
 use windows::Win32::Foundation::HWND;
 
 pub struct FileOperationController;
 
 impl FileOperationController {
-    pub fn handle_file_op_complete(
-        state: &mut WindowState,
-        window: HWND,
-        op_type: usize,
-        error_ptr: isize,
-    ) {
-        state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
-        PaneController::update_status_bar(state);
-
-        if error_ptr != 0 {
-            Self::handle_error(state, window, op_type, error_ptr);
+    pub fn handle_file_op_complete(state: &mut WindowState, window: HWND, payload_ptr: isize) {
+        if payload_ptr == 0 {
+            return;
         }
 
-        Self::close_progress_dialog(state);
+        // SAFETY: `payload_ptr` は非ゼロであること（直上の if 文で保証）。
+        // このポインタは `FileOperationWindowsNotifier::notify_complete` 内の
+        // `Box::into_raw(Box::new(CompletePayload))` で生成された。
+        // `WM_APP_FILE_OP_COMPLETE` は単一ウィンドウに配送されるため、所有権の移転はちょうど一度だけ行われる。
+        let payload = unsafe { recover_boxed_ptr::<CompletePayload>(payload_ptr) };
+        let CompletePayload {
+            job_id,
+            op_type,
+            result,
+        } = *payload;
+
+        state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
+        state.ui.pending_op_labels.remove(&job_id);
+        PaneController::update_status_bar(state);
+
+        if let Err(error) = &result
+            && !matches!(error, AppError::OperationCancelled)
+        {
+            Self::handle_error(state, window, op_type, error);
+        }
+
+        // このジョブが保持していたダイアログのみを閉じる。
+        if state.ui.progress_dialog_job == Some(job_id) {
+            Self::close_progress_dialog(state);
+        }
         Self::refresh_ui_after_op(state, window);
     }
 
-    fn handle_error(state: &mut WindowState, window: HWND, op_type: usize, error_ptr: isize) {
-        // SAFETY: `error_ptr` は非ゼロであること（呼び出し元 handle_file_op_complete の if 文で保証）。
-        // このポインタは `FileOperationWindowsNotifier::notify_complete` 内の
-        // `Box::into_raw(Box::new(AppError))` で生成された。
-        // `WM_APP_FILE_OP_COMPLETE` は単一ウィンドウに配送されるため、所有権の移転はちょうど一度だけ行われる。
-        let error = unsafe { recover_boxed_ptr::<crate::domain::error::AppError>(error_ptr) };
+    fn handle_error(state: &mut WindowState, window: HWND, op_type: usize, error: &AppError) {
         let op_name = FileOperationLogic::get_operation_name(op_type);
         let title = crate::fl!("error-title-with-op", opname = op_name);
 
@@ -39,7 +52,7 @@ impl FileOperationController {
             state.services.dialog_service.as_ref(),
             Some(window),
             &title,
-            &error,
+            error,
         );
     }
 
@@ -48,7 +61,7 @@ impl FileOperationController {
             dialog.close();
         }
         state.ui.progress_dialog_shown = false;
-        state.ui.current_op_label = None;
+        state.ui.progress_dialog_job = None;
     }
 
     pub(self) fn refresh_ui_after_op(state: &mut WindowState, hwnd: HWND) {
@@ -57,28 +70,39 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    pub fn handle_file_op_progress(state: &mut WindowState, window: HWND, info_ptr: isize) {
-        if info_ptr == 0 {
+    pub fn handle_file_op_progress(state: &mut WindowState, window: HWND, payload_ptr: isize) {
+        if payload_ptr == 0 {
             return;
         }
 
-        // SAFETY: `info_ptr` は非ゼロであること（直上の if 文で保証）。
+        // SAFETY: `payload_ptr` は非ゼロであること（直上の if 文で保証）。
         // このポインタは `FileOperationWindowsNotifier::notify_progress` 内の
-        // `Box::into_raw(Box::new(ProgressInfo))` で生成された。
+        // `Box::into_raw(Box::new(ProgressPayload))` で生成された。
         // `WM_APP_FILE_OP_PROGRESS` は単一ウィンドウに配送されるため、所有権の移転はちょうど一度だけ行われる。
-        let info =
-            unsafe { recover_boxed_ptr::<crate::domain::file_system::ProgressInfo>(info_ptr) };
+        let payload = unsafe { recover_boxed_ptr::<ProgressPayload>(payload_ptr) };
+        let job_id = payload.job_id;
+        let info = payload.info;
+
+        // 既存ダイアログが別ジョブのものなら無視する。
+        // Exclusive レーンは直列実行のため通常は発生しないが、ルーティングの安全策。
+        if let Some(existing) = state.ui.progress_dialog_job
+            && existing != job_id
+        {
+            return;
+        }
 
         // total_items == 0 は IFileOperation の初期化通知（スキャン前）なので無視する
         if state.ui.progress_dialog.is_none() && info.total_items > 0 {
-            let mut dialog = state
-                .services
-                .dialog_service
-                .create_progress_dialog(window, info.total_items);
+            let op = Self::build_operation_label(state, job_id);
+            let mut dialog = state.services.dialog_service.create_progress_dialog(
+                window,
+                info.total_items,
+                job_id,
+            );
             let title = crate::fl!("progress-dialog-title-default");
-            let op = state.ui.current_op_label.as_deref().unwrap_or("");
-            let _ = dialog.show(&title, op, state.ui.theme_state.h_font.unwrap_or_default());
+            let _ = dialog.show(&title, &op, state.ui.theme_state.h_font.unwrap_or_default());
             state.ui.progress_dialog = Some(dialog);
+            state.ui.progress_dialog_job = Some(job_id);
         }
 
         // 実際の処理が始まったとき（processed > 0 またはファイルサイズが判明）に初めてダイアログを表示する。
@@ -96,6 +120,32 @@ impl FileOperationController {
 
         if let Some(dialog) = &state.ui.progress_dialog {
             dialog.set_progress(&info);
+        }
+    }
+
+    /// ダイアログに表示する操作ラベルを組み立てる。
+    ///
+    /// 投入時に保存した操作ラベルへ、Exclusive キューに溜まっている残りジョブ数を付記する
+    /// （`進捗の集約` の最小実装）。残り件数 = 処理中ジョブ数 - 1（表示中の自ジョブ）。
+    fn build_operation_label(
+        state: &WindowState,
+        job_id: crate::application::job_manager::JobId,
+    ) -> String {
+        let base = state
+            .ui
+            .pending_op_labels
+            .get(&job_id)
+            .cloned()
+            .unwrap_or_default();
+        let remaining = state.ui.processing_tasks_count.saturating_sub(1);
+        if remaining > 0 {
+            format!(
+                "{}{}",
+                base,
+                crate::fl!("progress-remaining-jobs", count = remaining)
+            )
+        } else {
+            base
         }
     }
 }
@@ -189,8 +239,10 @@ mod tests {
             search_state: SearchState::default(),
             processing_tasks_count: 0,
             progress_dialog: None,
+            progress_dialog_job: None,
             progress_dialog_shown: false,
             current_op_label: None,
+            pending_op_labels: Default::default(),
             last_focused_hwnd: None,
             toast_manager: None,
         };

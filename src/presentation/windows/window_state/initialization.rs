@@ -192,8 +192,10 @@ impl WindowState {
             search_state,
             processing_tasks_count: 0,
             progress_dialog: None,
+            progress_dialog_job: None,
             progress_dialog_shown: false,
             current_op_label: None,
+            pending_op_labels: Default::default(),
             last_focused_hwnd: None,
             toast_manager: None,
         };
