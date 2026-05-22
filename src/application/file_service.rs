@@ -571,8 +571,8 @@ pub(crate) fn make_conflict_callback(
 /// `parse_drive_path` cannot correctly handle.
 fn join_dest_path(dest: &std::path::Path, name: &str) -> PathBuf {
     let s = dest.to_string_lossy();
-    if s.starts_with("https://") && s.contains(".sharepoint.com") {
-        // https:// 形式の SharePoint URL — "/" で連結
+    if s.starts_with("https://") {
+        // https:// 形式の URL (SharePoint / OneDrive / Dropbox 等) — "/" で連結
         PathBuf::from(format!("{}/{}", s.trim_end_matches('/'), name))
     } else {
         // ローカルパスまたはアーカイブパス
@@ -704,6 +704,15 @@ pub(crate) fn cross_fs_copy_items(
             }
             writer.flush().map_err(AppError::Io)?;
             processed_items += 1;
+            // flush() 完了後（クラウド FS では HTTP アップロード完了後）に進捗を報告する。
+            // processed_items == total_items のとき is_complete = true となり throttle をバイパスする。
+            progress_callback(crate::domain::file_system::ProgressInfo {
+                total_items,
+                processed_items,
+                total_bytes: file_total_bytes,
+                processed_bytes: file_processed_bytes,
+                current_item_name: item.name.clone(),
+            });
         }
     }
 

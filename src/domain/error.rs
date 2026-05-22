@@ -49,6 +49,8 @@ pub enum AppError {
     OneDriveError(String),
     #[error("Google Drive error: {0}")]
     GoogleDriveError(String),
+    #[error("Dropbox error: {0}")]
+    DropboxError(String),
     #[error("Unsupported operation")]
     Unsupported,
 
@@ -86,6 +88,7 @@ impl AppError {
             AppError::SharePointError(_) => "error-sharepoint",
             AppError::OneDriveError(_) => "error-onedrive",
             AppError::GoogleDriveError(_) => "error-google-drive",
+            AppError::DropboxError(_) => "error-dropbox",
             AppError::Unsupported => "error-unsupported",
             AppError::SmbConnectionError { .. } => "error-smb-connection",
             AppError::SmbAuthError { .. } => "error-smb-auth",

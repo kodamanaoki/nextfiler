@@ -25,6 +25,7 @@ impl Tab {
         onedrive_business_auth_service: Option<Arc<AuthService>>,
         onedrive_personal_auth_service: Option<Arc<AuthService>>,
         google_drive_auth_service: Option<Arc<AuthService>>,
+        dropbox_auth_service: Option<Arc<AuthService>>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -36,6 +37,7 @@ impl Tab {
             onedrive_business_auth_service,
             onedrive_personal_auth_service,
             google_drive_auth_service,
+            dropbox_auth_service,
             factory,
             providers,
             start_path,

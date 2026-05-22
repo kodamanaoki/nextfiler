@@ -16,21 +16,22 @@ use crate::presentation::windows::window_state::WindowServices;
 const RES_M365: u16 = 110;
 const RES_ODP: u16 = 108;
 const RES_GD: u16 = 109;
+const RES_DROPBOX: u16 = 111;
 
 const ICON_SIZE_DIP: f32 = 16.0;
 const ICON_GAP: i32 = 4;
 const ICON_MARGIN_RIGHT: i32 = 5;
 
 /// ステータスバー右端に表示するクラウドサービス接続状態アイコン。
-/// [0]=M365, [1]=OneDrive Personal, [2]=Google Drive の順で管理する。
+/// [0]=M365, [1]=OneDrive Personal, [2]=Google Drive, [3]=Dropbox の順で管理する。
 pub struct CloudStatusIcons {
     status_bar: HWND,
-    icons: [Option<HICON>; 3],
+    icons: [Option<HICON>; 4],
     tooltip: HWND,
     icon_size: i32,
-    icon_rects: [RECT; 3],
-    connected: [bool; 3],
-    tooltip_texts: [Vec<u16>; 3],
+    icon_rects: [RECT; 4],
+    connected: [bool; 4],
+    tooltip_texts: [Vec<u16>; 4],
 }
 
 impl CloudStatusIcons {
@@ -44,9 +45,9 @@ impl CloudStatusIcons {
             icons,
             tooltip,
             icon_size,
-            icon_rects: [RECT::default(); 3],
-            connected: [false; 3],
-            tooltip_texts: [vec![0u16], vec![0u16], vec![0u16]],
+            icon_rects: [RECT::default(); 4],
+            connected: [false; 4],
+            tooltip_texts: [vec![0u16], vec![0u16], vec![0u16], vec![0u16]],
         })
     }
 
@@ -66,6 +67,7 @@ impl CloudStatusIcons {
             is_connected(services.auth_service.as_deref()),
             is_connected(services.onedrive_personal_auth_service.as_deref()),
             is_connected(services.google_drive_auth_service.as_deref()),
+            is_connected(services.dropbox_auth_service.as_deref()),
         ];
 
         let part_rect = unsafe { get_part_rect(self.status_bar, 1) };
@@ -80,8 +82,8 @@ impl CloudStatusIcons {
         let part_h = part_rect.bottom - part_rect.top;
         let y = part_rect.top + (part_h - self.icon_size).max(0) / 2;
 
-        let mut new_rects = [RECT::default(); 3];
-        for i in (0..3).rev() {
+        let mut new_rects = [RECT::default(); 4];
+        for i in (0..4).rev() {
             if connected[i] {
                 x -= self.icon_size;
                 new_rects[i] = RECT {
@@ -113,7 +115,7 @@ impl CloudStatusIcons {
             let dis = &*dis;
             FillRect(dis.hDC, &dis.rcItem, GetSysColorBrush(COLOR_BTNFACE));
 
-            for i in 0..3 {
+            for i in 0..4 {
                 if self.connected[i]
                     && let Some(icon) = self.icons[i]
                 {
@@ -153,6 +155,11 @@ impl CloudStatusIcons {
                 services.google_drive_auth_service.as_deref(),
                 |user| crate::fl!("status-gd-connected", user = user),
                 || crate::fl!("status-gd-connected-anonymous"),
+            ),
+            build_tooltip_text(
+                services.dropbox_auth_service.as_deref(),
+                |user| crate::fl!("status-dropbox-connected", user = user),
+                || crate::fl!("status-dropbox-connected-anonymous"),
             ),
         ];
 
@@ -215,9 +222,9 @@ unsafe fn create_tooltip(parent: HWND, target: HWND) -> Option<HWND> {
         .ok()?
     };
 
-    // ツール 3 個を事前登録（テキストは update_tooltips で更新）
+    // ツール 4 個を事前登録（テキストは update_tooltips で更新）
     let empty: Vec<u16> = vec![0u16];
-    for i in 0usize..3 {
+    for i in 0usize..4 {
         let ti = TTTOOLINFOW {
             cbSize: mem::size_of::<TTTOOLINFOW>() as u32,
             uFlags: TTF_SUBCLASS,
@@ -256,11 +263,12 @@ fn icon_size_px(dpi: u32) -> i32 {
     (ICON_SIZE_DIP * dpi as f32 / 96.0) as i32
 }
 
-fn load_icons(size: u32) -> [Option<HICON>; 3] {
+fn load_icons(size: u32) -> [Option<HICON>; 4] {
     [
         ImageLoader::load_svg_as_hicon(RES_M365, size, size).ok(),
         ImageLoader::load_svg_as_hicon(RES_ODP, size, size).ok(),
         ImageLoader::load_svg_as_hicon(RES_GD, size, size).ok(),
+        ImageLoader::load_svg_as_hicon(RES_DROPBOX, size, size).ok(),
     ]
 }
 

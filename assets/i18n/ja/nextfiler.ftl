@@ -99,11 +99,14 @@ menu-onedrive-personal-login = OneDrive (個人) ログイン(&P)
 menu-onedrive-personal-logout = OneDrive (個人) ログアウト(&P)
 menu-google-drive-login = Google Drive ログイン(&G)
 menu-google-drive-logout = Google Drive ログアウト(&G)
+menu-dropbox-login = Dropbox ログイン(&D)
+menu-dropbox-logout = Dropbox ログアウト(&D)
 error-archive = アーカイブエラーが発生しました: {$message}
 error-config = 設定エラーが発生しました: {$message}
 error-sharepoint = SharePointエラーが発生しました: {$message}
 error-onedrive = OneDriveエラーが発生しました: {$message}
 error-google-drive = Google Driveエラーが発生しました: {$message}
+error-dropbox = Dropboxエラーが発生しました: {$message}
 error-unknown = 不明なエラーが発生しました: {$message}
 error-internal = 内部エラーが発生しました: {$message}
 error-invalid-file-name = 無効なファイル名です: {$name}
@@ -190,6 +193,14 @@ error-gd-login-message = Google Drive へのログインに失敗しました。
 status-gd-connected = Google Drive: {$user}
 status-gd-connected-anonymous = Google Drive: 接続済み
 
+# Dropbox ログインエラーダイアログ
+error-dropbox-login-title = Dropbox ログインエラー
+error-dropbox-login-message = Dropbox へのログインに失敗しました。もう一度お試しください。
+
+# Dropbox ステータスバー
+status-dropbox-connected = Dropbox: {$user}
+status-dropbox-connected-anonymous = Dropbox: 接続済み
+
 # SMB接続ダイアログ
 menu-smb-connect = SMB共有に接続(&S)...
 smb-connect-dialog-title = SMB共有フォルダーへの接続
@@ -262,6 +273,7 @@ shell-recycle-bin = ごみ箱
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
 tree-google-drive = Google Drive
+tree-dropbox = Dropbox
 tree-onedrive-personal = OneDrive Personal
 tree-onedrive-business = OneDrive Business
 

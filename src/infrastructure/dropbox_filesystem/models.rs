@@ -1,0 +1,103 @@
+use crate::domain::file_system::{FileItem, FileType};
+use serde::Deserialize;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const DROPBOX_HOME_URL: &str = "https://www.dropbox.com/home";
+
+#[derive(Deserialize, Debug)]
+pub struct DropboxEntry {
+    #[serde(rename = ".tag")]
+    pub tag: String,
+    pub name: String,
+    pub path_display: Option<String>,
+    #[serde(default)]
+    pub size: u64,
+    pub server_modified: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ListFolderResponse {
+    pub entries: Vec<DropboxEntry>,
+    pub cursor: String,
+    pub has_more: bool,
+}
+
+#[derive(Deserialize)]
+pub struct ListFolderContinueResponse {
+    pub entries: Vec<DropboxEntry>,
+    pub cursor: String,
+    pub has_more: bool,
+}
+
+#[derive(Deserialize)]
+pub struct CreateFolderResult {
+    pub metadata: DropboxEntry,
+}
+
+impl DropboxEntry {
+    pub fn to_file_item(&self) -> FileItem {
+        let file_type = if self.tag == "folder" {
+            FileType::Directory
+        } else {
+            FileType::File
+        };
+
+        let item_url = self
+            .path_display
+            .as_deref()
+            .map(path_display_to_url)
+            .unwrap_or_else(|| DROPBOX_HOME_URL.to_string());
+
+        let last_modified = self.server_modified.as_deref().and_then(parse_dropbox_time);
+
+        FileItem {
+            name: self.name.clone(),
+            path: PathBuf::from(item_url),
+            file_type,
+            size: self.size,
+            last_modified,
+            attributes: 0,
+        }
+    }
+}
+
+/// Dropbox path_display ("/Work/Projects/file.txt") を Web URL に変換する。
+/// 各セグメントを URL エンコードする。
+pub fn path_display_to_url(path_display: &str) -> String {
+    let encoded = path_display
+        .trim_start_matches('/')
+        .split('/')
+        .map(|seg| urlencoding::encode(seg).into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    if encoded.is_empty() {
+        DROPBOX_HOME_URL.to_string()
+    } else {
+        format!("{}/{}", DROPBOX_HOME_URL, encoded)
+    }
+}
+
+/// Dropbox Web URL から Dropbox API パスを取得する。
+/// "https://www.dropbox.com/home/Work/Projects" → "/Work/Projects"
+/// "https://www.dropbox.com/home" → ""
+pub fn url_to_api_path(url: &str) -> String {
+    // Windows の PathBuf::join が "\" を挿入することがあるため "/" に正規化する
+    let url = url.replace('\\', "/");
+    let path_part = url.strip_prefix(DROPBOX_HOME_URL).unwrap_or("");
+    urlencoding::decode(path_part)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| path_part.to_string())
+}
+
+fn parse_dropbox_time(s: &str) -> Option<SystemTime> {
+    use chrono::DateTime;
+    let dt = DateTime::parse_from_rfc3339(s).ok()?;
+    let secs = dt.timestamp();
+    let nanos = dt.timestamp_subsec_nanos();
+    if secs >= 0 {
+        Some(UNIX_EPOCH + Duration::new(secs as u64, nanos))
+    } else {
+        None
+    }
+}

@@ -277,6 +277,29 @@ impl MainWindowInitializer {
             );
             tv.insert_item("", Some(h_gd), 0, -1);
 
+            // Dropbox 親ノードを追加する（認証状態を問わず常に表示）
+            let db_label = crate::fl!("tree-dropbox");
+            let db_icon = match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(
+                111, 16, 16,
+            ) {
+                Ok(h_icon) => {
+                    let idx = tv.add_icon_to_list(h_icon);
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
+                    }
+                    idx
+                }
+                Err(_) => -1,
+            };
+            let h_db = tv.insert_item(&db_label, None, 0, db_icon);
+            state.ui.tree_view_state.item_map.insert(
+                h_db,
+                VirtualPath::Dropbox {
+                    url: "https://www.dropbox.com/home".to_string(),
+                },
+            );
+            tv.insert_item("", Some(h_db), 0, -1);
+
             state.ui.tree_view_state.view = Some(tv);
         }
 

@@ -47,15 +47,17 @@ pub unsafe fn handle(
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
     use crate::presentation::constants::msg::{
-        WM_APP_OFFSET_APPLY_THEME, WM_APP_OFFSET_AUTH_DIALOG_CLOSED, WM_APP_OFFSET_GD_LOGIN_ERROR,
-        WM_APP_OFFSET_GD_LOGIN_SUCCESS, WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED,
-        WM_APP_OFFSET_GD_TOKEN_REFRESHED, WM_APP_OFFSET_KEY_EVENT,
-        WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODB_TOKEN_REFRESHED,
-        WM_APP_OFFSET_ODP_LOGIN_ERROR, WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
-        WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODP_TOKEN_REFRESHED,
-        WM_APP_OFFSET_SETTINGS_CHANGED, WM_APP_OFFSET_SP_LOGIN_ERROR,
-        WM_APP_OFFSET_SP_LOGIN_SUCCESS, WM_APP_OFFSET_TOKEN_REFRESH_FAILED,
-        WM_APP_OFFSET_TOKEN_REFRESHED,
+        WM_APP_OFFSET_APPLY_THEME, WM_APP_OFFSET_AUTH_DIALOG_CLOSED,
+        WM_APP_OFFSET_DROPBOX_LOGIN_ERROR, WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
+        WM_APP_OFFSET_DROPBOX_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_DROPBOX_TOKEN_REFRESHED,
+        WM_APP_OFFSET_GD_LOGIN_ERROR, WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+        WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_GD_TOKEN_REFRESHED,
+        WM_APP_OFFSET_KEY_EVENT, WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED,
+        WM_APP_OFFSET_ODB_TOKEN_REFRESHED, WM_APP_OFFSET_ODP_LOGIN_ERROR,
+        WM_APP_OFFSET_ODP_LOGIN_SUCCESS, WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED,
+        WM_APP_OFFSET_ODP_TOKEN_REFRESHED, WM_APP_OFFSET_SETTINGS_CHANGED,
+        WM_APP_OFFSET_SP_LOGIN_ERROR, WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+        WM_APP_OFFSET_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_TOKEN_REFRESHED,
     };
     use crate::presentation::windows::main_window::{
         WM_APP_CLOSE_TAB, WM_APP_SYNC_TREE, WM_APP_TAB_SELECTED,
@@ -77,6 +79,11 @@ pub unsafe fn handle(
     let wm_app_gd_login_error = WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR;
     let wm_app_gd_token_refreshed = wm_app_base + WM_APP_OFFSET_GD_TOKEN_REFRESHED;
     let wm_app_gd_token_refresh_failed = wm_app_base + WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED;
+    let wm_app_dropbox_login_success = WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS;
+    let wm_app_dropbox_login_error = WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_ERROR;
+    let wm_app_dropbox_token_refreshed = wm_app_base + WM_APP_OFFSET_DROPBOX_TOKEN_REFRESHED;
+    let wm_app_dropbox_token_refresh_failed =
+        wm_app_base + WM_APP_OFFSET_DROPBOX_TOKEN_REFRESH_FAILED;
     let wm_app_apply_theme = wm_app_base + WM_APP_OFFSET_APPLY_THEME;
     let wm_app_auth_dialog_closed = wm_app_base + WM_APP_OFFSET_AUTH_DIALOG_CLOSED;
     let wm_app_settings_changed = wm_app_base + WM_APP_OFFSET_SETTINGS_CHANGED;
@@ -451,6 +458,88 @@ pub unsafe fn handle(
                 crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
                 |state| {
                     state.services.google_drive_fs = None;
+                },
+            )
+        });
+    }
+
+    if msg == wm_app_dropbox_login_success {
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            let auth_opt = state.services.dropbox_auth_service.clone();
+            if let Some(auth) = auth_opt {
+                use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
+                use std::sync::Arc;
+                state.services.dropbox_fs = Some(Arc::new(DropboxFileSystem::new(auth.clone())));
+                PaneController::update_ui_state(state);
+                // Dropbox ルートのペンディングナビゲーション
+                let nav_target = state
+                    .ui
+                    .tree_view_state
+                    .pending_cloud_nav
+                    .take()
+                    .filter(|p| p.is_dropbox())
+                    .unwrap_or(crate::domain::virtual_path::VirtualPath::Dropbox {
+                        url: "https://www.dropbox.com/home".to_string(),
+                    });
+                let active_idx = state.ui.pane_manager.active_pane_index;
+                if let Ok(items) = PaneController::set_path(state, active_idx, nav_target) {
+                    let _ = PaneController::apply_items_to_active_pane(state, items, None);
+                }
+                TreeController::sync_tree_with_current_path(state, hwnd);
+                use crate::presentation::windows::window_state::LayoutController;
+                LayoutController::restore_active_pane_focus(state);
+
+                let interval =
+                    crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                        Some(hwnd),
+                        crate::presentation::constants::timer::DROPBOX_TOKEN_REFRESH_TIMER_ID,
+                        interval,
+                        None,
+                    )
+                };
+                log::info!("Dropbox token refresh timer started after login");
+            }
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_dropbox_login_error {
+        use crate::presentation::dialogs::dialog_helper::DialogHelper;
+        DialogHelper::show_error_message(
+            hwnd,
+            &crate::fl!("error-dropbox-login-title"),
+            &crate::fl!("error-dropbox-login-message"),
+        );
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            use crate::presentation::windows::window_state::LayoutController;
+            LayoutController::restore_active_pane_focus(state);
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_dropbox_token_refreshed {
+        log::info!("Dropbox token refreshed successfully in background");
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            PaneController::update_status_bar(state);
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_dropbox_token_refresh_failed {
+        return Some(unsafe {
+            handle_token_refresh_failed(
+                hwnd,
+                lparam,
+                state_ptr,
+                "Dropbox background token refresh failed",
+                crate::presentation::constants::timer::DROPBOX_TOKEN_REFRESH_TIMER_ID,
+                |state| {
+                    state.services.dropbox_fs = None;
                 },
             )
         });

@@ -269,6 +269,7 @@ impl PaneController {
                 let onedrive_personal_auth_service =
                     state.services.onedrive_personal_auth_service.clone();
                 let google_drive_auth_service = state.services.google_drive_auth_service.clone();
+                let dropbox_auth_service = state.services.dropbox_auth_service.clone();
                 let factory = state.services.archive_factory.clone_box();
                 let providers = state.services.archive_providers.clone();
                 let mut pane = crate::presentation::components::pane::Pane::new(
@@ -280,6 +281,7 @@ impl PaneController {
                     onedrive_business_auth_service,
                     onedrive_personal_auth_service,
                     google_drive_auth_service,
+                    dropbox_auth_service,
                     factory,
                     providers,
                 );
@@ -524,6 +526,7 @@ mod tests {
             None,
             None,
             None,
+            None, // dropbox_auth_service
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -560,6 +563,8 @@ mod tests {
                 onedrive_business_fs: None,
                 onedrive_personal_fs: None,
                 google_drive_fs: None,
+                dropbox_auth_service: None,
+                dropbox_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),
@@ -592,6 +597,7 @@ mod tests {
             None,
             None,
             None,
+            None, // dropbox_auth_service
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -628,6 +634,8 @@ mod tests {
                 onedrive_business_fs: None,
                 onedrive_personal_fs: None,
                 google_drive_fs: None,
+                dropbox_auth_service: None,
+                dropbox_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),

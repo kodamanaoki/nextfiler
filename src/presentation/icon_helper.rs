@@ -95,11 +95,17 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                 }
                 load_stock_icon_copy(SIID_DESKTOPPC)
             }
-            VirtualPath::SharePoint { .. }
-            | VirtualPath::OneDrive { .. }
-            | VirtualPath::GoogleDrive { .. } => load_stock_icon_copy(SIID_MYNETWORK),
+            VirtualPath::SharePoint { .. } => load_svg_icon_or_stock(107, SIID_MYNETWORK),
+            VirtualPath::OneDrive { .. } => load_svg_icon_or_stock(108, SIID_MYNETWORK),
+            VirtualPath::GoogleDrive { .. } => load_svg_icon_or_stock(109, SIID_MYNETWORK),
+            VirtualPath::Dropbox { .. } => load_svg_icon_or_stock(111, SIID_MYNETWORK),
         }
     }
+}
+
+fn load_svg_icon_or_stock(resource_id: u16, fallback: SHSTOCKICONID) -> HICON {
+    crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(resource_id, 16, 16)
+        .unwrap_or_else(|_| unsafe { load_stock_icon_copy(fallback) })
 }
 
 /// `SHGetStockIconInfo` でストックアイコンを取得して返す。

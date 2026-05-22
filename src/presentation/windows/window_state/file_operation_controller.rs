@@ -81,9 +81,10 @@ impl FileOperationController {
             state.ui.progress_dialog = Some(dialog);
         }
 
-        // 実際の処理が始まったとき（processed > 0）に初めてダイアログを表示する。
+        // 実際の処理が始まったとき（processed > 0 またはファイルサイズが判明）に初めてダイアログを表示する。
         // これにより、上書き確認ダイアログが先に出ている間は進捗ダイアログを非表示にできる。
-        if info.processed_items > 0
+        // total_bytes > 0 はファイル転送開始時点で true になるため、バッファ経由 FS でも即座に表示できる。
+        if (info.processed_items > 0 || info.total_bytes > 0)
             && !state.ui.progress_dialog_shown
             && state.ui.progress_dialog.is_some()
         {
@@ -152,6 +153,8 @@ mod tests {
             onedrive_business_fs: None,
             onedrive_personal_fs: None,
             google_drive_fs: None,
+            dropbox_auth_service: None,
+            dropbox_fs: None,
             file_operation_notifier: Arc::new(
                 crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
             ),
@@ -172,6 +175,7 @@ mod tests {
             None,
             None,
             None,
+            None, // dropbox_auth_service
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );
@@ -317,6 +321,7 @@ mod tests {
             None,
             None,
             None,
+            None, // dropbox_auth_service
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );

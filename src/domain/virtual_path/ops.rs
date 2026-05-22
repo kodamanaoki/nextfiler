@@ -106,6 +106,26 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
+            Self::Dropbox { url } => {
+                const DROPBOX_HOME: &str = "https://www.dropbox.com/home";
+                if url == DROPBOX_HOME {
+                    return None;
+                }
+                if let Some(pos) = url.rfind('/') {
+                    let parent_url = &url[..pos];
+                    if parent_url.len() < DROPBOX_HOME.len() {
+                        Some(Self::Dropbox {
+                            url: DROPBOX_HOME.to_string(),
+                        })
+                    } else {
+                        Some(Self::Dropbox {
+                            url: parent_url.to_string(),
+                        })
+                    }
+                } else {
+                    None
+                }
+            }
             Self::OneDrive { url } => {
                 let parsed = url::Url::parse(url).ok()?;
                 let host = parsed.host_str()?.to_string();
@@ -190,6 +210,13 @@ impl VirtualPathOps for VirtualPath {
                     urlencoding::encode(child)
                 ),
             },
+            Self::Dropbox { url } => Self::Dropbox {
+                url: format!(
+                    "{}/{}",
+                    url.trim_end_matches('/'),
+                    urlencoding::encode(child)
+                ),
+            },
             Self::GoogleDrive { segments } => {
                 let mut new_segments = segments.clone();
                 new_segments.push((child.to_string(), String::new()));
@@ -244,6 +271,18 @@ impl VirtualPathOps for VirtualPath {
                         .unwrap_or_else(|_| s.to_string())
                 })
             }
+            Self::Dropbox { url } => {
+                const DROPBOX_HOME: &str = "https://www.dropbox.com/home";
+                if url == DROPBOX_HOME {
+                    Some("Dropbox".to_string())
+                } else {
+                    url.trim_end_matches('/').rsplit('/').next().map(|s| {
+                        urlencoding::decode(s)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| s.to_string())
+                    })
+                }
+            }
         }
     }
 
@@ -258,7 +297,7 @@ impl VirtualPathOps for VirtualPath {
                 internal_path: normalize_path_buf(internal_path),
             },
             Self::Shell(s) => Self::Shell(s.clone()),
-            Self::GoogleDrive { .. } => self.clone(),
+            Self::GoogleDrive { .. } | Self::Dropbox { .. } => self.clone(),
             Self::SharePoint { url } => {
                 // 共有リンク（/:f:/s/ 等）は normalize をスキップする
                 // parse_sharepoint_url_parts が `:f:` をライブラリ名として誤解釈し、

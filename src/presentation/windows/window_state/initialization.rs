@@ -51,9 +51,11 @@ impl WindowState {
         onedrive_business_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         onedrive_personal_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         google_drive_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
+        dropbox_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
         google_drive_fs: Option<Arc<dyn FileSystem>>,
+        dropbox_fs: Option<Arc<dyn FileSystem>>,
     ) -> Self {
         // ... (existing pane initialization logic)
         let start_path = config
@@ -76,6 +78,7 @@ impl WindowState {
                 onedrive_business_auth_service.clone(),
                 onedrive_personal_auth_service.clone(),
                 google_drive_auth_service.clone(),
+                dropbox_auth_service.clone(),
                 factory.clone_box(),
                 providers.clone(),
             );
@@ -100,6 +103,7 @@ impl WindowState {
                 onedrive_business_auth_service.clone(),
                 onedrive_personal_auth_service.clone(),
                 google_drive_auth_service.clone(),
+                dropbox_auth_service.clone(),
                 factory.clone_box(),
                 providers.clone(),
             )
@@ -128,6 +132,7 @@ impl WindowState {
                     onedrive_business_auth_service.clone(),
                     onedrive_personal_auth_service.clone(),
                     google_drive_auth_service.clone(),
+                    dropbox_auth_service.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 );
@@ -150,6 +155,7 @@ impl WindowState {
                     onedrive_business_auth_service.clone(),
                     onedrive_personal_auth_service.clone(),
                     google_drive_auth_service.clone(),
+                    dropbox_auth_service.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 )
@@ -198,6 +204,7 @@ impl WindowState {
             onedrive_business_auth_service,
             onedrive_personal_auth_service,
             google_drive_auth_service,
+            dropbox_auth_service,
             history_manager,
             registered_folder_manager,
             config_repository: Some(config_store),
@@ -207,6 +214,7 @@ impl WindowState {
             onedrive_business_fs,
             onedrive_personal_fs,
             google_drive_fs,
+            dropbox_fs,
             file_operation_notifier: notifier,
             archive_factory: factory,
             archive_providers: providers,

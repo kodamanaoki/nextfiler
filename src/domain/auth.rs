@@ -43,6 +43,13 @@ pub const GOOGLE_DRIVE_SCOPES: &[&str] = &[
     "https://www.googleapis.com/auth/userinfo.profile",
 ];
 
+/// Dropbox 用スコープ
+pub const DROPBOX_SCOPES: &[&str] = &[
+    "files.content.read",
+    "files.content.write",
+    "files.metadata.read",
+];
+
 /// 後方互換エイリアス
 pub const DEFAULT_SCOPES: &[&str] = MICROSOFT_BUSINESS_SCOPES;
 
@@ -54,6 +61,7 @@ pub enum ServiceType {
     OneDriveBusiness,
     OneDrivePersonal,
     GoogleDrive,
+    Dropbox,
 }
 
 /// 認証設定（方式非依存）
@@ -72,7 +80,7 @@ impl AuthConfig {
     pub fn tenant_segment(&self) -> &str {
         match self.service_type {
             ServiceType::OneDrivePersonal => "consumers",
-            ServiceType::GoogleDrive => "",
+            ServiceType::GoogleDrive | ServiceType::Dropbox => "",
             _ => &self.tenant_id,
         }
     }
@@ -197,6 +205,20 @@ impl AuthConfig {
             tenant_id: String::new(),
             scopes: GOOGLE_DRIVE_SCOPES.iter().map(|s| s.to_string()).collect(),
             service_type: ServiceType::GoogleDrive,
+        }
+    }
+
+    /// Dropbox 用 AuthConfig を生成
+    pub fn from_dropbox_config(db: &Option<super::config::DropboxConfig>) -> Self {
+        Self {
+            client_id: db
+                .as_ref()
+                .and_then(|c| c.client_id.clone())
+                .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+            client_secret: db.as_ref().and_then(|c| c.client_secret.clone()),
+            tenant_id: String::new(),
+            scopes: DROPBOX_SCOPES.iter().map(|s| s.to_string()).collect(),
+            service_type: ServiceType::Dropbox,
         }
     }
 }

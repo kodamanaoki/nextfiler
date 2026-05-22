@@ -96,6 +96,12 @@ impl TreeController {
                 });
             }
 
+            if matches!(current_vpath, VirtualPath::Dropbox { .. }) {
+                paths_to_expand.push(VirtualPath::Dropbox {
+                    url: "https://www.dropbox.com/home".to_string(),
+                });
+            }
+
             paths_to_expand.reverse();
 
             // 非同期読み込みを起動したかどうか（起動した場合は完了後にリトライが必要）
@@ -161,10 +167,11 @@ impl TreeController {
                 if let Some(tv) = &state.ui.tree_view_state.view {
                     tv.expand(h_item);
                 }
-                // OneDrive ルート/ドライブの展開は非同期のためリトライを設定する
+                // OneDrive/GD/Dropbox ルート/ドライブの展開は非同期のためリトライを設定する
                 if matches!(path, VirtualPath::Physical(p) if p.to_string_lossy() == ONEDRIVE_ROOT_PATH)
                     || matches!(path, VirtualPath::OneDrive { .. })
                     || matches!(path, VirtualPath::GoogleDrive { .. })
+                    || matches!(path, VirtualPath::Dropbox { .. })
                 {
                     async_load_triggered = true;
                 }
@@ -436,6 +443,96 @@ impl TreeController {
                 return;
             }
             if let Some(fs) = state.services.google_drive_fs.clone() {
+                let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
+                    let h_child = tv.get_child(h_item);
+                    if h_child == 0 {
+                        return;
+                    }
+                    tv.get_item_text(h_child).is_empty()
+                } else {
+                    return;
+                };
+                if !has_dummy {
+                    return;
+                }
+                if state.ui.tree_view_state.loading_items.contains(&h_item) {
+                    return;
+                }
+                state.ui.tree_view_state.loading_items.insert(h_item);
+
+                let hwnd_val = hwnd.0 as isize;
+
+                std::thread::spawn(move || {
+                    let dirs = match fs.list_directory(&fs_path) {
+                        Ok(items) => {
+                            let mut dirs: Vec<FileItem> =
+                                items.into_iter().filter(|i| i.file_type.is_dir()).collect();
+                            dirs.sort_by(|a, b| a.name.cmp(&b.name));
+                            dirs
+                        }
+                        Err(_) => Vec::new(),
+                    };
+                    let payload = Box::new(dirs);
+                    let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
+                    let ptr = Box::into_raw(payload);
+                    let result = unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(hwnd_clone),
+                            crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                            WPARAM(h_item as usize),
+                            LPARAM(ptr as isize),
+                        )
+                    };
+                    if result.is_err() {
+                        drop(unsafe { Box::from_raw(ptr) });
+                        let _ = unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                Some(hwnd_clone),
+                                crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
+                                WPARAM(h_item as usize),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                });
+            }
+            return;
+        }
+        // Dropbox: item_map から VirtualPath::Dropbox を取得してリスト
+        let dropbox_fs_path = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&h_item)
+            .and_then(|vp| {
+                if matches!(vp, VirtualPath::Dropbox { .. }) {
+                    Some(vp.to_fs_path())
+                } else {
+                    None
+                }
+            });
+        if let Some(fs_path) = dropbox_fs_path {
+            if state.services.dropbox_fs.is_none() {
+                let confirmed =
+                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                        hwnd, "Dropbox",
+                    );
+                if confirmed && let Some(auth) = state.services.dropbox_auth_service.clone() {
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        hwnd.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "Dropbox",
+                        WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_ERROR,
+                    );
+                }
+                return;
+            }
+            if let Some(fs) = state.services.dropbox_fs.clone() {
                 let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
                     let h_child = tv.get_child(h_item);
                     if h_child == 0 {
