@@ -15,6 +15,29 @@ pub(crate) mod writer;
 pub const API_BASE_URL: &str = "https://api.dropboxapi.com/2";
 pub const CONTENT_BASE_URL: &str = "https://content.dropboxapi.com/2";
 
+/// `Dropbox-API-Arg` ヘッダー用に JSON を ASCII セーフな文字列へ変換する。
+///
+/// reqwest の `HeaderValue` は非 ASCII バイトを許可しないため、`arg.to_string()`
+/// をそのまま渡すと日本語などを含む Dropbox パスでヘッダー生成に失敗する。
+/// Dropbox Content API は HTTP ヘッダーに JSON を載せる際、非 ASCII 文字を
+/// `\uXXXX`（BMP 外はサロゲートペア）でエスケープした形式を受理するため、
+/// それに変換する。
+pub(super) fn header_safe_json(value: &serde_json::Value) -> String {
+    let json = value.to_string();
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in c.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{:04x}", unit));
+            }
+        }
+    }
+    out
+}
+
 pub struct DropboxFileSystem {
     pub(super) auth_service: Arc<AuthService>,
     pub(super) client: reqwest::Client,
@@ -155,5 +178,42 @@ impl WritableFileSystem for DropboxFileSystem {
         cancellation_token: Option<Arc<AtomicBool>>,
     ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
         writer::open_write(self, path, size_hint, progress_callback, cancellation_token)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::header_safe_json;
+
+    #[test]
+    fn header_safe_json_keeps_ascii_unchanged() {
+        let v = serde_json::json!({ "path": "/Work/Reports/Q1.txt", "mode": "add" });
+        let s = header_safe_json(&v);
+        assert!(s.is_ascii());
+        // ASCII のみなので serde_json の出力と一致する
+        assert_eq!(s, v.to_string());
+    }
+
+    #[test]
+    fn header_safe_json_escapes_non_ascii() {
+        let v = serde_json::json!({ "path": "/日本語.txt" });
+        let s = header_safe_json(&v);
+        // すべて ASCII に変換され、reqwest の HeaderValue に載せられる
+        assert!(s.is_ascii(), "output must be ASCII-only, got: {}", s);
+        // 「日」= U+65E5 が 日 にエスケープされる
+        assert!(s.contains("\\u65e5"), "got: {}", s);
+        assert!(!s.contains('日'));
+        // 構造とパスの ASCII 部分は保持される
+        assert!(s.contains("\"path\""));
+        assert!(s.contains(".txt"));
+    }
+
+    #[test]
+    fn header_safe_json_escapes_non_bmp_as_surrogate_pair() {
+        // 絵文字 😀 = U+1F600 はサロゲートペア 😀 になる
+        let v = serde_json::json!({ "path": "/😀.txt" });
+        let s = header_safe_json(&v);
+        assert!(s.is_ascii());
+        assert!(s.contains("\\ud83d\\ude00"), "got: {}", s);
     }
 }

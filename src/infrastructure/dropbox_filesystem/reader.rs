@@ -33,7 +33,7 @@ pub fn open_read(fs: &DropboxFileSystem, path: &Path) -> Result<Box<dyn Read + S
             let mut response = match client
                 .post(&url)
                 .bearer_auth(&token)
-                .header("Dropbox-API-Arg", arg.to_string())
+                .header("Dropbox-API-Arg", super::header_safe_json(&arg))
                 .header("Content-Type", "")
                 .send()
                 .await

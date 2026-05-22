@@ -161,7 +161,7 @@ impl DropboxFileSystem {
             .client
             .post(format!("{}/files/upload", self.content_base_url))
             .bearer_auth(&token)
-            .header("Dropbox-API-Arg", arg.to_string())
+            .header("Dropbox-API-Arg", super::header_safe_json(&arg))
             .header("Content-Type", "application/octet-stream")
             .body(vec![])
             .send()

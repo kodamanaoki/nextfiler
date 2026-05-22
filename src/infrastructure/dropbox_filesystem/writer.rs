@@ -75,7 +75,7 @@ impl DropboxWriter {
                 let resp = client
                     .post(&url)
                     .bearer_auth(&token)
-                    .header("Dropbox-API-Arg", arg.to_string())
+                    .header("Dropbox-API-Arg", super::header_safe_json(&arg))
                     .header("Content-Type", "application/octet-stream")
                     .body(chunk)
                     .send()
@@ -94,7 +94,7 @@ impl DropboxWriter {
                 let resp = client
                     .post(&url)
                     .bearer_auth(&token)
-                    .header("Dropbox-API-Arg", arg.to_string())
+                    .header("Dropbox-API-Arg", super::header_safe_json(&arg))
                     .header("Content-Type", "application/octet-stream")
                     .body(chunk)
                     .send()
@@ -169,7 +169,7 @@ impl Write for DropboxWriter {
                 let resp = client
                     .post(&url)
                     .bearer_auth(&token)
-                    .header("Dropbox-API-Arg", arg.to_string())
+                    .header("Dropbox-API-Arg", super::header_safe_json(&arg))
                     .header("Content-Type", "application/octet-stream")
                     .body(data)
                     .send()
@@ -190,7 +190,7 @@ impl Write for DropboxWriter {
                 let resp = client
                     .post(&url)
                     .bearer_auth(&token)
-                    .header("Dropbox-API-Arg", arg.to_string())
+                    .header("Dropbox-API-Arg", super::header_safe_json(&arg))
                     .header("Content-Type", "application/octet-stream")
                     .body(data)
                     .send()

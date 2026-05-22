@@ -345,15 +345,19 @@ impl OAuthTokenProvider {
             .unwrap_or(3600);
 
         let access_token = json["access_token"].as_str().unwrap_or("").to_string();
-        let refresh_token = json
+        // Dropbox の refresh token grant はレスポンスに refresh_token を再返却しない。
+        // レスポンスに無い場合は既存の refresh token を引き継ぐ（消すと次回更新・
+        // 次回起動時の復元で再ログインが必須になる）。
+        let new_refresh_token = json
             .get("refresh_token")
             .and_then(|v| v.as_str())
-            .map(String::from);
+            .map(String::from)
+            .or_else(|| Some(refresh_token.to_string()));
         let expires_at = Some(SystemTime::now() + Duration::from_secs(expires_in));
 
         let mut token = AuthToken {
             access_token,
-            refresh_token,
+            refresh_token: new_refresh_token,
             expires_at,
             user_display_name: None,
             user_email: None,
