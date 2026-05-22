@@ -46,7 +46,7 @@ impl WindowState {
         config_store: Arc<dyn crate::domain::config::ConfigStore>,
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
-        notifier: Arc<dyn crate::application::file_service::FileOperationNotifier>,
+        notifier: Arc<dyn crate::application::job_manager::FileOperationNotifier>,
         auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         onedrive_business_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         onedrive_personal_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
@@ -199,7 +199,7 @@ impl WindowState {
         };
 
         let services = WindowServices {
-            file_service: None,
+            job_manager: None,
             auth_service,
             onedrive_business_auth_service,
             onedrive_personal_auth_service,

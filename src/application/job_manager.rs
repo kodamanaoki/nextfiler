@@ -1,51 +1,21 @@
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
-use crate::domain::file_system::is_same_filesystem;
-use crate::presentation::constants::file_op;
+use crate::domain::file_system::ProgressInfo;
 use crossbeam_channel::{Receiver, Sender, unbounded};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::thread;
+use std::time::SystemTime;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
-pub enum FileOperationRequest {
-    CreateDir(PathBuf, Arc<dyn FileSystem>, Option<isize>),
-    CreateFile(PathBuf, Arc<dyn FileSystem>), // CreateFile は std::fs を使うため HWND 不要
-    Rename(PathBuf, String, Arc<dyn FileSystem>, Option<isize>),
-    ChangeAttributes(PathBuf, u32, Arc<dyn FileSystem>),
-    DeleteItems(Vec<PathBuf>, Arc<dyn FileSystem>, Option<isize>),
-    CopyItems(
-        Vec<PathBuf>,
-        Arc<dyn FileSystem>,
-        PathBuf,
-        Arc<dyn FileSystem>,
-        Option<isize>,
-    ),
-    MoveItems(
-        Vec<PathBuf>,
-        Arc<dyn FileSystem>,
-        PathBuf,
-        Arc<dyn FileSystem>,
-        Option<isize>,
-    ),
-    DuplicateItem(PathBuf, String, Arc<dyn FileSystem>, Option<isize>),
-    CompressItems(
-        Vec<PathBuf>,
-        Arc<dyn FileSystem>,
-        PathBuf,
-        Arc<dyn FileSystem>,
-    ), // Zip処理は HWND 不要
-    ExtractItems(PathBuf, Arc<dyn FileSystem>, PathBuf, Arc<dyn FileSystem>), // Zip処理は HWND 不要
-    UpdateTimestamps(
-        PathBuf,
-        Option<std::time::SystemTime>,
-        Option<std::time::SystemTime>,
-        Option<std::time::SystemTime>,
-        Arc<dyn FileSystem>,
-        Option<isize>,
-    ),
-}
+mod jobs;
+pub use jobs::{
+    ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob, DeleteJob,
+    DuplicateJob, ExtractJob, FileJob, JobContext, MoveJob, RenameJob, UpdateTimestampsJob,
+};
 
 // Custom message constants (values relative to WM_APP = 0x8000)
 const WM_APP: u32 = 0x8000;
@@ -121,27 +91,50 @@ impl Drop for CancellationGuard {
     }
 }
 
-pub struct FileService {
-    sender: Sender<FileOperationRequest>,
+/// バックエンドへ投入された 1 ジョブを識別するハンドル。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct JobId(u64);
+
+/// JobManager が追跡するジョブの状態。
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+type JobRegistry = Arc<std::sync::Mutex<HashMap<JobId, JobStatus>>>;
+
+/// ファイル操作ジョブを受け取り、`JobId` を払い出して実行・状態を追跡するバックエンド。
+pub struct JobManager {
+    sender: Sender<(JobId, Box<dyn FileJob>)>,
     // Drop 時にワーカースレッドのライフタイムを管理するために保持する（値の読み取りは不要）
     _worker_thread: Option<thread::JoinHandle<()>>,
     cancellation_token_store: CancellationTokenStore,
+    next_id: AtomicU64,
+    registry: JobRegistry,
 }
 
-impl FileService {
+impl JobManager {
     pub fn new(notifier: Arc<dyn FileOperationNotifier>) -> Self {
         let (sender, receiver) = unbounded();
         let cancellation_token_store = Arc::new(std::sync::Mutex::new(None));
         let store_clone = cancellation_token_store.clone();
+        let registry: JobRegistry = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let registry_clone = registry.clone();
 
         let thread_handle = thread::spawn(move || {
-            Self::worker_loop(receiver, notifier, store_clone);
+            Self::worker_loop(receiver, notifier, store_clone, registry_clone);
         });
 
         Self {
             sender,
             _worker_thread: Some(thread_handle),
             cancellation_token_store,
+            next_id: AtomicU64::new(1),
+            registry,
         }
     }
 
@@ -153,23 +146,43 @@ impl FileService {
         }
     }
 
+    /// 投入済みジョブの現在の状態を返す。未知の `JobId` なら `None`。
+    pub fn job_status(&self, id: JobId) -> Option<JobStatus> {
+        self.registry.lock().ok().and_then(|r| r.get(&id).cloned())
+    }
+
+    /// ジョブを採番してワーカーへ送り、`JobId` を返す。
+    fn submit(&self, job: Box<dyn FileJob>) -> JobId {
+        let id = JobId(
+            self.next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        if let Ok(mut reg) = self.registry.lock() {
+            reg.insert(id, JobStatus::Queued);
+        }
+        let _ = self.sender.send((id, job));
+        id
+    }
+
     pub fn request_create_dir(
         &self,
         target_path: PathBuf,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<HWND>,
-    ) {
-        let _ = self.sender.send(FileOperationRequest::CreateDir(
-            target_path,
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(CreateDirJob {
+            path: target_path,
             fs,
-            hwnd.map(|h| h.0 as isize),
-        ));
+            hwnd: hwnd.map(|h| h.0 as isize),
+        })))
     }
 
-    pub fn request_create_file(&self, parent_path: PathBuf, fs: Arc<dyn FileSystem>) {
-        let _ = self
-            .sender
-            .send(FileOperationRequest::CreateFile(parent_path, fs));
+    pub fn request_create_file(
+        &self,
+        parent_path: PathBuf,
+        fs: Arc<dyn FileSystem>,
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(CreateFileJob { parent_path, fs })))
     }
 
     pub fn request_rename(
@@ -178,13 +191,13 @@ impl FileService {
         new_name: String,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<HWND>,
-    ) {
-        let _ = self.sender.send(FileOperationRequest::Rename(
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(RenameJob {
             target,
             new_name,
             fs,
-            hwnd.map(|h| h.0 as isize),
-        ));
+            hwnd: hwnd.map(|h| h.0 as isize),
+        })))
     }
 
     pub fn request_change_attributes(
@@ -192,10 +205,12 @@ impl FileService {
         target: PathBuf,
         attributes: u32,
         fs: Arc<dyn FileSystem>,
-    ) {
-        let _ = self.sender.send(FileOperationRequest::ChangeAttributes(
-            target, attributes, fs,
-        ));
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(ChangeAttributesJob {
+            target,
+            attributes,
+            fs,
+        })))
     }
 
     pub fn request_delete_items(
@@ -203,15 +218,15 @@ impl FileService {
         paths: Vec<PathBuf>,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<HWND>,
-    ) {
+    ) -> Option<JobId> {
         if paths.is_empty() {
-            return;
+            return None;
         }
-        let _ = self.sender.send(FileOperationRequest::DeleteItems(
+        Some(self.submit(Box::new(DeleteJob {
             paths,
             fs,
-            hwnd.map(|h| h.0 as isize),
-        ));
+            hwnd: hwnd.map(|h| h.0 as isize),
+        })))
     }
 
     pub fn request_copy_items(
@@ -221,17 +236,17 @@ impl FileService {
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
         hwnd: Option<HWND>,
-    ) {
+    ) -> Option<JobId> {
         if srcs.is_empty() {
-            return;
+            return None;
         }
-        let _ = self.sender.send(FileOperationRequest::CopyItems(
+        Some(self.submit(Box::new(CopyJob {
             srcs,
             src_fs,
-            dst,
+            dest: dst,
             dest_fs,
-            hwnd.map(|h| h.0 as isize),
-        ));
+            hwnd: hwnd.map(|h| h.0 as isize),
+        })))
     }
 
     pub fn request_move_items(
@@ -241,17 +256,17 @@ impl FileService {
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
         hwnd: Option<HWND>,
-    ) {
+    ) -> Option<JobId> {
         if srcs.is_empty() {
-            return;
+            return None;
         }
-        let _ = self.sender.send(FileOperationRequest::MoveItems(
+        Some(self.submit(Box::new(MoveJob {
             srcs,
             src_fs,
-            dst,
+            dest: dst,
             dest_fs,
-            hwnd.map(|h| h.0 as isize),
-        ));
+            hwnd: hwnd.map(|h| h.0 as isize),
+        })))
     }
 
     pub fn request_duplicate_item(
@@ -260,13 +275,13 @@ impl FileService {
         new_name: String,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<HWND>,
-    ) {
-        let _ = self.sender.send(FileOperationRequest::DuplicateItem(
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(DuplicateJob {
             source,
             new_name,
             fs,
-            hwnd.map(|h| h.0 as isize),
-        ));
+            hwnd: hwnd.map(|h| h.0 as isize),
+        })))
     }
 
     pub fn request_compress_items(
@@ -274,14 +289,16 @@ impl FileService {
         srcs: Vec<PathBuf>,
         src_fs: Arc<dyn FileSystem>,
         dst: PathBuf,
-        dest_fs: Arc<dyn FileSystem>,
-    ) {
+        _dest_fs: Arc<dyn FileSystem>,
+    ) -> Option<JobId> {
         if srcs.is_empty() {
-            return;
+            return None;
         }
-        let _ = self.sender.send(FileOperationRequest::CompressItems(
-            srcs, src_fs, dst, dest_fs,
-        ));
+        Some(self.submit(Box::new(CompressJob {
+            srcs,
+            src_fs,
+            dest: dst,
+        })))
     }
 
     pub fn request_extract_items(
@@ -289,250 +306,75 @@ impl FileService {
         src: PathBuf,
         src_fs: Arc<dyn FileSystem>,
         dst: PathBuf,
-        dest_fs: Arc<dyn FileSystem>,
-    ) {
-        let _ = self.sender.send(FileOperationRequest::ExtractItems(
-            src, src_fs, dst, dest_fs,
-        ));
+        _dest_fs: Arc<dyn FileSystem>,
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(ExtractJob {
+            src,
+            src_fs,
+            dest: dst,
+        })))
     }
 
     pub fn request_update_timestamps(
         &self,
         path: PathBuf,
-        created: Option<std::time::SystemTime>,
-        modified: Option<std::time::SystemTime>,
-        accessed: Option<std::time::SystemTime>,
+        created: Option<SystemTime>,
+        modified: Option<SystemTime>,
+        accessed: Option<SystemTime>,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<HWND>,
-    ) {
-        let _ = self.sender.send(FileOperationRequest::UpdateTimestamps(
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(UpdateTimestampsJob {
             path,
             created,
             modified,
             accessed,
             fs,
-            hwnd.map(|h| h.0 as isize),
-        ));
+            hwnd: hwnd.map(|h| h.0 as isize),
+        })))
     }
 
     fn worker_loop(
-        receiver: Receiver<FileOperationRequest>,
+        receiver: Receiver<(JobId, Box<dyn FileJob>)>,
         notifier: Arc<dyn FileOperationNotifier>,
         cancellation_token_store: CancellationTokenStore,
+        registry: JobRegistry,
     ) {
         let _com = ComScope::new();
 
-        while let Ok(request) = receiver.recv() {
+        while let Ok((id, job)) = receiver.recv() {
+            Self::set_status(&registry, id, JobStatus::Running);
             let cancellation_guard = CancellationGuard::new(&cancellation_token_store);
 
             let notifier_clone = notifier.clone();
-            let progress_callback = move |info: crate::domain::file_system::ProgressInfo| {
+            let progress_callback = move |info: ProgressInfo| {
                 notifier_clone.notify_progress(info);
             };
 
-            let (op_type, result) =
-                Self::dispatch_request(request, &progress_callback, cancellation_guard.token());
+            let op_type = job.op_type();
+            let ctx = JobContext {
+                progress: &progress_callback,
+                cancellation_token: cancellation_guard.token(),
+            };
+            let result = job.execute(&ctx);
 
+            Self::set_status(&registry, id, Self::status_from_result(&result));
             notifier.notify_complete(op_type, result);
             // cancellation_guard の Drop でトークンを自動クリア
         }
     }
 
-    /// ファイル操作リクエストをディスパッチし、操作種別と結果を返す。
-    ///
-    /// この関数は `worker_loop` から分離されているため、スレッドを介さずに
-    /// `MockFileSystem` で直接テストできる。
-    fn dispatch_request<F>(
-        request: FileOperationRequest,
-        progress_callback: &F,
-        token: &std::sync::atomic::AtomicBool,
-    ) -> (usize, Result<(), AppError>)
-    where
-        F: Fn(crate::domain::file_system::ProgressInfo) + Send + Sync,
-    {
-        let cb_ref =
-            progress_callback as &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync);
-        let token_ref = Some(token);
+    fn set_status(registry: &JobRegistry, id: JobId, status: JobStatus) {
+        if let Ok(mut reg) = registry.lock() {
+            reg.insert(id, status);
+        }
+    }
 
-        match request {
-            FileOperationRequest::CreateDir(path, fs, hwnd) => (
-                file_op::CREATE_DIR,
-                fs.as_writable()
-                    .map(|w| w.create_dir(&path, hwnd))
-                    .unwrap_or_else(|| {
-                        Err(AppError::Io(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "File system does not support write operations",
-                        )))
-                    }),
-            ),
-            FileOperationRequest::CreateFile(parent_path, fs) => {
-                // 一意なファイル名を生成
-                let mut base_name = "New File".to_string();
-                let mut counter = 2;
-                let mut target_path = parent_path.join(&base_name);
-
-                while fs.exists(&target_path) {
-                    base_name = format!("New File ({})", counter);
-                    target_path = parent_path.join(&base_name);
-                    counter += 1;
-                }
-
-                let result = if let Some(w) = fs.as_writable() {
-                    w.create_file(&parent_path, &base_name).map(|_| ())
-                } else {
-                    Err(AppError::Io(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "File system does not support write operations",
-                    )))
-                };
-                (file_op::CREATE_FILE, result)
-            }
-            FileOperationRequest::Rename(target, new_name, fs, hwnd) => (
-                file_op::RENAME,
-                fs.as_writable()
-                    .map(|w| w.rename(&target, &new_name, hwnd))
-                    .unwrap_or_else(|| {
-                        Err(AppError::Io(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "File system does not support write operations",
-                        )))
-                    }),
-            ),
-            FileOperationRequest::ChangeAttributes(target, attributes, fs) => (
-                file_op::CHANGE_ATTRIBUTES,
-                fs.as_writable()
-                    .map(|w| w.set_attributes(&target, attributes))
-                    .unwrap_or_else(|| {
-                        Err(AppError::Io(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "File system does not support write operations",
-                        )))
-                    }),
-            ),
-            FileOperationRequest::DeleteItems(paths, fs, hwnd) => (
-                file_op::DELETE_ITEMS,
-                fs.as_writable()
-                    .map(|w| w.delete_items(&paths, hwnd, Some(cb_ref), token_ref))
-                    .unwrap_or_else(|| {
-                        Err(AppError::Io(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "File system does not support write operations",
-                        )))
-                    }),
-            ),
-            FileOperationRequest::CopyItems(srcs, src_fs, dest, dest_fs, hwnd) => (
-                file_op::COPY_ITEMS,
-                if is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref()) {
-                    // 同じファイルシステムの場合はネイティブの copy_items を使用
-                    src_fs
-                        .as_writable()
-                        .map(|w| w.copy_items(&srcs, &dest, hwnd, Some(cb_ref), token_ref))
-                        .unwrap_or_else(|| {
-                            Err(AppError::Io(std::io::Error::new(
-                                std::io::ErrorKind::Unsupported,
-                                "File system does not support write operations",
-                            )))
-                        })
-                } else {
-                    // 異なるFS間のコピー
-                    let conflict_cb = make_conflict_callback(hwnd);
-                    cross_fs_copy_items(
-                        srcs,
-                        src_fs,
-                        dest,
-                        dest_fs,
-                        cb_ref,
-                        token_ref,
-                        &conflict_cb,
-                    )
-                },
-            ),
-            FileOperationRequest::MoveItems(srcs, src_fs, dest, dest_fs, hwnd) => (
-                file_op::MOVE_ITEMS,
-                if is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref()) {
-                    src_fs
-                        .as_writable()
-                        .map(|w| w.move_items(&srcs, &dest, hwnd, Some(cb_ref), token_ref))
-                        .unwrap_or_else(|| {
-                            Err(AppError::Io(std::io::Error::new(
-                                std::io::ErrorKind::Unsupported,
-                                "File system does not support write operations",
-                            )))
-                        })
-                } else {
-                    // 異なるFS間の移動は、コピーして削除でエミュレートする
-                    let conflict_cb = make_conflict_callback(hwnd);
-                    let res = cross_fs_copy_items(
-                        srcs.clone(),
-                        src_fs.clone(),
-                        dest,
-                        dest_fs,
-                        cb_ref,
-                        token_ref,
-                        &conflict_cb,
-                    );
-                    if res.is_ok() {
-                        src_fs
-                            .as_writable()
-                            .map(|w| w.delete_items(&srcs, hwnd, Some(cb_ref), token_ref))
-                            .unwrap_or_else(|| {
-                                Err(AppError::Io(std::io::Error::new(
-                                    std::io::ErrorKind::Unsupported,
-                                    "File system does not support write operations",
-                                )))
-                            })
-                    } else {
-                        res
-                    }
-                },
-            ),
-            FileOperationRequest::DuplicateItem(source, new_name, fs, hwnd) => (
-                file_op::DUPLICATE_ITEM,
-                fs.as_writable()
-                    .map(|w| w.duplicate_item(&source, &new_name, hwnd))
-                    .unwrap_or_else(|| {
-                        Err(AppError::Io(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "File system does not support write operations",
-                        )))
-                    }),
-            ),
-            FileOperationRequest::CompressItems(srcs, src_fs, dest, _dest_fs) => (
-                file_op::COMPRESS_ITEMS,
-                src_fs
-                    .as_compressible()
-                    .map(|c| c.compress_items(&srcs, &dest, None, Some(cb_ref), token_ref))
-                    .unwrap_or_else(|| {
-                        Err(AppError::Io(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "File system does not support compression operations",
-                        )))
-                    }),
-            ),
-            FileOperationRequest::ExtractItems(src, src_fs, dest, _dest_fs) => (
-                file_op::EXTRACT_ITEMS,
-                src_fs
-                    .as_compressible()
-                    .map(|c| c.extract_items(&src, &dest, None, Some(cb_ref), token_ref))
-                    .unwrap_or_else(|| {
-                        Err(AppError::Io(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "File system does not support extraction operations",
-                        )))
-                    }),
-            ),
-            FileOperationRequest::UpdateTimestamps(path, c, m, a, fs, hwnd) => (
-                file_op::UPDATE_TIMESTAMPS,
-                fs.as_writable()
-                    .map(|w| w.update_timestamps(&path, c, m, a, hwnd))
-                    .unwrap_or_else(|| {
-                        Err(AppError::Io(std::io::Error::new(
-                            std::io::ErrorKind::Unsupported,
-                            "File system does not support write operations",
-                        )))
-                    }),
-            ),
+    fn status_from_result(result: &Result<(), AppError>) -> JobStatus {
+        match result {
+            Ok(()) => JobStatus::Succeeded,
+            Err(AppError::OperationCancelled) => JobStatus::Cancelled,
+            Err(_) => JobStatus::Failed,
         }
     }
 }
@@ -720,5 +562,5 @@ pub(crate) fn cross_fs_copy_items(
 }
 
 #[cfg(test)]
-#[path = "file_service_test.rs"]
+#[path = "job_manager_test.rs"]
 mod tests;

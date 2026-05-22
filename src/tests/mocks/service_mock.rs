@@ -1,4 +1,4 @@
-use crate::application::file_service::FileOperationNotifier;
+use crate::application::job_manager::FileOperationNotifier;
 use crate::domain::ProgressInfo;
 use crate::domain::error::AppError;
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};

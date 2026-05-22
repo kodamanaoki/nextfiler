@@ -1,4 +1,4 @@
-use crate::application::file_service::WM_APP_FILE_OP_CANCEL;
+use crate::application::job_manager::WM_APP_FILE_OP_CANCEL;
 use crate::domain::file_system::ProgressInfo;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{

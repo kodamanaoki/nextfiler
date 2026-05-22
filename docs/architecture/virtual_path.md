@@ -23,7 +23,7 @@
 | OneDrive Business URL | `https://contoso-my.sharepoint.com/personal/user/Documents/folder` |
 
 これらを `std::path::PathBuf` 単体では表現できない。`VirtualPath` は enum による型安全な統一表現を提供し、  
-上位レイヤー（`FileService`、UI コンポーネント）がパス種別を意識せずに操作できるようにする。
+上位レイヤー（`JobManager`、UI コンポーネント）がパス種別を意識せずに操作できるようにする。
 
 ---
 

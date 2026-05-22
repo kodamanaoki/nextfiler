@@ -51,7 +51,7 @@ Writer::open_writer()
        ├─ mpsc チャネル (tx/rx) と ACK チャネル (ack_tx/ack_rx) を作成
        └─ background_upload_task を Tokio でスポーン
 
-Writer::write(buf)                        ← UI スレッド / FileService ワーカー
+Writer::write(buf)                        ← UI スレッド / JobManager ワーカー
   │
   ├─ chunk_buf に追記
   └─ chunk_buf.len() >= SESSION_CHUNK_SIZE になったら:
@@ -108,7 +108,7 @@ Graph API はチャンクごとに `Content-Range: bytes {start}-{end}/{total}` 
 `ChunkUploader::run` はチャンクの送信前に `cancellation_token` の `AtomicBool` を確認する。
 `true` が検出された場合、`ErrorKind::Interrupted` を `result_tx` に送信してループを抜ける。
 
-キャンセルは `FileService::request_cancel()` から `WM_APP_FILE_OP_CANCEL` メッセージ経由で UI スレッドから要求される。
+キャンセルは `JobManager::request_cancel()` から `WM_APP_FILE_OP_CANCEL` メッセージ経由で UI スレッドから要求される。
 
 ---
 

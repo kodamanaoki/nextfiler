@@ -378,7 +378,7 @@ impl WritableFileSystem for OneDriveFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        use crate::application::file_service::make_conflict_callback;
+        use crate::application::job_manager::make_conflict_callback;
         use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
 
         let total = srcs.len();
@@ -441,7 +441,7 @@ impl WritableFileSystem for OneDriveFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        use crate::application::file_service::make_conflict_callback;
+        use crate::application::job_manager::make_conflict_callback;
         use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
 
         let total = srcs.len();

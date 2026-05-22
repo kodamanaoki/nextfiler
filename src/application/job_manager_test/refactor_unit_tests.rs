@@ -37,27 +37,41 @@ fn test_cancellation_guard_token_starts_false() {
     );
 }
 
-// ---- dispatch_request ----
+// ---- Job execution ----
 
 fn noop_progress(_: crate::domain::file_system::ProgressInfo) {}
 fn noop_token() -> std::sync::atomic::AtomicBool {
     std::sync::atomic::AtomicBool::new(false)
 }
 
-#[test]
-fn test_dispatch_create_dir_calls_fs() {
-    let fs = Arc::new(MockFileSystem::new(vec![]));
+/// ジョブを単体で（ワーカースレッドを介さず）実行するヘルパー。
+fn run_job(job: &dyn FileJob) -> Result<(), AppError> {
     let token = noop_token();
+    let progress: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) =
+        &noop_progress;
+    let ctx = JobContext {
+        progress,
+        cancellation_token: &token,
+    };
+    job.execute(&ctx)
+}
+
+#[test]
+fn test_create_dir_job_calls_fs() {
+    let fs = Arc::new(MockFileSystem::new(vec![]));
     let path = PathBuf::from("C:\\test\\new_dir");
 
-    let (op_type, result) = FileService::dispatch_request(
-        FileOperationRequest::CreateDir(path.clone(), fs.clone(), None),
-        &noop_progress,
-        &token,
-    );
+    let job = CreateDirJob {
+        path: path.clone(),
+        fs: fs.clone(),
+        hwnd: None,
+    };
 
-    assert_eq!(op_type, crate::presentation::constants::file_op::CREATE_DIR);
-    assert!(result.is_ok());
+    assert_eq!(
+        job.op_type(),
+        crate::presentation::constants::file_op::CREATE_DIR
+    );
+    assert!(run_job(&job).is_ok());
     let calls = fs.get_calls();
     assert!(
         calls
@@ -67,22 +81,20 @@ fn test_dispatch_create_dir_calls_fs() {
 }
 
 #[test]
-fn test_dispatch_create_file_generates_unique_name() {
+fn test_create_file_job_generates_unique_name() {
     // 既存ファイル "New File" があるときは "New File (2)" が選ばれるべき
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\New File"]));
-    let token = noop_token();
 
-    let (op_type, result) = FileService::dispatch_request(
-        FileOperationRequest::CreateFile(PathBuf::from("C:\\test"), fs.clone()),
-        &noop_progress,
-        &token,
-    );
+    let job = CreateFileJob {
+        parent_path: PathBuf::from("C:\\test"),
+        fs: fs.clone(),
+    };
 
     assert_eq!(
-        op_type,
+        job.op_type(),
         crate::presentation::constants::file_op::CREATE_FILE
     );
-    assert!(result.is_ok());
+    assert!(run_job(&job).is_ok());
     let calls = fs.get_calls();
     assert!(
         calls
@@ -94,20 +106,44 @@ fn test_dispatch_create_file_generates_unique_name() {
 }
 
 #[test]
-fn test_dispatch_unsupported_fs_returns_error() {
+fn test_job_unsupported_fs_returns_error() {
     let fs = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
-    let token = noop_token();
 
-    let (op_type, result) = FileService::dispatch_request(
-        FileOperationRequest::CreateDir(PathBuf::from("C:\\x"), fs, None),
-        &noop_progress,
-        &token,
+    let job = CreateDirJob {
+        path: PathBuf::from("C:\\x"),
+        fs,
+        hwnd: None,
+    };
+
+    assert_eq!(
+        job.op_type(),
+        crate::presentation::constants::file_op::CREATE_DIR
     );
-
-    assert_eq!(op_type, crate::presentation::constants::file_op::CREATE_DIR);
+    let result = run_job(&job);
     assert!(result.is_err());
     match result.unwrap_err() {
         AppError::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::Unsupported),
         other => panic!("期待と異なるエラー: {:?}", other),
     }
+}
+
+// ---- JobManager の状態追跡 ----
+
+#[test]
+fn test_job_manager_tracks_status() {
+    use crate::tests::mocks::CapturingFileOperationNotifier;
+
+    let fs = Arc::new(MockFileSystem::new(vec![]));
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let manager = JobManager::new(notifier);
+
+    let id = manager
+        .request_create_dir(PathBuf::from("C:\\test\\d"), fs, None)
+        .expect("create_dir はジョブを投入するはず");
+
+    // ワーカーが完了するまで待つ
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    assert_eq!(manager.job_status(id), Some(JobStatus::Succeeded));
+    assert_eq!(manager.job_status(JobId(99999)), None);
 }

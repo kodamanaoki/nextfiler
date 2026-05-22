@@ -1,5 +1,5 @@
-use crate::application::file_service::WM_APP_FILE_OP_CANCEL;
-use crate::application::file_service::WM_APP_FILE_OP_COMPLETE;
+use crate::application::job_manager::WM_APP_FILE_OP_CANCEL;
+use crate::application::job_manager::WM_APP_FILE_OP_COMPLETE;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::{
@@ -569,7 +569,7 @@ pub unsafe fn handle(
             }
             return Some(LRESULT(0));
         }
-        crate::application::file_service::WM_APP_FILE_OP_PROGRESS => {
+        crate::application::job_manager::WM_APP_FILE_OP_PROGRESS => {
             if !state_ptr.is_null() {
                 unsafe {
                     FileOperationController::handle_file_op_progress(
@@ -584,8 +584,8 @@ pub unsafe fn handle(
         WM_APP_FILE_OP_CANCEL => {
             if !state_ptr.is_null() {
                 unsafe {
-                    if let Some(fs) = &(*state_ptr).services.file_service {
-                        fs.request_cancel();
+                    if let Some(jm) = &(*state_ptr).services.job_manager {
+                        jm.request_cancel();
                     }
                 }
             }

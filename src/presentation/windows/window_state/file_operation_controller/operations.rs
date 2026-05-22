@@ -11,15 +11,15 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 
 impl FileOperationController {
-    pub(super) fn with_file_service<F>(state: &mut WindowState, f: F)
+    pub(super) fn with_job_manager<F>(state: &mut WindowState, f: F)
     where
-        F: FnOnce(&crate::application::file_service::FileService),
+        F: FnOnce(&crate::application::job_manager::JobManager),
     {
-        if state.services.file_service.is_some() {
+        if state.services.job_manager.is_some() {
             state.ui.processing_tasks_count += 1;
             PaneController::update_status_bar(state);
-            if let Some(fs) = state.services.file_service.as_ref() {
-                f(fs);
+            if let Some(jm) = state.services.job_manager.as_ref() {
+                f(jm);
             }
         }
     }
@@ -63,7 +63,7 @@ impl FileOperationController {
                 None
             })
         {
-            Self::with_file_service(state, |fs| {
+            Self::with_job_manager(state, |fs| {
                 let new_path = current_path.join(&new_name);
                 fs.request_create_dir(new_path, ctx.active_fs, Some(window));
             });
@@ -75,7 +75,7 @@ impl FileOperationController {
         let pane = &state.ui.pane_manager.panes[active_idx];
         let current_path = pane.get_current_path().to_path_buf();
         let active_fs = pane.get_current_fs();
-        Self::with_file_service(state, |fs| {
+        Self::with_job_manager(state, |fs| {
             fs.request_create_file(current_path, active_fs);
         });
     }
@@ -111,7 +111,7 @@ impl FileOperationController {
         }
 
         state.ui.current_op_label = Some(crate::fl!("progress-operation-delete"));
-        Self::with_file_service(state, |fs| {
+        Self::with_job_manager(state, |fs| {
             fs.request_delete_items(paths, active_fs, Some(window));
         });
         LayoutController::restore_focus(state);
@@ -152,7 +152,7 @@ impl FileOperationController {
                 LayoutController::restore_focus(state);
                 return;
             }
-            Self::with_file_service(state, |fs| {
+            Self::with_job_manager(state, |fs| {
                 fs.request_rename(
                     path,
                     new_name_trimmed.to_string(),
@@ -259,7 +259,7 @@ impl FileOperationController {
             } else {
                 crate::fl!("progress-operation-copy")
             });
-            Self::with_file_service(state, |fs| {
+            Self::with_job_manager(state, |fs| {
                 if is_move {
                     fs.request_move_items(paths, active_fs, target_dir, dest_fs, Some(window));
                 } else {
@@ -343,7 +343,7 @@ impl FileOperationController {
                 } else {
                     crate::fl!("progress-operation-copy")
                 });
-                Self::with_file_service(state, |fs| {
+                Self::with_job_manager(state, |fs| {
                     if is_move {
                         fs.request_move_items(paths, active_fs, target_dir, dest_fs, Some(window));
                     } else {
@@ -399,7 +399,7 @@ impl FileOperationController {
             .filter(|name| name != &file_name && !name.is_empty())
         {
             state.ui.current_op_label = Some(crate::fl!("progress-operation-copy"));
-            Self::with_file_service(state, |fs| {
+            Self::with_job_manager(state, |fs| {
                 fs.request_duplicate_item(path, new_name, ctx.active_fs, Some(window));
             });
         }
@@ -446,7 +446,7 @@ impl FileOperationController {
             })
             .filter(|name| !name.is_empty())
         {
-            Self::with_file_service(state, |fs| {
+            Self::with_job_manager(state, |fs| {
                 let archive_path = current_path.join(archive_name);
                 fs.request_compress_items(
                     paths,
@@ -510,7 +510,7 @@ impl FileOperationController {
                         } => internal_path,
                         _ => PathBuf::from(dest_path_str),
                     };
-                    Self::with_file_service(state, |fs| {
+                    Self::with_job_manager(state, |fs| {
                         fs.request_extract_items(path, ctx.active_fs, dest_path, dest_fs);
                     });
                 }
@@ -523,8 +523,8 @@ impl FileOperationController {
     }
 
     pub fn handle_file_op_cancel(state: &mut WindowState) {
-        if let Some(fs) = state.services.file_service.as_ref() {
-            fs.request_cancel();
+        if let Some(jm) = state.services.job_manager.as_ref() {
+            jm.request_cancel();
         }
     }
 

@@ -148,7 +148,7 @@ pub struct ProgressInfo {
 
 1. `WM_APP_FILE_OP_CANCEL` を親ウィンドウへ `PostMessageW` で送信
 2. ファイル名テキストを i18n 文字列 `progress-dialog-cancelling` に変更
-3. `FileOperationController::handle_file_op_cancel()` が `FileService::request_cancel()` を呼び出し、キャンセルトークンに `true` をセット
+3. `FileOperationController::handle_file_op_cancel()` が `JobManager::request_cancel()` を呼び出し、キャンセルトークンに `true` をセット
 4. バックグラウンドスレッドがトークンを確認して処理を中断
 
 ---
@@ -162,7 +162,7 @@ pub struct ProgressInfo {
 ## 9. メッセージフロー
 
 ```
-UI スレッド                       バックグラウンドスレッド (FileService)
+UI スレッド                       バックグラウンドスレッド (JobManager)
      │                                         │
      │ ←── WM_APP_FILE_OP_PROGRESS ───────── │ (進捗通知)
      │        handle_file_op_progress()        │
@@ -198,4 +198,4 @@ UI スレッド                       バックグラウンドスレッド (File
 | [src/presentation/dialogs/service.rs](../../../../src/presentation/dialogs/service.rs) | `ProgressDialog` トレイト / `DialogService::create_progress_dialog()` |
 | [src/presentation/windows/window_state/file_operation_controller.rs](../../../../src/presentation/windows/window_state/file_operation_controller.rs) | 進捗・完了・キャンセルハンドラ |
 | [src/domain/file_system.rs](../../../../src/domain/file_system.rs) | `ProgressInfo` 構造体 |
-| [src/application/file_service.rs](../../../../src/application/file_service.rs) | 進捗コールバック / `WM_APP_FILE_OP_*` 定数 |
+| [src/application/job_manager.rs](../../../../src/application/job_manager.rs) | 進捗コールバック / `WM_APP_FILE_OP_*` 定数 |

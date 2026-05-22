@@ -381,7 +381,7 @@ PUT /me/drive/root:/{parentPath}/{name}:/content
 
 ### 5.11 ローカル ↔ OneDrive 間の操作
 
-`open_read` / `open_write` を通じてローカルと OneDrive 間のクロス FS コピーが可能。`FileService.cross_fs_copy_items` がソース側 `open_read`・デスティネーション側 `open_write` を組み合わせてストリーミング転送する。
+`open_read` / `open_write` を通じてローカルと OneDrive 間のクロス FS コピーが可能。`job_manager::cross_fs_copy_items`（`CopyJob` / `MoveJob` が呼び出す）がソース側 `open_read`・デスティネーション側 `open_write` を組み合わせてストリーミング転送する。
 
 > [!IMPORTANT]
 > クロス FS の移動（Move）はサポートされない。移動先が異なる FS の場合は `FileSystem` トレイトの `move_items` は呼べず、コピー＋削除の二段階での対応が必要。
