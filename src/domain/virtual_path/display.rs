@@ -13,15 +13,43 @@ pub trait VirtualPathDisplay {
     fn address_bar_path(&self) -> String;
 }
 
+/// パスセグメントをパーセントエンコードする（スペースや `!` など URL/区切りで
+/// 問題になる文字を `%XX` 化する）。
+fn encode_segment(seg: &str) -> String {
+    urlencoding::encode(seg).into_owned()
+}
+
+/// `C:` のようなドライブレター（英字 + `:`）かどうか。
+fn is_drive_letter(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
 /// 物理パスを `scheme://` の後ろに置く URL ボディへ変換する。
-/// - ドライブパス: `C:\Users\foo` → `/C:/Users/foo`
+/// 各セグメントをパーセントエンコードし、ドライブレターのコロンのみ保持する。
+/// - ドライブパス: `C:\Users\My Docs` → `/C:/Users/My%20Docs`
 /// - UNC パス: `\\server\share\folder` → `server/share/folder`（authority 形式）
 fn physical_to_url_body(p: &Path) -> String {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\") {
-        rest.replace('\\', "/")
+        rest.split('\\')
+            .map(encode_segment)
+            .collect::<Vec<_>>()
+            .join("/")
     } else {
-        format!("/{}", s.replace('\\', "/"))
+        let encoded = s
+            .split('\\')
+            .enumerate()
+            .map(|(i, seg)| {
+                if i == 0 && is_drive_letter(seg) {
+                    seg.to_string()
+                } else {
+                    encode_segment(seg)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("/{}", encoded)
     }
 }
 
@@ -33,7 +61,15 @@ impl VirtualPathDisplay for VirtualPath {
                 archive_path,
                 internal_path,
             } => {
-                let internal = internal_path.to_string_lossy().replace('\\', "/");
+                // 内部パスもセグメント単位でエンコードする。archive_path 側の `!` が
+                // `%21` になるため `!/` 区切りが実パスと衝突しない。
+                let internal = internal_path
+                    .to_string_lossy()
+                    .split(['\\', '/'])
+                    .filter(|s| !s.is_empty())
+                    .map(encode_segment)
+                    .collect::<Vec<_>>()
+                    .join("/");
                 format!(
                     "archive://{}!/{}",
                     physical_to_url_body(archive_path),

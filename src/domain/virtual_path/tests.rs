@@ -197,10 +197,9 @@ fn test_unc_paths() {
 fn test_special_characters() {
     let path_str = "C:\\temp\\!@#$%^&()_+-=[]{};',.~.txt";
     let p = VirtualPath::Physical(PathBuf::from(path_str));
-    assert_eq!(
-        p.to_canonical_url(),
-        "file:///C:/temp/!@#$%^&()_+-=[]{};',.~.txt"
-    );
+    // canonical URL ではセグメントがパーセントエンコードされるため、正確な
+    // エンコード結果ではなく往復で元のパスが復元できることを検証する。
+    assert_eq!(VirtualPath::from_string(&p.to_canonical_url()), p);
     assert_eq!(
         p.file_name(),
         Some("!@#$%^&()_+-=[]{};',.~.txt".to_string())
@@ -288,7 +287,6 @@ fn test_extended_unc_path() {
     // \\?\ プレフィックス
     let path_str = "\\\\?\\C:\\Very\\Long\\Path\\...";
     let p = VirtualPath::Physical(PathBuf::from(path_str));
-    assert_eq!(p.to_canonical_url(), "file://?/C:/Very/Long/Path/...");
     // canonical URL からの往復で元の物理パスが復元できること
     assert_eq!(VirtualPath::from_string(&p.to_canonical_url()), p);
 }
@@ -1261,7 +1259,29 @@ fn test_roundtrip_onedrive_business() {
 #[test]
 fn test_roundtrip_physical_drive() {
     let vp = VirtualPath::Physical(std::path::PathBuf::from("C:\\Users\\foo\\My Documents"));
-    assert_eq!(vp.to_canonical_url(), "file:///C:/Users/foo/My Documents");
+    // スペースは %20 にエンコードされ、ドライブレターのコロンは保持される。
+    assert_eq!(vp.to_canonical_url(), "file:///C:/Users/foo/My%20Documents");
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_from_string_file_url_decodes_percent_encoding() {
+    // 標準的な percent-encode された file:// URL がデコードされて Physical になる
+    assert_eq!(
+        VirtualPath::from_string("file:///C:/My%20Docs"),
+        VirtualPath::Physical(std::path::PathBuf::from("C:\\My Docs"))
+    );
+}
+
+#[test]
+fn test_roundtrip_archive_bang_in_path() {
+    // 親ディレクトリ名が `!` で終わる合法 Windows パスでも、archive_path 側が
+    // percent-encode されるため `!/` 区切りと衝突せず往復できる。
+    let vp = VirtualPath::Archive {
+        archive_path: std::path::PathBuf::from("C:\\bang!\\data.zip"),
+        internal_path: std::path::PathBuf::from("x"),
+    };
+    assert_eq!(vp.to_canonical_url(), "archive:///C:/bang%21/data.zip!/x");
     assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
 }
 

@@ -50,10 +50,18 @@ impl VirtualPath {
         }
         if let Some(rest) = path_str.strip_prefix("archive://") {
             debug!("[VirtualPath::from_string] → archive://");
+            // archive_path 側はセグメントが percent-encode 済みで `!` を含まないため、
+            // 最初の `!/` が必ず区切りになる。
             let (body, internal) = rest.split_once("!/").unwrap_or((rest, ""));
+            let internal_decoded = internal
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(decode_segment)
+                .collect::<Vec<_>>()
+                .join("\\");
             return Self::Archive {
                 archive_path: url_body_to_physical(body),
-                internal_path: std::path::PathBuf::from(internal.replace('/', "\\")),
+                internal_path: std::path::PathBuf::from(internal_decoded),
             };
         }
         if let Some(rest) = path_str.strip_prefix("shell://") {
@@ -195,15 +203,32 @@ impl VirtualPath {
     }
 }
 
+/// URL パスセグメントをパーセントデコードする。`%21`→`!`、`%20`→スペース等。
+fn decode_segment(seg: &str) -> String {
+    urlencoding::decode(seg)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| seg.to_string())
+}
+
 /// `scheme://` を除いた URL ボディを物理パスへ復元する。
-/// `physical_to_url_body()`（display.rs）の逆変換。
-/// - `/C:/Users/foo` → `C:\Users\foo`（ドライブ/ローカル形式）
+/// `physical_to_url_body()`（display.rs）の逆変換。各セグメントを percent-decode する。
+/// - `/C:/Users/My%20Docs` → `C:\Users\My Docs`（ドライブ/ローカル形式）
 /// - `server/share/folder` → `\\server\share\folder`（UNC authority 形式）
 fn url_body_to_physical(body: &str) -> std::path::PathBuf {
     if let Some(rest) = body.strip_prefix('/') {
-        std::path::PathBuf::from(rest.replace('/', "\\"))
+        let decoded = rest
+            .split('/')
+            .map(decode_segment)
+            .collect::<Vec<_>>()
+            .join("\\");
+        std::path::PathBuf::from(decoded)
     } else {
-        std::path::PathBuf::from(format!(r"\\{}", body.replace('/', "\\")))
+        let decoded = body
+            .split('/')
+            .map(decode_segment)
+            .collect::<Vec<_>>()
+            .join("\\");
+        std::path::PathBuf::from(format!(r"\\{}", decoded))
     }
 }
 
