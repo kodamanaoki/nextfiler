@@ -13,13 +13,13 @@ Win32 API が不要なため、CI の `windows-latest` 以外の環境でも実�
 #[cfg(test)]
 mod tests {
     use crate::tests::mocks::MockFileSystem;
-    use crate::application::file_service::FileService;
+    use crate::application::job_manager::JobManager;
 
     #[tokio::test]
     async fn test_copy_returns_error_on_permission_denied() {
         let fs = Arc::new(MockFileSystem::new(vec!["C:\\src\\file.txt"]));
         fs.set_should_fail(true);
-        let service = FileService::new(fs);
+        let service = JobManager::new(fs);
         let result = service.copy(/* ... */).await;
         assert!(result.is_err());
     }

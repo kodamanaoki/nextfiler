@@ -1,4 +1,4 @@
-use crate::application::file_service::FileOperationNotifier;
+use crate::application::job_manager::FileOperationNotifier;
 use crate::domain::error::AppError;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};

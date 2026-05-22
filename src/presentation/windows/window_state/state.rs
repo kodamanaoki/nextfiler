@@ -5,8 +5,8 @@ use super::theme_state::ThemeState;
 use super::tree_view_state::TreeViewState;
 use super::ui_components::UIComponents;
 use crate::application::auth_service::AuthService;
-use crate::application::file_service::{FileOperationNotifier, FileService};
 use crate::application::history_manager::HistoryManager;
+use crate::application::job_manager::{FileOperationNotifier, JobManager};
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
 use crate::domain::config::ConfigStore;
@@ -20,7 +20,7 @@ pub enum FocusedPane {
 }
 
 pub struct WindowServices {
-    pub file_service: Option<FileService>,
+    pub job_manager: Option<JobManager>,
     pub auth_service: Option<Arc<AuthService>>,
     pub onedrive_business_auth_service: Option<Arc<AuthService>>,
     pub onedrive_personal_auth_service: Option<Arc<AuthService>>,

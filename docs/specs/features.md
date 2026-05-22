@@ -31,8 +31,8 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 ### 実行フロー
 
 ```text
-1. Request  : ユーザー操作 → CommandHandler → FileService へリクエスト送信
-2. Worker   : FileService 内部の STA スレッドがリクエストを受信
+1. Request  : ユーザー操作 → CommandHandler → JobManager へジョブ送信
+2. Worker   : JobManager 内部の STA スレッドがジョブを受信し FileJob::execute() を実行
 3. Execution: IFileOperation (Win32 API) を使用してファイル操作を実行
 4. Progress : 進捗を PostMessageW でメインウィンドウへ通知
 5. Update UI: メインウィンドウがメッセージを受け取り、UI を更新（リスト再読み込み等）

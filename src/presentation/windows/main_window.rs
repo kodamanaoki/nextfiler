@@ -96,7 +96,7 @@ impl MainWindow {
                 registered_folder_manager.load_state(folders);
             }
 
-            // Create FileService using FileOperationWindowsNotifier with dummy handle
+            // Create JobManager using FileOperationWindowsNotifier with dummy handle
             let notifier = Arc::new(
                 crate::presentation::windows::file_operation_notifier::FileOperationWindowsNotifier::new(
                     HWND(std::ptr::null_mut()),

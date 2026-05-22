@@ -1,4 +1,4 @@
-use super::super::{FileService, cross_fs_copy_items};
+use super::super::{JobManager, cross_fs_copy_items};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem};
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
@@ -240,7 +240,7 @@ fn test_cross_fs_copy_dest_write_failure() {
 #[test]
 fn test_cross_fs_move_copy_ok_delete_fails() {
     // クロスFS移動でコピーは成功するが、元ファイルの削除が失敗したとき
-    // FileService のコンプリーションに Err が通知される
+    // JobManager のコンプリーションに Err が通知される
     let src = MockFileSystem::new(vec![]);
     let file_path = PathBuf::from("C:\\src\\file.txt");
     src.set_read_data(file_path.clone(), b"content".to_vec());
@@ -252,7 +252,7 @@ fn test_cross_fs_move_copy_ok_delete_fails() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner));
 
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
-    let service = FileService::new(notifier.clone());
+    let service = JobManager::new(notifier.clone());
 
     service.request_move_items(
         vec![file_path],
@@ -286,7 +286,7 @@ fn test_request_copy_readonly_dest() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
 
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
-    let service = FileService::new(notifier.clone());
+    let service = JobManager::new(notifier.clone());
 
     service.request_copy_items(
         vec![file_path],
@@ -320,7 +320,7 @@ fn test_request_move_readonly_dest() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
 
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
-    let service = FileService::new(notifier.clone());
+    let service = JobManager::new(notifier.clone());
 
     service.request_move_items(
         vec![file_path],

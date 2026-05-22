@@ -356,7 +356,7 @@ mod tests {
                 toast_manager: None,
             },
             services: WindowServices {
-                file_service: None,
+                job_manager: None,
                 auth_service: None,
                 onedrive_business_auth_service: None,
                 onedrive_personal_auth_service: None,

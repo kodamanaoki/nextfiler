@@ -80,8 +80,8 @@ impl FilePropertiesController {
             return;
         }
 
-        if let Some(fs) = &state.services.file_service {
-            fs.request_update_timestamps(
+        if let Some(jm) = &state.services.job_manager {
+            jm.request_update_timestamps(
                 path,
                 created,
                 modified,

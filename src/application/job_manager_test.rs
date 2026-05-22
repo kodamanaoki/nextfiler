@@ -1,0 +1,14 @@
+#[path = "job_manager_test/basic_ops_tests.rs"]
+mod basic_ops_tests;
+#[path = "job_manager_test/conflict_resolution_tests.rs"]
+mod conflict_resolution_tests;
+#[path = "job_manager_test/mock_cross_fs_tests.rs"]
+mod mock_cross_fs_tests;
+#[path = "job_manager_test/onedrive_cross_fs_tests.rs"]
+mod onedrive_cross_fs_tests;
+#[path = "job_manager_test/refactor_unit_tests.rs"]
+mod refactor_unit_tests;
+#[path = "job_manager_test/sharepoint_copy_tests.rs"]
+mod sharepoint_copy_tests;
+#[path = "job_manager_test/virtual_path_cross_fs_tests.rs"]
+mod virtual_path_cross_fs_tests;

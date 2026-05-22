@@ -23,7 +23,7 @@ graph TB
 
     subgraph Application["Application層 (ユースケース)"]
         Navigator["navigator.rs"]
-        FileService["file_service.rs"]
+        JobManager["job_manager.rs"]
         HistoryManager["history_manager.rs"]
     end
 
@@ -54,8 +54,9 @@ graph TB
 ```text
 src/
 ├── application/                # アプリケーション層
-│   ├── file_service.rs         # ファイル操作サービス
-│   ├── file_service_test.rs    # file_service のテスト
+│   ├── job_manager.rs          # ファイル操作ジョブの管理（JobManager）
+│   ├── job_manager/jobs.rs     # 操作ごとの FileJob 実装
+│   ├── job_manager_test.rs     # job_manager のテスト
 │   ├── history_manager.rs      # 履歴管理
 │   └── navigator.rs            # ナビゲーションロジック
 ├── domain/                     # ドメイン層
@@ -191,15 +192,15 @@ src/
 | モジュール           | 責務                                                                                                                                 |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `navigator.rs`       | ディレクトリ移動、親・子フォルダへのナビゲーションロジック                                                                           |
-| `file_service.rs`    | ファイル操作（コピー、移動、削除等）のオーケストレーション。専用の STA バックグラウンドスレッドで実行され、UI のフリーズを回避する。 |
+| `job_manager.rs`     | ファイル操作を `FileJob`（操作ごとのジョブ）として実体化し、`JobId` を払い出して実行・状態追跡する `JobManager`。専用の STA バックグラウンドスレッドで実行され、UI のフリーズを回避する。詳細: [`architecture/file_operation_jobs.md`](architecture/file_operation_jobs.md) |
 | `history_manager.rs` | 履歴（前へ/次へ）の管理。フォルダ履歴の永続化に対応。                                                                                |
 
 ### 非同期ファイル操作アーキテクチャ
 
 ファイル操作は UI スレッド（メインスレッド）をブロックしないよう、以下のフローで実行されます。
 
-1.  **Request**: ユーザー操作 -> `CommandHandler` -> `FileService` へリクエスト送信 (`crossbeam_channel`)
-2.  **Worker Thread**: `FileService` 内部の STA スレッドがリクエストを受信
+1.  **Request**: ユーザー操作 -> `CommandHandler` -> `JobManager` へジョブ送信 (`crossbeam_channel`)
+2.  **Worker Thread**: `JobManager` 内部の STA スレッドがジョブを受信し `FileJob::execute()` を実行
 3.  **Execution**: `IFileOperation` (Win32 API) を使用してファイル操作を実行
 4.  **Notification**: 完了または進捗を `PostMessageW` でメインウィンドウへ通知
 5.  **Update UI**: メインウィンドウがメッセージを受け取り、UI を更新（リスト再読み込み等）
@@ -393,7 +394,7 @@ sequenceDiagram
     participant WndProc as main_window.rs
     participant Handler as command_handler.rs
     participant State as window_state.rs
-    participant Service as file_service.rs
+    participant Service as job_manager.rs
 
     WndProc->>Handler: handle_key_event(key)
     Handler->>State: 状態取得

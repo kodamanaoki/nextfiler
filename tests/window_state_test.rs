@@ -1,5 +1,5 @@
-﻿use nextfiler::application::file_service::FileService;
 use nextfiler::application::history_manager::HistoryManager;
+use nextfiler::application::job_manager::JobManager;
 use nextfiler::application::registered_folder_manager::RegisteredFolderManager;
 use nextfiler::domain::archive_provider::ArchiveFileSystemFactory;
 use nextfiler::domain::config::AppConfig;
@@ -57,9 +57,9 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
     );
     state.services.dialog_service = dialog_service.clone();
 
-    // Setup FileService with mock
-    let file_service = FileService::new(notifier);
-    state.services.file_service = Some(file_service);
+    // Setup JobManager with mock
+    let job_manager = JobManager::new(notifier);
+    state.services.job_manager = Some(job_manager);
 
     (state, fs, dialog_service)
 }
@@ -128,7 +128,7 @@ fn test_handle_delete_paths_triggers_service() {
 
     assert_eq!(state.ui.processing_tasks_count, 1);
 
-    // FileService の非同期実行を待つ
+    // JobManager の非同期実行を待つ
     std::thread::sleep(std::time::Duration::from_millis(50));
 
     // MockFileSystem に削除リクエストが記録されていることを確認

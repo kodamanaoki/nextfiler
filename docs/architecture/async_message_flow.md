@@ -8,7 +8,7 @@ Win32カスタムウィンドウメッセージ（`WM_APP_*`）を介して行�
 ```
 UIスレッド
   └── MainWindow::wnd_proc()
-        ├── ファイル操作要求 ──→ FileService ワーカースレッド
+        ├── ファイル操作要求 ──→ JobManager ワーカースレッド
         │                              │
         │        PostMessageW ←────────┘ (完了/進捗)
         │
@@ -69,7 +69,7 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 ```mermaid
 sequenceDiagram
     participant UI as UIスレッド
-    participant FS as FileService<br/>ワーカースレッド
+    participant FS as JobManager<br/>ワーカースレッド
     participant Notifier as FileOperationWindowsNotifier
 
     UI->>FS: request_copy_items() / request_delete_items() など<br/>（crossbeam_channel 経由）
@@ -85,12 +85,12 @@ sequenceDiagram
 
 - **関連ファイル:**
   - ディスパッチ: [`src/presentation/command_handler/file_ops.rs`](../../src/presentation/command_handler/file_ops.rs)
-  - ワーカー: [`src/application/file_service.rs`](../../src/application/file_service.rs)
+  - ワーカー: [`src/application/job_manager.rs`](../../src/application/job_manager.rs) / ジョブ定義 [`src/application/job_manager/jobs.rs`](../../src/application/job_manager/jobs.rs)
   - 通知: [`src/presentation/windows/file_operation_notifier.rs`](../../src/presentation/windows/file_operation_notifier.rs)
   - 受信: [`src/presentation/windows/window_state/file_operation_controller.rs`](../../src/presentation/windows/window_state/file_operation_controller.rs)
 
 - **キャンセル:** UIスレッドが `WM_APP_FILE_OP_CANCEL` を `PostMessage` すると、  
-  `FileService::request_cancel()` がキャンセルトークンをセットし、ワーカーが中断する。
+  `JobManager::request_cancel()` がキャンセルトークンをセットし、ワーカーが中断する。
 
 ---
 

@@ -1,4 +1,4 @@
-use crate::application::file_service::FileService;
+use crate::application::job_manager::JobManager;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::{
@@ -53,7 +53,7 @@ impl MainWindowInitializer {
         let toolbar = Toolbar::new(window, id::DRIVE_BAR);
         let status_bar = StatusBar::new(window, id::STATUS_BAR);
         let tree_view = TreeView::new(window, id::TREE_VIEW);
-        let file_service = FileService::new(state.services.file_operation_notifier.clone());
+        let job_manager = JobManager::new(state.services.file_operation_notifier.clone());
 
         if let Ok(ab) = address_bar {
             // Populate history from history manager
@@ -303,7 +303,7 @@ impl MainWindowInitializer {
             state.ui.tree_view_state.view = Some(tv);
         }
 
-        state.services.file_service = Some(file_service);
+        state.services.job_manager = Some(job_manager);
 
         let _ = PaneController::refresh_all_panes(state);
 

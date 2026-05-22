@@ -137,7 +137,7 @@ mod tests {
         let view_factory = Arc::new(MockViewFactory);
 
         let services = WindowServices {
-            file_service: None,
+            job_manager: None,
             auth_service: None,
             onedrive_business_auth_service: None,
             onedrive_personal_auth_service: None,
@@ -291,8 +291,8 @@ mod tests {
 
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        // Mock FileService to check if request is sent
-        state.services.file_service = Some(crate::application::file_service::FileService::new(
+        // Mock JobManager to check if request is sent
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
 
@@ -345,8 +345,8 @@ mod tests {
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         state.ui.pane_manager.active_pane_index = 0;
 
-        // Mock FileService
-        state.services.file_service = Some(crate::application::file_service::FileService::new(
+        // Mock JobManager
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
 
@@ -453,7 +453,7 @@ mod tests {
         )];
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        state.services.file_service = Some(crate::application::file_service::FileService::new(
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
 
@@ -489,7 +489,7 @@ mod tests {
         )];
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
-        state.services.file_service = Some(crate::application::file_service::FileService::new(
+        state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
             state.services.file_operation_notifier.clone(),
         ));
 

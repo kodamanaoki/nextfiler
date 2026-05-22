@@ -91,7 +91,7 @@ pub mod msg {
 }
 
 pub mod file_op {
-    // FileService の worker_loop が PostMessageW で送る操作種別
+    // JobManager の worker_loop が PostMessageW で送る操作種別
     pub const CREATE_DIR: usize = 1;
     pub const CREATE_FILE: usize = 2;
     pub const RENAME: usize = 4;
