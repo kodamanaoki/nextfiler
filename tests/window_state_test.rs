@@ -184,7 +184,7 @@ fn test_close_last_tab_dual_pane_left() {
         nextfiler::domain::virtual_path::VirtualPath::Physical(PathBuf::from("D:\\")),
         fs.clone(),
         fs.clone(),
-        None, // sharepoint_fs
+        std::sync::Arc::new(nextfiler::application::navigator::CloudFileSystems::new()),
         None, // auth_service
         None, // onedrive_business_auth_service
         None, // onedrive_personal_auth_service
@@ -228,7 +228,7 @@ fn test_close_last_tab_dual_pane_right() {
         nextfiler::domain::virtual_path::VirtualPath::Physical(PathBuf::from("D:\\")),
         fs.clone(),
         fs.clone(),
-        None, // sharepoint_fs
+        std::sync::Arc::new(nextfiler::application::navigator::CloudFileSystems::new()),
         None, // auth_service
         None, // onedrive_business_auth_service
         None, // onedrive_personal_auth_service

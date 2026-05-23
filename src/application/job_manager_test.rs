@@ -6,6 +6,8 @@ mod conflict_resolution_tests;
 mod id_based_cross_fs_tests;
 #[path = "job_manager_test/mock_cross_fs_tests.rs"]
 mod mock_cross_fs_tests;
+#[path = "job_manager_test/native_transfer_routing_tests.rs"]
+mod native_transfer_routing_tests;
 #[path = "job_manager_test/onedrive_cross_fs_tests.rs"]
 mod onedrive_cross_fs_tests;
 #[path = "job_manager_test/refactor_unit_tests.rs"]

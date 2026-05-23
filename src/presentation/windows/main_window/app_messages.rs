@@ -107,8 +107,8 @@ pub unsafe fn handle(
                 "Background token refresh failed",
                 crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
                 |state| {
-                    state.services.sharepoint_fs = None;
-                    state.services.onedrive_business_fs = None;
+                    state.services.cloud_fs.set_sharepoint(None);
+                    state.services.cloud_fs.set_onedrive_business(None);
                 },
             )
         });
@@ -125,11 +125,12 @@ pub unsafe fn handle(
                 use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
                 use std::sync::Arc;
                 // SharePoint と OneDrive for Business は同一の認証を共有するため、両方を有効化
-                state.services.sharepoint_fs =
-                    Some(Arc::new(SharePointFileSystem::new(auth.clone())));
-                state.services.onedrive_business_fs = Some(Arc::new(OneDriveFileSystem::new(
-                    auth.clone(),
-                    OneDriveType::Business,
+                state
+                    .services
+                    .cloud_fs
+                    .set_sharepoint(Some(Arc::new(SharePointFileSystem::new(auth.clone()))));
+                state.services.cloud_fs.set_onedrive_business(Some(Arc::new(
+                    OneDriveFileSystem::new(auth.clone(), OneDriveType::Business),
                 )));
                 PaneController::update_ui_state(state);
                 // OneDrive ツリーノードを最新の認証状態でリフレッシュ
@@ -254,9 +255,8 @@ pub unsafe fn handle(
                     OneDriveFileSystem, OneDriveType,
                 };
                 use std::sync::Arc;
-                state.services.onedrive_personal_fs = Some(Arc::new(OneDriveFileSystem::new(
-                    auth.clone(),
-                    OneDriveType::Personal,
+                state.services.cloud_fs.set_onedrive_personal(Some(Arc::new(
+                    OneDriveFileSystem::new(auth.clone(), OneDriveType::Personal),
                 )));
                 PaneController::update_ui_state(state);
                 // OneDrive ツリーノードを最新の認証状態でリフレッシュ
@@ -339,7 +339,7 @@ pub unsafe fn handle(
                 "OneDrive for Business background token refresh failed",
                 crate::presentation::constants::timer::ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID,
                 |state| {
-                    state.services.onedrive_business_fs = None;
+                    state.services.cloud_fs.set_onedrive_business(None);
                 },
             )
         });
@@ -363,7 +363,7 @@ pub unsafe fn handle(
                 "OneDrive Personal background token refresh failed",
                 crate::presentation::constants::timer::ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
                 |state| {
-                    state.services.onedrive_personal_fs = None;
+                    state.services.cloud_fs.set_onedrive_personal(None);
                 },
             )
         });
@@ -376,8 +376,10 @@ pub unsafe fn handle(
             if let Some(auth) = auth_opt {
                 use crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem;
                 use std::sync::Arc;
-                state.services.google_drive_fs =
-                    Some(Arc::new(GoogleDriveFileSystem::new(auth.clone())));
+                state
+                    .services
+                    .cloud_fs
+                    .set_google_drive(Some(Arc::new(GoogleDriveFileSystem::new(auth.clone()))));
                 PaneController::update_ui_state(state);
                 // GD ルートノードの子ロードとペインナビゲーション
                 {
@@ -457,7 +459,7 @@ pub unsafe fn handle(
                 "Google Drive background token refresh failed",
                 crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
                 |state| {
-                    state.services.google_drive_fs = None;
+                    state.services.cloud_fs.set_google_drive(None);
                 },
             )
         });
@@ -470,7 +472,10 @@ pub unsafe fn handle(
             if let Some(auth) = auth_opt {
                 use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
                 use std::sync::Arc;
-                state.services.dropbox_fs = Some(Arc::new(DropboxFileSystem::new(auth.clone())));
+                state
+                    .services
+                    .cloud_fs
+                    .set_dropbox(Some(Arc::new(DropboxFileSystem::new(auth.clone()))));
                 PaneController::update_ui_state(state);
                 // Dropbox ルートのペンディングナビゲーション
                 let nav_target = state
@@ -539,7 +544,7 @@ pub unsafe fn handle(
                 "Dropbox background token refresh failed",
                 crate::presentation::constants::timer::DROPBOX_TOKEN_REFRESH_TIMER_ID,
                 |state| {
-                    state.services.dropbox_fs = None;
+                    state.services.cloud_fs.set_dropbox(None);
                 },
             )
         });

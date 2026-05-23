@@ -1,0 +1,194 @@
+//! ネイティブ転送 / ストリーミングの振り分けテスト（Issue #456）。
+//!
+//! `CopyJob` は「同一インスタンス かつ `supports_native_transfer()`」のときだけ
+//! ネイティブ `copy_items` を使い、それ以外は `cross_fs_copy_items`（ストリーミング）
+//! にフォールバックする。ここでは同一インスタンスでも `supports_native_transfer()`
+//! が false ならストリーミングへ流れること（および既定 true ならネイティブ維持＝回帰なし）
+//! を、`MockFileSystem` の呼び出しログで検証する。
+
+use super::super::{CopyJob, FileJob, JobContext};
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileItem, FileSystem, ProgressInfo, WritableFileSystem};
+use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
+use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
+
+/// `MockFileSystem` に全て委譲しつつ `supports_native_transfer()` だけ false に上書きする FS。
+struct NoNativeFs(MockFileSystem);
+
+impl FileSystem for NoNativeFs {
+    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
+        self.0.list_directory(path)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.0.exists(path)
+    }
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.0.list_drives()
+    }
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        self.0.get_item(path)
+    }
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.0.open_read(path)
+    }
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        Some(self)
+    }
+}
+
+impl WritableFileSystem for NoNativeFs {
+    fn supports_native_transfer(&self) -> bool {
+        false
+    }
+    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
+        self.0.create_dir(parent_path, owner)
+    }
+    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+        self.0.create_file(parent_path, base_name)
+    }
+    fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
+        self.0.rename(target, new_name, owner)
+    }
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        owner: Option<isize>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.0.delete_items(paths, owner, progress, cancel)
+    }
+    fn copy_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        owner: Option<isize>,
+        ui: Option<&dyn JobUiDelegate>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.0.copy_items(srcs, dest, owner, ui, progress, cancel)
+    }
+    fn move_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        owner: Option<isize>,
+        ui: Option<&dyn JobUiDelegate>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.0.move_items(srcs, dest, owner, ui, progress, cancel)
+    }
+    fn duplicate_item(
+        &self,
+        src: &Path,
+        new_name: &str,
+        owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        self.0.duplicate_item(src, new_name, owner)
+    }
+    fn update_timestamps(
+        &self,
+        path: &Path,
+        created: Option<SystemTime>,
+        modified: Option<SystemTime>,
+        accessed: Option<SystemTime>,
+        owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        self.0
+            .update_timestamps(path, created, modified, accessed, owner)
+    }
+    fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
+        self.0.set_attributes(path, attributes)
+    }
+    fn open_write(
+        &self,
+        path: &Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        self.0
+            .open_write(path, size_hint, progress_callback, cancellation_token)
+    }
+}
+
+/// `CopyJob` を 1 件ぶん組み立てて実行する。
+fn run_copy(
+    src_fs: Arc<dyn FileSystem>,
+    dest_fs: Arc<dyn FileSystem>,
+    src: PathBuf,
+    dest_dir: PathBuf,
+) -> Result<(), AppError> {
+    let progress = |_: ProgressInfo| {};
+    let cancel = AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let ctx = JobContext {
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui,
+    };
+    let job = CopyJob {
+        srcs: vec![src],
+        src_fs,
+        dest: dest_dir,
+        dest_fs,
+        hwnd: None,
+    };
+    job.execute(&ctx)
+}
+
+#[test]
+fn same_instance_without_native_transfer_uses_streaming() {
+    let inner = MockFileSystem::new(vec![]);
+    let src = PathBuf::from("C:\\src\\hello.txt");
+    inner.set_read_data(src.clone(), b"hello".to_vec());
+
+    let calls = inner.calls.clone();
+    let fs: Arc<dyn FileSystem> = Arc::new(NoNativeFs(inner));
+
+    // src も dest も同一インスタンスだが supports_native_transfer() == false。
+    let res = run_copy(fs.clone(), fs.clone(), src, PathBuf::from("C:\\dest"));
+    assert!(res.is_ok(), "streaming copy failed: {:?}", res);
+
+    let log = calls.lock().unwrap();
+    assert!(
+        log.iter().any(|c| matches!(c, CallLog::OpenWrite(_))),
+        "ストリーミング経路なら open_write が呼ばれるはず: {:?}",
+        *log
+    );
+    assert!(
+        !log.iter().any(|c| matches!(c, CallLog::CopyItems(_, _))),
+        "ネイティブ copy_items は呼ばれないはず: {:?}",
+        *log
+    );
+}
+
+#[test]
+fn same_instance_with_native_transfer_uses_native() {
+    // 既定（supports_native_transfer() == true）の同一インスタンスはネイティブ転送を維持する（回帰防止）。
+    let inner = MockFileSystem::new(vec![]);
+    let calls = inner.calls.clone();
+    let fs: Arc<dyn FileSystem> = Arc::new(inner);
+
+    let src = PathBuf::from("C:\\src\\hello.txt");
+    let res = run_copy(fs.clone(), fs.clone(), src, PathBuf::from("C:\\dest"));
+    assert!(res.is_ok(), "native copy failed: {:?}", res);
+
+    let log = calls.lock().unwrap();
+    assert!(
+        log.iter().any(|c| matches!(c, CallLog::CopyItems(_, _))),
+        "同一インスタンス＋ネイティブ対応なら copy_items が呼ばれるはず: {:?}",
+        *log
+    );
+    assert!(
+        !log.iter().any(|c| matches!(c, CallLog::OpenWrite(_))),
+        "ネイティブ経路では open_write は呼ばれないはず: {:?}",
+        *log
+    );
+}

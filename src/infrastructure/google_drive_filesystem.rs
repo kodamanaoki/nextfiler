@@ -121,10 +121,6 @@ impl FileSystem for GoogleDriveFileSystem {
             segments: vec![(parent_id, parent_name), (folder_id, current_name)],
         }
     }
-
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
-    }
 }
 
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────

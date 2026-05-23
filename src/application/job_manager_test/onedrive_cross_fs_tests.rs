@@ -8,8 +8,8 @@ use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// OneDrive FS を模倣する薄いラッパー。`MockFileSystem` と異なる TypeId を持ち、
-/// `is_same_filesystem()` が false を返してクロスFS コピーパスを通す。
+/// OneDrive FS を模倣する薄いラッパー。src と別インスタンスにすることで
+/// `is_same_filesystem()`（`Arc::ptr_eq` のインスタンス同一性）が false を返し、クロスFS コピーパスを通す。
 struct OdMockFs(Arc<MockFileSystem>);
 
 impl FileSystem for OdMockFs {
@@ -33,9 +33,6 @@ impl FileSystem for OdMockFs {
     }
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
         None
-    }
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
     }
 }
 
@@ -225,9 +222,6 @@ fn test_onedrive_to_sharepoint_copy() {
         }
         fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
             None
-        }
-        fn fs_type_id(&self) -> std::any::TypeId {
-            std::any::TypeId::of::<Self>()
         }
     }
 

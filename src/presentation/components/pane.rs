@@ -1,4 +1,5 @@
 use crate::application::auth_service::AuthService;
+use crate::application::navigator::CloudFileSystems;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::virtual_path::VirtualPath;
@@ -14,7 +15,7 @@ pub struct Pane {
     pub tab_control: Option<Box<dyn TabControlOperation>>,
     pub fs: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
-    pub sharepoint_fs: Option<Arc<dyn FileSystem>>,
+    pub cloud_fs: Arc<CloudFileSystems>,
     pub auth_service: Option<Arc<AuthService>>,
     pub onedrive_business_auth_service: Option<Arc<AuthService>>,
     pub onedrive_personal_auth_service: Option<Arc<AuthService>>,
@@ -30,7 +31,7 @@ impl Pane {
         start_path: VirtualPath,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
-        sharepoint_fs: Option<Arc<dyn FileSystem>>,
+        cloud_fs: Arc<CloudFileSystems>,
         auth_service: Option<Arc<AuthService>>,
         onedrive_business_auth_service: Option<Arc<AuthService>>,
         onedrive_personal_auth_service: Option<Arc<AuthService>>,
@@ -43,7 +44,7 @@ impl Pane {
             start_path,
             fs.clone(),
             shell_fs.clone(),
-            sharepoint_fs.clone(),
+            cloud_fs.clone(),
             auth_service.clone(),
             onedrive_business_auth_service.clone(),
             onedrive_personal_auth_service.clone(),
@@ -58,7 +59,7 @@ impl Pane {
             tab_control: None,
             fs,
             shell_fs,
-            sharepoint_fs,
+            cloud_fs,
             auth_service,
             onedrive_business_auth_service,
             onedrive_personal_auth_service,
@@ -144,7 +145,7 @@ impl Pane {
             path,
             self.fs.clone(),
             self.shell_fs.clone(),
-            self.sharepoint_fs.clone(),
+            self.cloud_fs.clone(),
             self.auth_service.clone(),
             self.onedrive_business_auth_service.clone(),
             self.onedrive_personal_auth_service.clone(),
@@ -221,14 +222,14 @@ mod tests {
     fn create_dummy_pane() -> Pane {
         let fs = Arc::new(MockFileSystem::new(vec![]));
         let shell_fs = Arc::new(MockFileSystem::new(vec![]));
-        let sharepoint_fs: Option<Arc<dyn FileSystem>> = None;
+        let cloud_fs = Arc::new(CloudFileSystems::new());
         let factory = Box::new(MockFactory);
         let providers = vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>];
         Pane::new(
             VirtualPath::from_physical(PathBuf::from("C:\\")),
             fs,
             shell_fs,
-            sharepoint_fs,
+            cloud_fs,
             None,
             None,
             None,

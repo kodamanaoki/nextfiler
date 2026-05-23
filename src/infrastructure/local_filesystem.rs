@@ -86,10 +86,6 @@ impl FileSystem for LocalFileSystem {
     fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
         Some(self)
     }
-
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
-    }
 }
 
 impl ShellActionFileSystem for LocalFileSystem {

@@ -89,10 +89,6 @@ impl FileSystem for DropboxFileSystem {
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         Some(self)
     }
-
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<DropboxFileSystem>()
-    }
 }
 
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────

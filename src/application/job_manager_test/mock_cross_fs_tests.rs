@@ -9,9 +9,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-/// Helper: build two MockFileSystems with distinct type IDs.
-/// MockFileSystem always returns the same TypeId, so we need a thin
-/// newtype wrapper for the destination to make `is_same_filesystem` return false.
+/// Helper: a thin newtype wrapper for the destination so src and dest are
+/// distinct instances. `is_same_filesystem` is instance identity (`Arc::ptr_eq`),
+/// so a separate instance routes the copy through `cross_fs_copy_items`.
 struct DestMockFs(MockFileSystem);
 
 impl crate::domain::file_system::FileSystem for DestMockFs {
@@ -38,9 +38,6 @@ impl crate::domain::file_system::FileSystem for DestMockFs {
     }
     fn open_read(&self, path: &std::path::Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
         self.0.open_read(path)
-    }
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
     }
 }
 
@@ -113,9 +110,6 @@ fn test_cross_fs_copy_with_mock_filesystems_data_integrity() {
         ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
             self.0.open_read(p)
         }
-        fn fs_type_id(&self) -> std::any::TypeId {
-            std::any::TypeId::of::<Self>()
-        }
     }
 
     let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
@@ -181,9 +175,6 @@ fn test_cross_fs_copy_cancellation_with_mock() {
             p: &std::path::Path,
         ) -> Result<Box<dyn std::io::Read + Send>, AppError> {
             self.0.open_read(p)
-        }
-        fn fs_type_id(&self) -> std::any::TypeId {
-            std::any::TypeId::of::<Self>()
         }
     }
 

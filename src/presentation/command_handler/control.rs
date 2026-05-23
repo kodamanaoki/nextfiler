@@ -68,7 +68,7 @@ impl ControlEventHandler {
                     if matches!(
                         vpath,
                         crate::domain::virtual_path::VirtualPath::GoogleDrive { .. }
-                    ) && state.services.google_drive_fs.is_none()
+                    ) && state.services.cloud_fs.google_drive().is_none()
                         && state.services.google_drive_auth_service.is_some()
                     {
                         use crate::presentation::dialogs::dialog_helper::DialogHelper;

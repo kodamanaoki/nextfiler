@@ -225,10 +225,6 @@ impl FileSystem for SharePointFileSystem {
             None
         }
     }
-
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
-    }
 }
 
 impl WritableFileSystem for SharePointFileSystem {

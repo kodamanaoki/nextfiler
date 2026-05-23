@@ -57,10 +57,24 @@ pub struct JobContext<'a> {
 ```
 
 `execute()` が対応する `FileSystem` 能力トレイト（`WritableFileSystem` / `CompressibleFileSystem`）を
-呼び出す。`CopyJob` / `MoveJob` は **同一 FS / 異 FS の分岐を内部に持ち**、透過的に扱う。
+呼び出す。`CopyJob` / `MoveJob` は **ネイティブ転送 / ストリーミングの分岐を内部に持ち**、透過的に扱う。
 
-- 同一 FS: ネイティブの `copy_items` / `move_items` を使用。
-- 異 FS: `cross_fs_copy_items`（ストリームコピー＋競合解決）を使用。`MoveJob` は「コピー→削除」で実現。
+- ネイティブ転送: **同一インスタンス**（`is_same_filesystem` = `Arc::ptr_eq`）かつ
+  `WritableFileSystem::supports_native_transfer()`（既定 `true`）のときのみ、ネイティブの
+  `copy_items` / `move_items` を使用。
+- ストリーミング: 異 FS／別アカウントの同種クラウド／ネイティブ転送非対応の同一 FS は
+  `cross_fs_copy_items`（ストリームコピー＋競合解決）へフォールバック。`MoveJob` は「コピー→削除」で実現。
+  - インスタンス同一性で判定するため、別アカウントの同種クラウド（例: 個人 OneDrive ＋ 職場 OneDrive）が
+    誤って「同一 FS」と判定され、別アカウント間でサーバーサイド copy を試みることはない（#456）。
+
+> **クラウド FS インスタンスの共有**: `is_same_filesystem` がインスタンス同一性のみで判定できるのは、
+> クラウド FS（SharePoint / OneDrive / Google Drive / Dropbox）をアカウント単位で 1 つだけ生成し、
+> アプリ全体で共有しているため。`CloudFileSystems`（`application/navigator/cloud_file_systems.rs`）が
+> アカウントごとの `Arc<dyn FileSystem>` を保持し、`WindowServices` と全ペイン/タブの `FileSystemRouter`
+> が同一の `Arc<CloudFileSystems>` を参照する。これにより同一アカウントはどのペインからでも同じ `Arc` に
+> 解決され、別ペインで同じクラウドフォルダーを開いた移動/コピーでも UI の同一フォルダー判定
+> （`operations.rs` の no-op 早期終了）が正しく働く（#456 PR レビュー指摘対応）。
+> ログイン/ログアウトは `CloudFileSystems` のスロットを投入/破棄し、ルーターは未投入時のみ認証から遅延生成する。
 
 ## UI 委譲インターフェース（#446）
 

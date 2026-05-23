@@ -81,20 +81,21 @@ impl NetworkHandler {
                 false
             }) {
                 // 認証済みの場合でも FS が未作成であれば作成する（ODB ログイン後に SP を開く場合など）
-                if state.services.sharepoint_fs.is_none() {
+                if state.services.cloud_fs.sharepoint().is_none() {
                     use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
                     use std::sync::Arc;
-                    state.services.sharepoint_fs =
-                        Some(Arc::new(SharePointFileSystem::new(auth.clone())));
+                    state
+                        .services
+                        .cloud_fs
+                        .set_sharepoint(Some(Arc::new(SharePointFileSystem::new(auth.clone()))));
                 }
-                if state.services.onedrive_business_fs.is_none() {
+                if state.services.cloud_fs.onedrive_business().is_none() {
                     use crate::infrastructure::onedrive_filesystem::{
                         OneDriveFileSystem, OneDriveType,
                     };
                     use std::sync::Arc;
-                    state.services.onedrive_business_fs = Some(Arc::new(OneDriveFileSystem::new(
-                        auth.clone(),
-                        OneDriveType::Business,
+                    state.services.cloud_fs.set_onedrive_business(Some(Arc::new(
+                        OneDriveFileSystem::new(auth.clone(), OneDriveType::Business),
                     )));
                 }
                 log::info!("Microsoft 365 is already logged in, skipping login flow.");
@@ -137,8 +138,8 @@ impl NetworkHandler {
                 sb.set_part_text(2, "");
             }
 
-            state.services.sharepoint_fs = None;
-            state.services.onedrive_business_fs = None;
+            state.services.cloud_fs.set_sharepoint(None);
+            state.services.cloud_fs.set_onedrive_business(None);
 
             PaneController::update_status_bar(state);
         }
@@ -265,7 +266,7 @@ impl NetworkHandler {
                 sb.set_part_text(3, "");
             }
 
-            state.services.onedrive_personal_fs = None;
+            state.services.cloud_fs.set_onedrive_personal(None);
 
             PaneController::update_status_bar(state);
         }
@@ -350,7 +351,7 @@ impl NetworkHandler {
             };
             log::info!("Dropbox token refresh timer stopped on logout");
 
-            state.services.dropbox_fs = None;
+            state.services.cloud_fs.set_dropbox(None);
 
             PaneController::update_status_bar(state);
         }
@@ -374,7 +375,7 @@ impl NetworkHandler {
                 sb.set_part_text(3, "");
             }
 
-            state.services.google_drive_fs = None;
+            state.services.cloud_fs.set_google_drive(None);
 
             PaneController::update_status_bar(state);
         }

@@ -282,9 +282,9 @@ impl TreeController {
             VirtualPath::OneDrive { .. }
         ) {
             let fs = if path_str.contains("onedrive.live.com") {
-                state.services.onedrive_personal_fs.clone()
+                state.services.cloud_fs.onedrive_personal()
             } else {
-                state.services.onedrive_business_fs.clone()
+                state.services.cloud_fs.onedrive_business()
             };
             if let Some(fs) = fs {
                 let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
@@ -348,7 +348,7 @@ impl TreeController {
             VirtualPath::from_string(&path_str),
             VirtualPath::SharePoint { .. }
         ) {
-            if let Some(fs) = state.services.sharepoint_fs.clone() {
+            if let Some(fs) = state.services.cloud_fs.sharepoint() {
                 let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
                     let h_child = tv.get_child(h_item);
                     if h_child == 0 {
@@ -420,7 +420,7 @@ impl TreeController {
             });
         if let Some(fs_path) = gdrive_fs_path {
             // Google Drive が未ログインの場合はログイン確認を表示する
-            if state.services.google_drive_fs.is_none() {
+            if state.services.cloud_fs.google_drive().is_none() {
                 let confirmed =
                     crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
                         hwnd,
@@ -442,7 +442,7 @@ impl TreeController {
                 // ダミーをそのまま残す
                 return;
             }
-            if let Some(fs) = state.services.google_drive_fs.clone() {
+            if let Some(fs) = state.services.cloud_fs.google_drive() {
                 let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
                     let h_child = tv.get_child(h_item);
                     if h_child == 0 {
@@ -512,7 +512,7 @@ impl TreeController {
                 }
             });
         if let Some(fs_path) = dropbox_fs_path {
-            if state.services.dropbox_fs.is_none() {
+            if state.services.cloud_fs.dropbox().is_none() {
                 let confirmed =
                     crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
                         hwnd, "Dropbox",
@@ -532,7 +532,7 @@ impl TreeController {
                 }
                 return;
             }
-            if let Some(fs) = state.services.dropbox_fs.clone() {
+            if let Some(fs) = state.services.cloud_fs.dropbox() {
                 let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
                     let h_child = tv.get_child(h_item);
                     if h_child == 0 {
@@ -914,7 +914,7 @@ impl TreeController {
         }
 
         // 安全弁: sharepoint_fs が未初期化なら展開を中止する
-        if state.services.sharepoint_fs.is_none() {
+        if state.services.cloud_fs.sharepoint().is_none() {
             if let Some(tv) = &state.ui.tree_view_state.view {
                 tv.delete_children(h_item);
             }
