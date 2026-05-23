@@ -175,6 +175,19 @@ impl GoogleDriveFileSystem {
         dir: &Path,
         name: &str,
     ) -> Result<Option<PathBuf>, AppError> {
+        // 実 Google Drive は fields=files(id) に対し {"files":[{"id":...}]} のみ返す。
+        // DriveFile は name/mimeType が必須でこの最小応答を deserialize できないため、
+        // id だけの DTO で受ける。
+        #[derive(serde::Deserialize)]
+        struct IdOnly {
+            id: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct IdListResponse {
+            #[serde(default)]
+            files: Vec<IdOnly>,
+        }
+
         let parent_id = dir.to_string_lossy();
         let token = self.get_token()?;
         let q = format!(
@@ -197,7 +210,7 @@ impl GoogleDriveFileSystem {
             .await
             .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
         let resp = check_drive_response(resp, "resolve_existing").await?;
-        let page: FileListResponse = resp.json().await.map_err(|e: reqwest::Error| {
+        let page: IdListResponse = resp.json().await.map_err(|e: reqwest::Error| {
             AppError::GoogleDriveError(format!("JSON parse error: {}", e))
         })?;
         Ok(page.files.into_iter().next().map(|f| PathBuf::from(f.id)))

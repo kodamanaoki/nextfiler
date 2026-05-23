@@ -13,6 +13,10 @@ pub mod models;
 pub(crate) mod reader;
 pub(crate) mod writer;
 
+#[cfg(test)]
+#[path = "google_drive_filesystem/tests.rs"]
+mod tests;
+
 /// Google Drive REST API v3 のベース URL
 pub const BASE_URL: &str = "https://www.googleapis.com/drive/v3";
 
