@@ -236,6 +236,11 @@ impl FileOperationController {
                                 internal_path,
                                 ..
                             } => internal_path,
+                            // GD は不透明 file_id ベース。FS 境界では gdrive:// 正規 URL ではなく
+                            // 実 ID（末尾セグメント）を渡す必要がある。
+                            gd @ crate::domain::virtual_path::VirtualPath::GoogleDrive {
+                                ..
+                            } => gd.to_path_buf(),
                             _ => PathBuf::from(dest_path_str),
                         };
                         Some((target_dir, dest_fs))
@@ -332,6 +337,11 @@ impl FileOperationController {
                     }
                     crate::domain::virtual_path::VirtualPath::Archive { internal_path, .. } => {
                         internal_path
+                    }
+                    // GD は不透明 file_id ベース。FS 境界では gdrive:// 正規 URL ではなく
+                    // 実 ID（末尾セグメント）を渡す必要がある。
+                    gd @ crate::domain::virtual_path::VirtualPath::GoogleDrive { .. } => {
+                        gd.to_path_buf()
                     }
                     _ => PathBuf::from(dest_path_str),
                 };
@@ -508,6 +518,11 @@ impl FileOperationController {
                         crate::domain::virtual_path::VirtualPath::Archive {
                             internal_path, ..
                         } => internal_path,
+                        // GD は不透明 file_id ベース。FS 境界では gdrive:// 正規 URL ではなく
+                        // 実 ID（末尾セグメント）を渡す必要がある。
+                        gd @ crate::domain::virtual_path::VirtualPath::GoogleDrive { .. } => {
+                            gd.to_path_buf()
+                        }
                         _ => PathBuf::from(dest_path_str),
                     };
                     Self::with_job_manager(state, |fs| {

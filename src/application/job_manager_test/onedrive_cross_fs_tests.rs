@@ -43,7 +43,7 @@ impl WritableFileSystem for OdMockFs {
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         self.0.set_attributes(path, attributes)
     }
-    fn create_dir(&self, path: &Path, owner: Option<isize>) -> Result<(), AppError> {
+    fn create_dir(&self, path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
         self.0.create_dir(path, owner)
     }
     fn create_file(&self, path: &Path, name: &str) -> Result<PathBuf, AppError> {
@@ -235,7 +235,7 @@ fn test_onedrive_to_sharepoint_copy() {
         fn set_attributes(&self, path: &Path, a: u32) -> Result<(), AppError> {
             self.0.set_attributes(path, a)
         }
-        fn create_dir(&self, path: &Path, o: Option<isize>) -> Result<(), AppError> {
+        fn create_dir(&self, path: &Path, o: Option<isize>) -> Result<PathBuf, AppError> {
             self.0.create_dir(path, o)
         }
         fn create_file(&self, path: &Path, name: &str) -> Result<PathBuf, AppError> {

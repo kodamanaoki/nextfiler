@@ -132,7 +132,9 @@ impl GoogleDriveFileSystem {
 
     // ─── 書き込み操作 ──────────────────────────────────────────────────────
 
-    pub(super) async fn create_dir_async(&self, path: &Path) -> Result<(), AppError> {
+    /// フォルダーを作成し、新しく割り当てられた **実 id** を返す。
+    /// クロス FS コピーでは入れ子の子アイテムの親としてこの id を使う。
+    pub(super) async fn create_dir_async(&self, path: &Path) -> Result<PathBuf, AppError> {
         let dir_name = path
             .file_name()
             .ok_or_else(|| AppError::InvalidPath("フォルダー名がありません".to_string()))?
@@ -158,8 +160,60 @@ impl GoogleDriveFileSystem {
             .send()
             .await
             .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
-        check_drive_response(resp, "create_dir").await?;
-        Ok(())
+        let resp = check_drive_response(resp, "create_dir").await?;
+        let file: DriveFile = resp.json().await.map_err(|e: reqwest::Error| {
+            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+        })?;
+        Ok(PathBuf::from(file.id))
+    }
+
+    /// `dir`（親フォルダー id）の直下に `name` と同名のアイテムがあれば、その **実 id** を返す。
+    /// 合成パスは有効な id にならないため `exists` は常に false になる（重複生成の温床）。
+    /// list クエリで名前一致を引くことで上書き対象の実体を特定する。
+    pub(super) async fn resolve_existing_async(
+        &self,
+        dir: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>, AppError> {
+        // 実 Google Drive は fields=files(id) に対し {"files":[{"id":...}]} のみ返す。
+        // DriveFile は name/mimeType が必須でこの最小応答を deserialize できないため、
+        // id だけの DTO で受ける。
+        #[derive(serde::Deserialize)]
+        struct IdOnly {
+            id: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct IdListResponse {
+            #[serde(default)]
+            files: Vec<IdOnly>,
+        }
+
+        let parent_id = dir.to_string_lossy();
+        let token = self.get_token()?;
+        let q = format!(
+            "'{}' in parents and name = '{}' and trashed = false",
+            parent_id.replace('\'', "\\'"),
+            name.replace('\'', "\\'"),
+        );
+        let fields = "files(id)";
+        let url = format!(
+            "{}/files?q={}&fields={}&pageSize=1",
+            self.base_url,
+            urlencoding::encode(&q),
+            urlencoding::encode(fields),
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::GoogleDriveError(e.to_string()))?;
+        let resp = check_drive_response(resp, "resolve_existing").await?;
+        let page: IdListResponse = resp.json().await.map_err(|e: reqwest::Error| {
+            AppError::GoogleDriveError(format!("JSON parse error: {}", e))
+        })?;
+        Ok(page.files.into_iter().next().map(|f| PathBuf::from(f.id)))
     }
 
     pub(super) async fn create_file_async(

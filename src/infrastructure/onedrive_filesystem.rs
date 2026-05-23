@@ -191,7 +191,7 @@ impl FileSystem for OneDriveFileSystem {
 
 impl WritableFileSystem for OneDriveFileSystem {
     // ─── #59 ──────────────────────────────────────────────────────────────
-    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<(), AppError> {
+    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
         let name = parent_path
             .file_name()
             .unwrap_or_default()
@@ -199,6 +199,7 @@ impl WritableFileSystem for OneDriveFileSystem {
             .to_string();
         let parent_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
         block_on_async(self.create_dir_async(parent_dir, &name))?
+            .map(|()| parent_path.to_path_buf())
     }
 
     // ─── #60 ──────────────────────────────────────────────────────────────

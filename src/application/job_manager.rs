@@ -545,29 +545,52 @@ pub(crate) fn cross_fs_copy_items(
         let target_path = join_dest_path(&current_dest_dir, &item.name);
 
         if item.is_dir() {
-            // create directory
-            let _ = w_dest_fs.create_dir(&target_path, None);
+            // ディレクトリを作成し、子の親には作成先の「実パス/実 id」を使う。
+            // ID ベース FS（GD）では合成パスが無効 id になるため、戻り値の伝播が必須。
+            let created_dir = match w_dest_fs.create_dir(&target_path, None) {
+                Ok(p) => p,
+                // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。
+                Err(e) if w_dest_fs.requires_create_before_write() => return Err(e),
+                // パスベース FS は従来どおりエラーを無視し、合成パスを親として続行する。
+                Err(_) => target_path.clone(),
+            };
 
             // list inner (skip parent-dir ".." entries to avoid infinite recursion)
             if let Ok(children) = src_fs.list_directory(&src_path) {
                 for child in children {
                     if child.file_type != crate::domain::file_system::FileType::ParentDir {
-                        copy_queue.push((child.path, target_path.clone()));
+                        copy_queue.push((child.path, created_dir.clone()));
                     }
                 }
             }
         } else {
-            // 競合チェック: コピー先に同名ファイルが存在する場合はユーザーに確認する
-            if dest_fs.exists(&target_path) {
+            // 既存検出（競合判定）: ID ベース FS は resolve_existing で実体（実 id）を探す。
+            // 既定（None）の場合はパスベースとして合成パスの存在を汎用 exists で確認する。
+            let existing = match w_dest_fs.resolve_existing(&current_dest_dir, &item.name)? {
+                Some(handle) => Some(handle),
+                None if !w_dest_fs.requires_create_before_write() => {
+                    dest_fs.exists(&target_path).then(|| target_path.clone())
+                }
+                None => None,
+            };
+
+            // コピー先に同名ファイルが存在する場合はユーザーに確認し、書き込み先を決める。
+            let write_target = if let Some(existing_handle) = existing {
                 match conflict.resolve(&item.name) {
-                    ConflictResolution::Overwrite => {}
+                    // 既存ハンドル（実 id）へ上書きする。新規 id を作らないため重複が生じない。
+                    ConflictResolution::Overwrite => existing_handle,
                     ConflictResolution::Skip => {
                         processed_items += 1;
                         continue;
                     }
                     ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                 }
-            }
+            } else if w_dest_fs.requires_create_before_write() {
+                // ID ベース FS は実体を作って実 id を得てから書き込む。
+                w_dest_fs.create_file(&current_dest_dir, &item.name)?
+            } else {
+                target_path.clone()
+            };
 
             // copy file content (per-file progress)
             let file_total_bytes = item.size;
@@ -582,7 +605,7 @@ pub(crate) fn cross_fs_copy_items(
             });
 
             let mut reader = src_fs.open_read(&src_path)?;
-            let mut writer = w_dest_fs.open_write(&target_path, Some(item.size), None, None)?;
+            let mut writer = w_dest_fs.open_write(&write_target, Some(item.size), None, None)?;
 
             let mut chunk = [0u8; 8192];
             loop {

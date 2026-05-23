@@ -1,0 +1,404 @@
+//! ID ベース宛先 FS（Google Drive 相当）へのクロス FS コピー検証。
+//!
+//! 階層パスを持たず不透明な file_id でアイテムを識別する FS では、合成パス
+//! (`{parent}/{name}`) が無効 id になる。`requires_create_before_write` /
+//! `resolve_existing` / `create_dir` の実 id 戻り値という能力で、
+//! `create_file`→`open_write(実 id)` と入れ子の親伝播が正しく機能することを確認する。
+
+use super::super::cross_fs_copy_items;
+use crate::domain::error::AppError;
+use crate::domain::file_system::{
+    FileItem, FileSystem, FileType, ProgressInfo, WritableFileSystem,
+};
+use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+use crate::tests::mocks::file_system_mock::CallLog;
+use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Google Drive 相当の ID ベース宛先 FS を模倣するモック。
+///
+/// - `requires_create_before_write()` = true（書き込み前に実体を作る）。
+/// - `create_dir` / `create_file` は入力パスではなく **新しい実 id**（`ID::{name}`）を返す。
+/// - `resolve_existing` は名前→実 id のマップで既存を解決する。
+/// - ログ・書き込みは内部 `MockFileSystem` へ委譲する。
+struct GdMockFs {
+    inner: Arc<MockFileSystem>,
+    /// 名前 → 既存アイテムの実 id。`resolve_existing` がこれを引く。
+    existing: Mutex<HashMap<String, PathBuf>>,
+}
+
+impl GdMockFs {
+    fn new(inner: Arc<MockFileSystem>) -> Self {
+        Self {
+            inner,
+            existing: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn with_existing(self, name: &str, id: &str) -> Self {
+        self.existing
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), PathBuf::from(id));
+        self
+    }
+
+    /// `path` の末尾セグメントから疑似的な実 id を生成する。
+    fn fake_id(path: &Path) -> PathBuf {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        PathBuf::from(format!("ID::{name}"))
+    }
+}
+
+impl FileSystem for GdMockFs {
+    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
+        self.inner.list_directory(path)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        self.inner.list_drives()
+    }
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        self.inner.get_item(path)
+    }
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        self.inner.open_read(path)
+    }
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        Some(self)
+    }
+    fn fs_type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+}
+
+impl WritableFileSystem for GdMockFs {
+    fn create_dir(&self, path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
+        let _ = self.inner.create_dir(path, owner); // ログ記録のため委譲
+        Ok(Self::fake_id(path))
+    }
+    fn create_file(&self, dir: &Path, name: &str) -> Result<PathBuf, AppError> {
+        let _ = self.inner.create_file(dir, name); // ログ記録のため委譲
+        Ok(PathBuf::from(format!("ID::{name}")))
+    }
+    fn requires_create_before_write(&self) -> bool {
+        true
+    }
+    fn resolve_existing(&self, _dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {
+        Ok(self.existing.lock().unwrap().get(name).cloned())
+    }
+    fn open_write(
+        &self,
+        path: &Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        self.inner
+            .open_write(path, size_hint, progress_callback, cancellation_token)
+    }
+
+    // ─── 以降はテストで未使用。内部モックへ委譲する ───
+    fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
+        self.inner.set_attributes(path, attributes)
+    }
+    fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError> {
+        self.inner.rename(target, new_name, owner)
+    }
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        owner: Option<isize>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.inner.delete_items(paths, owner, progress, cancel)
+    }
+    fn copy_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        owner: Option<isize>,
+        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.inner
+            .copy_items(srcs, dest, owner, ui, progress, cancel)
+    }
+    fn move_items(
+        &self,
+        srcs: &[PathBuf],
+        dest: &Path,
+        owner: Option<isize>,
+        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.inner
+            .move_items(srcs, dest, owner, ui, progress, cancel)
+    }
+    fn duplicate_item(
+        &self,
+        src: &Path,
+        new_name: &str,
+        owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        self.inner.duplicate_item(src, new_name, owner)
+    }
+    fn update_timestamps(
+        &self,
+        path: &Path,
+        created: Option<std::time::SystemTime>,
+        modified: Option<std::time::SystemTime>,
+        accessed: Option<std::time::SystemTime>,
+        owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        self.inner
+            .update_timestamps(path, created, modified, accessed, owner)
+    }
+}
+
+fn no_op_progress(_: ProgressInfo) {}
+
+fn open_write_paths(calls: &[CallLog]) -> Vec<PathBuf> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::OpenWrite(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn create_dir_paths(calls: &[CallLog]) -> Vec<PathBuf> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::CreateDir(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn create_file_calls(calls: &[CallLog]) -> Vec<(PathBuf, String)> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::CreateFile(dir, name) => Some((dir.clone(), name.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+// -------------------------------------------------------------------------
+// Test 1: Local → ID ベース宛先（ファイル単体）
+// create_file で実 id を得てから open_write(実 id) されることを検証する。
+// 合成パスへ open_write してはならない（#447 の 404 の原因）。
+// -------------------------------------------------------------------------
+#[test]
+fn test_local_to_id_based_file_copy() {
+    let src = MockFileSystem::new(vec![]);
+    let file_path = PathBuf::from("C:\\local\\doc.txt");
+    let content = b"id-based upload".to_vec();
+    src.set_read_data(file_path.clone(), content.clone());
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(GdMockFs::new(dest_inner.clone()));
+
+    // 宛先フォルダーは不透明な file_id
+    let dest_dir = PathBuf::from("FOLDER_ROOT");
+
+    let result = cross_fs_copy_items(
+        vec![file_path],
+        src_fs,
+        dest_dir,
+        dest_fs,
+        &no_op_progress,
+        None,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
+    );
+    assert!(result.is_ok(), "copy failed: {:?}", result);
+
+    let calls = dest_inner.get_calls();
+
+    // create_file が宛先フォルダー id 直下に対して呼ばれる
+    assert_eq!(
+        create_file_calls(&calls),
+        vec![(PathBuf::from("FOLDER_ROOT"), "doc.txt".to_string())],
+        "create_file が宛先フォルダー id へ呼ばれるべき"
+    );
+
+    // open_write は create_file が返した実 id に対して行われる（合成パスではない）
+    let writes = open_write_paths(&calls);
+    assert!(
+        writes.contains(&PathBuf::from("ID::doc.txt")),
+        "open_write は実 id に対して行われるべき; got: {:?}",
+        writes
+    );
+    assert!(
+        !writes.contains(&PathBuf::from("FOLDER_ROOT\\doc.txt")),
+        "合成パスへ open_write してはならない; got: {:?}",
+        writes
+    );
+
+    let written = dest_inner
+        .get_write_data(&PathBuf::from("ID::doc.txt"))
+        .expect("実 id 宛にデータが書き込まれるべき");
+    assert_eq!(written, content);
+}
+
+// -------------------------------------------------------------------------
+// Test 2: Local 入れ子ディレクトリ → ID ベース宛先
+// create_dir が返す実 id が子の親として伝播することを検証する。
+// -------------------------------------------------------------------------
+#[test]
+fn test_local_to_id_based_nested_dir_copy() {
+    let src = MockFileSystem::new(vec![]);
+
+    let parent = PathBuf::from("C:\\src\\parent");
+    let child = PathBuf::from("C:\\src\\parent\\child");
+    let file = PathBuf::from("C:\\src\\parent\\child\\file.txt");
+    let content = b"nested".to_vec();
+
+    src.mark_as_dir(parent.clone());
+    src.mark_as_dir(child.clone());
+    src.set_directory_listing(
+        parent.clone(),
+        vec![FileItem::new(
+            "child".to_string(),
+            child.clone(),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )],
+    );
+    src.set_directory_listing(
+        child.clone(),
+        vec![FileItem::new(
+            "file.txt".to_string(),
+            file.clone(),
+            FileType::File,
+            content.len() as u64,
+            None,
+            0,
+        )],
+    );
+    src.set_read_data(file.clone(), content.clone());
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(GdMockFs::new(dest_inner.clone()));
+
+    let dest_dir = PathBuf::from("ROOT");
+
+    let result = cross_fs_copy_items(
+        vec![parent],
+        src_fs,
+        dest_dir,
+        dest_fs,
+        &no_op_progress,
+        None,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
+    );
+    assert!(result.is_ok(), "copy failed: {:?}", result);
+
+    let calls = dest_inner.get_calls();
+    let dirs = create_dir_paths(&calls);
+
+    // parent は宛先フォルダー id 直下に作成される
+    assert!(
+        dirs.iter().any(|p| p.parent() == Some(Path::new("ROOT"))),
+        "parent は ROOT 直下に作成されるべき; got: {:?}",
+        dirs
+    );
+    // child は parent の「実 id」(ID::parent) 直下に作成される（親伝播）
+    assert!(
+        dirs.iter()
+            .any(|p| p.parent() == Some(Path::new("ID::parent"))),
+        "child は parent の実 id 直下に作成されるべき; got: {:?}",
+        dirs
+    );
+
+    // file は child の「実 id」(ID::child) 直下へ create_file される（親伝播）
+    assert_eq!(
+        create_file_calls(&calls),
+        vec![(PathBuf::from("ID::child"), "file.txt".to_string())],
+        "file は child の実 id 直下へ create_file されるべき"
+    );
+
+    // open_write は file の実 id に対して行われる
+    let writes = open_write_paths(&calls);
+    assert!(
+        writes.contains(&PathBuf::from("ID::file.txt")),
+        "open_write は file の実 id に対して行われるべき; got: {:?}",
+        writes
+    );
+
+    let written = dest_inner
+        .get_write_data(&PathBuf::from("ID::file.txt"))
+        .expect("実 id 宛にデータが書き込まれるべき");
+    assert_eq!(written, content);
+}
+
+// -------------------------------------------------------------------------
+// Test 3: 同名既存への上書き — resolve_existing で重複を生成しない
+// 既存 id へ直接 open_write し、create_file（新規 id）は呼ばれない。
+// -------------------------------------------------------------------------
+#[test]
+fn test_local_to_id_based_overwrite_no_duplicate() {
+    let src = MockFileSystem::new(vec![]);
+    let file_path = PathBuf::from("C:\\local\\dup.txt");
+    let content = b"overwrite payload".to_vec();
+    src.set_read_data(file_path.clone(), content.clone());
+
+    let dest_inner = Arc::new(MockFileSystem::new(vec![]));
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src);
+    // 既存ファイル dup.txt → 実 id "EXISTING_ID"
+    let dest_fs: Arc<dyn FileSystem> =
+        Arc::new(GdMockFs::new(dest_inner.clone()).with_existing("dup.txt", "EXISTING_ID"));
+
+    let dest_dir = PathBuf::from("ROOT");
+
+    let result = cross_fs_copy_items(
+        vec![file_path],
+        src_fs,
+        dest_dir,
+        dest_fs,
+        &no_op_progress,
+        None,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
+    );
+    assert!(result.is_ok(), "copy failed: {:?}", result);
+
+    let calls = dest_inner.get_calls();
+
+    // 新規 id を作らない（重複防止）
+    assert!(
+        create_file_calls(&calls).is_empty(),
+        "上書き時は create_file を呼んではならない; got: {:?}",
+        create_file_calls(&calls)
+    );
+
+    // 既存 id へ直接書き込む
+    let writes = open_write_paths(&calls);
+    assert_eq!(
+        writes,
+        vec![PathBuf::from("EXISTING_ID")],
+        "open_write は既存 id に対して 1 回だけ行われるべき"
+    );
+
+    let written = dest_inner
+        .get_write_data(&PathBuf::from("EXISTING_ID"))
+        .expect("既存 id 宛に上書きされるべき");
+    assert_eq!(written, content);
+}
