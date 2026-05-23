@@ -53,7 +53,17 @@ impl MainWindowInitializer {
         let toolbar = Toolbar::new(window, id::DRIVE_BAR);
         let status_bar = StatusBar::new(window, id::STATUS_BAR);
         let tree_view = TreeView::new(window, id::TREE_VIEW);
-        let job_manager = JobManager::new(state.services.file_operation_notifier.clone());
+        // 上書き競合ダイアログをワーカースレッドから表示するための UI 委譲先。
+        let ui_delegate = std::sync::Arc::new(
+            crate::presentation::windows::job_ui_delegate::Win32JobUiDelegate::new(
+                state.services.dialog_service.clone(),
+                window,
+            ),
+        );
+        let job_manager = JobManager::new_with_ui_delegate(
+            state.services.file_operation_notifier.clone(),
+            ui_delegate,
+        );
 
         if let Ok(ab) = address_bar {
             // Populate history from history manager

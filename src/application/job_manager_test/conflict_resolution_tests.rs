@@ -3,7 +3,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem};
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
 use crate::tests::mocks::{
-    CallLog, CapturingFileOperationNotifier, MockFileSystem, MockReadOnlyFs,
+    CallLog, CapturingFileOperationNotifier, FixedChoiceDelegate, MockFileSystem, MockReadOnlyFs,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -71,7 +71,7 @@ fn test_cross_fs_copy_conflict_skip() {
         dest_fs,
         &|_| {},
         None,
-        &|_, _| OverwriteChoice::Skip,
+        &FixedChoiceDelegate(OverwriteChoice::Skip),
     );
     assert!(result.is_ok());
     assert!(
@@ -107,7 +107,7 @@ fn test_cross_fs_copy_conflict_skip_all() {
         dest_fs,
         &|_| {},
         None,
-        &|_, _| OverwriteChoice::SkipAll,
+        &FixedChoiceDelegate(OverwriteChoice::SkipAll),
     );
     assert!(result.is_ok());
     assert!(
@@ -143,7 +143,7 @@ fn test_cross_fs_copy_conflict_overwrite_all() {
         dest_fs,
         &|_| {},
         None,
-        &|_, _| OverwriteChoice::OverwriteAll,
+        &FixedChoiceDelegate(OverwriteChoice::OverwriteAll),
     );
     assert!(result.is_ok());
     let writes = open_write_paths(&dest_inner.get_calls());
@@ -175,7 +175,7 @@ fn test_cross_fs_copy_conflict_cancel() {
         dest_fs,
         &|_| {},
         None,
-        &|_, _| OverwriteChoice::Cancel,
+        &FixedChoiceDelegate(OverwriteChoice::Cancel),
     );
     assert!(matches!(result, Err(AppError::OperationCancelled)));
 }
@@ -201,7 +201,7 @@ fn test_cross_fs_copy_src_read_failure() {
         dest_fs,
         &|_| {},
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
     assert!(result.is_err());
 }
@@ -229,7 +229,7 @@ fn test_cross_fs_copy_dest_write_failure() {
         dest_fs,
         &|_| {},
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
     assert!(result.is_err());
 }

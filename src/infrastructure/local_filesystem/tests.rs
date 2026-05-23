@@ -180,6 +180,7 @@ fn test_copy_items() {
         None,
         None,
         None,
+        None,
     )
     .expect("Failed to copy items");
 
@@ -204,6 +205,7 @@ fn test_copy_items_to_nonexistent_dest() {
     let result = fs.copy_items(
         std::slice::from_ref(&file_path),
         &dest_dir,
+        None,
         None,
         None,
         None,
@@ -235,6 +237,7 @@ fn test_copy_items_to_nonexistent_dest_with_trailing_slash() {
         None,
         None,
         None,
+        None,
     );
 
     result.expect("Failed to copy items to nonexistent dest with trailing slash");
@@ -257,6 +260,7 @@ fn test_move_items() {
     fs.move_items(
         std::slice::from_ref(&file_path),
         &dest_dir,
+        None,
         None,
         None,
         None,

@@ -5,7 +5,7 @@
 `JobId` を払い出して実行・状態追跡を行う。Dolphin の KIO（`KIO::copy(...)` が `CopyJob` を生成して
 バックエンドへ手渡す構造）を参考にしている。
 
-関連 Issue: #444 / #445（親 Epic #443）
+関連 Issue: #444 / #445 / #446（親 Epic #443）
 
 ## レイヤー構成
 
@@ -52,6 +52,7 @@ pub trait FileJob: Send {
 pub struct JobContext<'a> {
     pub progress: &'a (dyn Fn(ProgressInfo) + Send + Sync),  // 進捗コールバック
     pub cancellation_token: &'a AtomicBool,                  // キャンセルトークン
+    pub ui: &'a dyn JobUiDelegate,                           // 上書き競合などの UI 委譲先（#446）
 }
 ```
 
@@ -60,6 +61,32 @@ pub struct JobContext<'a> {
 
 - 同一 FS: ネイティブの `copy_items` / `move_items` を使用。
 - 異 FS: `cross_fs_copy_items`（ストリームコピー＋競合解決）を使用。`MoveJob` は「コピー→削除」で実現。
+
+## UI 委譲インターフェース（#446）
+
+コピー/移動先に同名ファイルがあるときの上書き確認だけは UI を伴う。これを `JobUiDelegate`
+（ドメイン層 `domain/job_ui.rs`）で委譲し、HWND 等の UI 依存をワーカースレッドのジョブから隔離する。
+KIO の `AskUserActionInterface` / `JobUiDelegate` に相当する。
+
+```rust
+pub trait JobUiDelegate: Send + Sync {
+    fn ask_overwrite(&self, file_name: &str, multiple: bool) -> OverwriteChoice;
+}
+```
+
+- **状態管理**: `ConflictResolver`（ドメイン層）が「すべて上書き / すべてスキップ」状態を保持し、
+  必要なときだけ delegate に尋ねる。`cross_fs_copy_items` および cloud FS（OneDrive / SharePoint）の
+  `copy_items` / `move_items` は、いずれもこの `ConflictResolver::resolve()` 経由で競合を解決する
+  （以前は各所に `overwrite_all` / `skip_all` を直書きしていた重複ロジックを集約）。
+- **注入**: `JobManager::new_with_ui_delegate(notifier, ui_delegate)` で委譲先を受け取り、`JobContext.ui`
+  として各ジョブへ渡す。本番は presentation の `Win32JobUiDelegate`（`AtomicIsize` で保持した HWND と
+  `DialogService` 経由でダイアログ表示）を注入する。`JobManager::new()` は `NoopJobUiDelegate`（常に上書き）
+  既定で、HWND 不在のテスト・ヘッドレス向け。
+- **`WritableFileSystem`**: `copy_items` / `move_items` は `owner: Option<isize>`（ネイティブ
+  `IFileOperation` 用の親ウィンドウ）に加え `ui: Option<&dyn JobUiDelegate>` を受け取る。ローカル FS は
+  自前の競合 UI を持つため `ui` を無視し、cloud FS は `ui` で競合を解決する。
+- **対象外**: エラー通知（`FileOperationNotifier` → `WM_APP_FILE_OP_COMPLETE` → `ErrorPresenter`）と
+  操作前の確認（削除確認など、UI スレッドで `DialogService` 経由）は既に疎結合のため delegate には含めない。
 
 ## JobManager
 
@@ -88,7 +115,6 @@ let status: Option<JobStatus> = job_manager.job_status(id);
 
 ## 後続子 Issue のスコープ外
 
-- **UI 委譲インターフェース**（`AskUserActionInterface` 相当, #446）— 競合解決は現状
-  `make_conflict_callback` が HWND を直結する方式を踏襲。
 - **読み取り系ジョブの Concurrent レーン移行**（一覧取得 #451 / ツリー展開 #452）— レーンの
-  実行経路は本 Issue で用意済み。実際のジョブ移行は各 Issue で行う。
+  実行経路は #445 で用意済み。実際のジョブ移行は各 Issue で行う。
+- **Undo/Redo**（`FileUndoManager` 相当）— Epic #443 の対象外。

@@ -4,6 +4,10 @@ pub mod error;
 
 pub mod file_system;
 pub use file_system::*;
+pub mod job_ui;
+pub use job_ui::{
+    ConflictResolution, ConflictResolver, JobUiDelegate, NoopJobUiDelegate, OverwriteChoice,
+};
 pub mod archive_provider;
 pub mod onedrive_models;
 pub mod sharepoint_models;

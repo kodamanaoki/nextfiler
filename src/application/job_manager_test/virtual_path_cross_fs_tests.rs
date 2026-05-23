@@ -1,7 +1,7 @@
 use super::super::cross_fs_copy_items;
 use crate::domain::file_system::{FileItem, FileSystem, FileType};
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
-use crate::tests::mocks::{MockFileSystem, file_system_mock::CallLog};
+use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem, file_system_mock::CallLog};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -119,7 +119,7 @@ fn test_local_to_sharepoint_nested_dir_copy() {
         dest_fs,
         &|_| {},
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
     assert!(result.is_ok(), "copy failed: {:?}", result);
 
@@ -206,7 +206,7 @@ fn test_sharepoint_to_local_nested_dir_copy() {
         dest_fs,
         &|_| {},
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
     assert!(result.is_ok(), "copy failed: {:?}", result);
 
@@ -259,7 +259,7 @@ fn test_cross_fs_copy_filename_with_spaces() {
         dest_fs,
         &|_| {},
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
     assert!(result.is_ok(), "copy failed: {:?}", result);
 
@@ -300,7 +300,7 @@ fn test_cross_fs_copy_filename_japanese() {
         dest_fs,
         &|_| {},
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
     assert!(result.is_ok(), "copy failed: {:?}", result);
 
