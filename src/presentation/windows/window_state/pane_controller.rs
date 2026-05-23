@@ -265,7 +265,7 @@ impl PaneController {
                     .clone();
                 let fs = state.services.file_system.clone();
                 let shell_fs = state.services.shell_fs.clone();
-                let sharepoint_fs = state.services.sharepoint_fs.clone();
+                let cloud_fs = state.services.cloud_fs.clone();
                 let auth_service = state.services.auth_service.clone();
                 let onedrive_business_auth_service =
                     state.services.onedrive_business_auth_service.clone();
@@ -279,7 +279,7 @@ impl PaneController {
                     current_path,
                     fs,
                     shell_fs,
-                    sharepoint_fs,
+                    cloud_fs,
                     auth_service,
                     onedrive_business_auth_service,
                     onedrive_personal_auth_service,
@@ -519,12 +519,13 @@ mod tests {
         let dialog_service = Arc::new(MockDialogService::new());
         let view_factory = Arc::new(MockViewFactory);
         let archive_factory = Box::new(MockFactory {});
+        let cloud_fs = Arc::new(crate::application::navigator::CloudFileSystems::new());
 
         let pane = Pane::new(
             VirtualPath::from_physical(PathBuf::from("C:\\")),
             fs.clone(),
             fs.clone(),
-            None,
+            cloud_fs.clone(),
             None,
             None,
             None,
@@ -564,12 +565,8 @@ mod tests {
                 config_repository: None,
                 file_system: fs.clone(),
                 shell_fs: fs,
-                sharepoint_fs: None,
-                onedrive_business_fs: None,
-                onedrive_personal_fs: None,
-                google_drive_fs: None,
+                cloud_fs: cloud_fs.clone(),
                 dropbox_auth_service: None,
-                dropbox_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),
@@ -591,13 +588,14 @@ mod tests {
         let dialog_service = Arc::new(MockDialogService::new());
         let view_factory = Arc::new(MockViewFactory);
         let archive_factory = Box::new(MockFactory {});
+        let cloud_fs = Arc::new(crate::application::navigator::CloudFileSystems::new());
 
         // Use the SAME fs for both Pane and WindowServices
         let pane = Pane::new(
             VirtualPath::from_physical(PathBuf::from("C:\\")),
             fs.clone(),
             fs.clone(),
-            None,
+            cloud_fs.clone(),
             None,
             None,
             None,
@@ -637,12 +635,8 @@ mod tests {
                 config_repository: None,
                 file_system: fs.clone(),
                 shell_fs: fs,
-                sharepoint_fs: None,
-                onedrive_business_fs: None,
-                onedrive_personal_fs: None,
-                google_drive_fs: None,
+                cloud_fs: cloud_fs.clone(),
                 dropbox_auth_service: None,
-                dropbox_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),

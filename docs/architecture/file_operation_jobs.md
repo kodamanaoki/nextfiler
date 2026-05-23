@@ -67,6 +67,15 @@ pub struct JobContext<'a> {
   - インスタンス同一性で判定するため、別アカウントの同種クラウド（例: 個人 OneDrive ＋ 職場 OneDrive）が
     誤って「同一 FS」と判定され、別アカウント間でサーバーサイド copy を試みることはない（#456）。
 
+> **クラウド FS インスタンスの共有**: `is_same_filesystem` がインスタンス同一性のみで判定できるのは、
+> クラウド FS（SharePoint / OneDrive / Google Drive / Dropbox）をアカウント単位で 1 つだけ生成し、
+> アプリ全体で共有しているため。`CloudFileSystems`（`application/navigator/cloud_file_systems.rs`）が
+> アカウントごとの `Arc<dyn FileSystem>` を保持し、`WindowServices` と全ペイン/タブの `FileSystemRouter`
+> が同一の `Arc<CloudFileSystems>` を参照する。これにより同一アカウントはどのペインからでも同じ `Arc` に
+> 解決され、別ペインで同じクラウドフォルダーを開いた移動/コピーでも UI の同一フォルダー判定
+> （`operations.rs` の no-op 早期終了）が正しく働く（#456 PR レビュー指摘対応）。
+> ログイン/ログアウトは `CloudFileSystems` のスロットを投入/破棄し、ルーターは未投入時のみ認証から遅延生成する。
+
 ## UI 委譲インターフェース（#446）
 
 コピー/移動先に同名ファイルがあるときの上書き確認だけは UI を伴う。これを `JobUiDelegate`

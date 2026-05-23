@@ -1,8 +1,10 @@
+mod cloud_file_systems;
 mod filesystem_router;
 mod navigation_history;
 mod path_resolver;
 mod sharing_url_resolver;
 
+pub use cloud_file_systems::CloudFileSystems;
 pub use filesystem_router::FileSystemRouter;
 pub use navigation_history::NavigationHistory;
 pub use path_resolver::PathResolver;
@@ -27,7 +29,7 @@ impl Navigator {
     pub fn new(
         local_fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
-        sharepoint_fs: Option<Arc<dyn FileSystem>>,
+        cloud_fs: Arc<CloudFileSystems>,
         auth_service: Option<Arc<AuthService>>,
         onedrive_business_auth_service: Option<Arc<AuthService>>,
         onedrive_personal_auth_service: Option<Arc<AuthService>>,
@@ -41,7 +43,7 @@ impl Navigator {
         let mut router = FileSystemRouter::new(
             local_fs.clone(),
             shell_fs,
-            sharepoint_fs,
+            cloud_fs,
             auth_service,
             onedrive_business_auth_service,
             onedrive_personal_auth_service,
@@ -229,7 +231,7 @@ mod tests {
         Navigator::new(
             fs.clone(),
             fs,
-            None,
+            Arc::new(CloudFileSystems::new()),
             None,
             None,
             None,
@@ -551,7 +553,7 @@ mod tests {
         let mut nav = Navigator::new(
             local_fs,
             shell_fs,
-            None,
+            Arc::new(CloudFileSystems::new()),
             None,
             None,
             None,
@@ -575,7 +577,7 @@ mod tests {
         let mut nav = Navigator::new(
             local_fs,
             shell_fs,
-            None,
+            Arc::new(CloudFileSystems::new()),
             None,
             None,
             None,

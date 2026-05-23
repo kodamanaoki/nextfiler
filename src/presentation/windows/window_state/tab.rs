@@ -1,5 +1,5 @@
 use crate::application::auth_service::AuthService;
-use crate::application::navigator::Navigator;
+use crate::application::navigator::{CloudFileSystems, Navigator};
 use crate::domain::FileItem;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
@@ -20,7 +20,7 @@ impl Tab {
         start_path: VirtualPath,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
-        sharepoint_fs: Option<Arc<dyn FileSystem>>,
+        cloud_fs: Arc<CloudFileSystems>,
         auth_service: Option<Arc<AuthService>>,
         onedrive_business_auth_service: Option<Arc<AuthService>>,
         onedrive_personal_auth_service: Option<Arc<AuthService>>,
@@ -32,7 +32,7 @@ impl Tab {
         let navigator = Navigator::new(
             fs,
             shell_fs,
-            sharepoint_fs,
+            cloud_fs,
             auth_service,
             onedrive_business_auth_service,
             onedrive_personal_auth_service,

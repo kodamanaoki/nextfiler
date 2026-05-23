@@ -201,6 +201,7 @@ mod tests {
         let history_manager = Arc::new(HistoryManager::new());
         let view_factory = Arc::new(MockViewFactory);
 
+        let cloud_fs = Arc::new(crate::application::navigator::CloudFileSystems::new());
         let services = WindowServices {
             job_manager: None,
             auth_service: None,
@@ -214,12 +215,8 @@ mod tests {
             config_repository: None,
             file_system: file_system.clone(),
             shell_fs: file_system.clone(),
-            sharepoint_fs: None,
-            onedrive_business_fs: None,
-            onedrive_personal_fs: None,
-            google_drive_fs: None,
+            cloud_fs: cloud_fs.clone(),
             dropbox_auth_service: None,
-            dropbox_fs: None,
             file_operation_notifier: Arc::new(
                 crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
             ),
@@ -235,7 +232,7 @@ mod tests {
             VirtualPath::from_physical(PathBuf::from("C:\\")),
             file_system.clone(),
             file_system.clone(),
-            None,
+            cloud_fs.clone(),
             None,
             None,
             None,
@@ -383,7 +380,7 @@ mod tests {
             VirtualPath::from_physical(PathBuf::from("C:\\")),
             state.services.file_system.clone(),
             state.services.file_system.clone(),
-            None,
+            state.services.cloud_fs.clone(),
             None,
             None,
             None,

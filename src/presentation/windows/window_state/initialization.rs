@@ -57,6 +57,16 @@ impl WindowState {
         google_drive_fs: Option<Arc<dyn FileSystem>>,
         dropbox_fs: Option<Arc<dyn FileSystem>>,
     ) -> Self {
+        // 起動時に復元した各クラウド FS を 1 つの共有ホルダーへ投入する。
+        // 以降、全ペイン/タブのルーターとツリービュー等がこの単一インスタンスを共有し、
+        // 同一アカウントはどこからでも同じ Arc に解決される（Arc::ptr_eq が同一性判定軸になる）。
+        let cloud_fs = Arc::new(crate::application::navigator::CloudFileSystems::new());
+        cloud_fs.set_sharepoint(sharepoint_fs);
+        cloud_fs.set_onedrive_business(onedrive_business_fs);
+        cloud_fs.set_onedrive_personal(onedrive_personal_fs);
+        cloud_fs.set_google_drive(google_drive_fs);
+        cloud_fs.set_dropbox(dropbox_fs);
+
         // ... (existing pane initialization logic)
         let start_path = config
             .window
@@ -73,7 +83,7 @@ impl WindowState {
                 VirtualPath::from_string(&tabs[0]),
                 fs.clone(),
                 shell_fs.clone(),
-                sharepoint_fs.clone(),
+                cloud_fs.clone(),
                 auth_service.clone(),
                 onedrive_business_auth_service.clone(),
                 onedrive_personal_auth_service.clone(),
@@ -98,7 +108,7 @@ impl WindowState {
                 VirtualPath::from_physical(start_path.clone()),
                 fs.clone(),
                 shell_fs.clone(),
-                sharepoint_fs.clone(),
+                cloud_fs.clone(),
                 auth_service.clone(),
                 onedrive_business_auth_service.clone(),
                 onedrive_personal_auth_service.clone(),
@@ -127,7 +137,7 @@ impl WindowState {
                     VirtualPath::from_string(&tabs[0]),
                     fs.clone(),
                     shell_fs.clone(),
-                    sharepoint_fs.clone(),
+                    cloud_fs.clone(),
                     auth_service.clone(),
                     onedrive_business_auth_service.clone(),
                     onedrive_personal_auth_service.clone(),
@@ -150,7 +160,7 @@ impl WindowState {
                     VirtualPath::from_physical(start_path2),
                     fs.clone(),
                     shell_fs.clone(),
-                    sharepoint_fs.clone(),
+                    cloud_fs.clone(),
                     auth_service.clone(),
                     onedrive_business_auth_service.clone(),
                     onedrive_personal_auth_service.clone(),
@@ -212,11 +222,7 @@ impl WindowState {
             config_repository: Some(config_store),
             file_system: fs,
             shell_fs,
-            sharepoint_fs,
-            onedrive_business_fs,
-            onedrive_personal_fs,
-            google_drive_fs,
-            dropbox_fs,
+            cloud_fs,
             file_operation_notifier: notifier,
             archive_factory: factory,
             archive_providers: providers,

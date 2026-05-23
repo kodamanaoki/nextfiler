@@ -7,6 +7,7 @@ use super::ui_components::UIComponents;
 use crate::application::auth_service::AuthService;
 use crate::application::history_manager::HistoryManager;
 use crate::application::job_manager::{FileOperationNotifier, JobId, JobManager};
+use crate::application::navigator::CloudFileSystems;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
 use crate::domain::config::ConfigStore;
@@ -32,11 +33,9 @@ pub struct WindowServices {
     pub config_repository: Option<Arc<dyn ConfigStore>>,
     pub file_system: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
-    pub sharepoint_fs: Option<Arc<dyn FileSystem>>,
-    pub onedrive_business_fs: Option<Arc<dyn FileSystem>>,
-    pub onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
-    pub google_drive_fs: Option<Arc<dyn FileSystem>>,
-    pub dropbox_fs: Option<Arc<dyn FileSystem>>,
+    /// 全ペイン/タブのルーターと共有するクラウド FS 保管庫。ログイン/ログアウトで
+    /// 投入/破棄し、ツリービュー等もここを参照する（旧 `*_fs` フィールド群を統合）。
+    pub cloud_fs: Arc<CloudFileSystems>,
     pub file_operation_notifier: Arc<dyn FileOperationNotifier>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,

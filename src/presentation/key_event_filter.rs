@@ -325,11 +325,12 @@ mod tests {
             crate::infrastructure::config_repository::ConfigRepository::new("test_config.toml"),
         );
 
+        let cloud_fs = Arc::new(crate::application::navigator::CloudFileSystems::new());
         let pane = Pane::new(
             VirtualPath::from_physical(PathBuf::from("C:\\")),
             local_fs.clone(),
             local_fs.clone(),
-            None, // sharepoint_fs
+            cloud_fs.clone(),
             None, // auth_service
             None, // onedrive_business_auth_service
             None, // onedrive_personal_auth_service
@@ -370,12 +371,8 @@ mod tests {
                 config_repository: Some(config_store),
                 file_system: local_fs.clone(),
                 shell_fs: local_fs.clone(),
-                sharepoint_fs: None,
-                onedrive_business_fs: None,
-                onedrive_personal_fs: None,
-                google_drive_fs: None,
+                cloud_fs,
                 dropbox_auth_service: None,
-                dropbox_fs: None,
                 file_operation_notifier: notifier,
                 archive_factory,
                 archive_providers: Vec::new(),

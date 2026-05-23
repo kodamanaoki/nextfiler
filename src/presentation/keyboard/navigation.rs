@@ -82,7 +82,7 @@ impl KeyboardHandler {
 
             // Google Drive: 未ログイン時はログイン確認ダイアログを表示する
             if matches!(virtual_path, VirtualPath::GoogleDrive { .. })
-                && state.services.google_drive_fs.is_none()
+                && state.services.cloud_fs.google_drive().is_none()
                 && state.services.google_drive_auth_service.is_some()
             {
                 if DialogHelper::show_login_confirm(window, "Google Drive")
@@ -135,7 +135,7 @@ impl KeyboardHandler {
                             }
                         }
                     };
-                    if state.services.google_drive_fs.is_none() {
+                    if state.services.cloud_fs.google_drive().is_none() {
                         if DialogHelper::show_login_confirm(window, "Google Drive")
                             && let Some(auth) = state.services.google_drive_auth_service.clone()
                         {
