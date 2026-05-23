@@ -767,10 +767,10 @@ mod tests {
             .unwrap();
 
         let current_fs = nav.get_current_fs();
-        assert_eq!(
-            current_fs.fs_type_id(),
-            personal_fs.fs_type_id(),
-            "set_path 後は OneDrive FS が current_fs になるべき"
+        let personal_dyn: Arc<dyn FileSystem> = personal_fs.clone();
+        assert!(
+            Arc::ptr_eq(&current_fs, &personal_dyn),
+            "set_path 後は注入した OneDrive FS インスタンスが current_fs になるべき"
         );
     }
 

@@ -5,8 +5,9 @@ use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem, file_system_mock:
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Thin wrapper that gives `MockFileSystem` a distinct `TypeId` so that
-/// `is_same_filesystem()` returns false, routing the copy through `cross_fs_copy_items`.
+/// Thin wrapper that makes the destination a distinct instance from the source,
+/// so `is_same_filesystem()` (instance identity via `Arc::ptr_eq`) returns false
+/// and routes the copy through `cross_fs_copy_items`.
 struct SpMockFs(Arc<MockFileSystem>);
 
 impl FileSystem for SpMockFs {
@@ -33,9 +34,6 @@ impl FileSystem for SpMockFs {
         p: &std::path::Path,
     ) -> Result<Box<dyn std::io::Read + Send>, crate::domain::error::AppError> {
         self.0.open_read(p)
-    }
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
     }
 }
 

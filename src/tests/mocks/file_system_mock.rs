@@ -235,10 +235,6 @@ impl FileSystem for MockFileSystem {
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
         Some(self)
     }
-
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
-    }
 }
 
 impl WritableFileSystem for MockFileSystem {
@@ -507,10 +503,6 @@ impl FileSystem for MockReadOnlyFs {
 
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
         None
-    }
-
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
     }
 }
 

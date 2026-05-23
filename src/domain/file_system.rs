@@ -64,17 +64,18 @@ impl FileItem {
     }
 }
 
-/// Returns true if `a` and `b` represent the same logical file system.
+/// Returns true if `a` and `b` are the **same filesystem instance**.
 ///
-/// Checks pointer equality first (same Arc clone), then falls back to
-/// type-level identity so that independently-created instances of the same
-/// concrete type (e.g. two navigators that lazily constructed their own
-/// `SharePointFileSystem`) are still treated as one filesystem.
+/// Uses pointer (instance) identity only. Two independently-constructed
+/// instances of the same concrete type (e.g. a personal and a work OneDrive
+/// account) are intentionally treated as *different* filesystems, so that
+/// cross-account copies fall back to streaming via `cross_fs_copy_items`
+/// instead of attempting a server-side copy across accounts.
 pub fn is_same_filesystem(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
     std::ptr::eq(
         a as *const dyn FileSystem as *const (),
         b as *const dyn FileSystem as *const (),
-    ) || a.fs_type_id() == b.fs_type_id()
+    )
 }
 
 /// Abstract interactions with the file system
@@ -152,10 +153,6 @@ pub trait FileSystem: Send + Sync {
     fn resolve_virtual_path(&self, path: VirtualPath) -> VirtualPath {
         path
     }
-
-    /// Return the concrete type identifier of this filesystem implementation.
-    /// Used by [`is_same_filesystem`] to detect same-type instances.
-    fn fs_type_id(&self) -> std::any::TypeId;
 }
 
 /// OS シェルのアクション（実行、プロパティ表示など）を実行するための能力
@@ -192,6 +189,18 @@ pub trait WritableFileSystem: Send + Sync {
     /// calls [`create_file`](Self::create_file) first and writes to the returned id.
     fn requires_create_before_write(&self) -> bool {
         false
+    }
+
+    /// Whether this filesystem can perform a native, same-instance transfer
+    /// (server-side / OS-level [`copy_items`](Self::copy_items) /
+    /// [`move_items`](Self::move_items)) instead of streaming bytes through
+    /// `cross_fs_copy_items`.
+    ///
+    /// Default `true`. A writable filesystem with no native transfer
+    /// implementation returns `false`, which routes even same-instance copies
+    /// through the streaming path just like a cross-filesystem copy.
+    fn supports_native_transfer(&self) -> bool {
+        true
     }
 
     /// If an item named `name` already exists directly under `dir`, return its
@@ -336,9 +345,6 @@ mod tests {
         fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
             unimplemented!()
         }
-        fn fs_type_id(&self) -> std::any::TypeId {
-            std::any::TypeId::of::<Self>()
-        }
     }
 
     impl FileSystem for FsB {
@@ -354,9 +360,6 @@ mod tests {
         fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
             unimplemented!()
         }
-        fn fs_type_id(&self) -> std::any::TypeId {
-            std::any::TypeId::of::<Self>()
-        }
     }
 
     #[test]
@@ -367,11 +370,13 @@ mod tests {
     }
 
     #[test]
-    fn different_instances_of_same_type_are_same_filesystem() {
-        // Simulates two navigators that each lazily constructed their own SharePointFileSystem.
+    fn different_instances_of_same_type_are_not_same_filesystem() {
+        // 同じ具象型でも独立に構築されたインスタンスは別 FS として扱う
+        // （例: 個人 OneDrive と職場 OneDrive）。これにより別アカウント間コピーが
+        // 誤ったサーバーサイド copy ではなくストリーミング経路へフォールバックする。
         let fs1: Arc<dyn FileSystem> = Arc::new(FsA);
         let fs2: Arc<dyn FileSystem> = Arc::new(FsA);
-        assert!(is_same_filesystem(fs1.as_ref(), fs2.as_ref()));
+        assert!(!is_same_filesystem(fs1.as_ref(), fs2.as_ref()));
     }
 
     #[test]

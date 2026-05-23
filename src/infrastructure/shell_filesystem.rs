@@ -200,10 +200,6 @@ impl FileSystem for ShellFileSystem {
             self.get_display_name_of_item(&item)
         }
     }
-
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
-    }
 }
 
 impl ShellFileSystem {

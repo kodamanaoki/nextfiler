@@ -181,10 +181,6 @@ impl FileSystem for OneDriveFileSystem {
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
         Some(self)
     }
-
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
-    }
 }
 
 // ─── #58-64: WritableFileSystem 実装 ─────────────────────────────────────

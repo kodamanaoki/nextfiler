@@ -10,6 +10,17 @@ use std::time::SystemTime;
 
 use super::cross_fs_copy_items;
 
+/// ネイティブ転送（サーバーサイド / OS レベルの `copy_items` / `move_items`）を
+/// 使えるかを判定する。同一インスタンスかつ src 側が `supports_native_transfer()`
+/// を満たす場合のみ true。それ以外（別 FS・別アカウント・ネイティブ転送非対応）は
+/// `cross_fs_copy_items` のストリーミング経路へフォールバックする。
+fn use_native_transfer(src_fs: &dyn FileSystem, dest_fs: &dyn FileSystem) -> bool {
+    is_same_filesystem(src_fs, dest_fs)
+        && src_fs
+            .as_writable()
+            .is_some_and(|w| w.supports_native_transfer())
+}
+
 /// ジョブ実行時に渡されるコンテキスト。進捗・キャンセル・UI 委譲先を束ねる。
 pub struct JobContext<'a> {
     pub progress: &'a (dyn Fn(ProgressInfo) + Send + Sync),
@@ -197,8 +208,8 @@ impl FileJob for CopyJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        if is_same_filesystem(self.src_fs.as_ref(), self.dest_fs.as_ref()) {
-            // 同じファイルシステムの場合はネイティブの copy_items を使用
+        if use_native_transfer(self.src_fs.as_ref(), self.dest_fs.as_ref()) {
+            // 同一インスタンスかつネイティブ転送対応の場合はネイティブの copy_items を使用
             self.src_fs
                 .as_writable()
                 .map(|w| {
@@ -213,7 +224,7 @@ impl FileJob for CopyJob {
                 })
                 .unwrap_or_else(|| Err(unsupported_write_err()))
         } else {
-            // 異なる FS 間のコピー
+            // 異なる FS 間、またはネイティブ転送非対応の同一 FS はストリーミングでコピー
             cross_fs_copy_items(
                 self.srcs.clone(),
                 self.src_fs.clone(),
@@ -241,7 +252,8 @@ impl FileJob for MoveJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        if is_same_filesystem(self.src_fs.as_ref(), self.dest_fs.as_ref()) {
+        if use_native_transfer(self.src_fs.as_ref(), self.dest_fs.as_ref()) {
+            // 同一インスタンスかつネイティブ転送対応の場合はネイティブの move_items を使用
             self.src_fs
                 .as_writable()
                 .map(|w| {
@@ -256,7 +268,7 @@ impl FileJob for MoveJob {
                 })
                 .unwrap_or_else(|| Err(unsupported_write_err()))
         } else {
-            // 異なる FS 間の移動は、コピーして削除でエミュレートする
+            // 異なる FS 間、またはネイティブ転送非対応の同一 FS は、コピーして削除でエミュレートする
             let res = cross_fs_copy_items(
                 self.srcs.clone(),
                 self.src_fs.clone(),

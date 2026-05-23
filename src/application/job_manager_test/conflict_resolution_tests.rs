@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-/// MockFileSystem に別の TypeId を付与し、cross-FS パスを強制するラッパー
+/// src と別インスタンスにして cross-FS パスを強制するラッパー。
+/// `is_same_filesystem` はインスタンス同一性（`Arc::ptr_eq`）なので別インスタンスなら必ず異 FS 扱いになる。
 struct DestMockFs(Arc<MockFileSystem>);
 
 impl FileSystem for DestMockFs {
@@ -31,9 +32,6 @@ impl FileSystem for DestMockFs {
     }
     fn as_writable(&self) -> Option<&dyn crate::domain::file_system::WritableFileSystem> {
         Some(self.0.as_ref())
-    }
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
     }
 }
 

@@ -57,10 +57,15 @@ pub struct JobContext<'a> {
 ```
 
 `execute()` が対応する `FileSystem` 能力トレイト（`WritableFileSystem` / `CompressibleFileSystem`）を
-呼び出す。`CopyJob` / `MoveJob` は **同一 FS / 異 FS の分岐を内部に持ち**、透過的に扱う。
+呼び出す。`CopyJob` / `MoveJob` は **ネイティブ転送 / ストリーミングの分岐を内部に持ち**、透過的に扱う。
 
-- 同一 FS: ネイティブの `copy_items` / `move_items` を使用。
-- 異 FS: `cross_fs_copy_items`（ストリームコピー＋競合解決）を使用。`MoveJob` は「コピー→削除」で実現。
+- ネイティブ転送: **同一インスタンス**（`is_same_filesystem` = `Arc::ptr_eq`）かつ
+  `WritableFileSystem::supports_native_transfer()`（既定 `true`）のときのみ、ネイティブの
+  `copy_items` / `move_items` を使用。
+- ストリーミング: 異 FS／別アカウントの同種クラウド／ネイティブ転送非対応の同一 FS は
+  `cross_fs_copy_items`（ストリームコピー＋競合解決）へフォールバック。`MoveJob` は「コピー→削除」で実現。
+  - インスタンス同一性で判定するため、別アカウントの同種クラウド（例: 個人 OneDrive ＋ 職場 OneDrive）が
+    誤って「同一 FS」と判定され、別アカウント間でサーバーサイド copy を試みることはない（#456）。
 
 ## UI 委譲インターフェース（#446）
 

@@ -143,10 +143,6 @@ impl FileSystem for ArchiveFileSystem {
     fn get_display_name(&self, path: &Path) -> Option<String> {
         path.file_name().map(|n| n.to_string_lossy().to_string())
     }
-
-    fn fs_type_id(&self) -> std::any::TypeId {
-        std::any::TypeId::of::<Self>()
-    }
 }
 
 /// `ArchiveFileSystemFactory` の本番実装。
