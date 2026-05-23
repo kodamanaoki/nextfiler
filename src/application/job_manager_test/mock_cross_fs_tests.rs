@@ -2,7 +2,7 @@ use super::super::cross_fs_copy_items;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, ProgressInfo};
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
-use crate::tests::mocks::MockFileSystem;
+use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
 use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
@@ -65,7 +65,7 @@ fn test_cross_fs_copy_with_mock_filesystems() {
         dest_fs.clone(),
         &|_| {},
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     // Success means data flowed from src through cross_fs_copy_items to dest.
@@ -130,7 +130,7 @@ fn test_cross_fs_copy_with_mock_filesystems_data_integrity() {
         dest_fs,
         &|_| {},
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     assert!(result.is_ok(), "copy failed: {:?}", result);
@@ -200,7 +200,7 @@ fn test_cross_fs_copy_cancellation_with_mock() {
         dest_fs,
         &|_| {},
         Some(&token),
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     assert!(
@@ -240,7 +240,7 @@ fn test_cross_fs_copy_per_file_progress() {
         dest_fs,
         &callback,
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
     assert!(result.is_ok(), "copy failed: {:?}", result);
 

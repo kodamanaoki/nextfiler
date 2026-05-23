@@ -1,18 +1,21 @@
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ProgressInfo, is_same_filesystem};
+use crate::domain::job_ui::JobUiDelegate;
 use crate::presentation::constants::file_op;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
-use super::{cross_fs_copy_items, make_conflict_callback};
+use super::cross_fs_copy_items;
 
-/// ジョブ実行時に渡されるコンテキスト。進捗コールバックとキャンセルトークンを束ねる。
+/// ジョブ実行時に渡されるコンテキスト。進捗・キャンセル・UI 委譲先を束ねる。
 pub struct JobContext<'a> {
     pub progress: &'a (dyn Fn(ProgressInfo) + Send + Sync),
     pub cancellation_token: &'a AtomicBool,
+    /// 上書き競合などの UI 確認を委譲する先。
+    pub ui: &'a dyn JobUiDelegate,
 }
 
 /// ジョブを実行するレーン。`JobManager` が振り分けに使用する。
@@ -203,6 +206,7 @@ impl FileJob for CopyJob {
                         &self.srcs,
                         &self.dest,
                         self.hwnd,
+                        Some(ctx.ui),
                         Some(ctx.progress),
                         Some(ctx.cancellation_token),
                     )
@@ -210,7 +214,6 @@ impl FileJob for CopyJob {
                 .unwrap_or_else(|| Err(unsupported_write_err()))
         } else {
             // 異なる FS 間のコピー
-            let conflict_cb = make_conflict_callback(self.hwnd);
             cross_fs_copy_items(
                 self.srcs.clone(),
                 self.src_fs.clone(),
@@ -218,7 +221,7 @@ impl FileJob for CopyJob {
                 self.dest_fs.clone(),
                 ctx.progress,
                 Some(ctx.cancellation_token),
-                &conflict_cb,
+                ctx.ui,
             )
         }
     }
@@ -246,6 +249,7 @@ impl FileJob for MoveJob {
                         &self.srcs,
                         &self.dest,
                         self.hwnd,
+                        Some(ctx.ui),
                         Some(ctx.progress),
                         Some(ctx.cancellation_token),
                     )
@@ -253,7 +257,6 @@ impl FileJob for MoveJob {
                 .unwrap_or_else(|| Err(unsupported_write_err()))
         } else {
             // 異なる FS 間の移動は、コピーして削除でエミュレートする
-            let conflict_cb = make_conflict_callback(self.hwnd);
             let res = cross_fs_copy_items(
                 self.srcs.clone(),
                 self.src_fs.clone(),
@@ -261,7 +264,7 @@ impl FileJob for MoveJob {
                 self.dest_fs.clone(),
                 ctx.progress,
                 Some(ctx.cancellation_token),
-                &conflict_cb,
+                ctx.ui,
             );
             if res.is_ok() {
                 self.src_fs

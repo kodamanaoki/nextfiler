@@ -195,21 +195,29 @@ pub trait WritableFileSystem: Send + Sync {
     ) -> Result<(), AppError>;
 
     /// batch copy
+    ///
+    /// `owner` はネイティブ操作（Win32 `IFileOperation` 等）へ渡す親ウィンドウハンドル。
+    /// `ui` はコピー先に同名ファイルが存在したときの上書き確認を委譲する先（クラウド FS で使用。
+    /// ネイティブ FS は自前の競合 UI を持つため無視してよい）。
     fn copy_items(
         &self,
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
+        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError>;
 
     /// batch move
+    ///
+    /// 引数の意味は [`copy_items`](Self::copy_items) と同じ。
     fn move_items(
         &self,
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
+        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError>;

@@ -6,6 +6,7 @@ use crate::domain::file_system::{FileSystem, ProgressInfo};
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+use crate::tests::mocks::FixedChoiceDelegate;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -108,7 +109,7 @@ fn test_cross_fs_copy_small_file() {
         dest_fs,
         &no_op_progress,
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     assert!(result.is_ok(), "copy failed: {:?}", result);
@@ -158,7 +159,7 @@ fn test_cross_fs_copy_large_file() {
         dest_fs,
         &no_op_progress,
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     assert!(result.is_ok(), "large file copy failed: {:?}", result);
@@ -206,7 +207,7 @@ fn test_cross_fs_copy_directory_recursion() {
         dest_fs,
         &no_op_progress,
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     assert!(result.is_ok(), "directory copy failed: {:?}", result);
@@ -248,7 +249,7 @@ fn test_cross_fs_copy_cancellation() {
         dest_fs,
         &no_op_progress,
         Some(&token),
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     assert!(
@@ -297,7 +298,7 @@ fn test_cross_fs_copy_progress_callbacks() {
         dest_fs,
         &callback,
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     assert!(result.is_ok(), "copy failed: {:?}", result);

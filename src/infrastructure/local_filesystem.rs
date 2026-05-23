@@ -142,6 +142,8 @@ impl WritableFileSystem for LocalFileSystem {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
+        // ローカル FS は Win32 IFileOperation が自前で競合 UI を表示するため delegate は使わない
+        _ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
@@ -153,6 +155,7 @@ impl WritableFileSystem for LocalFileSystem {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
+        _ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {

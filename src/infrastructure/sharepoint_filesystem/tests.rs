@@ -444,7 +444,7 @@ fn test_move_items_progress_callback() {
         call_count_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     };
 
-    fs.move_items(&[src1, src2], dest, None, Some(&cb), None)
+    fs.move_items(&[src1, src2], dest, None, None, Some(&cb), None)
         .unwrap();
 
     // Fix B により各ファイルの開始時(0%)と完了時の2回ずつ、合計4回呼ばれる
@@ -465,7 +465,7 @@ fn test_move_items_cancellation() {
     let fs = create_test_fs(&server.url());
 
     let cancel = std::sync::atomic::AtomicBool::new(true);
-    let result = fs.move_items(&[src1, src2], dest, None, None, Some(&cancel));
+    let result = fs.move_items(&[src1, src2], dest, None, None, None, Some(&cancel));
 
     assert!(
         matches!(

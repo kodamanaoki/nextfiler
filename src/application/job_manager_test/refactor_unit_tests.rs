@@ -55,9 +55,11 @@ fn run_job(job: &dyn FileJob) -> Result<(), AppError> {
     let token = noop_token();
     let progress: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) =
         &noop_progress;
+    let ui = crate::domain::job_ui::NoopJobUiDelegate;
     let ctx = JobContext {
         progress,
         cancellation_token: &token,
+        ui: &ui,
     };
     job.execute(&ctx)
 }

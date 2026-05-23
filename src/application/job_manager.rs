@@ -1,6 +1,9 @@
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_system::ProgressInfo;
+use crate::domain::job_ui::{
+    ConflictResolution, ConflictResolver, JobUiDelegate, NoopJobUiDelegate,
+};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -144,10 +147,21 @@ pub struct JobManager {
     registry: JobRegistry,
     // Concurrent レーンの spawn スレッドへ渡すために保持する。
     notifier: Arc<dyn FileOperationNotifier>,
+    // ジョブが上書き競合などの UI を委譲する先。Concurrent スレッドへ渡すため保持する。
+    ui_delegate: Arc<dyn JobUiDelegate>,
 }
 
 impl JobManager {
+    /// UI 委譲先を省略して生成する。HWND 不在（テスト・ヘッドレス）向けで、競合時は常に上書きする。
     pub fn new(notifier: Arc<dyn FileOperationNotifier>) -> Self {
+        Self::new_with_ui_delegate(notifier, Arc::new(NoopJobUiDelegate))
+    }
+
+    /// 通知先と UI 委譲先を指定して生成する。本番（presentation）はこちらを使う。
+    pub fn new_with_ui_delegate(
+        notifier: Arc<dyn FileOperationNotifier>,
+        ui_delegate: Arc<dyn JobUiDelegate>,
+    ) -> Self {
         let (sender, receiver) = unbounded();
         let cancellation_tokens: CancellationTokenStore =
             Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -156,8 +170,15 @@ impl JobManager {
         let worker_notifier = notifier.clone();
         let worker_tokens = cancellation_tokens.clone();
         let worker_registry = registry.clone();
+        let worker_ui = ui_delegate.clone();
         let thread_handle = thread::spawn(move || {
-            Self::worker_loop(receiver, worker_notifier, worker_tokens, worker_registry);
+            Self::worker_loop(
+                receiver,
+                worker_notifier,
+                worker_tokens,
+                worker_registry,
+                worker_ui,
+            );
         });
 
         Self {
@@ -167,6 +188,7 @@ impl JobManager {
             next_id: AtomicU64::new(1),
             registry,
             notifier,
+            ui_delegate,
         }
     }
 
@@ -208,9 +230,10 @@ impl JobManager {
                 let notifier = self.notifier.clone();
                 let tokens = self.cancellation_tokens.clone();
                 let registry = self.registry.clone();
+                let ui = self.ui_delegate.clone();
                 thread::spawn(move || {
                     let _com = ComScope::new();
-                    Self::run_job(id, job, &notifier, &tokens, &registry);
+                    Self::run_job(id, job, &notifier, &tokens, &registry, &ui);
                 });
             }
         }
@@ -393,11 +416,19 @@ impl JobManager {
         notifier: Arc<dyn FileOperationNotifier>,
         cancellation_tokens: CancellationTokenStore,
         registry: JobRegistry,
+        ui_delegate: Arc<dyn JobUiDelegate>,
     ) {
         let _com = ComScope::new();
 
         while let Ok((id, job)) = receiver.recv() {
-            Self::run_job(id, job, &notifier, &cancellation_tokens, &registry);
+            Self::run_job(
+                id,
+                job,
+                &notifier,
+                &cancellation_tokens,
+                &registry,
+                &ui_delegate,
+            );
         }
     }
 
@@ -411,6 +442,7 @@ impl JobManager {
         notifier: &Arc<dyn FileOperationNotifier>,
         cancellation_tokens: &CancellationTokenStore,
         registry: &JobRegistry,
+        ui_delegate: &Arc<dyn JobUiDelegate>,
     ) {
         let op_type = job.op_type();
         let cancellation_guard = CancellationGuard::new(cancellation_tokens, id);
@@ -435,6 +467,7 @@ impl JobManager {
         let ctx = JobContext {
             progress: &progress_callback,
             cancellation_token: cancellation_guard.token(),
+            ui: ui_delegate.as_ref(),
         };
         let result = job.execute(&ctx);
 
@@ -454,33 +487,6 @@ impl JobManager {
             Ok(()) => JobStatus::Succeeded,
             Err(AppError::OperationCancelled) => JobStatus::Cancelled,
             Err(_) => JobStatus::Failed,
-        }
-    }
-}
-
-/// ワーカースレッドからクロスFS競合ダイアログを表示するコールバックを生成する。
-///
-/// HWND がある場合は Win32 上書き確認ダイアログを表示し、ない場合は常に上書きを返す。
-/// ダイアログはワーカースレッド上で直接作成・実行される（Win32 はスレッド不問）。
-pub(crate) fn make_conflict_callback(
-    hwnd: Option<isize>,
-) -> impl Fn(&str, bool) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice
-+ Send
-+ Sync {
-    move |file_name: &str, show_all_buttons: bool| {
-        use crate::presentation::dialogs::overwrite_confirm_dialog::{
-            OverwriteChoice, OverwriteConfirmDialog,
-        };
-        if let Some(h) = hwnd {
-            let parent = windows::Win32::Foundation::HWND(h as *mut _);
-            let dialog = OverwriteConfirmDialog::new(parent);
-            dialog.show(
-                file_name,
-                windows::Win32::Graphics::Gdi::HFONT(std::ptr::null_mut()),
-                show_all_buttons,
-            )
-        } else {
-            OverwriteChoice::Overwrite
         }
     }
 }
@@ -508,17 +514,8 @@ pub(crate) fn cross_fs_copy_items(
     dest_fs: Arc<dyn FileSystem>,
     progress_callback: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    conflict_callback: &(
-         dyn Fn(
-        &str,
-        bool,
-    ) -> crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice
-             + Send
-             + Sync
-     ),
+    ui: &dyn JobUiDelegate,
 ) -> Result<(), AppError> {
-    use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
-
     let w_dest_fs = dest_fs.as_writable().ok_or_else(|| {
         AppError::Io(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
@@ -529,11 +526,9 @@ pub(crate) fn cross_fs_copy_items(
     // basic directory traversal and stream copy logic
     let mut processed_items = 0;
     let total_items = srcs.len();
-    let show_all_buttons = total_items > 1;
 
-    // 「すべて〜」選択時の状態
-    let mut overwrite_all = false;
-    let mut skip_all = false;
+    // 競合解決（「すべて〜」状態を含む）を委譲先へまとめて任せる
+    let mut conflict = ConflictResolver::new(ui, total_items > 1);
 
     let mut copy_queue = Vec::new();
     for src in srcs.into_iter().rev() {
@@ -564,25 +559,13 @@ pub(crate) fn cross_fs_copy_items(
         } else {
             // 競合チェック: コピー先に同名ファイルが存在する場合はユーザーに確認する
             if dest_fs.exists(&target_path) {
-                if skip_all {
-                    processed_items += 1;
-                    continue;
-                }
-                if !overwrite_all {
-                    match conflict_callback(&item.name, show_all_buttons) {
-                        OverwriteChoice::Overwrite => {}
-                        OverwriteChoice::OverwriteAll => overwrite_all = true,
-                        OverwriteChoice::Skip => {
-                            processed_items += 1;
-                            continue;
-                        }
-                        OverwriteChoice::SkipAll => {
-                            skip_all = true;
-                            processed_items += 1;
-                            continue;
-                        }
-                        OverwriteChoice::Cancel => return Err(AppError::OperationCancelled),
+                match conflict.resolve(&item.name) {
+                    ConflictResolution::Overwrite => {}
+                    ConflictResolution::Skip => {
+                        processed_items += 1;
+                        continue;
                     }
+                    ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                 }
             }
 

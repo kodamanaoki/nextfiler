@@ -1,4 +1,5 @@
 pub mod file_operation_notifier;
+pub mod job_ui_delegate;
 pub mod listview_notify_handler;
 pub mod main_window;
 pub mod main_window_actions;

@@ -17,15 +17,11 @@ use crate::presentation::dialogs::layout_constants::DIALOG_WIDTH;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// ユーザーが選択した上書き操作の結果
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OverwriteChoice {
-    Overwrite,
-    OverwriteAll,
-    Skip,
-    SkipAll,
-    Cancel,
-}
+/// ユーザーが選択した上書き操作の結果。
+///
+/// 定義はドメイン層（`crate::domain::job_ui`）にあり、ここでは従来の参照パスを維持するため
+/// 再エクスポートする。
+pub use crate::domain::job_ui::OverwriteChoice;
 
 const ID_LABEL: i32 = 101;
 const ID_SKIP: i32 = 104;

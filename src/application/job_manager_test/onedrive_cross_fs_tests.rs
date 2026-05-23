@@ -4,7 +4,7 @@ use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, ProgressInfo, WritableFileSystem,
 };
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
-use crate::tests::mocks::MockFileSystem;
+use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -66,20 +66,22 @@ impl WritableFileSystem for OdMockFs {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
+        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        self.0.copy_items(srcs, dest, owner, progress, cancel)
+        self.0.copy_items(srcs, dest, owner, ui, progress, cancel)
     }
     fn move_items(
         &self,
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
+        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        self.0.move_items(srcs, dest, owner, progress, cancel)
+        self.0.move_items(srcs, dest, owner, ui, progress, cancel)
     }
     fn duplicate_item(
         &self,
@@ -138,7 +140,7 @@ fn test_local_to_onedrive_copy() {
         dest_fs,
         &no_op_progress,
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     assert!(
@@ -179,7 +181,7 @@ fn test_onedrive_to_local_copy() {
         dest_fs,
         &no_op_progress,
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     assert!(
@@ -256,20 +258,22 @@ fn test_onedrive_to_sharepoint_copy() {
             srcs: &[PathBuf],
             dest: &Path,
             o: Option<isize>,
+            ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
             p: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             c: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<(), AppError> {
-            self.0.copy_items(srcs, dest, o, p, c)
+            self.0.copy_items(srcs, dest, o, ui, p, c)
         }
         fn move_items(
             &self,
             srcs: &[PathBuf],
             dest: &Path,
             o: Option<isize>,
+            ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
             p: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             c: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<(), AppError> {
-            self.0.move_items(srcs, dest, o, p, c)
+            self.0.move_items(srcs, dest, o, ui, p, c)
         }
         fn duplicate_item(&self, src: &Path, n: &str, o: Option<isize>) -> Result<(), AppError> {
             self.0.duplicate_item(src, n, o)
@@ -316,7 +320,7 @@ fn test_onedrive_to_sharepoint_copy() {
         sp_dest_fs,
         &no_op_progress,
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     assert!(
@@ -361,7 +365,7 @@ fn test_local_to_onedrive_move() {
         dest_fs,
         &no_op_progress,
         None,
-        &|_, _| OverwriteChoice::Overwrite,
+        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
     assert!(
         copy_result.is_ok(),

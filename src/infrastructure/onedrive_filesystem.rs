@@ -374,18 +374,16 @@ impl WritableFileSystem for OneDriveFileSystem {
         &self,
         srcs: &[PathBuf],
         dest: &Path,
-        owner: Option<isize>,
+        _owner: Option<isize>,
+        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        use crate::application::job_manager::make_conflict_callback;
-        use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+        use crate::domain::job_ui::{ConflictResolution, ConflictResolver, NoopJobUiDelegate};
 
         let total = srcs.len();
-        let show_all_buttons = total > 1;
-        let conflict_cb = make_conflict_callback(owner);
-        let mut overwrite_all = false;
-        let mut skip_all = false;
+        let noop = NoopJobUiDelegate;
+        let mut conflict = ConflictResolver::new(ui.unwrap_or(&noop), total > 1);
 
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
@@ -400,20 +398,10 @@ impl WritableFileSystem for OneDriveFileSystem {
                 let target_path = build_target_path(dest, &item_name);
 
                 if self.exists_async(&target_path).await.unwrap_or(false) {
-                    if skip_all {
-                        continue;
-                    }
-                    if !overwrite_all {
-                        match conflict_cb(&item_name, show_all_buttons) {
-                            OverwriteChoice::Overwrite => {}
-                            OverwriteChoice::OverwriteAll => overwrite_all = true,
-                            OverwriteChoice::Skip => continue,
-                            OverwriteChoice::SkipAll => {
-                                skip_all = true;
-                                continue;
-                            }
-                            OverwriteChoice::Cancel => return Err(AppError::OperationCancelled),
-                        }
+                    match conflict.resolve(&item_name) {
+                        ConflictResolution::Overwrite => {}
+                        ConflictResolution::Skip => continue,
+                        ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                     }
                 }
 
@@ -437,18 +425,16 @@ impl WritableFileSystem for OneDriveFileSystem {
         &self,
         srcs: &[PathBuf],
         dest: &Path,
-        owner: Option<isize>,
+        _owner: Option<isize>,
+        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        use crate::application::job_manager::make_conflict_callback;
-        use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+        use crate::domain::job_ui::{ConflictResolution, ConflictResolver, NoopJobUiDelegate};
 
         let total = srcs.len();
-        let show_all_buttons = total > 1;
-        let conflict_cb = make_conflict_callback(owner);
-        let mut overwrite_all = false;
-        let mut skip_all = false;
+        let noop = NoopJobUiDelegate;
+        let mut conflict = ConflictResolver::new(ui.unwrap_or(&noop), total > 1);
 
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
@@ -463,20 +449,10 @@ impl WritableFileSystem for OneDriveFileSystem {
                 let target_path = build_target_path(dest, &item_name);
 
                 if self.exists_async(&target_path).await.unwrap_or(false) {
-                    if skip_all {
-                        continue;
-                    }
-                    if !overwrite_all {
-                        match conflict_cb(&item_name, show_all_buttons) {
-                            OverwriteChoice::Overwrite => {}
-                            OverwriteChoice::OverwriteAll => overwrite_all = true,
-                            OverwriteChoice::Skip => continue,
-                            OverwriteChoice::SkipAll => {
-                                skip_all = true;
-                                continue;
-                            }
-                            OverwriteChoice::Cancel => return Err(AppError::OperationCancelled),
-                        }
+                    match conflict.resolve(&item_name) {
+                        ConflictResolution::Overwrite => {}
+                        ConflictResolution::Skip => continue,
+                        ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                     }
                 }
 
