@@ -13,7 +13,12 @@
 | 対象ファイル数 == 1 | 1ファイル用ダイアログ | `SingleFileProgressDialog` |
 | 対象ファイル数 >= 2 | 複数ファイル用ダイアログ | `MultiFileProgressDialog` |
 
-切り替えは `DialogService::create_progress_dialog(parent, total_items)` が担います。
+切り替えは `DialogService::create_progress_dialog(parent, total_items, job_id)` が担います。
+`job_id` はキャンセルボタン押下時に対象ジョブを特定するために保持されます。
+
+ファイル操作ジョブは JobManager の Exclusive レーンで直列実行されるため、進捗ダイアログは
+常に 1 つだけ表示されます。Exclusive キューに後続ジョブが溜まっている場合は、操作ラベルに
+残り件数（`progress-remaining-jobs`）が付記されます。
 
 ---
 
@@ -110,11 +115,12 @@ show() 呼び出し
 
 ```
 FileOperationController::handle_file_op_progress()
+  └─ ProgressPayload{JobId, info} を回収し、JobId でダイアログを振り分け
   └─ 最初の進捗通知受信時のみダイアログを生成
-       └─ DialogService::create_progress_dialog(window, info.total_items)
+       └─ DialogService::create_progress_dialog(window, info.total_items, job_id)
             ├─ total_items == 1 → SingleFileProgressDialog
             └─ total_items >= 2 → MultiFileProgressDialog
-       └─ dialog.show(title, h_font)
+       └─ dialog.show(title, operation, h_font)
        └─ dialog.set_progress(&info)
 ```
 
@@ -146,9 +152,9 @@ pub struct ProgressInfo {
 
 キャンセルボタンを押すと以下の処理が行われます。
 
-1. `WM_APP_FILE_OP_CANCEL` を親ウィンドウへ `PostMessageW` で送信
+1. `WM_APP_FILE_OP_CANCEL`（`WPARAM = JobId`）を親ウィンドウへ `PostMessageW` で送信
 2. ファイル名テキストを i18n 文字列 `progress-dialog-cancelling` に変更
-3. `FileOperationController::handle_file_op_cancel()` が `JobManager::request_cancel()` を呼び出し、キャンセルトークンに `true` をセット
+3. `FileOperationController::handle_file_op_cancel(JobId)` が `JobManager::request_cancel(JobId)` を呼び出し、当該ジョブのキャンセルトークンに `true` をセット
 4. バックグラウンドスレッドがトークンを確認して処理を中断
 
 ---
@@ -187,6 +193,7 @@ UI スレッド                       バックグラウンドスレッド (JobM
 | ---- | ------ | ---- |
 | `progress-dialog-title-default` | ファイル操作 | File Operation |
 | `progress-dialog-cancelling` | キャンセル処理中... | Cancelling... |
+| `progress-remaining-jobs` | （残り {$count} 件） | ({$count} queued) |
 
 ---
 

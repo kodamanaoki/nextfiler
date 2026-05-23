@@ -97,6 +97,7 @@ mod tests {
             Ok(())
         }
         fn set_progress(&self, _info: &crate::domain::file_system::ProgressInfo) {}
+        fn set_operation_label(&self, _text: &str) {}
         fn reveal(&self) {}
         fn close(&mut self) {}
     }
@@ -148,6 +149,7 @@ mod tests {
             &self,
             _parent: HWND,
             _total_items: usize,
+            _job_id: crate::application::job_manager::JobId,
         ) -> Box<dyn ProgressDialog> {
             Box::new(MockProgressDialog)
         }

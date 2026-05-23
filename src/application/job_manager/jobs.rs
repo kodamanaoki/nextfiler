@@ -15,6 +15,15 @@ pub struct JobContext<'a> {
     pub cancellation_token: &'a AtomicBool,
 }
 
+/// ジョブを実行するレーン。`JobManager` が振り分けに使用する。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum JobLane {
+    /// 直列キューで 1 件ずつ実行する（進捗ダイアログを伴う長時間操作向け）。
+    Exclusive,
+    /// ジョブごとにスレッドを生成して並列実行する（進捗ダイアログを伴わない読み取り系向け）。
+    Concurrent,
+}
+
 /// バックエンドで実行される 1 操作分のジョブ。
 ///
 /// 各操作種別ごとに実装が存在し、`execute` 内で対応する `FileSystem` 操作を呼び出す。
@@ -25,6 +34,15 @@ pub trait FileJob: Send {
 
     /// ジョブを実行する。
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError>;
+
+    /// 実行レーン。デフォルトは `Exclusive`（直列キュー）。
+    ///
+    /// ファイル操作はクラウドストレージ等で時間がかかり得るため、現状の実装はすべて
+    /// `Exclusive` を採用する。`Concurrent` は読み取り系ジョブ（一覧取得・ツリー展開など）
+    /// の追加時に使用する。
+    fn lane(&self) -> JobLane {
+        JobLane::Exclusive
+    }
 }
 
 fn unsupported_write_err() -> AppError {

@@ -72,15 +72,15 @@ sequenceDiagram
     participant FS as JobManager<br/>ワーカースレッド
     participant Notifier as FileOperationWindowsNotifier
 
-    UI->>FS: request_copy_items() / request_delete_items() など<br/>（crossbeam_channel 経由）
+    UI->>FS: request_copy_items() / request_delete_items() など<br/>（Exclusive=channel / Concurrent=spawn）
     loop ファイルごと
-        FS->>Notifier: notify_progress(ProgressInfo)
-        Notifier-->>UI: PostMessageW(WM_APP_FILE_OP_PROGRESS)<br/>LPARAM = Box::into_raw(ProgressInfo)
-        UI->>UI: FileOperationController::handle_file_op_progress()<br/>→ ProgressDialog::set_progress()
+        FS->>Notifier: notify_progress(JobId, ProgressInfo)
+        Notifier-->>UI: PostMessageW(WM_APP_FILE_OP_PROGRESS)<br/>LPARAM = Box::into_raw(ProgressPayload{JobId, info})
+        UI->>UI: FileOperationController::handle_file_op_progress()<br/>→ JobId でダイアログを振り分け → set_progress()
     end
-    FS->>Notifier: notify_complete(op_type, result)
-    Notifier-->>UI: PostMessageW(WM_APP_FILE_OP_COMPLETE)<br/>WPARAM = op_type, LPARAM = エラーポインタ or 0
-    UI->>UI: FileOperationController::handle_file_op_complete()<br/>→ ProgressDialog を閉じる<br/>→ 全ペーンをリフレッシュ
+    FS->>Notifier: notify_complete(JobId, op_type, result)
+    Notifier-->>UI: PostMessageW(WM_APP_FILE_OP_COMPLETE)<br/>LPARAM = Box::into_raw(CompletePayload{JobId, op_type, result})
+    UI->>UI: FileOperationController::handle_file_op_complete()<br/>→ 当該ジョブのダイアログを閉じる<br/>→ 全ペーンをリフレッシュ
 ```
 
 - **関連ファイル:**
@@ -89,8 +89,9 @@ sequenceDiagram
   - 通知: [`src/presentation/windows/file_operation_notifier.rs`](../../src/presentation/windows/file_operation_notifier.rs)
   - 受信: [`src/presentation/windows/window_state/file_operation_controller.rs`](../../src/presentation/windows/window_state/file_operation_controller.rs)
 
-- **キャンセル:** UIスレッドが `WM_APP_FILE_OP_CANCEL` を `PostMessage` すると、  
-  `JobManager::request_cancel()` がキャンセルトークンをセットし、ワーカーが中断する。
+- **キャンセル:** 進捗ダイアログのキャンセルボタンが `WM_APP_FILE_OP_CANCEL`（`WPARAM = JobId`）を
+  `PostMessage` すると、`FileOperationController::handle_file_op_cancel()` → `JobManager::request_cancel(JobId)`
+  が当該ジョブのキャンセルトークンをセットし、実行中／キュー待機中のジョブが中断する。
 
 ---
 

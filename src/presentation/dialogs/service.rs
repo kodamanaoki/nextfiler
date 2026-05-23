@@ -10,6 +10,9 @@ pub trait ProgressDialog: Send + Sync {
         h_font: windows::Win32::Graphics::Gdi::HFONT,
     ) -> anyhow::Result<()>;
     fn set_progress(&self, info: &crate::domain::file_system::ProgressInfo);
+    /// 操作ラベル（タイトル行）のテキストを更新する。
+    /// Exclusive キューの残り件数が変化したときに呼ぶ。
+    fn set_operation_label(&self, text: &str);
     /// ダイアログを実際に表示する（最初の進捗が届いたときに呼ぶ）
     fn reveal(&self);
     fn close(&mut self);
@@ -37,8 +40,15 @@ pub trait DialogService: Send + Sync {
         >,
     ) -> anyhow::Result<Option<String>>;
 
-    /// プログレスダイアログを作成する（total_items == 1 のとき単ファイル用ダイアログを返す）
-    fn create_progress_dialog(&self, parent: HWND, total_items: usize) -> Box<dyn ProgressDialog>;
+    /// プログレスダイアログを作成する（total_items == 1 のとき単ファイル用ダイアログを返す）。
+    ///
+    /// `job_id` はキャンセルボタン押下時に対象ジョブを特定するために使う。
+    fn create_progress_dialog(
+        &self,
+        parent: HWND,
+        total_items: usize,
+        job_id: crate::application::job_manager::JobId,
+    ) -> Box<dyn ProgressDialog>;
 
     /// リネームダイアログを表示する
     fn show_rename_dialog(
@@ -132,17 +142,22 @@ impl DialogService for WindowsDialogService {
         dialog.show(title, initial_value, history, h_font)
     }
 
-    fn create_progress_dialog(&self, parent: HWND, total_items: usize) -> Box<dyn ProgressDialog> {
+    fn create_progress_dialog(
+        &self,
+        parent: HWND,
+        total_items: usize,
+        job_id: crate::application::job_manager::JobId,
+    ) -> Box<dyn ProgressDialog> {
         if total_items == 1 {
             Box::new(
                 crate::presentation::dialogs::file_progress_dialog::SingleFileProgressDialog::new(
-                    parent,
+                    parent, job_id,
                 ),
             )
         } else {
             Box::new(
                 crate::presentation::dialogs::file_progress_dialog::MultiFileProgressDialog::new(
-                    parent,
+                    parent, job_id,
                 ),
             )
         }

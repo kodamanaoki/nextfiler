@@ -1,4 +1,4 @@
-use crate::application::job_manager::WM_APP_FILE_OP_CANCEL;
+use crate::application::job_manager::{JobId, WM_APP_FILE_OP_CANCEL};
 use crate::domain::file_system::ProgressInfo;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
@@ -116,9 +116,14 @@ fn create_cancel_button(window: HWND, y_base: i32, dpi: u32) -> HWND {
         .unwrap_or_default()
 }
 
-fn handle_cancel_click(item_text: HWND, parent: HWND) {
+fn handle_cancel_click(item_text: HWND, parent: HWND, job_id: JobId) {
     unsafe {
-        let _ = PostMessageW(Some(parent), WM_APP_FILE_OP_CANCEL, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(
+            Some(parent),
+            WM_APP_FILE_OP_CANCEL,
+            WPARAM(job_id.to_raw() as usize),
+            LPARAM(0),
+        );
         let text = crate::fl!("progress-dialog-cancelling");
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let _ = SetWindowTextW(item_text, PCWSTR(wide.as_ptr()));
@@ -175,9 +180,10 @@ struct SingleFileDialogState {
     window: HWND,
     bytes_progress_bar: HWND,
     item_text: HWND,
-    _operation_label: HWND,
+    operation_label: HWND,
     _cancel_button: HWND,
     parent: HWND,
+    job_id: JobId,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     operation: String,
@@ -193,7 +199,7 @@ impl DialogHandler for SingleFileDialogState {
         self.window = window;
         let dpi = self.dpi;
 
-        self._operation_label = create_operation_label(window, &self.operation, dpi);
+        self.operation_label = create_operation_label(window, &self.operation, dpi);
         self.item_text = create_item_text(window, dpi);
         self.bytes_progress_bar =
             create_progress_bar_control(window, 103, SINGLE_FILE_BYTES_BAR_Y, dpi);
@@ -209,7 +215,7 @@ impl DialogHandler for SingleFileDialogState {
 
     fn on_command(&mut self, _window: HWND, id: i32) -> LRESULT {
         if id == CANCEL_BUTTON_ID {
-            handle_cancel_click(self.item_text, self.parent);
+            handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
         LRESULT(0)
     }
@@ -344,14 +350,16 @@ impl DialogHandler for SingleFileDialogState {
 
 pub struct SingleFileProgressDialog {
     parent: HWND,
+    job_id: JobId,
     state_ptr: *const RefCell<SingleFileDialogState>,
     pub hwnd: HWND,
 }
 
 impl SingleFileProgressDialog {
-    pub fn new(parent: HWND) -> Self {
+    pub fn new(parent: HWND, job_id: JobId) -> Self {
         Self {
             parent,
+            job_id,
             state_ptr: std::ptr::null(),
             hwnd: HWND::default(),
         }
@@ -369,9 +377,10 @@ impl SingleFileProgressDialog {
             window: HWND::default(),
             bytes_progress_bar: HWND::default(),
             item_text: HWND::default(),
-            _operation_label: HWND::default(),
+            operation_label: HWND::default(),
             _cancel_button: HWND::default(),
             parent: self.parent,
+            job_id: self.job_id,
             h_font,
             owned_font: None,
             operation: operation.to_string(),
@@ -415,6 +424,17 @@ impl SingleFileProgressDialog {
         set_item_text(state.item_text, &info.current_item_name);
     }
 
+    pub fn set_operation_label(&self, text: &str) {
+        if self.state_ptr.is_null() {
+            return;
+        }
+        let state = unsafe { (*self.state_ptr).borrow() };
+        if state.operation_label.0.is_null() {
+            return;
+        }
+        set_item_text(state.operation_label, text);
+    }
+
     pub fn reveal(&self) {
         if !self.hwnd.0.is_null() {
             unsafe {
@@ -440,6 +460,9 @@ impl ProgressDialog for SingleFileProgressDialog {
     fn set_progress(&self, info: &ProgressInfo) {
         self.set_progress(info)
     }
+    fn set_operation_label(&self, text: &str) {
+        self.set_operation_label(text)
+    }
     fn reveal(&self) {
         self.reveal()
     }
@@ -458,9 +481,10 @@ struct MultiFileDialogState {
     count_progress_bar: HWND,
     bytes_progress_bar: HWND,
     item_text: HWND,
-    _operation_label: HWND,
+    operation_label: HWND,
     _cancel_button: HWND,
     parent: HWND,
+    job_id: JobId,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     operation: String,
@@ -476,7 +500,7 @@ impl DialogHandler for MultiFileDialogState {
         self.window = window;
         let dpi = self.dpi;
 
-        self._operation_label = create_operation_label(window, &self.operation, dpi);
+        self.operation_label = create_operation_label(window, &self.operation, dpi);
         self.item_text = create_item_text(window, dpi);
         self.count_progress_bar =
             create_progress_bar_control(window, 102, MULTI_FILE_COUNT_BAR_Y, dpi);
@@ -494,7 +518,7 @@ impl DialogHandler for MultiFileDialogState {
 
     fn on_command(&mut self, _window: HWND, id: i32) -> LRESULT {
         if id == CANCEL_BUTTON_ID {
-            handle_cancel_click(self.item_text, self.parent);
+            handle_cancel_click(self.item_text, self.parent, self.job_id);
         }
         LRESULT(0)
     }
@@ -640,14 +664,16 @@ impl DialogHandler for MultiFileDialogState {
 
 pub struct MultiFileProgressDialog {
     parent: HWND,
+    job_id: JobId,
     state_ptr: *const RefCell<MultiFileDialogState>,
     pub hwnd: HWND,
 }
 
 impl MultiFileProgressDialog {
-    pub fn new(parent: HWND) -> Self {
+    pub fn new(parent: HWND, job_id: JobId) -> Self {
         Self {
             parent,
+            job_id,
             state_ptr: std::ptr::null(),
             hwnd: HWND::default(),
         }
@@ -666,9 +692,10 @@ impl MultiFileProgressDialog {
             count_progress_bar: HWND::default(),
             bytes_progress_bar: HWND::default(),
             item_text: HWND::default(),
-            _operation_label: HWND::default(),
+            operation_label: HWND::default(),
             _cancel_button: HWND::default(),
             parent: self.parent,
+            job_id: self.job_id,
             h_font,
             owned_font: None,
             operation: operation.to_string(),
@@ -713,6 +740,17 @@ impl MultiFileProgressDialog {
         set_item_text(state.item_text, &info.current_item_name);
     }
 
+    pub fn set_operation_label(&self, text: &str) {
+        if self.state_ptr.is_null() {
+            return;
+        }
+        let state = unsafe { (*self.state_ptr).borrow() };
+        if state.operation_label.0.is_null() {
+            return;
+        }
+        set_item_text(state.operation_label, text);
+    }
+
     pub fn reveal(&self) {
         if !self.hwnd.0.is_null() {
             unsafe {
@@ -737,6 +775,9 @@ impl ProgressDialog for MultiFileProgressDialog {
     }
     fn set_progress(&self, info: &ProgressInfo) {
         self.set_progress(info)
+    }
+    fn set_operation_label(&self, text: &str) {
+        self.set_operation_label(text)
     }
     fn reveal(&self) {
         self.reveal()

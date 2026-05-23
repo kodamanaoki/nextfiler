@@ -1,5 +1,7 @@
-use crate::application::job_manager::FileOperationNotifier;
+use crate::application::job_manager::{FileOperationNotifier, JobId};
 use crate::domain::error::AppError;
+use crate::domain::file_system::ProgressInfo;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -9,9 +11,27 @@ pub const WM_APP_FILE_OP_COMPLETE: u32 = windows::Win32::UI::WindowsAndMessaging
 pub const WM_APP_FILE_OP_PROGRESS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
     + crate::presentation::constants::msg::WM_APP_OFFSET_FILE_OP_PROGRESS;
 
+/// `WM_APP_FILE_OP_PROGRESS` の `LPARAM` で転送される進捗ペイロード。
+///
+/// どのジョブの進捗かを区別できるよう `JobId` を同梱する。
+pub struct ProgressPayload {
+    pub job_id: JobId,
+    pub info: ProgressInfo,
+}
+
+/// `WM_APP_FILE_OP_COMPLETE` の `LPARAM` で転送される完了ペイロード。
+///
+/// 成功・キャンセル時も含め常にこのペイロードを転送し、`JobId` で完了したジョブを特定する。
+pub struct CompletePayload {
+    pub job_id: JobId,
+    pub op_type: usize,
+    pub result: Result<(), AppError>,
+}
+
 pub struct FileOperationWindowsNotifier {
     hwnd: AtomicIsize,
-    last_update_time: std::sync::Mutex<Option<std::time::Instant>>,
+    /// 進捗通知のスロットリング用に、ジョブごとの最終送信時刻を保持する。
+    last_update_time: std::sync::Mutex<HashMap<JobId, std::time::Instant>>,
 }
 
 unsafe impl Send for FileOperationWindowsNotifier {}
@@ -21,7 +41,7 @@ impl FileOperationWindowsNotifier {
     pub fn new(hwnd: HWND) -> Self {
         Self {
             hwnd: AtomicIsize::new(hwnd.0 as isize),
-            last_update_time: std::sync::Mutex::new(None),
+            last_update_time: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -31,17 +51,23 @@ impl FileOperationWindowsNotifier {
 }
 
 impl FileOperationNotifier for FileOperationWindowsNotifier {
-    fn notify_progress(&self, info: crate::domain::file_system::ProgressInfo) {
+    fn notify_progress(&self, job_id: JobId, info: ProgressInfo) {
         let is_complete = info.total_items > 0 && info.processed_items >= info.total_items;
 
-        if !is_complete && let Ok(mut last_time) = self.last_update_time.lock() {
-            let now = std::time::Instant::now();
-            if let Some(time) = *last_time
-                && now.duration_since(time) < std::time::Duration::from_millis(100)
-            {
-                return;
+        // ジョブ単位でスロットリングする。完了通知（is_complete）はスロットルをバイパスし、
+        // 同時に当該ジョブのエントリを除去してマップの肥大化を防ぐ。
+        if let Ok(mut last_map) = self.last_update_time.lock() {
+            if is_complete {
+                last_map.remove(&job_id);
+            } else {
+                let now = std::time::Instant::now();
+                if let Some(time) = last_map.get(&job_id)
+                    && now.duration_since(*time) < std::time::Duration::from_millis(100)
+                {
+                    return;
+                }
+                last_map.insert(job_id, now);
             }
-            *last_time = Some(now);
         }
 
         let hwnd_val = self.hwnd.load(Ordering::Relaxed);
@@ -52,7 +78,7 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
         // Box::into_raw で所有権を LPARAM に転送する。
         // 受信側（handle_file_op_progress）が Box::from_raw で回収する責任を持つ。
         // PostMessageW が失敗した場合はここで所有権を回収して解放する。
-        let ptr = Box::into_raw(Box::new(info));
+        let ptr = Box::into_raw(Box::new(ProgressPayload { job_id, info }));
         // SAFETY: hwnd_val は非ゼロであることが保証されており、ptr は直前の
         // Box::into_raw で生成した有効な非ヌルポインタである。
         unsafe {
@@ -72,48 +98,40 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
         }
     }
 
-    fn notify_complete(&self, op_type: usize, result: Result<(), AppError>) {
-        // エラーポインタは HWND が有効で PostMessageW が成功した場合のみ転送する。
-        // 送信不可時は Box を解放してリークを防ぐ。
-        let error_ptr: Option<*mut AppError> = match result {
-            Ok(()) => None,
-            Err(e) => {
-                if matches!(e, AppError::OperationCancelled) {
-                    None
-                } else {
-                    Some(Box::into_raw(Box::new(e)))
-                }
-            }
-        };
+    fn notify_complete(&self, job_id: JobId, op_type: usize, result: Result<(), AppError>) {
+        // エラー・キャンセルで最終進捗（is_complete）が届かないままここへ来ても
+        // スロットリング状態が残らないよう、当該ジョブのエントリを必ず解放する。
+        if let Ok(mut last_map) = self.last_update_time.lock() {
+            last_map.remove(&job_id);
+        }
 
         let hwnd_val = self.hwnd.load(Ordering::Relaxed);
         if hwnd_val == 0 {
-            // SAFETY: error_ptr は直前の Box::into_raw から取得したもので、
-            // まだ転送されていないためここで回収する。
-            if let Some(ptr) = error_ptr {
-                unsafe { drop(Box::from_raw(ptr)) };
-            }
             return;
         }
 
-        let lparam_val = error_ptr.map_or(0isize, |p| p as isize);
-        // SAFETY: hwnd_val は非ゼロであることが保証されており、error_ptr（非 None の場合）は
+        // 成功・キャンセル・失敗いずれの場合も JobId を載せるため、常にペイロードを転送する。
+        // Box::into_raw で所有権を LPARAM に転送し、受信側が Box::from_raw で回収する。
+        let ptr = Box::into_raw(Box::new(CompletePayload {
+            job_id,
+            op_type,
+            result,
+        }));
+        // SAFETY: hwnd_val は非ゼロであることが保証されており、ptr は直前の
         // Box::into_raw で生成した有効な非ヌルポインタである。
         unsafe {
             if PostMessageW(
                 Some(HWND(hwnd_val as *mut _)),
                 WM_APP_FILE_OP_COMPLETE,
-                WPARAM(op_type),
-                LPARAM(lparam_val),
+                WPARAM(0),
+                LPARAM(ptr as isize),
             )
             .is_err()
             {
-                // SAFETY: error_ptr は直前の Box::into_raw から取得したもので、PostMessageW が
+                // SAFETY: ptr は直前の Box::into_raw から取得したもので、PostMessageW が
                 // 失敗したためメッセージキューへの転送は行われていない。
                 // ここで所有権を回収してリークを防ぐ。
-                if let Some(ptr) = error_ptr {
-                    drop(Box::from_raw(ptr));
-                }
+                drop(Box::from_raw(ptr));
             }
         }
     }

@@ -562,7 +562,6 @@ pub unsafe fn handle(
                     FileOperationController::handle_file_op_complete(
                         &mut *state_ptr,
                         hwnd,
-                        wparam.0,
                         lparam.0,
                     );
                 }
@@ -583,10 +582,9 @@ pub unsafe fn handle(
         }
         WM_APP_FILE_OP_CANCEL => {
             if !state_ptr.is_null() {
+                let id = crate::application::job_manager::JobId::from_raw(wparam.0 as u64);
                 unsafe {
-                    if let Some(jm) = &(*state_ptr).services.job_manager {
-                        jm.request_cancel();
-                    }
+                    FileOperationController::handle_file_op_cancel(&mut *state_ptr, id);
                 }
             }
             return Some(LRESULT(0));

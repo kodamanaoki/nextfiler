@@ -599,26 +599,60 @@ fn test_error_notification_op_types_for_critical_ops() {
 
 #[test]
 fn test_cancellation_behavior() {
-    let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\file1.txt"]));
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 実行開始を通知し、キャンセルされるまでスピンするテスト用ジョブ。
+    // 並行実行下でも決定的にキャンセルを観測できるようにする。
+    struct SpinJob {
+        started: Arc<AtomicBool>,
+    }
+    impl FileJob for SpinJob {
+        fn op_type(&self) -> usize {
+            crate::presentation::constants::file_op::DELETE_ITEMS
+        }
+        fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+            self.started.store(true, Ordering::SeqCst);
+            while !ctx.cancellation_token.load(Ordering::Relaxed) {
+                std::thread::yield_now();
+            }
+            Err(AppError::OperationCancelled)
+        }
+    }
+
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
-    // キャンセルタイミングを制御するために、少し時間がかかる操作を模倣する
-    // ただし MockFileSystem に sleep を入れると他のテストが遅くなるため、
-    // ここでは単純にキャンセルボタンを「先に」押された状態にするか、
-    // タイミングを狙う。
+    let started = Arc::new(AtomicBool::new(false));
+    let id = service.submit(Box::new(SpinJob {
+        started: started.clone(),
+    }));
 
-    // 操作開始前にキャンセル（通常ありえないが、トークンは共有されているため可能）
-    service.request_cancel();
+    // ジョブが実行を開始するまで待つ（Exclusive ワーカーが取り出すまで）。
+    while !started.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
 
-    let path = PathBuf::from("C:\\test\\file1.txt");
-    service.request_delete_items(vec![path], fs.clone(), None);
+    // 実行中ジョブを JobId 指定でキャンセルする。
+    service.request_cancel(id);
 
-    thread::sleep(Duration::from_millis(100));
+    // 完了通知が記録されるまで待つ。
+    // （status は notify_complete より前にセットされるため、status ではなく通知の到達を待つ）
+    let mut waited = 0;
+    loop {
+        if notifier.completions.lock().unwrap().len() == 1 {
+            break;
+        }
+        if waited >= 2000 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+        waited += 1;
+    }
 
-    // 検証: OperationCancelled が発生していること
-    // notifier.notify_complete で AppError::OperationCancelled の場合は Ok (0isize) として通知される
+    assert_eq!(service.job_status(id), Some(JobStatus::Cancelled));
+
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);
-    assert!(completions[0].1.is_ok()); // notify_complete において Cancel は Ok(0) 扱い
+    // OperationCancelled は notify_complete でそのまま Err として記録される。
+    assert!(completions[0].1.is_err());
 }
