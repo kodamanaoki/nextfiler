@@ -126,12 +126,21 @@ impl FileSystem for GoogleDriveFileSystem {
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
 
 impl WritableFileSystem for GoogleDriveFileSystem {
-    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<(), AppError> {
+    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
         block_on_async(self.create_dir_async(parent_path))?
     }
 
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
         block_on_async(self.create_file_async(parent_path, base_name))?
+    }
+
+    /// Google Drive はファイル本体への書き込み前に、`create_file` で実 id を取得する必要がある。
+    fn requires_create_before_write(&self) -> bool {
+        true
+    }
+
+    fn resolve_existing(&self, dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {
+        block_on_async(self.resolve_existing_async(dir, name))?
     }
 
     fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {

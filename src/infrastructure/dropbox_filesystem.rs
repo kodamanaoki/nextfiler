@@ -98,8 +98,8 @@ impl FileSystem for DropboxFileSystem {
 // ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
 
 impl WritableFileSystem for DropboxFileSystem {
-    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<(), AppError> {
-        block_on_async(self.create_dir_async(parent_path))?
+    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
+        block_on_async(self.create_dir_async(parent_path))?.map(|()| parent_path.to_path_buf())
     }
 
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {

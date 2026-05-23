@@ -115,8 +115,8 @@ impl WritableFileSystem for LocalFileSystem {
         crud::set_attributes(path, attributes)
     }
 
-    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<(), AppError> {
-        crud::create_dir(parent_path, owner)
+    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError> {
+        crud::create_dir(parent_path, owner).map(|()| parent_path.to_path_buf())
     }
 
     fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {

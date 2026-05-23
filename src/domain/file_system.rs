@@ -175,8 +175,35 @@ pub trait ShellActionFileSystem: Send + Sync {
 
 /// Operations that modify the file system
 pub trait WritableFileSystem: Send + Sync {
-    /// Create a new directory
-    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<(), AppError>;
+    /// Create a new directory.
+    ///
+    /// Returns the **real path / id** of the created directory. Path-based file
+    /// systems return the input path unchanged; id-based clouds (Google Drive)
+    /// return the newly assigned id, which callers must use as the parent of any
+    /// children copied into it (a synthesized `{parent}/{name}` path would be an
+    /// invalid id there).
+    fn create_dir(&self, parent_path: &Path, owner: Option<isize>) -> Result<PathBuf, AppError>;
+
+    /// Whether a file entity must be created (to obtain a write handle / real id)
+    /// before bytes can be written via [`open_write`](Self::open_write).
+    ///
+    /// Default `false` (path-based file systems write directly to the target path).
+    /// Id-based clouds (Google Drive) return `true`: the cross-FS copy path then
+    /// calls [`create_file`](Self::create_file) first and writes to the returned id.
+    fn requires_create_before_write(&self) -> bool {
+        false
+    }
+
+    /// If an item named `name` already exists directly under `dir`, return its
+    /// real path / id (the handle to overwrite); otherwise `None`.
+    ///
+    /// Default `Ok(None)`: path-based file systems rely on the cross-FS copy
+    /// orchestrator's generic `exists(synthesized_path)` check instead. Id-based
+    /// clouds (Google Drive) override this to list `dir` and match by name,
+    /// since a synthesized path is not a valid id (`exists` would always be false).
+    fn resolve_existing(&self, _dir: &Path, _name: &str) -> Result<Option<PathBuf>, AppError> {
+        Ok(None)
+    }
 
     /// Create a new file
     /// Returns the path of the created file

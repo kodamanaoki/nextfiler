@@ -83,7 +83,7 @@ impl FileJob for CreateDirJob {
     fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
         self.fs
             .as_writable()
-            .map(|w| w.create_dir(&self.path, self.hwnd))
+            .map(|w| w.create_dir(&self.path, self.hwnd).map(|_| ()))
             .unwrap_or_else(|| Err(unsupported_write_err()))
     }
 }

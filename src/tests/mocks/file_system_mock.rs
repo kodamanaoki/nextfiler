@@ -254,7 +254,7 @@ impl WritableFileSystem for MockFileSystem {
         Ok(())
     }
 
-    fn create_dir(&self, path: &Path, _: Option<isize>) -> Result<(), AppError> {
+    fn create_dir(&self, path: &Path, _: Option<isize>) -> Result<PathBuf, AppError> {
         self.calls
             .lock()
             .unwrap()
@@ -267,7 +267,7 @@ impl WritableFileSystem for MockFileSystem {
         if *self.should_fail.lock().unwrap() {
             return Err(AppError::Unknown("Mock error: create_dir".to_string()));
         }
-        Ok(())
+        Ok(path.to_path_buf())
     }
 
     fn create_file(&self, path: &Path, name: &str) -> Result<PathBuf, AppError> {
