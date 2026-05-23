@@ -99,6 +99,12 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
     }
 
     fn notify_complete(&self, job_id: JobId, op_type: usize, result: Result<(), AppError>) {
+        // エラー・キャンセルで最終進捗（is_complete）が届かないままここへ来ても
+        // スロットリング状態が残らないよう、当該ジョブのエントリを必ず解放する。
+        if let Ok(mut last_map) = self.last_update_time.lock() {
+            last_map.remove(&job_id);
+        }
+
         let hwnd_val = self.hwnd.load(Ordering::Relaxed);
         if hwnd_val == 0 {
             return;

@@ -180,7 +180,7 @@ struct SingleFileDialogState {
     window: HWND,
     bytes_progress_bar: HWND,
     item_text: HWND,
-    _operation_label: HWND,
+    operation_label: HWND,
     _cancel_button: HWND,
     parent: HWND,
     job_id: JobId,
@@ -199,7 +199,7 @@ impl DialogHandler for SingleFileDialogState {
         self.window = window;
         let dpi = self.dpi;
 
-        self._operation_label = create_operation_label(window, &self.operation, dpi);
+        self.operation_label = create_operation_label(window, &self.operation, dpi);
         self.item_text = create_item_text(window, dpi);
         self.bytes_progress_bar =
             create_progress_bar_control(window, 103, SINGLE_FILE_BYTES_BAR_Y, dpi);
@@ -377,7 +377,7 @@ impl SingleFileProgressDialog {
             window: HWND::default(),
             bytes_progress_bar: HWND::default(),
             item_text: HWND::default(),
-            _operation_label: HWND::default(),
+            operation_label: HWND::default(),
             _cancel_button: HWND::default(),
             parent: self.parent,
             job_id: self.job_id,
@@ -424,6 +424,17 @@ impl SingleFileProgressDialog {
         set_item_text(state.item_text, &info.current_item_name);
     }
 
+    pub fn set_operation_label(&self, text: &str) {
+        if self.state_ptr.is_null() {
+            return;
+        }
+        let state = unsafe { (*self.state_ptr).borrow() };
+        if state.operation_label.0.is_null() {
+            return;
+        }
+        set_item_text(state.operation_label, text);
+    }
+
     pub fn reveal(&self) {
         if !self.hwnd.0.is_null() {
             unsafe {
@@ -449,6 +460,9 @@ impl ProgressDialog for SingleFileProgressDialog {
     fn set_progress(&self, info: &ProgressInfo) {
         self.set_progress(info)
     }
+    fn set_operation_label(&self, text: &str) {
+        self.set_operation_label(text)
+    }
     fn reveal(&self) {
         self.reveal()
     }
@@ -467,7 +481,7 @@ struct MultiFileDialogState {
     count_progress_bar: HWND,
     bytes_progress_bar: HWND,
     item_text: HWND,
-    _operation_label: HWND,
+    operation_label: HWND,
     _cancel_button: HWND,
     parent: HWND,
     job_id: JobId,
@@ -486,7 +500,7 @@ impl DialogHandler for MultiFileDialogState {
         self.window = window;
         let dpi = self.dpi;
 
-        self._operation_label = create_operation_label(window, &self.operation, dpi);
+        self.operation_label = create_operation_label(window, &self.operation, dpi);
         self.item_text = create_item_text(window, dpi);
         self.count_progress_bar =
             create_progress_bar_control(window, 102, MULTI_FILE_COUNT_BAR_Y, dpi);
@@ -678,7 +692,7 @@ impl MultiFileProgressDialog {
             count_progress_bar: HWND::default(),
             bytes_progress_bar: HWND::default(),
             item_text: HWND::default(),
-            _operation_label: HWND::default(),
+            operation_label: HWND::default(),
             _cancel_button: HWND::default(),
             parent: self.parent,
             job_id: self.job_id,
@@ -726,6 +740,17 @@ impl MultiFileProgressDialog {
         set_item_text(state.item_text, &info.current_item_name);
     }
 
+    pub fn set_operation_label(&self, text: &str) {
+        if self.state_ptr.is_null() {
+            return;
+        }
+        let state = unsafe { (*self.state_ptr).borrow() };
+        if state.operation_label.0.is_null() {
+            return;
+        }
+        set_item_text(state.operation_label, text);
+    }
+
     pub fn reveal(&self) {
         if !self.hwnd.0.is_null() {
             unsafe {
@@ -750,6 +775,9 @@ impl ProgressDialog for MultiFileProgressDialog {
     }
     fn set_progress(&self, info: &ProgressInfo) {
         self.set_progress(info)
+    }
+    fn set_operation_label(&self, text: &str) {
+        self.set_operation_label(text)
     }
     fn reveal(&self) {
         self.reveal()

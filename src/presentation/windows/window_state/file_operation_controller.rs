@@ -38,10 +38,25 @@ impl FileOperationController {
         }
 
         // このジョブが保持していたダイアログのみを閉じる。
+        // 別ジョブのダイアログが表示中なら、残り件数が減ったのでラベルを更新する。
         if state.ui.progress_dialog_job == Some(job_id) {
             Self::close_progress_dialog(state);
+        } else {
+            Self::refresh_active_dialog_label(state);
         }
         Self::refresh_ui_after_op(state, window);
+    }
+
+    /// 表示中の進捗ダイアログがあれば、現在の残り件数に合わせて操作ラベルを再構成する。
+    ///
+    /// Exclusive キューへのジョブ投入時・他ジョブ完了時に呼び、残り件数の表示を最新化する。
+    pub(super) fn refresh_active_dialog_label(state: &WindowState) {
+        if let Some(job_id) = state.ui.progress_dialog_job
+            && let Some(dialog) = &state.ui.progress_dialog
+        {
+            let label = Self::build_operation_label(state, job_id);
+            dialog.set_operation_label(&label);
+        }
     }
 
     fn handle_error(state: &mut WindowState, window: HWND, op_type: usize, error: &AppError) {

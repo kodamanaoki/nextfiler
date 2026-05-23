@@ -26,6 +26,8 @@ impl FileOperationController {
                 state.ui.pending_op_labels.insert(id, label);
             }
             PaneController::update_status_bar(state);
+            // 表示中ダイアログがあれば、増えた残り件数を反映する。
+            Self::refresh_active_dialog_label(state);
         }
     }
 
