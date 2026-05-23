@@ -586,8 +586,10 @@ mod tests {
 
         // 日(0x93 0xFA) 本(0x96 0x7B) 語(0x8C 0xEA) .txt
         let cp932_name: &[u8] = b"\x93\xfa\x96\x7b\x8c\xea.txt";
+        #[allow(invalid_from_utf8)]
+        let cp932_is_invalid_utf8 = std::str::from_utf8(cp932_name).is_err();
         assert!(
-            std::str::from_utf8(cp932_name).is_err(),
+            cp932_is_invalid_utf8,
             "前提: CP932 バイト列は UTF-8 として無効"
         );
 
@@ -637,8 +639,10 @@ mod tests {
 
         // 罫線文字 '│' (CP437 0xB3) + ".txt"
         let cp437_name: &[u8] = b"\xb3.txt";
+        #[allow(invalid_from_utf8)]
+        let cp437_is_invalid_utf8 = std::str::from_utf8(cp437_name).is_err();
         assert!(
-            std::str::from_utf8(cp437_name).is_err(),
+            cp437_is_invalid_utf8,
             "前提: CP437 0xB3 は UTF-8 として無効"
         );
 

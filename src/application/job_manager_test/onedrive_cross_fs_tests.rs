@@ -374,11 +374,12 @@ fn test_local_to_onedrive_move() {
     );
 
     // コピー成功後、ソースを削除（移動のシミュレーション）
-    let delete_result =
-        src_fs
-            .as_writable()
-            .unwrap()
-            .delete_items(&[file_path.clone()], None, None, None);
+    let delete_result = src_fs.as_writable().unwrap().delete_items(
+        std::slice::from_ref(&file_path),
+        None,
+        None,
+        None,
+    );
     assert!(delete_result.is_ok(), "ソース削除が成功するべき");
 
     // OpenRead がソースで呼ばれたことを確認
