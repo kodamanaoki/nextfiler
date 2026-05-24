@@ -118,3 +118,81 @@ async fn test_create_dir_async_returns_real_id() {
 
     assert_eq!(created, PathBuf::from("NEW_DIR_ID"));
 }
+
+/// `extract_file_id` は仮想パス `gdrive://{id}` からスキームを剥がし、裸 id はそのまま返す（#462）。
+#[test]
+fn test_extract_file_id_strips_scheme() {
+    use super::api::extract_file_id;
+    assert_eq!(extract_file_id(Path::new("gdrive://ABC123")), "ABC123");
+    // ナビゲーション経由の裸 id は no-op
+    assert_eq!(extract_file_id(Path::new("ABC123")), "ABC123");
+}
+
+/// `get_file_async` はコピー元として渡る `gdrive://{id}` を裸 id に正規化して API を叩く（#462）。
+/// 正規化が無いと `GET /files/gdrive://{id}` となり実機で 404 になっていた。
+#[tokio::test]
+async fn test_get_file_async_strips_gdrive_scheme() {
+    let mut server = Server::new_async().await;
+    // 裸 id `/files/ABC` のみにマッチ。剥がし損ねると `/files/gdrive://ABC` でマッチせず失敗する。
+    let m = server
+        .mock("GET", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"ABC","name":"foo.txt","mimeType":"text/plain"}"#)
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url());
+    let item = fs
+        .get_file_async(Path::new("gdrive://ABC"))
+        .await
+        .expect("get_file_async should normalize gdrive:// to bare id");
+
+    assert_eq!(item.name, "foo.txt");
+    m.assert_async().await;
+}
+
+/// `open_read` も `gdrive://{id}` を裸 id に正規化してダウンロードする（#462, GD→ローカルコピー）。
+#[test]
+fn test_open_read_strips_gdrive_scheme() {
+    use std::io::Read;
+
+    let mut server = Server::new();
+    let m = server
+        .mock("GET", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(200)
+        .with_body("hello drive")
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let mut reader = fs
+        .open_read(Path::new("gdrive://ABC"))
+        .expect("open_read should normalize gdrive:// to bare id");
+    let mut buf = String::new();
+    reader
+        .read_to_string(&mut buf)
+        .expect("read should succeed");
+
+    assert_eq!(buf, "hello drive");
+    m.assert();
+}
+
+/// `update_modified_time_async` も `gdrive://{id}` を裸 id に正規化して PATCH する（#462）。
+/// 正規化が無いと `PATCH /files/gdrive://{id}` となり 404 になる。
+#[tokio::test]
+async fn test_update_modified_time_async_strips_gdrive_scheme() {
+    let mut server = Server::new_async().await;
+    // 裸 id `/files/ABC` のみにマッチ。剥がし損ねると `/files/gdrive://ABC` でマッチせず失敗する。
+    let mock = server
+        .mock("PATCH", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"ABC","name":"foo.txt","mimeType":"text/plain"}"#)
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url());
+    fs.update_modified_time_async(Path::new("gdrive://ABC"), std::time::SystemTime::UNIX_EPOCH)
+        .await
+        .expect("update_modified_time_async should normalize gdrive:// to bare id");
+
+    mock.assert_async().await;
+}
