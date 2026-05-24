@@ -437,7 +437,7 @@ impl GoogleDriveFileSystem {
         path: &Path,
         mtime: SystemTime,
     ) -> Result<(), AppError> {
-        let file_id = path.to_string_lossy();
+        let file_id = extract_file_id(path);
         let token = self.get_token()?;
         let secs = mtime
             .duration_since(SystemTime::UNIX_EPOCH)

@@ -175,3 +175,24 @@ fn test_open_read_strips_gdrive_scheme() {
     assert_eq!(buf, "hello drive");
     m.assert();
 }
+
+/// `update_modified_time_async` も `gdrive://{id}` を裸 id に正規化して PATCH する（#462）。
+/// 正規化が無いと `PATCH /files/gdrive://{id}` となり 404 になる。
+#[tokio::test]
+async fn test_update_modified_time_async_strips_gdrive_scheme() {
+    let mut server = Server::new_async().await;
+    // 裸 id `/files/ABC` のみにマッチ。剥がし損ねると `/files/gdrive://ABC` でマッチせず失敗する。
+    let mock = server
+        .mock("PATCH", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"ABC","name":"foo.txt","mimeType":"text/plain"}"#)
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url());
+    fs.update_modified_time_async(Path::new("gdrive://ABC"), std::time::SystemTime::UNIX_EPOCH)
+        .await
+        .expect("update_modified_time_async should normalize gdrive:// to bare id");
+
+    mock.assert_async().await;
+}
