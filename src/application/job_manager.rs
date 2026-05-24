@@ -522,8 +522,12 @@ pub struct ItemOutcome {
 /// 1 項目の処理結果の種別。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemOutcomeKind {
-    /// コピー成功。`dest` は宛先の実パス/実 ID（ネイティブ転送では合成パス）。
+    /// 完全コピー成功。`dest` は宛先の実パス/実 ID（ネイティブ転送では合成パス）。
+    /// 配下まで残らず複製できているため、Move では出所を削除してよい。
     Copied { dest: PathBuf },
+    /// ディレクトリは作成・複製したが、配下に競合スキップされた項目が残る部分コピー。
+    /// 未コピー項目の消失を防ぐため、Move では出所を削除してはならない。
+    CopiedPartial { dest: PathBuf },
     /// 競合により（トップレベル項目が）スキップされた。
     Skipped,
     /// 失敗した。
@@ -550,8 +554,9 @@ impl CrossFsCtx<'_> {
 
 /// トップレベル項目 1 件（ディレクトリなら配下も含めて）をストリーミングコピーする。
 ///
-/// 戻り値はその項目の結果種別（`Copied` / `Skipped`）。配下ファイルの競合スキップは項目全体の
-/// 結果には影響しない（エラーが無ければ `Copied`）。`processed_items` はファイル単位で加算する。
+/// 戻り値はその項目の結果種別。配下ファイルが 1 つでも競合スキップされた場合は
+/// `CopiedPartial`（Move で出所を削除してはならない）として記録し、未コピー項目の消失を防ぐ。
+/// 残らず複製できた場合のみ `Copied`。`processed_items` はファイル単位で加算する。
 fn copy_one_item(
     ctx: &CrossFsCtx,
     top_src: &std::path::Path,
@@ -561,6 +566,8 @@ fn copy_one_item(
 ) -> Result<ItemOutcomeKind, AppError> {
     // 戻り値となるトップレベル項目の宛先。ディレクトリ作成 or ファイル書き込みで設定する。
     let mut root_dest: Option<PathBuf> = None;
+    // 配下に競合スキップされた項目があれば true（トップレベルを完全コピー扱いにしない）。
+    let mut skipped_descendant = false;
     let mut copy_queue: Vec<(PathBuf, PathBuf)> =
         vec![(top_src.to_path_buf(), dest_dir.to_path_buf())];
     // キューの最初の 1 件がトップレベル項目自身。以降は配下。
@@ -623,6 +630,9 @@ fn copy_one_item(
                         if is_root {
                             return Ok(ItemOutcomeKind::Skipped);
                         }
+                        // 配下ファイルのスキップ: トップレベル（ディレクトリ）を完全コピー扱いに
+                        // しないことで、Move が出所ディレクトリを削除して未コピー項目を失うのを防ぐ。
+                        skipped_descendant = true;
                         is_root = false;
                         continue;
                     }
@@ -701,7 +711,11 @@ fn copy_one_item(
             .unwrap_or_default();
         join_dest_path(dest_dir, &name)
     });
-    Ok(ItemOutcomeKind::Copied { dest })
+    if skipped_descendant {
+        Ok(ItemOutcomeKind::CopiedPartial { dest })
+    } else {
+        Ok(ItemOutcomeKind::Copied { dest })
+    }
 }
 
 /// 異なる FS 間（またはネイティブ転送非対応）のストリーミングコピー。

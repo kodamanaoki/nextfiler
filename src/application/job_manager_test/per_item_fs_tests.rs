@@ -8,7 +8,7 @@ use super::super::{
     CopyJob, FileJob, ItemOutcome, ItemOutcomeKind, JobContext, MoveJob, cross_fs_copy_items,
 };
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileSystem, ProgressInfo};
+use crate::domain::file_system::{FileItem, FileSystem, FileType, ProgressInfo};
 use crate::domain::job_ui::{ConflictResolver, JobUiDelegate, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
 use std::path::PathBuf;
@@ -217,6 +217,56 @@ fn move_deletes_only_copied_items_on_partial_failure() {
     assert!(
         !deletes.iter().any(|d| d.contains(&bad_item)),
         "コピー失敗した bad_item は削除されてはならない: {:?}",
+        deletes
+    );
+}
+
+// -------------------------------------------------------------------------
+// Move データ消失防止: 配下ファイルがスキップされた出所ディレクトリは削除しない
+// （クロスFS move で未コピー項目を失わないこと。レビュー P1 の回帰テスト）
+// -------------------------------------------------------------------------
+#[test]
+fn move_does_not_delete_directory_when_child_is_skipped() {
+    // 宛先に C:\dest\dir\same.txt が既存 → 配下 same.txt が競合する。
+    let dest_inner = MockFileSystem::new(vec!["C:\\dest\\dir\\same.txt"]);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(dest_inner);
+
+    let src_inner = MockFileSystem::new(vec![]);
+    let dir = PathBuf::from("C:\\src\\dir");
+    let child = PathBuf::from("C:\\src\\dir\\same.txt");
+    src_inner.mark_as_dir(dir.clone());
+    src_inner.set_directory_listing(
+        dir.clone(),
+        vec![FileItem::new(
+            "same.txt".to_string(),
+            child.clone(),
+            FileType::File,
+            4,
+            None,
+            0,
+        )],
+    );
+    src_inner.set_read_data(child.clone(), b"data".to_vec());
+    let src_calls = src_inner.calls.clone();
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+
+    let items = vec![(dir.clone(), src_fs.clone())];
+    let job = MoveJob {
+        items,
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs: dest_fs.clone(),
+        hwnd: None,
+    };
+
+    // 配下の競合で Skip を選択。
+    let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
+    let res = run_job(job, &ui);
+    assert!(res.is_ok(), "skip は成功扱いになるべき: {:?}", res);
+
+    let deletes = delete_call_paths(&src_calls.lock().unwrap());
+    assert!(
+        deletes.is_empty(),
+        "配下がスキップされた出所ディレクトリは削除されてはならない: {:?}",
         deletes
     );
 }

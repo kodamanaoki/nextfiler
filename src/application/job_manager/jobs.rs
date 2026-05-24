@@ -313,11 +313,15 @@ impl FileJob for MoveJob {
                     &mut conflict,
                 );
 
+                // 完全コピー（Copied）した項目のみ出所を削除する。CopiedPartial（配下に
+                // スキップが残るディレクトリ）は削除すると未コピー項目を失うため除外する。
                 let copied: Vec<PathBuf> = outcomes
                     .into_iter()
                     .filter_map(|o| match o.kind {
                         ItemOutcomeKind::Copied { .. } => Some(o.src),
-                        ItemOutcomeKind::Skipped | ItemOutcomeKind::Failed => None,
+                        ItemOutcomeKind::CopiedPartial { .. }
+                        | ItemOutcomeKind::Skipped
+                        | ItemOutcomeKind::Failed => None,
                     })
                     .collect();
 

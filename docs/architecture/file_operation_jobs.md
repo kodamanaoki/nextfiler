@@ -82,9 +82,11 @@ pub struct JobContext<'a> {
 - ジョブは **1 つの `ConflictResolver` を生成** し、ネイティブ `copy_items` / `move_items` と
   `cross_fs_copy_items` の各経路へ `&mut` で注入する。これにより「すべて上書き/スキップ」状態が
   ジョブ内の全グループ・全 FS を跨いで一貫する。
-- `cross_fs_copy_items` は **項目単位の結果**（`ItemOutcome`: `Copied { dest }` / `Skipped` /
-  `Failed`）を記録して返す。これは履歴登録・Undo の基盤。`MoveJob` はこの記録を使って
-  「コピー成功項目のみ」を出所 FS から削除するため、部分失敗時に未コピー項目を消さない。
+- `cross_fs_copy_items` は **項目単位の結果**（`ItemOutcome`: `Copied { dest }` /
+  `CopiedPartial { dest }` / `Skipped` / `Failed`）を記録して返す。これは履歴登録・Undo の基盤。
+  `MoveJob` はこの記録を使って **完全コピー（`Copied`）した項目のみ** を出所 FS から削除するため、
+  部分失敗時に未コピー項目を消さない。`CopiedPartial`（配下に競合スキップされた項目が残る
+  ディレクトリ）は削除対象から除外し、未コピー項目の消失を防ぐ。
   - 制約: 進捗の件数（`total_items`）はストリーミンググループ単位（全体集計は対象外）。ネイティブ
     `copy_items` は実 ID を返さないため、ネイティブグループの `Copied.dest` は合成パス止まり。
 
