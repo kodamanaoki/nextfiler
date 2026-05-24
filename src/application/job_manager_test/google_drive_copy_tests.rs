@@ -301,3 +301,137 @@ fn test_cross_fs_copy_cancellation_before_upload() {
 
     token.store(false, Ordering::Relaxed);
 }
+
+// ---- 異常系の共通ヘルパー ----
+
+/// `cross_fs_copy_items` を別スレッドで実行し、`secs` 以内に返らなければ panic する。
+/// チャンクアップロード失敗時のデッドロック（#448 P1-1）を検出するためのガード。
+fn run_gd_copy_with_timeout(
+    srcs: Vec<PathBuf>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_dir: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+    secs: u64,
+) -> Result<(), AppError> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+        let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
+        let (_outcomes, result) = cross_fs_copy_items(
+            srcs,
+            src_fs,
+            dest_dir,
+            dest_fs,
+            &no_op_progress,
+            None,
+            &mut conflict,
+        );
+        let _ = tx.send(result);
+    });
+    let result = rx
+        .recv_timeout(std::time::Duration::from_secs(secs))
+        .expect("copy hung — likely a deadlock when a chunk upload fails (#448 P1-1)");
+    handle.join().unwrap();
+    result
+}
+
+/// resumable コピーに必要な前段モック（競合判定なし→create→セッション開始）を登録する。
+/// セッション URI は `{base_url}/resumable-session` を返す。
+fn register_resumable_prelude(server: &mut mockito::Server, base_url: &str) {
+    server
+        .mock("GET", mockito::Matcher::Regex(r"^/files".to_string()))
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .create();
+    server
+        .mock("POST", "/files")
+        .with_status(200)
+        .with_body(
+            r#"{"id":"BIG_FILE_ID","name":"large.bin","mimeType":"application/octet-stream"}"#,
+        )
+        .create();
+    server
+        .mock(
+            "PATCH",
+            mockito::Matcher::Regex(r"^/upload/drive/v3/files/".to_string()),
+        )
+        .match_query(mockito::Matcher::UrlEncoded(
+            "uploadType".into(),
+            "resumable".into(),
+        ))
+        .with_status(200)
+        .with_header("Location", &format!("{}/resumable-session", base_url))
+        .create();
+}
+
+// ---- Test 4: チャンク HTTP エラーでハングせず失敗が返る（#448 P1-1） ----
+
+#[test]
+fn test_cross_fs_copy_chunk_http_error_does_not_hang() {
+    let mut server = mockito::Server::new();
+    let base_url = server.url();
+    register_resumable_prelude(&mut server, &base_url);
+    // チャンク PUT が 4xx。修正前は write() が ACK 待ちのまま永久にハングしていた。
+    let _chunk_mock = server
+        .mock("PUT", "/resumable-session")
+        .with_status(400)
+        .with_body("bad request")
+        .create();
+
+    let dir = tempfile::tempdir().unwrap();
+    let src_file = dir.path().join("large.bin");
+    std::fs::write(&src_file, vec![0u8; 5 * 1024 * 1024]).unwrap();
+
+    let src_fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(create_gd_fs(&base_url));
+
+    let result = run_gd_copy_with_timeout(
+        vec![src_file],
+        src_fs,
+        PathBuf::from("PARENT_FOLDER_ID"),
+        dest_fs,
+        15,
+    );
+
+    assert!(
+        result.is_err(),
+        "4xx チャンクアップロードはコピーを失敗させるべき: {:?}",
+        result
+    );
+}
+
+// ---- Test 5: 最終チャンクの 308 を未完了として失敗扱いする（#448 P1-2） ----
+
+#[test]
+fn test_cross_fs_copy_final_chunk_308_fails() {
+    let mut server = mockito::Server::new();
+    let base_url = server.url();
+    register_resumable_prelude(&mut server, &base_url);
+    // 全チャンクが 308 を返す。中間（offset+len < total）は継続成功だが、最終チャンク
+    // （offset+len == total）の 308 は未完了を意味するため失敗にならねばならない。
+    let _chunk_mock = server
+        .mock("PUT", "/resumable-session")
+        .with_status(308)
+        .create();
+
+    let dir = tempfile::tempdir().unwrap();
+    let src_file = dir.path().join("large.bin");
+    std::fs::write(&src_file, vec![0u8; 5 * 1024 * 1024]).unwrap();
+
+    let src_fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::new());
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(create_gd_fs(&base_url));
+
+    let result = run_gd_copy_with_timeout(
+        vec![src_file],
+        src_fs,
+        PathBuf::from("PARENT_FOLDER_ID"),
+        dest_fs,
+        15,
+    );
+
+    assert!(
+        result.is_err(),
+        "最終チャンクの 308 は未完了アップロードとして失敗にすべき: {:?}",
+        result
+    );
+}

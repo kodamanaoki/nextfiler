@@ -114,10 +114,12 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
                     };
                 }
                 Err(e) => {
+                    // ここで rx を drain（rx.recv().await）すると、ACK 待ちでブロック中の
+                    // write() と循環デッドロックになる（ループ冒頭のコメント参照）。
+                    // break して run() を抜ければ ack_tx と rx(Receiver) が drop され、
+                    // writer 側の ack_rx.recv()／blocking_send が確実にエラーで戻り、
+                    // 失敗が呼び出し元へ伝播する（キャンセル分岐と同じ扱い）。
                     upload_result = Err(e);
-                    // 呼び出し元の blocking_send をアンブロックするためチャネルを枯渇させる
-                    drop(peek);
-                    while rx.recv().await.is_some() {}
                     break;
                 }
             }
@@ -260,6 +262,11 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
         let chunk_len = chunk.len() as u64;
         let range =
             GraphApiChunkStrategy::build_content_range(offset, chunk_len, is_last, total_size);
+        // 最終チャンク判定。total が既知ならオフセットで判定する。
+        // バックプレッシャ方式では writer が ACK 待ちで 1 チャンクずつ送るため、サイズが
+        // SESSION_CHUNK_SIZE の倍数だと最終チャンクでも is_last=false になり得る。
+        // よって total_size を優先し、判明しない場合のみ is_last にフォールバックする。
+        let is_final = total_size.map_or(is_last, |t| offset + chunk_len >= t);
         let mut attempt = 0u32;
 
         loop {
@@ -282,8 +289,12 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
                 Err(e) => return Err(std::io::Error::other(e.to_string())),
                 Ok(r) => {
                     let status = r.status();
-                    // 200/201: 最終チャンク完了。308: 中間チャンク受理 → 継続。
-                    if status.is_success() || status == reqwest::StatusCode::PERMANENT_REDIRECT {
+                    if status.is_success() {
+                        // 200/201: アップロード完了。
+                        return Ok(());
+                    } else if status == reqwest::StatusCode::PERMANENT_REDIRECT && !is_final {
+                        // 308 Resume Incomplete: 中間チャンク受理 → 継続。
+                        // 最終チャンクの 308 は未完了を意味するため成功扱いせず、下の失敗分岐へ。
                         return Ok(());
                     } else if status.is_server_error() && attempt < self.max_retries {
                         // 5xx: リトライ可能
@@ -292,7 +303,7 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
                         ))
                         .await;
                     } else {
-                        // 4xx やその他: 即座に失敗（リトライしない）
+                        // 4xx・最終チャンクの 308・その他: 即座に失敗（リトライしない）
                         let body = r.text().await.unwrap_or_default();
                         return Err(std::io::Error::other(format!(
                             "Upload chunk failed ({}): {}",
