@@ -10,6 +10,8 @@ mod mock_cross_fs_tests;
 mod native_transfer_routing_tests;
 #[path = "job_manager_test/onedrive_cross_fs_tests.rs"]
 mod onedrive_cross_fs_tests;
+#[path = "job_manager_test/per_item_fs_tests.rs"]
+mod per_item_fs_tests;
 #[path = "job_manager_test/refactor_unit_tests.rs"]
 mod refactor_unit_tests;
 #[path = "job_manager_test/sharepoint_copy_tests.rs"]

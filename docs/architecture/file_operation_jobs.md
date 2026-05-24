@@ -5,7 +5,7 @@
 `JobId` を払い出して実行・状態追跡を行う。Dolphin の KIO（`KIO::copy(...)` が `CopyJob` を生成して
 バックエンドへ手渡す構造）を参考にしている。
 
-関連 Issue: #444 / #445 / #446（親 Epic #443）
+関連 Issue: #444 / #445 / #446 / #455 / #456 / #457（親 Epic #443）
 
 ## レイヤー構成
 
@@ -59,13 +59,34 @@ pub struct JobContext<'a> {
 `execute()` が対応する `FileSystem` 能力トレイト（`WritableFileSystem` / `CompressibleFileSystem`）を
 呼び出す。`CopyJob` / `MoveJob` は **ネイティブ転送 / ストリーミングの分岐を内部に持ち**、透過的に扱う。
 
-- ネイティブ転送: **同一インスタンス**（`is_same_filesystem` = `Arc::ptr_eq`）かつ
-  `WritableFileSystem::supports_native_transfer()`（既定 `true`）のときのみ、ネイティブの
-  `copy_items` / `move_items` を使用。
+### per-item FS とグルーピング（#457）
+
+`CopyJob` / `MoveJob` は **項目ごとに出所 FS を持つ** 入力 `items: Vec<(PathBuf, Arc<dyn FileSystem>)>`
+を受け取る。1 ユーザー操作＝1 ジョブを保ったまま、単体/複数、さらに **複数 FS 跨ぎの選択** を統一的に
+扱える（多 FS 選択を生成する UI は別途。当面は全項目同一 FS を入れる運用でも器は活きる）。
+
+`execute()` は items を出所 FS の **インスタンス同一性**（`is_same_filesystem` = `Arc::ptr_eq`）で
+グループ化し、グループ単位で次のいずれかへ振り分ける。
+
+- ネイティブ転送: グループの出所 FS が宛先と **同一インスタンス** かつ
+  `WritableFileSystem::supports_native_transfer()`（既定 `true`）のとき、ネイティブの
+  `copy_items` / `move_items` を一括使用。`MoveJob` のネイティブグループはアトミック移動（コピー＋削除不要）。
 - ストリーミング: 異 FS／別アカウントの同種クラウド／ネイティブ転送非対応の同一 FS は
-  `cross_fs_copy_items`（ストリームコピー＋競合解決）へフォールバック。`MoveJob` は「コピー→削除」で実現。
+  `cross_fs_copy_items`（ストリームコピー＋競合解決）へフォールバック。`MoveJob` のストリーミング
+  グループは「コピー → コピー成功項目のみ削除」で実現する。
   - インスタンス同一性で判定するため、別アカウントの同種クラウド（例: 個人 OneDrive ＋ 職場 OneDrive）が
     誤って「同一 FS」と判定され、別アカウント間でサーバーサイド copy を試みることはない（#456）。
+
+### 共有 ConflictResolver と項目単位の結果記録（#457）
+
+- ジョブは **1 つの `ConflictResolver` を生成** し、ネイティブ `copy_items` / `move_items` と
+  `cross_fs_copy_items` の各経路へ `&mut` で注入する。これにより「すべて上書き/スキップ」状態が
+  ジョブ内の全グループ・全 FS を跨いで一貫する。
+- `cross_fs_copy_items` は **項目単位の結果**（`ItemOutcome`: `Copied { dest }` / `Skipped` /
+  `Failed`）を記録して返す。これは履歴登録・Undo の基盤。`MoveJob` はこの記録を使って
+  「コピー成功項目のみ」を出所 FS から削除するため、部分失敗時に未コピー項目を消さない。
+  - 制約: 進捗の件数（`total_items`）はストリーミンググループ単位（全体集計は対象外）。ネイティブ
+    `copy_items` は実 ID を返さないため、ネイティブグループの `Copied.dest` は合成パス止まり。
 
 > **クラウド FS インスタンスの共有**: `is_same_filesystem` がインスタンス同一性のみで判定できるのは、
 > クラウド FS（SharePoint / OneDrive / Google Drive / Dropbox）をアカウント単位で 1 つだけ生成し、
@@ -89,16 +110,18 @@ pub trait JobUiDelegate: Send + Sync {
 ```
 
 - **状態管理**: `ConflictResolver`（ドメイン層）が「すべて上書き / すべてスキップ」状態を保持し、
-  必要なときだけ delegate に尋ねる。`cross_fs_copy_items` および cloud FS（OneDrive / SharePoint）の
-  `copy_items` / `move_items` は、いずれもこの `ConflictResolver::resolve()` 経由で競合を解決する
-  （以前は各所に `overwrite_all` / `skip_all` を直書きしていた重複ロジックを集約）。
+  必要なときだけ delegate に尋ねる。ジョブが 1 つ生成し、`cross_fs_copy_items` および cloud FS
+  （OneDrive / SharePoint）の `copy_items` / `move_items` の各経路へ `&mut` で注入することで、
+  状態をジョブ横断で共有する（#457。以前は各所に `overwrite_all` / `skip_all` を直書き、または経路ごとに
+  resolver を個別生成していた重複ロジックを集約）。
 - **注入**: `JobManager::new_with_ui_delegate(notifier, ui_delegate)` で委譲先を受け取り、`JobContext.ui`
   として各ジョブへ渡す。本番は presentation の `Win32JobUiDelegate`（`AtomicIsize` で保持した HWND と
   `DialogService` 経由でダイアログ表示）を注入する。`JobManager::new()` は `NoopJobUiDelegate`（常に上書き）
   既定で、HWND 不在のテスト・ヘッドレス向け。
 - **`WritableFileSystem`**: `copy_items` / `move_items` は `owner: Option<isize>`（ネイティブ
-  `IFileOperation` 用の親ウィンドウ）に加え `ui: Option<&dyn JobUiDelegate>` を受け取る。ローカル FS は
-  自前の競合 UI を持つため `ui` を無視し、cloud FS は `ui` で競合を解決する。
+  `IFileOperation` 用の親ウィンドウ）に加え `conflict: &mut ConflictResolver` を受け取る（#457。以前の
+  `ui: Option<&dyn JobUiDelegate>` を置換）。ローカル FS は自前の競合 UI を持つため `conflict` を無視し、
+  cloud FS は注入された `conflict` で競合を解決する。
 - **対象外**: エラー通知（`FileOperationNotifier` → `WM_APP_FILE_OP_COMPLETE` → `ErrorPresenter`）と
   操作前の確認（削除確認など、UI スレッドで `DialogService` 経由）は既に疎結合のため delegate には含めない。
 

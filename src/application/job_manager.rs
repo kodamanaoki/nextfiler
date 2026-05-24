@@ -316,9 +316,10 @@ impl JobManager {
         if srcs.is_empty() {
             return None;
         }
+        // 現状の呼び出し元は全項目同一 FS。項目ごとに src_fs を付けて per-item FS の器に載せる。
+        let items = srcs.into_iter().map(|p| (p, src_fs.clone())).collect();
         Some(self.submit(Box::new(CopyJob {
-            srcs,
-            src_fs,
+            items,
             dest: dst,
             dest_fs,
             hwnd: hwnd.map(|h| h.0 as isize),
@@ -336,9 +337,10 @@ impl JobManager {
         if srcs.is_empty() {
             return None;
         }
+        // 現状の呼び出し元は全項目同一 FS。項目ごとに src_fs を付けて per-item FS の器に載せる。
+        let items = srcs.into_iter().map(|p| (p, src_fs.clone())).collect();
         Some(self.submit(Box::new(MoveJob {
-            srcs,
-            src_fs,
+            items,
             dest: dst,
             dest_fs,
             hwnd: hwnd.map(|h| h.0 as isize),
@@ -507,56 +509,88 @@ fn join_dest_path(dest: &std::path::Path, name: &str) -> PathBuf {
     }
 }
 
-pub(crate) fn cross_fs_copy_items(
-    srcs: Vec<PathBuf>,
-    src_fs: Arc<dyn FileSystem>,
-    dest_dir: PathBuf,
-    dest_fs: Arc<dyn FileSystem>,
-    progress_callback: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
-    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ui: &dyn JobUiDelegate,
-) -> Result<(), AppError> {
-    let w_dest_fs = dest_fs.as_writable().ok_or_else(|| {
-        AppError::Io(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "Destination file system does not support writing",
-        ))
-    })?;
+/// コピー/移動 1 項目（ユーザーが選択したトップレベル項目）の結果。
+///
+/// 履歴登録・Undo の基盤として記録する。`src` は出所のパス、`kind` は成否・宛先を表す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemOutcome {
+    /// 出所のパス（その項目の `src_fs` 上）。
+    pub src: PathBuf,
+    pub kind: ItemOutcomeKind,
+}
 
-    // basic directory traversal and stream copy logic
-    let mut processed_items = 0;
-    let total_items = srcs.len();
+/// 1 項目の処理結果の種別。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemOutcomeKind {
+    /// コピー成功。`dest` は宛先の実パス/実 ID（ネイティブ転送では合成パス）。
+    Copied { dest: PathBuf },
+    /// 競合により（トップレベル項目が）スキップされた。
+    Skipped,
+    /// 失敗した。
+    Failed,
+}
 
-    // 競合解決（「すべて〜」状態を含む）を委譲先へまとめて任せる
-    let mut conflict = ConflictResolver::new(ui, total_items > 1);
+/// `cross_fs_copy_items` のストリーミングコピーで項目間を通して使う不変コンテキスト。
+struct CrossFsCtx<'a> {
+    src_fs: &'a Arc<dyn FileSystem>,
+    dest_fs: &'a dyn FileSystem,
+    w_dest_fs: &'a dyn crate::domain::file_system::WritableFileSystem,
+    progress_callback: &'a (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+    cancellation_token: Option<&'a std::sync::atomic::AtomicBool>,
+    /// トップレベル項目の総数（進捗表示用）。
+    total_items: usize,
+}
 
-    let mut copy_queue = Vec::new();
-    for src in srcs.into_iter().rev() {
-        copy_queue.push((src, dest_dir.clone()));
+impl CrossFsCtx<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancellation_token
+            .is_some_and(|token| token.load(std::sync::atomic::Ordering::Relaxed))
     }
+}
+
+/// トップレベル項目 1 件（ディレクトリなら配下も含めて）をストリーミングコピーする。
+///
+/// 戻り値はその項目の結果種別（`Copied` / `Skipped`）。配下ファイルの競合スキップは項目全体の
+/// 結果には影響しない（エラーが無ければ `Copied`）。`processed_items` はファイル単位で加算する。
+fn copy_one_item(
+    ctx: &CrossFsCtx,
+    top_src: &std::path::Path,
+    dest_dir: &std::path::Path,
+    processed_items: &mut usize,
+    conflict: &mut ConflictResolver,
+) -> Result<ItemOutcomeKind, AppError> {
+    // 戻り値となるトップレベル項目の宛先。ディレクトリ作成 or ファイル書き込みで設定する。
+    let mut root_dest: Option<PathBuf> = None;
+    let mut copy_queue: Vec<(PathBuf, PathBuf)> =
+        vec![(top_src.to_path_buf(), dest_dir.to_path_buf())];
+    // キューの最初の 1 件がトップレベル項目自身。以降は配下。
+    let mut is_root = true;
 
     while let Some((src_path, current_dest_dir)) = copy_queue.pop() {
-        if cancellation_token.is_some_and(|token| token.load(std::sync::atomic::Ordering::Relaxed))
-        {
+        if ctx.is_cancelled() {
             return Err(AppError::OperationCancelled);
         }
 
-        let item = src_fs.get_item(&src_path)?;
+        let item = ctx.src_fs.get_item(&src_path)?;
         let target_path = join_dest_path(&current_dest_dir, &item.name);
 
         if item.is_dir() {
             // ディレクトリを作成し、子の親には作成先の「実パス/実 id」を使う。
             // ID ベース FS（GD）では合成パスが無効 id になるため、戻り値の伝播が必須。
-            let created_dir = match w_dest_fs.create_dir(&target_path, None) {
+            let created_dir = match ctx.w_dest_fs.create_dir(&target_path, None) {
                 Ok(p) => p,
                 // ID ベース FS は親 id が無いと先へ進めないため失敗を伝播する。
-                Err(e) if w_dest_fs.requires_create_before_write() => return Err(e),
+                Err(e) if ctx.w_dest_fs.requires_create_before_write() => return Err(e),
                 // パスベース FS は従来どおりエラーを無視し、合成パスを親として続行する。
                 Err(_) => target_path.clone(),
             };
 
+            if is_root {
+                root_dest = Some(created_dir.clone());
+            }
+
             // list inner (skip parent-dir ".." entries to avoid infinite recursion)
-            if let Ok(children) = src_fs.list_directory(&src_path) {
+            if let Ok(children) = ctx.src_fs.list_directory(&src_path) {
                 for child in children {
                     if child.file_type != crate::domain::file_system::FileType::ParentDir {
                         copy_queue.push((child.path, created_dir.clone()));
@@ -566,11 +600,15 @@ pub(crate) fn cross_fs_copy_items(
         } else {
             // 既存検出（競合判定）: ID ベース FS は resolve_existing で実体（実 id）を探す。
             // 既定（None）の場合はパスベースとして合成パスの存在を汎用 exists で確認する。
-            let existing = match w_dest_fs.resolve_existing(&current_dest_dir, &item.name)? {
+            let existing = match ctx
+                .w_dest_fs
+                .resolve_existing(&current_dest_dir, &item.name)?
+            {
                 Some(handle) => Some(handle),
-                None if !w_dest_fs.requires_create_before_write() => {
-                    dest_fs.exists(&target_path).then(|| target_path.clone())
-                }
+                None if !ctx.w_dest_fs.requires_create_before_write() => ctx
+                    .dest_fs
+                    .exists(&target_path)
+                    .then(|| target_path.clone()),
                 None => None,
             };
 
@@ -580,14 +618,19 @@ pub(crate) fn cross_fs_copy_items(
                     // 既存ハンドル（実 id）へ上書きする。新規 id を作らないため重複が生じない。
                     ConflictResolution::Overwrite => existing_handle,
                     ConflictResolution::Skip => {
-                        processed_items += 1;
+                        *processed_items += 1;
+                        // トップレベルファイルのスキップは項目全体のスキップとして記録する。
+                        if is_root {
+                            return Ok(ItemOutcomeKind::Skipped);
+                        }
+                        is_root = false;
                         continue;
                     }
                     ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                 }
-            } else if w_dest_fs.requires_create_before_write() {
+            } else if ctx.w_dest_fs.requires_create_before_write() {
                 // ID ベース FS は実体を作って実 id を得てから書き込む。
-                w_dest_fs.create_file(&current_dest_dir, &item.name)?
+                ctx.w_dest_fs.create_file(&current_dest_dir, &item.name)?
             } else {
                 target_path.clone()
             };
@@ -596,22 +639,22 @@ pub(crate) fn cross_fs_copy_items(
             let file_total_bytes = item.size;
             let mut file_processed_bytes: u64 = 0;
 
-            progress_callback(crate::domain::file_system::ProgressInfo {
-                total_items,
-                processed_items,
+            (ctx.progress_callback)(crate::domain::file_system::ProgressInfo {
+                total_items: ctx.total_items,
+                processed_items: *processed_items,
                 total_bytes: file_total_bytes,
                 processed_bytes: 0,
                 current_item_name: item.name.clone(),
             });
 
-            let mut reader = src_fs.open_read(&src_path)?;
-            let mut writer = w_dest_fs.open_write(&write_target, Some(item.size), None, None)?;
+            let mut reader = ctx.src_fs.open_read(&src_path)?;
+            let mut writer =
+                ctx.w_dest_fs
+                    .open_write(&write_target, Some(item.size), None, None)?;
 
             let mut chunk = [0u8; 8192];
             loop {
-                if cancellation_token
-                    .is_some_and(|token| token.load(std::sync::atomic::Ordering::Relaxed))
-                {
+                if ctx.is_cancelled() {
                     return Err(AppError::OperationCancelled);
                 }
                 let n = reader.read(&mut chunk).map_err(AppError::Io)?;
@@ -621,29 +664,96 @@ pub(crate) fn cross_fs_copy_items(
                 writer.write_all(&chunk[..n]).map_err(AppError::Io)?;
                 file_processed_bytes += n as u64;
 
-                progress_callback(crate::domain::file_system::ProgressInfo {
-                    total_items,
-                    processed_items,
+                (ctx.progress_callback)(crate::domain::file_system::ProgressInfo {
+                    total_items: ctx.total_items,
+                    processed_items: *processed_items,
                     total_bytes: file_total_bytes,
                     processed_bytes: file_processed_bytes,
                     current_item_name: item.name.clone(),
                 });
             }
             writer.flush().map_err(AppError::Io)?;
-            processed_items += 1;
+            *processed_items += 1;
             // flush() 完了後（クラウド FS では HTTP アップロード完了後）に進捗を報告する。
             // processed_items == total_items のとき is_complete = true となり throttle をバイパスする。
-            progress_callback(crate::domain::file_system::ProgressInfo {
-                total_items,
-                processed_items,
+            (ctx.progress_callback)(crate::domain::file_system::ProgressInfo {
+                total_items: ctx.total_items,
+                processed_items: *processed_items,
                 total_bytes: file_total_bytes,
                 processed_bytes: file_processed_bytes,
                 current_item_name: item.name.clone(),
             });
+
+            if is_root {
+                root_dest = Some(write_target.clone());
+            }
+        }
+
+        is_root = false;
+    }
+
+    // ループを完走したらコピー成功。root_dest は通常必ず設定されている
+    // （空入力でない限り最初の 1 件で設定される）。安全側で合成パスへフォールバック。
+    let dest = root_dest.unwrap_or_else(|| {
+        let name = top_src
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        join_dest_path(dest_dir, &name)
+    });
+    Ok(ItemOutcomeKind::Copied { dest })
+}
+
+/// 異なる FS 間（またはネイティブ転送非対応）のストリーミングコピー。
+///
+/// トップレベル項目ごとに結果（`ItemOutcome`）を `Vec` へ記録して返す。途中でエラーが発生した
+/// 場合でも、そこまでに成功/スキップした項目の結果は残したまま `Err` を返す（fail-fast）。
+/// 呼び出し側（`MoveJob`）はこの結果を使って「コピー成功項目のみ」削除する。
+pub(crate) fn cross_fs_copy_items(
+    srcs: Vec<PathBuf>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_dir: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+    progress_callback: &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    conflict: &mut ConflictResolver,
+) -> (Vec<ItemOutcome>, Result<(), AppError>) {
+    let mut outcomes = Vec::with_capacity(srcs.len());
+
+    let Some(w_dest_fs) = dest_fs.as_writable() else {
+        return (
+            outcomes,
+            Err(AppError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Destination file system does not support writing",
+            ))),
+        );
+    };
+
+    let ctx = CrossFsCtx {
+        src_fs: &src_fs,
+        dest_fs: dest_fs.as_ref(),
+        w_dest_fs,
+        progress_callback,
+        cancellation_token,
+        total_items: srcs.len(),
+    };
+
+    let mut processed_items = 0;
+    for top_src in srcs {
+        match copy_one_item(&ctx, &top_src, &dest_dir, &mut processed_items, conflict) {
+            Ok(kind) => outcomes.push(ItemOutcome { src: top_src, kind }),
+            Err(e) => {
+                outcomes.push(ItemOutcome {
+                    src: top_src,
+                    kind: ItemOutcomeKind::Failed,
+                });
+                return (outcomes, Err(e));
+            }
         }
     }
 
-    Ok(())
+    (outcomes, Ok(()))
 }
 
 #[cfg(test)]

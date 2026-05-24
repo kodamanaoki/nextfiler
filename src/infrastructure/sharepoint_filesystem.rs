@@ -430,17 +430,15 @@ impl WritableFileSystem for SharePointFileSystem {
         srcs: &[PathBuf],
         dest: &Path,
         _owner: Option<isize>,
-        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
         >,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        use crate::domain::job_ui::{ConflictResolution, ConflictResolver, NoopJobUiDelegate};
+        use crate::domain::job_ui::ConflictResolution;
 
         let total = srcs.len();
-        let noop = NoopJobUiDelegate;
-        let mut conflict = ConflictResolver::new(ui.unwrap_or(&noop), total > 1);
 
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
@@ -482,17 +480,15 @@ impl WritableFileSystem for SharePointFileSystem {
         srcs: &[PathBuf],
         dest: &Path,
         _owner: Option<isize>,
-        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
         >,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        use crate::domain::job_ui::{ConflictResolution, ConflictResolver, NoopJobUiDelegate};
+        use crate::domain::job_ui::ConflictResolution;
 
         let total = srcs.len();
-        let noop = NoopJobUiDelegate;
-        let mut conflict = ConflictResolver::new(ui.unwrap_or(&noop), total > 1);
 
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {

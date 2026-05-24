@@ -3,6 +3,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, ProgressInfo, WritableFileSystem,
 };
+use crate::domain::job_ui::ConflictResolver;
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
 use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
 use std::path::{Path, PathBuf};
@@ -63,22 +64,24 @@ impl WritableFileSystem for OdMockFs {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
-        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        self.0.copy_items(srcs, dest, owner, ui, progress, cancel)
+        self.0
+            .copy_items(srcs, dest, owner, conflict, progress, cancel)
     }
     fn move_items(
         &self,
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
-        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        self.0.move_items(srcs, dest, owner, ui, progress, cancel)
+        self.0
+            .move_items(srcs, dest, owner, conflict, progress, cancel)
     }
     fn duplicate_item(
         &self,
@@ -113,6 +116,27 @@ impl WritableFileSystem for OdMockFs {
 
 fn no_op_progress(_: ProgressInfo) {}
 
+/// テスト用: 常に Overwrite で `cross_fs_copy_items` を呼び、outcomes を破棄して Result を返す。
+fn run_od_copy(
+    srcs: Vec<PathBuf>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_dir: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+) -> Result<(), AppError> {
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
+    let (_outcomes, result) = cross_fs_copy_items(
+        srcs,
+        src_fs,
+        dest_dir,
+        dest_fs,
+        &no_op_progress,
+        None,
+        &mut conflict,
+    );
+    result
+}
+
 // -----------------------------------------------------------------------
 // Test 1: Local → OneDrive (Consumer) コピー
 // -----------------------------------------------------------------------
@@ -130,15 +154,7 @@ fn test_local_to_onedrive_copy() {
     // Consumer OneDrive 形式の宛先
     let dest_dir = PathBuf::from("C:\\onedrive_dest");
 
-    let result = cross_fs_copy_items(
-        vec![file_path],
-        src_fs.clone(),
-        dest_dir.clone(),
-        dest_fs,
-        &no_op_progress,
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_od_copy(vec![file_path], src_fs.clone(), dest_dir.clone(), dest_fs);
 
     assert!(
         result.is_ok(),
@@ -171,14 +187,11 @@ fn test_onedrive_to_local_copy() {
 
     let dest_dir = PathBuf::from("C:\\local_dest");
 
-    let result = cross_fs_copy_items(
+    let result = run_od_copy(
         vec![od_file_path.clone()],
         src_fs,
         dest_dir.clone(),
         dest_fs,
-        &no_op_progress,
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     assert!(
@@ -252,22 +265,22 @@ fn test_onedrive_to_sharepoint_copy() {
             srcs: &[PathBuf],
             dest: &Path,
             o: Option<isize>,
-            ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+            conflict: &mut crate::domain::job_ui::ConflictResolver,
             p: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             c: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<(), AppError> {
-            self.0.copy_items(srcs, dest, o, ui, p, c)
+            self.0.copy_items(srcs, dest, o, conflict, p, c)
         }
         fn move_items(
             &self,
             srcs: &[PathBuf],
             dest: &Path,
             o: Option<isize>,
-            ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+            conflict: &mut crate::domain::job_ui::ConflictResolver,
             p: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             c: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<(), AppError> {
-            self.0.move_items(srcs, dest, o, ui, p, c)
+            self.0.move_items(srcs, dest, o, conflict, p, c)
         }
         fn duplicate_item(&self, src: &Path, n: &str, o: Option<isize>) -> Result<(), AppError> {
             self.0.duplicate_item(src, n, o)
@@ -307,14 +320,11 @@ fn test_onedrive_to_sharepoint_copy() {
     // SharePoint 形式の宛先パス
     let dest_dir = PathBuf::from("C:\\sp_dest");
 
-    let result = cross_fs_copy_items(
+    let result = run_od_copy(
         vec![od_file_path.clone()],
         src_fs,
         dest_dir.clone(),
         sp_dest_fs,
-        &no_op_progress,
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
 
     assert!(
@@ -352,14 +362,11 @@ fn test_local_to_onedrive_move() {
     let dest_dir = PathBuf::from("C:\\onedrive_dest");
 
     // 移動: cross_fs_copy_items でコピーしてから delete_items
-    let copy_result = cross_fs_copy_items(
+    let copy_result = run_od_copy(
         vec![file_path.clone()],
         src_fs.clone(),
         dest_dir.clone(),
         dest_fs,
-        &no_op_progress,
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
     );
     assert!(
         copy_result.is_ok(),

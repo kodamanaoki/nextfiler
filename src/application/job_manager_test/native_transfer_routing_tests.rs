@@ -9,7 +9,7 @@
 use super::super::{CopyJob, FileJob, JobContext};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, ProgressInfo, WritableFileSystem};
-use crate::domain::job_ui::{JobUiDelegate, OverwriteChoice};
+use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -67,22 +67,24 @@ impl WritableFileSystem for NoNativeFs {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
-        ui: Option<&dyn JobUiDelegate>,
+        conflict: &mut ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        self.0.copy_items(srcs, dest, owner, ui, progress, cancel)
+        self.0
+            .copy_items(srcs, dest, owner, conflict, progress, cancel)
     }
     fn move_items(
         &self,
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
-        ui: Option<&dyn JobUiDelegate>,
+        conflict: &mut ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        self.0.move_items(srcs, dest, owner, ui, progress, cancel)
+        self.0
+            .move_items(srcs, dest, owner, conflict, progress, cancel)
     }
     fn duplicate_item(
         &self,
@@ -134,8 +136,7 @@ fn run_copy(
         ui: &ui,
     };
     let job = CopyJob {
-        srcs: vec![src],
-        src_fs,
+        items: vec![(src, src_fs)],
         dest: dest_dir,
         dest_fs,
         hwnd: None,

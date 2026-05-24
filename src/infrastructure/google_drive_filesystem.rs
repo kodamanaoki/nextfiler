@@ -162,7 +162,7 @@ impl WritableFileSystem for GoogleDriveFileSystem {
         srcs: &[PathBuf],
         dest: &Path,
         _owner: Option<isize>,
-        _ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        _conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
@@ -174,7 +174,7 @@ impl WritableFileSystem for GoogleDriveFileSystem {
         srcs: &[PathBuf],
         dest: &Path,
         _owner: Option<isize>,
-        _ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        _conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {

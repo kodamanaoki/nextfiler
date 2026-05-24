@@ -10,6 +10,7 @@ use crate::domain::error::AppError;
 use crate::domain::file_system::{
     FileItem, FileSystem, FileType, ProgressInfo, WritableFileSystem,
 };
+use crate::domain::job_ui::ConflictResolver;
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
 use crate::tests::mocks::file_system_mock::CallLog;
 use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
@@ -123,24 +124,24 @@ impl WritableFileSystem for GdMockFs {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
-        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         self.inner
-            .copy_items(srcs, dest, owner, ui, progress, cancel)
+            .copy_items(srcs, dest, owner, conflict, progress, cancel)
     }
     fn move_items(
         &self,
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
-        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         self.inner
-            .move_items(srcs, dest, owner, ui, progress, cancel)
+            .move_items(srcs, dest, owner, conflict, progress, cancel)
     }
     fn duplicate_item(
         &self,
@@ -164,6 +165,27 @@ impl WritableFileSystem for GdMockFs {
 }
 
 fn no_op_progress(_: ProgressInfo) {}
+
+/// テスト用: 常に Overwrite で `cross_fs_copy_items` を呼び、outcomes を破棄して Result を返す。
+fn run_gd_copy(
+    srcs: Vec<PathBuf>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_dir: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+) -> Result<(), AppError> {
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
+    let (_outcomes, result) = cross_fs_copy_items(
+        srcs,
+        src_fs,
+        dest_dir,
+        dest_fs,
+        &no_op_progress,
+        None,
+        &mut conflict,
+    );
+    result
+}
 
 fn open_write_paths(calls: &[CallLog]) -> Vec<PathBuf> {
     calls
@@ -214,15 +236,7 @@ fn test_local_to_id_based_file_copy() {
     // 宛先フォルダーは不透明な file_id
     let dest_dir = PathBuf::from("FOLDER_ROOT");
 
-    let result = cross_fs_copy_items(
-        vec![file_path],
-        src_fs,
-        dest_dir,
-        dest_fs,
-        &no_op_progress,
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_gd_copy(vec![file_path], src_fs, dest_dir, dest_fs);
     assert!(result.is_ok(), "copy failed: {:?}", result);
 
     let calls = dest_inner.get_calls();
@@ -298,15 +312,7 @@ fn test_local_to_id_based_nested_dir_copy() {
 
     let dest_dir = PathBuf::from("ROOT");
 
-    let result = cross_fs_copy_items(
-        vec![parent],
-        src_fs,
-        dest_dir,
-        dest_fs,
-        &no_op_progress,
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_gd_copy(vec![parent], src_fs, dest_dir, dest_fs);
     assert!(result.is_ok(), "copy failed: {:?}", result);
 
     let calls = dest_inner.get_calls();
@@ -366,15 +372,7 @@ fn test_local_to_id_based_overwrite_no_duplicate() {
 
     let dest_dir = PathBuf::from("ROOT");
 
-    let result = cross_fs_copy_items(
-        vec![file_path],
-        src_fs,
-        dest_dir,
-        dest_fs,
-        &no_op_progress,
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_gd_copy(vec![file_path], src_fs, dest_dir, dest_fs);
     assert!(result.is_ok(), "copy failed: {:?}", result);
 
     let calls = dest_inner.get_calls();

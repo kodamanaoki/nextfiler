@@ -1,5 +1,6 @@
 use super::super::cross_fs_copy_items;
 use crate::domain::file_system::{FileItem, FileSystem, FileType};
+use crate::domain::job_ui::ConflictResolver;
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
 use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem, file_system_mock::CallLog};
 use std::path::PathBuf;
@@ -63,6 +64,27 @@ fn open_write_paths(calls: &[CallLog]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// テスト用: 進捗 no-op・キャンセル無し・常に Overwrite で `cross_fs_copy_items` を呼ぶ。
+fn run_copy(
+    srcs: Vec<PathBuf>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_dir: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+) -> Result<(), crate::domain::error::AppError> {
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
+    let (_outcomes, result) = cross_fs_copy_items(
+        srcs,
+        src_fs,
+        dest_dir,
+        dest_fs,
+        &|_| {},
+        None,
+        &mut conflict,
+    );
+    result
+}
+
 // -------------------------------------------------------------------------
 // Test 1: Local nested directory (2 levels) → SharePoint
 // Verifies that join_dest_path() correctly builds pipe-format paths for
@@ -110,15 +132,7 @@ fn test_local_to_sharepoint_nested_dir_copy() {
     // SharePoint dest: "site|drive_id|item_path" — two pipes triggers pipe-path logic
     let dest_dir = PathBuf::from("sp.example.com|drive01|Docs");
 
-    let result = cross_fs_copy_items(
-        vec![parent_path],
-        src_fs,
-        dest_dir,
-        dest_fs,
-        &|_| {},
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_copy(vec![parent_path], src_fs, dest_dir, dest_fs);
     assert!(result.is_ok(), "copy failed: {:?}", result);
 
     let calls = dest_inner.get_calls();
@@ -197,15 +211,7 @@ fn test_sharepoint_to_local_nested_dir_copy() {
 
     let dest_dir = PathBuf::from("C:\\dest");
 
-    let result = cross_fs_copy_items(
-        vec![sp_parent],
-        src_fs,
-        dest_dir,
-        dest_fs,
-        &|_| {},
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_copy(vec![sp_parent], src_fs, dest_dir, dest_fs);
     assert!(result.is_ok(), "copy failed: {:?}", result);
 
     let calls = dest_inner.get_calls();
@@ -250,15 +256,7 @@ fn test_cross_fs_copy_filename_with_spaces() {
 
     let dest_dir = PathBuf::from("sp.example.com|drive01|Docs");
 
-    let result = cross_fs_copy_items(
-        vec![file_path],
-        src_fs,
-        dest_dir,
-        dest_fs,
-        &|_| {},
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_copy(vec![file_path], src_fs, dest_dir, dest_fs);
     assert!(result.is_ok(), "copy failed: {:?}", result);
 
     let writes = open_write_paths(&dest_inner.get_calls());
@@ -291,15 +289,7 @@ fn test_cross_fs_copy_filename_japanese() {
 
     let dest_dir = PathBuf::from("sp.example.com|drive01|Docs");
 
-    let result = cross_fs_copy_items(
-        vec![file_path],
-        src_fs,
-        dest_dir,
-        dest_fs,
-        &|_| {},
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_copy(vec![file_path], src_fs, dest_dir, dest_fs);
     assert!(result.is_ok(), "copy failed: {:?}", result);
 
     let writes = open_write_paths(&dest_inner.get_calls());
