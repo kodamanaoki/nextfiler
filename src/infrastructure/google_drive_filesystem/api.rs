@@ -33,12 +33,23 @@ pub(super) async fn check_drive_response(
     Ok(response)
 }
 
+/// 受け取ったパスから Google Drive の file_id を取り出す。
+///
+/// 一覧アイテムの `FileItem.path` は `gdrive://{id}` 形式（仮想パス）で生成されるため、
+/// コピー元・削除・リネーム等でこの形式のまま渡ってくることがある。スキームを剥がして
+/// 裸の file_id を返す。ナビゲーション経由（`VirtualPath::to_fs_path()`）の裸 id は
+/// そのまま返す（no-op）。
+pub(super) fn extract_file_id(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix("gdrive://").unwrap_or(&s).to_string()
+}
+
 // ─── 読み取り操作 ─────────────────────────────────────────────────────────────
 
 impl GoogleDriveFileSystem {
     /// `path` が示す file_id フォルダーの子アイテム一覧を取得する。
     pub(super) async fn list_children_async(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        let file_id = path.to_string_lossy();
+        let file_id = extract_file_id(path);
         let token = self.get_token()?;
         let mut items: Vec<FileItem> = Vec::new();
         let mut page_token: Option<String> = None;
@@ -84,7 +95,7 @@ impl GoogleDriveFileSystem {
 
     /// `path` が示す file_id のメタデータを取得する。
     pub(super) async fn get_file_async(&self, path: &Path) -> Result<FileItem, AppError> {
-        let file_id = path.to_string_lossy();
+        let file_id = extract_file_id(path);
         let token = self.get_token()?;
 
         let url = format!(
@@ -243,7 +254,7 @@ impl GoogleDriveFileSystem {
     }
 
     pub(super) async fn rename_async(&self, target: &Path, new_name: &str) -> Result<(), AppError> {
-        let file_id = target.to_string_lossy();
+        let file_id = extract_file_id(target);
         let token = self.get_token()?;
         let body = serde_json::json!({ "name": new_name });
         let resp = self
@@ -273,7 +284,7 @@ impl GoogleDriveFileSystem {
             {
                 return Err(AppError::OperationCancelled);
             }
-            let file_id = path.to_string_lossy();
+            let file_id = extract_file_id(path);
             let resp = self
                 .client
                 .delete(format!("{}/files/{}", self.base_url, file_id))
@@ -301,7 +312,7 @@ impl GoogleDriveFileSystem {
         dest_parent: &Path,
         new_name: Option<&str>,
     ) -> Result<(), AppError> {
-        let file_id = src.to_string_lossy();
+        let file_id = extract_file_id(src);
         let parent_id = dest_parent.to_string_lossy();
         let token = self.get_token()?;
         let mut body = serde_json::json!({ "parents": [parent_id.as_ref()] });
@@ -367,7 +378,7 @@ impl GoogleDriveFileSystem {
             {
                 return Err(AppError::OperationCancelled);
             }
-            let file_id = src.to_string_lossy();
+            let file_id = extract_file_id(src);
 
             // 現在の親を取得
             let url = format!("{}/files/{}?fields=parents", self.base_url, file_id);

@@ -10,7 +10,7 @@ pub fn open_read(
     fs: &GoogleDriveFileSystem,
     path: &Path,
 ) -> Result<Box<dyn Read + Send>, AppError> {
-    let file_id = path.to_string_lossy().to_string();
+    let file_id = super::api::extract_file_id(path);
     let base_url = fs.base_url.clone();
     let token = fs.get_token()?;
     let client = fs.client.clone();
