@@ -114,10 +114,12 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
                     };
                 }
                 Err(e) => {
+                    // ここで rx を drain（rx.recv().await）すると、ACK 待ちでブロック中の
+                    // write() と循環デッドロックになる（ループ冒頭のコメント参照）。
+                    // break して run() を抜ければ ack_tx と rx(Receiver) が drop され、
+                    // writer 側の ack_rx.recv()／blocking_send が確実にエラーで戻り、
+                    // 失敗が呼び出し元へ伝播する（キャンセル分岐と同じ扱い）。
                     upload_result = Err(e);
-                    // 呼び出し元の blocking_send をアンブロックするためチャネルを枯渇させる
-                    drop(peek);
-                    while rx.recv().await.is_some() {}
                     break;
                 }
             }
@@ -208,6 +210,100 @@ impl ChunkUploadStrategy for GraphApiChunkStrategy {
                         .await;
                     } else {
                         // 4xx やその他: 即座に失敗（リトライしない）
+                        let body = r.text().await.unwrap_or_default();
+                        return Err(std::io::Error::other(format!(
+                            "Upload chunk failed ({}): {}",
+                            range, body
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ─── Google Drive API 実装 ─────────────────────────────────────────────────────
+
+/// Google Drive の resumable upload 仕様に準拠したストラテジー。
+///
+/// Graph API との差分:
+/// - 中間チャンクのレスポンスは `308 Resume Incomplete`、最終チャンクは `200`/`201`。
+///   reqwest では 308 は `is_success()` に含まれないため、`308` を明示的に
+///   「チャンク受理・継続」として成功扱いする（`GraphApiChunkStrategy` をそのまま
+///   使うと中間チャンクで失敗する）。
+/// - チャンク PUT はセッション URI 自体が認証済みのため Authorization ヘッダを付けない。
+///
+/// Content-Range の組み立ては Graph 実装と共通のため `GraphApiChunkStrategy` のものを流用する。
+/// リトライ条件: ネットワークエラーまたは 5xx サーバーエラー。
+pub(crate) struct GoogleDriveChunkStrategy {
+    client: reqwest::Client,
+    session_url: String,
+    max_retries: u32,
+}
+
+impl GoogleDriveChunkStrategy {
+    pub(crate) fn new(client: reqwest::Client, session_url: String, max_retries: u32) -> Self {
+        Self {
+            client,
+            session_url,
+            max_retries,
+        }
+    }
+}
+
+impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
+    async fn upload_chunk(
+        &self,
+        chunk: &[u8],
+        offset: u64,
+        is_last: bool,
+        total_size: Option<u64>,
+    ) -> std::io::Result<()> {
+        let chunk_len = chunk.len() as u64;
+        let range =
+            GraphApiChunkStrategy::build_content_range(offset, chunk_len, is_last, total_size);
+        // 最終チャンク判定。total が既知ならオフセットで判定する。
+        // バックプレッシャ方式では writer が ACK 待ちで 1 チャンクずつ送るため、サイズが
+        // SESSION_CHUNK_SIZE の倍数だと最終チャンクでも is_last=false になり得る。
+        // よって total_size を優先し、判明しない場合のみ is_last にフォールバックする。
+        let is_final = total_size.map_or(is_last, |t| offset + chunk_len >= t);
+        let mut attempt = 0u32;
+
+        loop {
+            attempt += 1;
+            let resp = self
+                .client
+                .put(&self.session_url)
+                .header("Content-Range", &range)
+                .header("Content-Length", chunk_len.to_string())
+                .body(chunk.to_vec())
+                .send()
+                .await;
+
+            match resp {
+                // ネットワークエラー: リトライ可能
+                Err(_e) if attempt < self.max_retries => {
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
+                        .await;
+                }
+                Err(e) => return Err(std::io::Error::other(e.to_string())),
+                Ok(r) => {
+                    let status = r.status();
+                    if status.is_success() {
+                        // 200/201: アップロード完了。
+                        return Ok(());
+                    } else if status == reqwest::StatusCode::PERMANENT_REDIRECT && !is_final {
+                        // 308 Resume Incomplete: 中間チャンク受理 → 継続。
+                        // 最終チャンクの 308 は未完了を意味するため成功扱いせず、下の失敗分岐へ。
+                        return Ok(());
+                    } else if status.is_server_error() && attempt < self.max_retries {
+                        // 5xx: リトライ可能
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            500 * u64::from(attempt),
+                        ))
+                        .await;
+                    } else {
+                        // 4xx・最終チャンクの 308・その他: 即座に失敗（リトライしない）
                         let body = r.text().await.unwrap_or_default();
                         return Err(std::io::Error::other(format!(
                             "Upload chunk failed ({}): {}",
