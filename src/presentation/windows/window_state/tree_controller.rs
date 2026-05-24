@@ -1337,4 +1337,22 @@ impl TreeController {
             .get(&h_item)
             .map(|vp| vp.to_path_buf())
     }
+
+    /// 選択中ツリーノードの (path, 表示名) を返す。表示名はノードに表示中のテキスト
+    /// (`get_item_text`) を使うため、`gdrive://{id}` のようにパスと表示名が一致しない
+    /// FS でも実名を保持できる。
+    pub fn get_tree_selected_path_with_name(state: &WindowState) -> Option<(PathBuf, String)> {
+        let tv = state.ui.tree_view_state.view.as_ref()?;
+        let h_item = tv.get_selected_item();
+        if h_item == 0 {
+            return None;
+        }
+        let path = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&h_item)
+            .map(|vp| vp.to_path_buf())?;
+        Some((path, tv.get_item_text(h_item)))
+    }
 }

@@ -86,10 +86,11 @@ impl WritableFileSystem for OdMockFs {
     fn duplicate_item(
         &self,
         src: &Path,
+        dest_dir: &Path,
         new_name: &str,
         owner: Option<isize>,
     ) -> Result<(), AppError> {
-        self.0.duplicate_item(src, new_name, owner)
+        self.0.duplicate_item(src, dest_dir, new_name, owner)
     }
     fn update_timestamps(
         &self,
@@ -282,8 +283,14 @@ fn test_onedrive_to_sharepoint_copy() {
         ) -> Result<(), AppError> {
             self.0.move_items(srcs, dest, o, conflict, p, c)
         }
-        fn duplicate_item(&self, src: &Path, n: &str, o: Option<isize>) -> Result<(), AppError> {
-            self.0.duplicate_item(src, n, o)
+        fn duplicate_item(
+            &self,
+            src: &Path,
+            dest_dir: &Path,
+            n: &str,
+            o: Option<isize>,
+        ) -> Result<(), AppError> {
+            self.0.duplicate_item(src, dest_dir, n, o)
         }
         fn update_timestamps(
             &self,

@@ -161,6 +161,8 @@ impl WritableFileSystem for LocalFileSystem {
     fn duplicate_item(
         &self,
         src: &Path,
+        // 階層パスのため複製先は `src.parent()` から導出する（`dest_dir` は不要）。
+        _dest_dir: &Path,
         new_name: &str,
         owner: Option<isize>,
     ) -> Result<(), AppError> {

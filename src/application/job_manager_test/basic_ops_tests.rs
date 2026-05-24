@@ -267,8 +267,15 @@ fn test_request_duplicate_item() {
     let service = JobManager::new(notifier.clone());
 
     let source = PathBuf::from("C:\\test\\source.txt");
+    let dest_dir = PathBuf::from("C:\\test");
     let new_name = "copy.txt".to_string();
-    service.request_duplicate_item(source.clone(), new_name.clone(), fs.clone(), None);
+    service.request_duplicate_item(
+        source.clone(),
+        dest_dir.clone(),
+        new_name.clone(),
+        fs.clone(),
+        None,
+    );
 
     thread::sleep(Duration::from_millis(100));
 

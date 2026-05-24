@@ -46,6 +46,24 @@ impl FileOperationController {
         }
     }
 
+    /// 選択中アイテムの (path, 表示名) ペアを返す。表示名はパス由来ではなく実名
+    /// (`FileItem.name` / ツリーノードのテキスト) を保持するため、`gdrive://{id}` のように
+    /// パスと表示名が一致しない FS でも確認ダイアログ等に実名を表示できる。
+    pub(super) fn get_selected_items(state: &WindowState) -> Vec<(PathBuf, String)> {
+        match state.ui.layout_state.last_focused_pane {
+            FocusedPane::TreeView => {
+                if let Some(item) = TreeController::get_tree_selected_path_with_name(state) {
+                    vec![item]
+                } else {
+                    vec![]
+                }
+            }
+            FocusedPane::ListView => state.ui.pane_manager.panes
+                [state.ui.pane_manager.active_pane_index]
+                .get_selected_items(),
+        }
+    }
+
     pub fn handle_create_dir(state: &mut WindowState, window: HWND) {
         let ctx = OperationContext::from_state(state);
         let active_idx = state.ui.pane_manager.active_pane_index;
@@ -86,16 +104,24 @@ impl FileOperationController {
     }
 
     pub fn handle_delete_path(state: &mut WindowState, path: PathBuf, window: HWND) {
-        Self::handle_delete_paths_direct(state, vec![path], window);
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        Self::handle_delete_paths_direct(state, vec![(path, name)], window);
     }
 
     pub fn handle_delete_paths(state: &mut WindowState, window: HWND) {
-        let paths = Self::get_selected_paths(state);
-        Self::handle_delete_paths_direct(state, paths, window);
+        let items = Self::get_selected_items(state);
+        Self::handle_delete_paths_direct(state, items, window);
     }
 
-    pub fn handle_delete_paths_direct(state: &mut WindowState, paths: Vec<PathBuf>, window: HWND) {
-        if paths.is_empty() {
+    pub fn handle_delete_paths_direct(
+        state: &mut WindowState,
+        items: Vec<(PathBuf, String)>,
+        window: HWND,
+    ) {
+        if items.is_empty() {
             LayoutController::restore_focus(state);
             return;
         }
@@ -103,10 +129,7 @@ impl FileOperationController {
         let active_fs =
             state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index].get_current_fs();
 
-        let names: Vec<String> = paths
-            .iter()
-            .filter_map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
-            .collect();
+        let names: Vec<String> = items.iter().map(|(_, name)| name.clone()).collect();
 
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
         let dialog_service = state.services.dialog_service.clone();
@@ -115,6 +138,7 @@ impl FileOperationController {
             return;
         }
 
+        let paths: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
         state.ui.current_op_label = Some(crate::fl!("progress-operation-delete"));
         Self::with_job_manager(state, |fs| {
             fs.request_delete_items(paths, active_fs, Some(window))
@@ -123,17 +147,12 @@ impl FileOperationController {
     }
 
     pub fn handle_rename_path(state: &mut WindowState, window: HWND) {
-        let paths = Self::get_selected_paths(state);
-        if paths.len() != 1 {
+        let items = Self::get_selected_items(state);
+        if items.len() != 1 {
             LayoutController::restore_focus(state);
             return;
         }
-        let path = paths[0].clone();
-        let current_name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+        let (path, current_name) = items.into_iter().next().unwrap();
 
         let ctx = OperationContext::from_state(state);
 
@@ -375,25 +394,35 @@ impl FileOperationController {
     }
 
     pub fn handle_duplicate_file(state: &mut WindowState, active_idx: usize, window: HWND) {
-        let path =
-            PaneController::get_focused_item(state, active_idx).map(|item| item.path.clone());
+        let item = PaneController::get_focused_item(state, active_idx)
+            .map(|item| (item.path.clone(), item.name.clone()));
 
-        if let Some(path) = path {
-            Self::handle_duplicate_path(state, path, window);
+        if let Some((path, name)) = item {
+            // 複製先は「いま開いているフォルダー」。GD のフラット ID パス
+            // (`gdrive://{id}`) では `src.parent()` が複製先を導けないため、
+            // 現在ディレクトリを明示的に渡す。
+            let dest_dir = state.ui.pane_manager.panes[active_idx]
+                .get_current_path()
+                .to_path_buf();
+            Self::handle_duplicate_path(state, path, name, dest_dir, window);
         } else {
             LayoutController::restore_focus(state);
         }
     }
 
-    pub fn handle_duplicate_path(state: &mut WindowState, path: PathBuf, window: HWND) {
-        let file_name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+    pub fn handle_duplicate_path(
+        state: &mut WindowState,
+        path: PathBuf,
+        display_name: String,
+        dest_dir: PathBuf,
+        window: HWND,
+    ) {
         let ctx = OperationContext::from_state(state);
+        // 一意名は実名 (`display_name`) と複製先フォルダーを基底に生成する。パス由来の
+        // `file_name()` を使うと GD では既定名が file_id になるため避ける。
+        let name_base = dest_dir.join(&display_name);
         let unique_name =
-            FileOperationLogic::generate_unique_name(&path, |p| ctx.active_fs.exists(p));
+            FileOperationLogic::generate_unique_name(&name_base, |p| ctx.active_fs.exists(p));
         let title = crate::fl!("op-duplicate-title");
 
         if let Some(new_name) = ctx
@@ -411,19 +440,19 @@ impl FileOperationController {
                 log::error!("show_input_dialog failed: {}", e);
                 None
             })
-            .filter(|name| name != &file_name && !name.is_empty())
+            .filter(|name| name != &display_name && !name.is_empty())
         {
             state.ui.current_op_label = Some(crate::fl!("progress-operation-copy"));
             Self::with_job_manager(state, |fs| {
-                fs.request_duplicate_item(path, new_name, ctx.active_fs, Some(window))
+                fs.request_duplicate_item(path, dest_dir, new_name, ctx.active_fs, Some(window))
             });
         }
         LayoutController::restore_focus(state);
     }
 
     pub fn handle_compress_paths(state: &mut WindowState, window: HWND) {
-        let paths = Self::get_selected_paths(state);
-        if paths.is_empty() {
+        let items = Self::get_selected_items(state);
+        if items.is_empty() {
             return;
         }
 
@@ -434,15 +463,15 @@ impl FileOperationController {
         let ctx = OperationContext::from_state(state);
         let title = crate::fl!("op-compress-title");
 
-        let default_name = if paths.len() == 1 {
-            paths[0]
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string()
+        // 単一選択時の既定名は実名 (`FileItem.name`) を使う。パス由来の `file_name()` は
+        // GD では file_id になってしまうため避ける。
+        let default_name = if items.len() == 1 {
+            items[0].1.clone()
         } else {
             crate::fl!("op-archive-default-name")
         } + ".zip";
+
+        let paths: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
 
         if let Some(archive_name) = ctx
             .dialog_service

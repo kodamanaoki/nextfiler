@@ -403,7 +403,13 @@ impl WritableFileSystem for MockFileSystem {
         Ok(())
     }
 
-    fn duplicate_item(&self, src: &Path, new_name: &str, _: Option<isize>) -> Result<(), AppError> {
+    fn duplicate_item(
+        &self,
+        src: &Path,
+        _dest_dir: &Path,
+        new_name: &str,
+        _: Option<isize>,
+    ) -> Result<(), AppError> {
         self.calls.lock().unwrap().push(CallLog::DuplicateItem(
             src.to_path_buf(),
             new_name.to_string(),

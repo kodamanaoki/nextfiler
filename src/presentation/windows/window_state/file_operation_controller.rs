@@ -333,6 +333,40 @@ mod tests {
         );
     }
 
+    /// #463: 削除確認ダイアログには、パス由来の `file_name()` ではなく `FileItem.name`
+    /// （実名）が渡る。Google Drive のように path が `gdrive://{id}` で表示名と一致しない
+    /// FS でも、不透明な file_id ではなく実ファイル名が表示されることを保証する。
+    #[test]
+    fn test_handle_delete_uses_display_name_not_path() {
+        let (mut state, dialog_service, _fs) = setup_test_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // Set up selection: 表示名と path が一致しない（GD 相当）アイテム
+        let pane = &mut state.ui.pane_manager.panes[0];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        *mock_lv.item_count.lock().unwrap() = 1;
+        mock_lv.checked_indices.lock().unwrap().push(0);
+        pane.active_tab_mut().list_view = Some(mock_lv);
+        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
+            "real_name.txt".to_string(),
+            PathBuf::from("gdrive://opaqueid123"),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+
+        // キャンセルしてもダイアログ呼び出し時の名前は記録される
+        dialog_service.push_delete_confirm_result(false);
+
+        FileOperationController::handle_delete_paths(&mut state, window);
+
+        let names = dialog_service.delete_confirm_names.lock().unwrap().clone();
+        assert_eq!(names, vec!["real_name.txt".to_string()]);
+    }
+
     #[test]
     fn test_handle_rename_success() {
         let (mut state, dialog_service, _fs) = setup_test_state();
