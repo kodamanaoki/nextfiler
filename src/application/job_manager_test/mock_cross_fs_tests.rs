@@ -1,6 +1,7 @@
 use super::super::cross_fs_copy_items;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, ProgressInfo};
+use crate::domain::job_ui::ConflictResolver;
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
 use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
 use std::path::PathBuf;
@@ -8,6 +9,27 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+
+/// テスト用: 進捗 no-op・キャンセル無し・常に Overwrite で `cross_fs_copy_items` を呼ぶ。
+fn run_mock_copy(
+    srcs: Vec<PathBuf>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_dir: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+) -> Result<(), AppError> {
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
+    let (_outcomes, result) = cross_fs_copy_items(
+        srcs,
+        src_fs,
+        dest_dir,
+        dest_fs,
+        &|_| {},
+        None,
+        &mut conflict,
+    );
+    result
+}
 
 /// Helper: a thin newtype wrapper for the destination so src and dest are
 /// distinct instances. `is_same_filesystem` is instance identity (`Arc::ptr_eq`),
@@ -55,15 +77,7 @@ fn test_cross_fs_copy_with_mock_filesystems() {
 
     let dest_dir = PathBuf::from("C:\\dest");
 
-    let result = cross_fs_copy_items(
-        vec![file_path],
-        src_fs,
-        dest_dir.clone(),
-        dest_fs.clone(),
-        &|_| {},
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_mock_copy(vec![file_path], src_fs, dest_dir.clone(), dest_fs.clone());
 
     // Success means data flowed from src through cross_fs_copy_items to dest.
     assert!(result.is_ok(), "cross_fs_copy_items failed: {:?}", result);
@@ -117,15 +131,7 @@ fn test_cross_fs_copy_with_mock_filesystems_data_integrity() {
 
     let dest_dir = PathBuf::from("C:\\dest");
 
-    let result = cross_fs_copy_items(
-        vec![file_path.clone()],
-        src_fs,
-        dest_dir.clone(),
-        dest_fs,
-        &|_| {},
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_mock_copy(vec![file_path.clone()], src_fs, dest_dir.clone(), dest_fs);
 
     assert!(result.is_ok(), "copy failed: {:?}", result);
 
@@ -184,14 +190,16 @@ fn test_cross_fs_copy_cancellation_with_mock() {
     // Pre-set cancellation token to true.
     let token = AtomicBool::new(true);
 
-    let result = cross_fs_copy_items(
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (_outcomes, result) = cross_fs_copy_items(
         vec![file_path],
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
         &|_| {},
         Some(&token),
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
+        &mut conflict,
     );
 
     assert!(
@@ -224,14 +232,16 @@ fn test_cross_fs_copy_per_file_progress() {
         log_clone.lock().unwrap().push(info);
     };
 
-    let result = cross_fs_copy_items(
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, true);
+    let (_outcomes, result) = cross_fs_copy_items(
         vec![file_a, file_b],
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
         &callback,
         None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
+        &mut conflict,
     );
     assert!(result.is_ok(), "copy failed: {:?}", result);
 

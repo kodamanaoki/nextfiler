@@ -1,6 +1,7 @@
 use super::super::{JobManager, cross_fs_copy_items};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem};
+use crate::domain::job_ui::ConflictResolver;
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
 use crate::tests::mocks::{
     CallLog, CapturingFileOperationNotifier, FixedChoiceDelegate, MockFileSystem, MockReadOnlyFs,
@@ -9,6 +10,28 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
+/// テスト用: `cross_fs_copy_items` を固定の上書き選択で呼ぶ。outcomes は破棄して Result を返す。
+fn run_cross_fs_copy(
+    srcs: Vec<PathBuf>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_dir: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+    choice: OverwriteChoice,
+) -> Result<(), AppError> {
+    let ui = FixedChoiceDelegate(choice);
+    let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
+    let (_outcomes, result) = cross_fs_copy_items(
+        srcs,
+        src_fs,
+        dest_dir,
+        dest_fs,
+        &|_| {},
+        None,
+        &mut conflict,
+    );
+    result
+}
 
 /// src と別インスタンスにして cross-FS パスを強制するラッパー。
 /// `is_same_filesystem` はインスタンス同一性（`Arc::ptr_eq`）なので別インスタンスなら必ず異 FS 扱いになる。
@@ -62,14 +85,12 @@ fn test_cross_fs_copy_conflict_skip() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(src);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
 
-    let result = cross_fs_copy_items(
+    let result = run_cross_fs_copy(
         vec![file_path],
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
-        &|_| {},
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Skip),
+        OverwriteChoice::Skip,
     );
     assert!(result.is_ok());
     assert!(
@@ -98,14 +119,12 @@ fn test_cross_fs_copy_conflict_skip_all() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(src);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
 
-    let result = cross_fs_copy_items(
+    let result = run_cross_fs_copy(
         vec![file1, file2],
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
-        &|_| {},
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::SkipAll),
+        OverwriteChoice::SkipAll,
     );
     assert!(result.is_ok());
     assert!(
@@ -134,14 +153,12 @@ fn test_cross_fs_copy_conflict_overwrite_all() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(src);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
 
-    let result = cross_fs_copy_items(
+    let result = run_cross_fs_copy(
         vec![file1, file2],
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
-        &|_| {},
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::OverwriteAll),
+        OverwriteChoice::OverwriteAll,
     );
     assert!(result.is_ok());
     let writes = open_write_paths(&dest_inner.get_calls());
@@ -166,14 +183,12 @@ fn test_cross_fs_copy_conflict_cancel() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(src);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
 
-    let result = cross_fs_copy_items(
+    let result = run_cross_fs_copy(
         vec![file_path],
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
-        &|_| {},
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Cancel),
+        OverwriteChoice::Cancel,
     );
     assert!(matches!(result, Err(AppError::OperationCancelled)));
 }
@@ -192,14 +207,12 @@ fn test_cross_fs_copy_src_read_failure() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(src);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
 
-    let result = cross_fs_copy_items(
+    let result = run_cross_fs_copy(
         vec![file_path],
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
-        &|_| {},
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
+        OverwriteChoice::Overwrite,
     );
     assert!(result.is_err());
 }
@@ -220,14 +233,12 @@ fn test_cross_fs_copy_dest_write_failure() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(src);
     let dest_fs: Arc<dyn FileSystem> = Arc::new(DestMockFs(dest_inner.clone()));
 
-    let result = cross_fs_copy_items(
+    let result = run_cross_fs_copy(
         vec![file_path],
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
-        &|_| {},
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
+        OverwriteChoice::Overwrite,
     );
     assert!(result.is_err());
 }

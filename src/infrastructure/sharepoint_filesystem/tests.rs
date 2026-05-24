@@ -1,5 +1,6 @@
 use super::*;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
+use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use mockito::Server;
 use std::sync::Arc;
 
@@ -444,7 +445,9 @@ fn test_move_items_progress_callback() {
         call_count_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     };
 
-    fs.move_items(&[src1, src2], dest, None, None, Some(&cb), None)
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, true);
+    fs.move_items(&[src1, src2], dest, None, &mut conflict, Some(&cb), None)
         .unwrap();
 
     // Fix B により各ファイルの開始時(0%)と完了時の2回ずつ、合計4回呼ばれる
@@ -465,7 +468,16 @@ fn test_move_items_cancellation() {
     let fs = create_test_fs(&server.url());
 
     let cancel = std::sync::atomic::AtomicBool::new(true);
-    let result = fs.move_items(&[src1, src2], dest, None, None, None, Some(&cancel));
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, true);
+    let result = fs.move_items(
+        &[src1, src2],
+        dest,
+        None,
+        &mut conflict,
+        None,
+        Some(&cancel),
+    );
 
     assert!(
         matches!(

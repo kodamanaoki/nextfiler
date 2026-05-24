@@ -3,6 +3,7 @@ use crate::application::auth_service::AuthService;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, ProgressInfo};
+use crate::domain::job_ui::ConflictResolver;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
@@ -80,6 +81,27 @@ fn register_drive_mocks(server: &mut mockito::Server) -> (mockito::Mock, mockito
 
 fn no_op_progress(_: ProgressInfo) {}
 
+/// テスト用: 進捗 no-op・キャンセル無し・常に Overwrite で `cross_fs_copy_items` を呼ぶ。
+fn run_sp_copy(
+    srcs: Vec<PathBuf>,
+    src_fs: Arc<dyn FileSystem>,
+    dest_dir: PathBuf,
+    dest_fs: Arc<dyn FileSystem>,
+) -> Result<(), AppError> {
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, srcs.len() > 1);
+    let (_outcomes, result) = cross_fs_copy_items(
+        srcs,
+        src_fs,
+        dest_dir,
+        dest_fs,
+        &no_op_progress,
+        None,
+        &mut conflict,
+    );
+    result
+}
+
 // ---- Test 1: small file (simple PUT path) ----
 
 #[test]
@@ -102,15 +124,7 @@ fn test_cross_fs_copy_small_file() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(create_sp_fs(&base_url));
 
     let dest_dir = PathBuf::from("testsite|testdrive|dest");
-    let result = cross_fs_copy_items(
-        vec![src_file],
-        src_fs,
-        dest_dir,
-        dest_fs,
-        &no_op_progress,
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_sp_copy(vec![src_file], src_fs, dest_dir, dest_fs);
 
     assert!(result.is_ok(), "copy failed: {:?}", result);
     put_mock.assert();
@@ -152,15 +166,7 @@ fn test_cross_fs_copy_large_file() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(create_sp_fs(&base_url));
 
     let dest_dir = PathBuf::from("testsite|testdrive|dest");
-    let result = cross_fs_copy_items(
-        vec![src_file],
-        src_fs,
-        dest_dir,
-        dest_fs,
-        &no_op_progress,
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_sp_copy(vec![src_file], src_fs, dest_dir, dest_fs);
 
     assert!(result.is_ok(), "large file copy failed: {:?}", result);
     session_mock.assert();
@@ -200,15 +206,7 @@ fn test_cross_fs_copy_directory_recursion() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(create_sp_fs(&base_url));
 
     let dest_dir = PathBuf::from("testsite|testdrive|dest");
-    let result = cross_fs_copy_items(
-        vec![dir.path().join("subdir")],
-        src_fs,
-        dest_dir,
-        dest_fs,
-        &no_op_progress,
-        None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
-    );
+    let result = run_sp_copy(vec![dir.path().join("subdir")], src_fs, dest_dir, dest_fs);
 
     assert!(result.is_ok(), "directory copy failed: {:?}", result);
     mkdir_mock.assert();
@@ -242,14 +240,16 @@ fn test_cross_fs_copy_cancellation() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(create_sp_fs(&base_url));
 
     let dest_dir = PathBuf::from("testsite|testdrive|dest");
-    let result = cross_fs_copy_items(
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (_outcomes, result) = cross_fs_copy_items(
         vec![src_file],
         src_fs,
         dest_dir,
         dest_fs,
         &no_op_progress,
         Some(&token),
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
+        &mut conflict,
     );
 
     assert!(
@@ -291,14 +291,16 @@ fn test_cross_fs_copy_progress_callbacks() {
     let dest_fs: Arc<dyn FileSystem> = Arc::new(create_sp_fs(&base_url));
 
     let dest_dir = PathBuf::from("testsite|testdrive|dest");
-    let result = cross_fs_copy_items(
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let mut conflict = ConflictResolver::new(&ui, false);
+    let (_outcomes, result) = cross_fs_copy_items(
         vec![src_file],
         src_fs,
         dest_dir,
         dest_fs,
         &callback,
         None,
-        &FixedChoiceDelegate(OverwriteChoice::Overwrite),
+        &mut conflict,
     );
 
     assert!(result.is_ok(), "copy failed: {:?}", result);

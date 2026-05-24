@@ -233,14 +233,15 @@ pub trait WritableFileSystem: Send + Sync {
     /// batch copy
     ///
     /// `owner` はネイティブ操作（Win32 `IFileOperation` 等）へ渡す親ウィンドウハンドル。
-    /// `ui` はコピー先に同名ファイルが存在したときの上書き確認を委譲する先（クラウド FS で使用。
-    /// ネイティブ FS は自前の競合 UI を持つため無視してよい）。
+    /// `conflict` はコピー先に同名ファイルが存在したときの上書き確認を委譲する先（クラウド FS で
+    /// 使用。ネイティブ FS は自前の競合 UI を持つため無視してよい）。ジョブ側で 1 つ生成した
+    /// `ConflictResolver` を注入することで、「すべて上書き/スキップ」状態をジョブ横断で共有する。
     fn copy_items(
         &self,
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
-        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError>;
@@ -253,7 +254,7 @@ pub trait WritableFileSystem: Send + Sync {
         srcs: &[PathBuf],
         dest: &Path,
         owner: Option<isize>,
-        ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError>;

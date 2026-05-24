@@ -1,0 +1,319 @@
+//! per-item FS 化（Issue #457）の検証。
+//!
+//! `CopyJob` / `MoveJob` は `items: Vec<(PathBuf, Arc<dyn FileSystem>)>` を受け取り、出所 FS の
+//! インスタンス同一性でグループ化して「ネイティブ一括」/「ストリーミング逐次」へ振り分ける。
+//! ジョブ単位で 1 つの `ConflictResolver` を共有し、項目単位の結果（`ItemOutcome`）を記録する。
+
+use super::super::{
+    CopyJob, FileJob, ItemOutcome, ItemOutcomeKind, JobContext, MoveJob, cross_fs_copy_items,
+};
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileItem, FileSystem, FileType, ProgressInfo};
+use crate::domain::job_ui::{ConflictResolver, JobUiDelegate, OverwriteChoice};
+use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// 呼び出し回数を数え、固定の choice を返すテスト用 delegate。
+struct CountingDelegate {
+    choice: OverwriteChoice,
+    calls: AtomicUsize,
+}
+
+impl CountingDelegate {
+    fn new(choice: OverwriteChoice) -> Self {
+        Self {
+            choice,
+            calls: AtomicUsize::new(0),
+        }
+    }
+    fn count(&self) -> usize {
+        self.calls.load(Ordering::Relaxed)
+    }
+}
+
+impl JobUiDelegate for CountingDelegate {
+    fn ask_overwrite(&self, _file_name: &str, _multiple: bool) -> OverwriteChoice {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.choice
+    }
+}
+
+/// ジョブを 1 件実行する（進捗 no-op・キャンセル無し）。
+fn run_job(job: impl FileJob, ui: &dyn JobUiDelegate) -> Result<(), AppError> {
+    let progress = |_: ProgressInfo| {};
+    let cancel = AtomicBool::new(false);
+    let ctx = JobContext {
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui,
+    };
+    job.execute(&ctx)
+}
+
+fn delete_call_paths(calls: &[CallLog]) -> Vec<Vec<PathBuf>> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            CallLog::DeleteItems(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// -------------------------------------------------------------------------
+// グルーピングと振り分け: 同一ジョブ内で「ネイティブ」と「ストリーミング」を併用
+// -------------------------------------------------------------------------
+#[test]
+fn copy_job_groups_by_src_fs_and_dispatches() {
+    // fs_a は宛先と同一インスタンス（→ ネイティブ copy_items）。
+    // fs_b は別インスタンス（→ ストリーミング: fs_b で open_read、宛先 fs_a で open_write）。
+    let fs_a_inner = MockFileSystem::new(vec![]);
+    let fs_a_calls = fs_a_inner.calls.clone();
+    let fs_a: Arc<dyn FileSystem> = Arc::new(fs_a_inner);
+
+    let fs_b_inner = MockFileSystem::new(vec![]);
+    let p_native = PathBuf::from("C:\\a\\native.txt");
+    let p_stream = PathBuf::from("C:\\b\\stream.txt");
+    fs_b_inner.set_read_data(p_stream.clone(), b"streamed".to_vec());
+    let fs_b_calls = fs_b_inner.calls.clone();
+    let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
+
+    let items = vec![
+        (p_native.clone(), fs_a.clone()),
+        (p_stream.clone(), fs_b.clone()),
+    ];
+    let job = CopyJob {
+        items,
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs: fs_a.clone(),
+        hwnd: None,
+    };
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let res = run_job(job, &ui);
+    assert!(res.is_ok(), "copy job failed: {:?}", res);
+
+    let a = fs_a_calls.lock().unwrap();
+    assert!(
+        a.iter()
+            .any(|c| matches!(c, CallLog::CopyItems(srcs, _) if srcs == &vec![p_native.clone()])),
+        "ネイティブグループは copy_items([native]) を呼ぶべき: {:?}",
+        *a
+    );
+    assert!(
+        a.iter().any(|c| matches!(c, CallLog::OpenWrite(_))),
+        "ストリーミンググループは宛先 FS で open_write するべき: {:?}",
+        *a
+    );
+
+    let b = fs_b_calls.lock().unwrap();
+    assert!(
+        b.iter()
+            .any(|c| matches!(c, CallLog::OpenRead(p) if p == &p_stream)),
+        "ストリーミンググループは出所 FS で open_read するべき: {:?}",
+        *b
+    );
+    assert!(
+        !b.iter().any(|c| matches!(c, CallLog::CopyItems(_, _))),
+        "別インスタンスの fs_b でネイティブ copy_items は呼ばれないべき: {:?}",
+        *b
+    );
+}
+
+// -------------------------------------------------------------------------
+// 共有 ConflictResolver: 「すべて上書き」が複数グループ・複数 FS を跨いで一貫する
+// -------------------------------------------------------------------------
+#[test]
+fn overwrite_all_is_shared_across_streaming_groups() {
+    // 宛先には両ファイルが既存 → どちらも競合する。
+    let dest_inner = MockFileSystem::new(vec!["C:\\dest\\one.txt", "C:\\dest\\two.txt"]);
+    let dest_calls = dest_inner.calls.clone();
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(dest_inner);
+
+    // p1 と p2 は別々の出所 FS インスタンス → 2 つのストリーミンググループになる。
+    let src_b = MockFileSystem::new(vec![]);
+    let p1 = PathBuf::from("C:\\b\\one.txt");
+    src_b.set_read_data(p1.clone(), b"one".to_vec());
+    let fs_b: Arc<dyn FileSystem> = Arc::new(src_b);
+
+    let src_c = MockFileSystem::new(vec![]);
+    let p2 = PathBuf::from("C:\\c\\two.txt");
+    src_c.set_read_data(p2.clone(), b"two".to_vec());
+    let fs_c: Arc<dyn FileSystem> = Arc::new(src_c);
+
+    let items = vec![(p1, fs_b), (p2, fs_c)];
+    let job = CopyJob {
+        items,
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs: dest_fs.clone(),
+        hwnd: None,
+    };
+
+    let ui = CountingDelegate::new(OverwriteChoice::OverwriteAll);
+    let res = run_job(job, &ui);
+    assert!(res.is_ok(), "copy job failed: {:?}", res);
+
+    assert_eq!(
+        ui.count(),
+        1,
+        "OverwriteAll は最初の 1 回だけ尋ね、グループを跨いで共有されるべき"
+    );
+
+    let d = dest_calls.lock().unwrap();
+    let writes = d
+        .iter()
+        .filter(|c| matches!(c, CallLog::OpenWrite(_)))
+        .count();
+    assert_eq!(
+        writes, 2,
+        "両ファイルが上書き（書き込み）されるべき: {:?}",
+        *d
+    );
+}
+
+// -------------------------------------------------------------------------
+// Move 部分失敗: コピー成功項目のみ削除する
+// -------------------------------------------------------------------------
+#[test]
+fn move_deletes_only_copied_items_on_partial_failure() {
+    let dest_inner = MockFileSystem::new(vec![]);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(dest_inner);
+
+    let src_inner = MockFileSystem::new(vec![]);
+    let ok_item = PathBuf::from("C:\\src\\ok.txt");
+    let bad_item = PathBuf::from("C:\\src\\bad.txt");
+    // ok_item は read_data あり → コピー成功。bad_item は read_data 無し → open_read 失敗。
+    src_inner.set_read_data(ok_item.clone(), b"ok".to_vec());
+    let src_calls = src_inner.calls.clone();
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+
+    let items = vec![
+        (ok_item.clone(), src_fs.clone()),
+        (bad_item.clone(), src_fs.clone()),
+    ];
+    let job = MoveJob {
+        items,
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs: dest_fs.clone(),
+        hwnd: None,
+    };
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let res = run_job(job, &ui);
+    assert!(
+        res.is_err(),
+        "bad item のコピー失敗で move は Err になるべき"
+    );
+
+    let deletes = delete_call_paths(&src_calls.lock().unwrap());
+    assert_eq!(
+        deletes,
+        vec![vec![ok_item.clone()]],
+        "コピー成功した ok_item のみ削除されるべき: {:?}",
+        deletes
+    );
+    assert!(
+        !deletes.iter().any(|d| d.contains(&bad_item)),
+        "コピー失敗した bad_item は削除されてはならない: {:?}",
+        deletes
+    );
+}
+
+// -------------------------------------------------------------------------
+// Move データ消失防止: 配下ファイルがスキップされた出所ディレクトリは削除しない
+// （クロスFS move で未コピー項目を失わないこと。レビュー P1 の回帰テスト）
+// -------------------------------------------------------------------------
+#[test]
+fn move_does_not_delete_directory_when_child_is_skipped() {
+    // 宛先に C:\dest\dir\same.txt が既存 → 配下 same.txt が競合する。
+    let dest_inner = MockFileSystem::new(vec!["C:\\dest\\dir\\same.txt"]);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(dest_inner);
+
+    let src_inner = MockFileSystem::new(vec![]);
+    let dir = PathBuf::from("C:\\src\\dir");
+    let child = PathBuf::from("C:\\src\\dir\\same.txt");
+    src_inner.mark_as_dir(dir.clone());
+    src_inner.set_directory_listing(
+        dir.clone(),
+        vec![FileItem::new(
+            "same.txt".to_string(),
+            child.clone(),
+            FileType::File,
+            4,
+            None,
+            0,
+        )],
+    );
+    src_inner.set_read_data(child.clone(), b"data".to_vec());
+    let src_calls = src_inner.calls.clone();
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+
+    let items = vec![(dir.clone(), src_fs.clone())];
+    let job = MoveJob {
+        items,
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs: dest_fs.clone(),
+        hwnd: None,
+    };
+
+    // 配下の競合で Skip を選択。
+    let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
+    let res = run_job(job, &ui);
+    assert!(res.is_ok(), "skip は成功扱いになるべき: {:?}", res);
+
+    let deletes = delete_call_paths(&src_calls.lock().unwrap());
+    assert!(
+        deletes.is_empty(),
+        "配下がスキップされた出所ディレクトリは削除されてはならない: {:?}",
+        deletes
+    );
+}
+
+// -------------------------------------------------------------------------
+// 項目単位の結果記録: cross_fs_copy_items が Copied / Skipped を返す
+// -------------------------------------------------------------------------
+#[test]
+fn cross_fs_records_per_item_outcomes() {
+    // 宛先に dup.txt が既存 → 競合（Skip 選択）。fresh.txt は競合なし → コピー。
+    let dest_inner = MockFileSystem::new(vec!["C:\\dest\\dup.txt"]);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(dest_inner);
+
+    let src_inner = MockFileSystem::new(vec![]);
+    let dup = PathBuf::from("C:\\src\\dup.txt");
+    let fresh = PathBuf::from("C:\\src\\fresh.txt");
+    src_inner.set_read_data(dup.clone(), b"dup".to_vec());
+    src_inner.set_read_data(fresh.clone(), b"fresh".to_vec());
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Skip);
+    let mut conflict = ConflictResolver::new(&ui, true);
+    let (outcomes, result) = cross_fs_copy_items(
+        vec![dup.clone(), fresh.clone()],
+        src_fs,
+        PathBuf::from("C:\\dest"),
+        dest_fs,
+        &|_| {},
+        None,
+        &mut conflict,
+    );
+
+    assert!(result.is_ok(), "copy failed: {:?}", result);
+    assert_eq!(
+        outcomes,
+        vec![
+            ItemOutcome {
+                src: dup,
+                kind: ItemOutcomeKind::Skipped,
+            },
+            ItemOutcome {
+                src: fresh,
+                kind: ItemOutcomeKind::Copied {
+                    dest: PathBuf::from("C:\\dest\\fresh.txt"),
+                },
+            },
+        ],
+        "項目単位の結果（Skipped / Copied）が順に記録されるべき"
+    );
+}

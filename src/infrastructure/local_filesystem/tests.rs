@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::domain::file_system::{FileSystem, FileType};
+use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use std::fs::File;
 use std::path::Path;
 use std::time::SystemTime;
@@ -174,11 +175,13 @@ fn test_copy_items() {
     std::fs::create_dir(&dest_dir).expect("Failed to create dest dir");
 
     let fs = LocalFileSystem::new();
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
     fs.copy_items(
         std::slice::from_ref(&file_path),
         &dest_dir,
         None,
-        None,
+        &mut conflict,
         None,
         None,
     )
@@ -202,11 +205,13 @@ fn test_copy_items_to_nonexistent_dest() {
     // 事前に dest_dir を作成しない
 
     let fs = LocalFileSystem::new();
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
     let result = fs.copy_items(
         std::slice::from_ref(&file_path),
         &dest_dir,
         None,
-        None,
+        &mut conflict,
         None,
         None,
     );
@@ -231,11 +236,13 @@ fn test_copy_items_to_nonexistent_dest_with_trailing_slash() {
     let dest_dir = std::path::PathBuf::from(dest_dir_str);
 
     let fs = LocalFileSystem::new();
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
     let result = fs.copy_items(
         std::slice::from_ref(&file_path),
         &dest_dir,
         None,
-        None,
+        &mut conflict,
         None,
         None,
     );
@@ -257,11 +264,13 @@ fn test_move_items() {
     std::fs::create_dir(&dest_dir).expect("Failed to create dest dir");
 
     let fs = LocalFileSystem::new();
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
     fs.move_items(
         std::slice::from_ref(&file_path),
         &dest_dir,
         None,
-        None,
+        &mut conflict,
         None,
         None,
     )

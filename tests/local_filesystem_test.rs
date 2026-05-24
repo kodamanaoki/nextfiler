@@ -1,4 +1,5 @@
 use nextfiler::domain::file_system::{FileSystem, WritableFileSystem};
+use nextfiler::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
 use std::fs;
 use tempfile::tempdir;
@@ -80,8 +81,17 @@ fn test_local_fs_rename_and_move() {
     // Move
     let sub = root_path.join("sub");
     fs::create_dir(&sub).unwrap();
-    fs.move_items(std::slice::from_ref(&dest), &sub, None, None, None, None)
-        .expect("Failed to move");
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
+    fs.move_items(
+        std::slice::from_ref(&dest),
+        &sub,
+        None,
+        &mut conflict,
+        None,
+        None,
+    )
+    .expect("Failed to move");
     assert!(!dest.exists());
     assert!(sub.join("dest.txt").exists());
     uninit_com();
@@ -100,11 +110,13 @@ fn test_local_fs_copy() {
     let dest_dir = root_path.join("backup");
     fs::create_dir(&dest_dir).unwrap();
 
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
     fs.copy_items(
         std::slice::from_ref(&src),
         &dest_dir,
         None,
-        None,
+        &mut conflict,
         None,
         None,
     )

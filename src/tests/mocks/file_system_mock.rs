@@ -336,7 +336,7 @@ impl WritableFileSystem for MockFileSystem {
         driver_srcs: &[PathBuf],
         dest: &Path,
         _: Option<isize>,
-        _ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        _conflict: &mut crate::domain::job_ui::ConflictResolver,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
@@ -372,7 +372,7 @@ impl WritableFileSystem for MockFileSystem {
         driver_srcs: &[PathBuf],
         dest: &Path,
         _: Option<isize>,
-        _ui: Option<&dyn crate::domain::job_ui::JobUiDelegate>,
+        _conflict: &mut crate::domain::job_ui::ConflictResolver,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
