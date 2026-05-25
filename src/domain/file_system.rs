@@ -222,9 +222,15 @@ pub trait WritableFileSystem: Send + Sync {
     fn rename(&self, target: &Path, new_name: &str, owner: Option<isize>) -> Result<(), AppError>;
 
     /// batch delete
+    ///
+    /// `names` は `paths` と同順の表示名（`names[i]` が `paths[i]` の実名）。進捗ダイアログに
+    /// 出す名前として使う。階層パスの FS は `paths` から `file_name()` で実名を導けるため無視
+    /// してよいが、Google Drive はフラットな `gdrive://{id}` パスから実名を復元できないため、
+    /// 選択時点で保持していた実名をここで受け取り進捗に表示する（#467）。
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
@@ -236,9 +242,13 @@ pub trait WritableFileSystem: Send + Sync {
     /// `conflict` はコピー先に同名ファイルが存在したときの上書き確認を委譲する先（クラウド FS で
     /// 使用。ネイティブ FS は自前の競合 UI を持つため無視してよい）。ジョブ側で 1 つ生成した
     /// `ConflictResolver` を注入することで、「すべて上書き/スキップ」状態をジョブ横断で共有する。
+    ///
+    /// `names` は `srcs` と同順の表示名。意味は [`delete_items`](Self::delete_items) と同じ（#467）。
+    #[allow(clippy::too_many_arguments)]
     fn copy_items(
         &self,
         srcs: &[PathBuf],
+        names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -249,9 +259,11 @@ pub trait WritableFileSystem: Send + Sync {
     /// batch move
     ///
     /// 引数の意味は [`copy_items`](Self::copy_items) と同じ。
+    #[allow(clippy::too_many_arguments)]
     fn move_items(
         &self,
         srcs: &[PathBuf],
+        names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,

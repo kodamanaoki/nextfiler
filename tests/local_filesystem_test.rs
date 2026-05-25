@@ -56,7 +56,7 @@ fn test_local_fs_basic_ops() {
     assert!(!item.file_type.is_dir());
 
     // 6. 削除
-    fs.delete_items(std::slice::from_ref(&file_path), None, None, None)
+    fs.delete_items(std::slice::from_ref(&file_path), None, None, None, None)
         .expect("Failed to delete file");
     assert!(!file_path.exists());
     uninit_com();
@@ -85,6 +85,7 @@ fn test_local_fs_rename_and_move() {
     let mut conflict = ConflictResolver::new(&noop, false);
     fs.move_items(
         std::slice::from_ref(&dest),
+        None,
         &sub,
         None,
         &mut conflict,
@@ -114,6 +115,7 @@ fn test_local_fs_copy() {
     let mut conflict = ConflictResolver::new(&noop, false);
     fs.copy_items(
         std::slice::from_ref(&src),
+        None,
         &dest_dir,
         None,
         &mut conflict,

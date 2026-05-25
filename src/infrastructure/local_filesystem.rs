@@ -126,6 +126,8 @@ impl WritableFileSystem for LocalFileSystem {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        // ローカル FS は paths から file_name() で実名を導けるため names は使わない（#467）
+        _names: Option<&[String]>,
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
@@ -136,6 +138,7 @@ impl WritableFileSystem for LocalFileSystem {
     fn copy_items(
         &self,
         srcs: &[PathBuf],
+        _names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
         // ローカル FS は Win32 IFileOperation が自前で競合 UI を表示するため delegate は使わない
@@ -149,6 +152,7 @@ impl WritableFileSystem for LocalFileSystem {
     fn move_items(
         &self,
         srcs: &[PathBuf],
+        _names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
         _conflict: &mut crate::domain::job_ui::ConflictResolver,

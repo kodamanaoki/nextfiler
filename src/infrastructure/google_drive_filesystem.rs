@@ -150,35 +150,55 @@ impl WritableFileSystem for GoogleDriveFileSystem {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
         _owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        block_on_async(self.delete_items_async(paths, progress_callback, cancellation_token))?
+        block_on_async(self.delete_items_async(
+            paths,
+            names,
+            progress_callback,
+            cancellation_token,
+        ))?
     }
 
     fn copy_items(
         &self,
         srcs: &[PathBuf],
+        names: Option<&[String]>,
         dest: &Path,
         _owner: Option<isize>,
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        block_on_async(self.copy_items_async(srcs, dest, progress_callback, cancellation_token))?
+        block_on_async(self.copy_items_async(
+            srcs,
+            names,
+            dest,
+            progress_callback,
+            cancellation_token,
+        ))?
     }
 
     fn move_items(
         &self,
         srcs: &[PathBuf],
+        names: Option<&[String]>,
         dest: &Path,
         _owner: Option<isize>,
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        block_on_async(self.move_items_async(srcs, dest, progress_callback, cancellation_token))?
+        block_on_async(self.move_items_async(
+            srcs,
+            names,
+            dest,
+            progress_callback,
+            cancellation_token,
+        ))?
     }
 
     fn duplicate_item(

@@ -330,6 +330,8 @@ impl WritableFileSystem for OneDriveFileSystem {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        // OneDrive は paths から file_name() で実名を導けるため names は使わない（#467）
+        _names: Option<&[String]>,
         _owner: Option<isize>,
         _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
@@ -370,6 +372,7 @@ impl WritableFileSystem for OneDriveFileSystem {
     fn copy_items(
         &self,
         srcs: &[PathBuf],
+        _names: Option<&[String]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -419,6 +422,7 @@ impl WritableFileSystem for OneDriveFileSystem {
     fn move_items(
         &self,
         srcs: &[PathBuf],
+        _names: Option<&[String]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,

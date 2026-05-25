@@ -111,7 +111,7 @@ fn test_request_delete_items() {
         PathBuf::from("C:\\test\\file1.txt"),
         PathBuf::from("C:\\test\\file2.txt"),
     ];
-    service.request_delete_items(targets.clone(), fs.clone(), None);
+    service.request_delete_items(targets.clone(), vec![], fs.clone(), None);
 
     thread::sleep(Duration::from_millis(100));
 
@@ -140,7 +140,14 @@ fn test_request_copy_items() {
 
     let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
     let dst = PathBuf::from("C:\\dst");
-    service.request_copy_items(srcs.clone(), fs.clone(), dst.clone(), fs.clone(), None);
+    service.request_copy_items(
+        srcs.clone(),
+        vec![],
+        fs.clone(),
+        dst.clone(),
+        fs.clone(),
+        None,
+    );
 
     thread::sleep(Duration::from_millis(100));
 
@@ -172,7 +179,14 @@ fn test_request_move_items() {
 
     let srcs = vec![PathBuf::from("C:\\src\\file1.txt")];
     let dst = PathBuf::from("C:\\dst");
-    service.request_move_items(srcs.clone(), fs.clone(), dst.clone(), fs.clone(), None);
+    service.request_move_items(
+        srcs.clone(),
+        vec![],
+        fs.clone(),
+        dst.clone(),
+        fs.clone(),
+        None,
+    );
 
     thread::sleep(Duration::from_millis(100));
 
@@ -400,8 +414,9 @@ fn test_request_empty_lists_no_call() {
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
-    service.request_delete_items(vec![], fs.clone(), None);
+    service.request_delete_items(vec![], vec![], fs.clone(), None);
     service.request_copy_items(
+        vec![],
         vec![],
         fs.clone(),
         PathBuf::from("C:\\dst"),
@@ -409,6 +424,7 @@ fn test_request_empty_lists_no_call() {
         None,
     );
     service.request_move_items(
+        vec![],
         vec![],
         fs.clone(),
         PathBuf::from("C:\\dst"),
@@ -489,7 +505,7 @@ fn test_permission_denied_error() {
     let target_path = PathBuf::from("C:\\test\\protected");
     fs.set_error(target_path.clone(), "Permission denied".to_string());
 
-    service.request_delete_items(vec![target_path], fs.clone(), None);
+    service.request_delete_items(vec![target_path], vec![], fs.clone(), None);
 
     thread::sleep(Duration::from_millis(100));
 
@@ -533,7 +549,7 @@ fn test_locked_file_error() {
     let locked_file = PathBuf::from("C:\\test\\locked.txt");
     fs.set_error(locked_file.clone(), "File is locked".to_string());
 
-    service.request_delete_items(vec![locked_file], fs.clone(), None);
+    service.request_delete_items(vec![locked_file], vec![], fs.clone(), None);
 
     thread::sleep(Duration::from_millis(100));
 
@@ -565,6 +581,7 @@ fn test_error_notification_op_types_for_critical_ops() {
     // Copy error
     service.request_copy_items(
         vec![PathBuf::from("C:\\src.txt")],
+        vec![],
         fs.clone(),
         PathBuf::from("C:\\dst"),
         fs.clone(),
@@ -575,6 +592,7 @@ fn test_error_notification_op_types_for_critical_ops() {
     // Move error
     service.request_move_items(
         vec![PathBuf::from("C:\\src.txt")],
+        vec![],
         fs.clone(),
         PathBuf::from("C:\\dst"),
         fs.clone(),

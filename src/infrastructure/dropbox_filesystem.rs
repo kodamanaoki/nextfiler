@@ -109,6 +109,8 @@ impl WritableFileSystem for DropboxFileSystem {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        // Dropbox は paths から file_name() で実名を導けるため names は使わない（#467）
+        _names: Option<&[String]>,
         _owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
@@ -119,6 +121,7 @@ impl WritableFileSystem for DropboxFileSystem {
     fn copy_items(
         &self,
         srcs: &[PathBuf],
+        _names: Option<&[String]>,
         dest: &Path,
         _owner: Option<isize>,
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -131,6 +134,7 @@ impl WritableFileSystem for DropboxFileSystem {
     fn move_items(
         &self,
         srcs: &[PathBuf],
+        _names: Option<&[String]>,
         dest: &Path,
         _owner: Option<isize>,
         _conflict: &mut crate::domain::job_ui::ConflictResolver,

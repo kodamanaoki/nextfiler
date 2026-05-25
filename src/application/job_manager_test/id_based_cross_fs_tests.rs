@@ -113,15 +113,18 @@ impl WritableFileSystem for GdMockFs {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
         owner: Option<isize>,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        self.inner.delete_items(paths, owner, progress, cancel)
+        self.inner
+            .delete_items(paths, names, owner, progress, cancel)
     }
     fn copy_items(
         &self,
         srcs: &[PathBuf],
+        names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -129,11 +132,12 @@ impl WritableFileSystem for GdMockFs {
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         self.inner
-            .copy_items(srcs, dest, owner, conflict, progress, cancel)
+            .copy_items(srcs, names, dest, owner, conflict, progress, cancel)
     }
     fn move_items(
         &self,
         srcs: &[PathBuf],
+        names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -141,7 +145,7 @@ impl WritableFileSystem for GdMockFs {
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         self.inner
-            .move_items(srcs, dest, owner, conflict, progress, cancel)
+            .move_items(srcs, names, dest, owner, conflict, progress, cancel)
     }
     fn duplicate_item(
         &self,

@@ -388,6 +388,8 @@ impl WritableFileSystem for SharePointFileSystem {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        // SharePoint は paths から file_name() で実名を導けるため names は使わない（#467）
+        _names: Option<&[String]>,
         _owner: Option<isize>,
         _progress_callback: Option<
             &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
@@ -428,6 +430,7 @@ impl WritableFileSystem for SharePointFileSystem {
     fn copy_items(
         &self,
         srcs: &[PathBuf],
+        _names: Option<&[String]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -478,6 +481,7 @@ impl WritableFileSystem for SharePointFileSystem {
     fn move_items(
         &self,
         srcs: &[PathBuf],
+        _names: Option<&[String]>,
         dest: &Path,
         _owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,

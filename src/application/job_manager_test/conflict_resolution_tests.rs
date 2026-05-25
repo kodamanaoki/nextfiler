@@ -265,6 +265,7 @@ fn test_cross_fs_move_copy_ok_delete_fails() {
 
     service.request_move_items(
         vec![file_path],
+        vec![],
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
@@ -299,6 +300,7 @@ fn test_request_copy_readonly_dest() {
 
     service.request_copy_items(
         vec![file_path],
+        vec![],
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,
@@ -333,6 +335,7 @@ fn test_request_move_readonly_dest() {
 
     service.request_move_items(
         vec![file_path],
+        vec![],
         src_fs,
         PathBuf::from("C:\\dest"),
         dest_fs,

@@ -53,15 +53,17 @@ impl WritableFileSystem for OdMockFs {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
         owner: Option<isize>,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
-        self.0.delete_items(paths, owner, progress, cancel)
+        self.0.delete_items(paths, names, owner, progress, cancel)
     }
     fn copy_items(
         &self,
         srcs: &[PathBuf],
+        names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -69,11 +71,12 @@ impl WritableFileSystem for OdMockFs {
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         self.0
-            .copy_items(srcs, dest, owner, conflict, progress, cancel)
+            .copy_items(srcs, names, dest, owner, conflict, progress, cancel)
     }
     fn move_items(
         &self,
         srcs: &[PathBuf],
+        names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -81,7 +84,7 @@ impl WritableFileSystem for OdMockFs {
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<(), AppError> {
         self.0
-            .move_items(srcs, dest, owner, conflict, progress, cancel)
+            .move_items(srcs, names, dest, owner, conflict, progress, cancel)
     }
     fn duplicate_item(
         &self,
@@ -255,33 +258,36 @@ fn test_onedrive_to_sharepoint_copy() {
         fn delete_items(
             &self,
             paths: &[PathBuf],
+            names: Option<&[String]>,
             o: Option<isize>,
             p: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             c: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<(), AppError> {
-            self.0.delete_items(paths, o, p, c)
+            self.0.delete_items(paths, names, o, p, c)
         }
         fn copy_items(
             &self,
             srcs: &[PathBuf],
+            names: Option<&[String]>,
             dest: &Path,
             o: Option<isize>,
             conflict: &mut crate::domain::job_ui::ConflictResolver,
             p: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             c: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<(), AppError> {
-            self.0.copy_items(srcs, dest, o, conflict, p, c)
+            self.0.copy_items(srcs, names, dest, o, conflict, p, c)
         }
         fn move_items(
             &self,
             srcs: &[PathBuf],
+            names: Option<&[String]>,
             dest: &Path,
             o: Option<isize>,
             conflict: &mut crate::domain::job_ui::ConflictResolver,
             p: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             c: Option<&std::sync::atomic::AtomicBool>,
         ) -> Result<(), AppError> {
-            self.0.move_items(srcs, dest, o, conflict, p, c)
+            self.0.move_items(srcs, names, dest, o, conflict, p, c)
         }
         fn duplicate_item(
             &self,
@@ -384,6 +390,7 @@ fn test_local_to_onedrive_move() {
     // コピー成功後、ソースを削除（移動のシミュレーション）
     let delete_result = src_fs.as_writable().unwrap().delete_items(
         std::slice::from_ref(&file_path),
+        None,
         None,
         None,
         None,

@@ -56,15 +56,17 @@ impl WritableFileSystem for NoNativeFs {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
         owner: Option<isize>,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        self.0.delete_items(paths, owner, progress, cancel)
+        self.0.delete_items(paths, names, owner, progress, cancel)
     }
     fn copy_items(
         &self,
         srcs: &[PathBuf],
+        names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut ConflictResolver,
@@ -72,11 +74,12 @@ impl WritableFileSystem for NoNativeFs {
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
         self.0
-            .copy_items(srcs, dest, owner, conflict, progress, cancel)
+            .copy_items(srcs, names, dest, owner, conflict, progress, cancel)
     }
     fn move_items(
         &self,
         srcs: &[PathBuf],
+        names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
         conflict: &mut ConflictResolver,
@@ -84,7 +87,7 @@ impl WritableFileSystem for NoNativeFs {
         cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
         self.0
-            .move_items(srcs, dest, owner, conflict, progress, cancel)
+            .move_items(srcs, names, dest, owner, conflict, progress, cancel)
     }
     fn duplicate_item(
         &self,
@@ -137,7 +140,7 @@ fn run_copy(
         ui: &ui,
     };
     let job = CopyJob {
-        items: vec![(src, src_fs)],
+        items: vec![(src, String::new(), src_fs)],
         dest: dest_dir,
         dest_fs,
         hwnd: None,

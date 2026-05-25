@@ -141,7 +141,7 @@ impl FileOperationController {
         let paths: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
         state.ui.current_op_label = Some(crate::fl!("progress-operation-delete"));
         Self::with_job_manager(state, |fs| {
-            fs.request_delete_items(paths, active_fs, Some(window))
+            fs.request_delete_items(paths, names, active_fs, Some(window))
         });
         LayoutController::restore_focus(state);
     }
@@ -189,11 +189,14 @@ impl FileOperationController {
     }
 
     pub fn handle_transfer_paths(state: &mut WindowState, window: HWND, is_move: bool) {
-        let paths = Self::get_selected_paths(state);
-        if paths.is_empty() {
+        // 進捗ダイアログに実名を出すため、パスだけでなく表示名も取得する（#467）。
+        let items = Self::get_selected_items(state);
+        if items.is_empty() {
             LayoutController::restore_focus(state);
             return;
         }
+        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+        let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
 
         let active_index = state.ui.pane_manager.active_pane_index;
         let active_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
@@ -290,9 +293,23 @@ impl FileOperationController {
             });
             Self::with_job_manager(state, |fs| {
                 if is_move {
-                    fs.request_move_items(paths, active_fs, target_dir, dest_fs, Some(window))
+                    fs.request_move_items(
+                        paths,
+                        names,
+                        active_fs,
+                        target_dir,
+                        dest_fs,
+                        Some(window),
+                    )
                 } else {
-                    fs.request_copy_items(paths, active_fs, target_dir, dest_fs, Some(window))
+                    fs.request_copy_items(
+                        paths,
+                        names,
+                        active_fs,
+                        target_dir,
+                        dest_fs,
+                        Some(window),
+                    )
                 }
             });
         }
@@ -304,11 +321,14 @@ impl FileOperationController {
         window: HWND,
         is_move: bool,
     ) {
-        let paths = Self::get_selected_paths(state);
-        if paths.is_empty() {
+        // 進捗ダイアログに実名を出すため、パスだけでなく表示名も取得する（#467）。
+        let items = Self::get_selected_items(state);
+        if items.is_empty() {
             LayoutController::restore_focus(state);
             return;
         }
+        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+        let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
 
         let active_index = state.ui.pane_manager.active_pane_index;
         let active_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
@@ -379,9 +399,23 @@ impl FileOperationController {
                 });
                 Self::with_job_manager(state, |fs| {
                     if is_move {
-                        fs.request_move_items(paths, active_fs, target_dir, dest_fs, Some(window))
+                        fs.request_move_items(
+                            paths,
+                            names,
+                            active_fs,
+                            target_dir,
+                            dest_fs,
+                            Some(window),
+                        )
                     } else {
-                        fs.request_copy_items(paths, active_fs, target_dir, dest_fs, Some(window))
+                        fs.request_copy_items(
+                            paths,
+                            names,
+                            active_fs,
+                            target_dir,
+                            dest_fs,
+                            Some(window),
+                        )
                     }
                 });
             }

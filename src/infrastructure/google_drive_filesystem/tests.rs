@@ -176,6 +176,63 @@ fn test_open_read_strips_gdrive_scheme() {
     m.assert();
 }
 
+/// 削除の進捗コールバックには file_id ではなく呼び出し元が渡した実名を載せる（#467）。
+/// GD はフラットな `gdrive://{id}` パスから実名を導けないため、引き回した名前を使う。
+#[tokio::test]
+async fn test_delete_items_async_uses_provided_display_name() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("DELETE", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(204)
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url());
+
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured_cb = captured.clone();
+    let cb = move |info: crate::domain::file_system::ProgressInfo| {
+        captured_cb.lock().unwrap().push(info.current_item_name);
+    };
+
+    let paths = vec![PathBuf::from("gdrive://ABC")];
+    let names = vec!["写真.png".to_string()];
+    fs.delete_items_async(&paths, Some(&names), Some(&cb), None)
+        .await
+        .expect("delete_items_async should succeed");
+
+    assert_eq!(
+        captured.lock().unwrap().as_slice(),
+        &["写真.png".to_string()]
+    );
+}
+
+/// names が無い場合は従来どおり file_id をフォールバック表示する（#467 の後方互換）。
+#[tokio::test]
+async fn test_delete_items_async_falls_back_to_file_id_without_names() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("DELETE", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(204)
+        .create_async()
+        .await;
+
+    let fs = create_test_fs(&server.url());
+
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let captured_cb = captured.clone();
+    let cb = move |info: crate::domain::file_system::ProgressInfo| {
+        captured_cb.lock().unwrap().push(info.current_item_name);
+    };
+
+    let paths = vec![PathBuf::from("gdrive://ABC")];
+    fs.delete_items_async(&paths, None, Some(&cb), None)
+        .await
+        .expect("delete_items_async should succeed");
+
+    assert_eq!(captured.lock().unwrap().as_slice(), &["ABC".to_string()]);
+}
+
 /// `update_modified_time_async` も `gdrive://{id}` を裸 id に正規化して PATCH する（#462）。
 /// 正規化が無いと `PATCH /files/gdrive://{id}` となり 404 になる。
 #[tokio::test]
