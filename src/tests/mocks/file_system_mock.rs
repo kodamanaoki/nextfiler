@@ -305,6 +305,7 @@ impl WritableFileSystem for MockFileSystem {
     fn delete_items(
         &self,
         paths: &[PathBuf],
+        _names: Option<&[String]>,
         _: Option<isize>,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -334,6 +335,7 @@ impl WritableFileSystem for MockFileSystem {
     fn copy_items(
         &self,
         driver_srcs: &[PathBuf],
+        _names: Option<&[String]>,
         dest: &Path,
         _: Option<isize>,
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
@@ -370,6 +372,7 @@ impl WritableFileSystem for MockFileSystem {
     fn move_items(
         &self,
         driver_srcs: &[PathBuf],
+        _names: Option<&[String]>,
         dest: &Path,
         _: Option<isize>,
         _conflict: &mut crate::domain::job_ui::ConflictResolver,

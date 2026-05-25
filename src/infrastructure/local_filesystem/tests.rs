@@ -179,6 +179,7 @@ fn test_copy_items() {
     let mut conflict = ConflictResolver::new(&noop, false);
     fs.copy_items(
         std::slice::from_ref(&file_path),
+        None,
         &dest_dir,
         None,
         &mut conflict,
@@ -209,6 +210,7 @@ fn test_copy_items_to_nonexistent_dest() {
     let mut conflict = ConflictResolver::new(&noop, false);
     let result = fs.copy_items(
         std::slice::from_ref(&file_path),
+        None,
         &dest_dir,
         None,
         &mut conflict,
@@ -240,6 +242,7 @@ fn test_copy_items_to_nonexistent_dest_with_trailing_slash() {
     let mut conflict = ConflictResolver::new(&noop, false);
     let result = fs.copy_items(
         std::slice::from_ref(&file_path),
+        None,
         &dest_dir,
         None,
         &mut conflict,
@@ -268,6 +271,7 @@ fn test_move_items() {
     let mut conflict = ConflictResolver::new(&noop, false);
     fs.move_items(
         std::slice::from_ref(&file_path),
+        None,
         &dest_dir,
         None,
         &mut conflict,
@@ -289,7 +293,7 @@ fn test_delete_items() {
     File::create(&file_path).expect("Failed to create file");
 
     let fs = LocalFileSystem::new();
-    fs.delete_items(std::slice::from_ref(&file_path), None, None, None)
+    fs.delete_items(std::slice::from_ref(&file_path), None, None, None, None)
         .expect("Failed to delete items");
 
     // Wait a bit for async operation? IFileOperation PerformOperations is synchronous usually.
@@ -523,7 +527,7 @@ fn test_delete_items_only_nonexistent_path_returns_error() {
     let nonexistent = temp_path.join("does_not_exist.txt");
     let fs = LocalFileSystem::new();
 
-    let result = fs.delete_items(&[nonexistent], None, None, None);
+    let result = fs.delete_items(&[nonexistent], None, None, None, None);
     assert!(
         result.is_err(),
         "delete of only nonexistent path should return an error"
@@ -543,7 +547,7 @@ fn test_delete_items_continues_after_nonexistent_path() {
     let nonexistent = temp_path.join("nonexistent.txt");
 
     let fs = LocalFileSystem::new();
-    let result = fs.delete_items(&[nonexistent, existing.clone()], None, None, None);
+    let result = fs.delete_items(&[nonexistent, existing.clone()], None, None, None, None);
 
     assert!(
         result.is_ok(),

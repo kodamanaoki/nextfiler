@@ -447,8 +447,16 @@ fn test_move_items_progress_callback() {
 
     let noop = NoopJobUiDelegate;
     let mut conflict = ConflictResolver::new(&noop, true);
-    fs.move_items(&[src1, src2], dest, None, &mut conflict, Some(&cb), None)
-        .unwrap();
+    fs.move_items(
+        &[src1, src2],
+        None,
+        dest,
+        None,
+        &mut conflict,
+        Some(&cb),
+        None,
+    )
+    .unwrap();
 
     // Fix B により各ファイルの開始時(0%)と完了時の2回ずつ、合計4回呼ばれる
     assert_eq!(call_count.load(std::sync::atomic::Ordering::Relaxed), 4);
@@ -472,6 +480,7 @@ fn test_move_items_cancellation() {
     let mut conflict = ConflictResolver::new(&noop, true);
     let result = fs.move_items(
         &[src1, src2],
+        None,
         dest,
         None,
         &mut conflict,
@@ -721,7 +730,7 @@ fn test_delete_items_async_success() {
     let res = fs
         .as_writable()
         .unwrap()
-        .delete_items(&[path], None, None, None);
+        .delete_items(&[path], None, None, None, None);
 
     assert!(res.is_ok());
     _mock_delete.assert();
@@ -1040,7 +1049,7 @@ fn test_delete_items_async_non_success_is_silent() {
     let res = fs
         .as_writable()
         .unwrap()
-        .delete_items(&[path], None, None, None);
+        .delete_items(&[path], None, None, None, None);
 
     assert!(
         res.is_ok(),

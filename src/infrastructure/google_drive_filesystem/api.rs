@@ -44,6 +44,16 @@ pub(super) fn extract_file_id(path: &Path) -> String {
     s.strip_prefix("gdrive://").unwrap_or(&s).to_string()
 }
 
+/// 進捗ダイアログ用の表示名を返す。`names[i]` があればそれを、無ければ `fallback`
+/// （通常は file_id）を使う。GD は `gdrive://{id}` パスから実名を復元できないため、
+/// 呼び出し元が引き回した実名を優先する（#467）。
+fn display_name_at(names: Option<&[String]>, i: usize, fallback: &str) -> String {
+    names
+        .and_then(|n| n.get(i))
+        .cloned()
+        .unwrap_or_else(|| fallback.to_string())
+}
+
 // ─── 読み取り操作 ─────────────────────────────────────────────────────────────
 
 impl GoogleDriveFileSystem {
@@ -272,6 +282,7 @@ impl GoogleDriveFileSystem {
     pub(super) async fn delete_items_async(
         &self,
         paths: &[PathBuf],
+        names: Option<&[String]>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
@@ -299,7 +310,7 @@ impl GoogleDriveFileSystem {
                     processed_items: i + 1,
                     total_bytes: 0,
                     processed_bytes: 0,
-                    current_item_name: file_id.to_string(),
+                    current_item_name: display_name_at(names, i, &file_id),
                 });
             }
         }
@@ -334,6 +345,7 @@ impl GoogleDriveFileSystem {
     pub(super) async fn copy_items_async(
         &self,
         srcs: &[PathBuf],
+        names: Option<&[String]>,
         dest: &Path,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
@@ -353,7 +365,7 @@ impl GoogleDriveFileSystem {
                     processed_items: i + 1,
                     total_bytes: 0,
                     processed_bytes: 0,
-                    current_item_name: src.to_string_lossy().to_string(),
+                    current_item_name: display_name_at(names, i, &extract_file_id(src)),
                 });
             }
         }
@@ -363,6 +375,7 @@ impl GoogleDriveFileSystem {
     pub(super) async fn move_items_async(
         &self,
         srcs: &[PathBuf],
+        names: Option<&[String]>,
         dest: &Path,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
@@ -425,7 +438,7 @@ impl GoogleDriveFileSystem {
                     processed_items: i + 1,
                     total_bytes: 0,
                     processed_bytes: 0,
-                    current_item_name: file_id.to_string(),
+                    current_item_name: display_name_at(names, i, &file_id),
                 });
             }
         }

@@ -10,6 +10,12 @@ use std::time::SystemTime;
 
 use super::{ItemOutcomeKind, cross_fs_copy_items};
 
+/// コピー/移動の 1 項目: `(パス, 表示名, 出所 FS)`。表示名は進捗ダイアログ用（#467）。
+type TransferItem = (PathBuf, String, Arc<dyn FileSystem>);
+
+/// `group_by_src_fs` のグループ: 出所 FS と、その配下の `(パス, 表示名)` 群。
+type SrcFsGroup = (Arc<dyn FileSystem>, Vec<(PathBuf, String)>);
+
 /// ネイティブ転送（サーバーサイド / OS レベルの `copy_items` / `move_items`）を
 /// 使えるかを判定する。同一インスタンスかつ src 側が `supports_native_transfer()`
 /// を満たす場合のみ true。それ以外（別 FS・別アカウント・ネイティブ転送非対応）は
@@ -24,18 +30,19 @@ fn use_native_transfer(src_fs: &dyn FileSystem, dest_fs: &dyn FileSystem) -> boo
 /// コピー/移動対象の項目を、出所 FS のインスタンス同一性（`is_same_filesystem` = `Arc::ptr_eq`）で
 /// グループ化する。各グループ内は同一 FS インスタンスなので、ネイティブ一括転送（`copy_items` /
 /// `move_items`）かストリーミングかをグループ単位で振り分けられる。最初に現れた順序を保つ。
-fn group_by_src_fs(
-    items: &[(PathBuf, Arc<dyn FileSystem>)],
-) -> Vec<(Arc<dyn FileSystem>, Vec<PathBuf>)> {
-    let mut groups: Vec<(Arc<dyn FileSystem>, Vec<PathBuf>)> = Vec::new();
-    for (path, fs) in items {
-        if let Some((_, paths)) = groups
+///
+/// 各項目は `(パス, 表示名)` のペアで保持する。表示名は進捗ダイアログ用で、Google Drive の
+/// ように `gdrive://{id}` パスから実名を導けない FS で使う（#467）。
+fn group_by_src_fs(items: &[TransferItem]) -> Vec<SrcFsGroup> {
+    let mut groups: Vec<SrcFsGroup> = Vec::new();
+    for (path, name, fs) in items {
+        if let Some((_, pairs)) = groups
             .iter_mut()
             .find(|(group_fs, _)| is_same_filesystem(group_fs.as_ref(), fs.as_ref()))
         {
-            paths.push(path.clone());
+            pairs.push((path.clone(), name.clone()));
         } else {
-            groups.push((fs.clone(), vec![path.clone()]));
+            groups.push((fs.clone(), vec![(path.clone(), name.clone())]));
         }
     }
     groups
@@ -190,6 +197,8 @@ impl FileJob for ChangeAttributesJob {
 
 pub struct DeleteJob {
     pub paths: Vec<PathBuf>,
+    /// `paths` と同順の表示名。進捗ダイアログ用（#467）。
+    pub names: Vec<String>,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
 }
@@ -205,6 +214,7 @@ impl FileJob for DeleteJob {
             .map(|w| {
                 w.delete_items(
                     &self.paths,
+                    Some(&self.names),
                     self.hwnd,
                     Some(ctx.progress),
                     Some(ctx.cancellation_token),
@@ -215,8 +225,8 @@ impl FileJob for DeleteJob {
 }
 
 pub struct CopyJob {
-    /// コピー対象。項目ごとに出所 FS を持ち、複数 FS 跨ぎの選択にも対応する。
-    pub items: Vec<(PathBuf, Arc<dyn FileSystem>)>,
+    /// コピー対象。項目ごとに `(パス, 表示名, 出所 FS)` を持ち、複数 FS 跨ぎの選択にも対応する。
+    pub items: Vec<TransferItem>,
     pub dest: PathBuf,
     pub dest_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
@@ -231,7 +241,8 @@ impl FileJob for CopyJob {
         // ジョブ全体で 1 つの ConflictResolver を共有し、「すべて上書き/スキップ」を全グループへ及ぼす。
         let mut conflict = ConflictResolver::new(ctx.ui, self.items.len() > 1);
 
-        for (src_fs, paths) in group_by_src_fs(&self.items) {
+        for (src_fs, pairs) in group_by_src_fs(&self.items) {
+            let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
             if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
                 // 同一インスタンスかつネイティブ転送対応のグループはネイティブの copy_items を使用
                 src_fs
@@ -239,6 +250,7 @@ impl FileJob for CopyJob {
                     .map(|w| {
                         w.copy_items(
                             &paths,
+                            Some(&names),
                             &self.dest,
                             self.hwnd,
                             &mut conflict,
@@ -249,6 +261,7 @@ impl FileJob for CopyJob {
                     .unwrap_or_else(|| Err(unsupported_write_err()))?;
             } else {
                 // 異なる FS 間、またはネイティブ転送非対応の同一 FS はストリーミングでコピー。
+                // 名前は cross_fs 側が FileItem から取得するため不要。
                 // 項目単位の結果（outcomes）は記録基盤。Copy では消費者が無いため破棄する。
                 let (_outcomes, res) = cross_fs_copy_items(
                     paths,
@@ -267,8 +280,8 @@ impl FileJob for CopyJob {
 }
 
 pub struct MoveJob {
-    /// 移動対象。項目ごとに出所 FS を持ち、複数 FS 跨ぎの選択にも対応する。
-    pub items: Vec<(PathBuf, Arc<dyn FileSystem>)>,
+    /// 移動対象。項目ごとに `(パス, 表示名, 出所 FS)` を持ち、複数 FS 跨ぎの選択にも対応する。
+    pub items: Vec<TransferItem>,
     pub dest: PathBuf,
     pub dest_fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
@@ -283,8 +296,9 @@ impl FileJob for MoveJob {
         // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様）。
         let mut conflict = ConflictResolver::new(ctx.ui, self.items.len() > 1);
 
-        for (src_fs, paths) in group_by_src_fs(&self.items) {
+        for (src_fs, pairs) in group_by_src_fs(&self.items) {
             if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
+                let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
                 // 同一インスタンスかつネイティブ転送対応のグループはネイティブ move_items（アトミック移動）。
                 // コピー＋削除のエミュレートは不要。
                 src_fs
@@ -292,6 +306,7 @@ impl FileJob for MoveJob {
                     .map(|w| {
                         w.move_items(
                             &paths,
+                            Some(&names),
                             &self.dest,
                             self.hwnd,
                             &mut conflict,
@@ -303,6 +318,10 @@ impl FileJob for MoveJob {
             } else {
                 // 異なる FS 間、またはネイティブ転送非対応の同一 FS は、コピーしてから
                 // 「コピー成功項目のみ」を出所 FS から削除する（部分失敗時に未コピー項目を消さない）。
+                // 後段削除で実名を表示するため、パス→表示名の対応を保持しておく（#467）。
+                let name_by_path: std::collections::HashMap<PathBuf, String> =
+                    pairs.iter().cloned().collect();
+                let paths: Vec<PathBuf> = pairs.into_iter().map(|(p, _)| p).collect();
                 let (outcomes, copy_res) = cross_fs_copy_items(
                     paths,
                     src_fs.clone(),
@@ -328,11 +347,22 @@ impl FileJob for MoveJob {
                 let del_res = if copied.is_empty() {
                     Ok(())
                 } else {
+                    // 削除する項目に対応する表示名を引く（出所が GD のとき file_id でなく実名を出す）。
+                    let copied_names: Vec<String> = copied
+                        .iter()
+                        .map(|p| {
+                            name_by_path
+                                .get(p)
+                                .cloned()
+                                .unwrap_or_else(|| p.to_string_lossy().to_string())
+                        })
+                        .collect();
                     src_fs
                         .as_writable()
                         .map(|w| {
                             w.delete_items(
                                 &copied,
+                                Some(&copied_names),
                                 self.hwnd,
                                 Some(ctx.progress),
                                 Some(ctx.cancellation_token),

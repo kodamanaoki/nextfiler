@@ -81,8 +81,8 @@ fn copy_job_groups_by_src_fs_and_dispatches() {
     let fs_b: Arc<dyn FileSystem> = Arc::new(fs_b_inner);
 
     let items = vec![
-        (p_native.clone(), fs_a.clone()),
-        (p_stream.clone(), fs_b.clone()),
+        (p_native.clone(), String::new(), fs_a.clone()),
+        (p_stream.clone(), String::new(), fs_b.clone()),
     ];
     let job = CopyJob {
         items,
@@ -143,7 +143,7 @@ fn overwrite_all_is_shared_across_streaming_groups() {
     src_c.set_read_data(p2.clone(), b"two".to_vec());
     let fs_c: Arc<dyn FileSystem> = Arc::new(src_c);
 
-    let items = vec![(p1, fs_b), (p2, fs_c)];
+    let items = vec![(p1, String::new(), fs_b), (p2, String::new(), fs_c)];
     let job = CopyJob {
         items,
         dest: PathBuf::from("C:\\dest"),
@@ -190,8 +190,8 @@ fn move_deletes_only_copied_items_on_partial_failure() {
     let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
 
     let items = vec![
-        (ok_item.clone(), src_fs.clone()),
-        (bad_item.clone(), src_fs.clone()),
+        (ok_item.clone(), String::new(), src_fs.clone()),
+        (bad_item.clone(), String::new(), src_fs.clone()),
     ];
     let job = MoveJob {
         items,
@@ -250,7 +250,7 @@ fn move_does_not_delete_directory_when_child_is_skipped() {
     let src_calls = src_inner.calls.clone();
     let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
 
-    let items = vec![(dir.clone(), src_fs.clone())];
+    let items = vec![(dir.clone(), String::new(), src_fs.clone())];
     let job = MoveJob {
         items,
         dest: PathBuf::from("C:\\dest"),

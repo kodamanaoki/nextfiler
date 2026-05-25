@@ -21,6 +21,30 @@ pub use jobs::{
     UpdateTimestampsJob,
 };
 
+/// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
+/// 現状の呼び出し元は全項目が同一 FS のため `src_fs` を各項目に複製して付与する。
+/// 名前が不足する場合はパスの `file_name()` でフォールバックする。
+fn zip_items(
+    srcs: Vec<PathBuf>,
+    mut names: Vec<String>,
+    src_fs: &Arc<dyn FileSystem>,
+) -> Vec<(PathBuf, String, Arc<dyn FileSystem>)> {
+    names.resize_with(srcs.len(), String::new);
+    srcs.into_iter()
+        .zip(names)
+        .map(|(path, name)| {
+            let name = if name.is_empty() {
+                path.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            } else {
+                name
+            };
+            (path, name, src_fs.clone())
+        })
+        .collect()
+}
+
 // Custom message constants (values relative to WM_APP = 0x8000)
 const WM_APP: u32 = 0x8000;
 pub const WM_APP_FILE_OP_COMPLETE: u32 =
@@ -292,6 +316,7 @@ impl JobManager {
     pub fn request_delete_items(
         &self,
         paths: Vec<PathBuf>,
+        names: Vec<String>,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<HWND>,
     ) -> Option<JobId> {
@@ -300,6 +325,7 @@ impl JobManager {
         }
         Some(self.submit(Box::new(DeleteJob {
             paths,
+            names,
             fs,
             hwnd: hwnd.map(|h| h.0 as isize),
         })))
@@ -308,6 +334,7 @@ impl JobManager {
     pub fn request_copy_items(
         &self,
         srcs: Vec<PathBuf>,
+        names: Vec<String>,
         src_fs: Arc<dyn FileSystem>,
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
@@ -316,8 +343,8 @@ impl JobManager {
         if srcs.is_empty() {
             return None;
         }
-        // 現状の呼び出し元は全項目同一 FS。項目ごとに src_fs を付けて per-item FS の器に載せる。
-        let items = srcs.into_iter().map(|p| (p, src_fs.clone())).collect();
+        // 現状の呼び出し元は全項目同一 FS。項目ごとに (表示名, src_fs) を付けて per-item FS の器に載せる。
+        let items = zip_items(srcs, names, &src_fs);
         Some(self.submit(Box::new(CopyJob {
             items,
             dest: dst,
@@ -329,6 +356,7 @@ impl JobManager {
     pub fn request_move_items(
         &self,
         srcs: Vec<PathBuf>,
+        names: Vec<String>,
         src_fs: Arc<dyn FileSystem>,
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
@@ -337,8 +365,8 @@ impl JobManager {
         if srcs.is_empty() {
             return None;
         }
-        // 現状の呼び出し元は全項目同一 FS。項目ごとに src_fs を付けて per-item FS の器に載せる。
-        let items = srcs.into_iter().map(|p| (p, src_fs.clone())).collect();
+        // 現状の呼び出し元は全項目同一 FS。項目ごとに (表示名, src_fs) を付けて per-item FS の器に載せる。
+        let items = zip_items(srcs, names, &src_fs);
         Some(self.submit(Box::new(MoveJob {
             items,
             dest: dst,
