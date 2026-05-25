@@ -351,6 +351,7 @@ impl FileJob for MoveJob {
 
 pub struct DuplicateJob {
     pub source: PathBuf,
+    pub dest_dir: PathBuf,
     pub new_name: String,
     pub fs: Arc<dyn FileSystem>,
     pub hwnd: Option<isize>,
@@ -364,7 +365,7 @@ impl FileJob for DuplicateJob {
     fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
         self.fs
             .as_writable()
-            .map(|w| w.duplicate_item(&self.source, &self.new_name, self.hwnd))
+            .map(|w| w.duplicate_item(&self.source, &self.dest_dir, &self.new_name, self.hwnd))
             .unwrap_or_else(|| Err(unsupported_write_err()))
     }
 }

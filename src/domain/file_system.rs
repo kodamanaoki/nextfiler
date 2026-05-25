@@ -260,9 +260,14 @@ pub trait WritableFileSystem: Send + Sync {
     ) -> Result<(), AppError>;
 
     /// duplicate item
+    ///
+    /// `dest_dir` は複製を配置するフォルダー。階層パスの FS は `src.parent()` から
+    /// 導出できるが、Google Drive はフラットな `gdrive://{id}` パスを使い `src.parent()`
+    /// が意味を持たないため、複製先フォルダーを明示的に渡す必要がある。
     fn duplicate_item(
         &self,
         src: &Path,
+        dest_dir: &Path,
         new_name: &str,
         owner: Option<isize>,
     ) -> Result<(), AppError>;

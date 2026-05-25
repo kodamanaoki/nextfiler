@@ -359,7 +359,7 @@ fn test_duplicate_item() {
     let fs = LocalFileSystem::new();
     let new_name = "duplicate.txt";
 
-    fs.duplicate_item(&file_path, new_name, None)
+    fs.duplicate_item(&file_path, temp_path, new_name, None)
         .expect("Failed to duplicate item");
 
     assert!(file_path.exists()); // Original should exist

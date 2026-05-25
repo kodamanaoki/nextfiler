@@ -123,14 +123,17 @@ fn test_handle_file_op_complete_error() {
 #[test]
 fn test_handle_delete_paths_triggers_service() {
     let (mut state, fs, dialog_service) = setup_window_state();
-    let paths = vec![PathBuf::from("C:\\test\\file1.txt")];
+    let items = vec![(
+        PathBuf::from("C:\\test\\file1.txt"),
+        "file1.txt".to_string(),
+    )];
 
     // Confirm dialog should be accepted
     dialog_service.push_delete_confirm_result(true);
 
     FileOperationController::handle_delete_paths_direct(
         &mut state,
-        paths.clone(),
+        items.clone(),
         HWND(std::ptr::null_mut()),
     );
 

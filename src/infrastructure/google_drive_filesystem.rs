@@ -184,11 +184,13 @@ impl WritableFileSystem for GoogleDriveFileSystem {
     fn duplicate_item(
         &self,
         src: &Path,
+        dest_dir: &Path,
         new_name: &str,
         _owner: Option<isize>,
     ) -> Result<(), AppError> {
-        let dest_parent = src.parent().unwrap_or_else(|| Path::new("root"));
-        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name)))?
+        // フラット ID パスでは `src.parent()` が複製先を導けないため、呼び出し元が渡す
+        // 複製先フォルダー (`dest_dir`) をそのまま親 ID として使う。
+        block_on_async(self.copy_item_async(src, dest_dir, Some(new_name)))?
     }
 
     fn update_timestamps(

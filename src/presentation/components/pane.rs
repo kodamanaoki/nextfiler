@@ -86,8 +86,11 @@ impl Pane {
         self.active_tab().navigator.get_current_fs()
     }
 
-    pub fn get_selected_paths(&self) -> Vec<PathBuf> {
-        let mut paths = Vec::new();
+    /// 選択中アイテムの (path, 表示名) ペアを返す。表示名は `FileItem.name` で、
+    /// パス由来の `file_name()` ではないため、Google Drive の `gdrive://{id}` のように
+    /// パスと表示名が一致しない FS でも実名を保持できる。
+    pub fn get_selected_items(&self) -> Vec<(PathBuf, String)> {
+        let mut items = Vec::new();
         let tab = self.active_tab();
         if let Some(lv) = &tab.list_view {
             let count = lv.get_item_count();
@@ -95,17 +98,24 @@ impl Pane {
                 if lv.is_selected(i)
                     && let Some(item) = tab.current_items.get(i as usize)
                 {
-                    paths.push(item.path.clone());
+                    items.push((item.path.clone(), item.name.clone()));
                 }
             }
-            if paths.is_empty()
+            if items.is_empty()
                 && let Some(index) = lv.get_focused_item_index()
                 && let Some(item) = tab.current_items.get(index as usize)
             {
-                paths.push(item.path.clone());
+                items.push((item.path.clone(), item.name.clone()));
             }
         }
-        paths
+        items
+    }
+
+    pub fn get_selected_paths(&self) -> Vec<PathBuf> {
+        self.get_selected_items()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect()
     }
 
     pub fn get_focused_index(&self) -> Option<i32> {

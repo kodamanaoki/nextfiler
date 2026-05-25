@@ -146,10 +146,11 @@ impl WritableFileSystem for GdMockFs {
     fn duplicate_item(
         &self,
         src: &Path,
+        dest_dir: &Path,
         new_name: &str,
         owner: Option<isize>,
     ) -> Result<(), AppError> {
-        self.inner.duplicate_item(src, new_name, owner)
+        self.inner.duplicate_item(src, dest_dir, new_name, owner)
     }
     fn update_timestamps(
         &self,

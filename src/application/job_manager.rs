@@ -350,12 +350,14 @@ impl JobManager {
     pub fn request_duplicate_item(
         &self,
         source: PathBuf,
+        dest_dir: PathBuf,
         new_name: String,
         fs: Arc<dyn FileSystem>,
         hwnd: Option<HWND>,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(DuplicateJob {
             source,
+            dest_dir,
             new_name,
             fs,
             hwnd: hwnd.map(|h| h.0 as isize),
