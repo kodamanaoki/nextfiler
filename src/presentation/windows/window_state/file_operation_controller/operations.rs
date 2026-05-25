@@ -421,8 +421,20 @@ impl FileOperationController {
         // 一意名は実名 (`display_name`) と複製先フォルダーを基底に生成する。パス由来の
         // `file_name()` を使うと GD では既定名が file_id になるため避ける。
         let name_base = dest_dir.join(&display_name);
-        let unique_name =
-            FileOperationLogic::generate_unique_name(&name_base, |p| ctx.active_fs.exists(p));
+        let unique_name = FileOperationLogic::generate_unique_name(&name_base, |dir, name| {
+            // ID ベース FS(GD) は resolve_existing で実体を引く。それ以外（パス/URL ベース）は
+            // 合成パスの exists で確認する。job_manager の存在判定と同じ規約。
+            match ctx.active_fs.as_writable() {
+                Some(w) => match w.resolve_existing(dir, name) {
+                    Ok(Some(_)) => true,
+                    Ok(None) if !w.requires_create_before_write() => {
+                        ctx.active_fs.exists(&dir.join(name))
+                    }
+                    _ => false,
+                },
+                None => ctx.active_fs.exists(&dir.join(name)),
+            }
+        });
         let title = crate::fl!("op-duplicate-title");
 
         if let Some(new_name) = ctx
