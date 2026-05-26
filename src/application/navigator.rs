@@ -17,6 +17,41 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
 use std::sync::Arc;
 
+/// ナビゲーションの種別。`commit_navigation` での履歴操作を決める。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum NavKind {
+    /// 新しいパスへの遷移。成功時に履歴へ push する。
+    Push,
+    /// 履歴を一つ戻る。成功時に index を確定する。
+    Back,
+    /// 履歴を一つ進む。成功時に index を確定する。
+    Forward,
+    /// 現在パスの再列挙（refresh）。履歴は変更しない。
+    Replace,
+}
+
+/// 列挙の実行前に UI スレッドで軽量に組み立てる要求。
+///
+/// `fs` の解決まで行うが Navigator の状態は変更しない。Concurrent レーンの
+/// ワーカースレッドへ move されるため全フィールドは `Send`。
+pub struct NavigationRequest {
+    pub path: VirtualPath,
+    pub fs: Arc<dyn FileSystem>,
+    pub kind: NavKind,
+    /// 列挙完了後にフォーカスする項目名（`go_up` で元のフォルダー名等）。
+    pub target_name: Option<String>,
+}
+
+/// 列挙と後処理が完了した結果。UI スレッドで `commit_navigation` に渡す。
+pub struct PreparedListing {
+    pub path: VirtualPath,
+    pub fs: Arc<dyn FileSystem>,
+    pub items: Vec<FileItem>,
+    pub kind: NavKind,
+    /// 列挙完了後にフォーカスする項目名（`go_up` で元のフォルダー名等）。
+    pub target_name: Option<String>,
+}
+
 pub struct Navigator {
     router: FileSystemRouter,
     history: NavigationHistory,
@@ -116,6 +151,124 @@ impl Navigator {
         self.current_path = path;
 
         Ok(items)
+    }
+
+    // ─── 非同期ナビゲーション用の prepare / list / commit ──────────────────
+    // set_path 等の同期処理を「FS解決(prepare, UIスレッド・状態不変)」「列挙+後処理
+    // (list, ワーカースレッド)」「状態コミット(commit, 完了時UIスレッド)」に分割したもの。
+    // list_for_request は `&self` を取らない関連関数で、Concurrent レーンで実行する。
+
+    /// set_path 相当の要求を組み立てる。`list_directory` は呼ばず状態も変えない。
+    pub fn prepare_set_path(&mut self, path: VirtualPath) -> Result<NavigationRequest, AppError> {
+        let path = PathResolver::normalize(&self.current_path, path);
+        let fs = self
+            .router
+            .resolve(&path, &self.current_fs, &self.current_path)?;
+        Ok(NavigationRequest {
+            path,
+            fs,
+            kind: NavKind::Push,
+            target_name: None,
+        })
+    }
+
+    /// go_up 相当の要求を組み立てる。親があれば Push (元フォルダー名にフォーカス)、
+    /// なければ現在パスの再列挙。
+    pub fn prepare_go_up(&mut self) -> Result<NavigationRequest, AppError> {
+        if let Some(parent) = self.current_path.parent() {
+            let current_name = self.current_path.file_name();
+            let mut req = self.prepare_set_path(parent)?;
+            req.target_name = current_name;
+            Ok(req)
+        } else {
+            Ok(self.prepare_refresh())
+        }
+    }
+
+    /// go_back 相当の要求を組み立てる。履歴は peek のみで index は変えない。
+    pub fn prepare_go_back(&mut self) -> Result<NavigationRequest, AppError> {
+        if let Some(path) = self.history.peek_back() {
+            let path = path.clone();
+            let fs = self
+                .router
+                .resolve(&path, &self.current_fs, &self.current_path)?;
+            Ok(NavigationRequest {
+                path,
+                fs,
+                kind: NavKind::Back,
+                target_name: None,
+            })
+        } else {
+            Ok(self.prepare_refresh())
+        }
+    }
+
+    /// go_forward 相当の要求を組み立てる。履歴は peek のみで index は変えない。
+    pub fn prepare_go_forward(&mut self) -> Result<NavigationRequest, AppError> {
+        if let Some(path) = self.history.peek_forward() {
+            let path = path.clone();
+            let fs = self
+                .router
+                .resolve(&path, &self.current_fs, &self.current_path)?;
+            Ok(NavigationRequest {
+                path,
+                fs,
+                kind: NavKind::Forward,
+                target_name: None,
+            })
+        } else {
+            Ok(self.prepare_refresh())
+        }
+    }
+
+    /// 現在の fs/path で再列挙する要求を組み立てる（履歴は変更しない）。
+    pub fn prepare_refresh(&self) -> NavigationRequest {
+        NavigationRequest {
+            path: self.current_path.clone(),
+            fs: self.current_fs.clone(),
+            kind: NavKind::Replace,
+            target_name: None,
+        }
+    }
+
+    /// ワーカースレッドで列挙と（Push 時のみ）パス後処理を実行する。`&self` を取らない。
+    pub fn list_for_request(req: &NavigationRequest) -> Result<PreparedListing, AppError> {
+        let items = req.fs.list_directory(&req.path.to_fs_path())?;
+
+        // Push のみ set_path と同じパス正規化を行う。Back/Forward/Replace は
+        // 履歴/現在の正規化済みパスをそのまま使う（既存の apply_path / list_current 挙動）。
+        let path = if req.kind == NavKind::Push {
+            let mut path = req.path.clone();
+            if let VirtualPath::Physical(p) = &path {
+                let normalized = req.fs.canonicalize_path(p);
+                path = VirtualPath::Physical(normalized);
+            }
+            let path = SharingUrlResolver::resolve(path, &req.fs);
+            req.fs.resolve_virtual_path(path)
+        } else {
+            req.path.clone()
+        };
+
+        Ok(PreparedListing {
+            path,
+            fs: req.fs.clone(),
+            items,
+            kind: req.kind,
+            target_name: req.target_name.clone(),
+        })
+    }
+
+    /// 列挙成功後に UI スレッドで状態を確定し、描画用の items を返す。
+    pub fn commit_navigation(&mut self, prepared: PreparedListing) -> Vec<FileItem> {
+        self.current_fs = prepared.fs;
+        self.current_path = prepared.path.clone();
+        match prepared.kind {
+            NavKind::Push => self.history.push(prepared.path),
+            NavKind::Back => self.history.commit_back(),
+            NavKind::Forward => self.history.commit_forward(),
+            NavKind::Replace => {}
+        }
+        prepared.items
     }
 
     pub fn list_current(&self) -> Result<Vec<FileItem>, AppError> {

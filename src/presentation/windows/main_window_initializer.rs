@@ -63,6 +63,7 @@ impl MainWindowInitializer {
         let job_manager = JobManager::new_with_ui_delegate(
             state.services.file_operation_notifier.clone(),
             ui_delegate,
+            state.services.list_directory_notifier.clone(),
         );
 
         if let Ok(ab) = address_bar {

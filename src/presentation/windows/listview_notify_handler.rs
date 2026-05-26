@@ -1,10 +1,8 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
-use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::constants::id;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::keyboard::constants::KEY_R;
-use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -69,23 +67,10 @@ pub unsafe fn handle(
                     }
                 } else {
                     // Backspace - Go up
+                    // 元フォルダー名 (target_name) は prepare_go_up が自動設定する。
+                    // 描画・履歴登録・ツリー同期は handle_list_dir_complete で実行される。
                     let active_idx = state.ui.pane_manager.active_pane_index;
-                    let current_path = state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .navigator
-                        .get_current_path()
-                        .clone();
-                    // 遷移前のフォルダ名を取得（フォーカス復帰用）
-                    let target_name = current_path.file_name();
-
-                    if let Ok(items) = PaneController::go_up(state, active_idx) {
-                        let _ = PaneController::apply_items_to_active_pane(
-                            state,
-                            items,
-                            target_name.as_deref(),
-                        );
-                        TreeController::sync_tree_with_current_path(state, window);
-                    }
+                    PaneController::navigate_go_up(state, window, active_idx);
                 }
             }
         }
@@ -99,7 +84,6 @@ pub unsafe fn handle(
                 PaneController::update_ui_state(state);
             }
             let active_idx = state.ui.pane_manager.active_pane_index;
-            let mut target_select_name = Some("".to_string()); // Default to reset to top
 
             if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
                 .active_tab()
@@ -112,24 +96,7 @@ pub unsafe fn handle(
             {
                 match item.file_type {
                     crate::domain::FileType::ParentDir => {
-                        // 遷移前のフォルダ名（現在のカレント）を取得
-                        let current_path = state.ui.pane_manager.panes[active_idx]
-                            .active_tab()
-                            .navigator
-                            .get_current_path()
-                            .clone();
-                        if let Some(name) = current_path.file_name() {
-                            target_select_name = Some(name);
-                        }
-
-                        if let Ok(items) = PaneController::go_up(state, active_idx) {
-                            let _ = PaneController::apply_items_to_active_pane(
-                                state,
-                                items,
-                                target_select_name.as_deref(),
-                            );
-                            TreeController::sync_tree_with_current_path(state, window);
-                        }
+                        PaneController::navigate_go_up(state, window, active_idx);
                     }
                     crate::domain::FileType::Directory => {
                         let target_path = if item.path.to_string_lossy().starts_with("::{")
@@ -159,30 +126,14 @@ pub unsafe fn handle(
                             }
                         };
 
-                        if let Ok(items) = PaneController::set_path(state, active_idx, target_path)
-                        {
-                            let _ =
-                                PaneController::apply_items_to_active_pane(state, items, Some(""));
-                            let history_path = state.ui.pane_manager.panes[active_idx]
-                                .active_tab()
-                                .navigator
-                                .get_current_path()
-                                .to_canonical_url();
-                            state
-                                .services
-                                .history_manager
-                                .add_history(history_path.clone())
-                                .ok();
-                            if let Some(ab) = &state.ui.ui_components.address_bar {
-                                let display = state.ui.pane_manager.panes[active_idx]
-                                    .active_tab()
-                                    .navigator
-                                    .get_current_path()
-                                    .address_bar_path();
-                                ab.add_history_display(&display, &history_path);
-                            }
-                            TreeController::sync_tree_with_current_path(state, window);
-                        }
+                        // 描画・履歴登録・ツリー同期は handle_list_dir_complete に集約。
+                        PaneController::navigate_to_path(
+                            state,
+                            window,
+                            active_idx,
+                            target_path,
+                            Some(String::new()),
+                        );
                     }
                     crate::domain::FileType::Archive => {
                         // アーカイブに入る（現在は物理パスからの遷移のみ想定）
@@ -191,10 +142,13 @@ pub unsafe fn handle(
                             archive_path: path,
                             internal_path: PathBuf::from(""),
                         };
-                        if let Ok(items) = PaneController::set_path(state, active_idx, new_path) {
-                            let _ =
-                                PaneController::apply_items_to_active_pane(state, items, Some(""));
-                        }
+                        PaneController::navigate_to_path(
+                            state,
+                            window,
+                            active_idx,
+                            new_path,
+                            Some(String::new()),
+                        );
                     }
                     _ => {
                         // Handle file execution

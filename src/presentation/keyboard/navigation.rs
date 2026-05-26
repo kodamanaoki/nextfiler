@@ -7,7 +7,6 @@ use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
-use crate::presentation::windows::window_state::tree_controller::TreeController;
 use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LRESULT};
@@ -162,71 +161,9 @@ impl KeyboardHandler {
                 virtual_path
             };
 
-            match PaneController::set_path(state, active_idx, virtual_path) {
-                Ok(items) => {
-                    let nav_path = state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .navigator
-                        .get_current_path()
-                        .to_canonical_url();
-                    let display_path = state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .navigator
-                        .get_current_path()
-                        .address_bar_path();
-
-                    if let Some(ab) = &state.ui.ui_components.address_bar {
-                        ab.add_history_display(&display_path, &nav_path);
-                    }
-                    state.services.history_manager.add_history(nav_path).ok();
-
-                    // SharePoint ナビゲーション成功時: 登録フォルダーへ追加して永続化・ツリー更新
-                    let current_path = state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .navigator
-                        .get_current_path()
-                        .clone();
-                    if let VirtualPath::SharePoint { ref url } = current_path {
-                        let url_str = url.clone();
-                        let already_registered = state
-                            .services
-                            .registered_folder_manager
-                            .get()
-                            .iter()
-                            .any(|f| f.path == url_str);
-                        if !already_registered {
-                            state
-                                .services
-                                .registered_folder_manager
-                                .add(url_str.clone());
-                            if let Some(repo) = &state.services.config_repository {
-                                let mut config = repo.load();
-                                config.registered_folders =
-                                    Some(state.services.registered_folder_manager.to_vec());
-                                let _ = repo.save(&config);
-                            }
-                            TreeController::add_sharepoint_site_to_tree(state, &url_str);
-                        }
-                    }
-
-                    let _ = PaneController::apply_items_to_active_pane(state, items, None);
-                    TreeController::sync_tree_with_current_path(state, window);
-                    if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .list_view
-                    {
-                        lv.set_focus();
-                    }
-                }
-                Err(e) => {
-                    crate::presentation::error_notification::ErrorPresenter::show_error(
-                        state.services.dialog_service.as_ref(),
-                        Some(window),
-                        &crate::fl!("error-path-not-found-title"),
-                        &e,
-                    );
-                }
-            }
+            // 描画・履歴登録・SharePoint 登録・ツリー同期・フォーカスは
+            // handle_list_dir_complete に集約。
+            PaneController::navigate_to_path(state, window, active_idx, virtual_path, None);
             return Some(LRESULT(0));
         }
         None
@@ -466,45 +403,7 @@ impl KeyboardHandler {
                 }
             };
 
-            match PaneController::set_path(state, active_idx, virtual_path) {
-                Ok(items) => {
-                    let nav_path = state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .navigator
-                        .get_current_path()
-                        .to_canonical_url();
-                    let display_path = state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .navigator
-                        .get_current_path()
-                        .address_bar_path();
-
-                    state
-                        .services
-                        .history_manager
-                        .add_history(nav_path.clone())
-                        .ok();
-                    if let Some(ab) = &state.ui.ui_components.address_bar {
-                        ab.add_history_display(&display_path, &nav_path);
-                    }
-
-                    let _ = PaneController::apply_items_to_active_pane(state, items, None);
-                    if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .list_view
-                    {
-                        lv.set_focus();
-                    }
-                }
-                Err(e) => {
-                    crate::presentation::error_notification::ErrorPresenter::show_error(
-                        state.services.dialog_service.as_ref(),
-                        Some(window),
-                        &crate::fl!("error-path-not-found-title"),
-                        &e,
-                    );
-                }
-            }
+            PaneController::navigate_to_path(state, window, active_idx, virtual_path, None);
         }
         LayoutController::restore_active_pane_focus(state);
         Some(LRESULT(0))
@@ -525,19 +424,7 @@ impl KeyboardHandler {
         if let Some(path_str) = nav_path {
             let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
             let active_idx = state.ui.pane_manager.active_pane_index;
-            match PaneController::set_path(state, active_idx, path) {
-                Ok(items) => {
-                    let _ = PaneController::apply_items_to_active_pane(state, items, Some(""));
-                }
-                Err(e) => {
-                    crate::presentation::error_notification::ErrorPresenter::show_error(
-                        state.services.dialog_service.as_ref(),
-                        Some(window),
-                        &crate::fl!("error-path-not-found-title"),
-                        &e,
-                    );
-                }
-            }
+            PaneController::navigate_to_path(state, window, active_idx, path, Some(String::new()));
         }
 
         LayoutController::restore_active_pane_focus(state);
@@ -562,26 +449,13 @@ impl KeyboardHandler {
         {
             let root_buf = root_path.to_path_buf();
             let virtual_root = crate::domain::virtual_path::VirtualPath::from_physical(root_buf);
-            match PaneController::set_path(state, active_idx, virtual_root) {
-                Ok(items) => {
-                    let _ = PaneController::apply_items_to_active_pane(state, items, Some(""));
-                    TreeController::sync_tree_with_current_path(state, window);
-                    if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .list_view
-                    {
-                        lv.set_focus();
-                    }
-                }
-                Err(e) => {
-                    crate::presentation::error_notification::ErrorPresenter::show_error(
-                        state.services.dialog_service.as_ref(),
-                        Some(window),
-                        &crate::fl!("error-path-not-found-title"),
-                        &e,
-                    );
-                }
-            }
+            PaneController::navigate_to_path(
+                state,
+                window,
+                active_idx,
+                virtual_root,
+                Some(String::new()),
+            );
         }
         Some(LRESULT(0))
     }

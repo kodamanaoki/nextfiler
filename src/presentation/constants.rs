@@ -88,6 +88,7 @@ pub mod msg {
     pub const WM_APP_OFFSET_AUTH_DIALOG_CLOSED: u32 = 21;
     pub const WM_APP_OFFSET_TREE_CHILDREN_LOADED: u32 = 22;
     pub const WM_APP_OFFSET_SETTINGS_CHANGED: u32 = 23;
+    pub const WM_APP_OFFSET_LIST_DIR_COMPLETE: u32 = 32;
 }
 
 pub mod file_op {
@@ -103,6 +104,8 @@ pub mod file_op {
     pub const COMPRESS_ITEMS: usize = 10;
     pub const EXTRACT_ITEMS: usize = 11;
     pub const UPDATE_TIMESTAMPS: usize = 12;
+    // list view のディレクトリ列挙ジョブ（Concurrent レーン）
+    pub const LIST_DIR: usize = 13;
 }
 
 pub mod time {

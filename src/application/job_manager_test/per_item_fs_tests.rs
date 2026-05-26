@@ -45,6 +45,7 @@ fn run_job(job: impl FileJob, ui: &dyn JobUiDelegate) -> Result<(), AppError> {
     let progress = |_: ProgressInfo| {};
     let cancel = AtomicBool::new(false);
     let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
         progress: &progress,
         cancellation_token: &cancel,
         ui,

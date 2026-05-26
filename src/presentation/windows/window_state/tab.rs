@@ -1,4 +1,5 @@
 use crate::application::auth_service::AuthService;
+use crate::application::job_manager::JobId;
 use crate::application::navigator::{CloudFileSystems, Navigator};
 use crate::domain::FileItem;
 use crate::domain::FileSystem;
@@ -12,6 +13,9 @@ pub struct Tab {
     pub list_view: Option<Box<dyn ListViewOperation>>,
     pub current_items: Vec<FileItem>,
     pub temp_focused_index: Option<i32>,
+    /// このタブで実行中の listing ジョブ。新ナビ投入時に旧ジョブを `request_cancel` し、
+    /// 完了通知時に JobId 一致で stale 結果を破棄するための識別子。
+    pub in_flight_listing: Option<JobId>,
 }
 
 impl Tab {
@@ -47,6 +51,7 @@ impl Tab {
             list_view: None,
             current_items: Vec::new(),
             temp_focused_index: None,
+            in_flight_listing: None,
         }
     }
 

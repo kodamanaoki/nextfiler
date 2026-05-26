@@ -46,6 +46,7 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
         factory,
         providers,
         notifier.clone(),
+        Arc::new(nextfiler::application::job_manager::NoopListDirectoryNotifier),
         None, // auth_service
         None, // onedrive_business_auth_service
         None, // onedrive_personal_auth_service

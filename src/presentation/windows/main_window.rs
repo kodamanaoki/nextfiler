@@ -114,6 +114,7 @@ impl MainWindow {
                 factory,
                 providers,
                 notifier.clone(),
+                notifier.clone(),
                 Some(auth_service),
                 Some(onedrive_business_auth_service),
                 Some(onedrive_personal_auth_service),

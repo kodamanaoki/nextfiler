@@ -178,6 +178,256 @@ impl PaneController {
         Ok(())
     }
 
+    /// パス指定での非同期ナビゲーション（フォルダを開く / アドレスバー Enter / メニュー Open 等）。
+    /// `prepare_set_path` で FS 解決まで行い、列挙を Concurrent レーンに投入する。
+    /// 失敗時はエラーダイアログを表示する。`target_name` は完了後にフォーカスする項目名で、
+    /// `Some(String::new())` なら先頭を選択する。
+    pub fn navigate_to_path(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        path: VirtualPath,
+        target_name: Option<String>,
+    ) {
+        let result = {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+                return;
+            };
+            pane.active_tab_mut().navigator.prepare_set_path(path)
+        };
+        match result {
+            Ok(mut req) => {
+                req.target_name = target_name;
+                Self::request_navigation(state, pane_index, req);
+            }
+            Err(e) => Self::show_navigation_error(state, window, &e),
+        }
+    }
+
+    /// 親フォルダーへの非同期ナビゲーション。元フォルダー名を `target_name` として完了時に
+    /// フォーカスする。
+    pub fn navigate_go_up(state: &mut WindowState, window: HWND, pane_index: usize) {
+        let result = {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+                return;
+            };
+            pane.active_tab_mut().navigator.prepare_go_up()
+        };
+        Self::dispatch_prepared(state, window, pane_index, result);
+    }
+
+    /// 履歴を一つ戻る非同期ナビゲーション。列挙成功時のみ history index を確定する。
+    pub fn navigate_go_back(state: &mut WindowState, window: HWND, pane_index: usize) {
+        let result = {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+                return;
+            };
+            pane.active_tab_mut().navigator.prepare_go_back()
+        };
+        Self::dispatch_prepared(state, window, pane_index, result);
+    }
+
+    /// 履歴を一つ進む非同期ナビゲーション。列挙成功時のみ history index を確定する。
+    pub fn navigate_go_forward(state: &mut WindowState, window: HWND, pane_index: usize) {
+        let result = {
+            let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+                return;
+            };
+            pane.active_tab_mut().navigator.prepare_go_forward()
+        };
+        Self::dispatch_prepared(state, window, pane_index, result);
+    }
+
+    /// 現在パスを再列挙する非同期ナビゲーション (refresh)。失敗は起こらず history も不変。
+    /// `target_name` は列挙完了後にフォーカスする項目名 (空文字列なら先頭を選択)。
+    pub fn navigate_refresh(
+        state: &mut WindowState,
+        pane_index: usize,
+        target_name: Option<String>,
+    ) {
+        let req = {
+            let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+                return;
+            };
+            let mut req = pane.active_tab().navigator.prepare_refresh();
+            req.target_name = target_name;
+            req
+        };
+        Self::request_navigation(state, pane_index, req);
+    }
+
+    fn dispatch_prepared(
+        state: &mut WindowState,
+        window: HWND,
+        pane_index: usize,
+        result: Result<crate::application::navigator::NavigationRequest, AppError>,
+    ) {
+        match result {
+            Ok(req) => Self::request_navigation(state, pane_index, req),
+            Err(e) => Self::show_navigation_error(state, window, &e),
+        }
+    }
+
+    fn show_navigation_error(state: &WindowState, window: HWND, error: &AppError) {
+        let title = crate::fl!("error-title-default");
+        crate::presentation::error_notification::ErrorPresenter::show_error(
+            state.services.dialog_service.as_ref(),
+            Some(window),
+            &title,
+            error,
+        );
+    }
+
+    /// ナビゲーション要求を Concurrent レーンに投入する（非同期）。
+    ///
+    /// active tab の `in_flight_listing` を取得して旧ジョブをキャンセルし、新ジョブの JobId を
+    /// 保存する。完了は `WM_APP_LIST_DIR_COMPLETE` → `handle_list_dir_complete` で受信する。
+    pub fn request_navigation(
+        state: &mut WindowState,
+        pane_index: usize,
+        req: crate::application::navigator::NavigationRequest,
+    ) {
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            return;
+        };
+        let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) else {
+            return;
+        };
+        let tab = pane.active_tab_mut();
+        if let Some(old) = tab.in_flight_listing.take() {
+            jm.request_cancel(old);
+        }
+        if let Some(job_id) = jm.request_list_directory(req, pane_index) {
+            tab.in_flight_listing = Some(job_id);
+        }
+    }
+
+    /// `WM_APP_LIST_DIR_COMPLETE` を受けて、対象タブに列挙結果を反映する。
+    ///
+    /// `Tab.in_flight_listing == Some(job_id)` のタブを全ペイン/タブから特定し、
+    /// 一致が無ければ古い結果として破棄する (タブ削除済み・別ジョブで上書き・キャンセル後通知)。
+    /// 成功時のみ Navigator の状態をコミットし、active tab なら ListView を再描画する。
+    pub fn handle_list_dir_complete(state: &mut WindowState, window: HWND, payload_ptr: isize) {
+        if payload_ptr == 0 {
+            return;
+        }
+        // SAFETY: `payload_ptr` は非ゼロであること（直上の if 文で保証）。
+        // このポインタは `FileOperationWindowsNotifier::notify_list_complete` 内の
+        // `Box::into_raw(Box::new(ListDirCompletion))` で生成された。
+        // `WM_APP_LIST_DIR_COMPLETE` は単一ウィンドウに配送されるため、所有権の移転は
+        // ちょうど一度だけ行われる。
+        let payload: Box<crate::application::job_manager::ListDirCompletion> = unsafe {
+            Box::from_raw(payload_ptr as *mut crate::application::job_manager::ListDirCompletion)
+        };
+        let crate::application::job_manager::ListDirCompletion { job_id, result, .. } = *payload;
+
+        // 全 pane/tab を走査し、in_flight_listing == Some(job_id) のタブを特定する。
+        let target = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .enumerate()
+            .find_map(|(pi, pane)| {
+                pane.tabs
+                    .iter()
+                    .position(|t| t.in_flight_listing == Some(job_id))
+                    .map(|ti| (pi, ti))
+            });
+        let Some((pane_idx, tab_idx)) = target else {
+            return;
+        };
+
+        // in_flight をクリアしてから結果処理へ進む。
+        state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].in_flight_listing = None;
+
+        let prepared = match result {
+            Ok(p) => p,
+            Err(AppError::OperationCancelled) => return,
+            Err(e) => {
+                let title = crate::fl!("error-title-default");
+                crate::presentation::error_notification::ErrorPresenter::show_error(
+                    state.services.dialog_service.as_ref(),
+                    Some(window),
+                    &title,
+                    &e,
+                );
+                return;
+            }
+        };
+
+        // 状態コミット (current_fs / current_path / history) と成功時後処理。
+        let target_name = prepared.target_name.clone();
+        let kind = prepared.kind;
+        let items = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+            .navigator
+            .commit_navigation(prepared);
+
+        let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index;
+        let is_active_tab_in_pane = tab_idx == active_tab_idx;
+        let is_active_pane = state.ui.pane_manager.active_pane_index == pane_idx;
+
+        if !is_active_tab_in_pane {
+            // 非アクティブタブ: current_items だけ更新 (次回 active 時に表示される)。
+            state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].current_items = items;
+            return;
+        }
+
+        // 描画 + UI 状態更新
+        let _ = Self::apply_items_to_pane(state, pane_idx, items, target_name.as_deref());
+
+        use crate::application::navigator::NavKind;
+        use crate::presentation::windows::window_state::tree_controller::TreeController;
+
+        // 履歴登録 + SharePoint 登録は Push (新規ナビ) 時のみ。
+        // Back/Forward は既に履歴上にあり、Replace は同パスの再列挙。
+        if kind == NavKind::Push {
+            let (canonical, display, current_path) = {
+                let nav = &state.ui.pane_manager.panes[pane_idx].active_tab().navigator;
+                let p = nav.get_current_path();
+                (p.to_canonical_url(), p.address_bar_path(), p.clone())
+            };
+            let _ = state
+                .services
+                .history_manager
+                .add_history(canonical.clone());
+            if let Some(ab) = &state.ui.ui_components.address_bar {
+                ab.add_history_display(&display, &canonical);
+            }
+            // SharePoint ナビ成功時: 登録フォルダーへ追加して永続化・ツリー site 追加。
+            if let VirtualPath::SharePoint { url } = &current_path {
+                let url_str = url.clone();
+                let already = state
+                    .services
+                    .registered_folder_manager
+                    .get()
+                    .iter()
+                    .any(|f| f.path == url_str);
+                if !already {
+                    state
+                        .services
+                        .registered_folder_manager
+                        .add(url_str.clone());
+                    if let Some(repo) = &state.services.config_repository {
+                        let mut config = repo.load();
+                        config.registered_folders =
+                            Some(state.services.registered_folder_manager.to_vec());
+                        let _ = repo.save(&config);
+                    }
+                    TreeController::add_sharepoint_site_to_tree(state, &url_str);
+                }
+            }
+        }
+
+        // active pane でパスが移動した (Push/Back/Forward) ならツリー同期 + ListView フォーカス。
+        if is_active_pane && kind != NavKind::Replace {
+            TreeController::sync_tree_with_current_path(state, window);
+            if let Some(lv) = &state.ui.pane_manager.panes[pane_idx].active_tab().list_view {
+                lv.set_focus();
+            }
+        }
+    }
+
     pub fn update_ui_state(state: &mut WindowState) {
         let pane_index = state.ui.pane_manager.active_pane_index;
         if let Some(pane) = state.ui.pane_manager.panes.get(pane_index) {
@@ -244,16 +494,11 @@ impl PaneController {
         pane_index: usize,
         target_name: Option<&str>,
     ) -> Result<(), windows::core::Error> {
-        let items = if let Some(pane) = state.ui.pane_manager.panes.get(pane_index) {
-            pane.active_tab()
-                .navigator
-                .list_current()
-                .map_err(|_| windows::core::Error::from_thread())?
-        } else {
-            return Ok(());
-        };
-
-        Self::apply_items_to_pane(state, pane_index, items, target_name)
+        // refresh は Concurrent レーンで非同期に列挙する。完了は `WM_APP_LIST_DIR_COMPLETE`
+        // 経由で `apply_items_to_pane` に流れる。戻り値 `Ok(())` は投入の成否のみで、
+        // 描画完了は意味しない（呼び出し側はすべて結果を破棄している）。
+        Self::navigate_refresh(state, pane_index, target_name.map(String::from));
+        Ok(())
     }
 
     pub fn set_dual_mode(state: &mut WindowState, enable: bool, window: HWND) {
@@ -568,6 +813,9 @@ mod tests {
                 cloud_fs: cloud_fs.clone(),
                 dropbox_auth_service: None,
                 file_operation_notifier: notifier,
+                list_directory_notifier: Arc::new(
+                    crate::application::job_manager::NoopListDirectoryNotifier,
+                ),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,
@@ -638,6 +886,9 @@ mod tests {
                 cloud_fs: cloud_fs.clone(),
                 dropbox_auth_service: None,
                 file_operation_notifier: notifier,
+                list_directory_notifier: Arc::new(
+                    crate::application::job_manager::NoopListDirectoryNotifier,
+                ),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,

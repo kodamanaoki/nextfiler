@@ -14,7 +14,7 @@ impl FileExecuteController {
         }
     }
 
-    pub fn handle_execute_file(state: &mut WindowState, active_idx: usize, _window: HWND) {
+    pub fn handle_execute_file(state: &mut WindowState, active_idx: usize, window: HWND) {
         let item_data = PaneController::get_focused_item(state, active_idx).map(|item| {
             (
                 item.path.clone(),
@@ -49,10 +49,8 @@ impl FileExecuteController {
                         }
                         _ => VirtualPath::from_physical(path.clone()),
                     };
-                    if let Some(pane) = state.ui.pane_manager.panes.get_mut(active_idx) {
-                        let _ = pane.active_tab_mut().navigator.set_path(virtual_path);
-                        let _ = PaneController::refresh_pane(state, active_idx, None);
-                    }
+                    // 非同期ナビゲーション（旧 set_path + refresh_pane を 1 回で）。
+                    PaneController::navigate_to_path(state, window, active_idx, virtual_path, None);
                 }
             } else {
                 if let Some(shell_fs) = state.services.file_system.as_shell_actionable() {
