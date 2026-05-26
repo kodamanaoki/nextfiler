@@ -316,7 +316,18 @@ impl MainWindowInitializer {
 
         state.services.job_manager = Some(job_manager);
 
-        let _ = PaneController::refresh_all_panes(state);
+        // 初期表示は同期で組み立てる。Concurrent レーンの完了通知は
+        // `notifier.set_hwnd` (main_window.rs の `CreateWindowExW` 復帰後) より前に
+        // 投入すると HWND=0 で破棄されてしまうため、WM_CREATE 内のここでは
+        // `list_current` で同期取得して直接描画する。以降のナビゲーションは非同期。
+        for pane_index in 0..state.ui.pane_manager.panes.len() {
+            let items = state.ui.pane_manager.panes[pane_index]
+                .active_tab()
+                .navigator
+                .list_current()
+                .unwrap_or_default();
+            let _ = PaneController::apply_items_to_pane(state, pane_index, items, None);
+        }
 
         // 初期選択のために同期をリクエスト
         unsafe {
