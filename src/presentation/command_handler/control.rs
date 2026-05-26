@@ -1,7 +1,6 @@
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
 use crate::presentation::windows::window_state::{
     WindowState, pane_controller::PaneController, search_controller::SearchController,
-    tree_controller::TreeController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::WindowsAndMessaging::{CBN_SELCHANGE, CBN_SETFOCUS};
@@ -22,32 +21,16 @@ impl ControlEventHandler {
             {
                 let active_idx = state.ui.pane_manager.active_pane_index;
                 let vpath = crate::domain::virtual_path::VirtualPath::from_string(&drive_str);
-                if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
-                    if state.ui.search_state.is_searching {
-                        SearchController::end_search(state, window);
-                    }
-                    let normalized_path = state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .navigator
-                        .get_current_path()
-                        .address_bar_path();
-
-                    state
-                        .services
-                        .history_manager
-                        .add_history(normalized_path.clone())
-                        .ok();
-                    if let Some(ab) = &state.ui.ui_components.address_bar {
-                        ab.add_history(&normalized_path);
-                    }
-                    let _ = PaneController::apply_items_to_active_pane(state, items, Some(""));
-                    if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .list_view
-                    {
-                        lv.set_focus();
-                    }
+                if state.ui.search_state.is_searching {
+                    SearchController::end_search(state, window);
                 }
+                PaneController::navigate_to_path(
+                    state,
+                    window,
+                    active_idx,
+                    vpath,
+                    Some(String::new()),
+                );
             }
             return Some(LRESULT(0));
         }
@@ -91,19 +74,10 @@ impl ControlEventHandler {
                         return Some(LRESULT(0));
                     }
 
-                    if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
-                        if state.ui.search_state.is_searching {
-                            SearchController::end_search(state, window);
-                        }
-                        let _ = PaneController::apply_items_to_active_pane(state, items, None);
-                        TreeController::sync_tree_with_current_path(state, window);
-                        if let Some(lv) = &state.ui.pane_manager.panes[active_idx]
-                            .active_tab()
-                            .list_view
-                        {
-                            lv.set_focus();
-                        }
+                    if state.ui.search_state.is_searching {
+                        SearchController::end_search(state, window);
                     }
+                    PaneController::navigate_to_path(state, window, active_idx, vpath, None);
                 }
                 return Some(LRESULT(0));
             }

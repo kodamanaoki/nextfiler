@@ -111,23 +111,13 @@ impl FileOpsHandler {
             if let Some(path_str) = nav_path {
                 let path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
                 let active_idx = state.ui.pane_manager.active_pane_index;
-                match state.ui.pane_manager.panes[active_idx]
-                    .active_tab_mut()
-                    .navigator
-                    .set_path(path)
-                {
-                    Ok(_) => {
-                        let _ = PaneController::refresh_active_pane(state, Some(""));
-                    }
-                    Err(e) => {
-                        crate::presentation::error_notification::ErrorPresenter::show_error(
-                            state.services.dialog_service.as_ref(),
-                            Some(window),
-                            &crate::fl!("error-path-not-found-title"),
-                            &e,
-                        );
-                    }
-                }
+                PaneController::navigate_to_path(
+                    state,
+                    window,
+                    active_idx,
+                    path,
+                    Some(String::new()),
+                );
             }
 
             LayoutController::restore_active_pane_focus(state);

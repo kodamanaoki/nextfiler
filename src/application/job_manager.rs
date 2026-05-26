@@ -17,7 +17,7 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 mod jobs;
 pub use jobs::{
     ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob, DeleteJob,
-    DuplicateJob, ExtractJob, FileJob, JobContext, JobLane, MoveJob, RenameJob,
+    DuplicateJob, ExtractJob, FileJob, JobContext, JobLane, ListDirectoryJob, MoveJob, RenameJob,
     UpdateTimestampsJob,
 };
 
@@ -53,9 +53,41 @@ pub const WM_APP_FILE_OP_PROGRESS: u32 =
     WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_FILE_OP_PROGRESS;
 pub const WM_APP_FILE_OP_CANCEL: u32 =
     WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_FILE_OP_CANCEL;
+/// list view のディレクトリ列挙ジョブ完了通知。Concurrent レーン専用。
+/// ペイロードは `Box::into_raw(Box<ListDirCompletion>)` のポインタを `LPARAM` に載せる。
+pub const WM_APP_LIST_DIR_COMPLETE: u32 =
+    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_LIST_DIR_COMPLETE;
 pub trait FileOperationNotifier: Send + Sync {
     fn notify_progress(&self, job_id: JobId, info: crate::domain::file_system::ProgressInfo);
     fn notify_complete(&self, job_id: JobId, op_type: usize, result: Result<(), AppError>);
+}
+
+/// list view のディレクトリ列挙完了をワーカースレッドから UI スレッドへ通知する。
+///
+/// `FileOperationNotifier::notify_complete` は `Result<(), AppError>` 固定で
+/// `Vec<FileItem>` を運べないため、`ListDirectoryJob` 専用に別経路を持つ。
+pub trait ListDirectoryNotifier: Send + Sync {
+    fn notify_list_complete(&self, completion: ListDirCompletion);
+}
+
+/// `WM_APP_LIST_DIR_COMPLETE` のペイロード。
+///
+/// 受信側 (UI スレッド) は `pane_index` と `job_id` で対象タブを照合し、
+/// 一致したタブにのみ `Navigator::commit_navigation` と描画を適用する
+/// (`Tab.in_flight_listing != Some(job_id)` の場合は古い結果として破棄)。
+pub struct ListDirCompletion {
+    pub job_id: JobId,
+    pub pane_index: usize,
+    /// 投入時の要求パス（ログ・アドレスバー補助用）。最終確定パスは `result` 側に入る。
+    pub path: crate::domain::virtual_path::VirtualPath,
+    pub result: Result<crate::application::navigator::PreparedListing, AppError>,
+}
+
+/// テスト/ヘッドレス向けの no-op `ListDirectoryNotifier`。`JobManager::new` のほか、
+/// UI を持たないテスト用の `WindowServices` 構築でも使用する。
+pub struct NoopListDirectoryNotifier;
+impl ListDirectoryNotifier for NoopListDirectoryNotifier {
+    fn notify_list_complete(&self, _completion: ListDirCompletion) {}
 }
 
 /// COM の初期化とクリーンアップを RAII で管理する構造体。
@@ -173,18 +205,25 @@ pub struct JobManager {
     notifier: Arc<dyn FileOperationNotifier>,
     // ジョブが上書き競合などの UI を委譲する先。Concurrent スレッドへ渡すため保持する。
     ui_delegate: Arc<dyn JobUiDelegate>,
+    // ListDirectoryJob 専用の結果通知先。`Vec<FileItem>` を UI へ運ぶ別経路。
+    list_notifier: Arc<dyn ListDirectoryNotifier>,
 }
 
 impl JobManager {
-    /// UI 委譲先を省略して生成する。HWND 不在（テスト・ヘッドレス）向けで、競合時は常に上書きする。
+    /// UI 委譲先と list 通知先を省略して生成する。HWND 不在（テスト・ヘッドレス）向けで、競合時は常に上書きする。
     pub fn new(notifier: Arc<dyn FileOperationNotifier>) -> Self {
-        Self::new_with_ui_delegate(notifier, Arc::new(NoopJobUiDelegate))
+        Self::new_with_ui_delegate(
+            notifier,
+            Arc::new(NoopJobUiDelegate),
+            Arc::new(NoopListDirectoryNotifier),
+        )
     }
 
-    /// 通知先と UI 委譲先を指定して生成する。本番（presentation）はこちらを使う。
+    /// 通知先・UI 委譲先・list 通知先を指定して生成する。本番（presentation）はこちらを使う。
     pub fn new_with_ui_delegate(
         notifier: Arc<dyn FileOperationNotifier>,
         ui_delegate: Arc<dyn JobUiDelegate>,
+        list_notifier: Arc<dyn ListDirectoryNotifier>,
     ) -> Self {
         let (sender, receiver) = unbounded();
         let cancellation_tokens: CancellationTokenStore =
@@ -213,6 +252,7 @@ impl JobManager {
             registry,
             notifier,
             ui_delegate,
+            list_notifier,
         }
     }
 
@@ -442,6 +482,24 @@ impl JobManager {
         })))
     }
 
+    /// list view のディレクトリ列挙を Concurrent レーンに投入する。
+    ///
+    /// `req` は UI スレッドで `Navigator::prepare_*` から得たもの。完了結果は
+    /// `list_notifier.notify_list_complete` 経由で `WM_APP_LIST_DIR_COMPLETE`
+    /// として UI スレッドへ通知される。古いナビゲーション要求は `request_cancel`
+    /// で中断できる。
+    pub fn request_list_directory(
+        &self,
+        req: crate::application::navigator::NavigationRequest,
+        pane_index: usize,
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(ListDirectoryJob {
+            req,
+            pane_index,
+            list_notifier: self.list_notifier.clone(),
+        })))
+    }
+
     /// Exclusive レーンの単一ワーカー。キューから取り出したジョブを直列実行する。
     fn worker_loop(
         receiver: Receiver<(JobId, Box<dyn FileJob>)>,
@@ -497,6 +555,7 @@ impl JobManager {
         };
 
         let ctx = JobContext {
+            job_id: id,
             progress: &progress_callback,
             cancellation_token: cancellation_guard.token(),
             ui: ui_delegate.as_ref(),

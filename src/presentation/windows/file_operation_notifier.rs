@@ -1,4 +1,7 @@
-use crate::application::job_manager::{FileOperationNotifier, JobId};
+use crate::application::job_manager::{
+    FileOperationNotifier, JobId, ListDirCompletion, ListDirectoryNotifier,
+    WM_APP_LIST_DIR_COMPLETE,
+};
 use crate::domain::error::AppError;
 use crate::domain::file_system::ProgressInfo;
 use std::collections::HashMap;
@@ -124,6 +127,36 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
                 Some(HWND(hwnd_val as *mut _)),
                 WM_APP_FILE_OP_COMPLETE,
                 WPARAM(0),
+                LPARAM(ptr as isize),
+            )
+            .is_err()
+            {
+                // SAFETY: ptr は直前の Box::into_raw から取得したもので、PostMessageW が
+                // 失敗したためメッセージキューへの転送は行われていない。
+                // ここで所有権を回収してリークを防ぐ。
+                drop(Box::from_raw(ptr));
+            }
+        }
+    }
+}
+
+impl ListDirectoryNotifier for FileOperationWindowsNotifier {
+    fn notify_list_complete(&self, completion: ListDirCompletion) {
+        let hwnd_val = self.hwnd.load(Ordering::Relaxed);
+        if hwnd_val == 0 {
+            return;
+        }
+        let job_id_raw = completion.job_id.to_raw();
+        // Box::into_raw で所有権を LPARAM に転送する。受信側 (handle_list_dir_complete) が
+        // Box::from_raw で回収する責任を持つ。PostMessageW が失敗した場合はここで回収。
+        let ptr = Box::into_raw(Box::new(completion));
+        // SAFETY: hwnd_val は非ゼロであることが保証されており、ptr は直前の
+        // Box::into_raw で生成した有効な非ヌルポインタである。
+        unsafe {
+            if PostMessageW(
+                Some(HWND(hwnd_val as *mut _)),
+                WM_APP_LIST_DIR_COMPLETE,
+                WPARAM(job_id_raw as usize),
                 LPARAM(ptr as isize),
             )
             .is_err()

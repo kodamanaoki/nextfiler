@@ -166,9 +166,7 @@ pub unsafe fn handle(
                         let vpath =
                             crate::domain::virtual_path::VirtualPath::OneDrive { url: root_url };
                         let active_idx = state.ui.pane_manager.active_pane_index;
-                        if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
-                            let _ = PaneController::apply_items_to_active_pane(state, items, None);
-                        }
+                        PaneController::navigate_to_path(state, hwnd, active_idx, vpath, None);
                     }
                 }
                 // SharePoint サイト登録ペンディングがあれば処理する
@@ -283,9 +281,7 @@ pub unsafe fn handle(
                         url: "https://onedrive.live.com".to_string(),
                     };
                     let active_idx = state.ui.pane_manager.active_pane_index;
-                    if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
-                        let _ = PaneController::apply_items_to_active_pane(state, items, None);
-                    }
+                    PaneController::navigate_to_path(state, hwnd, active_idx, vpath, None);
                 }
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
@@ -402,10 +398,8 @@ pub unsafe fn handle(
                         .filter(|p| matches!(p, VirtualPath::GoogleDrive { .. }))
                         .unwrap_or(gd_root);
                     let active_idx = state.ui.pane_manager.active_pane_index;
-                    if let Ok(items) = PaneController::set_path(state, active_idx, nav_target) {
-                        let _ = PaneController::apply_items_to_active_pane(state, items, None);
-                    }
-                    TreeController::sync_tree_with_current_path(state, hwnd);
+                    // 描画・ツリー同期は handle_list_dir_complete に集約。
+                    PaneController::navigate_to_path(state, hwnd, active_idx, nav_target, None);
                 }
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
@@ -488,10 +482,8 @@ pub unsafe fn handle(
                         url: "https://www.dropbox.com/home".to_string(),
                     });
                 let active_idx = state.ui.pane_manager.active_pane_index;
-                if let Ok(items) = PaneController::set_path(state, active_idx, nav_target) {
-                    let _ = PaneController::apply_items_to_active_pane(state, items, None);
-                }
-                TreeController::sync_tree_with_current_path(state, hwnd);
+                // 描画・ツリー同期は handle_list_dir_complete に集約。
+                PaneController::navigate_to_path(state, hwnd, active_idx, nav_target, None);
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
 
@@ -558,6 +550,14 @@ pub unsafe fn handle(
             let state = unsafe { &mut *state_ptr };
             unsafe {
                 KeyboardHandler::handle_app_key_event(state, hwnd, wparam, lparam);
+            }
+            return Some(LRESULT(0));
+        }
+        crate::application::job_manager::WM_APP_LIST_DIR_COMPLETE => {
+            if !state_ptr.is_null() {
+                unsafe {
+                    PaneController::handle_list_dir_complete(&mut *state_ptr, hwnd, lparam.0);
+                }
             }
             return Some(LRESULT(0));
         }

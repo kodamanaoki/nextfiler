@@ -57,6 +57,7 @@ fn run_job(job: &dyn FileJob) -> Result<(), AppError> {
         &noop_progress;
     let ui = crate::domain::job_ui::NoopJobUiDelegate;
     let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
         progress,
         cancellation_token: &token,
         ui: &ui,

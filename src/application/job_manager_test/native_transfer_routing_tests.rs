@@ -135,6 +135,7 @@ fn run_copy(
     let cancel = AtomicBool::new(false);
     let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
     let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
         progress: &progress,
         cancellation_token: &cancel,
         ui: &ui,

@@ -60,22 +60,16 @@ impl NavigationHandler {
             }
 
             if let Some(path) = target_virtual_path {
-                match PaneController::set_path(state, active_idx, path) {
-                    Ok(items) => {
-                        if state.ui.search_state.is_searching {
-                            SearchController::end_search(state, window);
-                        }
-                        let _ = PaneController::apply_items_to_active_pane(state, items, Some(""));
-                    }
-                    Err(e) => {
-                        crate::presentation::error_notification::ErrorPresenter::show_error(
-                            state.services.dialog_service.as_ref(),
-                            Some(window),
-                            &crate::fl!("error-path-not-found-title"),
-                            &e,
-                        );
-                    }
+                if state.ui.search_state.is_searching {
+                    SearchController::end_search(state, window);
                 }
+                PaneController::navigate_to_path(
+                    state,
+                    window,
+                    active_idx,
+                    path,
+                    Some(String::new()),
+                );
             }
             return Some(LRESULT(0));
         }

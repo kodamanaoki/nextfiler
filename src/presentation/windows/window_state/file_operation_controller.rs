@@ -27,6 +27,13 @@ impl FileOperationController {
             result,
         } = *payload;
 
+        // `ListDirectoryJob` (Concurrent レーン) は専用経路 `WM_APP_LIST_DIR_COMPLETE` で
+        // `Vec<FileItem>` を運ぶため、汎用の進捗ダイアログ・processing カウントには載せない。
+        // (run_job が必ず notify_complete を呼ぶための無視ガード)。
+        if op_type == crate::presentation::constants::file_op::LIST_DIR {
+            return;
+        }
+
         state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
         state.ui.pending_op_labels.remove(&job_id);
         PaneController::update_status_bar(state);
@@ -219,6 +226,9 @@ mod tests {
             dropbox_auth_service: None,
             file_operation_notifier: Arc::new(
                 crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
+            ),
+            list_directory_notifier: Arc::new(
+                crate::application::job_manager::NoopListDirectoryNotifier,
             ),
             archive_factory: Box::new(
                 crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl,

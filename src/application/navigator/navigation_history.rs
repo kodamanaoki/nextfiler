@@ -48,6 +48,40 @@ impl NavigationHistory {
         }
     }
 
+    /// 一つ前のパスを返すが index は変更しない（非同期ナビゲーションの先読み用）。
+    /// 列挙が成功してから `commit_back` で index を確定する。
+    pub fn peek_back(&self) -> Option<&VirtualPath> {
+        if self.index > 0 {
+            Some(&self.stack[self.index - 1])
+        } else {
+            None
+        }
+    }
+
+    /// 一つ先のパスを返すが index は変更しない（非同期ナビゲーションの先読み用）。
+    /// 列挙が成功してから `commit_forward` で index を確定する。
+    pub fn peek_forward(&self) -> Option<&VirtualPath> {
+        if self.index < self.stack.len() - 1 {
+            Some(&self.stack[self.index + 1])
+        } else {
+            None
+        }
+    }
+
+    /// `peek_back` で先読みした移動を確定する（index を一つ戻す）。
+    pub fn commit_back(&mut self) {
+        if self.index > 0 {
+            self.index -= 1;
+        }
+    }
+
+    /// `peek_forward` で先読みした移動を確定する（index を一つ進める）。
+    pub fn commit_forward(&mut self) {
+        if self.index < self.stack.len() - 1 {
+            self.index += 1;
+        }
+    }
+
     pub fn can_back(&self) -> bool {
         self.index > 0
     }

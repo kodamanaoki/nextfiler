@@ -50,6 +50,8 @@ fn group_by_src_fs(items: &[TransferItem]) -> Vec<SrcFsGroup> {
 
 /// ジョブ実行時に渡されるコンテキスト。進捗・キャンセル・UI 委譲先を束ねる。
 pub struct JobContext<'a> {
+    /// 実行中のジョブの ID。`Concurrent` レーンのジョブが結果通知に自身の JobId を載せるために使う。
+    pub job_id: super::JobId,
     pub progress: &'a (dyn Fn(ProgressInfo) + Send + Sync),
     pub cancellation_token: &'a AtomicBool,
     /// 上書き競合などの UI 確認を委譲する先。
@@ -481,5 +483,70 @@ impl FileJob for UpdateTimestampsJob {
                 )
             })
             .unwrap_or_else(|| Err(unsupported_write_err()))
+    }
+}
+
+// ─── ListDirectoryJob (Concurrent レーン) ─────────────────────────────────
+// list view のディレクトリ列挙を JobManager の Concurrent レーンで実行する。
+// 結果データ (Vec<FileItem>) は execute の戻り値では運べないため、専用の
+// `ListDirectoryNotifier` 経由でカスタムウィンドウメッセージとして UI へ送る。
+
+use crate::application::navigator::Navigator;
+
+/// list view のディレクトリ列挙ジョブ。Concurrent レーンで `thread::spawn` 実行される。
+pub struct ListDirectoryJob {
+    pub req: crate::application::navigator::NavigationRequest,
+    pub pane_index: usize,
+    pub list_notifier: Arc<dyn super::ListDirectoryNotifier>,
+}
+
+impl FileJob for ListDirectoryJob {
+    fn op_type(&self) -> usize {
+        file_op::LIST_DIR
+    }
+
+    /// 進捗ダイアログを伴わない読み取り系ジョブなので Concurrent レーンで実行する。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 実行直前/直後にキャンセルトークンを確認する。`list_directory` 自体は同期 API なので
+        // 途中での中断はできないが、(1) キュー/spawn 直後の早期キャンセルと (2) 長時間 I/O
+        // 完了後に古いナビゲーション要求として捨てる、の 2 ケースを拾える。
+        let cancelled_before = ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let result = if cancelled_before {
+            Err(AppError::OperationCancelled)
+        } else {
+            match Navigator::list_for_request(&self.req) {
+                Ok(prep) => {
+                    if ctx
+                        .cancellation_token
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        Err(AppError::OperationCancelled)
+                    } else {
+                        Ok(prep)
+                    }
+                }
+                Err(e) => Err(e),
+            }
+        };
+
+        // 完了通知は成功・失敗・キャンセルのいずれでも必ず 1 回送る。受信側 (UI スレッド) で
+        // `Box::from_raw` による回収・JobId 一致タブ照合・stale 破棄を行う。
+        self.list_notifier
+            .notify_list_complete(super::ListDirCompletion {
+                job_id: ctx.job_id,
+                pane_index: self.pane_index,
+                path: self.req.path.clone(),
+                result,
+            });
+
+        // `run_job` の汎用 `notify_complete` は UI 側で `op_type == LIST_DIR` を早期 return
+        // するため、ここでは常に `Ok(())` を返して JobStatus::Succeeded として扱ってよい。
+        Ok(())
     }
 }

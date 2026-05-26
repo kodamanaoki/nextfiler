@@ -6,7 +6,9 @@ use super::tree_view_state::TreeViewState;
 use super::ui_components::UIComponents;
 use crate::application::auth_service::AuthService;
 use crate::application::history_manager::HistoryManager;
-use crate::application::job_manager::{FileOperationNotifier, JobId, JobManager};
+use crate::application::job_manager::{
+    FileOperationNotifier, JobId, JobManager, ListDirectoryNotifier,
+};
 use crate::application::navigator::CloudFileSystems;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
@@ -37,6 +39,9 @@ pub struct WindowServices {
     /// 投入/破棄し、ツリービュー等もここを参照する（旧 `*_fs` フィールド群を統合）。
     pub cloud_fs: Arc<CloudFileSystems>,
     pub file_operation_notifier: Arc<dyn FileOperationNotifier>,
+    /// list view のディレクトリ列挙ジョブ専用の通知先。`file_operation_notifier` と
+    /// 同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
+    pub list_directory_notifier: Arc<dyn ListDirectoryNotifier>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     pub dialog_service: Arc<dyn DialogService>,

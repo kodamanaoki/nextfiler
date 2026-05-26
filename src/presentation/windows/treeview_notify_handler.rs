@@ -1,5 +1,5 @@
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
+use crate::presentation::components::specs::TreeViewOperation;
 use crate::presentation::windows::window_state::tree_controller::{
     ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
 };
@@ -159,31 +159,12 @@ pub unsafe fn handle(
                     }
                 }
 
-                // item_map から VirtualPath を直接使用することで表示名（name）が保持される
-                if let Ok(items) = PaneController::set_path(state, active_idx, vpath) {
-                    if state.ui.search_state.is_searching {
-                        SearchController::end_search(state, window);
-                    }
-                    let _ = PaneController::apply_items_to_active_pane(state, items, None);
-                    let history_path = state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .navigator
-                        .get_current_path()
-                        .to_canonical_url();
-                    state
-                        .services
-                        .history_manager
-                        .add_history(history_path.clone())
-                        .ok();
-                    if let Some(ab) = &state.ui.ui_components.address_bar {
-                        let display = state.ui.pane_manager.panes[active_idx]
-                            .active_tab()
-                            .navigator
-                            .get_current_path()
-                            .address_bar_path();
-                        ab.add_history_display(&display, &history_path);
-                    }
+                // item_map から VirtualPath を直接使用することで表示名（name）が保持される。
+                // 描画・履歴登録は handle_list_dir_complete に集約。
+                if state.ui.search_state.is_searching {
+                    SearchController::end_search(state, window);
                 }
+                PaneController::navigate_to_path(state, window, active_idx, vpath, None);
             }
         }
         return Some(LRESULT(0));

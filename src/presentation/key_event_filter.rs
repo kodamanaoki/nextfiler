@@ -374,6 +374,9 @@ mod tests {
                 cloud_fs,
                 dropbox_auth_service: None,
                 file_operation_notifier: notifier,
+                list_directory_notifier: std::sync::Arc::new(
+                    crate::application::job_manager::NoopListDirectoryNotifier,
+                ),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,
