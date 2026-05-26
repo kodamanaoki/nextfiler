@@ -240,6 +240,12 @@ impl PaneController {
 
     /// 現在パスを再列挙する非同期ナビゲーション (refresh)。失敗は起こらず history も不変。
     /// `target_name` は列挙完了後にフォーカスする項目名 (空文字列なら先頭を選択)。
+    ///
+    /// 進行中の listing ジョブがある場合は投入をスキップする。Push/Back/Forward 進行中に
+    /// ファイル操作完了の自動 refresh が割り込むと、`request_navigation` が旧ジョブを
+    /// キャンセルしてユーザーの移動要求を失わせてしまうため。Push/Back/Forward 完了時に
+    /// 最新内容が表示されるので追加の refresh は不要。Replace 同士も既に走っている方の
+    /// 完了で十分。
     pub fn navigate_refresh(
         state: &mut WindowState,
         pane_index: usize,
@@ -249,6 +255,9 @@ impl PaneController {
             let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
                 return;
             };
+            if pane.active_tab().in_flight_listing.is_some() {
+                return;
+            }
             let mut req = pane.active_tab().navigator.prepare_refresh();
             req.target_name = target_name;
             req

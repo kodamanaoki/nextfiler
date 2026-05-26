@@ -1,7 +1,6 @@
 use crate::application::smb_connection_service::SmbConnectionService;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::menu;
-use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::dialogs::cloud_connections_dialog::CloudConnectionsDialog;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
@@ -194,24 +193,8 @@ impl NetworkHandler {
                 // 接続した UNC パスへナビゲートする
                 let vpath = crate::domain::virtual_path::VirtualPath::from_string(&unc);
                 let active_idx = state.ui.pane_manager.active_pane_index;
-                if state.ui.pane_manager.panes[active_idx]
-                    .active_tab_mut()
-                    .navigator
-                    .set_path(vpath)
-                    .is_ok()
-                {
-                    let normalized = state.ui.pane_manager.panes[active_idx]
-                        .active_tab()
-                        .navigator
-                        .get_current_path()
-                        .address_bar_path();
-                    if let Some(ab) = &state.ui.ui_components.address_bar {
-                        ab.set_path(&normalized);
-                        ab.add_history(&normalized);
-                    }
-                    state.services.history_manager.add_history(normalized).ok();
-                    let _ = PaneController::refresh_active_pane(state, None);
-                }
+                // 描画・アドレスバー・履歴登録は handle_list_dir_complete に集約。
+                PaneController::navigate_to_path(state, window, active_idx, vpath, None);
             }
             Err(crate::domain::error::AppError::SmbAuthError { .. }) => {
                 DialogHelper::show_error_message(
