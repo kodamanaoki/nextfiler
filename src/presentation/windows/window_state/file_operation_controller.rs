@@ -236,6 +236,10 @@ mod tests {
             tree_expansion_notifier: Arc::new(
                 crate::application::job_manager::NoopTreeExpansionNotifier,
             ),
+            role_resolved_notifier: Arc::new(
+                crate::application::job_manager::NoopRoleResolvedNotifier,
+            ),
+            role_resolver: Arc::new(crate::application::roles_updater::DefaultRoleResolver),
             archive_factory: Box::new(
                 crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl,
             ),
@@ -273,6 +277,7 @@ mod tests {
             pending_op_labels: Default::default(),
             last_focused_hwnd: None,
             toast_manager: None,
+            roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
         };
 
         (WindowState { ui, services }, dialog_service, file_system)

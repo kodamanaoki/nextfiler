@@ -531,17 +531,11 @@ impl TreeController {
                 if dir.name == "." || dir.name == ".." {
                     continue;
                 }
-                // URL / クラウドパスはローカル FS へのアクセスが無効なため仮想アイコン取得を使う
-                let path_str = dir.path.to_string_lossy();
+                // 仮アイコンで先に挿入し、可視範囲ロール解決ジョブ (#477) が後で
+                // 実アイコンに差し替える。クラウド/シェルパスは PIDL 解決等で IO 発生し得るため
+                // UI スレッドでブロックを避ける。
                 let icon_index =
-                    if path_str.starts_with("https://") || path_str.starts_with("gdrive://") {
-                        crate::presentation::icon_helper::get_file_icon_index_virtual(
-                            &dir.file_type,
-                            &dir.name,
-                        )
-                    } else {
-                        crate::presentation::icon_helper::get_file_icon_index(&dir.path)
-                    };
+                    crate::presentation::icon_helper::placeholder_icon_index(&dir.file_type);
 
                 // Google Drive の場合: 親の segments に file_id と表示名を追加した VirtualPath を登録する
                 let child_vpath = if let Some(ref parent_vpath) = parent_gdrive_vpath {
@@ -564,6 +558,11 @@ impl TreeController {
             }
         }
 
+        // 新規挿入された子ノード群のアイコンを Concurrent レーンで非同期解決する。
+        // 解決結果は `WM_APP_ROLE_RESOLVED` 経由で `apply_resolved_icon_to_tree` に届き、
+        // HTREEITEM 経由でアイコンを差し替える（#477）。
+        Self::submit_role_resolves_for_children(state, h_item);
+
         // sync_tree_with_current_path が非同期読み込み待ちで中断していた場合、
         // 子の挿入が完了したのでリトライする。take() でフラグをクリアしてから呼ぶ。
         if state
@@ -574,6 +573,100 @@ impl TreeController {
             .is_some()
         {
             Self::sync_tree_with_current_path(state, hwnd);
+        }
+    }
+
+    /// 指定した親 `h_parent` の直下にある全ノードのアイコンを `RoleResolveJob` で
+    /// 非同期に解決する。`tv.insert_item` した直後（仮アイコンで描画済み）に呼ぶ。
+    fn submit_role_resolves_for_children(state: &mut WindowState, h_parent: isize) {
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            return;
+        };
+        let resolver = state.services.role_resolver.clone();
+        let tv_handle = tv.get_handle();
+
+        // 直下の子 HTREEITEM 群を順次たどる。
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Controls::{TVGN_CHILD, TVGN_NEXT, TVM_GETNEXTITEM};
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let mut h_child = unsafe {
+            SendMessageW(
+                tv_handle,
+                TVM_GETNEXTITEM,
+                Some(WPARAM(TVGN_CHILD as usize)),
+                Some(LPARAM(h_parent)),
+            )
+            .0 as isize
+        };
+        while h_child != 0 {
+            // ダミー（空ラベル）は除外。item_map に登録された実ノードのみ対象。
+            if let Some(vpath) = state.ui.tree_view_state.item_map.get(&h_child) {
+                let path_str = vpath.to_string_lossy();
+                let is_virtual = path_str.starts_with("https://")
+                    || path_str.starts_with("gdrive://")
+                    || path_str.starts_with("sharepoint-")
+                    || path_str.starts_with("onedrive-")
+                    || (!VirtualPath::is_shell_parsing_name(&path_str)
+                        && std::path::Path::new(&path_str).is_relative());
+                let item = crate::application::roles_updater::RoleItem {
+                    index: h_child as usize,
+                    path: vpath.to_path_buf(),
+                    file_type: FileType::Directory,
+                    name: tv.get_item_text(h_child),
+                    is_virtual,
+                };
+                let _ = jm.request_role_resolve(
+                    crate::application::roles_updater::TREE_VIEW_ID,
+                    item,
+                    crate::application::roles_updater::RoleKind::Icon,
+                    resolver.clone(),
+                );
+            }
+            h_child = unsafe {
+                SendMessageW(
+                    tv_handle,
+                    TVM_GETNEXTITEM,
+                    Some(WPARAM(TVGN_NEXT as usize)),
+                    Some(LPARAM(h_child)),
+                )
+                .0 as isize
+            };
+        }
+    }
+
+    /// `WM_APP_ROLE_RESOLVED` から TreeView 用ペイロードを受け取り、HTREEITEM の
+    /// アイコンを差し替える。`index` には HTREEITEM の `isize` を `usize` キャストした値が
+    /// 入っているのでそのまま戻して使う。
+    pub fn apply_resolved_icon_to_tree(state: &mut WindowState, index: usize, icon: i32) {
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
+        let h_item = index as isize;
+        if h_item == 0 || !state.ui.tree_view_state.item_map.contains_key(&h_item) {
+            return;
+        }
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Controls::{
+            TVIF_HANDLE, TVIF_IMAGE, TVIF_SELECTEDIMAGE, TVITEMW, TVM_SETITEMW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let mut item = TVITEMW {
+            mask: TVIF_HANDLE | TVIF_IMAGE | TVIF_SELECTEDIMAGE,
+            hItem: windows::Win32::UI::Controls::HTREEITEM(h_item),
+            iImage: icon,
+            iSelectedImage: icon,
+            ..Default::default()
+        };
+        unsafe {
+            SendMessageW(
+                tv.get_handle(),
+                TVM_SETITEMW,
+                Some(WPARAM(0)),
+                Some(LPARAM(&mut item as *mut _ as isize)),
+            );
         }
     }
 
@@ -611,8 +704,9 @@ impl TreeController {
                     if dir.name == "." || dir.name == ".." {
                         continue;
                     }
+                    // 仮アイコンで先に挿入し、可視範囲ロール解決ジョブ (#477) が後で差し替える。
                     let icon_index =
-                        crate::presentation::icon_helper::get_file_icon_index(&dir.path);
+                        crate::presentation::icon_helper::placeholder_icon_index(&dir.file_type);
                     let h_new = tv.insert_item(&dir.name, Some(h_item), 0, icon_index);
                     state
                         .ui
@@ -625,6 +719,10 @@ impl TreeController {
             }
             // Ensure expanded
             tv.expand(h_item);
+        }
+        // 新規挿入された子ノードのアイコンを非同期解決する。
+        if let Some(h_parent) = Self::find_tree_item_by_virtual_path(state, &vpath) {
+            Self::submit_role_resolves_for_children(state, h_parent);
         }
     }
 

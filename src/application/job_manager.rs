@@ -18,7 +18,7 @@ mod jobs;
 pub use jobs::{
     ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob, DeleteJob,
     DuplicateJob, ExtractJob, FileJob, JobContext, JobLane, ListDirectoryJob, MoveJob, RenameJob,
-    TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
+    RoleResolveJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
@@ -61,6 +61,10 @@ pub const WM_APP_LIST_DIR_COMPLETE: u32 =
 /// ペイロードは `Box::into_raw(Box<TreeExpansionCompletion>)` のポインタを `LPARAM` に載せる。
 pub const WM_APP_TREE_EXPAND_COMPLETE: u32 =
     WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_EXPAND_COMPLETE;
+/// 可視範囲ロール解決ジョブ完了通知。Concurrent レーン専用。
+/// ペイロードは `Box::into_raw(Box<RoleResolvedPayload>)` のポインタを `LPARAM` に載せる。
+pub const WM_APP_ROLE_RESOLVED: u32 =
+    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_ROLE_RESOLVED;
 pub trait FileOperationNotifier: Send + Sync {
     fn notify_progress(&self, job_id: JobId, info: crate::domain::file_system::ProgressInfo);
     fn notify_complete(&self, job_id: JobId, op_type: usize, result: Result<(), AppError>);
@@ -117,6 +121,27 @@ pub struct TreeExpansionCompletion {
 pub struct NoopTreeExpansionNotifier;
 impl TreeExpansionNotifier for NoopTreeExpansionNotifier {
     fn notify_tree_expansion_complete(&self, _completion: TreeExpansionCompletion) {}
+}
+
+/// 可視範囲ロール解決ジョブ（`RoleResolveJob`）の完了をワーカースレッドから UI スレッドへ通知する。
+///
+/// 1 アイテム × 1 ロール毎に通知される。受信側は対象ビュー（LV/TV）の該当 index を更新する。
+pub trait RoleResolvedNotifier: Send + Sync {
+    fn notify_role_resolved(&self, payload: RoleResolvedPayload);
+}
+
+/// `WM_APP_ROLE_RESOLVED` のペイロード。
+pub struct RoleResolvedPayload {
+    pub view_id: crate::application::roles_updater::ViewId,
+    pub index: usize,
+    pub kind: crate::application::roles_updater::RoleKind,
+    pub value: crate::application::roles_updater::RoleValue,
+}
+
+/// テスト/ヘッドレス向けの no-op `RoleResolvedNotifier`。
+pub struct NoopRoleResolvedNotifier;
+impl RoleResolvedNotifier for NoopRoleResolvedNotifier {
+    fn notify_role_resolved(&self, _payload: RoleResolvedPayload) {}
 }
 
 /// COM の初期化とクリーンアップを RAII で管理する構造体。
@@ -238,25 +263,29 @@ pub struct JobManager {
     list_notifier: Arc<dyn ListDirectoryNotifier>,
     // TreeExpansionJob 専用の結果通知先。tree view の子要素を UI へ運ぶ別経路。
     tree_notifier: Arc<dyn TreeExpansionNotifier>,
+    // RoleResolveJob 専用の結果通知先。可視範囲アイコン解決結果を UI へ運ぶ別経路。
+    role_notifier: Arc<dyn RoleResolvedNotifier>,
 }
 
 impl JobManager {
-    /// UI 委譲先・list/tree 通知先を省略して生成する。HWND 不在（テスト・ヘッドレス）向けで、競合時は常に上書きする。
+    /// UI 委譲先・list/tree/role 通知先を省略して生成する。HWND 不在（テスト・ヘッドレス）向けで、競合時は常に上書きする。
     pub fn new(notifier: Arc<dyn FileOperationNotifier>) -> Self {
         Self::new_with_ui_delegate(
             notifier,
             Arc::new(NoopJobUiDelegate),
             Arc::new(NoopListDirectoryNotifier),
             Arc::new(NoopTreeExpansionNotifier),
+            Arc::new(NoopRoleResolvedNotifier),
         )
     }
 
-    /// 通知先・UI 委譲先・list/tree 通知先を指定して生成する。本番（presentation）はこちらを使う。
+    /// 通知先・UI 委譲先・list/tree/role 通知先を指定して生成する。本番（presentation）はこちらを使う。
     pub fn new_with_ui_delegate(
         notifier: Arc<dyn FileOperationNotifier>,
         ui_delegate: Arc<dyn JobUiDelegate>,
         list_notifier: Arc<dyn ListDirectoryNotifier>,
         tree_notifier: Arc<dyn TreeExpansionNotifier>,
+        role_notifier: Arc<dyn RoleResolvedNotifier>,
     ) -> Self {
         let (sender, receiver) = unbounded();
         let cancellation_tokens: CancellationTokenStore =
@@ -287,6 +316,7 @@ impl JobManager {
             ui_delegate,
             list_notifier,
             tree_notifier,
+            role_notifier,
         }
     }
 
@@ -566,6 +596,26 @@ impl JobManager {
             producer,
             self.tree_notifier.clone(),
         ))))
+    }
+
+    /// 1 アイテム × 1 ロールの解決を Concurrent レーンに投入する。
+    ///
+    /// 完了は `role_notifier.notify_role_resolved` → `WM_APP_ROLE_RESOLVED` で UI へ通知される。
+    /// スクロールで範囲外に出た要求は `request_cancel` で中断できる。
+    pub fn request_role_resolve(
+        &self,
+        view_id: crate::application::roles_updater::ViewId,
+        item: crate::application::roles_updater::RoleItem,
+        kind: crate::application::roles_updater::RoleKind,
+        resolver: Arc<dyn crate::application::roles_updater::RoleResolver>,
+    ) -> JobId {
+        self.submit(Box::new(RoleResolveJob {
+            view_id,
+            item,
+            kind,
+            resolver,
+            role_notifier: self.role_notifier.clone(),
+        }))
     }
 
     /// Exclusive レーンの単一ワーカー。キューから取り出したジョブを直列実行する。

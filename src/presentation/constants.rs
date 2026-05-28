@@ -89,6 +89,8 @@ pub mod msg {
     pub const WM_APP_OFFSET_SETTINGS_CHANGED: u32 = 23;
     pub const WM_APP_OFFSET_LIST_DIR_COMPLETE: u32 = 32;
     pub const WM_APP_OFFSET_TREE_EXPAND_COMPLETE: u32 = 33;
+    /// 可視範囲ロール解決ジョブ（アイコン等）の完了通知。
+    pub const WM_APP_OFFSET_ROLE_RESOLVED: u32 = 34;
 }
 
 pub mod file_op {
@@ -108,6 +110,8 @@ pub mod file_op {
     pub const LIST_DIR: usize = 13;
     // tree view の子要素展開ジョブ（Concurrent レーン）
     pub const TREE_EXPAND: usize = 14;
+    // 可視範囲ロール解決ジョブ（Concurrent レーン）
+    pub const ROLE_RESOLVE: usize = 15;
 }
 
 pub mod time {

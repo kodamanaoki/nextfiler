@@ -49,6 +49,7 @@ impl WindowState {
         notifier: Arc<dyn crate::application::job_manager::FileOperationNotifier>,
         list_directory_notifier: Arc<dyn crate::application::job_manager::ListDirectoryNotifier>,
         tree_expansion_notifier: Arc<dyn crate::application::job_manager::TreeExpansionNotifier>,
+        role_resolved_notifier: Arc<dyn crate::application::job_manager::RoleResolvedNotifier>,
         auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         onedrive_business_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         onedrive_personal_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
@@ -210,6 +211,7 @@ impl WindowState {
             pending_op_labels: Default::default(),
             last_focused_hwnd: None,
             toast_manager: None,
+            roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
         };
 
         let services = WindowServices {
@@ -228,6 +230,8 @@ impl WindowState {
             file_operation_notifier: notifier,
             list_directory_notifier,
             tree_expansion_notifier,
+            role_resolved_notifier,
+            role_resolver: Arc::new(crate::application::roles_updater::DefaultRoleResolver),
             archive_factory: factory,
             archive_providers: providers,
             dialog_service: Arc::new(crate::presentation::dialogs::service::WindowsDialogService),

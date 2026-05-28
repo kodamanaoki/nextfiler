@@ -65,6 +65,7 @@ impl MainWindowInitializer {
             ui_delegate,
             state.services.list_directory_notifier.clone(),
             state.services.tree_expansion_notifier.clone(),
+            state.services.role_resolved_notifier.clone(),
         );
 
         if let Ok(ab) = address_bar {

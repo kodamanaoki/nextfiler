@@ -561,6 +561,14 @@ pub unsafe fn handle(
             }
             return Some(LRESULT(0));
         }
+        crate::application::job_manager::WM_APP_ROLE_RESOLVED => {
+            if !state_ptr.is_null() {
+                unsafe {
+                    PaneController::handle_role_resolved(&mut *state_ptr, lparam.0);
+                }
+            }
+            return Some(LRESULT(0));
+        }
         WM_APP_FILE_OP_COMPLETE => {
             if !state_ptr.is_null() {
                 unsafe {
