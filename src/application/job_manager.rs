@@ -18,7 +18,7 @@ mod jobs;
 pub use jobs::{
     ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob, DeleteJob,
     DuplicateJob, ExtractJob, FileJob, JobContext, JobLane, ListDirectoryJob, MoveJob, RenameJob,
-    UpdateTimestampsJob,
+    TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
@@ -57,6 +57,10 @@ pub const WM_APP_FILE_OP_CANCEL: u32 =
 /// ペイロードは `Box::into_raw(Box<ListDirCompletion>)` のポインタを `LPARAM` に載せる。
 pub const WM_APP_LIST_DIR_COMPLETE: u32 =
     WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_LIST_DIR_COMPLETE;
+/// tree view の子要素展開ジョブ完了通知。Concurrent レーン専用。
+/// ペイロードは `Box::into_raw(Box<TreeExpansionCompletion>)` のポインタを `LPARAM` に載せる。
+pub const WM_APP_TREE_EXPAND_COMPLETE: u32 =
+    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_EXPAND_COMPLETE;
 pub trait FileOperationNotifier: Send + Sync {
     fn notify_progress(&self, job_id: JobId, info: crate::domain::file_system::ProgressInfo);
     fn notify_complete(&self, job_id: JobId, op_type: usize, result: Result<(), AppError>);
@@ -88,6 +92,31 @@ pub struct ListDirCompletion {
 pub struct NoopListDirectoryNotifier;
 impl ListDirectoryNotifier for NoopListDirectoryNotifier {
     fn notify_list_complete(&self, _completion: ListDirCompletion) {}
+}
+
+/// tree view の子要素展開完了をワーカースレッドから UI スレッドへ通知する。
+///
+/// `FileOperationNotifier::notify_complete` は `Result<(), AppError>` 固定で
+/// `Vec<FileItem>` を運べないため、`TreeExpansionJob` 専用に別経路を持つ。
+pub trait TreeExpansionNotifier: Send + Sync {
+    fn notify_tree_expansion_complete(&self, completion: TreeExpansionCompletion);
+}
+
+/// `WM_APP_TREE_EXPAND_COMPLETE` のペイロード。
+///
+/// 受信側 (UI スレッド) は `h_item` から対象ツリーアイテムを特定し、
+/// `tree_view_state.in_flight_expansions[h_item] == job_id` の場合のみ
+/// 結果を反映する（古い展開要求は破棄）。
+pub struct TreeExpansionCompletion {
+    pub job_id: JobId,
+    pub h_item: isize,
+    pub result: Result<Vec<crate::domain::file_system::FileItem>, AppError>,
+}
+
+/// テスト/ヘッドレス向けの no-op `TreeExpansionNotifier`。
+pub struct NoopTreeExpansionNotifier;
+impl TreeExpansionNotifier for NoopTreeExpansionNotifier {
+    fn notify_tree_expansion_complete(&self, _completion: TreeExpansionCompletion) {}
 }
 
 /// COM の初期化とクリーンアップを RAII で管理する構造体。
@@ -207,23 +236,27 @@ pub struct JobManager {
     ui_delegate: Arc<dyn JobUiDelegate>,
     // ListDirectoryJob 専用の結果通知先。`Vec<FileItem>` を UI へ運ぶ別経路。
     list_notifier: Arc<dyn ListDirectoryNotifier>,
+    // TreeExpansionJob 専用の結果通知先。tree view の子要素を UI へ運ぶ別経路。
+    tree_notifier: Arc<dyn TreeExpansionNotifier>,
 }
 
 impl JobManager {
-    /// UI 委譲先と list 通知先を省略して生成する。HWND 不在（テスト・ヘッドレス）向けで、競合時は常に上書きする。
+    /// UI 委譲先・list/tree 通知先を省略して生成する。HWND 不在（テスト・ヘッドレス）向けで、競合時は常に上書きする。
     pub fn new(notifier: Arc<dyn FileOperationNotifier>) -> Self {
         Self::new_with_ui_delegate(
             notifier,
             Arc::new(NoopJobUiDelegate),
             Arc::new(NoopListDirectoryNotifier),
+            Arc::new(NoopTreeExpansionNotifier),
         )
     }
 
-    /// 通知先・UI 委譲先・list 通知先を指定して生成する。本番（presentation）はこちらを使う。
+    /// 通知先・UI 委譲先・list/tree 通知先を指定して生成する。本番（presentation）はこちらを使う。
     pub fn new_with_ui_delegate(
         notifier: Arc<dyn FileOperationNotifier>,
         ui_delegate: Arc<dyn JobUiDelegate>,
         list_notifier: Arc<dyn ListDirectoryNotifier>,
+        tree_notifier: Arc<dyn TreeExpansionNotifier>,
     ) -> Self {
         let (sender, receiver) = unbounded();
         let cancellation_tokens: CancellationTokenStore =
@@ -253,6 +286,7 @@ impl JobManager {
             notifier,
             ui_delegate,
             list_notifier,
+            tree_notifier,
         }
     }
 
@@ -498,6 +532,40 @@ impl JobManager {
             pane_index,
             list_notifier: self.list_notifier.clone(),
         })))
+    }
+
+    /// tree view の子要素展開（標準的なディレクトリ列挙）を Concurrent レーンに投入する。
+    ///
+    /// 完了結果は `tree_notifier.notify_tree_expansion_complete` 経由で
+    /// `WM_APP_TREE_EXPAND_COMPLETE` として UI スレッドへ通知される。
+    /// 古い展開要求は `request_cancel` で中断できる。
+    pub fn request_tree_expansion(
+        &self,
+        fs: Arc<dyn FileSystem>,
+        path: PathBuf,
+        h_item: isize,
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(TreeExpansionJob::new_for_directory(
+            fs,
+            path,
+            h_item,
+            self.tree_notifier.clone(),
+        ))))
+    }
+
+    /// tree view のカスタム子要素展開を Concurrent レーンに投入する。
+    /// `producer` クロージャ内で任意ロジック (OneDrive ルートの OAuth 取得 + ラベル動的構築等)
+    /// を実行し、`Vec<FileItem>` を返す。完了通知経路は `request_tree_expansion` と同じ。
+    pub fn request_tree_expansion_custom(
+        &self,
+        h_item: isize,
+        producer: TreeExpansionProducer,
+    ) -> Option<JobId> {
+        Some(self.submit(Box::new(TreeExpansionJob::new_custom(
+            h_item,
+            producer,
+            self.tree_notifier.clone(),
+        ))))
     }
 
     /// Exclusive レーンの単一ワーカー。キューから取り出したジョブを直列実行する。

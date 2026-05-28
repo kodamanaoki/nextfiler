@@ -27,10 +27,13 @@ impl FileOperationController {
             result,
         } = *payload;
 
-        // `ListDirectoryJob` (Concurrent レーン) は専用経路 `WM_APP_LIST_DIR_COMPLETE` で
-        // `Vec<FileItem>` を運ぶため、汎用の進捗ダイアログ・processing カウントには載せない。
+        // `ListDirectoryJob` / `TreeExpansionJob` (Concurrent レーン) は専用経路
+        // `WM_APP_LIST_DIR_COMPLETE` / `WM_APP_TREE_EXPAND_COMPLETE` で結果データを運ぶため、
+        // 汎用の進捗ダイアログ・processing カウントには載せない。
         // (run_job が必ず notify_complete を呼ぶための無視ガード)。
-        if op_type == crate::presentation::constants::file_op::LIST_DIR {
+        if op_type == crate::presentation::constants::file_op::LIST_DIR
+            || op_type == crate::presentation::constants::file_op::TREE_EXPAND
+        {
             return;
         }
 
@@ -229,6 +232,9 @@ mod tests {
             ),
             list_directory_notifier: Arc::new(
                 crate::application::job_manager::NoopListDirectoryNotifier,
+            ),
+            tree_expansion_notifier: Arc::new(
+                crate::application::job_manager::NoopTreeExpansionNotifier,
             ),
             archive_factory: Box::new(
                 crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl,

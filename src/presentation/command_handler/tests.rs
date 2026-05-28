@@ -47,6 +47,7 @@ impl TestSetup {
             providers,
             notifier,
             Arc::new(crate::application::job_manager::NoopListDirectoryNotifier),
+            Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
             None, // auth_service
             None, // onedrive_business_auth_service
             None, // onedrive_personal_auth_service

@@ -1,11 +1,14 @@
 use super::WindowState;
+use crate::application::job_manager::TreeExpansionProducer;
+use crate::domain::FileSystem;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::presentation::components::specs::TreeViewOperation;
 use std::path::{Path, PathBuf};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use std::sync::Arc;
+use windows::Win32::Foundation::HWND;
 
 pub const SHAREPOINT_ROOT_PATH: &str = "sharepoint-root://";
 pub const SHAREPOINT_SITE_PREFIX: &str = "sharepoint-site://";
@@ -193,8 +196,73 @@ impl TreeController {
         }
     }
 
-    /// 指定されたツリー項目の子要素をバックグラウンドスレッドで読み込む。
-    /// 読み込み完了後、WM_APP_TREE_CHILDREN_LOADED メッセージで UI スレッドに通知する。
+    /// 指定された `(fs, path)` で `h_item` の子要素展開ジョブを Concurrent レーンに投入する。
+    /// 5 種類のクラウド/ローカル展開パスから共通呼び出しできるよう、has_dummy 確認、
+    /// 旧 in-flight ジョブのキャンセル、新ジョブ投入を集約する。
+    fn spawn_tree_expansion_job(
+        state: &mut WindowState,
+        h_item: isize,
+        fs: Arc<dyn FileSystem>,
+        path: PathBuf,
+    ) {
+        // ダミー子の有無を確認（既に実データが入っているなら何もしない）
+        let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
+            let h_child = tv.get_child(h_item);
+            if h_child == 0 {
+                return;
+            }
+            tv.get_item_text(h_child).is_empty()
+        } else {
+            return;
+        };
+        if !has_dummy {
+            return;
+        }
+        Self::submit_tree_expansion(state, h_item, |jm, h_item| {
+            jm.request_tree_expansion(fs, path, h_item)
+        });
+    }
+
+    /// `spawn_tree_expansion_job` / `populate_onedrive_root_children` から呼ぶ低レイヤ。
+    /// has_dummy チェックは呼び出し側で済んでいる前提で、旧 in-flight ジョブのキャンセルと
+    /// 新ジョブ投入を行う。
+    ///
+    /// 同一 `h_item` で先行ジョブが残っていた場合は `request_cancel` で止めてから
+    /// `in_flight_expansions` を新ジョブの JobId で上書きする。これにより
+    /// 受信側 (`handle_tree_expansion_complete`) は古い completion を JobId 照合で
+    /// 識別・破棄できる。
+    fn submit_tree_expansion<F>(state: &mut WindowState, h_item: isize, submit: F)
+    where
+        F: FnOnce(
+            &crate::application::job_manager::JobManager,
+            isize,
+        ) -> Option<crate::application::job_manager::JobId>,
+    {
+        // 折りたたみ→再展開などで来た古いジョブをキャンセルしてから新ジョブを投入する。
+        // 旧 JobId の completion は後段で破棄されるため、ここでは `in_flight_expansions`
+        // から即時に取り除く必要はないが、submit が失敗した (None) ケースで stale な
+        // JobId が残らないように一旦削除する。
+        let old_id = state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .remove(&h_item);
+        if let (Some(old_id), Some(jm)) = (old_id, state.services.job_manager.as_ref()) {
+            jm.request_cancel(old_id);
+        }
+        if let Some(jm) = state.services.job_manager.as_ref()
+            && let Some(job_id) = submit(jm, h_item)
+        {
+            state
+                .ui
+                .tree_view_state
+                .in_flight_expansions
+                .insert(h_item, job_id);
+        }
+    }
+
+    /// 指定されたツリー項目の子要素を Concurrent レーンのジョブとして非同期に読み込む。
+    /// 完了後、`WM_APP_TREE_EXPAND_COMPLETE` メッセージで UI スレッドに通知する。
     pub fn populate_tree_children(state: &mut WindowState, hwnd: HWND, h_item: isize, path: &Path) {
         // SharePoint 親ノードは登録済みサイトを同期的に展開する
         let path_str = path.to_string_lossy();
@@ -287,59 +355,7 @@ impl TreeController {
                 state.services.cloud_fs.onedrive_business()
             };
             if let Some(fs) = fs {
-                let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
-                    let h_child = tv.get_child(h_item);
-                    if h_child == 0 {
-                        return;
-                    }
-                    tv.get_item_text(h_child).is_empty()
-                } else {
-                    return;
-                };
-                if !has_dummy {
-                    return;
-                }
-                if state.ui.tree_view_state.loading_items.contains(&h_item) {
-                    return;
-                }
-                state.ui.tree_view_state.loading_items.insert(h_item);
-
-                let path_buf = path.to_path_buf();
-                let hwnd_val = hwnd.0 as isize;
-
-                std::thread::spawn(move || {
-                    let dirs = match fs.list_directory(&path_buf) {
-                        Ok(items) => {
-                            let mut dirs: Vec<FileItem> =
-                                items.into_iter().filter(|i| i.file_type.is_dir()).collect();
-                            dirs.sort_by(|a, b| a.name.cmp(&b.name));
-                            dirs
-                        }
-                        Err(_) => Vec::new(),
-                    };
-                    let payload = Box::new(dirs);
-                    let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
-                    let ptr = Box::into_raw(payload);
-                    let result = unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                            Some(hwnd_clone),
-                            crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
-                            WPARAM(h_item as usize),
-                            LPARAM(ptr as isize),
-                        )
-                    };
-                    if result.is_err() {
-                        drop(unsafe { Box::from_raw(ptr) });
-                        let _ = unsafe {
-                            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                Some(hwnd_clone),
-                                crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
-                                WPARAM(h_item as usize),
-                                LPARAM(0),
-                            )
-                        };
-                    }
-                });
+                Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
             }
             return;
         }
@@ -349,59 +365,7 @@ impl TreeController {
             VirtualPath::SharePoint { .. }
         ) {
             if let Some(fs) = state.services.cloud_fs.sharepoint() {
-                let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
-                    let h_child = tv.get_child(h_item);
-                    if h_child == 0 {
-                        return;
-                    }
-                    tv.get_item_text(h_child).is_empty()
-                } else {
-                    return;
-                };
-                if !has_dummy {
-                    return;
-                }
-                if state.ui.tree_view_state.loading_items.contains(&h_item) {
-                    return;
-                }
-                state.ui.tree_view_state.loading_items.insert(h_item);
-
-                let path_buf = path.to_path_buf();
-                let hwnd_val = hwnd.0 as isize;
-
-                std::thread::spawn(move || {
-                    let dirs = match fs.list_directory(&path_buf) {
-                        Ok(items) => {
-                            let mut dirs: Vec<FileItem> =
-                                items.into_iter().filter(|i| i.file_type.is_dir()).collect();
-                            dirs.sort_by(|a, b| a.name.cmp(&b.name));
-                            dirs
-                        }
-                        Err(_) => Vec::new(),
-                    };
-                    let payload = Box::new(dirs);
-                    let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
-                    let ptr = Box::into_raw(payload);
-                    let result = unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                            Some(hwnd_clone),
-                            crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
-                            WPARAM(h_item as usize),
-                            LPARAM(ptr as isize),
-                        )
-                    };
-                    if result.is_err() {
-                        drop(unsafe { Box::from_raw(ptr) });
-                        let _ = unsafe {
-                            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                Some(hwnd_clone),
-                                crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
-                                WPARAM(h_item as usize),
-                                LPARAM(0),
-                            )
-                        };
-                    }
-                });
+                Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
             }
             return;
         }
@@ -443,58 +407,7 @@ impl TreeController {
                 return;
             }
             if let Some(fs) = state.services.cloud_fs.google_drive() {
-                let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
-                    let h_child = tv.get_child(h_item);
-                    if h_child == 0 {
-                        return;
-                    }
-                    tv.get_item_text(h_child).is_empty()
-                } else {
-                    return;
-                };
-                if !has_dummy {
-                    return;
-                }
-                if state.ui.tree_view_state.loading_items.contains(&h_item) {
-                    return;
-                }
-                state.ui.tree_view_state.loading_items.insert(h_item);
-
-                let hwnd_val = hwnd.0 as isize;
-
-                std::thread::spawn(move || {
-                    let dirs = match fs.list_directory(&fs_path) {
-                        Ok(items) => {
-                            let mut dirs: Vec<FileItem> =
-                                items.into_iter().filter(|i| i.file_type.is_dir()).collect();
-                            dirs.sort_by(|a, b| a.name.cmp(&b.name));
-                            dirs
-                        }
-                        Err(_) => Vec::new(),
-                    };
-                    let payload = Box::new(dirs);
-                    let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
-                    let ptr = Box::into_raw(payload);
-                    let result = unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                            Some(hwnd_clone),
-                            crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
-                            WPARAM(h_item as usize),
-                            LPARAM(ptr as isize),
-                        )
-                    };
-                    if result.is_err() {
-                        drop(unsafe { Box::from_raw(ptr) });
-                        let _ = unsafe {
-                            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                Some(hwnd_clone),
-                                crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
-                                WPARAM(h_item as usize),
-                                LPARAM(0),
-                            )
-                        };
-                    }
-                });
+                Self::spawn_tree_expansion_job(state, h_item, fs, fs_path);
             }
             return;
         }
@@ -533,166 +446,63 @@ impl TreeController {
                 return;
             }
             if let Some(fs) = state.services.cloud_fs.dropbox() {
-                let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
-                    let h_child = tv.get_child(h_item);
-                    if h_child == 0 {
-                        return;
-                    }
-                    tv.get_item_text(h_child).is_empty()
-                } else {
-                    return;
-                };
-                if !has_dummy {
-                    return;
-                }
-                if state.ui.tree_view_state.loading_items.contains(&h_item) {
-                    return;
-                }
-                state.ui.tree_view_state.loading_items.insert(h_item);
-
-                let hwnd_val = hwnd.0 as isize;
-
-                std::thread::spawn(move || {
-                    let dirs = match fs.list_directory(&fs_path) {
-                        Ok(items) => {
-                            let mut dirs: Vec<FileItem> =
-                                items.into_iter().filter(|i| i.file_type.is_dir()).collect();
-                            dirs.sort_by(|a, b| a.name.cmp(&b.name));
-                            dirs
-                        }
-                        Err(_) => Vec::new(),
-                    };
-                    let payload = Box::new(dirs);
-                    let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
-                    let ptr = Box::into_raw(payload);
-                    let result = unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                            Some(hwnd_clone),
-                            crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
-                            WPARAM(h_item as usize),
-                            LPARAM(ptr as isize),
-                        )
-                    };
-                    if result.is_err() {
-                        drop(unsafe { Box::from_raw(ptr) });
-                        let _ = unsafe {
-                            windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                Some(hwnd_clone),
-                                crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
-                                WPARAM(h_item as usize),
-                                LPARAM(0),
-                            )
-                        };
-                    }
-                });
+                Self::spawn_tree_expansion_job(state, h_item, fs, fs_path);
             }
             return;
         }
-        // ダミー子アイテムの存在確認
-        let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
-            let h_child = tv.get_child(h_item);
-            if h_child == 0 {
-                return; // 子なし（既にリーフ）
-            }
-            let text = tv.get_item_text(h_child);
-            text.is_empty() // ダミーは空テキスト
-        } else {
-            return;
-        };
-
-        if !has_dummy {
-            return; // 既に実データが入っている
-        }
-
-        // 既に非同期読み込み中なら重複起動しない
-        if state.ui.tree_view_state.loading_items.contains(&h_item) {
-            return;
-        }
-        state.ui.tree_view_state.loading_items.insert(h_item);
-
-        // スレッドに渡すデータを準備
+        // ローカル / Shell パスのフォールバック
         let fs = if VirtualPath::is_shell_parsing_name(&path.to_string_lossy()) {
             state.services.shell_fs.clone()
         } else {
             state.services.file_system.clone()
         };
-        let path_buf = path.to_path_buf();
-        let hwnd_val = hwnd.0 as isize;
-
-        std::thread::spawn(move || {
-            let dirs = match fs.list_directory(&path_buf) {
-                Ok(items) => {
-                    let mut dirs: Vec<FileItem> =
-                        items.into_iter().filter(|i| i.file_type.is_dir()).collect();
-                    dirs.sort_by(|a, b| a.name.cmp(&b.name));
-                    dirs
-                }
-                Err(_) => Vec::new(),
-            };
-
-            let payload = Box::new(dirs);
-            let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
-            let ptr = Box::into_raw(payload);
-            let result = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(hwnd_clone),
-                    crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
-                    WPARAM(h_item as usize),
-                    LPARAM(ptr as isize),
-                )
-            };
-            if result.is_err() {
-                // PostMessageW 失敗: ペイロードを回収してリークを防ぐ。
-                // loading_items の解除は UI スレッドでしかできないため、
-                // LPARAM=0 の失敗通知メッセージを送って UI スレッド側でクリアさせる。
-                drop(unsafe { Box::from_raw(ptr) });
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd_clone),
-                        crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
-                        WPARAM(h_item as usize),
-                        LPARAM(0),
-                    )
-                };
-            }
-        });
+        Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
     }
 
-    /// バックグラウンドスレッドから届いた子要素リストをツリーに挿入する。
-    /// WM_APP_TREE_CHILDREN_LOADED ハンドラから呼ばれる。
+    /// `TreeExpansionJob` から届いた子要素リストをツリーに挿入する。
+    /// `WM_APP_TREE_EXPAND_COMPLETE` ハンドラから呼ばれる。
     ///
     /// 挿入後、sync_tree_with_current_path が中断中であればリトライして
     /// 深い階層のノードまで展開・選択を完了させる。
     ///
     /// # Safety
-    /// `payload_ptr` は `Box::into_raw(Box<Vec<FileItem>>)` で生成された有効なポインタ、
-    /// または PostMessageW 失敗通知を示す 0 でなければならない。
-    pub unsafe fn handle_tree_children_loaded(
+    /// `payload_ptr` は `Box::into_raw(Box<TreeExpansionCompletion>)` で生成された有効なポインタ
+    /// でなければならない。
+    pub unsafe fn handle_tree_expansion_complete(
         state: &mut WindowState,
         hwnd: HWND,
-        h_item: isize,
         payload_ptr: isize,
     ) {
-        // payload_ptr == 0 は PostMessageW 失敗通知。
-        // loading_items をクリアして pending_selection_path のリトライだけ行う。
         if payload_ptr == 0 {
-            state.ui.tree_view_state.loading_items.remove(&h_item);
-            if state
-                .ui
-                .tree_view_state
-                .pending_selection_path
-                .take()
-                .is_some()
-            {
-                Self::sync_tree_with_current_path(state, hwnd);
-            }
             return;
         }
+        // ポインタから所有権を回収（notifier 側で PostMessageW に渡したものを解放）
+        let completion = unsafe {
+            *Box::from_raw(
+                payload_ptr as *mut crate::application::job_manager::TreeExpansionCompletion,
+            )
+        };
+        let h_item = completion.h_item;
 
-        // ポインタから所有権を回収（呼び出し側で PostMessageW に渡したものを解放）
-        let dirs = unsafe { *Box::from_raw(payload_ptr as *mut Vec<FileItem>) };
+        // 現在 in-flight として登録されている JobId と一致する場合のみ反映する。
+        // 不一致 (= キャンセル済み / 上書き済み / 既に消費済み) の場合は payload を破棄して終了。
+        // `TreeExpansionJob` は同期 I/O 中は止められず、キャンセル後も `OperationCancelled` の
+        // completion を送る。古い completion をそのまま反映すると、空 Vec で `delete_children`
+        // が走り、再展開済みノードやリフレッシュ済みクラウドルートの子要素を消してしまう。
+        let is_current =
+            state.ui.tree_view_state.in_flight_expansions.get(&h_item) == Some(&completion.job_id);
+        if !is_current {
+            return;
+        }
+        state
+            .ui
+            .tree_view_state
+            .in_flight_expansions
+            .remove(&h_item);
 
-        state.ui.tree_view_state.loading_items.remove(&h_item);
+        // 結果が Err（キャンセル/IO 失敗）の場合は空 Vec として扱い、ダミー削除のみ実行する
+        // （旧 std::thread::spawn 実装の `Err(_) => Vec::new()` と同じ挙動）。
+        let dirs = completion.result.unwrap_or_default();
 
         // アイテムが削除されていたら無視
         if !state.ui.tree_view_state.item_map.contains_key(&h_item) {
@@ -1129,7 +939,10 @@ impl TreeController {
 
     /// OneDrive 親ノードの子要素を挿入する。
     /// Personal / Business ノードを常時表示する。未ログイン時はプレースホルダーパスを使う。
-    pub fn populate_onedrive_root_children(state: &mut WindowState, hwnd: HWND, h_item: isize) {
+    ///
+    /// 認証ラベルや Business の実 URL 取得 (OAuth API) を含むため、`fs.list_directory` ではなく
+    /// `request_tree_expansion_custom` 経由でカスタムプロデューサとして実行する。
+    pub fn populate_onedrive_root_children(state: &mut WindowState, _hwnd: HWND, h_item: isize) {
         let has_dummy = if let Some(tv) = &state.ui.tree_view_state.view {
             let h_child = tv.get_child(h_item);
             if h_child == 0 {
@@ -1143,16 +956,10 @@ impl TreeController {
             return;
         }
 
-        if state.ui.tree_view_state.loading_items.contains(&h_item) {
-            return;
-        }
-        state.ui.tree_view_state.loading_items.insert(h_item);
-
         let personal_auth = state.services.onedrive_personal_auth_service.clone();
         let business_auth = state.services.onedrive_business_auth_service.clone();
-        let hwnd_val = hwnd.0 as isize;
 
-        std::thread::spawn(move || {
+        let producer: TreeExpansionProducer = Box::new(move |_token| {
             let mut items: Vec<FileItem> = Vec::new();
 
             // Personal: 認証済みなら実ユーザー名ラベル + 実 URL、未ログインならプレースホルダー
@@ -1219,28 +1026,11 @@ impl TreeController {
                 0,
             ));
 
-            let payload = Box::new(items);
-            let ptr = Box::into_raw(payload);
-            let hwnd_clone = HWND(hwnd_val as *mut std::ffi::c_void);
-            let result = unsafe {
-                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(hwnd_clone),
-                    crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
-                    WPARAM(h_item as usize),
-                    LPARAM(ptr as isize),
-                )
-            };
-            if result.is_err() {
-                drop(unsafe { Box::from_raw(ptr) });
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(hwnd_clone),
-                        crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED,
-                        WPARAM(h_item as usize),
-                        LPARAM(0),
-                    )
-                };
-            }
+            Ok(items)
+        });
+
+        Self::submit_tree_expansion(state, h_item, |jm, h_item| {
+            jm.request_tree_expansion_custom(h_item, producer)
         });
     }
 

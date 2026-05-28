@@ -550,3 +550,123 @@ impl FileJob for ListDirectoryJob {
         Ok(())
     }
 }
+
+// ─── TreeExpansionJob (Concurrent レーン) ────────────────────────────────
+// tree view の子要素展開を JobManager の Concurrent レーンで実行する。
+// 結果データ (Vec<FileItem>) は execute の戻り値では運べないため、専用の
+// `TreeExpansionNotifier` 経由でカスタムウィンドウメッセージとして UI へ送る。
+//
+// `producer` をクロージャとして受け取ることで、標準的なディレクトリ列挙
+// (fs.list_directory + filter + sort) と、OneDrive ルート等のカスタム展開
+// (OAuth API + ラベル動的構築) の両方を同じジョブ型で扱える。
+
+use crate::domain::file_system::FileItem;
+
+/// tree view 子要素展開ジョブが Concurrent ワーカースレッドで呼び出すクロージャ型。
+///
+/// 引数の `&AtomicBool` はキャンセルトークン。長時間処理の途中で
+/// `load(Relaxed)` を覗いて早期中断できる（現状の呼び出し元では未使用、
+/// `execute` 側で前後チェックのみ行う）。
+pub type TreeExpansionProducer =
+    Box<dyn FnOnce(&std::sync::atomic::AtomicBool) -> Result<Vec<FileItem>, AppError> + Send>;
+
+/// tree view の子要素展開ジョブ。Concurrent レーンで `thread::spawn` 実行される。
+pub struct TreeExpansionJob {
+    pub h_item: isize,
+    // `&self` でしか呼べない `execute` の中で FnOnce を消費するため、Mutex+Option で take する。
+    producer: std::sync::Mutex<Option<TreeExpansionProducer>>,
+    pub tree_notifier: Arc<dyn super::TreeExpansionNotifier>,
+}
+
+impl TreeExpansionJob {
+    /// 標準的なディレクトリ展開: `fs.list_directory()` → `is_dir()` フィルタ → 名前順ソート。
+    pub fn new_for_directory(
+        fs: Arc<dyn FileSystem>,
+        path: PathBuf,
+        h_item: isize,
+        tree_notifier: Arc<dyn super::TreeExpansionNotifier>,
+    ) -> Self {
+        Self::new_custom(
+            h_item,
+            Box::new(move |_token| {
+                let items = fs.list_directory(&path)?;
+                let mut dirs: Vec<FileItem> =
+                    items.into_iter().filter(|i| i.file_type.is_dir()).collect();
+                dirs.sort_by(|a, b| a.name.cmp(&b.name));
+                Ok(dirs)
+            }),
+            tree_notifier,
+        )
+    }
+
+    /// カスタム展開: `producer` クロージャが任意ロジックで `Vec<FileItem>` を組み立てる。
+    /// OneDrive ルート展開（OAuth API + ラベル動的構築）等で使用する。
+    pub fn new_custom(
+        h_item: isize,
+        producer: TreeExpansionProducer,
+        tree_notifier: Arc<dyn super::TreeExpansionNotifier>,
+    ) -> Self {
+        Self {
+            h_item,
+            producer: std::sync::Mutex::new(Some(producer)),
+            tree_notifier,
+        }
+    }
+}
+
+impl FileJob for TreeExpansionJob {
+    fn op_type(&self) -> usize {
+        file_op::TREE_EXPAND
+    }
+
+    /// 進捗ダイアログを伴わない読み取り系ジョブなので Concurrent レーンで実行する。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 実行直前/直後にキャンセルトークンを確認する。producer 内のロジックは同期 API なので
+        // 途中での中断はできないが、(1) spawn 直後の早期キャンセルと (2) 長時間 I/O 完了後に
+        // 折りたたみ等で古い展開要求として捨てる、の 2 ケースを拾える。
+        let cancelled_before = ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let result: Result<Vec<FileItem>, AppError> = if cancelled_before {
+            Err(AppError::OperationCancelled)
+        } else {
+            let producer = self.producer.lock().ok().and_then(|mut g| g.take());
+            match producer {
+                Some(p) => match p(ctx.cancellation_token) {
+                    Ok(items) => {
+                        if ctx
+                            .cancellation_token
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            Err(AppError::OperationCancelled)
+                        } else {
+                            Ok(items)
+                        }
+                    }
+                    Err(e) => Err(e),
+                },
+                None => Err(AppError::Io(std::io::Error::other(
+                    "TreeExpansionJob producer already consumed",
+                ))),
+            }
+        };
+
+        // 完了通知は成功・失敗・キャンセルのいずれでも必ず 1 回送る。受信側 (UI スレッド) で
+        // `Box::from_raw` による回収・`completion.job_id == in_flight_expansions[h_item]` の
+        // 照合・不一致時の payload 破棄を行う。
+        self.tree_notifier
+            .notify_tree_expansion_complete(super::TreeExpansionCompletion {
+                job_id: ctx.job_id,
+                h_item: self.h_item,
+                result,
+            });
+
+        // `run_job` の汎用 `notify_complete` は UI 側で `op_type == TREE_EXPAND` を早期 return
+        // するため、ここでは常に `Ok(())` を返して JobStatus::Succeeded として扱ってよい。
+        Ok(())
+    }
+}

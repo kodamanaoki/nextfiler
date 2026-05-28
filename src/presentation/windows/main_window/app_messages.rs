@@ -606,15 +606,10 @@ pub unsafe fn handle(
         return Some(LRESULT(0));
     }
 
-    if msg == crate::presentation::windows::main_window::WM_APP_TREE_CHILDREN_LOADED {
+    if msg == crate::presentation::windows::main_window::WM_APP_TREE_EXPAND_COMPLETE {
         if !state_ptr.is_null() {
             unsafe {
-                TreeController::handle_tree_children_loaded(
-                    &mut *state_ptr,
-                    hwnd,
-                    wparam.0 as isize,
-                    lparam.0,
-                );
+                TreeController::handle_tree_expansion_complete(&mut *state_ptr, hwnd, lparam.0);
             }
         }
         return Some(LRESULT(0));
