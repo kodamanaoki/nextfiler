@@ -198,7 +198,7 @@ impl TreeController {
 
     /// 指定された `(fs, path)` で `h_item` の子要素展開ジョブを Concurrent レーンに投入する。
     /// 5 種類のクラウド/ローカル展開パスから共通呼び出しできるよう、has_dummy 確認、
-    /// `loading_items` の二重起動防止、旧 in-flight ジョブのキャンセル、新ジョブ投入を集約する。
+    /// 旧 in-flight ジョブのキャンセル、新ジョブ投入を集約する。
     fn spawn_tree_expansion_job(
         state: &mut WindowState,
         h_item: isize,
@@ -224,8 +224,13 @@ impl TreeController {
     }
 
     /// `spawn_tree_expansion_job` / `populate_onedrive_root_children` から呼ぶ低レイヤ。
-    /// has_dummy チェックは呼び出し側で済んでいる前提で、二重起動防止と旧ジョブキャンセル、
-    /// 新ジョブ投入のみを行う。
+    /// has_dummy チェックは呼び出し側で済んでいる前提で、旧 in-flight ジョブのキャンセルと
+    /// 新ジョブ投入を行う。
+    ///
+    /// 同一 `h_item` で先行ジョブが残っていた場合は `request_cancel` で止めてから
+    /// `in_flight_expansions` を新ジョブの JobId で上書きする。これにより
+    /// 受信側 (`handle_tree_expansion_complete`) は古い completion を JobId 照合で
+    /// 識別・破棄できる。
     fn submit_tree_expansion<F>(state: &mut WindowState, h_item: isize, submit: F)
     where
         F: FnOnce(
@@ -233,20 +238,18 @@ impl TreeController {
             isize,
         ) -> Option<crate::application::job_manager::JobId>,
     {
-        if state.ui.tree_view_state.loading_items.contains(&h_item) {
-            return;
-        }
-        // 折りたたみ→再展開などで来た古いジョブをキャンセルする
-        if let Some(old_id) = state
+        // 折りたたみ→再展開などで来た古いジョブをキャンセルしてから新ジョブを投入する。
+        // 旧 JobId の completion は後段で破棄されるため、ここでは `in_flight_expansions`
+        // から即時に取り除く必要はないが、submit が失敗した (None) ケースで stale な
+        // JobId が残らないように一旦削除する。
+        let old_id = state
             .ui
             .tree_view_state
             .in_flight_expansions
-            .remove(&h_item)
-            && let Some(jm) = state.services.job_manager.as_ref()
-        {
+            .remove(&h_item);
+        if let (Some(old_id), Some(jm)) = (old_id, state.services.job_manager.as_ref()) {
             jm.request_cancel(old_id);
         }
-        state.ui.tree_view_state.loading_items.insert(h_item);
         if let Some(jm) = state.services.job_manager.as_ref()
             && let Some(job_id) = submit(jm, h_item)
         {
@@ -480,16 +483,26 @@ impl TreeController {
             )
         };
         let h_item = completion.h_item;
-        // 結果が Err（キャンセル/IO 失敗）の場合は空 Vec として扱い、ダミー削除のみ実行する
-        // （旧 std::thread::spawn 実装の `Err(_) => Vec::new()` と同じ挙動）。
-        let dirs = completion.result.unwrap_or_default();
 
-        state.ui.tree_view_state.loading_items.remove(&h_item);
+        // 現在 in-flight として登録されている JobId と一致する場合のみ反映する。
+        // 不一致 (= キャンセル済み / 上書き済み / 既に消費済み) の場合は payload を破棄して終了。
+        // `TreeExpansionJob` は同期 I/O 中は止められず、キャンセル後も `OperationCancelled` の
+        // completion を送る。古い completion をそのまま反映すると、空 Vec で `delete_children`
+        // が走り、再展開済みノードやリフレッシュ済みクラウドルートの子要素を消してしまう。
+        let is_current =
+            state.ui.tree_view_state.in_flight_expansions.get(&h_item) == Some(&completion.job_id);
+        if !is_current {
+            return;
+        }
         state
             .ui
             .tree_view_state
             .in_flight_expansions
             .remove(&h_item);
+
+        // 結果が Err（キャンセル/IO 失敗）の場合は空 Vec として扱い、ダミー削除のみ実行する
+        // （旧 std::thread::spawn 実装の `Err(_) => Vec::new()` と同じ挙動）。
+        let dirs = completion.result.unwrap_or_default();
 
         // アイテムが削除されていたら無視
         if !state.ui.tree_view_state.item_map.contains_key(&h_item) {

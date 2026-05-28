@@ -1,7 +1,7 @@
 use crate::application::job_manager::JobId;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::treeview::TreeView;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// ログイン後にナビゲートする OneDrive の種別
 #[derive(Clone, PartialEq)]
@@ -16,10 +16,11 @@ pub struct TreeViewState {
     pub ignore_selection_change: bool,
     pub item_map: HashMap<isize, VirtualPath>,
     pub pending_selection_path: Option<VirtualPath>,
-    /// 非同期読み込み中のツリーアイテムハンドルのセット（二重ロード防止）
-    pub loading_items: HashSet<isize>,
     /// 実行中のツリー展開ジョブ ID。h_item → JobId。
-    /// 同一 h_item の新規展開が来たときに `request_cancel` で旧ジョブを止めるために使う。
+    /// - 二重ロード防止: 新規投入時に既存エントリがあれば `request_cancel(old_id)` で
+    ///   旧ジョブを止め、新ジョブで上書きする。
+    /// - 古い completion の破棄: 受信側は `completion.job_id == self[h_item]` の場合のみ
+    ///   ツリーを更新し、不一致 (キャンセル済み/上書き済み) なら payload を破棄する。
     pub in_flight_expansions: HashMap<isize, JobId>,
     /// SharePoint ログイン後に登録するサイト (url, label)
     pub pending_sharepoint_site: Option<(String, String)>,

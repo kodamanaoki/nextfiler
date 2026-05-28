@@ -656,7 +656,8 @@ impl FileJob for TreeExpansionJob {
         };
 
         // 完了通知は成功・失敗・キャンセルのいずれでも必ず 1 回送る。受信側 (UI スレッド) で
-        // `Box::from_raw` による回収・h_item 一致確認・loading_items クリアを行う。
+        // `Box::from_raw` による回収・`completion.job_id == in_flight_expansions[h_item]` の
+        // 照合・不一致時の payload 破棄を行う。
         self.tree_notifier
             .notify_tree_expansion_complete(super::TreeExpansionCompletion {
                 job_id: ctx.job_id,
