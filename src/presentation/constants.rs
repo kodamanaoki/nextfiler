@@ -86,9 +86,9 @@ pub mod msg {
     pub const WM_APP_OFFSET_DROPBOX_TOKEN_REFRESH_FAILED: u32 = 31;
     pub const WM_APP_OFFSET_APPLY_THEME: u32 = 20;
     pub const WM_APP_OFFSET_AUTH_DIALOG_CLOSED: u32 = 21;
-    pub const WM_APP_OFFSET_TREE_CHILDREN_LOADED: u32 = 22;
     pub const WM_APP_OFFSET_SETTINGS_CHANGED: u32 = 23;
     pub const WM_APP_OFFSET_LIST_DIR_COMPLETE: u32 = 32;
+    pub const WM_APP_OFFSET_TREE_EXPAND_COMPLETE: u32 = 33;
 }
 
 pub mod file_op {
@@ -106,6 +106,8 @@ pub mod file_op {
     pub const UPDATE_TIMESTAMPS: usize = 12;
     // list view のディレクトリ列挙ジョブ（Concurrent レーン）
     pub const LIST_DIR: usize = 13;
+    // tree view の子要素展開ジョブ（Concurrent レーン）
+    pub const TREE_EXPAND: usize = 14;
 }
 
 pub mod time {

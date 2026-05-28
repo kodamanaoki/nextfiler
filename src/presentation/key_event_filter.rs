@@ -377,6 +377,9 @@ mod tests {
                 list_directory_notifier: std::sync::Arc::new(
                     crate::application::job_manager::NoopListDirectoryNotifier,
                 ),
+                tree_expansion_notifier: std::sync::Arc::new(
+                    crate::application::job_manager::NoopTreeExpansionNotifier,
+                ),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,

@@ -825,6 +825,9 @@ mod tests {
                 list_directory_notifier: Arc::new(
                     crate::application::job_manager::NoopListDirectoryNotifier,
                 ),
+                tree_expansion_notifier: Arc::new(
+                    crate::application::job_manager::NoopTreeExpansionNotifier,
+                ),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,
@@ -897,6 +900,9 @@ mod tests {
                 file_operation_notifier: notifier,
                 list_directory_notifier: Arc::new(
                     crate::application::job_manager::NoopListDirectoryNotifier,
+                ),
+                tree_expansion_notifier: Arc::new(
+                    crate::application::job_manager::NoopTreeExpansionNotifier,
                 ),
                 archive_factory,
                 archive_providers: Vec::new(),

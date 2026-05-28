@@ -7,7 +7,7 @@ use super::ui_components::UIComponents;
 use crate::application::auth_service::AuthService;
 use crate::application::history_manager::HistoryManager;
 use crate::application::job_manager::{
-    FileOperationNotifier, JobId, JobManager, ListDirectoryNotifier,
+    FileOperationNotifier, JobId, JobManager, ListDirectoryNotifier, TreeExpansionNotifier,
 };
 use crate::application::navigator::CloudFileSystems;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
@@ -42,6 +42,9 @@ pub struct WindowServices {
     /// list view のディレクトリ列挙ジョブ専用の通知先。`file_operation_notifier` と
     /// 同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
     pub list_directory_notifier: Arc<dyn ListDirectoryNotifier>,
+    /// tree view の子要素展開ジョブ専用の通知先。`file_operation_notifier` と
+    /// 同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
+    pub tree_expansion_notifier: Arc<dyn TreeExpansionNotifier>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     pub dialog_service: Arc<dyn DialogService>,
