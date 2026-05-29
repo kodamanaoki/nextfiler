@@ -1,19 +1,16 @@
 use super::{WindowState, layout_controller::LayoutController};
+use crate::application::item_model::{FileItemModel, ItemModel};
 use crate::domain::error::AppError;
-use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
-use crate::presentation::icon_helper;
-use crate::presentation::utils::format_with_commas;
-use chrono::{DateTime, Local};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::{LVIF_IMAGE, LVITEMW, LVM_SETITEMW};
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
 /// 1 ListView アイテムのアイコンを差し替える（解決完了時に使用）。
 ///
-/// 列挙直後は仮アイコン（[icon_helper::placeholder_icon_index]）で描画しており、
+/// 列挙直後は仮アイコン（[crate::presentation::icon_helper::placeholder_icon_index]）で描画しており、
 /// `RoleResolveJob` の結果を受けてここで `LVM_SETITEMW` を実行する。
 fn set_list_view_icon(handle: HWND, index: i32, icon_index: i32) {
     if handle.0.is_null() || index < 0 {
@@ -135,42 +132,21 @@ impl PaneController {
                 lv.delete_all_items();
                 tab.current_items = items;
 
-                for (i, item) in tab.current_items.iter().enumerate() {
-                    let size_str = if item.file_type.is_dir() {
-                        format!(" {}", crate::fl!("file-size-dir"))
-                    } else {
-                        format_with_commas(item.size)
-                    };
-
-                    let type_str = if item.file_type == FileType::ParentDir {
-                        String::new()
-                    } else if item.file_type.is_dir() {
-                        crate::fl!("file-type-dir")
-                    } else if let Some(ext) = item.path.extension() {
-                        crate::fl!(
-                            "file-type-file",
-                            ext = ext.to_string_lossy().to_string().to_uppercase()
-                        )
-                    } else {
-                        crate::fl!("file-type-file-generic")
-                    };
-
-                    let date_str = if item.file_type == FileType::ParentDir {
-                        String::new()
-                    } else if let Some(modified) = item.last_modified {
-                        let dt: DateTime<Local> = modified.into();
-                        dt.format("%Y/%m/%d %H:%M").to_string()
-                    } else {
-                        crate::fl!("file-date-unknown")
-                    };
-
-                    // 列挙直後は仮アイコンで先に描画し、可視範囲のロール解決ジョブ
-                    // (`RoleResolveJob`) が完了したら `WM_APP_ROLE_RESOLVED` 経由で
-                    // 実アイコンへ差し替える（#477）。Physical パスは PIDL 解決等で IO 発生する
-                    // ことがあり、UI スレッドでブロックを避けるため非同期化する。
-                    let icon_index = icon_helper::placeholder_icon_index(&item.file_type);
+                // 表示ロール（名前/サイズ/種別/日時/仮アイコン）の整形は ItemModel 層へ集約する
+                // (#480)。列挙直後は仮アイコンで先に描画し、可視範囲のロール解決ジョブ
+                // (`RoleResolveJob`) が完了したら `WM_APP_ROLE_RESOLVED` 経由で実アイコンへ
+                // 差し替える（#477）。FileItemModel は既定で入力順を保つため、FS/ジョブ層の
+                // ソート済みの並びをそのまま維持する。
+                let model = FileItemModel::new(&tab.current_items);
+                for i in 0..model.count() {
+                    let roles = model.data(i).expect("index < count() なので必ず Some");
                     lv.add_item(
-                        i as i32, &item.name, &size_str, &type_str, &date_str, icon_index,
+                        i as i32,
+                        &roles.name,
+                        &roles.size_text,
+                        &roles.type_text,
+                        &roles.modified_text,
+                        roles.icon_index,
                     );
                     lv.set_item_state_image(i as i32, 0);
                 }

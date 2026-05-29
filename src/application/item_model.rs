@@ -1,0 +1,321 @@
+//! 汎用 ItemModel 抽象層（Dolphin の `KItemModelBase` / `KFileItemModel` 相当）。
+//!
+//! ListView / TreeView のような「多数のアイテムを表示するビュー」に供給するデータソースを
+//! ビュー実装から切り離す。ビューは件数 (`count`)・アイテムの表示ロール (`data`)・
+//! ソート / グループ / 展開状態だけを ItemModel 越しに参照し、Win32 コントロールの種別や
+//! `FileItem` の具体構造を知らずに描画できる。
+//!
+//! 本モジュールはデータ層のみを提供する（Phase A）。実際にこのモデル越しに描画する
+//! オーナードロー統一ビュー (`ItemListView` / `Layouter` / `SelectionManager`) は後続フェーズ
+//! で追加する。アイコン等の 1 アイテム単位の非同期解決は別層
+//! ([roles_updater](crate::application::roles_updater)) が担い、本モジュールは列挙直後に
+//! 表示する仮アイコン (placeholder) までを `data()` で返す。
+
+use crate::domain::file_system::{FileItem, FileType};
+use std::collections::HashSet;
+
+/// ソート / グループの基準となるロール。
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum SortRole {
+    /// 表示名。
+    #[default]
+    Name,
+    /// サイズ。
+    Size,
+    /// 更新日時。
+    ModifiedTime,
+    /// 種別（拡張子）。
+    Type,
+}
+
+/// 1 アイテムの表示ロール一式。ビューはこれを受け取って 1 行（または 1 ノード）を描画する。
+///
+/// 文字列フィールドはロケール依存の整形済みテキスト（`crate::fl!` 経由）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemRoles {
+    /// 表示名（`FileItem.name`）。
+    pub name: String,
+    /// サイズ列のテキスト。ディレクトリは ` <dir>`、ファイルはカンマ区切りバイト数。
+    pub size_text: String,
+    /// 種別列のテキスト。`ParentDir` は空。
+    pub type_text: String,
+    /// 更新日時列のテキスト。`ParentDir` は空、未取得は `<unknown>`。
+    pub modified_text: String,
+    /// 列挙直後に表示する仮アイコン（システムイメージリストの iIcon）。
+    /// 実アイコンは [roles_updater](crate::application::roles_updater) が非同期に差し替える。
+    pub icon_index: i32,
+    /// ディレクトリ（`Directory` / `ParentDir`）か。
+    pub is_dir: bool,
+    /// ツリー表示時のインデント階層。フラットリストでは常に 0。
+    pub level: u16,
+    /// 子を展開し得るノードか（ツリー表示時のみ意味を持つ）。
+    pub expandable: bool,
+    /// 現在展開されているか（ツリー表示時のみ意味を持つ）。
+    pub expanded: bool,
+}
+
+/// ビューに供給するデータソースの抽象。
+///
+/// インデックスは表示順（ソート適用後）の 0 始まり連番。ビューはこのインデックスだけで
+/// アイテムを参照し、元データ（`FileItem` 等）の格納形式を知らない。
+pub trait ItemModel {
+    /// 表示アイテム数。
+    fn count(&self) -> usize;
+
+    /// 表示順 `index` のアイテムの表示ロールを返す。範囲外なら `None`。
+    fn data(&self, index: usize) -> Option<ItemRoles>;
+
+    /// 現在のソートロール。
+    fn sort_role(&self) -> SortRole;
+
+    /// ソートロールを設定し、表示順を再構築する。
+    fn set_sort_role(&mut self, role: SortRole);
+
+    /// グループ化に使うロール。未グループ化なら `None`。
+    fn group_role(&self) -> Option<SortRole> {
+        None
+    }
+
+    /// 表示順 `index` のアイテムが展開されているか。
+    fn is_expanded(&self, index: usize) -> bool;
+
+    /// 表示順 `index` のアイテムの展開状態を設定する。
+    fn set_expanded(&mut self, index: usize, expanded: bool);
+}
+
+/// `FileItem` のスライスを `ItemModel` として具象化する。
+///
+/// 元スライスを借用し、表示順を `order`（元スライスへのインデックス列）で表現する。
+/// 既定の `order` は恒等（入力順を保存）で、FS / ジョブ層が既にソート済みの並び
+/// （`..` 先頭・ディレクトリ優先など）をそのまま維持する。`set_sort_role` を呼んだ
+/// ときだけ並べ替える。
+pub struct FileItemModel<'a> {
+    items: &'a [FileItem],
+    /// 表示順 → `items` のインデックス。
+    order: Vec<usize>,
+    sort: SortRole,
+    /// 展開済みアイテムの `items` インデックス集合（ツリー表示時に使用）。
+    expanded: HashSet<usize>,
+}
+
+impl<'a> FileItemModel<'a> {
+    /// 入力順を保ったモデルを作る。
+    pub fn new(items: &'a [FileItem]) -> Self {
+        Self {
+            items,
+            order: (0..items.len()).collect(),
+            sort: SortRole::default(),
+            expanded: HashSet::new(),
+        }
+    }
+
+    /// 表示順 `index` に対応する元スライスのインデックスを返す。
+    fn source_index(&self, index: usize) -> Option<usize> {
+        self.order.get(index).copied()
+    }
+
+    /// 現在の `sort` に従って `order` を並べ替える。
+    fn rebuild_order(&mut self) {
+        self.order.sort_by(|&a, &b| {
+            let ia = &self.items[a];
+            let ib = &self.items[b];
+            // `ParentDir` は常に先頭。
+            let pa = ia.file_type == FileType::ParentDir;
+            let pb = ib.file_type == FileType::ParentDir;
+            if pa != pb {
+                return pb.cmp(&pa);
+            }
+            // ディレクトリをファイルより前に。
+            if ia.is_dir() != ib.is_dir() {
+                return ib.is_dir().cmp(&ia.is_dir());
+            }
+            match self.sort {
+                SortRole::Name => ia.name.to_lowercase().cmp(&ib.name.to_lowercase()),
+                SortRole::Size => ia.size.cmp(&ib.size),
+                SortRole::ModifiedTime => ia.last_modified.cmp(&ib.last_modified),
+                SortRole::Type => {
+                    let ea = ia.path.extension().map(|e| e.to_ascii_lowercase());
+                    let eb = ib.path.extension().map(|e| e.to_ascii_lowercase());
+                    ea.cmp(&eb)
+                }
+            }
+            // 同値時は名前で安定化。
+            .then_with(|| ia.name.to_lowercase().cmp(&ib.name.to_lowercase()))
+        });
+    }
+
+    /// 1 アイテムの表示ロールを整形する。
+    fn roles_for(&self, item: &FileItem, src_idx: usize) -> ItemRoles {
+        use chrono::{DateTime, Local};
+
+        let size_text = if item.file_type.is_dir() {
+            format!(" {}", crate::fl!("file-size-dir"))
+        } else {
+            crate::presentation::utils::format_with_commas(item.size)
+        };
+
+        let type_text = if item.file_type == FileType::ParentDir {
+            String::new()
+        } else if item.file_type.is_dir() {
+            crate::fl!("file-type-dir")
+        } else if let Some(ext) = item.path.extension() {
+            crate::fl!(
+                "file-type-file",
+                ext = ext.to_string_lossy().to_string().to_uppercase()
+            )
+        } else {
+            crate::fl!("file-type-file-generic")
+        };
+
+        let modified_text = if item.file_type == FileType::ParentDir {
+            String::new()
+        } else if let Some(modified) = item.last_modified {
+            let dt: DateTime<Local> = modified.into();
+            dt.format("%Y/%m/%d %H:%M").to_string()
+        } else {
+            crate::fl!("file-date-unknown")
+        };
+
+        ItemRoles {
+            name: item.name.clone(),
+            size_text,
+            type_text,
+            modified_text,
+            icon_index: crate::presentation::icon_helper::placeholder_icon_index(&item.file_type),
+            is_dir: item.file_type.is_dir(),
+            level: 0,
+            expandable: item.file_type.is_dir(),
+            expanded: self.expanded.contains(&src_idx),
+        }
+    }
+}
+
+impl ItemModel for FileItemModel<'_> {
+    fn count(&self) -> usize {
+        self.order.len()
+    }
+
+    fn data(&self, index: usize) -> Option<ItemRoles> {
+        let src_idx = self.source_index(index)?;
+        let item = &self.items[src_idx];
+        Some(self.roles_for(item, src_idx))
+    }
+
+    fn sort_role(&self) -> SortRole {
+        self.sort
+    }
+
+    fn set_sort_role(&mut self, role: SortRole) {
+        self.sort = role;
+        self.rebuild_order();
+    }
+
+    fn is_expanded(&self, index: usize) -> bool {
+        self.source_index(index)
+            .is_some_and(|src| self.expanded.contains(&src))
+    }
+
+    fn set_expanded(&mut self, index: usize, expanded: bool) {
+        if let Some(src) = self.source_index(index) {
+            if expanded {
+                self.expanded.insert(src);
+            } else {
+                self.expanded.remove(&src);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn item(name: &str, ft: FileType, size: u64, mtime_secs: u64) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(name),
+            ft,
+            size,
+            Some(UNIX_EPOCH + Duration::from_secs(mtime_secs)),
+            0,
+        )
+    }
+
+    #[test]
+    fn count_and_order_preserve_input_by_default() {
+        let items = vec![
+            item("b.txt", FileType::File, 10, 100),
+            item("a.txt", FileType::File, 20, 200),
+        ];
+        let model = FileItemModel::new(&items);
+        assert_eq!(model.count(), 2);
+        // 既定では入力順を保つ。
+        assert_eq!(model.data(0).unwrap().name, "b.txt");
+        assert_eq!(model.data(1).unwrap().name, "a.txt");
+        assert!(model.data(2).is_none());
+    }
+
+    #[test]
+    fn sort_by_name_puts_dirs_and_parentdir_first() {
+        let items = vec![
+            item("file.txt", FileType::File, 0, 0),
+            item("zdir", FileType::Directory, 0, 0),
+            item("..", FileType::ParentDir, 0, 0),
+            item("adir", FileType::Directory, 0, 0),
+        ];
+        let mut model = FileItemModel::new(&items);
+        model.set_sort_role(SortRole::Name);
+        let names: Vec<_> = (0..model.count())
+            .map(|i| model.data(i).unwrap().name)
+            .collect();
+        // `..` → ディレクトリ(名前順) → ファイル。
+        assert_eq!(names, vec!["..", "adir", "zdir", "file.txt"]);
+    }
+
+    #[test]
+    fn sort_by_size_orders_files_ascending() {
+        let items = vec![
+            item("big", FileType::File, 300, 0),
+            item("small", FileType::File, 100, 0),
+            item("mid", FileType::File, 200, 0),
+        ];
+        let mut model = FileItemModel::new(&items);
+        model.set_sort_role(SortRole::Size);
+        let names: Vec<_> = (0..model.count())
+            .map(|i| model.data(i).unwrap().name)
+            .collect();
+        assert_eq!(names, vec!["small", "mid", "big"]);
+    }
+
+    #[test]
+    fn dir_roles_have_empty_size_bytes_and_expandable() {
+        let items = vec![item("d", FileType::Directory, 0, 0)];
+        let model = FileItemModel::new(&items);
+        let roles = model.data(0).unwrap();
+        assert!(roles.is_dir);
+        assert!(roles.expandable);
+        assert_eq!(roles.level, 0);
+        assert!(!roles.expanded);
+    }
+
+    #[test]
+    fn expand_state_tracks_source_item_across_sort() {
+        let items = vec![
+            item("z", FileType::Directory, 0, 0),
+            item("a", FileType::Directory, 0, 0),
+        ];
+        let mut model = FileItemModel::new(&items);
+        // 入力順で index 0 = "z" を展開。
+        model.set_expanded(0, true);
+        assert!(model.is_expanded(0));
+        // 名前順ソート後は "a" が先頭。"z" は index 1 に移るが展開状態は追従する。
+        model.set_sort_role(SortRole::Name);
+        assert_eq!(model.data(0).unwrap().name, "a");
+        assert_eq!(model.data(1).unwrap().name, "z");
+        assert!(!model.is_expanded(0));
+        assert!(model.is_expanded(1));
+        assert!(model.data(1).unwrap().expanded);
+    }
+}
