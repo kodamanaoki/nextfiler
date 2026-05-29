@@ -91,6 +91,9 @@ pub mod msg {
     pub const WM_APP_OFFSET_TREE_EXPAND_COMPLETE: u32 = 33;
     /// 可視範囲ロール解決ジョブ（アイコン等）の完了通知。
     pub const WM_APP_OFFSET_ROLE_RESOLVED: u32 = 34;
+    /// TreeView スクロール/ホイールで可視範囲が変化したことの通知。
+    /// 受信側は可視 HTREEITEM 集合に対してロール解決ジョブを再投入する。
+    pub const WM_APP_OFFSET_TV_VIEWPORT_CHANGED: u32 = 35;
 }
 
 pub mod file_op {

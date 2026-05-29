@@ -1,6 +1,6 @@
 pub mod viewport;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Controls::{
     HIMAGELIST, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX, ImageList_Destroy, ImageList_Duplicate,
     ImageList_ReplaceIcon, InitCommonControlsEx, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_ROOT,
@@ -29,8 +29,10 @@ pub struct TreeView {
 
 impl Drop for TreeView {
     fn drop(&mut self) {
-        if let Some(list) = self.custom_image_list {
-            unsafe {
+        unsafe {
+            use windows::Win32::UI::Shell::RemoveWindowSubclass;
+            let _ = RemoveWindowSubclass(self.handle, Some(viewport_subclass_proc), TV_SUBCLASS_ID);
+            if let Some(list) = self.custom_image_list {
                 let _ = ImageList_Destroy(Some(list));
             }
         }
@@ -95,12 +97,60 @@ impl TreeView {
                 Some(LPARAM(TVS_EX_DOUBLEBUFFER as isize)),
             );
 
+            // スクロール/ホイールで可視範囲が変わったことを親へ伝えるための subclass。
+            // TreeView は WM_VSCROLL / WM_HSCROLL / WM_MOUSEWHEEL を親へ伝播しないため、
+            // ここで横取りして `WM_APP_TV_VIEWPORT_CHANGED` を親へ PostMessage する (#477)。
+            use windows::Win32::UI::Shell::SetWindowSubclass;
+            let _ = SetWindowSubclass(handle, Some(viewport_subclass_proc), TV_SUBCLASS_ID, 0);
+
             Ok(Self {
                 handle,
                 custom_image_list,
             })
         }
     }
+}
+
+/// TreeView subclass の uIdSubclass。`RemoveWindowSubclass` でも同じ ID を渡す。
+const TV_SUBCLASS_ID: usize = 0x4774_5631; // 'TVV1' 風の任意定数
+
+/// TreeView のスクロール/ホイール等で可視範囲が変わる可能性のあるメッセージを捕捉して、
+/// 親ウィンドウに `WM_APP_TV_VIEWPORT_CHANGED` を PostMessage する。
+unsafe extern "system" fn viewport_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _uid_subclass: usize,
+    _dw_ref_data: usize,
+) -> LRESULT {
+    use windows::Win32::UI::Shell::DefSubclassProc;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetParent, PostMessageW, WM_HSCROLL, WM_KEYDOWN, WM_KEYUP, WM_MOUSEWHEEL, WM_VSCROLL,
+    };
+    const WM_APP: u32 = 0x8000;
+    let viewport_changed =
+        WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_TV_VIEWPORT_CHANGED;
+
+    // 先にデフォルト処理を実行（スクロール反映後に通知したい）。
+    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+
+    // 可視範囲が変わり得るメッセージなら親へ通知する。WM_KEYDOWN/UP は矢印キーで
+    // 選択移動 → 可視範囲が変わる経路をカバーする。
+    let interesting = matches!(
+        msg,
+        WM_VSCROLL | WM_HSCROLL | WM_MOUSEWHEEL | WM_KEYDOWN | WM_KEYUP
+    );
+    if interesting {
+        let parent = unsafe { GetParent(hwnd) };
+        if let Ok(parent) = parent
+            && !parent.0.is_null()
+        {
+            // PostMessageW で非同期通知。失敗しても処理は続行。
+            let _ = unsafe { PostMessageW(Some(parent), viewport_changed, WPARAM(0), LPARAM(0)) };
+        }
+    }
+    result
 }
 
 impl TreeView {

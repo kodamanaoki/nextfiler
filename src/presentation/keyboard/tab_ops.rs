@@ -75,6 +75,9 @@ pub unsafe fn handle(
         let pane_idx = state.ui.pane_manager.active_pane_index;
         let mut old_lv_handle = None;
         let success;
+        // 削除対象タブの view_id を先に拾っておき、`remove_tab` 後に
+        // RolesUpdater をクリーンアップする (#477 PR レビュー指摘 4)。
+        let removed_view_id;
 
         {
             let pane = &mut state.ui.pane_manager.panes[pane_idx];
@@ -83,11 +86,15 @@ pub unsafe fn handle(
             if let Some(lv) = &pane.tabs[close_idx].list_view {
                 old_lv_handle = Some(lv.get_handle());
             }
+            removed_view_id = pane.tabs.get(close_idx).map(|t| t.view_id);
 
             success = pane.remove_tab(close_idx);
         }
 
         if success {
+            if let Some(view_id) = removed_view_id {
+                PaneController::cleanup_roles_for_view(state, view_id);
+            }
             if let Some(hwnd) = old_lv_handle {
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);

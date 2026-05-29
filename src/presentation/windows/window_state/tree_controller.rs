@@ -579,27 +579,23 @@ impl TreeController {
     /// 指定した親 `h_parent` の直下にある全ノードのアイコンを `RoleResolveJob` で
     /// 非同期に解決する。`tv.insert_item` した直後（仮アイコンで描画済み）に呼ぶ。
     fn submit_role_resolves_for_children(state: &mut WindowState, h_parent: isize) {
+        // 親直下の子のうち「現在可視」のものだけを対象として `submit_role_resolves_for`
+        // に流す。スクロール後に新たに可視になった子は `submit_role_resolves_for_visible_tree_nodes`
+        // で追加投入される (#477 PR レビュー指摘 1/3)。
         let Some(tv) = &state.ui.tree_view_state.view else {
             return;
         };
-        let Some(jm) = state.services.job_manager.as_ref() else {
-            return;
-        };
-        let resolver = state.services.role_resolver.clone();
         let tv_handle = tv.get_handle();
-
-        // 可視 HTREEITEM の集合を取得し、直下の子のうち実際に画面に見えているものだけを
-        // ロール解決ジョブとして投入する。大量の子ノードを展開しても spawn 数が
-        // 画面上に見える件数に限定され、TreeView 側の UI 応答性を保てる (#477 PR レビュー指摘 1)。
         let visible: std::collections::HashSet<isize> =
             crate::presentation::components::treeview::viewport::get_visible_handles(tv_handle)
                 .into_iter()
                 .collect();
 
-        // 直下の子 HTREEITEM 群を順次たどる。
+        // 直下の子 HTREEITEM 群を順次たどり、可視のものだけ収集する。
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::Controls::{TVGN_CHILD, TVGN_NEXT, TVM_GETNEXTITEM};
         use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let mut targets = Vec::new();
         let mut h_child = unsafe {
             SendMessageW(
                 tv_handle,
@@ -610,31 +606,8 @@ impl TreeController {
             .0 as isize
         };
         while h_child != 0 {
-            // ダミー（空ラベル）は除外。item_map に登録された実ノードのみ対象。
-            // さらに「現在可視」のノードに限定して大量 spawn を防ぐ。
-            if visible.contains(&h_child)
-                && let Some(vpath) = state.ui.tree_view_state.item_map.get(&h_child)
-            {
-                let path_str = vpath.to_string_lossy();
-                let is_virtual = path_str.starts_with("https://")
-                    || path_str.starts_with("gdrive://")
-                    || path_str.starts_with("sharepoint-")
-                    || path_str.starts_with("onedrive-")
-                    || (!VirtualPath::is_shell_parsing_name(&path_str)
-                        && std::path::Path::new(&path_str).is_relative());
-                let item = crate::application::roles_updater::RoleItem {
-                    index: h_child as usize,
-                    path: vpath.to_path_buf(),
-                    file_type: FileType::Directory,
-                    name: tv.get_item_text(h_child),
-                    is_virtual,
-                };
-                let _ = jm.request_role_resolve(
-                    crate::application::roles_updater::TREE_VIEW_ID,
-                    item,
-                    crate::application::roles_updater::RoleKind::Icon,
-                    resolver.clone(),
-                );
+            if visible.contains(&h_child) {
+                targets.push(h_child);
             }
             h_child = unsafe {
                 SendMessageW(
@@ -646,19 +619,136 @@ impl TreeController {
                 .0 as isize
             };
         }
+        Self::submit_role_resolves_for(state, &targets);
+    }
+
+    /// `handles` の各 HTREEITEM について、未解決/未投入のものだけロール解決ジョブを投入する。
+    /// 既に解決済み・投入済みのものは bookkeeping を見てスキップする。
+    fn submit_role_resolves_for(state: &mut WindowState, handles: &[isize]) {
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            return;
+        };
+        let resolver = state.services.role_resolver.clone();
+        for &h in handles {
+            if state.ui.tree_view_state.resolved_role_handles.contains(&h)
+                || state
+                    .ui
+                    .tree_view_state
+                    .in_flight_role_jobs
+                    .contains_key(&h)
+            {
+                continue;
+            }
+            let Some(vpath) = state.ui.tree_view_state.item_map.get(&h).cloned() else {
+                continue;
+            };
+            let path_str = vpath.to_string_lossy();
+            let is_virtual = path_str.starts_with("https://")
+                || path_str.starts_with("gdrive://")
+                || path_str.starts_with("sharepoint-")
+                || path_str.starts_with("onedrive-")
+                || (!VirtualPath::is_shell_parsing_name(&path_str)
+                    && std::path::Path::new(&path_str).is_relative());
+            let item = crate::application::roles_updater::RoleItem {
+                index: h as usize,
+                path: vpath.to_path_buf(),
+                file_type: FileType::Directory,
+                name: tv.get_item_text(h),
+                is_virtual,
+            };
+            let job_id = jm.request_role_resolve(
+                crate::application::roles_updater::TREE_VIEW_ID,
+                item,
+                crate::application::roles_updater::RoleKind::Icon,
+                resolver.clone(),
+            );
+            state
+                .ui
+                .tree_view_state
+                .in_flight_role_jobs
+                .insert(h, job_id);
+        }
+    }
+
+    /// `WM_APP_TV_VIEWPORT_CHANGED`（TreeView のスクロール/ホイール）受信時に呼ばれる。
+    /// 現在の可視 HTREEITEM 集合に対して、未解決ノードのロール解決ジョブを追加投入し、
+    /// 範囲外の in-flight をキャンセルする。
+    pub fn submit_role_resolves_for_visible_tree_nodes(state: &mut WindowState) {
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
+        let tv_handle = tv.get_handle();
+        let visible: Vec<isize> =
+            crate::presentation::components::treeview::viewport::get_visible_handles(tv_handle);
+        let visible_set: std::collections::HashSet<isize> = visible.iter().copied().collect();
+
+        // 範囲外になった in-flight をキャンセル。
+        if let Some(jm) = state.services.job_manager.as_ref() {
+            let to_cancel: Vec<(isize, crate::application::job_manager::JobId)> = state
+                .ui
+                .tree_view_state
+                .in_flight_role_jobs
+                .iter()
+                .filter(|(h, _)| !visible_set.contains(h))
+                .map(|(h, id)| (*h, *id))
+                .collect();
+            for (h, id) in to_cancel {
+                jm.request_cancel(id);
+                state.ui.tree_view_state.in_flight_role_jobs.remove(&h);
+            }
+        }
+
+        Self::submit_role_resolves_for(state, &visible);
+    }
+
+    /// `item_map` から消えた HTREEITEM を bookkeeping からも掃除する。
+    /// `refresh_tree_path` 等で `item_map.retain` を呼んだ直後に呼ぶ。
+    pub fn gc_tree_role_bookkeeping(state: &mut WindowState) {
+        let valid: std::collections::HashSet<isize> =
+            state.ui.tree_view_state.item_map.keys().copied().collect();
+        state
+            .ui
+            .tree_view_state
+            .resolved_role_handles
+            .retain(|h| valid.contains(h));
+        if let Some(jm) = state.services.job_manager.as_ref() {
+            let to_drop: Vec<(isize, crate::application::job_manager::JobId)> = state
+                .ui
+                .tree_view_state
+                .in_flight_role_jobs
+                .iter()
+                .filter(|(h, _)| !valid.contains(h))
+                .map(|(h, id)| (*h, *id))
+                .collect();
+            for (h, id) in to_drop {
+                jm.request_cancel(id);
+                state.ui.tree_view_state.in_flight_role_jobs.remove(&h);
+            }
+        }
     }
 
     /// `WM_APP_ROLE_RESOLVED` から TreeView 用ペイロードを受け取り、HTREEITEM の
     /// アイコンを差し替える。`index` には HTREEITEM の `isize` を `usize` キャストした値が
     /// 入っているのでそのまま戻して使う。
     pub fn apply_resolved_icon_to_tree(state: &mut WindowState, index: usize, icon: i32) {
-        let Some(tv) = &state.ui.tree_view_state.view else {
-            return;
-        };
         let h_item = index as isize;
+        // in-flight から外し、resolved 集合に追加（item_map に既に存在しない場合は無視）。
+        state.ui.tree_view_state.in_flight_role_jobs.remove(&h_item);
         if h_item == 0 || !state.ui.tree_view_state.item_map.contains_key(&h_item) {
             return;
         }
+        state
+            .ui
+            .tree_view_state
+            .resolved_role_handles
+            .insert(h_item);
+
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::Controls::{
             TVIF_HANDLE, TVIF_IMAGE, TVIF_SELECTEDIMAGE, TVITEMW, TVM_SETITEMW,
@@ -731,6 +821,8 @@ impl TreeController {
             // Ensure expanded
             tv.expand(h_item);
         }
+        // 古い子孫の HTREEITEM が `item_map.retain` で消えたので、bookkeeping からも掃除する。
+        Self::gc_tree_role_bookkeeping(state);
         // 新規挿入された子ノードのアイコンを非同期解決する。
         if let Some(h_parent) = Self::find_tree_item_by_virtual_path(state, &vpath) {
             Self::submit_role_resolves_for_children(state, h_parent);
