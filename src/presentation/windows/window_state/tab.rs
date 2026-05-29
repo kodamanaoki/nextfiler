@@ -1,12 +1,14 @@
 use crate::application::auth_service::AuthService;
 use crate::application::job_manager::JobId;
 use crate::application::navigator::{CloudFileSystems, Navigator};
+use crate::application::roles_updater::ViewId;
 use crate::domain::FileItem;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::ListViewOperation;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Tab {
     pub navigator: Navigator,
@@ -16,6 +18,16 @@ pub struct Tab {
     /// このタブで実行中の listing ジョブ。新ナビ投入時に旧ジョブを `request_cancel` し、
     /// 完了通知時に JobId 一致で stale 結果を破棄するための識別子。
     pub in_flight_listing: Option<JobId>,
+    /// 可視範囲ロール解決（RolesUpdater）で 1 タブを識別する ID。タブ生成時に発行する。
+    pub view_id: ViewId,
+}
+
+/// `Tab` 生成時に発行する `ViewId` のグローバルカウンタ。LV と TV で名前空間を分けるため
+/// ListView 側の初期値は 1（TreeView 側は別カウンタ）。
+static NEXT_LV_VIEW_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_lv_view_id() -> ViewId {
+    ViewId(NEXT_LV_VIEW_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 impl Tab {
@@ -52,6 +64,7 @@ impl Tab {
             current_items: Vec::new(),
             temp_focused_index: None,
             in_flight_listing: None,
+            view_id: next_lv_view_id(),
         }
     }
 

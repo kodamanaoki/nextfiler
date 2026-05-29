@@ -561,6 +561,14 @@ pub unsafe fn handle(
             }
             return Some(LRESULT(0));
         }
+        crate::application::job_manager::WM_APP_ROLE_RESOLVED => {
+            if !state_ptr.is_null() {
+                unsafe {
+                    PaneController::handle_role_resolved(&mut *state_ptr, lparam.0);
+                }
+            }
+            return Some(LRESULT(0));
+        }
         WM_APP_FILE_OP_COMPLETE => {
             if !state_ptr.is_null() {
                 unsafe {
@@ -601,6 +609,19 @@ pub unsafe fn handle(
         if !state_ptr.is_null() {
             unsafe {
                 TreeController::sync_tree_with_current_path(&mut *state_ptr, hwnd);
+            }
+        }
+        return Some(LRESULT(0));
+    }
+
+    // TreeView の subclass が WM_VSCROLL/WM_HSCROLL/WM_MOUSEWHEEL/キー入力後に
+    // PostMessage する通知。可視 HTREEITEM 集合に対してロール解決ジョブを追加投入する (#477)。
+    let wm_app_tv_viewport_changed =
+        WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_TV_VIEWPORT_CHANGED;
+    if msg == wm_app_tv_viewport_changed {
+        if !state_ptr.is_null() {
+            unsafe {
+                TreeController::submit_role_resolves_for_visible_tree_nodes(&mut *state_ptr);
             }
         }
         return Some(LRESULT(0));

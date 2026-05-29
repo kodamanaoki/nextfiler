@@ -19,6 +19,7 @@ use windows::core::w;
 mod event_handler;
 mod renderer;
 mod selection;
+pub mod viewport;
 
 use selection::ListViewSelectionAccessor;
 

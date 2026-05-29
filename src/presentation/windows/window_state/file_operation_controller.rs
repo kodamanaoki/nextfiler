@@ -27,12 +27,16 @@ impl FileOperationController {
             result,
         } = *payload;
 
-        // `ListDirectoryJob` / `TreeExpansionJob` (Concurrent レーン) は専用経路
-        // `WM_APP_LIST_DIR_COMPLETE` / `WM_APP_TREE_EXPAND_COMPLETE` で結果データを運ぶため、
-        // 汎用の進捗ダイアログ・processing カウントには載せない。
-        // (run_job が必ず notify_complete を呼ぶための無視ガード)。
+        // `ListDirectoryJob` / `TreeExpansionJob` / `RoleResolveJob` (Concurrent レーン) は
+        // 専用経路 `WM_APP_LIST_DIR_COMPLETE` / `WM_APP_TREE_EXPAND_COMPLETE` /
+        // `WM_APP_ROLE_RESOLVED` で結果データを運ぶため、汎用の進捗ダイアログ・processing
+        // カウント・`refresh_ui_after_op` (= refresh_all_panes + sync_tree) には載せない。
+        // (run_job が必ず notify_complete を呼ぶための無視ガード)。ここを抜くと、各読み取り系
+        // ジョブの完了で全ペイン再列挙が走り、その結果さらに読み取り系ジョブが投入される
+        // 無限ループに陥る (#477 で `ROLE_RESOLVE` の漏れにより発生したフリッカの原因)。
         if op_type == crate::presentation::constants::file_op::LIST_DIR
             || op_type == crate::presentation::constants::file_op::TREE_EXPAND
+            || op_type == crate::presentation::constants::file_op::ROLE_RESOLVE
         {
             return;
         }
@@ -236,6 +240,10 @@ mod tests {
             tree_expansion_notifier: Arc::new(
                 crate::application::job_manager::NoopTreeExpansionNotifier,
             ),
+            role_resolved_notifier: Arc::new(
+                crate::application::job_manager::NoopRoleResolvedNotifier,
+            ),
+            role_resolver: Arc::new(crate::application::roles_updater::DefaultRoleResolver),
             archive_factory: Box::new(
                 crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl,
             ),
@@ -273,6 +281,7 @@ mod tests {
             pending_op_labels: Default::default(),
             last_focused_hwnd: None,
             toast_manager: None,
+            roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
         };
 
         (WindowState { ui, services }, dialog_service, file_system)

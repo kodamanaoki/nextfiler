@@ -486,6 +486,62 @@ impl FileJob for UpdateTimestampsJob {
     }
 }
 
+// ─── RoleResolveJob (Concurrent レーン) ───────────────────────────────────
+// ListView / TreeView の可視範囲ロール（アイコン等）を非同期に解決する。
+// 結果は専用の `RoleResolvedNotifier` 経由でカスタムウィンドウメッセージとして UI へ送る。
+
+use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, ViewId};
+
+/// 可視範囲ロール解決ジョブ。Concurrent レーンで `thread::spawn` 実行される。
+///
+/// `resolver` でロール値を解決し、`role_notifier` 経由で UI スレッドへ結果を渡す。
+pub struct RoleResolveJob {
+    pub view_id: ViewId,
+    pub item: RoleItem,
+    pub kind: RoleKind,
+    pub resolver: Arc<dyn RoleResolver>,
+    pub role_notifier: Arc<dyn super::RoleResolvedNotifier>,
+}
+
+impl FileJob for RoleResolveJob {
+    fn op_type(&self) -> usize {
+        file_op::ROLE_RESOLVE
+    }
+
+    /// 進捗ダイアログを伴わない読み取り系ジョブなので Concurrent レーンで実行する。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 実行直前にキャンセル確認。スクロールで範囲外に出た要求を中断するため。
+        if ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        if let Ok(value) = self.resolver.resolve(&self.item, self.kind) {
+            // 解決後の二度目のキャンセル確認。長時間処理（PIDL 解決等）の後に
+            // スクロールで範囲外になった結果を捨てる。
+            if ctx
+                .cancellation_token
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Ok(());
+            }
+            self.role_notifier
+                .notify_role_resolved(super::RoleResolvedPayload {
+                    view_id: self.view_id,
+                    index: self.item.index,
+                    kind: self.kind,
+                    value,
+                });
+        }
+        Ok(())
+    }
+}
+
 // ─── ListDirectoryJob (Concurrent レーン) ─────────────────────────────────
 // list view のディレクトリ列挙を JobManager の Concurrent レーンで実行する。
 // 結果データ (Vec<FileItem>) は execute の戻り値では運べないため、専用の

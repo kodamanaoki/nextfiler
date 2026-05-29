@@ -1,7 +1,7 @@
 use crate::application::job_manager::JobId;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::treeview::TreeView;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// ログイン後にナビゲートする OneDrive の種別
 #[derive(Clone, PartialEq)]
@@ -30,6 +30,12 @@ pub struct TreeViewState {
     pub pending_cloud_nav: Option<VirtualPath>,
     /// SharePoint ログイン後に SP ルートノードを展開するフラグ
     pub pending_sharepoint_root_expand: bool,
+    /// アイコン解決済みの HTREEITEM 集合 (#477)。次回スクロール時に再投入しないためのフラグ。
+    /// 該当ノードが削除された場合は `gc_role_bookkeeping` で掃除する。
+    pub resolved_role_handles: HashSet<isize>,
+    /// 投入済み未完了のロール解決ジョブ (HTREEITEM → JobId)。スクロールで可視範囲外に
+    /// なったものは `request_cancel` してから削除し、可視範囲内に戻ったら再投入する。
+    pub in_flight_role_jobs: HashMap<isize, JobId>,
 }
 
 impl TreeViewState {

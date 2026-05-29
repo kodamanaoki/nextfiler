@@ -160,6 +160,20 @@ pub fn get_file_icon_index_virtual(file_type: &FileType, name: &str) -> i32 {
     }
 }
 
+/// 列挙直後の仮アイコン（フォルダ/ファイル）。可視範囲ロール解決完了までの
+/// プレースホルダとして `pane_controller` / `tree_controller` から使う。
+/// 起動時に 1 回だけ `SHGetFileInfoW(SHGFI_USEFILEATTRIBUTES)` を呼んで保持する。
+pub fn placeholder_icon_index(file_type: &FileType) -> i32 {
+    use std::sync::OnceLock;
+    static FOLDER: OnceLock<i32> = OnceLock::new();
+    static FILE: OnceLock<i32> = OnceLock::new();
+    if file_type.is_dir() {
+        *FOLDER.get_or_init(|| get_file_icon_index_virtual(&FileType::Directory, ""))
+    } else {
+        *FILE.get_or_init(|| get_file_icon_index_virtual(&FileType::File, ""))
+    }
+}
+
 pub fn get_file_icon_index(path: &Path) -> i32 {
     unsafe {
         let path_str = path.to_string_lossy().to_string();

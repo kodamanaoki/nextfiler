@@ -7,7 +7,33 @@ use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperat
 use crate::presentation::icon_helper;
 use crate::presentation::utils::format_with_commas;
 use chrono::{DateTime, Local};
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Controls::{LVIF_IMAGE, LVITEMW, LVM_SETITEMW};
+use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+/// 1 ListView アイテムのアイコンを差し替える（解決完了時に使用）。
+///
+/// 列挙直後は仮アイコン（[icon_helper::placeholder_icon_index]）で描画しており、
+/// `RoleResolveJob` の結果を受けてここで `LVM_SETITEMW` を実行する。
+fn set_list_view_icon(handle: HWND, index: i32, icon_index: i32) {
+    if handle.0.is_null() || index < 0 {
+        return;
+    }
+    let mut item = LVITEMW {
+        mask: LVIF_IMAGE,
+        iItem: index,
+        iImage: icon_index,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = SendMessageW(
+            handle,
+            LVM_SETITEMW,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut item as *mut _ as isize)),
+        );
+    }
+}
 
 pub struct PaneController;
 
@@ -138,17 +164,11 @@ impl PaneController {
                         crate::fl!("file-date-unknown")
                     };
 
-                    let icon_index = {
-                        let path_str = item.path.to_string_lossy();
-                        if path_str.starts_with("https://")
-                            || (item.path.is_relative()
-                                && !VirtualPath::is_shell_parsing_name(&path_str))
-                        {
-                            icon_helper::get_file_icon_index_virtual(&item.file_type, &item.name)
-                        } else {
-                            icon_helper::get_file_icon_index(&item.path)
-                        }
-                    };
+                    // 列挙直後は仮アイコンで先に描画し、可視範囲のロール解決ジョブ
+                    // (`RoleResolveJob`) が完了したら `WM_APP_ROLE_RESOLVED` 経由で
+                    // 実アイコンへ差し替える（#477）。Physical パスは PIDL 解決等で IO 発生する
+                    // ことがあり、UI スレッドでブロックを避けるため非同期化する。
+                    let icon_index = icon_helper::placeholder_icon_index(&item.file_type);
                     lv.add_item(
                         i as i32, &item.name, &size_str, &type_str, &date_str, icon_index,
                     );
@@ -175,7 +195,205 @@ impl PaneController {
             Self::update_status_bar(state);
         }
 
+        // 可視範囲ロール解決（アイコン）に当タブの items を登録し、
+        // 現在の viewport で先頭の解決ジョブを投入する。タブが非アクティブで
+        // ListView が非表示でも、ViewportRange::default()（空）で set_items のみ行い、
+        // 後でアクティブ化したタイミングで実際の可視範囲が `update_viewport` 経由で投入される。
+        Self::seed_roles_updater_for_pane(state, pane_index);
+
         Ok(())
+    }
+
+    /// 当該ペインのアクティブタブの items を `roles_updater` に登録し、
+    /// ListView の現在の可視範囲を反映してロール解決ジョブを投入する。
+    fn seed_roles_updater_for_pane(state: &mut WindowState, pane_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let tab = pane.active_tab();
+        let view_id = tab.view_id;
+        let lv_handle = tab.list_view.as_ref().map(|lv| lv.get_handle());
+        let role_items: Vec<crate::application::roles_updater::RoleItem> = tab
+            .current_items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let path_str = item.path.to_string_lossy();
+                let is_virtual = path_str.starts_with("https://")
+                    || path_str.starts_with("gdrive://")
+                    || (item.path.is_relative() && !VirtualPath::is_shell_parsing_name(&path_str));
+                crate::application::roles_updater::RoleItem {
+                    index: i,
+                    path: item.path.clone(),
+                    file_type: item.file_type,
+                    name: item.name.clone(),
+                    is_virtual,
+                }
+            })
+            .collect();
+
+        let viewport = lv_handle
+            .map(crate::presentation::components::listview::viewport::get_viewport_range)
+            .unwrap_or_default();
+        Self::submit_role_jobs(state, view_id, Some(role_items), viewport);
+    }
+
+    /// `roles_updater` への登録と viewport 投入を 1 か所にまとめる。
+    /// `items` が `Some` なら `set_items` を呼んで in-flight をリセットする。
+    /// `None` ならスクロール時の `update_viewport` だけを行う。
+    pub(crate) fn submit_role_jobs(
+        state: &mut WindowState,
+        view_id: crate::application::roles_updater::ViewId,
+        items: Option<Vec<crate::application::roles_updater::RoleItem>>,
+        viewport: crate::application::roles_updater::ViewportRange,
+    ) {
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            return;
+        };
+        let resolver = state.services.role_resolver.clone();
+        // JobManager は `&self` メソッドなので参照だけ借りる。
+        if let Some(items) = items {
+            state
+                .ui
+                .roles_updater
+                .set_items(view_id, items, |id| jm.request_cancel(id));
+        }
+        state.ui.roles_updater.update_viewport(
+            view_id,
+            viewport,
+            |item, kind| jm.request_role_resolve(view_id, item.clone(), kind, resolver.clone()),
+            |id| jm.request_cancel(id),
+        );
+    }
+
+    /// `WM_APP_ROLE_RESOLVED` を受けて 1 アイテムのアイコンを更新する。
+    pub fn handle_role_resolved(state: &mut WindowState, payload_ptr: isize) {
+        if payload_ptr == 0 {
+            return;
+        }
+        // SAFETY: `payload_ptr` は `FileOperationWindowsNotifier::notify_role_resolved` 内の
+        // `Box::into_raw(Box::new(RoleResolvedPayload))` で生成された有効な非ヌルポインタ。
+        // `WM_APP_ROLE_RESOLVED` は単一ウィンドウへ配送されるため、所有権の移転は一度だけ。
+        let payload: Box<crate::application::job_manager::RoleResolvedPayload> = unsafe {
+            Box::from_raw(payload_ptr as *mut crate::application::job_manager::RoleResolvedPayload)
+        };
+        let crate::application::job_manager::RoleResolvedPayload {
+            view_id,
+            index,
+            kind,
+            value,
+        } = *payload;
+
+        // TreeView 用は roles_updater を介さず直接 spawn しているため、TREE_VIEW_ID なら
+        // そのまま HTREEITEM のアイコン差し替えに転送する。LV 用は roles_updater 経由で
+        // in-flight 管理されているので `mark_resolved` で stale 判定する。
+        if view_id == crate::application::roles_updater::TREE_VIEW_ID {
+            let (
+                crate::application::roles_updater::RoleKind::Icon,
+                crate::application::roles_updater::RoleValue::Icon(icon),
+            ) = (kind, value);
+            crate::presentation::windows::window_state::tree_controller::TreeController::apply_resolved_icon_to_tree(state, index, icon);
+            return;
+        }
+
+        // `mark_resolved` が false（既にキャンセル/上書き済み）なら UI 更新せず破棄する。
+        if !state.ui.roles_updater.mark_resolved(view_id, index, kind) {
+            return;
+        }
+
+        // view_id から (pane, tab) を逆引きする。LV 用 ViewId は Tab.view_id と一致する。
+        let target = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .enumerate()
+            .find_map(|(pi, pane)| {
+                pane.tabs
+                    .iter()
+                    .position(|t| t.view_id == view_id)
+                    .map(|ti| (pi, ti))
+            });
+        let Some((pane_idx, tab_idx)) = target else {
+            return;
+        };
+        let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index;
+        if tab_idx != active_tab_idx {
+            // 非アクティブタブ: 描画は次回 active 時に列挙→再投入されるためここでは破棄。
+            return;
+        }
+        let Some(lv) = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].list_view else {
+            return;
+        };
+        match (kind, value) {
+            (
+                crate::application::roles_updater::RoleKind::Icon,
+                crate::application::roles_updater::RoleValue::Icon(icon),
+            ) => {
+                set_list_view_icon(lv.get_handle(), index as i32, icon);
+            }
+        }
+    }
+
+    /// 指定 `view_id`（LV 用 Tab.view_id）に紐づくロール解決状態と in-flight ジョブを破棄する。
+    /// タブ/ペイン削除前に呼び、解決状態の蓄積と背景ジョブの取りこぼしを防ぐ (#477 PR レビュー指摘 2)。
+    pub fn cleanup_roles_for_view(
+        state: &mut WindowState,
+        view_id: crate::application::roles_updater::ViewId,
+    ) {
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            state.ui.roles_updater.clear(view_id, |_| {});
+            return;
+        };
+        state
+            .ui
+            .roles_updater
+            .clear(view_id, |id| jm.request_cancel(id));
+    }
+
+    /// ListView スクロール開始: 新規ロール解決投入を止める。
+    pub fn pause_roles_for_active_tab(state: &mut WindowState, pane_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let view_id = pane.active_tab().view_id;
+        state.ui.roles_updater.pause(view_id);
+    }
+
+    /// ListView スクロール停止: 現在の可視範囲で再投入する。
+    pub fn resume_roles_for_active_tab(state: &mut WindowState, pane_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let view_id = pane.active_tab().view_id;
+        let viewport = pane
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map(|lv| {
+                crate::presentation::components::listview::viewport::get_viewport_range(
+                    lv.get_handle(),
+                )
+            })
+            .unwrap_or_default();
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            return;
+        };
+        let resolver = state.services.role_resolver.clone();
+        // resume は viewport も渡して内部で update_viewport を呼ぶ。
+        state.ui.roles_updater.resume(
+            view_id,
+            |item, kind| jm.request_role_resolve(view_id, item.clone(), kind, resolver.clone()),
+            |id| jm.request_cancel(id),
+        );
+        // resume 内部の sync は最後に保存された viewport を使うが、スクロール中に viewport が
+        // 変わっている可能性があるため最新値で明示的に update する。
+        state.ui.roles_updater.update_viewport(
+            view_id,
+            viewport,
+            |item, kind| jm.request_role_resolve(view_id, item.clone(), kind, resolver.clone()),
+            |id| jm.request_cancel(id),
+        );
     }
 
     /// パス指定での非同期ナビゲーション（フォルダを開く / アドレスバー Enter / メニュー Open 等）。
@@ -583,7 +801,16 @@ impl PaneController {
                 state.ui.pane_manager.active_pane_index = old_index;
             }
         } else if state.ui.pane_manager.panes.len() > 1 {
-            // 2ペイン目を削除（RAIIにより自動的にリソース解放される）
+            // 2ペイン目を削除（RAIIにより自動的にリソース解放される）。
+            // 削除対象ペインの全タブの view_id を回収して RolesUpdater をクリーンアップ。
+            let view_ids: Vec<_> = state.ui.pane_manager.panes[1]
+                .tabs
+                .iter()
+                .map(|t| t.view_id)
+                .collect();
+            for view_id in view_ids {
+                Self::cleanup_roles_for_view(state, view_id);
+            }
             state.ui.pane_manager.panes.truncate(1);
             state.ui.pane_manager.active_pane_index = 0;
         }
@@ -598,12 +825,25 @@ impl PaneController {
         pane_index: usize,
         tab_identifier: LPARAM,
     ) {
-        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
-            let tab_idx = tab_identifier.0 as usize;
+        // 削除対象タブの view_id を先に回収する (`pane.remove_tab` 後はインデックスが
+        // ずれるため事前に拾う)。タブ/ペイン削除の各経路で `cleanup_roles_for_view` を呼んで
+        // 解決状態と in-flight ジョブを破棄する (#477 PR レビュー指摘 2)。
+        let tab_idx = tab_identifier.0 as usize;
+        let removed_view_id = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|p| p.tabs.get(tab_idx))
+            .map(|t| t.view_id);
 
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             if pane.tabs.len() > 1 {
                 // RAIIによりTabがドロップされる際にListViewも自動破棄される
                 pane.remove_tab(tab_idx);
+                if let Some(view_id) = removed_view_id {
+                    Self::cleanup_roles_for_view(state, view_id);
+                }
 
                 // Switch focus to this pane if it wasn't active
                 state.ui.pane_manager.active_pane_index = pane_index;
@@ -639,8 +879,17 @@ impl PaneController {
             } else {
                 // Last tab in the pane
                 if state.ui.pane_manager.panes.len() > 1 {
-                    // 2-pane mode: Close the targeted pane
+                    // 2-pane mode: Close the targeted pane.
+                    // 削除対象ペインの全タブの view_id を回収して RolesUpdater をクリーンアップ。
                     let removed_index = pane_index;
+                    let view_ids: Vec<_> = state.ui.pane_manager.panes[removed_index]
+                        .tabs
+                        .iter()
+                        .map(|t| t.view_id)
+                        .collect();
+                    for view_id in view_ids {
+                        Self::cleanup_roles_for_view(state, view_id);
+                    }
                     state.ui.pane_manager.panes.remove(removed_index);
 
                     // If we removed the first pane (left), the second pane (right) becomes pane 0.
@@ -805,6 +1054,7 @@ mod tests {
                 pending_op_labels: Default::default(),
                 last_focused_hwnd: None,
                 toast_manager: None,
+                roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
             },
             services: WindowServices {
                 job_manager: None,
@@ -828,6 +1078,10 @@ mod tests {
                 tree_expansion_notifier: Arc::new(
                     crate::application::job_manager::NoopTreeExpansionNotifier,
                 ),
+                role_resolved_notifier: Arc::new(
+                    crate::application::job_manager::NoopRoleResolvedNotifier,
+                ),
+                role_resolver: Arc::new(crate::application::roles_updater::DefaultRoleResolver),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,
@@ -881,6 +1135,7 @@ mod tests {
                 pending_op_labels: Default::default(),
                 last_focused_hwnd: None,
                 toast_manager: None,
+                roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
             },
             services: WindowServices {
                 job_manager: None,
@@ -904,6 +1159,10 @@ mod tests {
                 tree_expansion_notifier: Arc::new(
                     crate::application::job_manager::NoopTreeExpansionNotifier,
                 ),
+                role_resolved_notifier: Arc::new(
+                    crate::application::job_manager::NoopRoleResolvedNotifier,
+                ),
+                role_resolver: Arc::new(crate::application::roles_updater::DefaultRoleResolver),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,

@@ -15,9 +15,9 @@ use windows::Win32::UI::Controls::{
     CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_DODEFAULT, CDRF_NOTIFYITEMDRAW,
     CDRF_NOTIFYPOSTPAINT, LVHITTESTINFO, LVHITTESTINFO_FLAGS, LVHT_ONITEMICON, LVHT_ONITEMLABEL,
     LVHT_ONITEMSTATEICON, LVIF_PARAM, LVIR_ICON, LVITEMW, LVM_GETITEMRECT, LVM_GETITEMW,
-    LVM_GETTEXTCOLOR, LVM_HITTEST, LVN_ITEMCHANGING, LVN_KEYDOWN, NM_CLICK, NM_CUSTOMDRAW,
-    NM_DBLCLK, NM_RETURN, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
-    NMLVKEYDOWN,
+    LVM_GETTEXTCOLOR, LVM_HITTEST, LVN_BEGINSCROLL, LVN_ENDSCROLL, LVN_ITEMCHANGING, LVN_KEYDOWN,
+    NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_RETURN, NM_SETFOCUS, NMCUSTOMDRAW, NMHDR,
+    NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -37,6 +37,29 @@ pub unsafe fn handle(
 ) -> Option<LRESULT> {
     if code == NM_CUSTOMDRAW {
         return handle_customdraw(state, lparam);
+    }
+
+    if code == LVN_BEGINSCROLL || code == LVN_ENDSCROLL {
+        // 通知元の ListView から所属ペインを特定する。
+        let nmhdr = lparam.0 as *const NMHDR;
+        if !nmhdr.is_null() {
+            let id_from = unsafe { (*nmhdr).idFrom } as i32;
+            let pane_index = if id_from == id::LIST_VIEW {
+                Some(0usize)
+            } else if id_from == id::LIST_VIEW_2 {
+                Some(1usize)
+            } else {
+                None
+            };
+            if let Some(pi) = pane_index {
+                if code == LVN_BEGINSCROLL {
+                    PaneController::pause_roles_for_active_tab(state, pi);
+                } else {
+                    PaneController::resume_roles_for_active_tab(state, pi);
+                }
+            }
+        }
+        return Some(LRESULT(0));
     }
 
     if code == LVN_KEYDOWN {

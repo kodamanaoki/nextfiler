@@ -357,6 +357,7 @@ mod tests {
                 pending_op_labels: Default::default(),
                 last_focused_hwnd: None,
                 toast_manager: None,
+                roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
             },
             services: WindowServices {
                 job_manager: None,
@@ -379,6 +380,12 @@ mod tests {
                 ),
                 tree_expansion_notifier: std::sync::Arc::new(
                     crate::application::job_manager::NoopTreeExpansionNotifier,
+                ),
+                role_resolved_notifier: std::sync::Arc::new(
+                    crate::application::job_manager::NoopRoleResolvedNotifier,
+                ),
+                role_resolver: std::sync::Arc::new(
+                    crate::application::roles_updater::DefaultRoleResolver,
                 ),
                 archive_factory,
                 archive_providers: Vec::new(),

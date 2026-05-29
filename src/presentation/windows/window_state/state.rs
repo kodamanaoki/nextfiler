@@ -7,10 +7,13 @@ use super::ui_components::UIComponents;
 use crate::application::auth_service::AuthService;
 use crate::application::history_manager::HistoryManager;
 use crate::application::job_manager::{
-    FileOperationNotifier, JobId, JobManager, ListDirectoryNotifier, TreeExpansionNotifier,
+    FileOperationNotifier, JobId, JobManager, ListDirectoryNotifier, RoleResolvedNotifier,
+    TreeExpansionNotifier,
 };
 use crate::application::navigator::CloudFileSystems;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
+use crate::application::roles_updater::RoleResolver;
+use crate::application::roles_updater::ViewportRolesUpdater;
 use crate::domain::FileSystem;
 use crate::domain::config::ConfigStore;
 use crate::presentation::dialogs::service::{DialogService, ProgressDialog};
@@ -45,6 +48,12 @@ pub struct WindowServices {
     /// tree view の子要素展開ジョブ専用の通知先。`file_operation_notifier` と
     /// 同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
     pub tree_expansion_notifier: Arc<dyn TreeExpansionNotifier>,
+    /// 可視範囲ロール解決ジョブ専用の通知先。`file_operation_notifier` と
+    /// 同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
+    pub role_resolved_notifier: Arc<dyn RoleResolvedNotifier>,
+    /// 可視範囲ロール解決のバックエンド（既定は `SHGetFileInfoW` ベース）。
+    /// `RolesUpdater` から `JobManager::request_role_resolve` 経由で呼ばれる。
+    pub role_resolver: Arc<dyn RoleResolver>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     pub dialog_service: Arc<dyn DialogService>,
@@ -78,6 +87,10 @@ pub struct UIState {
 
     /// トースト通知マネージャー。メインウィンドウ生成後に初期化される。
     pub toast_manager: Option<crate::presentation::components::toast_notification::ToastManager>,
+
+    /// 可視範囲ロール解決の中央管理。LV/TV 共通で 1 インスタンスを持ち、
+    /// ViewId 単位で `set_items` / `update_viewport` / `pause` / `resume` する。
+    pub roles_updater: ViewportRolesUpdater,
 }
 
 pub struct WindowState {
