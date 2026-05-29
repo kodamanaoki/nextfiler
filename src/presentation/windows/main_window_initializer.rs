@@ -244,6 +244,8 @@ impl MainWindowInitializer {
                 h_sp,
                 VirtualPath::Physical(std::path::PathBuf::from("sharepoint-root://")),
             );
+            // SVG カスタムアイコン設定済みなのでロール解決対象から外す (#477)。
+            state.ui.tree_view_state.resolved_role_handles.insert(h_sp);
             tv.insert_item("", Some(h_sp), 0, -1);
 
             // OneDrive 親ノードを追加する（認証状態を問わず常に表示）
@@ -265,6 +267,7 @@ impl MainWindowInitializer {
                 h_od,
                 VirtualPath::Physical(std::path::PathBuf::from("onedrive-root://")),
             );
+            state.ui.tree_view_state.resolved_role_handles.insert(h_od);
             tv.insert_item("", Some(h_od), 0, -1);
 
             // Google Drive 親ノードを追加する（認証状態を問わず常に表示）
@@ -288,6 +291,7 @@ impl MainWindowInitializer {
                     segments: vec![("root".into(), "Google Drive".into())],
                 },
             );
+            state.ui.tree_view_state.resolved_role_handles.insert(h_gd);
             tv.insert_item("", Some(h_gd), 0, -1);
 
             // Dropbox 親ノードを追加する（認証状態を問わず常に表示）
@@ -311,6 +315,7 @@ impl MainWindowInitializer {
                     url: "https://www.dropbox.com/home".to_string(),
                 },
             );
+            state.ui.tree_view_state.resolved_role_handles.insert(h_db);
             tv.insert_item("", Some(h_db), 0, -1);
 
             state.ui.tree_view_state.view = Some(tv);

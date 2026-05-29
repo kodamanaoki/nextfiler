@@ -645,16 +645,17 @@ impl TreeController {
             let Some(vpath) = state.ui.tree_view_state.item_map.get(&h).cloned() else {
                 continue;
             };
-            let path_str = vpath.to_string_lossy();
-            let is_virtual = path_str.starts_with("https://")
-                || path_str.starts_with("gdrive://")
-                || path_str.starts_with("sharepoint-")
-                || path_str.starts_with("onedrive-")
-                || (!VirtualPath::is_shell_parsing_name(&path_str)
-                    && std::path::Path::new(&path_str).is_relative());
+            // VirtualPath の variant に応じて (resolver に渡す path, is_virtual) を決める。
+            // `to_path_buf` を介すと Physical でも canonical URL ("file:///C:/...") になり
+            // SHGetFileInfoW が PIDL 解決できないため、Physical/Shell は実 OS パス文字列を直接使う。
+            let (path, is_virtual) = match &vpath {
+                VirtualPath::Physical(p) => (p.clone(), false),
+                VirtualPath::Shell(s) => (std::path::PathBuf::from(s), false),
+                _ => (vpath.to_path_buf(), true),
+            };
             let item = crate::application::roles_updater::RoleItem {
                 index: h as usize,
-                path: vpath.to_path_buf(),
+                path,
                 file_type: FileType::Directory,
                 name: tv.get_item_text(h),
                 is_virtual,
