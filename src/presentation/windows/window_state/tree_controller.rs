@@ -588,6 +588,14 @@ impl TreeController {
         let resolver = state.services.role_resolver.clone();
         let tv_handle = tv.get_handle();
 
+        // 可視 HTREEITEM の集合を取得し、直下の子のうち実際に画面に見えているものだけを
+        // ロール解決ジョブとして投入する。大量の子ノードを展開しても spawn 数が
+        // 画面上に見える件数に限定され、TreeView 側の UI 応答性を保てる (#477 PR レビュー指摘 1)。
+        let visible: std::collections::HashSet<isize> =
+            crate::presentation::components::treeview::viewport::get_visible_handles(tv_handle)
+                .into_iter()
+                .collect();
+
         // 直下の子 HTREEITEM 群を順次たどる。
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::UI::Controls::{TVGN_CHILD, TVGN_NEXT, TVM_GETNEXTITEM};
@@ -603,7 +611,10 @@ impl TreeController {
         };
         while h_child != 0 {
             // ダミー（空ラベル）は除外。item_map に登録された実ノードのみ対象。
-            if let Some(vpath) = state.ui.tree_view_state.item_map.get(&h_child) {
+            // さらに「現在可視」のノードに限定して大量 spawn を防ぐ。
+            if visible.contains(&h_child)
+                && let Some(vpath) = state.ui.tree_view_state.item_map.get(&h_child)
+            {
                 let path_str = vpath.to_string_lossy();
                 let is_virtual = path_str.starts_with("https://")
                     || path_str.starts_with("gdrive://")

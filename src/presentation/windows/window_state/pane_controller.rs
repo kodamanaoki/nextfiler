@@ -335,6 +335,22 @@ impl PaneController {
         }
     }
 
+    /// 指定 `view_id`（LV 用 Tab.view_id）に紐づくロール解決状態と in-flight ジョブを破棄する。
+    /// タブ/ペイン削除前に呼び、解決状態の蓄積と背景ジョブの取りこぼしを防ぐ (#477 PR レビュー指摘 2)。
+    pub fn cleanup_roles_for_view(
+        state: &mut WindowState,
+        view_id: crate::application::roles_updater::ViewId,
+    ) {
+        let Some(jm) = state.services.job_manager.as_ref() else {
+            state.ui.roles_updater.clear(view_id, |_| {});
+            return;
+        };
+        state
+            .ui
+            .roles_updater
+            .clear(view_id, |id| jm.request_cancel(id));
+    }
+
     /// ListView スクロール開始: 新規ロール解決投入を止める。
     pub fn pause_roles_for_active_tab(state: &mut WindowState, pane_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
@@ -785,7 +801,16 @@ impl PaneController {
                 state.ui.pane_manager.active_pane_index = old_index;
             }
         } else if state.ui.pane_manager.panes.len() > 1 {
-            // 2ペイン目を削除（RAIIにより自動的にリソース解放される）
+            // 2ペイン目を削除（RAIIにより自動的にリソース解放される）。
+            // 削除対象ペインの全タブの view_id を回収して RolesUpdater をクリーンアップ。
+            let view_ids: Vec<_> = state.ui.pane_manager.panes[1]
+                .tabs
+                .iter()
+                .map(|t| t.view_id)
+                .collect();
+            for view_id in view_ids {
+                Self::cleanup_roles_for_view(state, view_id);
+            }
             state.ui.pane_manager.panes.truncate(1);
             state.ui.pane_manager.active_pane_index = 0;
         }
@@ -800,12 +825,25 @@ impl PaneController {
         pane_index: usize,
         tab_identifier: LPARAM,
     ) {
-        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
-            let tab_idx = tab_identifier.0 as usize;
+        // 削除対象タブの view_id を先に回収する (`pane.remove_tab` 後はインデックスが
+        // ずれるため事前に拾う)。タブ/ペイン削除の各経路で `cleanup_roles_for_view` を呼んで
+        // 解決状態と in-flight ジョブを破棄する (#477 PR レビュー指摘 2)。
+        let tab_idx = tab_identifier.0 as usize;
+        let removed_view_id = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|p| p.tabs.get(tab_idx))
+            .map(|t| t.view_id);
 
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             if pane.tabs.len() > 1 {
                 // RAIIによりTabがドロップされる際にListViewも自動破棄される
                 pane.remove_tab(tab_idx);
+                if let Some(view_id) = removed_view_id {
+                    Self::cleanup_roles_for_view(state, view_id);
+                }
 
                 // Switch focus to this pane if it wasn't active
                 state.ui.pane_manager.active_pane_index = pane_index;
@@ -841,8 +879,17 @@ impl PaneController {
             } else {
                 // Last tab in the pane
                 if state.ui.pane_manager.panes.len() > 1 {
-                    // 2-pane mode: Close the targeted pane
+                    // 2-pane mode: Close the targeted pane.
+                    // 削除対象ペインの全タブの view_id を回収して RolesUpdater をクリーンアップ。
                     let removed_index = pane_index;
+                    let view_ids: Vec<_> = state.ui.pane_manager.panes[removed_index]
+                        .tabs
+                        .iter()
+                        .map(|t| t.view_id)
+                        .collect();
+                    for view_id in view_ids {
+                        Self::cleanup_roles_for_view(state, view_id);
+                    }
                     state.ui.pane_manager.panes.remove(removed_index);
 
                     // If we removed the first pane (left), the second pane (right) becomes pane 0.
