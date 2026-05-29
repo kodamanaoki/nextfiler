@@ -523,6 +523,8 @@ impl TreeController {
                 }
             });
 
+        // ダミー以外に bookkeeping 残骸があれば事前にクリーンアップする (#477 レビュー指摘 5)。
+        Self::clear_tree_subtree_state(state, h_item);
         if let Some(tv) = &state.ui.tree_view_state.view {
             // ダミープレースホルダーを削除
             tv.delete_children(h_item);
@@ -705,6 +707,67 @@ impl TreeController {
         Self::submit_role_resolves_for(state, &visible);
     }
 
+    /// `h_parent` の子孫の HTREEITEM 集合を TV から再帰的に列挙する（h_parent 自身は含めない）。
+    fn collect_descendant_tree_handles(tv_handle: HWND, h_parent: isize) -> Vec<isize> {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::Controls::{TVGN_CHILD, TVGN_NEXT, TVM_GETNEXTITEM};
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        let mut result = Vec::new();
+        let mut stack = vec![h_parent];
+        while let Some(parent) = stack.pop() {
+            let mut h_child = unsafe {
+                SendMessageW(
+                    tv_handle,
+                    TVM_GETNEXTITEM,
+                    Some(WPARAM(TVGN_CHILD as usize)),
+                    Some(LPARAM(parent)),
+                )
+                .0 as isize
+            };
+            while h_child != 0 {
+                result.push(h_child);
+                stack.push(h_child);
+                h_child = unsafe {
+                    SendMessageW(
+                        tv_handle,
+                        TVM_GETNEXTITEM,
+                        Some(WPARAM(TVGN_NEXT as usize)),
+                        Some(LPARAM(h_child)),
+                    )
+                    .0 as isize
+                };
+            }
+        }
+        result
+    }
+
+    /// `tv.delete_children(h_parent)` を呼ぶ前に必ず呼ぶ。`h_parent` の子孫として TV に
+    /// 登録されている HTREEITEM を `item_map` / `resolved_role_handles` / `in_flight_role_jobs`
+    /// から漏れなく除去し、in-flight ジョブはキャンセルする。Win32 が HTREEITEM 値を再利用
+    /// しても古い「解決済み」フラグが新規ノードへ持ち越されないようにする (#477 PR レビュー指摘 5)。
+    pub fn clear_tree_subtree_state(state: &mut WindowState, h_parent: isize) {
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
+        let descendants = Self::collect_descendant_tree_handles(tv.get_handle(), h_parent);
+        if descendants.is_empty() {
+            return;
+        }
+        let mut to_cancel = Vec::new();
+        for h in &descendants {
+            state.ui.tree_view_state.item_map.remove(h);
+            state.ui.tree_view_state.resolved_role_handles.remove(h);
+            if let Some(id) = state.ui.tree_view_state.in_flight_role_jobs.remove(h) {
+                to_cancel.push(id);
+            }
+        }
+        if let Some(jm) = state.services.job_manager.as_ref() {
+            for id in to_cancel {
+                jm.request_cancel(id);
+            }
+        }
+    }
+
     /// `item_map` から消えた HTREEITEM を bookkeeping からも掃除する。
     /// `refresh_tree_path` 等で `item_map.retain` を呼んだ直後に呼ぶ。
     pub fn gc_tree_role_bookkeeping(state: &mut WindowState) {
@@ -774,9 +837,12 @@ impl TreeController {
 
     pub fn refresh_tree_path(state: &mut WindowState, path: &Path) {
         let vpath = VirtualPath::from_string(&path.to_string_lossy());
-        if let Some(h_item) = Self::find_tree_item_by_virtual_path(state, &vpath)
-            && let Some(tv) = &state.ui.tree_view_state.view
-        {
+        let Some(h_item) = Self::find_tree_item_by_virtual_path(state, &vpath) else {
+            return;
+        };
+        // TV から消す前に bookkeeping を漏れなく除去する (#477 レビュー指摘 5)。
+        Self::clear_tree_subtree_state(state, h_item);
+        if let Some(tv) = &state.ui.tree_view_state.view {
             tv.delete_children(h_item);
             // Clean up map: path の子孫エントリを削除（自身は残す）
             // セパレータ付きプレフィックスで比較してコンポーネント境界を保つ
@@ -822,9 +888,8 @@ impl TreeController {
             // Ensure expanded
             tv.expand(h_item);
         }
-        // 古い子孫の HTREEITEM が `item_map.retain` で消えたので、bookkeeping からも掃除する。
-        Self::gc_tree_role_bookkeeping(state);
         // 新規挿入された子ノードのアイコンを非同期解決する。
+        // (古い子孫の bookkeeping は delete_children 前の `clear_tree_subtree_state` で除去済み。)
         if let Some(h_parent) = Self::find_tree_item_by_virtual_path(state, &vpath) {
             Self::submit_role_resolves_for_children(state, h_parent);
         }
@@ -861,6 +926,7 @@ impl TreeController {
                     hwnd,
                     "SharePoint",
                 );
+            Self::clear_tree_subtree_state(state, h_item);
             if let Some(tv) = &state.ui.tree_view_state.view {
                 tv.delete_children(h_item);
                 tv.insert_item("", Some(h_item), 0, -1);
@@ -905,6 +971,7 @@ impl TreeController {
                 );
             let Some((url, label)) = result else {
                 // キャンセル: ダミーを再挿入して展開ボタンを維持する
+                Self::clear_tree_subtree_state(state, h_item);
                 if let Some(tv) = &state.ui.tree_view_state.view {
                     tv.delete_children(h_item);
                     tv.insert_item("", Some(h_item), 0, -1);
@@ -927,6 +994,7 @@ impl TreeController {
 
         // 安全弁: sharepoint_fs が未初期化なら展開を中止する
         if state.services.cloud_fs.sharepoint().is_none() {
+            Self::clear_tree_subtree_state(state, h_item);
             if let Some(tv) = &state.ui.tree_view_state.view {
                 tv.delete_children(h_item);
             }
@@ -971,6 +1039,7 @@ impl TreeController {
 
         let folder_icon =
             crate::presentation::icon_helper::get_file_icon_index_virtual(&FileType::Directory, "");
+        Self::clear_tree_subtree_state(state, h_item);
         if let Some(tv) = &state.ui.tree_view_state.view {
             tv.delete_children(h_item);
             for (label, vpath, has_dummy_child) in items {
@@ -1034,6 +1103,7 @@ impl TreeController {
 
         let folder_icon =
             crate::presentation::icon_helper::get_file_icon_index_virtual(&FileType::Directory, "");
+        Self::clear_tree_subtree_state(state, h_item);
         if let Some(tv) = &state.ui.tree_view_state.view {
             tv.delete_children(h_item);
             for (label, vpath) in items {
@@ -1243,6 +1313,10 @@ impl TreeController {
     pub fn refresh_cloud_roots(state: &mut WindowState) {
         // SharePoint root
         let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
+        if let Some(h_sp) = Self::find_tree_item_by_virtual_path(state, &sp_root) {
+            Self::clear_tree_subtree_state(state, h_sp);
+        }
+        let sp_root = VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH));
         if let Some(h_sp) = Self::find_tree_item_by_virtual_path(state, &sp_root)
             && let Some(tv) = &state.ui.tree_view_state.view
         {
@@ -1265,6 +1339,12 @@ impl TreeController {
         // OneDrive root (既存メソッドを再利用)
         Self::refresh_onedrive_root_children(state);
         // Google Drive root
+        let gd_root = VirtualPath::GoogleDrive {
+            segments: vec![("root".to_string(), "Google Drive".to_string())],
+        };
+        if let Some(h_gd) = Self::find_tree_item_by_virtual_path(state, &gd_root) {
+            Self::clear_tree_subtree_state(state, h_gd);
+        }
         let gd_root = VirtualPath::GoogleDrive {
             segments: vec![("root".to_string(), "Google Drive".to_string())],
         };
@@ -1293,6 +1373,7 @@ impl TreeController {
         let Some(h_od) = Self::find_tree_item_by_virtual_path(state, &od_root) else {
             return;
         };
+        Self::clear_tree_subtree_state(state, h_od);
         let Some(tv) = &state.ui.tree_view_state.view else {
             return;
         };
