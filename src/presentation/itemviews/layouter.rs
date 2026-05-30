@@ -181,10 +181,12 @@ impl Layouter {
 
     /// 現在のスクロール状態で可視となる表示順インデックスの半開区間 `[first, last)`。
     ///
-    /// 1 行でもビューポートに掛かる行を含む。件数 0 のときは `(0, 0)`。
+    /// 1 行でもビューポートに掛かる行を含む。件数 0、行高 0、
+    /// または行描画領域が 0px（`viewport_height <= header_height`）のときは `(0, 0)`。
     pub fn visible_range(&self) -> (usize, usize) {
         let row_h = self.metrics.row_height;
-        if self.item_count == 0 || row_h <= 0 {
+        // 行描画領域が無いと `bottom - 1` が負になり先頭行を誤って可視扱いするため弾く。
+        if self.item_count == 0 || row_h <= 0 || self.rows_viewport_height() <= 0 {
             return (0, 0);
         }
         let first = (self.scroll_offset / row_h).max(0) as usize;
@@ -398,6 +400,17 @@ mod tests {
     fn visible_range_empty_when_no_items() {
         let mut l = Layouter::new(metrics());
         l.set_viewport_height(224);
+        assert_eq!(l.visible_range(), (0, 0));
+    }
+
+    #[test]
+    fn visible_range_empty_when_no_row_area() {
+        let mut l = Layouter::new(metrics());
+        l.set_item_count(100);
+        // ビューポートがヘッダー以下 → 行描画領域 0px。
+        l.set_viewport_height(24);
+        assert_eq!(l.visible_range(), (0, 0));
+        l.set_viewport_height(10);
         assert_eq!(l.visible_range(), (0, 0));
     }
 
