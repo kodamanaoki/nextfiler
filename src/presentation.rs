@@ -6,6 +6,7 @@ pub mod dialogs;
 pub mod error_notification;
 pub mod icon_helper;
 pub mod image_loader;
+pub mod itemviews;
 pub mod key_event_filter;
 pub mod keyboard;
 pub mod theme;
