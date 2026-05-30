@@ -1,0 +1,306 @@
+//! 選択・フォーカス状態を管理する `SelectionManager`（Dolphin の `KItemListSelectionManager` 相当）。
+//!
+//! オーナードロー統一ビュー（[`ItemListView`](crate::presentation::itemviews::item_list_view)）が
+//! 保持する「どの行が選択／フォーカス／チェックされているか」を、Win32 にも `ItemModel` にも
+//! 依存しない純粋なインデックス集合演算として表現する。入力（マウス・キー）の解釈や `..`
+//! などの除外ポリシーは [`controller`](crate::presentation::itemviews::controller) が担い、本層は
+//! 渡されたインデックスをそのまま状態へ反映するだけに留める（単体テスト可能にするため）。
+//!
+//! 現行ネイティブ ListView と同じく、状態は 2 系統を独立に持つ:
+//!
+//! - **ハイライト選択 / フォーカス**（`LVIS_SELECTED` / `LVIS_FOCUSED` 相当）— クリック・Shift・
+//!   Ctrl・矢印キーが操作する「現在行」と範囲ハイライト。
+//! - **チェック集合**（state image 相当）— Space・全選択・チェックボックスが操作する、ファイル
+//!   操作の対象集合。
+
+use std::collections::BTreeSet;
+
+/// 行の選択・フォーカス・チェック状態を保持する。インデックスは表示順の 0 始まり連番。
+#[derive(Debug, Default)]
+pub struct SelectionManager {
+    /// アイテム総数。範囲外インデックスの操作を弾くために保持する。
+    count: usize,
+    /// フォーカス行（現在行）。`None` は未確定。
+    current: Option<usize>,
+    /// Shift 範囲選択の起点。クリック・Ctrl クリック・修飾なし矢印で更新される。
+    anchor: Option<usize>,
+    /// ハイライト選択集合。
+    selected: BTreeSet<usize>,
+    /// チェック集合（ファイル操作の対象）。
+    checked: BTreeSet<usize>,
+}
+
+impl SelectionManager {
+    /// 空の状態を作る。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// アイテム総数を設定する。範囲外になった状態は破棄する。
+    ///
+    /// 一覧の差し替え時に呼ぶ。フォーカス・アンカー・各集合のうち新しい件数を
+    /// 超えるものを取り除く。
+    pub fn set_count(&mut self, count: usize) {
+        self.count = count;
+        self.current = self.current.filter(|&i| i < count);
+        self.anchor = self.anchor.filter(|&i| i < count);
+        self.selected.retain(|&i| i < count);
+        self.checked.retain(|&i| i < count);
+    }
+
+    /// 一覧の差し替えに伴い全状態を初期化する。
+    pub fn reset(&mut self) {
+        self.current = None;
+        self.anchor = None;
+        self.selected.clear();
+        self.checked.clear();
+    }
+
+    /// アイテム総数。
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    fn in_range(&self, index: usize) -> bool {
+        index < self.count
+    }
+
+    // ---- ハイライト選択 / フォーカス ----
+
+    /// フォーカス行。
+    pub fn current(&self) -> Option<usize> {
+        self.current
+    }
+
+    /// `index` がハイライト選択されているか。
+    pub fn is_selected(&self, index: usize) -> bool {
+        self.selected.contains(&index)
+    }
+
+    /// ハイライト選択されているインデックス（昇順）。
+    pub fn selected_indices(&self) -> Vec<usize> {
+        self.selected.iter().copied().collect()
+    }
+
+    /// 修飾なしクリック相当: `index` 単独を選択し、フォーカスとアンカーを `index` に置く。
+    pub fn select_single(&mut self, index: usize) {
+        if !self.in_range(index) {
+            return;
+        }
+        self.selected.clear();
+        self.selected.insert(index);
+        self.current = Some(index);
+        self.anchor = Some(index);
+    }
+
+    /// Ctrl クリック相当: `index` の選択を反転し、フォーカスとアンカーを `index` に置く。
+    pub fn toggle_select(&mut self, index: usize) {
+        if !self.in_range(index) {
+            return;
+        }
+        if !self.selected.remove(&index) {
+            self.selected.insert(index);
+        }
+        self.current = Some(index);
+        self.anchor = Some(index);
+    }
+
+    /// Shift クリック相当: アンカーから `index` までの範囲を選択する。
+    ///
+    /// アンカー未設定なら `index` を起点とみなす（単独選択と同じ）。アンカーは保持し、
+    /// フォーカスのみ `index` に移す。
+    pub fn select_range_to(&mut self, index: usize) {
+        if !self.in_range(index) {
+            return;
+        }
+        let anchor = self.anchor.unwrap_or(index);
+        self.selected.clear();
+        let (lo, hi) = if anchor <= index {
+            (anchor, index)
+        } else {
+            (index, anchor)
+        };
+        for i in lo..=hi {
+            self.selected.insert(i);
+        }
+        self.anchor = Some(anchor);
+        self.current = Some(index);
+    }
+
+    /// 矢印・Home・End によるフォーカス移動。
+    ///
+    /// `extend` が真（Shift 併用）ならアンカーからの範囲選択、偽なら `index` 単独選択。
+    pub fn move_to(&mut self, index: usize, extend: bool) {
+        if extend {
+            self.select_range_to(index);
+        } else {
+            self.select_single(index);
+        }
+    }
+
+    /// ハイライト選択とフォーカス・アンカーをすべて解除する（チェックは保持）。
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+        self.current = None;
+        self.anchor = None;
+    }
+
+    // ---- チェック集合 ----
+
+    /// `index` がチェックされているか。
+    pub fn is_checked(&self, index: usize) -> bool {
+        self.checked.contains(&index)
+    }
+
+    /// チェックされているインデックス（昇順）。
+    pub fn checked_indices(&self) -> Vec<usize> {
+        self.checked.iter().copied().collect()
+    }
+
+    /// チェックが 1 つでもあるか。
+    pub fn has_any_checked(&self) -> bool {
+        !self.checked.is_empty()
+    }
+
+    /// `index` のチェック状態を設定する。
+    pub fn set_checked(&mut self, index: usize, checked: bool) {
+        if !self.in_range(index) {
+            return;
+        }
+        if checked {
+            self.checked.insert(index);
+        } else {
+            self.checked.remove(&index);
+        }
+    }
+
+    /// `index` のチェックを反転する。
+    pub fn toggle_check(&mut self, index: usize) {
+        if !self.in_range(index) {
+            return;
+        }
+        if !self.checked.remove(&index) {
+            self.checked.insert(index);
+        }
+    }
+
+    /// 全チェックを解除する。
+    pub fn clear_checks(&mut self) {
+        self.checked.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manager(count: usize) -> SelectionManager {
+        let mut m = SelectionManager::new();
+        m.set_count(count);
+        m
+    }
+
+    #[test]
+    fn select_single_replaces_and_sets_focus() {
+        let mut m = manager(10);
+        m.select_single(3);
+        assert_eq!(m.selected_indices(), vec![3]);
+        assert_eq!(m.current(), Some(3));
+        // 別の行を単独選択すると前の選択は消える。
+        m.select_single(5);
+        assert_eq!(m.selected_indices(), vec![5]);
+        assert_eq!(m.current(), Some(5));
+    }
+
+    #[test]
+    fn toggle_select_adds_and_removes() {
+        let mut m = manager(10);
+        m.select_single(2);
+        m.toggle_select(4);
+        assert_eq!(m.selected_indices(), vec![2, 4]);
+        // もう一度で外れる。
+        m.toggle_select(4);
+        assert_eq!(m.selected_indices(), vec![2]);
+        assert_eq!(m.current(), Some(4));
+    }
+
+    #[test]
+    fn shift_click_selects_range_from_anchor() {
+        let mut m = manager(10);
+        m.select_single(2); // アンカー = 2
+        m.select_range_to(5);
+        assert_eq!(m.selected_indices(), vec![2, 3, 4, 5]);
+        assert_eq!(m.current(), Some(5));
+        // アンカーは保持。逆方向にも広げられる。
+        m.select_range_to(0);
+        assert_eq!(m.selected_indices(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn shift_click_without_anchor_uses_index() {
+        let mut m = manager(10);
+        m.select_range_to(4);
+        assert_eq!(m.selected_indices(), vec![4]);
+        assert_eq!(m.current(), Some(4));
+    }
+
+    #[test]
+    fn move_to_extends_or_replaces() {
+        let mut m = manager(10);
+        m.select_single(3); // アンカー = 3
+        m.move_to(4, false); // 修飾なし → 単独・アンカー更新
+        assert_eq!(m.selected_indices(), vec![4]);
+        m.move_to(6, true); // Shift → 4..=6
+        assert_eq!(m.selected_indices(), vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn clear_selection_keeps_checks() {
+        let mut m = manager(10);
+        m.select_single(1);
+        m.set_checked(2, true);
+        m.clear_selection();
+        assert!(m.selected_indices().is_empty());
+        assert_eq!(m.current(), None);
+        assert!(m.is_checked(2));
+    }
+
+    #[test]
+    fn check_toggle_and_query() {
+        let mut m = manager(10);
+        assert!(!m.has_any_checked());
+        m.toggle_check(1);
+        m.toggle_check(3);
+        assert_eq!(m.checked_indices(), vec![1, 3]);
+        assert!(m.has_any_checked());
+        m.toggle_check(1);
+        assert_eq!(m.checked_indices(), vec![3]);
+        m.clear_checks();
+        assert!(!m.has_any_checked());
+    }
+
+    #[test]
+    fn out_of_range_is_ignored() {
+        let mut m = manager(3);
+        m.select_single(5);
+        assert!(m.selected_indices().is_empty());
+        assert_eq!(m.current(), None);
+        m.toggle_check(9);
+        assert!(!m.has_any_checked());
+    }
+
+    #[test]
+    fn set_count_drops_out_of_range_state() {
+        let mut m = manager(10);
+        m.select_range_to(8); // 0..=8 を選択（アンカー無 → 8 単独）
+        m.select_single(2);
+        m.select_range_to(8); // 2..=8
+        m.set_checked(7, true);
+        // 件数を 5 に縮める。
+        m.set_count(5);
+        assert_eq!(m.selected_indices(), vec![2, 3, 4]);
+        assert!(!m.is_checked(7));
+        // current(=8) は範囲外なので消える。
+        assert_eq!(m.current(), None);
+    }
+}
