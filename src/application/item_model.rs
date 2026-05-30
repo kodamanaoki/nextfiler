@@ -81,6 +81,27 @@ pub trait ItemModel {
 
     /// 表示順 `index` のアイテムの展開状態を設定する。
     fn set_expanded(&mut self, index: usize, expanded: bool);
+
+    // ---- ツリー遅延 populate のフック（フラットモデルは既定で no-op）----
+    //
+    // ビューはモデルを `Box<dyn ItemModel>` として 1 つだけ所有するため、ツリーの遅延ロードに
+    // 必要な最小限の操作を本 trait に置く。`node` は展開しても不変な不透明ハンドル
+    // （[`TreeItemModel`](crate::application::tree_item_model) ではアリーナ index）で、可視順
+    // `index` がソートやスクロールで変わっても非同期完了を正しいノードへ反映できる。
+
+    /// ツリー表示時、表示順 `index` が「展開済みだが子未ロード」なら子取得に使う安定ハンドルを返す。
+    /// フラットモデルは常に `None`。
+    fn pending_load(&self, _index: usize) -> Option<usize> {
+        None
+    }
+
+    /// ノードハンドル `node`（[`pending_load`](Self::pending_load) が返した値）の子取得に使うパス。
+    fn node_load_path(&self, _node: usize) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// ノードハンドル `node` へ遅延取得した子 `children` を取り付ける（フラットモデルは no-op）。
+    fn set_children(&mut self, _node: usize, _children: Vec<FileItem>) {}
 }
 
 /// `FileItem` 列を `ItemModel` として具象化する。
@@ -157,47 +178,59 @@ impl<S: AsRef<[FileItem]>> FileItemModel<S> {
 
     /// 1 アイテムの表示ロールを整形する。
     fn roles_for(&self, item: &FileItem, src_idx: usize) -> ItemRoles {
-        use chrono::{DateTime, Local};
+        file_item_roles(
+            item,
+            0,
+            item.file_type.is_dir(),
+            self.expanded.contains(&src_idx),
+        )
+    }
+}
 
-        let size_text = if item.file_type.is_dir() {
-            format!(" {}", crate::fl!("file-size-dir"))
-        } else {
-            crate::presentation::utils::format_with_commas(item.size)
-        };
+/// `FileItem` を表示ロール `ItemRoles` に整形する。フラットリスト・ツリー双方の
+/// モデルから共用する。`level`/`expandable`/`expanded` はツリー表示時のみ意味を持ち、
+/// フラットリストでは `0` / `is_dir` / `false` を渡す。
+pub fn file_item_roles(item: &FileItem, level: u16, expandable: bool, expanded: bool) -> ItemRoles {
+    use chrono::{DateTime, Local};
 
-        let type_text = if item.file_type == FileType::ParentDir {
-            String::new()
-        } else if item.file_type.is_dir() {
-            crate::fl!("file-type-dir")
-        } else if let Some(ext) = item.path.extension() {
-            crate::fl!(
-                "file-type-file",
-                ext = ext.to_string_lossy().to_string().to_uppercase()
-            )
-        } else {
-            crate::fl!("file-type-file-generic")
-        };
+    let size_text = if item.file_type.is_dir() {
+        format!(" {}", crate::fl!("file-size-dir"))
+    } else {
+        crate::presentation::utils::format_with_commas(item.size)
+    };
 
-        let modified_text = if item.file_type == FileType::ParentDir {
-            String::new()
-        } else if let Some(modified) = item.last_modified {
-            let dt: DateTime<Local> = modified.into();
-            dt.format("%Y/%m/%d %H:%M").to_string()
-        } else {
-            crate::fl!("file-date-unknown")
-        };
+    let type_text = if item.file_type == FileType::ParentDir {
+        String::new()
+    } else if item.file_type.is_dir() {
+        crate::fl!("file-type-dir")
+    } else if let Some(ext) = item.path.extension() {
+        crate::fl!(
+            "file-type-file",
+            ext = ext.to_string_lossy().to_string().to_uppercase()
+        )
+    } else {
+        crate::fl!("file-type-file-generic")
+    };
 
-        ItemRoles {
-            name: item.name.clone(),
-            size_text,
-            type_text,
-            modified_text,
-            icon_index: crate::presentation::icon_helper::placeholder_icon_index(&item.file_type),
-            is_dir: item.file_type.is_dir(),
-            level: 0,
-            expandable: item.file_type.is_dir(),
-            expanded: self.expanded.contains(&src_idx),
-        }
+    let modified_text = if item.file_type == FileType::ParentDir {
+        String::new()
+    } else if let Some(modified) = item.last_modified {
+        let dt: DateTime<Local> = modified.into();
+        dt.format("%Y/%m/%d %H:%M").to_string()
+    } else {
+        crate::fl!("file-date-unknown")
+    };
+
+    ItemRoles {
+        name: item.name.clone(),
+        size_text,
+        type_text,
+        modified_text,
+        icon_index: crate::presentation::icon_helper::placeholder_icon_index(&item.file_type),
+        is_dir: item.file_type.is_dir(),
+        level,
+        expandable,
+        expanded,
     }
 }
 

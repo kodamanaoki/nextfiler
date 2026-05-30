@@ -88,6 +88,11 @@ impl Layouter {
         self.clamp_scroll();
     }
 
+    /// 列定義を差し替える。ツリーモードで唯一の名前列幅をクライアント幅へ追従させる等に使う。
+    pub fn set_columns(&mut self, columns: Vec<ColumnSpec>) {
+        self.metrics.columns = columns;
+    }
+
     /// ビューポート高（ヘッダー込みの全体高, px）を設定する。
     pub fn set_viewport_height(&mut self, height: i32) {
         self.viewport_height = height.max(0);
