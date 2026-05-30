@@ -2,8 +2,11 @@
 //!
 //! 環境変数 `NEXTFILER_ITEMLISTVIEW` が設定されているとき、`main` から本関数を呼び出して
 //! 合成した大量アイテム（10 万件）を載せたトップレベル窓を開き、details 描画・列表示・
-//! 仮想スクロールを実機で確認する。実データ配線（`current_items` → モデル → ビュー）は
-//! #480 Phase D 以降のスコープで、ここでは独立した検証経路に留める。
+//! 仮想スクロールに加え、#480 Phase D で追加した選択・入力（クリック / Shift / Ctrl /
+//! 矢印キー / End / PageUp/Down / Space / Home=全チェックトグル / チェックボックス）を実機で
+//! 確認する。キー割り当ては現行アプリの keyboard 層に合わせてある（`Ctrl+A` はインクリメンタル
+//! サーチ用に予約のため扱わない）。実データ配線（`current_items` → モデル → ビュー）と既存
+//! ListView の差し替えは #494（Phase G）のスコープで、ここでは独立した検証経路に留める。
 
 use super::ItemListView;
 use crate::application::item_model::FileItemModel;

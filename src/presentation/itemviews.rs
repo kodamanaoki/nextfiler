@@ -3,5 +3,7 @@
 //! データ層（`ItemModel`）はビュー非依存のため `application` に置くが、
 //! 本モジュールはピクセル幾何や Win32 描画に関わる presentation 層の部品を集約する。
 
+pub mod controller;
 pub mod item_list_view;
 pub mod layouter;
+pub mod selection_manager;

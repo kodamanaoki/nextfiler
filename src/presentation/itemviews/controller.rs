@@ -1,0 +1,352 @@
+//! マウス・キーボード入力を選択状態の変更へ変換する `ItemListController`
+//! （Dolphin の `KItemListController` 相当）。
+//!
+//! [`ItemListView`](crate::presentation::itemviews::item_list_view) の `WndProc` が受け取った
+//! 入力（ヒットテスト済みのインデックスと修飾キー状態）を、[`SelectionManager`] と [`ItemModel`]
+//! に対する操作へ落とし込む。Win32 のメッセージ・仮想キーコードには依存せず、ビュー側が
+//! [`NavKey`] などの抽象入力に変換して渡す前提にすることで単体テスト可能にしている。
+//!
+//! 現行ネイティブ ListView との等価性のため、`..`（親フォルダー, 表示順 0）は **チェック対象から
+//! 除外**する（[`selection::select_all`](crate::presentation::components::listview) 等と同じ）。
+
+use crate::application::item_model::ItemModel;
+use crate::presentation::itemviews::selection_manager::SelectionManager;
+
+/// フォーカス移動を伴うキー入力の抽象。ビューが仮想キーコードから変換する。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum NavKey {
+    /// ↑。
+    Up,
+    /// ↓。
+    Down,
+    /// Home（先頭へ）。
+    Home,
+    /// End（末尾へ）。
+    End,
+    /// PageUp。
+    PageUp,
+    /// PageDown。
+    PageDown,
+}
+
+/// 入力処理の結果。ビューはこれを見て再描画とスクロール追従を行う。
+#[derive(Default, PartialEq, Eq, Debug)]
+pub struct InputOutcome {
+    /// 再描画が必要か。
+    pub repaint: bool,
+    /// 可視範囲に収めたいインデックス（あれば）。
+    pub ensure_visible: Option<usize>,
+}
+
+impl InputOutcome {
+    /// 何も起きなかった（再描画もスクロールも不要）。
+    fn none() -> Self {
+        Self::default()
+    }
+
+    /// `index` を選択操作した直後の標準的な結果（再描画＋可視追従）。
+    fn changed(index: usize) -> Self {
+        Self {
+            repaint: true,
+            ensure_visible: Some(index),
+        }
+    }
+}
+
+/// `..`（親フォルダー）は表示順 0 にのみ現れる前提で、チェック保護対象かを判定する。
+fn is_protected(model: &dyn ItemModel, index: usize) -> bool {
+    index == 0 && model.data(0).is_some_and(|r| r.name == "..")
+}
+
+/// 入力をまとめて選択状態へ反映する。状態を持たない純粋な変換器。
+pub struct ItemListController;
+
+impl ItemListController {
+    /// 行（アイコン・ラベル領域）のクリック。修飾キーで単独 / トグル / 範囲を切り替える。
+    pub fn on_row_click(
+        sel: &mut SelectionManager,
+        index: usize,
+        ctrl: bool,
+        shift: bool,
+    ) -> InputOutcome {
+        if shift {
+            sel.select_range_to(index);
+        } else if ctrl {
+            sel.toggle_select(index);
+        } else {
+            sel.select_single(index);
+        }
+        InputOutcome::changed(index)
+    }
+
+    /// チェックボックス領域のクリック。`..` 以外で、行を単独選択しつつチェックを反転する。
+    ///
+    /// 現行ネイティブ ListView と同じく、チェックアイコンのクリックは行の選択（フォーカス）も
+    /// 伴う。`..` はチェック不可かつ選択不可のため何もしない。
+    pub fn on_checkbox_click(
+        sel: &mut SelectionManager,
+        model: &dyn ItemModel,
+        index: usize,
+    ) -> InputOutcome {
+        if is_protected(model, index) {
+            return InputOutcome::none();
+        }
+        sel.select_single(index);
+        sel.toggle_check(index);
+        InputOutcome::changed(index)
+    }
+
+    /// 余白（行のない領域）のクリック。ハイライト選択とチェックをすべて解除する。
+    pub fn on_empty_click(sel: &mut SelectionManager) -> InputOutcome {
+        sel.clear_selection();
+        sel.clear_checks();
+        InputOutcome {
+            repaint: true,
+            ensure_visible: None,
+        }
+    }
+
+    /// 矢印・Home・End・PageUp/Down によるフォーカス移動。
+    ///
+    /// `page_rows` は 1 ページ分の行数（PageUp/Down 用）。`shift` 併用で範囲を広げる。
+    pub fn on_nav(
+        sel: &mut SelectionManager,
+        key: NavKey,
+        shift: bool,
+        page_rows: usize,
+    ) -> InputOutcome {
+        let count = sel.count();
+        if count == 0 {
+            return InputOutcome::none();
+        }
+        let last = count - 1;
+        let page = page_rows.max(1);
+        // フォーカス未確定（empty クリック後など）からの最初の方向キーは先頭/末尾へ向かう。
+        // 相対移動キーは「先頭の手前」を起点とみなし row 0 を選ぶ（現行ネイティブ LV と同じ）。
+        let target = match key {
+            NavKey::Home => 0,
+            NavKey::End => last,
+            NavKey::Up => sel.current().map_or(0, |c| c.saturating_sub(1)),
+            NavKey::Down => sel.current().map_or(0, |c| (c + 1).min(last)),
+            NavKey::PageUp => sel.current().map_or(0, |c| c.saturating_sub(page)),
+            NavKey::PageDown => sel.current().map_or(0, |c| (c + page).min(last)),
+        };
+        sel.move_to(target, shift);
+        InputOutcome::changed(target)
+    }
+
+    /// Space。フォーカス行のチェックを反転し（`..` は不可）、フォーカスを次行へ送る。
+    ///
+    /// 現行 `handle_space_key` と等価: チェックを切り替えてから 1 行下を単独選択する。
+    pub fn on_space(sel: &mut SelectionManager, model: &dyn ItemModel) -> InputOutcome {
+        let Some(index) = sel.current() else {
+            return InputOutcome::none();
+        };
+        if is_protected(model, index) {
+            return InputOutcome::none();
+        }
+        sel.toggle_check(index);
+        let next = index + 1;
+        if next < sel.count() {
+            sel.select_single(next);
+            InputOutcome::changed(next)
+        } else {
+            InputOutcome {
+                repaint: true,
+                ensure_visible: None,
+            }
+        }
+    }
+
+    /// Ctrl+A（全選択トグル）。1 つでもチェックがあれば全解除、無ければ `..` 以外を全チェック。
+    ///
+    /// 現行 `handle_home_key`（`has_any_checked` で反転）と等価。
+    pub fn on_toggle_check_all(sel: &mut SelectionManager, model: &dyn ItemModel) -> InputOutcome {
+        if sel.has_any_checked() {
+            sel.clear_checks();
+        } else {
+            for index in 0..sel.count() {
+                if !is_protected(model, index) {
+                    sel.set_checked(index, true);
+                }
+            }
+        }
+        InputOutcome {
+            repaint: true,
+            ensure_visible: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::item_model::{ItemRoles, SortRole};
+
+    /// `..`＋通常行 n 件を表す最小モデル。表示順 0 が `..`。
+    struct TestModel {
+        count: usize,
+    }
+
+    impl ItemModel for TestModel {
+        fn count(&self) -> usize {
+            self.count
+        }
+        fn data(&self, index: usize) -> Option<ItemRoles> {
+            if index >= self.count {
+                return None;
+            }
+            let name = if index == 0 {
+                "..".to_string()
+            } else {
+                format!("item{index}")
+            };
+            Some(ItemRoles {
+                name,
+                size_text: String::new(),
+                type_text: String::new(),
+                modified_text: String::new(),
+                icon_index: 0,
+                is_dir: index == 0,
+                level: 0,
+                expandable: false,
+                expanded: false,
+            })
+        }
+        fn sort_role(&self) -> SortRole {
+            SortRole::Name
+        }
+        fn set_sort_role(&mut self, _role: SortRole) {}
+        fn is_expanded(&self, _index: usize) -> bool {
+            false
+        }
+        fn set_expanded(&mut self, _index: usize, _expanded: bool) {}
+    }
+
+    fn setup(count: usize) -> (SelectionManager, TestModel) {
+        let mut sel = SelectionManager::new();
+        sel.set_count(count);
+        (sel, TestModel { count })
+    }
+
+    #[test]
+    fn row_click_variants() {
+        let (mut sel, _m) = setup(10);
+        ItemListController::on_row_click(&mut sel, 2, false, false);
+        assert_eq!(sel.selected_indices(), vec![2]);
+        // Ctrl で追加。
+        ItemListController::on_row_click(&mut sel, 5, true, false);
+        assert_eq!(sel.selected_indices(), vec![2, 5]);
+        // Shift で 5..=7（アンカーは直前の 5）。
+        ItemListController::on_row_click(&mut sel, 7, false, true);
+        assert_eq!(sel.selected_indices(), vec![5, 6, 7]);
+    }
+
+    #[test]
+    fn checkbox_click_skips_parent_dir() {
+        let (mut sel, m) = setup(5);
+        // ".." はチェック不可・選択不可。
+        ItemListController::on_checkbox_click(&mut sel, &m, 0);
+        assert!(!sel.has_any_checked());
+        assert_eq!(sel.current(), None);
+        // 通常行はチェックをトグルしつつ単独選択する。
+        ItemListController::on_checkbox_click(&mut sel, &m, 2);
+        assert_eq!(sel.checked_indices(), vec![2]);
+        assert_eq!(sel.selected_indices(), vec![2]);
+        assert_eq!(sel.current(), Some(2));
+        ItemListController::on_checkbox_click(&mut sel, &m, 2);
+        assert!(!sel.has_any_checked());
+    }
+
+    #[test]
+    fn empty_click_clears_all() {
+        let (mut sel, _m) = setup(5);
+        sel.select_single(1);
+        sel.set_checked(2, true);
+        ItemListController::on_empty_click(&mut sel);
+        assert!(sel.selected_indices().is_empty());
+        assert!(!sel.has_any_checked());
+        assert_eq!(sel.current(), None);
+    }
+
+    #[test]
+    fn nav_moves_focus_and_clamps() {
+        let (mut sel, _m) = setup(5);
+        sel.select_single(0);
+        let out = ItemListController::on_nav(&mut sel, NavKey::Down, false, 3);
+        assert_eq!(sel.current(), Some(1));
+        assert_eq!(out.ensure_visible, Some(1));
+        // End → 末尾。
+        ItemListController::on_nav(&mut sel, NavKey::End, false, 3);
+        assert_eq!(sel.current(), Some(4));
+        // Down は末尾で止まる。
+        ItemListController::on_nav(&mut sel, NavKey::Down, false, 3);
+        assert_eq!(sel.current(), Some(4));
+        // Home → 先頭。
+        ItemListController::on_nav(&mut sel, NavKey::Home, false, 3);
+        assert_eq!(sel.current(), Some(0));
+        // PageDown は page_rows ぶん進み末尾で止まる。
+        ItemListController::on_nav(&mut sel, NavKey::PageDown, false, 3);
+        assert_eq!(sel.current(), Some(3));
+    }
+
+    #[test]
+    fn nav_from_no_focus_lands_on_edge() {
+        // フォーカス未確定（empty クリック後など）からの最初の方向キー。
+        let (mut sel, _m) = setup(5);
+        ItemListController::on_nav(&mut sel, NavKey::Down, false, 3);
+        assert_eq!(sel.current(), Some(0)); // 1 ではなく先頭。
+
+        sel.clear_selection();
+        ItemListController::on_nav(&mut sel, NavKey::Up, false, 3);
+        assert_eq!(sel.current(), Some(0));
+
+        sel.clear_selection();
+        ItemListController::on_nav(&mut sel, NavKey::End, false, 3);
+        assert_eq!(sel.current(), Some(4)); // End は末尾。
+
+        sel.clear_selection();
+        ItemListController::on_nav(&mut sel, NavKey::PageDown, false, 3);
+        assert_eq!(sel.current(), Some(0));
+    }
+
+    #[test]
+    fn nav_with_shift_extends_range() {
+        let (mut sel, _m) = setup(10);
+        sel.select_single(2);
+        ItemListController::on_nav(&mut sel, NavKey::Down, true, 3);
+        ItemListController::on_nav(&mut sel, NavKey::Down, true, 3);
+        assert_eq!(sel.selected_indices(), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn space_toggles_check_and_advances() {
+        let (mut sel, m) = setup(5);
+        sel.select_single(1);
+        let out = ItemListController::on_space(&mut sel, &m);
+        assert_eq!(sel.checked_indices(), vec![1]);
+        // フォーカスは次行へ。
+        assert_eq!(sel.current(), Some(2));
+        assert_eq!(out.ensure_visible, Some(2));
+    }
+
+    #[test]
+    fn space_on_parent_dir_is_noop() {
+        let (mut sel, m) = setup(5);
+        sel.select_single(0); // ".."
+        ItemListController::on_space(&mut sel, &m);
+        assert!(!sel.has_any_checked());
+        assert_eq!(sel.current(), Some(0));
+    }
+
+    #[test]
+    fn toggle_check_all_skips_parent_then_clears() {
+        let (mut sel, m) = setup(4);
+        ItemListController::on_toggle_check_all(&mut sel, &m);
+        // ".."(0) 以外。
+        assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
+        // もう一度で全解除。
+        ItemListController::on_toggle_check_all(&mut sel, &m);
+        assert!(!sel.has_any_checked());
+    }
+}
