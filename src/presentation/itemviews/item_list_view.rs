@@ -112,15 +112,9 @@ impl Palette {
 
 /// `ItemListView` の HWND が保持する描画状態。
 struct ViewState {
-    /// 表示するモデルへの参照。全件 materialize せず、`WM_PAINT` で可視範囲だけ
-    /// `data(index)` を引くために保持する（仮想ビュー）。
-    ///
-    /// # 安全性
-    /// 呼び出し側は `set_model` 以降、別モデルへ差し替えるかビューを破棄するまで、
-    /// 渡したモデル（および参照先データ）を生存させ続けなければならない。
-    model: Option<*const dyn ItemModel>,
-    /// `model` のアイテム数。`set_model` 時に確定して保持する。
-    item_count: usize,
+    /// 表示するモデル。ビューが所有するため寿命の心配なく保持でき、全件 materialize せず
+    /// `WM_PAINT` で可視範囲だけ `data(index)` を引く（仮想ビュー）。
+    model: Option<Box<dyn ItemModel>>,
     /// 幾何計算（件数・ビューポート高・スクロール量を保持）。
     layouter: Layouter,
     /// レイアウト定数のスケール後コピー（列定義・行高をビュー側でも参照するため保持）。
@@ -231,7 +225,6 @@ impl ItemListView {
 
         let state = Box::new(ViewState {
             model: None,
-            item_count: 0,
             layouter: Layouter::new(metrics.clone()),
             metrics,
             headers,
@@ -271,24 +264,16 @@ impl ItemListView {
         self.handle
     }
 
-    /// 表示するモデルを差し替える。全件は読まず参照のみ保持し、描画時に可視行だけ引く。
+    /// 表示するモデルを差し替える。ビューがモデルを所有し、描画時に可視行だけ `data()` を引く。
     ///
     /// 新規一覧の表示としてスクロール位置は先頭へ戻す。
-    ///
-    /// # 安全性
-    /// 渡した `model`（および参照先データ）は、次の `set_model` かビュー破棄まで
-    /// 呼び出し側が生存させ続けること。ビューは描画のたびにこの参照へアクセスする。
-    pub fn set_model(&self, model: &dyn ItemModel) {
+    pub fn set_model(&self, model: Box<dyn ItemModel>) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        state.item_count = model.count();
-        // SAFETY: 呼び出し側が set_model 以降、差し替え/破棄まで model を生存させる契約。
-        //         型消去された HWND 状態に保持するため寿命を 'static へ延長する。
-        let model_static: &'static dyn ItemModel = unsafe { std::mem::transmute(model) };
-        state.model = Some(model_static as *const dyn ItemModel);
-        state.layouter.set_item_count(state.item_count);
+        state.layouter.set_item_count(model.count());
         state.layouter.set_scroll_offset(0);
+        state.model = Some(model);
         update_scrollbar(self.handle, state);
         self.invalidate();
     }
@@ -309,9 +294,10 @@ impl ItemListView {
         let is_dark = theme.get_current_mode() == ThemeMode::Dark;
 
         // 件数・スクロール量・ビューポート高を保ったまま新しい DPI でレイアウトを作り直す。
+        let count = state.model.as_ref().map_or(0, |m| m.count());
         let metrics = build_metrics(dpi);
         let mut layouter = Layouter::new(metrics.clone());
-        layouter.set_item_count(state.item_count);
+        layouter.set_item_count(count);
         layouter.set_viewport_height(state.viewport_height);
         layouter.set_scroll_offset(state.layouter.scroll_offset());
 
@@ -672,8 +658,7 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
 
 /// 可視範囲の行（アイコン＋各列テキスト）を描く。モデルからは可視行だけ `data()` で引く。
 fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
-    // SAFETY: `model` は `set_model` の契約により、差し替え/破棄まで生存している。
-    let Some(model) = state.model.map(|p| unsafe { &*p }) else {
+    let Some(model) = state.model.as_deref() else {
         return;
     };
     unsafe {

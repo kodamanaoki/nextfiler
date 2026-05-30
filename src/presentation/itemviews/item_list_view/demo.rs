@@ -68,12 +68,10 @@ pub fn run_demo() -> Result<(), windows::core::Error> {
 
     theme.apply_dark_titlebar(host);
 
-    // `view` はモデルを参照だけ保持する（set_model の契約）。`view` が `model`/`items`
-    // より先に drop されるよう、両者を先に宣言する。
-    let items = build_items(HOST_ITEM_COUNT);
-    let model = FileItemModel::new(&items);
+    // 所有モデル（Vec を保持）をビューへ渡す。ビューがモデルを所有するため寿命管理は不要。
+    let model = FileItemModel::new(build_items(HOST_ITEM_COUNT));
     let view = ItemListView::new(host, 1, &theme)?;
-    view.set_model(&model);
+    view.set_model(Box::new(model));
 
     // 子をクライアント全体に広げる。
     unsafe {
