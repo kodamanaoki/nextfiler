@@ -120,16 +120,16 @@ impl ItemListController {
             return InputOutcome::none();
         }
         let last = count - 1;
-        // 起点は現在のフォーカス。未確定なら先頭から。
-        let cur = sel.current().unwrap_or(0);
         let page = page_rows.max(1);
+        // フォーカス未確定（empty クリック後など）からの最初の方向キーは先頭/末尾へ向かう。
+        // 相対移動キーは「先頭の手前」を起点とみなし row 0 を選ぶ（現行ネイティブ LV と同じ）。
         let target = match key {
-            NavKey::Up => cur.saturating_sub(1),
-            NavKey::Down => (cur + 1).min(last),
             NavKey::Home => 0,
             NavKey::End => last,
-            NavKey::PageUp => cur.saturating_sub(page),
-            NavKey::PageDown => (cur + page).min(last),
+            NavKey::Up => sel.current().map_or(0, |c| c.saturating_sub(1)),
+            NavKey::Down => sel.current().map_or(0, |c| (c + 1).min(last)),
+            NavKey::PageUp => sel.current().map_or(0, |c| c.saturating_sub(page)),
+            NavKey::PageDown => sel.current().map_or(0, |c| (c + page).min(last)),
         };
         sel.move_to(target, shift);
         InputOutcome::changed(target)
@@ -288,6 +288,26 @@ mod tests {
         // PageDown は page_rows ぶん進み末尾で止まる。
         ItemListController::on_nav(&mut sel, NavKey::PageDown, false, 3);
         assert_eq!(sel.current(), Some(3));
+    }
+
+    #[test]
+    fn nav_from_no_focus_lands_on_edge() {
+        // フォーカス未確定（empty クリック後など）からの最初の方向キー。
+        let (mut sel, _m) = setup(5);
+        ItemListController::on_nav(&mut sel, NavKey::Down, false, 3);
+        assert_eq!(sel.current(), Some(0)); // 1 ではなく先頭。
+
+        sel.clear_selection();
+        ItemListController::on_nav(&mut sel, NavKey::Up, false, 3);
+        assert_eq!(sel.current(), Some(0));
+
+        sel.clear_selection();
+        ItemListController::on_nav(&mut sel, NavKey::End, false, 3);
+        assert_eq!(sel.current(), Some(4)); // End は末尾。
+
+        sel.clear_selection();
+        ItemListController::on_nav(&mut sel, NavKey::PageDown, false, 3);
+        assert_eq!(sel.current(), Some(0));
     }
 
     #[test]

@@ -293,10 +293,17 @@ impl ItemListView {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        state.layouter.set_item_count(model.count());
+        let count = model.count();
+        state.layouter.set_item_count(count);
         state.layouter.set_scroll_offset(0);
         state.selection.reset();
-        state.selection.set_count(model.count());
+        state.selection.set_count(count);
+        // 現行 ListView と同じく、一覧反映時は先頭行へ選択・フォーカスを作る
+        // （pane_controller の set_selected_item(index_to_select) 相当）。これにより初期表示
+        // 直後の矢印・Space が現行と一致する。
+        if count > 0 {
+            state.selection.select_single(0);
+        }
         state.model = Some(model);
         update_scrollbar(self.handle, state);
         self.invalidate();
