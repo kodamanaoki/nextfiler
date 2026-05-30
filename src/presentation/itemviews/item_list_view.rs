@@ -16,29 +16,35 @@
 
 use crate::application::item_model::ItemModel;
 use crate::presentation::icon_helper;
+use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
 use crate::presentation::itemviews::layouter::{Column, ColumnSpec, LayoutMetrics, Layouter};
+use crate::presentation::itemviews::selection_manager::SelectionManager;
 use crate::presentation::theme::{Theme, ThemeMode};
 use std::sync::Once;
 
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BACKGROUND_MODE, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+    BACKGROUND_MODE, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
     CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, HFONT, IntersectClipRect, PAINTSTRUCT,
+    DeleteDC, DeleteObject, DrawFocusRect, DrawTextW, EndPaint, FillRect, GetStockObject, HFONT,
+    HGDIOBJ, HPEN, IntersectClipRect, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, Polyline, Rectangle,
     SRCCOPY, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw, SetScrollInfo, SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_SHIFT,
+    VK_SPACE, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, HMENU, MoveWindow, RegisterClassW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
     SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL,
     SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT,
-    WM_SIZE, WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
+    WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_PAINT, WM_SIZE, WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -54,8 +60,14 @@ const INDENT_PER_LEVEL: i32 = 16;
 const ICON_SIZE: i32 = 16;
 /// セル内テキストの左右パディング。
 const CELL_PADDING: i32 = 4;
+/// チェックボックス glyph の一辺（96 DPI 基準）。
+const CHECKBOX_SIZE: i32 = 13;
 /// ホイール 1 ノッチあたりにスクロールする行数。
 const WHEEL_ROWS_PER_NOTCH: i32 = 3;
+
+/// `WM_LBUTTONDOWN` の wparam に入る修飾キーフラグ（`MK_CONTROL` / `MK_SHIFT`）。
+const MK_CONTROL_BIT: usize = 0x0008;
+const MK_SHIFT_BIT: usize = 0x0004;
 
 const COL_NAME_WIDTH: i32 = 240;
 const COL_SIZE_WIDTH: i32 = 100;
@@ -82,6 +94,10 @@ struct Palette {
     header_text: COLORREF,
     /// 区切り線（ヘッダー下辺・列境界）。
     grid: COLORREF,
+    /// 選択行のハイライト背景。
+    sel_bg: COLORREF,
+    /// 選択行のテキスト。
+    sel_text: COLORREF,
 }
 
 impl Palette {
@@ -93,6 +109,8 @@ impl Palette {
                 header_bg: COLORREF(0x00_2D_2D_2D),
                 header_text: COLORREF(0x00_E0_E0_E0),
                 grid: COLORREF(0x00_3C_3C_3C),
+                sel_bg: COLORREF(0x00_78_4F_26), // RGB(38,79,120)
+                sel_text: COLORREF(0x00_FF_FF_FF),
             }
         } else {
             Self {
@@ -101,6 +119,8 @@ impl Palette {
                 header_bg: COLORREF(0x00_F0_F0_F0),
                 header_text: COLORREF(0x00_00_00_00),
                 grid: COLORREF(0x00_E0_E0_E0),
+                sel_bg: COLORREF(0x00_D7_78_00), // RGB(0,120,215)
+                sel_text: COLORREF(0x00_FF_FF_FF),
             }
         }
     }
@@ -117,6 +137,8 @@ struct ViewState {
     model: Option<Box<dyn ItemModel>>,
     /// 幾何計算（件数・ビューポート高・スクロール量を保持）。
     layouter: Layouter,
+    /// 選択・フォーカス・チェック状態。
+    selection: SelectionManager,
     /// レイアウト定数のスケール後コピー（列定義・行高をビュー側でも参照するため保持）。
     metrics: LayoutMetrics,
     /// 各列のヘッダーラベル（`metrics.columns` と同順・同数）。
@@ -226,6 +248,7 @@ impl ItemListView {
         let state = Box::new(ViewState {
             model: None,
             layouter: Layouter::new(metrics.clone()),
+            selection: SelectionManager::new(),
             metrics,
             headers,
             viewport_height: 0,
@@ -273,6 +296,8 @@ impl ItemListView {
         };
         state.layouter.set_item_count(model.count());
         state.layouter.set_scroll_offset(0);
+        state.selection.reset();
+        state.selection.set_count(model.count());
         state.model = Some(model);
         update_scrollbar(self.handle, state);
         self.invalidate();
@@ -491,8 +516,21 @@ unsafe extern "system" fn wnd_proc(
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                // ホイールスクロールを受けられるようフォーカスを得る。
+                // ホイールスクロール・キー入力を受けられるようフォーカスを得る。
                 let _ = SetFocus(Some(hwnd));
+                if let Some(state) = state_mut(hwnd) {
+                    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    let ctrl = wparam.0 & MK_CONTROL_BIT != 0;
+                    let shift = wparam.0 & MK_SHIFT_BIT != 0;
+                    handle_click(hwnd, state, x, y, ctrl, shift);
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                if let Some(state) = state_mut(hwnd) {
+                    handle_keydown(hwnd, state, wparam.0 as u16);
+                }
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -557,6 +595,104 @@ fn sync_scroll_pos(hwnd: HWND, state: &ViewState) {
     unsafe {
         SetScrollInfo(hwnd, SB_VERT, &si, true);
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+// ============================================================
+// 入力処理（クリック・キーボード → 選択状態）
+// ============================================================
+
+/// 左クリックを選択操作へ変換する。チェックボックス領域・行・余白を判別する。
+fn handle_click(hwnd: HWND, state: &mut ViewState, x: i32, y: i32, ctrl: bool, shift: bool) {
+    let outcome = match state.layouter.hit_test(x, y) {
+        Some(index) => {
+            if click_in_checkbox(state, index, x, y) {
+                match state.model.as_deref() {
+                    Some(model) => {
+                        ItemListController::on_checkbox_click(&mut state.selection, model, index)
+                    }
+                    None => return,
+                }
+            } else {
+                ItemListController::on_row_click(&mut state.selection, index, ctrl, shift)
+            }
+        }
+        None => ItemListController::on_empty_click(&mut state.selection),
+    };
+    apply_outcome(hwnd, state, outcome);
+}
+
+/// クリック座標が行 `index` のチェックボックス glyph 内かを返す。
+fn click_in_checkbox(state: &ViewState, index: usize, x: i32, y: i32) -> bool {
+    let Some(row_rect) = state.layouter.row_rect(index) else {
+        return false;
+    };
+    let level = state
+        .model
+        .as_deref()
+        .and_then(|m| m.data(index))
+        .map_or(0, |r| r.level);
+    let indent = state.layouter.indent_x(level);
+    let cb = checkbox_rect(state, 0, row_rect.y, row_rect.height, indent);
+    x >= cb.left && x < cb.right && y >= cb.top && y < cb.bottom
+}
+
+/// 仮想キーコードをキーボード操作へ変換し選択状態へ反映する。
+fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    let row_h = state.metrics.row_height;
+    let page = if row_h > 0 {
+        (state.rows_viewport_height() / row_h).max(1) as usize
+    } else {
+        1
+    };
+
+    let outcome = if ctrl && vk == b'A' as u16 {
+        match state.model.as_deref() {
+            Some(model) => ItemListController::on_toggle_check_all(&mut state.selection, model),
+            None => return,
+        }
+    } else if vk == VK_SPACE.0 {
+        match state.model.as_deref() {
+            Some(model) => ItemListController::on_space(&mut state.selection, model),
+            None => return,
+        }
+    } else if let Some(nav) = nav_from_vk(vk) {
+        ItemListController::on_nav(&mut state.selection, nav, shift, page)
+    } else {
+        return;
+    };
+    apply_outcome(hwnd, state, outcome);
+}
+
+/// 矢印・Home/End・PageUp/Down の仮想キーを [`NavKey`] へ。それ以外は `None`。
+fn nav_from_vk(vk: u16) -> Option<NavKey> {
+    match vk {
+        v if v == VK_UP.0 => Some(NavKey::Up),
+        v if v == VK_DOWN.0 => Some(NavKey::Down),
+        v if v == VK_HOME.0 => Some(NavKey::Home),
+        v if v == VK_END.0 => Some(NavKey::End),
+        v if v == VK_PRIOR.0 => Some(NavKey::PageUp),
+        v if v == VK_NEXT.0 => Some(NavKey::PageDown),
+        _ => None,
+    }
+}
+
+/// 入力処理結果に従いスクロール追従・再描画を行う。
+fn apply_outcome(hwnd: HWND, state: &mut ViewState, outcome: InputOutcome) {
+    if let Some(index) = outcome.ensure_visible {
+        let offset = state.layouter.offset_to_reveal(index);
+        if offset != state.layouter.scroll_offset() {
+            state.layouter.set_scroll_offset(offset);
+            sync_scroll_pos(hwnd, state); // スクロールバー反映＋再描画
+            return;
+        }
+    }
+    if outcome.repaint {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+        }
     }
 }
 
@@ -656,14 +792,16 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
     }
 }
 
-/// 可視範囲の行（アイコン＋各列テキスト）を描く。モデルからは可視行だけ `data()` で引く。
+/// 可視範囲の行（選択背景・チェックボックス・アイコン＋各列テキスト・フォーカス枠）を描く。
+/// モデルからは可視行だけ `data()` で引く。
 fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
     let Some(model) = state.model.as_deref() else {
         return;
     };
     unsafe {
-        SetTextColor(hdc, state.palette.text);
         let icon_size = ICON_SIZE * state.dpi as i32 / 96;
+        let total_width = state.layouter.total_columns_width();
+        let sel_brush = CreateSolidBrush(state.palette.sel_bg);
         let (first, last) = state.layouter.visible_range();
 
         for index in first..last {
@@ -675,13 +813,35 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
             };
             let row_y = row_rect.y;
             let row_h = row_rect.height;
+            let selected = state.selection.is_selected(index);
+
+            // 選択ハイライト背景（フルロー.）。
+            if selected {
+                let bg = RECT {
+                    left: 0,
+                    top: row_y,
+                    right: total_width,
+                    bottom: row_y + row_h,
+                };
+                FillRect(hdc, &bg, sel_brush);
+            }
+            SetTextColor(
+                hdc,
+                if selected {
+                    state.palette.sel_text
+                } else {
+                    state.palette.text
+                },
+            );
 
             let mut x = 0;
             for spec in &state.metrics.columns {
                 if spec.column == Column::Name {
-                    // インデント → アイコン → 名前。
+                    // チェックボックス → アイコン → 名前。
                     let indent = state.layouter.indent_x(roles.level);
-                    let icon_x = x + CELL_PADDING + indent;
+                    let cb = checkbox_rect(state, x, row_y, row_h, indent);
+                    draw_checkbox(hdc, cb, state.selection.is_checked(index), state.palette);
+                    let icon_x = cb.right + CELL_PADDING;
                     let icon_y = row_y + (row_h - icon_size) / 2;
                     let _ = ImageList_Draw(
                         state.image_list,
@@ -715,6 +875,75 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
                 }
                 x += spec.width;
             }
+
+            // フォーカス枠（点線）を行全体に。XOR 描画なので背景の上から重ねる。
+            if state.selection.current() == Some(index) {
+                let focus = RECT {
+                    left: 0,
+                    top: row_y,
+                    right: total_width,
+                    bottom: row_y + row_h,
+                };
+                let _ = DrawFocusRect(hdc, &focus);
+            }
+        }
+        let _ = DeleteObject(sel_brush.into());
+    }
+}
+
+/// 名前列内のチェックボックス glyph の矩形。`col_x` は名前列の左端 x。
+fn checkbox_rect(state: &ViewState, col_x: i32, row_y: i32, row_h: i32, indent: i32) -> RECT {
+    let size = (CHECKBOX_SIZE * state.dpi as i32 / 96).max(1);
+    let left = col_x + CELL_PADDING + indent;
+    let top = row_y + (row_h - size) / 2;
+    RECT {
+        left,
+        top,
+        right: left + size,
+        bottom: top + size,
+    }
+}
+
+/// チェックボックス（枠＋チェック時のレ点）を GDI で描く。
+fn draw_checkbox(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    rect: RECT,
+    checked: bool,
+    palette: Palette,
+) {
+    unsafe {
+        // 枠線。塗りつぶしは透明（NULL_BRUSH）。
+        let pen = CreatePen(PS_SOLID, 1, palette.grid);
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        let _ = Rectangle(hdc, rect.left, rect.top, rect.right, rect.bottom);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+
+        if checked {
+            // レ点。左中ほど → 下端 → 右上 の 2 線分。
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            let check_pen: HPEN = CreatePen(PS_SOLID, 2, palette.text);
+            let old = SelectObject(hdc, HGDIOBJ(check_pen.0));
+            let pts = [
+                POINT {
+                    x: rect.left + w / 5,
+                    y: rect.top + h / 2,
+                },
+                POINT {
+                    x: rect.left + w * 2 / 5,
+                    y: rect.bottom - h / 5,
+                },
+                POINT {
+                    x: rect.right - w / 6,
+                    y: rect.top + h / 5,
+                },
+            ];
+            let _ = Polyline(hdc, &pts);
+            SelectObject(hdc, old);
+            let _ = DeleteObject(HGDIOBJ(check_pen.0));
         }
     }
 }

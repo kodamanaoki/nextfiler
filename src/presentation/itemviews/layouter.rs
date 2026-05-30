@@ -221,6 +221,23 @@ impl Layouter {
         }
     }
 
+    /// `index` 行全体が見えるための最小スクロールオフセット（px）を返す。
+    ///
+    /// 現在位置で既に全体が見えているならそのまま返す。フォーカス移動時の
+    /// スクロール追従（`ensure_visible` 相当）に使う。
+    pub fn offset_to_reveal(&self, index: usize) -> i32 {
+        let row_top = (index as i32) * self.metrics.row_height;
+        let row_bottom = row_top + self.metrics.row_height;
+        let view = self.rows_viewport_height();
+        let mut offset = self.scroll_offset;
+        if row_top < offset {
+            offset = row_top;
+        } else if row_bottom > offset + view {
+            offset = row_bottom - view;
+        }
+        offset.clamp(0, self.max_scroll_offset())
+    }
+
     /// ビューポート座標 `x` がどの列に属するかを返す。列幅外なら `None`。
     pub fn hit_test_column(&self, x: i32) -> Option<usize> {
         if x < 0 {
@@ -455,6 +472,21 @@ mod tests {
         l.set_scroll_offset(40); // 2行分スクロール
         // ヘッダー直下は index 2 になる。
         assert_eq!(l.hit_test(10, 24), Some(2));
+    }
+
+    #[test]
+    fn offset_to_reveal_scrolls_into_view() {
+        let mut l = layouter(); // 100件, 行領域200px(=10行), 行高20
+        // 先頭付近は既に見えているので動かない。
+        assert_eq!(l.offset_to_reveal(0), 0);
+        assert_eq!(l.offset_to_reveal(9), 0);
+        // index 10 は下にはみ出す → 下端に合わせる。bottom=11*20=220, view=200 → 20。
+        assert_eq!(l.offset_to_reveal(10), 20);
+        // 下方スクロール中に上方の行へ → 上端に合わせる。
+        l.set_scroll_offset(400);
+        assert_eq!(l.offset_to_reveal(5), 100); // row_top = 5*20
+        // 末尾は最大スクロール量で止まる。
+        assert_eq!(l.offset_to_reveal(99), 1800);
     }
 
     #[test]
