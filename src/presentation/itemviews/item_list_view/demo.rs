@@ -67,11 +67,13 @@ pub fn run_demo() -> Result<(), windows::core::Error> {
     };
 
     theme.apply_dark_titlebar(host);
-    let view = ItemListView::new(host, 1, &theme)?;
 
+    // `view` はモデルを参照だけ保持する（set_model の契約）。`view` が `model`/`items`
+    // より先に drop されるよう、両者を先に宣言する。
     let items = build_items(HOST_ITEM_COUNT);
     let model = FileItemModel::new(&items);
-    view.set_items(&model);
+    let view = ItemListView::new(host, 1, &theme)?;
+    view.set_model(&model);
 
     // 子をクライアント全体に広げる。
     unsafe {
@@ -91,7 +93,6 @@ pub fn run_demo() -> Result<(), windows::core::Error> {
         }
     }
 
-    drop(view);
     Ok(())
 }
 
