@@ -1,0 +1,6 @@
+//! オーナードロー統一ビュー（Dolphin `kitemviews/` 相当）の幾何・描画基盤。
+//!
+//! データ層（`ItemModel`）はビュー非依存のため `application` に置くが、
+//! 本モジュールはピクセル幾何や Win32 描画に関わる presentation 層の部品を集約する。
+
+pub mod layouter;
