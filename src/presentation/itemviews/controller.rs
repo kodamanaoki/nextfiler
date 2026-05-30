@@ -79,7 +79,10 @@ impl ItemListController {
         InputOutcome::changed(index)
     }
 
-    /// チェックボックス領域のクリック。`..` 以外でチェックを反転する。
+    /// チェックボックス領域のクリック。`..` 以外で、行を単独選択しつつチェックを反転する。
+    ///
+    /// 現行ネイティブ ListView と同じく、チェックアイコンのクリックは行の選択（フォーカス）も
+    /// 伴う。`..` はチェック不可かつ選択不可のため何もしない。
     pub fn on_checkbox_click(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -88,11 +91,9 @@ impl ItemListController {
         if is_protected(model, index) {
             return InputOutcome::none();
         }
+        sel.select_single(index);
         sel.toggle_check(index);
-        InputOutcome {
-            repaint: true,
-            ensure_visible: None,
-        }
+        InputOutcome::changed(index)
     }
 
     /// 余白（行のない領域）のクリック。ハイライト選択とチェックをすべて解除する。
@@ -244,12 +245,15 @@ mod tests {
     #[test]
     fn checkbox_click_skips_parent_dir() {
         let (mut sel, m) = setup(5);
-        // ".." はチェック不可。
+        // ".." はチェック不可・選択不可。
         ItemListController::on_checkbox_click(&mut sel, &m, 0);
         assert!(!sel.has_any_checked());
-        // 通常行はトグル。
+        assert_eq!(sel.current(), None);
+        // 通常行はチェックをトグルしつつ単独選択する。
         ItemListController::on_checkbox_click(&mut sel, &m, 2);
         assert_eq!(sel.checked_indices(), vec![2]);
+        assert_eq!(sel.selected_indices(), vec![2]);
+        assert_eq!(sel.current(), Some(2));
         ItemListController::on_checkbox_click(&mut sel, &m, 2);
         assert!(!sel.has_any_checked());
     }
