@@ -1,0 +1,762 @@
+//! オーナードロー統一ビュー本体 `ItemListView`（Dolphin の `KItemListView` 相当）。
+//!
+//! ネイティブ Win32 ListView に代わり、[`ItemModel`](crate::application::item_model::ItemModel)
+//! が供給する [`ItemRoles`] を [`Layouter`] の幾何に従って自前で描画するオーナードロー
+//! 子ウィンドウ。本フェーズ（#480 Phase C）は **details モードの描画と仮想スクロール**まで
+//! を担い、選択管理・実データ配線・既存 ListView との差し替えは後続フェーズで行う。
+//!
+//! 設計上のポイント:
+//! - データは生成時に `ItemModel::data()` を一度だけ引いて `Vec<ItemRoles>` に materialize し、
+//!   `WM_PAINT` では [`Layouter::visible_range`] が返す可視行のみを描画する（仮想スクロール）。
+//! - スクロール範囲は「件数 × 行高」をピクセル単位の標準スクロールバーに設定する。
+//! - 描画はオフスクリーン互換 DC へ行ってから `BitBlt` で転送する（ダブルバッファリング）。
+//! - DPI は `GetDpiForWindow` で取得し、レイアウト・フォントをスケールする。
+//! - ダーク/ライトはテーマモードに応じた配色 [`Palette`] を使う。
+
+use crate::application::item_model::ItemModel;
+use crate::presentation::icon_helper;
+use crate::presentation::itemviews::layouter::{Column, ColumnSpec, LayoutMetrics, Layouter};
+use crate::presentation::theme::{Theme, ThemeMode};
+use std::sync::Once;
+
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BACKGROUND_MODE, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, HFONT, IntersectClipRect, PAINTSTRUCT,
+    SRCCOPY, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows::Win32::UI::Controls::{HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw, SetScrollInfo};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
+    GetWindowLongPtrW, HMENU, MoveWindow, RegisterClassW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
+    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL,
+    SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT,
+    WM_SIZE, WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
+};
+use windows::core::{PCWSTR, w};
+
+mod demo;
+
+pub use demo::run_demo;
+
+// ---- レイアウト定数（96 DPI 基準の論理ピクセル値）----
+const ROW_HEIGHT: i32 = 20;
+const HEADER_HEIGHT: i32 = 24;
+const INDENT_PER_LEVEL: i32 = 16;
+/// 小アイコンの一辺。
+const ICON_SIZE: i32 = 16;
+/// セル内テキストの左右パディング。
+const CELL_PADDING: i32 = 4;
+/// ホイール 1 ノッチあたりにスクロールする行数。
+const WHEEL_ROWS_PER_NOTCH: i32 = 3;
+
+const COL_NAME_WIDTH: i32 = 240;
+const COL_SIZE_WIDTH: i32 = 100;
+const COL_TYPE_WIDTH: i32 = 120;
+const COL_MODIFIED_WIDTH: i32 = 150;
+
+const CLASS_NAME: PCWSTR = w!("NextFilerItemListView");
+static CLASS_ONCE: Once = Once::new();
+
+// ============================================================
+// 配色
+// ============================================================
+
+/// ダーク/ライトで切り替える描画色一式（`COLORREF` = 0x00BBGGRR）。
+#[derive(Clone, Copy)]
+struct Palette {
+    /// 本体背景。
+    bg: COLORREF,
+    /// 行テキスト。
+    text: COLORREF,
+    /// ヘッダー背景。
+    header_bg: COLORREF,
+    /// ヘッダーテキスト。
+    header_text: COLORREF,
+    /// 区切り線（ヘッダー下辺・列境界）。
+    grid: COLORREF,
+}
+
+impl Palette {
+    fn for_mode(is_dark: bool) -> Self {
+        if is_dark {
+            Self {
+                bg: COLORREF(0x00_1E_1E_1E),
+                text: COLORREF(0x00_E0_E0_E0),
+                header_bg: COLORREF(0x00_2D_2D_2D),
+                header_text: COLORREF(0x00_E0_E0_E0),
+                grid: COLORREF(0x00_3C_3C_3C),
+            }
+        } else {
+            Self {
+                bg: COLORREF(0x00_FF_FF_FF),
+                text: COLORREF(0x00_00_00_00),
+                header_bg: COLORREF(0x00_F0_F0_F0),
+                header_text: COLORREF(0x00_00_00_00),
+                grid: COLORREF(0x00_E0_E0_E0),
+            }
+        }
+    }
+}
+
+// ============================================================
+// ウィンドウ状態（GWLP_USERDATA に Box で格納）
+// ============================================================
+
+/// `ItemListView` の HWND が保持する描画状態。
+struct ViewState {
+    /// 表示順に materialize 済みの行データ。
+    rows: Vec<crate::application::item_model::ItemRoles>,
+    /// 幾何計算（件数・ビューポート高・スクロール量を保持）。
+    layouter: Layouter,
+    /// レイアウト定数のスケール後コピー（列定義・行高をビュー側でも参照するため保持）。
+    metrics: LayoutMetrics,
+    /// 各列のヘッダーラベル（`metrics.columns` と同順・同数）。
+    headers: Vec<String>,
+    /// 現在のクライアント高（ヘッダー込み, px）。スクロールバーのページ算出に使う。
+    viewport_height: i32,
+    /// 現在の DPI。
+    dpi: u32,
+    /// 配色。
+    palette: Palette,
+    /// 描画フォント（本ビューが所有・破棄する）。
+    font: HFONT,
+    /// システムイメージリスト（共有ハンドル。破棄してはいけない）。
+    image_list: HIMAGELIST,
+}
+
+impl ViewState {
+    /// 行領域の表示可能高（ヘッダーを除いた分, px）。スクロールバーのページサイズ。
+    fn rows_viewport_height(&self) -> i32 {
+        (self.viewport_height - self.metrics.header_height).max(0)
+    }
+}
+
+/// 指定 DPI に合わせた details 列定義を作る。
+fn build_metrics(dpi: u32) -> LayoutMetrics {
+    let scale = |v: i32| v * dpi as i32 / 96;
+    LayoutMetrics {
+        row_height: scale(ROW_HEIGHT),
+        header_height: scale(HEADER_HEIGHT),
+        indent_per_level: scale(INDENT_PER_LEVEL),
+        columns: vec![
+            ColumnSpec {
+                column: Column::Name,
+                width: scale(COL_NAME_WIDTH),
+                right_aligned: false,
+            },
+            ColumnSpec {
+                column: Column::Size,
+                width: scale(COL_SIZE_WIDTH),
+                right_aligned: true,
+            },
+            ColumnSpec {
+                column: Column::Type,
+                width: scale(COL_TYPE_WIDTH),
+                right_aligned: false,
+            },
+            ColumnSpec {
+                column: Column::Modified,
+                width: scale(COL_MODIFIED_WIDTH),
+                right_aligned: false,
+            },
+        ],
+    }
+}
+
+/// 列のローカライズ済みヘッダーラベル。
+fn column_label(column: Column) -> String {
+    match column {
+        Column::Name => crate::fl!("label-col-name"),
+        Column::Size => crate::fl!("label-col-size"),
+        Column::Type => crate::fl!("label-col-type"),
+        Column::Modified => crate::fl!("label-col-modified"),
+    }
+}
+
+/// 行データから当該列に表示するテキストを取り出す。
+fn cell_text(column: Column, roles: &crate::application::item_model::ItemRoles) -> &str {
+    match column {
+        Column::Name => &roles.name,
+        Column::Size => &roles.size_text,
+        Column::Type => &roles.type_text,
+        Column::Modified => &roles.modified_text,
+    }
+}
+
+/// ホイール回転量（`GET_WHEEL_DELTA_WPARAM` 相当の符号付き値）から
+/// スクロールオフセットの差分（px）を求める。正の delta（奥へ回す）は上方向＝オフセット減。
+fn wheel_offset_delta(wheel_delta: i32, row_height: i32) -> i32 {
+    // WHEEL_DELTA = 120。1 ノッチで WHEEL_ROWS_PER_NOTCH 行ぶん動かす。
+    -(wheel_delta * row_height * WHEEL_ROWS_PER_NOTCH / 120)
+}
+
+// ============================================================
+// 公開ビュー
+// ============================================================
+
+/// `ItemModel` 越しに details 描画する、オーナードロー子ウィンドウ。
+pub struct ItemListView {
+    handle: HWND,
+}
+
+impl ItemListView {
+    /// 親ウィンドウの子として生成する。`id` は子ウィンドウ ID（`HMENU` 兼用）。
+    pub fn new(parent: HWND, id: i32, theme: &Theme) -> Result<Self, windows::core::Error> {
+        ensure_class_registered();
+
+        let dpi = current_dpi(parent);
+        let is_dark = theme.get_current_mode() == ThemeMode::Dark;
+        let metrics = build_metrics(dpi);
+        let headers = metrics
+            .columns
+            .iter()
+            .map(|c| column_label(c.column))
+            .collect();
+        let font = create_font(theme, dpi)?;
+
+        let state = Box::new(ViewState {
+            rows: Vec::new(),
+            layouter: Layouter::new(metrics.clone()),
+            metrics,
+            headers,
+            viewport_height: 0,
+            dpi,
+            palette: Palette::for_mode(is_dark),
+            font,
+            image_list: icon_helper::get_system_image_list(true),
+        });
+
+        let style = WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | WS_CLIPSIBLINGS.0;
+        let handle = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                CLASS_NAME,
+                w!(""),
+                WINDOW_STYLE(style),
+                0,
+                0,
+                800,
+                600,
+                Some(parent),
+                Some(HMENU(id as isize as *mut _)),
+                None,
+                Some(Box::into_raw(state) as *const _),
+            )?
+        };
+
+        Ok(Self { handle })
+    }
+
+    /// 子ウィンドウハンドル。
+    pub fn get_handle(&self) -> HWND {
+        self.handle
+    }
+
+    /// モデルの全アイテムを引いて表示内容を差し替える。
+    pub fn set_items(&self, model: &dyn ItemModel) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        state.rows = (0..model.count()).filter_map(|i| model.data(i)).collect();
+        state.layouter.set_item_count(state.rows.len());
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// 親レイアウトに合わせて位置・サイズを変更する。
+    pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
+        unsafe {
+            let _ = MoveWindow(self.handle, x, y, width, height, true);
+        }
+    }
+
+    /// テーマ（DPI・ダーク/ライト・フォント・言語）を再適用する。
+    pub fn apply_theme(&self, theme: &Theme) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let dpi = current_dpi(self.handle);
+        let is_dark = theme.get_current_mode() == ThemeMode::Dark;
+
+        // 件数・スクロール量・ビューポート高を保ったまま新しい DPI でレイアウトを作り直す。
+        let metrics = build_metrics(dpi);
+        let mut layouter = Layouter::new(metrics.clone());
+        layouter.set_item_count(state.rows.len());
+        layouter.set_viewport_height(state.viewport_height);
+        layouter.set_scroll_offset(state.layouter.scroll_offset());
+
+        state.headers = metrics
+            .columns
+            .iter()
+            .map(|c| column_label(c.column))
+            .collect();
+        state.metrics = metrics;
+        state.layouter = layouter;
+        state.dpi = dpi;
+        state.palette = Palette::for_mode(is_dark);
+
+        if let Ok(font) = create_font(theme, dpi) {
+            let old = std::mem::replace(&mut state.font, font);
+            unsafe {
+                let _ = DeleteObject(old.into());
+            }
+        }
+
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// 表示/非表示を切り替える。
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            let _ = ShowWindow(self.handle, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    /// 再描画を要求する。
+    pub fn invalidate(&self) {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, false);
+        }
+    }
+}
+
+impl Drop for ItemListView {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.0.is_null() {
+                let _ = DestroyWindow(self.handle);
+            }
+        }
+    }
+}
+
+// ============================================================
+// ウィンドウクラス / メッセージ処理
+// ============================================================
+
+fn ensure_class_registered() {
+    CLASS_ONCE.call_once(|| unsafe {
+        let instance =
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
+        let wc = windows::Win32::UI::WindowsAndMessaging::WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: instance.into(),
+            lpszClassName: CLASS_NAME,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    });
+}
+
+/// GWLP_USERDATA に格納した `ViewState` への可変参照を取り出す。
+///
+/// UI スレッド単一・非再入の前提で、短いスコープでのみ使う。
+unsafe fn state_mut<'a>(hwnd: HWND) -> Option<&'a mut ViewState> {
+    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewState).as_mut() }
+}
+
+fn current_dpi(hwnd: HWND) -> u32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi > 0 { dpi } else { 96 }
+}
+
+/// テーマのフォント設定を指定 DPI でスケールして生成する。
+fn create_font(theme: &Theme, dpi: u32) -> Result<HFONT, windows::core::Error> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateFontW, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
+        FW_NORMAL,
+    };
+
+    let family = theme.font_family.as_deref().unwrap_or("Segoe UI");
+    let wide_family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
+    let size = theme.font_size.unwrap_or(11);
+    let height = -((size * dpi as i32) / 72);
+
+    unsafe {
+        Ok(CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            FONT_CHARSET(0),
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            FONT_QUALITY(1), // DEFAULT_QUALITY
+            0,
+            PCWSTR(wide_family.as_ptr()),
+        ))
+    }
+}
+
+/// 件数 × 行高に基づき縦スクロールバーの範囲・ページ・位置を設定する。
+fn update_scrollbar(hwnd: HWND, state: &ViewState) {
+    let si = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+        nMin: 0,
+        nMax: state.layouter.content_height(),
+        nPage: state.rows_viewport_height() as u32,
+        nPos: state.layouter.scroll_offset(),
+        nTrackPos: 0,
+    };
+    unsafe {
+        SetScrollInfo(hwnd, SB_VERT, &si, true);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_NCCREATE => {
+                let create = &*(lparam.0 as *const CREATESTRUCTW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_ERASEBKGND => LRESULT(1), // 全面を WM_PAINT で塗るのでちらつき防止に何もしない
+            WM_PAINT => {
+                if let Some(state) = state_mut(hwnd) {
+                    paint(hwnd, state);
+                } else {
+                    let mut ps = PAINTSTRUCT::default();
+                    let _ = BeginPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                if let Some(state) = state_mut(hwnd) {
+                    let height = ((lparam.0 >> 16) & 0xFFFF) as i32;
+                    state.viewport_height = height;
+                    state.layouter.set_viewport_height(height);
+                    update_scrollbar(hwnd, state);
+                }
+                LRESULT(0)
+            }
+            WM_VSCROLL => {
+                if let Some(state) = state_mut(hwnd) {
+                    handle_vscroll(hwnd, state, (wparam.0 & 0xFFFF) as u32);
+                }
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                if let Some(state) = state_mut(hwnd) {
+                    let wheel_delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    let row_h = state.metrics.row_height;
+                    let new_offset =
+                        state.layouter.scroll_offset() + wheel_offset_delta(wheel_delta, row_h);
+                    state.layouter.set_scroll_offset(new_offset);
+                    sync_scroll_pos(hwnd, state);
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                // ホイールスクロールを受けられるようフォーカスを得る。
+                let _ = SetFocus(Some(hwnd));
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewState;
+                if !ptr.is_null() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let state = Box::from_raw(ptr);
+                    let _ = DeleteObject(state.font.into());
+                    // image_list は共有ハンドルのため破棄しない。
+                    drop(state);
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
+
+/// WM_VSCROLL のコマンドを処理してスクロール位置を更新する。
+fn handle_vscroll(hwnd: HWND, state: &mut ViewState, command: u32) {
+    let mut si = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_ALL,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetScrollInfo(hwnd, SB_VERT, &mut si);
+    }
+    let row_h = state.metrics.row_height;
+    let page = state.rows_viewport_height();
+    let pos = si.nPos;
+    let cmd = command as i32;
+    let new_pos = if cmd == SB_TOP.0 {
+        0
+    } else if cmd == SB_BOTTOM.0 {
+        state.layouter.max_scroll_offset()
+    } else if cmd == SB_LINEUP.0 {
+        pos - row_h
+    } else if cmd == SB_LINEDOWN.0 {
+        pos + row_h
+    } else if cmd == SB_PAGEUP.0 {
+        pos - page
+    } else if cmd == SB_PAGEDOWN.0 {
+        pos + page
+    } else if cmd == SB_THUMBTRACK.0 || cmd == SB_THUMBPOSITION.0 {
+        si.nTrackPos
+    } else {
+        pos
+    };
+    state.layouter.set_scroll_offset(new_pos);
+    sync_scroll_pos(hwnd, state);
+}
+
+/// レイアウタの現在位置をスクロールバーへ反映し、再描画する。
+fn sync_scroll_pos(hwnd: HWND, state: &ViewState) {
+    let si = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_POS,
+        nPos: state.layouter.scroll_offset(),
+        ..Default::default()
+    };
+    unsafe {
+        SetScrollInfo(hwnd, SB_VERT, &si, true);
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+// ============================================================
+// 描画
+// ============================================================
+
+/// `WM_PAINT` 本体。ダブルバッファでヘッダーと可視行を描く。
+fn paint(hwnd: HWND, state: &ViewState) {
+    unsafe {
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let width = client.right;
+        let height = client.bottom;
+
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+
+        let mem_dc = CreateCompatibleDC(Some(hdc));
+        let bmp = CreateCompatibleBitmap(hdc, width.max(1), height.max(1));
+        let old_bmp = SelectObject(mem_dc, bmp.into());
+
+        // 背景全面塗り。
+        let bg_brush = CreateSolidBrush(state.palette.bg);
+        FillRect(mem_dc, &client, bg_brush);
+        let _ = DeleteObject(bg_brush.into());
+
+        let old_font = SelectObject(mem_dc, state.font.into());
+        SetBkMode(mem_dc, BACKGROUND_MODE(TRANSPARENT.0));
+
+        // ヘッダーを先に描く。
+        draw_header(mem_dc, state, width);
+
+        // 行はヘッダーより下にだけ描く（クリップ）。
+        let header_h = state.metrics.header_height;
+        IntersectClipRect(mem_dc, 0, header_h, width, height);
+        draw_rows(mem_dc, state);
+        SelectClipRgn(mem_dc, None);
+
+        let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
+
+        SelectObject(mem_dc, old_font);
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+/// 列ヘッダー（背景・ラベル・区切り線）を描く。
+fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width: i32) {
+    unsafe {
+        let header_h = state.metrics.header_height;
+        let header_rect = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: header_h,
+        };
+        let bg = CreateSolidBrush(state.palette.header_bg);
+        FillRect(hdc, &header_rect, bg);
+        let _ = DeleteObject(bg.into());
+
+        SetTextColor(hdc, state.palette.header_text);
+        let grid = CreateSolidBrush(state.palette.grid);
+
+        let mut x = 0;
+        for (i, spec) in state.metrics.columns.iter().enumerate() {
+            let label = state.headers.get(i).map(String::as_str).unwrap_or("");
+            let cell = RECT {
+                left: x + CELL_PADDING,
+                top: 0,
+                right: x + spec.width - CELL_PADDING,
+                bottom: header_h,
+            };
+            draw_text(hdc, label, cell, spec.right_aligned);
+            // 列右端の縦区切り線。
+            let sep = RECT {
+                left: x + spec.width - 1,
+                top: 0,
+                right: x + spec.width,
+                bottom: header_h,
+            };
+            FillRect(hdc, &sep, grid);
+            x += spec.width;
+        }
+
+        // ヘッダー下辺の境界線。
+        let bottom = RECT {
+            left: 0,
+            top: header_h - 1,
+            right: width,
+            bottom: header_h,
+        };
+        FillRect(hdc, &bottom, grid);
+        let _ = DeleteObject(grid.into());
+    }
+}
+
+/// 可視範囲の行（アイコン＋各列テキスト）を描く。
+fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
+    unsafe {
+        SetTextColor(hdc, state.palette.text);
+        let icon_size = ICON_SIZE * state.dpi as i32 / 96;
+        let (first, last) = state.layouter.visible_range();
+
+        for index in first..last {
+            let Some(row_rect) = state.layouter.row_rect(index) else {
+                continue;
+            };
+            let Some(roles) = state.rows.get(index) else {
+                continue;
+            };
+            let row_y = row_rect.y;
+            let row_h = row_rect.height;
+
+            let mut x = 0;
+            for spec in &state.metrics.columns {
+                if spec.column == Column::Name {
+                    // インデント → アイコン → 名前。
+                    let indent = state.layouter.indent_x(roles.level);
+                    let icon_x = x + CELL_PADDING + indent;
+                    let icon_y = row_y + (row_h - icon_size) / 2;
+                    let _ = ImageList_Draw(
+                        state.image_list,
+                        roles.icon_index,
+                        hdc,
+                        icon_x,
+                        icon_y,
+                        ILD_TRANSPARENT,
+                    );
+                    let text_left = icon_x + icon_size + CELL_PADDING;
+                    let cell = RECT {
+                        left: text_left,
+                        top: row_y,
+                        right: x + spec.width - CELL_PADDING,
+                        bottom: row_y + row_h,
+                    };
+                    draw_text(hdc, &roles.name, cell, false);
+                } else {
+                    let cell = RECT {
+                        left: x + CELL_PADDING,
+                        top: row_y,
+                        right: x + spec.width - CELL_PADDING,
+                        bottom: row_y + row_h,
+                    };
+                    draw_text(hdc, cell_text(spec.column, roles), cell, spec.right_aligned);
+                }
+                x += spec.width;
+            }
+        }
+    }
+}
+
+/// 1 セルのテキストを単一行・垂直中央・末尾省略で描く。
+fn draw_text(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    text: &str,
+    mut rect: RECT,
+    right_aligned: bool,
+) {
+    if text.is_empty() || rect.right <= rect.left {
+        return;
+    }
+    let align = if right_aligned { DT_RIGHT } else { DT_LEFT };
+    let mut buf: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        DrawTextW(
+            hdc,
+            &mut buf,
+            &mut rect,
+            align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_scale_with_dpi() {
+        let m96 = build_metrics(96);
+        assert_eq!(m96.row_height, ROW_HEIGHT);
+        assert_eq!(m96.header_height, HEADER_HEIGHT);
+        assert_eq!(m96.columns.len(), 4);
+        assert_eq!(m96.columns[0].width, COL_NAME_WIDTH);
+
+        let m144 = build_metrics(144); // 150%
+        assert_eq!(m144.row_height, ROW_HEIGHT * 144 / 96);
+        assert_eq!(m144.columns[0].width, COL_NAME_WIDTH * 144 / 96);
+    }
+
+    #[test]
+    fn size_column_is_right_aligned() {
+        let m = build_metrics(96);
+        assert_eq!(m.columns[0].column, Column::Name);
+        assert!(!m.columns[0].right_aligned);
+        assert_eq!(m.columns[1].column, Column::Size);
+        assert!(m.columns[1].right_aligned);
+    }
+
+    #[test]
+    fn cell_text_maps_each_column() {
+        let roles = crate::application::item_model::ItemRoles {
+            name: "a.txt".into(),
+            size_text: "1,234".into(),
+            type_text: "TXT".into(),
+            modified_text: "2026/05/30 12:00".into(),
+            icon_index: 0,
+            is_dir: false,
+            level: 0,
+            expandable: false,
+            expanded: false,
+        };
+        assert_eq!(cell_text(Column::Name, &roles), "a.txt");
+        assert_eq!(cell_text(Column::Size, &roles), "1,234");
+        assert_eq!(cell_text(Column::Type, &roles), "TXT");
+        assert_eq!(cell_text(Column::Modified, &roles), "2026/05/30 12:00");
+    }
+
+    #[test]
+    fn wheel_scrolls_up_on_positive_delta() {
+        // 奥へ 1 ノッチ（+120）→ 上方向＝オフセット減。
+        assert_eq!(wheel_offset_delta(120, 20), -(20 * WHEEL_ROWS_PER_NOTCH));
+        // 手前へ 1 ノッチ（-120）→ 下方向＝オフセット増。
+        assert_eq!(wheel_offset_delta(-120, 20), 20 * WHEEL_ROWS_PER_NOTCH);
+    }
+}
