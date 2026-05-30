@@ -83,14 +83,16 @@ pub trait ItemModel {
     fn set_expanded(&mut self, index: usize, expanded: bool);
 }
 
-/// `FileItem` のスライスを `ItemModel` として具象化する。
+/// `FileItem` 列を `ItemModel` として具象化する。
 ///
-/// 元スライスを借用し、表示順を `order`（元スライスへのインデックス列）で表現する。
-/// 既定の `order` は恒等（入力順を保存）で、FS / ジョブ層が既にソート済みの並び
-/// （`..` 先頭・ディレクトリ優先など）をそのまま維持する。`set_sort_role` を呼んだ
-/// ときだけ並べ替える。
-pub struct FileItemModel<'a> {
-    items: &'a [FileItem],
+/// コンテナ `S` を総称化し、借用（`&[FileItem]`）でも所有（`Vec<FileItem>` /
+/// `Arc<[FileItem]>` など）でも扱える。所有形にすれば `Box<dyn ItemModel>` として
+/// ビューに渡し、ビュー側が安全に保持できる。表示順は `order`（`items` への
+/// インデックス列）で表し、既定は恒等（入力順を保存）で FS / ジョブ層が既にソート済みの
+/// 並び（`..` 先頭・ディレクトリ優先など）をそのまま維持する。`set_sort_role` を
+/// 呼んだときだけ並べ替える。
+pub struct FileItemModel<S> {
+    items: S,
     /// 表示順 → `items` のインデックス。
     order: Vec<usize>,
     sort: SortRole,
@@ -98,15 +100,21 @@ pub struct FileItemModel<'a> {
     expanded: HashSet<usize>,
 }
 
-impl<'a> FileItemModel<'a> {
+impl<S: AsRef<[FileItem]>> FileItemModel<S> {
     /// 入力順を保ったモデルを作る。
-    pub fn new(items: &'a [FileItem]) -> Self {
+    pub fn new(items: S) -> Self {
+        let len = items.as_ref().len();
         Self {
             items,
-            order: (0..items.len()).collect(),
+            order: (0..len).collect(),
             sort: SortRole::default(),
             expanded: HashSet::new(),
         }
+    }
+
+    /// 元データのスライス。
+    fn items(&self) -> &[FileItem] {
+        self.items.as_ref()
     }
 
     /// 表示順 `index` に対応する元スライスのインデックスを返す。
@@ -116,9 +124,12 @@ impl<'a> FileItemModel<'a> {
 
     /// 現在の `sort` に従って `order` を並べ替える。
     fn rebuild_order(&mut self) {
+        // `order`（可変借用）と `items`（不変借用）はフィールドが異なるため同時借用できる。
+        let items = self.items.as_ref();
+        let sort = self.sort;
         self.order.sort_by(|&a, &b| {
-            let ia = &self.items[a];
-            let ib = &self.items[b];
+            let ia = &items[a];
+            let ib = &items[b];
             // `ParentDir` は常に先頭。
             let pa = ia.file_type == FileType::ParentDir;
             let pb = ib.file_type == FileType::ParentDir;
@@ -129,7 +140,7 @@ impl<'a> FileItemModel<'a> {
             if ia.is_dir() != ib.is_dir() {
                 return ib.is_dir().cmp(&ia.is_dir());
             }
-            match self.sort {
+            match sort {
                 SortRole::Name => ia.name.to_lowercase().cmp(&ib.name.to_lowercase()),
                 SortRole::Size => ia.size.cmp(&ib.size),
                 SortRole::ModifiedTime => ia.last_modified.cmp(&ib.last_modified),
@@ -190,14 +201,14 @@ impl<'a> FileItemModel<'a> {
     }
 }
 
-impl ItemModel for FileItemModel<'_> {
+impl<S: AsRef<[FileItem]>> ItemModel for FileItemModel<S> {
     fn count(&self) -> usize {
         self.order.len()
     }
 
     fn data(&self, index: usize) -> Option<ItemRoles> {
         let src_idx = self.source_index(index)?;
-        let item = &self.items[src_idx];
+        let item = &self.items()[src_idx];
         Some(self.roles_for(item, src_idx))
     }
 
