@@ -15,11 +15,13 @@
 //! - ダーク/ライトはテーマモードに応じた配色 [`Palette`] を使う。
 
 use crate::application::item_model::ItemModel;
+use crate::application::roles_updater::ViewportRange;
 use crate::presentation::icon_helper;
 use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
 use crate::presentation::itemviews::layouter::{Column, ColumnSpec, LayoutMetrics, Layouter};
 use crate::presentation::itemviews::selection_manager::SelectionManager;
 use crate::presentation::theme::{Theme, ThemeMode};
+use std::collections::HashMap;
 use std::sync::Once;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -31,7 +33,7 @@ use windows::Win32::Graphics::Gdi::{
     SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
-    HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw, SetScrollInfo, SetWindowTheme,
+    HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw, NMHDR, SetScrollInfo, SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -39,11 +41,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, HMENU, MoveWindow, RegisterClassW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
-    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL,
-    SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_PAINT, WM_SIZE, WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
+    GetParent, GetWindowLongPtrW, HMENU, KillTimer, MoveWindow, RegisterClassW, SB_BOTTOM,
+    SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP,
+    SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, SendMessageW,
+    SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT,
+    WM_SIZE, WM_TIMER, WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -75,6 +78,29 @@ const COL_MODIFIED_WIDTH: i32 = 150;
 
 const CLASS_NAME: PCWSTR = w!("NextFilerItemListView");
 static CLASS_ONCE: Once = Once::new();
+
+// ---- 親への WM_NOTIFY カスタム通知コード ----
+//
+// ネイティブ ListView の `LVN_BEGINSCROLL` / `LVN_ENDSCROLL` 相当を、オーナードロー
+// ビューが自前で合成して親へ送る。可視範囲ロール解決（[roles_updater]）の
+// pause / resume / update_viewport を親（実アプリでは main window, Phase E の検証では
+// デモホスト）が駆動するための契約。親は `NMHDR.code` で分岐し、最新の可視範囲は
+// [`ItemListView::viewport_range`] で読む。
+//
+// システムの `NM_*` / `LVN_*` は 0xFFFFFE00 以上の高位コードのため、低位の独自値で衝突しない。
+//
+// [roles_updater]: crate::application::roles_updater
+/// スクロール開始（最初のスクロール操作）。親は新規ロール解決の投入を止める（pause）。
+pub const ILVN_SCROLL_BEGIN: u32 = 0x1B00;
+/// スクロール停止（一定時間操作なし）。親は現在の可視範囲で再投入する（resume）。
+pub const ILVN_SCROLL_END: u32 = 0x1B01;
+/// 可視範囲の変化（スクロール中・リサイズ）。親は現在の可視範囲で `update_viewport` する。
+pub const ILVN_VIEWPORT_CHANGED: u32 = 0x1B02;
+
+/// スクロール停止を検出する `SetTimer` の ID。
+const SCROLL_END_TIMER_ID: usize = 1;
+/// 最後のスクロール操作から `ILVN_SCROLL_END` を送るまでの遅延（ミリ秒）。
+const SCROLL_END_DELAY_MS: u32 = 120;
 
 // ============================================================
 // 配色
@@ -152,6 +178,14 @@ struct ViewState {
     font: HFONT,
     /// システムイメージリスト（共有ハンドル。破棄してはいけない）。
     image_list: HIMAGELIST,
+    /// 非同期に解決された実アイコン（表示順 index → iIcon）。
+    /// 列挙直後はモデルの仮アイコンで描画し、[roles_updater](crate::application::roles_updater)
+    /// が解決した値をここへ上書き保持する。`set_model` でクリアする。
+    icon_overrides: HashMap<usize, i32>,
+    /// 子ウィンドウ ID（親への `WM_NOTIFY` の `idFrom`）。
+    ctrl_id: i32,
+    /// スクロール中か（`ILVN_SCROLL_BEGIN`/`END` の二重送出防止）。
+    scrolling: bool,
 }
 
 impl ViewState {
@@ -213,6 +247,12 @@ fn cell_text(column: Column, roles: &crate::application::item_model::ItemRoles) 
     }
 }
 
+/// 行 `index` に実際に描くアイコンの iIcon。解決済み override があればそれを、
+/// なければモデルの仮アイコン `placeholder` を使う。
+fn effective_icon(overrides: &HashMap<usize, i32>, index: usize, placeholder: i32) -> i32 {
+    overrides.get(&index).copied().unwrap_or(placeholder)
+}
+
 /// ホイール回転量（`GET_WHEEL_DELTA_WPARAM` 相当の符号付き値）から
 /// スクロールオフセットの差分（px）を求める。正の delta（奥へ回す）は上方向＝オフセット減。
 fn wheel_offset_delta(wheel_delta: i32, row_height: i32) -> i32 {
@@ -255,6 +295,9 @@ impl ItemListView {
             palette: Palette::for_mode(is_dark),
             font,
             image_list: icon_helper::get_system_image_list(true),
+            icon_overrides: HashMap::new(),
+            ctrl_id: id,
+            scrolling: false,
         });
 
         let style = WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | WS_CLIPSIBLINGS.0;
@@ -296,6 +339,8 @@ impl ItemListView {
         let count = model.count();
         state.layouter.set_item_count(count);
         state.layouter.set_scroll_offset(0);
+        // 旧一覧で解決した実アイコンは新一覧では無効なので破棄する。
+        state.icon_overrides.clear();
         state.selection.reset();
         state.selection.set_count(count);
         // 現行 ListView と同じく、一覧反映時は先頭行へ選択・フォーカスを作る
@@ -365,6 +410,55 @@ impl ItemListView {
     pub fn invalidate(&self) {
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.handle), None, false);
+        }
+    }
+
+    /// 現在スクロールで可視となっている表示順インデックスの半開区間。
+    ///
+    /// ネイティブ ListView の `LVM_GETTOPINDEX` + `LVM_GETCOUNTPERPAGE`
+    /// （[viewport](crate::presentation::components::listview::viewport)）に相当する、
+    /// オーナードロービュー用の可視範囲取得。親はスクロール/リサイズ通知を受けたとき
+    /// これを読んで [roles_updater](crate::application::roles_updater) の `update_viewport`
+    /// に渡す。
+    pub fn viewport_range(&self) -> ViewportRange {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return ViewportRange::default();
+        };
+        let (start, end) = state.layouter.visible_range();
+        ViewportRange { start, end }
+    }
+
+    /// 非同期に解決された実アイコンを 1 行へ反映する（解決完了時に親から呼ぶ）。
+    ///
+    /// ネイティブ ListView の `set_list_view_icon`（`LVM_SETITEMW`）相当。override へ
+    /// 保存し、その行だけを `InvalidateRect` して部分再描画する。
+    pub fn apply_resolved_icon(&self, index: usize, icon: i32) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        state.icon_overrides.insert(index, icon);
+        // 可視行のみ再描画（不可視なら row_rect は画面外だが Win32 がクリップするので無害）。
+        let Some(rect) = state.layouter.row_rect(index) else {
+            return;
+        };
+        let header_h = state.metrics.header_height;
+        let top = rect.y.max(header_h);
+        let bottom = rect.y + rect.height;
+        if bottom <= top {
+            return;
+        }
+        let invalid = RECT {
+            left: 0,
+            top,
+            right: rect.width,
+            bottom,
+        };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                Some(self.handle),
+                Some(&invalid),
+                false,
+            );
         }
     }
 }
@@ -502,12 +596,15 @@ unsafe extern "system" fn wnd_proc(
                     state.layouter.set_viewport_height(height);
                     update_scrollbar(hwnd, state);
                 }
+                // リサイズで可視範囲が変わる。スクロールではないので scrolling は触らない。
+                notify_viewport_changed(hwnd);
                 LRESULT(0)
             }
             WM_VSCROLL => {
                 if let Some(state) = state_mut(hwnd) {
                     handle_vscroll(hwnd, state, (wparam.0 & 0xFFFF) as u32);
                 }
+                on_scroll_activity(hwnd);
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
@@ -519,6 +616,11 @@ unsafe extern "system" fn wnd_proc(
                     state.layouter.set_scroll_offset(new_offset);
                     sync_scroll_pos(hwnd, state);
                 }
+                on_scroll_activity(hwnd);
+                LRESULT(0)
+            }
+            WM_TIMER if wparam.0 == SCROLL_END_TIMER_ID => {
+                on_scroll_end(hwnd);
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
@@ -531,15 +633,20 @@ unsafe extern "system" fn wnd_proc(
                     let shift = wparam.0 & MK_SHIFT_BIT != 0;
                     handle_click(hwnd, state, x, y, ctrl, shift);
                 }
+                // クリック（Shift 範囲選択等）でフォーカス追従スクロールが起き得るため通知。
+                notify_viewport_changed(hwnd);
                 LRESULT(0)
             }
             WM_KEYDOWN => {
                 if let Some(state) = state_mut(hwnd) {
                     handle_keydown(hwnd, state, wparam.0 as u16);
                 }
+                // 矢印・PageUp/Down 等でスクロールし可視範囲が変わり得るため通知。
+                notify_viewport_changed(hwnd);
                 LRESULT(0)
             }
             WM_DESTROY => {
+                let _ = KillTimer(Some(hwnd), SCROLL_END_TIMER_ID);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewState;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -601,6 +708,83 @@ fn sync_scroll_pos(hwnd: HWND, state: &ViewState) {
     unsafe {
         SetScrollInfo(hwnd, SB_VERT, &si, true);
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+// ============================================================
+// 親への可視範囲通知（ロール解決の pause/resume/update_viewport 起動点）
+// ============================================================
+//
+// いずれの関数も親への `SendMessage` の前に `ViewState` の借用を必ず手放す。親ハンドラが
+// `viewport_range()` / `apply_resolved_icon()` を呼んで子の `ViewState` を再借用しても、
+// 二重 `&mut` にならないようにするため。
+
+/// 親ウィンドウへ `WM_NOTIFY` でカスタム通知コードを送る。`ViewState` は触らない。
+fn notify_parent(hwnd: HWND, ctrl_id: i32, code: u32) {
+    let parent = match unsafe { GetParent(hwnd) } {
+        Ok(p) => p,
+        Err(_) => return,
+    };
+    let mut nmhdr = NMHDR {
+        hwndFrom: hwnd,
+        idFrom: ctrl_id as usize,
+        code,
+    };
+    unsafe {
+        SendMessageW(
+            parent,
+            WM_NOTIFY,
+            Some(WPARAM(ctrl_id as usize)),
+            Some(LPARAM(&mut nmhdr as *mut _ as isize)),
+        );
+    }
+}
+
+/// 子の `ctrl_id` だけを短い借用で読む。
+fn ctrl_id_of(hwnd: HWND) -> Option<i32> {
+    unsafe { state_mut(hwnd) }.map(|s| s.ctrl_id)
+}
+
+/// スクロール操作時に呼ぶ。初回は `ILVN_SCROLL_BEGIN`、毎回タイマー再設定＋`ILVN_VIEWPORT_CHANGED`。
+fn on_scroll_activity(hwnd: HWND) {
+    let (ctrl_id, begin) = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        let begin = !state.scrolling;
+        state.scrolling = true;
+        (state.ctrl_id, begin)
+    };
+    // 借用を手放してから副作用（タイマー設定・親通知）を行う。
+    unsafe {
+        SetTimer(Some(hwnd), SCROLL_END_TIMER_ID, SCROLL_END_DELAY_MS, None);
+    }
+    if begin {
+        notify_parent(hwnd, ctrl_id, ILVN_SCROLL_BEGIN);
+    }
+    notify_parent(hwnd, ctrl_id, ILVN_VIEWPORT_CHANGED);
+}
+
+/// スクロール停止タイマー発火時に呼ぶ。`ILVN_SCROLL_END` を送る。
+fn on_scroll_end(hwnd: HWND) {
+    let _ = unsafe { KillTimer(Some(hwnd), SCROLL_END_TIMER_ID) };
+    let ctrl_id = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        if !state.scrolling {
+            return;
+        }
+        state.scrolling = false;
+        state.ctrl_id
+    };
+    notify_parent(hwnd, ctrl_id, ILVN_SCROLL_END);
+}
+
+/// 可視範囲が変わったこと（リサイズ等のスクロール外要因）を親へ通知する。
+fn notify_viewport_changed(hwnd: HWND) {
+    if let Some(ctrl_id) = ctrl_id_of(hwnd) {
+        notify_parent(hwnd, ctrl_id, ILVN_VIEWPORT_CHANGED);
     }
 }
 
@@ -857,7 +1041,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
                     let icon_y = row_y + (row_h - icon_size) / 2;
                     let _ = ImageList_Draw(
                         state.image_list,
-                        roles.icon_index,
+                        effective_icon(&state.icon_overrides, index, roles.icon_index),
                         hdc,
                         icon_x,
                         icon_y,
@@ -1020,6 +1204,18 @@ mod tests {
         assert_eq!(cell_text(Column::Size, &roles), "1,234");
         assert_eq!(cell_text(Column::Type, &roles), "TXT");
         assert_eq!(cell_text(Column::Modified, &roles), "2026/05/30 12:00");
+    }
+
+    #[test]
+    fn effective_icon_prefers_override() {
+        let mut overrides = HashMap::new();
+        // 未解決はモデルの仮アイコンを使う。
+        assert_eq!(effective_icon(&overrides, 3, 7), 7);
+        // 解決済みは override を使う。
+        overrides.insert(3, 42);
+        assert_eq!(effective_icon(&overrides, 3, 7), 42);
+        // 別 index には影響しない。
+        assert_eq!(effective_icon(&overrides, 4, 7), 7);
     }
 
     #[test]
