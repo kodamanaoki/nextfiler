@@ -26,17 +26,16 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, W
 use windows::Win32::Graphics::Gdi::{
     BACKGROUND_MODE, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
     CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    DeleteDC, DeleteObject, DrawFocusRect, DrawTextW, EndPaint, FillRect, GetStockObject, HFONT,
-    HGDIOBJ, HPEN, IntersectClipRect, NULL_BRUSH, PAINTSTRUCT, PS_SOLID, Polyline, Rectangle,
-    SRCCOPY, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteDC, DeleteObject, DrawFocusRect, DrawTextW, EndPaint, FillRect, HFONT, HGDIOBJ, HPEN,
+    IntersectClipRect, PAINTSTRUCT, PS_SOLID, Polyline, SRCCOPY, SelectClipRgn, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw, SetScrollInfo, SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_CONTROL, VK_DOWN, VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_SHIFT,
-    VK_SPACE, VK_UP,
+    GetKeyState, SetFocus, VK_DOWN, VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
@@ -638,9 +637,13 @@ fn click_in_checkbox(state: &ViewState, index: usize, x: i32, y: i32) -> bool {
 }
 
 /// 仮想キーコードをキーボード操作へ変換し選択状態へ反映する。
+///
+/// **本ビュー内でのキー処理は Phase D のデモ検証用の足場**で、割り当ては現行アプリの
+/// [keyboard](crate::presentation::keyboard) 層に合わせてある（`Home` = 全チェックトグル、
+/// `Ctrl+A` はインクリメンタルサーチ用に予約＝ここでは扱わない）。実アプリへの統合（#494
+/// Phase G）では、ビューがキーを直接掴むのではなく keyboard 層がプリミティブを呼ぶ形にする。
 fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
-    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
     let row_h = state.metrics.row_height;
     let page = if row_h > 0 {
         (state.rows_viewport_height() / row_h).max(1) as usize
@@ -648,7 +651,8 @@ fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
         1
     };
 
-    let outcome = if ctrl && vk == b'A' as u16 {
+    let outcome = if vk == VK_HOME.0 {
+        // 現行 handle_home_key と同じく、Home は全チェックのトグル。
         match state.model.as_deref() {
             Some(model) => ItemListController::on_toggle_check_all(&mut state.selection, model),
             None => return,
@@ -666,12 +670,13 @@ fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
     apply_outcome(hwnd, state, outcome);
 }
 
-/// 矢印・Home/End・PageUp/Down の仮想キーを [`NavKey`] へ。それ以外は `None`。
+/// 矢印・End・PageUp/Down の仮想キーを [`NavKey`] へ。それ以外は `None`。
+///
+/// `Home` は全チェックトグルへ割り当てるため（[`handle_keydown`]）ここには含めない。
 fn nav_from_vk(vk: u16) -> Option<NavKey> {
     match vk {
         v if v == VK_UP.0 => Some(NavKey::Up),
         v if v == VK_DOWN.0 => Some(NavKey::Down),
-        v if v == VK_HOME.0 => Some(NavKey::Home),
         v if v == VK_END.0 => Some(NavKey::End),
         v if v == VK_PRIOR.0 => Some(NavKey::PageUp),
         v if v == VK_NEXT.0 => Some(NavKey::PageDown),
@@ -904,47 +909,42 @@ fn checkbox_rect(state: &ViewState, col_x: i32, row_y: i32, row_h: i32, indent: 
     }
 }
 
-/// チェックボックス（枠＋チェック時のレ点）を GDI で描く。
+/// チェック時のレ点（✓）だけを GDI で描く。
+///
+/// 現行ネイティブ ListView の state image と同じく、枠は描かず未チェック時は無表示。
+/// `rect` は名前列先頭のチェック領域（ヒットテストと共通の矩形）。
 fn draw_checkbox(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     rect: RECT,
     checked: bool,
     palette: Palette,
 ) {
+    if !checked {
+        return;
+    }
     unsafe {
-        // 枠線。塗りつぶしは透明（NULL_BRUSH）。
-        let pen = CreatePen(PS_SOLID, 1, palette.grid);
-        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-        let _ = Rectangle(hdc, rect.left, rect.top, rect.right, rect.bottom);
-        SelectObject(hdc, old_brush);
-        SelectObject(hdc, old_pen);
-        let _ = DeleteObject(HGDIOBJ(pen.0));
-
-        if checked {
-            // レ点。左中ほど → 下端 → 右上 の 2 線分。
-            let w = rect.right - rect.left;
-            let h = rect.bottom - rect.top;
-            let check_pen: HPEN = CreatePen(PS_SOLID, 2, palette.text);
-            let old = SelectObject(hdc, HGDIOBJ(check_pen.0));
-            let pts = [
-                POINT {
-                    x: rect.left + w / 5,
-                    y: rect.top + h / 2,
-                },
-                POINT {
-                    x: rect.left + w * 2 / 5,
-                    y: rect.bottom - h / 5,
-                },
-                POINT {
-                    x: rect.right - w / 6,
-                    y: rect.top + h / 5,
-                },
-            ];
-            let _ = Polyline(hdc, &pts);
-            SelectObject(hdc, old);
-            let _ = DeleteObject(HGDIOBJ(check_pen.0));
-        }
+        // レ点。左中ほど → 下端 → 右上 の 2 線分。
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        let check_pen: HPEN = CreatePen(PS_SOLID, 2, palette.text);
+        let old = SelectObject(hdc, HGDIOBJ(check_pen.0));
+        let pts = [
+            POINT {
+                x: rect.left + w / 5,
+                y: rect.top + h / 2,
+            },
+            POINT {
+                x: rect.left + w * 2 / 5,
+                y: rect.bottom - h / 5,
+            },
+            POINT {
+                x: rect.right - w / 6,
+                y: rect.top + h / 5,
+            },
+        ];
+        let _ = Polyline(hdc, &pts);
+        SelectObject(hdc, old);
+        let _ = DeleteObject(HGDIOBJ(check_pen.0));
     }
 }
 
