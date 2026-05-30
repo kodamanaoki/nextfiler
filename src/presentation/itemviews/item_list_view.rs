@@ -26,7 +26,9 @@ use windows::Win32::Graphics::Gdi::{
     DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, HFONT, IntersectClipRect, PAINTSTRUCT,
     SRCCOPY, SelectClipRgn, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
-use windows::Win32::UI::Controls::{HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw, SetScrollInfo};
+use windows::Win32::UI::Controls::{
+    HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw, SetScrollInfo, SetWindowTheme,
+};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -249,6 +251,9 @@ impl ItemListView {
             )?
         };
 
+        // 非クライアントの標準スクロールバーをテーマに追随させる。
+        apply_window_dark_mode(handle, is_dark);
+
         Ok(Self { handle })
     }
 
@@ -307,6 +312,7 @@ impl ItemListView {
             }
         }
 
+        apply_window_dark_mode(self.handle, is_dark);
         update_scrollbar(self.handle, state);
         self.invalidate();
     }
@@ -364,6 +370,20 @@ unsafe fn state_mut<'a>(hwnd: HWND) -> Option<&'a mut ViewState> {
 fn current_dpi(hwnd: HWND) -> u32 {
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi > 0 { dpi } else { 96 }
+}
+
+/// 非クライアント領域（標準スクロールバー）をテーマに追随させる。
+/// アイテム行・ヘッダーの配色は `Palette` で自前描画するため、ここはスクロールバー向け。
+fn apply_window_dark_mode(hwnd: HWND, is_dark: bool) {
+    crate::presentation::dark_mode::allow_dark_mode_for_window(hwnd, is_dark);
+    let sub_class = if is_dark {
+        w!("DarkMode_Explorer")
+    } else {
+        w!("Explorer")
+    };
+    unsafe {
+        let _ = SetWindowTheme(hwnd, sub_class, PCWSTR::null());
+    }
 }
 
 /// テーマのフォント設定を指定 DPI でスケールして生成する。

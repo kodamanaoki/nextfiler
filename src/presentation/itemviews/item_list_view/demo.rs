@@ -8,7 +8,8 @@
 use super::ItemListView;
 use crate::application::item_model::FileItemModel;
 use crate::domain::file_system::{FileItem, FileType};
-use crate::presentation::theme::Theme;
+use crate::presentation::dark_mode::{self, app_mode};
+use crate::presentation::theme::{Theme, ThemeMode};
 
 use std::path::PathBuf;
 use std::sync::Once;
@@ -28,8 +29,25 @@ static HOST_CLASS_ONCE: Once = Once::new();
 const HOST_ITEM_COUNT: usize = 100_000;
 
 /// デモ窓を開いてメッセージループを回す。窓を閉じると戻る。
+///
+/// テーマは環境変数 `NEXTFILER_ITEMLISTVIEW` の値で選ぶ:
+/// `dark` = ダーク固定 / `light` = ライト固定 / それ以外（`1` 等）= システム追随。
 pub fn run_demo() -> Result<(), windows::core::Error> {
     ensure_host_class();
+
+    let mut theme = Theme::new(&None);
+    theme.mode = ThemeMode::from(
+        std::env::var("NEXTFILER_ITEMLISTVIEW")
+            .unwrap_or_default()
+            .as_str(),
+    );
+    let is_dark = theme.get_current_mode() == ThemeMode::Dark;
+    // 標準スクロールバー等の非クライアントがダークを許可するようアプリモードを先に設定する。
+    dark_mode::set_preferred_app_mode(if is_dark {
+        app_mode::FORCE_DARK
+    } else {
+        app_mode::FORCE_LIGHT
+    });
 
     let host = unsafe {
         CreateWindowExW(
@@ -48,7 +66,7 @@ pub fn run_demo() -> Result<(), windows::core::Error> {
         )?
     };
 
-    let theme = Theme::new(&None);
+    theme.apply_dark_titlebar(host);
     let view = ItemListView::new(host, 1, &theme)?;
 
     let items = build_items(HOST_ITEM_COUNT);
