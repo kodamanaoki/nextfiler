@@ -856,12 +856,18 @@ impl PaneController {
                                     crate::presentation::constants::id::TAB_CONTROL_1 as isize,
                                 );
                             }
-                            if let Some(lv) = &pane.active_tab().list_view {
-                                SetWindowLongPtrW(
-                                    lv.get_handle(),
-                                    GWLP_ID,
-                                    crate::presentation::constants::id::LIST_VIEW as isize,
-                                );
+                            // 昇格したペインの「全タブ」の ListView を LIST_VIEW へ採番し直す。
+                            // ItemListView は通知時に GetDlgCtrlID を読むため、active_tab だけ
+                            // 採番すると隠れタブが LIST_VIEW_2 のまま残り、切替後の ILVN_* 通知が
+                            // 削除済みの pane 1 と解釈されて panic する（レビュー指摘 P1）。
+                            for tab in &pane.tabs {
+                                if let Some(lv) = &tab.list_view {
+                                    SetWindowLongPtrW(
+                                        lv.get_handle(),
+                                        GWLP_ID,
+                                        crate::presentation::constants::id::LIST_VIEW as isize,
+                                    );
+                                }
                             }
                         }
                     }
