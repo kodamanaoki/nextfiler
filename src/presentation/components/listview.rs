@@ -203,24 +203,32 @@ impl super::specs::ListViewOperation for ListView {
         renderer::update_column_headers(self.handle, theme);
     }
 
-    fn add_item(
-        &self,
-        index: i32,
-        name: &str,
-        size: &str,
-        type_: &str,
-        modified: &str,
-        icon_index: i32,
-    ) {
-        renderer::add_item(self.handle, index, name, size, type_, modified, icon_index);
-    }
-
-    fn set_item_state_image(&self, index: i32, image_index: i32) {
-        renderer::set_item_state_image(self.handle, index, image_index);
-    }
-
-    fn delete_all_items(&self) {
+    fn set_model(&self, model: Box<dyn crate::application::item_model::ItemModel>) {
+        // ネイティブ LV は行単位供給のため、モデルの可視ロールを materialize して流し込む。
+        // 列挙直後は仮アイコンで描画し、ロール解決完了で `apply_resolved_icon` が差し替える。
         renderer::delete_all_items(self.handle);
+        for i in 0..model.count() {
+            if let Some(roles) = model.data(i) {
+                renderer::add_item(
+                    self.handle,
+                    i as i32,
+                    &roles.name,
+                    &roles.size_text,
+                    &roles.type_text,
+                    &roles.modified_text,
+                    roles.icon_index,
+                );
+                renderer::set_item_state_image(self.handle, i as i32, 0);
+            }
+        }
+    }
+
+    fn apply_resolved_icon(&self, index: usize, icon: i32) {
+        renderer::set_list_view_icon(self.handle, index as i32, icon);
+    }
+
+    fn viewport_range(&self) -> crate::application::roles_updater::ViewportRange {
+        viewport::get_viewport_range(self.handle)
     }
 
     fn get_selected_item_index(&self) -> Option<i32> {

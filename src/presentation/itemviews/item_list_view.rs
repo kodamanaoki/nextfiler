@@ -39,18 +39,18 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT,
-    VK_SHIFT, VK_SPACE, VK_UP,
+    GetFocus, GetKeyState, SetFocus, VK_BACK, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetClientRect, GetParent, GetWindowLongPtrW, HMENU, KillTimer, MoveWindow, RegisterClassW,
-    SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
-    SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW,
-    SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_SIZE, WM_TIMER, WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_VISIBLE, WS_VSCROLL,
+    GetClientRect, GetDlgCtrlID, GetParent, GetWindowLongPtrW, HMENU, KillTimer, MoveWindow,
+    RegisterClassW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION,
+    SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE,
+    SW_SHOW, SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE,
+    WM_TIMER, WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -103,6 +103,16 @@ pub const ILVN_VIEWPORT_CHANGED: u32 = 0x1B02;
 /// ツリーモードでノードが展開されたが子が未ロード。親は [`ItemListView::take_pending_expand`] で
 /// ノードハンドルを取り出し、子を取得して [`ItemListView::set_children`] で戻す（遅延 populate）。
 pub const ILVN_EXPAND_NEEDED: u32 = 0x1B03;
+/// このビューがキーボードフォーカスを得た（`WM_SETFOCUS`）。ネイティブ ListView の `NM_SETFOCUS`
+/// 相当。親は通知元の `idFrom` からアクティブペインを切り替え、フォーカス追跡を更新する。
+pub const ILVN_GOT_FOCUS: u32 = 0x1B04;
+/// フォーカス行が活性化された（List モードのダブルクリック or Enter）。ネイティブ ListView の
+/// `NM_DBLCLK` / `NM_RETURN` 相当。親は [`ItemListView::focused_index`] で対象行を読み、
+/// フォルダ進入・アーカイブ進入・ファイル実行を行う。
+pub const ILVN_ITEM_ACTIVATED: u32 = 0x1B05;
+/// Backspace が押された。ネイティブ ListView の `LVN_KEYDOWN`(VK_BACK) 相当。親は検索中なら
+/// クエリ末尾を削り、そうでなければ親フォルダーへ移動する。
+pub const ILVN_BACKSPACE: u32 = 0x1B06;
 
 /// スクロール停止を検出する `SetTimer` の ID。
 const SCROLL_END_TIMER_ID: usize = 1;
@@ -135,10 +145,15 @@ struct Palette {
     header_text: COLORREF,
     /// 区切り線（ヘッダー下辺・列境界）。
     grid: COLORREF,
-    /// 選択行のハイライト背景。
+    /// 選択行のハイライト背景（フォーカスあり）。
     sel_bg: COLORREF,
-    /// 選択行のテキスト。
+    /// 選択行のテキスト（フォーカスあり）。
     sel_text: COLORREF,
+    /// 選択行のハイライト背景（フォーカスなし＝非アクティブペイン）。ネイティブ ListView が
+    /// フォーカスを失ったときに使う淡色相当。
+    sel_bg_inactive: COLORREF,
+    /// 選択行のテキスト（フォーカスなし）。淡色背景の上で読めるよう通常テキスト色を使う。
+    sel_text_inactive: COLORREF,
 }
 
 impl Palette {
@@ -152,6 +167,8 @@ impl Palette {
                 grid: COLORREF(0x00_3C_3C_3C),
                 sel_bg: COLORREF(0x00_78_4F_26), // RGB(38,79,120)
                 sel_text: COLORREF(0x00_FF_FF_FF),
+                sel_bg_inactive: COLORREF(0x00_4E_4E_4E), // RGB(78,78,78)
+                sel_text_inactive: COLORREF(0x00_E0_E0_E0),
             }
         } else {
             Self {
@@ -162,6 +179,8 @@ impl Palette {
                 grid: COLORREF(0x00_E0_E0_E0),
                 sel_bg: COLORREF(0x00_D7_78_00), // RGB(0,120,215)
                 sel_text: COLORREF(0x00_FF_FF_FF),
+                sel_bg_inactive: COLORREF(0x00_D9_D9_D9), // RGB(217,217,217)
+                sel_text_inactive: COLORREF(0x00_00_00_00),
             }
         }
     }
@@ -200,8 +219,6 @@ struct ViewState {
     /// 列挙直後はモデルの仮アイコンで描画し、[roles_updater](crate::application::roles_updater)
     /// が解決した値をここへ上書き保持する。`set_model` でクリアする。
     icon_overrides: HashMap<usize, i32>,
-    /// 子ウィンドウ ID（親への `WM_NOTIFY` の `idFrom`）。
-    ctrl_id: i32,
     /// スクロール中か（`ILVN_SCROLL_BEGIN`/`END` の二重送出防止）。
     scrolling: bool,
     /// 表示モード（List / Tree）。
@@ -376,13 +393,14 @@ impl ItemListView {
             font,
             image_list: icon_helper::get_system_image_list(true),
             icon_overrides: HashMap::new(),
-            ctrl_id: id,
             scrolling: false,
             mode,
             pending_expand: None,
         });
 
-        let style = WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | WS_CLIPSIBLINGS.0;
+        // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
+        // ペイン境界が背景と同化しないようにするため）。
+        let style = WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | WS_CLIPSIBLINGS.0 | WS_BORDER.0;
         let handle = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -600,9 +618,22 @@ impl ItemListView {
         unsafe { state_mut(self.handle) }.and_then(|s| s.selection.current())
     }
 
+    /// ハイライト選択されている先頭インデックス。ネイティブ ListView の
+    /// `get_selected_item_index`（最初の `LVNI_SELECTED`）相当。
+    pub fn selected_index(&self) -> Option<usize> {
+        unsafe { state_mut(self.handle) }
+            .and_then(|s| s.selection.selected_indices().first().copied())
+    }
+
     /// `index` がハイライト選択されているか。
     pub fn is_selected(&self, index: usize) -> bool {
         unsafe { state_mut(self.handle) }.is_some_and(|s| s.selection.is_selected(index))
+    }
+
+    /// `index` がチェックされているか。ネイティブ ListView の `is_selected`（実体はチェック判定）
+    /// 相当。ファイル操作の対象収集（`Pane::get_selected_items`）が使う。
+    pub fn is_checked(&self, index: usize) -> bool {
+        unsafe { state_mut(self.handle) }.is_some_and(|s| s.selection.is_checked(index))
     }
 
     /// アイテム総数。
@@ -726,6 +757,97 @@ impl ItemListView {
         unsafe {
             let _ = SetFocus(Some(self.handle));
         }
+    }
+}
+
+/// アプリ層が依存するプレゼンテーション層ポート [`ListViewOperation`] の本番実装。
+///
+/// 既存の i32 インデックス語彙とビューの `usize` を境界で変換する。意味論は二系統:
+/// `is_selected` は **チェック判定**（ファイル操作の対象集合）へ、
+/// `set_selected_item` 等は **ハイライト選択／フォーカス**へ写像する。
+impl crate::presentation::components::specs::ListViewOperation for ItemListView {
+    fn get_handle(&self) -> HWND {
+        self.get_handle()
+    }
+    fn set_focus(&self) {
+        self.set_focus();
+    }
+    fn invalidate(&self) {
+        self.invalidate();
+    }
+    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
+        self.resize(x, y, width, height);
+    }
+    fn set_visible(&self, visible: bool) {
+        self.set_visible(visible);
+    }
+    fn set_columns(&self, _theme: &Theme) {
+        // 列定義・ラベルはビューが現在の DPI・ロケールから作るため theme は使わない。
+        self.set_columns();
+    }
+    fn update_column_headers(&self, _theme: &Theme) {
+        self.update_column_headers();
+    }
+    fn set_model(&self, model: Box<dyn ItemModel>) {
+        self.set_model(model);
+    }
+    fn apply_resolved_icon(&self, index: usize, icon: i32) {
+        self.apply_resolved_icon(index, icon);
+    }
+    fn viewport_range(&self) -> ViewportRange {
+        self.viewport_range()
+    }
+    fn get_selected_item_index(&self) -> Option<i32> {
+        self.selected_index().map(|i| i as i32)
+    }
+    fn get_selected_item_indices(&self) -> Vec<i32> {
+        self.selected_indices()
+            .into_iter()
+            .map(|i| i as i32)
+            .collect()
+    }
+    fn get_focused_item_index(&self) -> Option<i32> {
+        self.focused_index().map(|i| i as i32)
+    }
+    fn ensure_visible(&self, index: i32) {
+        if index >= 0 {
+            self.ensure_visible(index as usize);
+        }
+    }
+    fn set_selected_item(&self, index: i32) {
+        if index >= 0 {
+            self.set_selected(index as usize);
+        }
+    }
+    fn get_item_count(&self) -> i32 {
+        self.item_count() as i32
+    }
+    fn is_selected(&self, index: i32) -> bool {
+        // ネイティブ LV と同じく、`is_selected` はチェック状態を表す。
+        index >= 0 && self.is_checked(index as usize)
+    }
+    fn toggle_selection(&self, index: i32) {
+        if index >= 0 {
+            self.toggle_selection(index as usize);
+        }
+    }
+    fn select_all(&self, select: bool) {
+        self.select_all(select);
+    }
+    fn remove_selection_and_focus(&self, index: i32) {
+        if index >= 0 {
+            self.remove_selection_and_focus(index as usize);
+        }
+    }
+    fn has_any_checked(&self) -> bool {
+        self.has_any_checked()
+    }
+    fn clear_all_selection_and_focus(&self) {
+        self.clear_selection_and_focus();
+    }
+    fn apply_theme(&self, theme: &Theme, _font: HFONT) {
+        // フォントはビューが theme から自前生成・破棄するため引数は使わない。
+        self.apply_theme(theme);
     }
 }
 
@@ -911,7 +1033,35 @@ unsafe extern "system" fn wnd_proc(
                 notify_viewport_changed(hwnd);
                 LRESULT(0)
             }
+            WM_SETFOCUS => {
+                // ネイティブ ListView の NM_SETFOCUS 相当。親がアクティブペイン切替に使う。
+                // 選択ハイライトをアクティブ色へ描き直す。
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                notify_focus_gained(hwnd);
+                LRESULT(0)
+            }
+            WM_KILLFOCUS => {
+                // フォーカスを失ったら選択ハイライトを非アクティブ色（淡色）へ描き直す。
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN => {
+                // 右クリックでカーソル下の行を単独選択しフォーカスを得る（ネイティブ LV と同じ）。
+                // その後 DefWindowProc に委ねて WM_CONTEXTMENU を親へ発生させる。
+                let _ = SetFocus(Some(hwnd));
+                if let Some(state) = state_mut(hwnd) {
+                    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    if let Some(index) = state.layouter.hit_test(x, y) {
+                        state.selection.select_single(index);
+                        let _ =
+                            windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
             WM_LBUTTONDBLCLK => {
+                let is_list = state_mut(hwnd).is_some_and(|s| s.mode == ViewMode::List);
                 if let Some(state) = state_mut(hwnd) {
                     let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
@@ -919,11 +1069,26 @@ unsafe extern "system" fn wnd_proc(
                 }
                 notify_expand_if_pending(hwnd);
                 notify_viewport_changed(hwnd);
+                // List モードのダブルクリックは行の活性化（フォルダ進入・実行）を親へ通知する。
+                if is_list {
+                    notify_activated(hwnd);
+                }
                 LRESULT(0)
             }
             WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                // Enter / Backspace は選択状態を変えず、親へ活性化 / 上移動として通知する
+                // （ネイティブ LV の NM_RETURN / LVN_KEYDOWN(VK_BACK) 相当）。
+                if vk == VK_RETURN.0 {
+                    notify_activated(hwnd);
+                    return LRESULT(0);
+                }
+                if vk == VK_BACK.0 {
+                    notify_backspace(hwnd);
+                    return LRESULT(0);
+                }
                 if let Some(state) = state_mut(hwnd) {
-                    handle_keydown(hwnd, state, wparam.0 as u16);
+                    handle_keydown(hwnd, state, vk);
                 }
                 // 借用を手放してからツリー展開要求（遅延 populate）を親へ通知する。
                 notify_expand_if_pending(hwnd);
@@ -1026,25 +1191,27 @@ fn notify_parent(hwnd: HWND, ctrl_id: i32, code: u32) {
     }
 }
 
-/// 子の `ctrl_id` だけを短い借用で読む。
-fn ctrl_id_of(hwnd: HWND) -> Option<i32> {
-    unsafe { state_mut(hwnd) }.map(|s| s.ctrl_id)
+/// 子ウィンドウ ID（親への `WM_NOTIFY` の `idFrom`）。ネイティブコントロールの `GetDlgCtrlID`
+/// と同じく、`close_tab` のペイン再採番（`SetWindowLongPtrW(GWLP_ID)`）にも追従するよう毎回読む。
+fn ctrl_id_of(hwnd: HWND) -> i32 {
+    unsafe { GetDlgCtrlID(hwnd) }
 }
 
 /// スクロール操作時に呼ぶ。初回は `ILVN_SCROLL_BEGIN`、毎回タイマー再設定＋`ILVN_VIEWPORT_CHANGED`。
 fn on_scroll_activity(hwnd: HWND) {
-    let (ctrl_id, begin) = {
+    let begin = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
         let begin = !state.scrolling;
         state.scrolling = true;
-        (state.ctrl_id, begin)
+        begin
     };
     // 借用を手放してから副作用（タイマー設定・親通知）を行う。
     unsafe {
         SetTimer(Some(hwnd), SCROLL_END_TIMER_ID, SCROLL_END_DELAY_MS, None);
     }
+    let ctrl_id = ctrl_id_of(hwnd);
     if begin {
         notify_parent(hwnd, ctrl_id, ILVN_SCROLL_BEGIN);
     }
@@ -1054,7 +1221,7 @@ fn on_scroll_activity(hwnd: HWND) {
 /// スクロール停止タイマー発火時に呼ぶ。`ILVN_SCROLL_END` を送る。
 fn on_scroll_end(hwnd: HWND) {
     let _ = unsafe { KillTimer(Some(hwnd), SCROLL_END_TIMER_ID) };
-    let ctrl_id = {
+    {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
@@ -1062,16 +1229,28 @@ fn on_scroll_end(hwnd: HWND) {
             return;
         }
         state.scrolling = false;
-        state.ctrl_id
-    };
-    notify_parent(hwnd, ctrl_id, ILVN_SCROLL_END);
+    }
+    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_SCROLL_END);
 }
 
 /// 可視範囲が変わったこと（リサイズ等のスクロール外要因）を親へ通知する。
 fn notify_viewport_changed(hwnd: HWND) {
-    if let Some(ctrl_id) = ctrl_id_of(hwnd) {
-        notify_parent(hwnd, ctrl_id, ILVN_VIEWPORT_CHANGED);
-    }
+    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_VIEWPORT_CHANGED);
+}
+
+/// フォーカス獲得（`WM_SETFOCUS`）を親へ通知する。
+fn notify_focus_gained(hwnd: HWND) {
+    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_GOT_FOCUS);
+}
+
+/// フォーカス行の活性化（List のダブルクリック / Enter）を親へ通知する。
+fn notify_activated(hwnd: HWND) {
+    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_ITEM_ACTIVATED);
+}
+
+/// Backspace 押下を親へ通知する。
+fn notify_backspace(hwnd: HWND) {
+    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_BACKSPACE);
 }
 
 // ============================================================
@@ -1203,16 +1382,15 @@ fn on_tree_toggle(hwnd: HWND, state: &mut ViewState, index: usize) {
 /// `pending_expand` が立っていれば親へ `ILVN_EXPAND_NEEDED` を送る。`ViewState` の借用を
 /// 必ず手放してから呼ぶこと（親ハンドラが `take_pending_expand` / `set_children` で再借用するため）。
 fn notify_expand_if_pending(hwnd: HWND) {
-    let ctrl_id = {
+    {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
         if state.pending_expand.is_none() {
             return;
         }
-        state.ctrl_id
-    };
-    notify_parent(hwnd, ctrl_id, ILVN_EXPAND_NEEDED);
+    }
+    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_EXPAND_NEEDED);
 }
 
 /// 仮想キーコードをキーボード操作へ変換し選択状態へ反映する。
@@ -1403,9 +1581,11 @@ fn paint(hwnd: HWND, state: &ViewState) {
         }
 
         // 行はヘッダーより下にだけ描く（クリップ）。
+        // フォーカスの有無で選択色を変える（非アクティブペインは淡色＝ネイティブ LV と同じ）。
+        let has_focus = GetFocus() == hwnd;
         let header_h = state.metrics.header_height;
         IntersectClipRect(mem_dc, 0, header_h, width, height);
-        draw_rows(mem_dc, state);
+        draw_rows(mem_dc, state, has_focus);
         SelectClipRgn(mem_dc, None);
 
         let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
@@ -1470,14 +1650,23 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
 
 /// 可視範囲の行（選択背景・チェックボックス・アイコン＋各列テキスト・フォーカス枠）を描く。
 /// モデルからは可視行だけ `data()` で引く。
-fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
+fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_focus: bool) {
     let Some(model) = state.model.as_deref() else {
         return;
     };
     unsafe {
         let icon_size = ICON_SIZE * state.dpi as i32 / 96;
         let total_width = state.layouter.total_columns_width();
-        let sel_brush = CreateSolidBrush(state.palette.sel_bg);
+        // フォーカスなし（非アクティブペイン）は淡色で選択を描き、アクティブと区別する。
+        let (sel_bg, sel_text) = if has_focus {
+            (state.palette.sel_bg, state.palette.sel_text)
+        } else {
+            (
+                state.palette.sel_bg_inactive,
+                state.palette.sel_text_inactive,
+            )
+        };
+        let sel_brush = CreateSolidBrush(sel_bg);
         let (first, last) = state.layouter.visible_range();
 
         for index in first..last {
@@ -1504,7 +1693,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
             SetTextColor(
                 hdc,
                 if selected {
-                    state.palette.sel_text
+                    sel_text
                 } else {
                     state.palette.text
                 },
@@ -1560,7 +1749,8 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
             }
 
             // フォーカス枠（点線）を行全体に。XOR 描画なので背景の上から重ねる。
-            if state.selection.current() == Some(index) {
+            // ネイティブ LV と同じく、ビューがフォーカスを持つときだけ描く。
+            if has_focus && state.selection.current() == Some(index) {
                 let focus = RECT {
                     left: 0,
                     top: row_y,

@@ -1,3 +1,4 @@
+use crate::application::item_model::ItemModel;
 use crate::presentation::components::specs::{
     AddressBarOperation, DriveBarOperation, ListViewOperation, StatusBarOperation,
     TabControlOperation, ToolbarOperation, TreeViewOperation,
@@ -72,37 +73,25 @@ impl ListViewOperation for MockListView {
             .unwrap()
             .push("update_column_headers".to_string());
     }
-    fn add_item(
-        &self,
-        index: i32,
-        name: &str,
-        size: &str,
-        type_: &str,
-        modified: &str,
-        icon_index: i32,
-    ) {
-        self.calls.lock().unwrap().push(format!(
-            "add_item({}, {}, {}, {}, {}, {})",
-            index, name, size, type_, modified, icon_index
-        ));
-        self.items.lock().unwrap().push(name.to_string());
-        *self.item_count.lock().unwrap() += 1;
-    }
-    fn set_item_state_image(&self, index: i32, image_index: i32) {
-        self.calls
-            .lock()
-            .unwrap()
-            .push(format!("set_item_state_image({}, {})", index, image_index));
-    }
-    fn delete_all_items(&self) {
-        self.calls
-            .lock()
-            .unwrap()
-            .push("delete_all_items".to_string());
-        self.items.lock().unwrap().clear();
-        *self.item_count.lock().unwrap() = 0;
+    fn set_model(&self, model: Box<dyn ItemModel>) {
+        // 一覧反映: 旧状態をクリアし、モデルから件数と表示名を取り込む。
+        self.calls.lock().unwrap().push("set_model".to_string());
+        let mut items = self.items.lock().unwrap();
+        items.clear();
+        for i in 0..model.count() {
+            if let Some(roles) = model.data(i) {
+                items.push(roles.name);
+            }
+        }
+        *self.item_count.lock().unwrap() = model.count() as i32;
         *self.selected_index.lock().unwrap() = None;
         self.checked_indices.lock().unwrap().clear();
+    }
+    fn apply_resolved_icon(&self, index: usize, icon: i32) {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("apply_resolved_icon({}, {})", index, icon));
     }
     fn get_selected_item_index(&self) -> Option<i32> {
         *self.selected_index.lock().unwrap()
@@ -372,6 +361,7 @@ impl ViewFactory for MockViewFactory {
         &self,
         _parent: HWND,
         _id: i32,
+        _theme: &Theme,
     ) -> anyhow::Result<Box<dyn ListViewOperation>> {
         Ok(Box::new(MockListView::new()))
     }
