@@ -39,7 +39,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_BACK, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
+    GetFocus, GetKeyState, SetFocus, VK_BACK, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -48,9 +48,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION,
     SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE,
     SW_SHOW, SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_VSCROLL,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE,
+    WM_TIMER, WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -145,10 +145,15 @@ struct Palette {
     header_text: COLORREF,
     /// 区切り線（ヘッダー下辺・列境界）。
     grid: COLORREF,
-    /// 選択行のハイライト背景。
+    /// 選択行のハイライト背景（フォーカスあり）。
     sel_bg: COLORREF,
-    /// 選択行のテキスト。
+    /// 選択行のテキスト（フォーカスあり）。
     sel_text: COLORREF,
+    /// 選択行のハイライト背景（フォーカスなし＝非アクティブペイン）。ネイティブ ListView が
+    /// フォーカスを失ったときに使う淡色相当。
+    sel_bg_inactive: COLORREF,
+    /// 選択行のテキスト（フォーカスなし）。淡色背景の上で読めるよう通常テキスト色を使う。
+    sel_text_inactive: COLORREF,
 }
 
 impl Palette {
@@ -162,6 +167,8 @@ impl Palette {
                 grid: COLORREF(0x00_3C_3C_3C),
                 sel_bg: COLORREF(0x00_78_4F_26), // RGB(38,79,120)
                 sel_text: COLORREF(0x00_FF_FF_FF),
+                sel_bg_inactive: COLORREF(0x00_4E_4E_4E), // RGB(78,78,78)
+                sel_text_inactive: COLORREF(0x00_E0_E0_E0),
             }
         } else {
             Self {
@@ -172,6 +179,8 @@ impl Palette {
                 grid: COLORREF(0x00_E0_E0_E0),
                 sel_bg: COLORREF(0x00_D7_78_00), // RGB(0,120,215)
                 sel_text: COLORREF(0x00_FF_FF_FF),
+                sel_bg_inactive: COLORREF(0x00_D9_D9_D9), // RGB(217,217,217)
+                sel_text_inactive: COLORREF(0x00_00_00_00),
             }
         }
     }
@@ -389,7 +398,9 @@ impl ItemListView {
             pending_expand: None,
         });
 
-        let style = WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | WS_CLIPSIBLINGS.0;
+        // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
+        // ペイン境界が背景と同化しないようにするため）。
+        let style = WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | WS_CLIPSIBLINGS.0 | WS_BORDER.0;
         let handle = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
@@ -1024,7 +1035,14 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_SETFOCUS => {
                 // ネイティブ ListView の NM_SETFOCUS 相当。親がアクティブペイン切替に使う。
+                // 選択ハイライトをアクティブ色へ描き直す。
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 notify_focus_gained(hwnd);
+                LRESULT(0)
+            }
+            WM_KILLFOCUS => {
+                // フォーカスを失ったら選択ハイライトを非アクティブ色（淡色）へ描き直す。
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 LRESULT(0)
             }
             WM_RBUTTONDOWN => {
@@ -1563,9 +1581,11 @@ fn paint(hwnd: HWND, state: &ViewState) {
         }
 
         // 行はヘッダーより下にだけ描く（クリップ）。
+        // フォーカスの有無で選択色を変える（非アクティブペインは淡色＝ネイティブ LV と同じ）。
+        let has_focus = GetFocus() == hwnd;
         let header_h = state.metrics.header_height;
         IntersectClipRect(mem_dc, 0, header_h, width, height);
-        draw_rows(mem_dc, state);
+        draw_rows(mem_dc, state, has_focus);
         SelectClipRgn(mem_dc, None);
 
         let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
@@ -1630,14 +1650,23 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
 
 /// 可視範囲の行（選択背景・チェックボックス・アイコン＋各列テキスト・フォーカス枠）を描く。
 /// モデルからは可視行だけ `data()` で引く。
-fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
+fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_focus: bool) {
     let Some(model) = state.model.as_deref() else {
         return;
     };
     unsafe {
         let icon_size = ICON_SIZE * state.dpi as i32 / 96;
         let total_width = state.layouter.total_columns_width();
-        let sel_brush = CreateSolidBrush(state.palette.sel_bg);
+        // フォーカスなし（非アクティブペイン）は淡色で選択を描き、アクティブと区別する。
+        let (sel_bg, sel_text) = if has_focus {
+            (state.palette.sel_bg, state.palette.sel_text)
+        } else {
+            (
+                state.palette.sel_bg_inactive,
+                state.palette.sel_text_inactive,
+            )
+        };
+        let sel_brush = CreateSolidBrush(sel_bg);
         let (first, last) = state.layouter.visible_range();
 
         for index in first..last {
@@ -1664,7 +1693,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
             SetTextColor(
                 hdc,
                 if selected {
-                    state.palette.sel_text
+                    sel_text
                 } else {
                     state.palette.text
                 },
@@ -1720,7 +1749,8 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
             }
 
             // フォーカス枠（点線）を行全体に。XOR 描画なので背景の上から重ねる。
-            if state.selection.current() == Some(index) {
+            // ネイティブ LV と同じく、ビューがフォーカスを持つときだけ描く。
+            if has_focus && state.selection.current() == Some(index) {
                 let focus = RECT {
                     left: 0,
                     top: row_y,
