@@ -1,0 +1,391 @@
+//! ツリーを「展開状態を持つフラットな可視リスト」に畳む `ItemModel` 実装 `TreeItemModel`
+//! （Dolphin の `KFileItemModel` の expansion 機能相当）。
+//!
+//! ネイティブ TreeView の `HTREEITEM` ツリーに代わり、ノードをアリーナ（`Vec<Node>`）で保持し、
+//! 展開されているノードだけをプレオーダーで並べた可視リスト (`visible`) を別に持つ。
+//! ビュー（[`ItemListView`](crate::presentation::itemviews::item_list_view) のツリーモード）は
+//! 他のフラットリストと同じく `count` / `data(index)` だけでツリーを描画でき、`level` による
+//! インデントと `expandable` / `expanded` による展開トグルを `ItemRoles` から読む。
+//!
+//! **遅延 populate（子取得）はモデル自身では行わない。** モデルは IO を持たず、展開されたが
+//! 未ロードのノードを [`TreeItemModel::pending_load`] で示すだけにとどめる。実際の子取得は駆動側
+//! （デモ、将来の app 配線では `tree_controller`）が担い、結果を [`TreeItemModel::set_children`]
+//! で戻す。ノードの同一性は折り畳んでも不変な不透明ハンドル（アリーナ index）で識別するため、
+//! 非同期完了が可視リストの並び替え後に届いても正しいノードへ反映できる。
+
+use crate::application::item_model::{ItemModel, ItemRoles, SortRole, file_item_roles};
+use crate::domain::file_system::FileItem;
+use std::cmp::Ordering;
+
+/// アリーナに格納する 1 ノード。
+struct Node {
+    /// 表示元データ（名前・種別・サイズ・更新日時・パス）。
+    item: FileItem,
+    /// 子ノードのアリーナ index 列（表示順 = ソート適用後）。
+    children: Vec<usize>,
+    /// 階層（ルートが 0）。インデント描画に使う。
+    level: u16,
+    /// 子を持ち得るノードか（ディレクトリ）。展開トグルを表示するか。
+    expandable: bool,
+    /// 現在展開されているか。
+    expanded: bool,
+    /// 子取得が完了済みか。`expandable && !loaded` のとき展開で遅延ロードが要る。
+    loaded: bool,
+}
+
+/// ツリーを可視ノードのフラットリストとして供給する `ItemModel`。
+pub struct TreeItemModel {
+    /// 全ノード。アリーナ index がノードハンドルと一致する。削除しない（折り畳みは可視から外すだけ）。
+    nodes: Vec<Node>,
+    /// ルートノードの index 列（表示順）。
+    roots: Vec<usize>,
+    /// 表示順 index → アリーナ index。展開ノードのプレオーダー。
+    visible: Vec<usize>,
+    /// 兄弟の並び替え基準。
+    sort: SortRole,
+}
+
+impl TreeItemModel {
+    /// ルート群を指定して生成する。各ルートはディレクトリなら展開可能・未ロード。
+    pub fn new(roots: Vec<FileItem>) -> Self {
+        let mut model = Self {
+            nodes: Vec::new(),
+            roots: Vec::new(),
+            visible: Vec::new(),
+            sort: SortRole::default(),
+        };
+        let root_indices: Vec<usize> = roots
+            .into_iter()
+            .map(|item| model.push_node(item, 0))
+            .collect();
+        model.roots = root_indices;
+        model.sort_all();
+        model.rebuild_visible();
+        model
+    }
+
+    /// 新規ノードをアリーナに積み、その index を返す。子・展開状態は空で初期化する。
+    fn push_node(&mut self, item: FileItem, level: u16) -> usize {
+        let expandable = item.file_type.is_dir();
+        let idx = self.nodes.len();
+        self.nodes.push(Node {
+            item,
+            children: Vec::new(),
+            level,
+            expandable,
+            expanded: false,
+            loaded: false,
+        });
+        idx
+    }
+
+    /// 与えられた兄弟 index 列を現在のソート基準で並べ替える（ディレクトリ優先 → ロール → 名前）。
+    fn sort_order(&self, indices: &mut [usize]) {
+        let sort = self.sort;
+        indices.sort_by(|&a, &b| {
+            let ia = &self.nodes[a].item;
+            let ib = &self.nodes[b].item;
+            compare_items(ia, ib, sort)
+        });
+    }
+
+    /// ルートと全ノードの子リストを現在のソート基準で並べ替える。
+    fn sort_all(&mut self) {
+        let mut roots = std::mem::take(&mut self.roots);
+        self.sort_order(&mut roots);
+        self.roots = roots;
+        for i in 0..self.nodes.len() {
+            let mut children = std::mem::take(&mut self.nodes[i].children);
+            self.sort_order(&mut children);
+            self.nodes[i].children = children;
+        }
+    }
+
+    /// 展開ノードをプレオーダーでたどり `visible` を作り直す。
+    fn rebuild_visible(&mut self) {
+        let mut visible = Vec::new();
+        let roots = self.roots.clone();
+        for root in roots {
+            self.push_visible(root, &mut visible);
+        }
+        self.visible = visible;
+    }
+
+    /// `node` を可視へ積み、展開済みなら子も再帰的に積む。
+    fn push_visible(&self, node: usize, out: &mut Vec<usize>) {
+        out.push(node);
+        if self.nodes[node].expanded {
+            for &child in &self.nodes[node].children {
+                self.push_visible(child, out);
+            }
+        }
+    }
+
+    /// 表示順 `index` のアリーナ index を返す。
+    fn arena_index(&self, index: usize) -> Option<usize> {
+        self.visible.get(index).copied()
+    }
+
+    /// 表示順 `index` の展開状態をトグルする。`set_expanded` のショートカット。
+    pub fn toggle(&mut self, index: usize) {
+        let expanded = self.is_expanded(index);
+        self.set_expanded(index, !expanded);
+    }
+
+    /// `node`（アリーナ index）へ子 `children` を取り付ける実体。ロード済みにし、子をソートして
+    /// 可視リストを作り直す。ノードが既に展開済みなら子が可視に現れる。
+    fn attach_children(&mut self, node: usize, children: Vec<FileItem>) {
+        let Some(n) = self.nodes.get(node) else {
+            return;
+        };
+        let level = n.level.saturating_add(1);
+        let mut child_indices: Vec<usize> = children
+            .into_iter()
+            .map(|item| self.push_node(item, level))
+            .collect();
+        self.sort_order(&mut child_indices);
+        let n = &mut self.nodes[node];
+        n.children = child_indices;
+        n.loaded = true;
+        self.rebuild_visible();
+    }
+}
+
+/// ディレクトリ優先 → ソートロール → 名前、の順で 2 アイテムを比較する。
+fn compare_items(a: &FileItem, b: &FileItem, sort: SortRole) -> Ordering {
+    if a.is_dir() != b.is_dir() {
+        return b.is_dir().cmp(&a.is_dir());
+    }
+    let by_role = match sort {
+        SortRole::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        SortRole::Size => a.size.cmp(&b.size),
+        SortRole::ModifiedTime => a.last_modified.cmp(&b.last_modified),
+        SortRole::Type => {
+            let ea = a.path.extension().map(|e| e.to_ascii_lowercase());
+            let eb = b.path.extension().map(|e| e.to_ascii_lowercase());
+            ea.cmp(&eb)
+        }
+    };
+    by_role.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+}
+
+impl ItemModel for TreeItemModel {
+    fn count(&self) -> usize {
+        self.visible.len()
+    }
+
+    fn data(&self, index: usize) -> Option<ItemRoles> {
+        let arena = self.arena_index(index)?;
+        let node = &self.nodes[arena];
+        Some(file_item_roles(
+            &node.item,
+            node.level,
+            node.expandable,
+            node.expanded,
+        ))
+    }
+
+    fn sort_role(&self) -> SortRole {
+        self.sort
+    }
+
+    fn set_sort_role(&mut self, role: SortRole) {
+        self.sort = role;
+        self.sort_all();
+        self.rebuild_visible();
+    }
+
+    fn is_expanded(&self, index: usize) -> bool {
+        self.arena_index(index)
+            .is_some_and(|arena| self.nodes[arena].expanded)
+    }
+
+    fn set_expanded(&mut self, index: usize, expanded: bool) {
+        let Some(arena) = self.arena_index(index) else {
+            return;
+        };
+        let node = &mut self.nodes[arena];
+        if !node.expandable || node.expanded == expanded {
+            return;
+        }
+        node.expanded = expanded;
+        self.rebuild_visible();
+    }
+
+    fn pending_load(&self, index: usize) -> Option<usize> {
+        let arena = self.arena_index(index)?;
+        let node = &self.nodes[arena];
+        (node.expandable && node.expanded && !node.loaded).then_some(arena)
+    }
+
+    fn node_load_path(&self, node: usize) -> Option<std::path::PathBuf> {
+        self.nodes.get(node).map(|n| n.item.path.clone())
+    }
+
+    fn set_children(&mut self, node: usize, children: Vec<FileItem>) {
+        self.attach_children(node, children);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::file_system::FileType;
+    use std::path::PathBuf;
+
+    fn dir(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(name),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    fn file(name: &str, size: u64) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(name),
+            FileType::File,
+            size,
+            None,
+            0,
+        )
+    }
+
+    fn names(model: &TreeItemModel) -> Vec<String> {
+        (0..model.count())
+            .map(|i| model.data(i).unwrap().name)
+            .collect()
+    }
+
+    #[test]
+    fn roots_only_when_collapsed() {
+        let model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        assert_eq!(model.count(), 2);
+        assert_eq!(names(&model), vec!["a", "b"]);
+        // ルートは展開可能・未展開。
+        let roles = model.data(0).unwrap();
+        assert!(roles.expandable);
+        assert!(!roles.expanded);
+        assert_eq!(roles.level, 0);
+    }
+
+    #[test]
+    fn expand_marks_pending_load_until_children_set() {
+        let mut model = TreeItemModel::new(vec![dir("a")]);
+        // 展開直後は子未ロード → pending_load が立つ。可視件数は変わらない。
+        model.set_expanded(0, true);
+        assert!(model.data(0).unwrap().expanded);
+        assert_eq!(model.count(), 1);
+        let node = model.pending_load(0).expect("should need load");
+        // 子を取り付けると可視に現れ、pending は解消する。
+        model.set_children(node, vec![dir("a1"), file("a2.txt", 10)]);
+        assert_eq!(names(&model), vec!["a", "a1", "a2.txt"]);
+        assert!(model.pending_load(0).is_none());
+        // 子の level は親+1。
+        assert_eq!(model.data(1).unwrap().level, 1);
+    }
+
+    #[test]
+    fn collapse_hides_descendants_but_keeps_them_loaded() {
+        let mut model = TreeItemModel::new(vec![dir("a")]);
+        model.set_expanded(0, true);
+        let node = model.pending_load(0).unwrap();
+        model.set_children(node, vec![dir("a1")]);
+        assert_eq!(model.count(), 2);
+        // 折り畳むと子孫は可視から消える。
+        model.set_expanded(0, false);
+        assert_eq!(names(&model), vec!["a"]);
+        // 再展開でロード済みなので即座に子が出る（pending は立たない）。
+        model.set_expanded(0, true);
+        assert_eq!(names(&model), vec!["a", "a1"]);
+        assert!(model.pending_load(0).is_none());
+    }
+
+    #[test]
+    fn nested_expansion_increments_level() {
+        let mut model = TreeItemModel::new(vec![dir("a")]);
+        model.set_expanded(0, true);
+        let a = model.pending_load(0).unwrap();
+        model.set_children(a, vec![dir("a1")]);
+        model.set_expanded(1, true); // a1
+        let a1 = model.pending_load(1).unwrap();
+        model.set_children(a1, vec![file("a1x.txt", 1)]);
+        // a/a1/a1x.txt が縦に並ぶ。
+        assert_eq!(names(&model), vec!["a", "a1", "a1x.txt"]);
+        assert_eq!(model.data(0).unwrap().level, 0);
+        assert_eq!(model.data(1).unwrap().level, 1);
+        assert_eq!(model.data(2).unwrap().level, 2);
+    }
+
+    #[test]
+    fn files_are_not_expandable() {
+        let model = TreeItemModel::new(vec![file("x.txt", 1)]);
+        let roles = model.data(0).unwrap();
+        assert!(!roles.expandable);
+        let mut model = model;
+        model.set_expanded(0, true); // 何も起きない
+        assert_eq!(model.count(), 1);
+        assert!(model.pending_load(0).is_none());
+    }
+
+    #[test]
+    fn node_id_is_stable_across_collapse() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        model.set_expanded(0, true);
+        let a = model.pending_load(0).unwrap();
+        // b を先に展開してから a の子を遅れて入れても、NodeId で正しく a に入る。
+        model.set_expanded(1, true);
+        let b = model.pending_load(1).unwrap();
+        model.set_children(b, vec![dir("b1")]);
+        // この時点で表示順は a, b, b1。a の子取得が今届く。
+        model.set_children(a, vec![dir("a1")]);
+        assert_eq!(names(&model), vec!["a", "a1", "b", "b1"]);
+    }
+
+    #[test]
+    fn children_sorted_dirs_first_then_by_role() {
+        let mut model = TreeItemModel::new(vec![dir("root")]);
+        model.set_expanded(0, true);
+        let id = model.pending_load(0).unwrap();
+        model.set_children(
+            id,
+            vec![
+                file("zfile.txt", 0),
+                dir("mdir"),
+                file("afile.txt", 0),
+                dir("adir"),
+            ],
+        );
+        // ディレクトリ(名前順) → ファイル(名前順)。
+        assert_eq!(
+            names(&model),
+            vec!["root", "adir", "mdir", "afile.txt", "zfile.txt"]
+        );
+    }
+
+    #[test]
+    fn set_sort_role_reorders_visible_tree() {
+        let mut model = TreeItemModel::new(vec![dir("root")]);
+        model.set_expanded(0, true);
+        let id = model.pending_load(0).unwrap();
+        model.set_children(
+            id,
+            vec![file("big", 300), file("small", 100), file("mid", 200)],
+        );
+        model.set_sort_role(SortRole::Size);
+        assert_eq!(names(&model), vec!["root", "small", "mid", "big"]);
+    }
+
+    #[test]
+    fn toggle_flips_expansion() {
+        let mut model = TreeItemModel::new(vec![dir("a")]);
+        model.toggle(0);
+        assert!(model.is_expanded(0));
+        model.toggle(0);
+        assert!(!model.is_expanded(0));
+    }
+}

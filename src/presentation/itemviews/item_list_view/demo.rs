@@ -1,13 +1,17 @@
 //! `ItemListView` の実機検証用デモ。
 //!
 //! 環境変数 `NEXTFILER_ITEMLISTVIEW` が設定されているとき、`main` から本関数を呼び出して
-//! 合成した大量アイテム（10 万件）を載せたトップレベル窓を開き、details 描画・列表示・
-//! 仮想スクロール（#490 Phase C）、選択・入力（#480 Phase D）に加え、#492 Phase E で
-//! 追加した **可視範囲ベースの非同期アイコン解決**（[roles_updater]）を実機で確認する。
+//! オーナードロー統一ビューを実機で確認する。値で 2 つの検証モードを切り替える:
 //!
-//! Phase E のパイプライン（デモ駆動）:
-//! - ホスト窓の `GWLP_USERDATA` に [`DemoState`]（ビュー＋ [`ViewportRolesUpdater`]＋ワーカー
-//!   送信端）を保持する。
+//! - 既定（`1` / `dark` / `light` 等）= **List モード**。合成した大量アイテム（10 万件）を載せ、
+//!   details 描画・列表示・仮想スクロール（#490 Phase C）、選択・入力（#480 Phase D）、
+//!   可視範囲ベースの非同期アイコン解決（#492 Phase E）を確認する。
+//! - `tree` を含む値 = **Tree モード**（#493 Phase F）。`TreeItemModel` を載せ、インデント・
+//!   展開トグル（▶/▼）・展開時の遅延 populate（子取得）・展開/折り畳み・選択を確認する。
+//!
+//! List モードのパイプライン（デモ駆動）:
+//! - ホスト窓の `GWLP_USERDATA` に [`DemoState`]（ビュー＋ [`RolesPipeline`]＝[`ViewportRolesUpdater`]
+//!   ＋ワーカー送信端）を保持する。
 //! - `ItemListView` がスクロール/リサイズ時に親へ送る `WM_NOTIFY`（`ILVN_SCROLL_BEGIN` /
 //!   `ILVN_SCROLL_END` / `ILVN_VIEWPORT_CHANGED`）を受けて pause / resume / update_viewport
 //!   を駆動する（実アプリの `pane_controller` と同じ流儀）。
@@ -15,22 +19,32 @@
 //!   僅かに遅延）、結果を `WM_APP_DEMO_ROLE_RESOLVED` で UI スレッドへ返して
 //!   [`ItemListView::apply_resolved_icon`] で 1 行ずつ差し替える。
 //!
-//! 実データ配線（`current_items` → モデル → ビュー）と既存 ListView の差し替えは #494
+//! Tree モードの遅延 populate（デモ駆動）:
+//! - ノード展開で子が未ロードのとき、ビューが親へ `ILVN_EXPAND_NEEDED` を送る。
+//! - ホストは [`ItemListView::take_pending_expand`] でノードハンドルを取り出し、
+//!   [`ItemListView::node_load_path`] のパスから合成した子を生成して
+//!   [`ItemListView::set_children`] で戻す（実アプリでは `tree_controller` が非同期ジョブで担う）。
+//!
+//! 実データ配線（`current_items` → モデル → ビュー）と既存 ListView/TreeView の差し替えは #494
 //! （Phase G）のスコープで、ここでは独立した検証経路に留める。
 //!
 //! [roles_updater]: crate::application::roles_updater
 
-use super::{ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_VIEWPORT_CHANGED, ItemListView};
+use super::{
+    ILVN_EXPAND_NEEDED, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_VIEWPORT_CHANGED, ItemListView,
+    ViewMode,
+};
 use crate::application::item_model::FileItemModel;
 use crate::application::job_manager::JobId;
 use crate::application::roles_updater::{
     DefaultRoleResolver, RoleItem, RoleKind, RoleResolver, RoleValue, ViewId, ViewportRolesUpdater,
 };
+use crate::application::tree_item_model::TreeItemModel;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::presentation::dark_mode::{self, app_mode};
 use crate::presentation::theme::{Theme, ThemeMode};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
@@ -58,10 +72,11 @@ const DEMO_CHILD_ID: i32 = 1;
 /// `wparam` = アイテム index、`lparam` = 解決済み iIcon。
 const WM_APP_DEMO_ROLE_RESOLVED: u32 = WM_APP + 1;
 
-/// ホスト窓が保持するデモ全体の状態。`GWLP_USERDATA` に `Box` で格納する。
-struct DemoState {
-    /// 検証対象のビュー。
-    view: ItemListView,
+/// Tree モードで子を生成する最大の深さ（これ以上はファイルのみ）。
+const TREE_MAX_DEPTH: usize = 5;
+
+/// List モードの非同期アイコン解決パイプライン。
+struct RolesPipeline {
     /// 可視範囲ロール解決の中央管理。
     updater: ViewportRolesUpdater,
     /// ロール解決対象のビュー ID。
@@ -72,23 +87,34 @@ struct DemoState {
     job_counter: u64,
 }
 
+/// ホスト窓が保持するデモ全体の状態。`GWLP_USERDATA` に `Box` で格納する。
+struct DemoState {
+    /// 検証対象のビュー。
+    view: ItemListView,
+    /// List モードのアイコン解決パイプライン。Tree モードでは `None`。
+    roles: Option<RolesPipeline>,
+}
+
 impl DemoState {
-    /// スクロール開始: 新規投入を止める。
+    /// スクロール開始: 新規投入を止める（List モードのみ）。
     fn pause(&mut self) {
-        self.updater.pause(self.view_id);
+        if let Some(roles) = self.roles.as_mut() {
+            roles.updater.pause(roles.view_id);
+        }
     }
 
-    /// 現在の可視範囲で未解決アイテムを投入する。
+    /// 現在の可視範囲で未解決アイテムを投入する（List モードのみ）。
     fn submit_current_viewport(&mut self) {
         let range = self.view.viewport_range();
-        // `updater` と `tx`/`job_counter` を分割借用して submitter から触れるようにする。
-        let DemoState {
+        let Some(roles) = self.roles.as_mut() else {
+            return;
+        };
+        let RolesPipeline {
             ref mut updater,
             ref tx,
             ref mut job_counter,
             view_id,
-            ..
-        } = *self;
+        } = *roles;
         updater.update_viewport(
             view_id,
             range,
@@ -97,16 +123,15 @@ impl DemoState {
         );
     }
 
-    /// スクロール停止: 投入を再開し、最新の可視範囲で再投入する。
+    /// スクロール停止: 投入を再開し、最新の可視範囲で再投入する（List モードのみ）。
     fn resume_and_submit(&mut self) {
-        {
-            let DemoState {
+        if let Some(roles) = self.roles.as_mut() {
+            let RolesPipeline {
                 ref mut updater,
                 ref tx,
                 ref mut job_counter,
                 view_id,
-                ..
-            } = *self;
+            } = *roles;
             updater.resume(
                 view_id,
                 |item, _kind| submit_job(tx, job_counter, item),
@@ -114,6 +139,17 @@ impl DemoState {
             );
         }
         self.submit_current_viewport();
+    }
+
+    /// Tree モードの遅延 populate。展開待ちノードの子を合成して取り付ける。
+    fn populate_pending_expand(&self) {
+        let Some(node) = self.view.take_pending_expand() else {
+            return;
+        };
+        let Some(path) = self.view.node_load_path(node) else {
+            return;
+        };
+        self.view.set_children(node, gen_tree_children(&path));
     }
 }
 
@@ -132,17 +168,17 @@ unsafe fn demo_state_mut<'a>(hwnd: HWND) -> Option<&'a mut DemoState> {
 
 /// デモ窓を開いてメッセージループを回す。窓を閉じると戻る。
 ///
-/// テーマは環境変数 `NEXTFILER_ITEMLISTVIEW` の値で選ぶ:
-/// `dark` = ダーク固定 / `light` = ライト固定 / それ以外（`1` 等）= システム追随。
+/// テーマ・モードは環境変数 `NEXTFILER_ITEMLISTVIEW` の値で選ぶ:
+/// `tree` を含む = Tree モード（テーマはシステム追随）。それ以外は List モードで、
+/// `dark` = ダーク固定 / `light` = ライト固定 / その他（`1` 等）= システム追随。
 pub fn run_demo() -> Result<(), windows::core::Error> {
     ensure_host_class();
 
+    let raw = std::env::var("NEXTFILER_ITEMLISTVIEW").unwrap_or_default();
+    let tree = raw.contains("tree");
+
     let mut theme = Theme::new(&None);
-    theme.mode = ThemeMode::from(
-        std::env::var("NEXTFILER_ITEMLISTVIEW")
-            .unwrap_or_default()
-            .as_str(),
-    );
+    theme.mode = ThemeMode::from(raw.as_str());
     let is_dark = theme.get_current_mode() == ThemeMode::Dark;
     // 標準スクロールバー等の非クライアントがダークを許可するようアプリモードを先に設定する。
     dark_mode::set_preferred_app_mode(if is_dark {
@@ -151,11 +187,17 @@ pub fn run_demo() -> Result<(), windows::core::Error> {
         app_mode::FORCE_LIGHT
     });
 
+    let title = if tree {
+        w!("ItemListView Demo (#493 tree mode)")
+    } else {
+        w!("ItemListView Demo (#492 async icons)")
+    };
+
     let host = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             w!("NextFilerItemListViewDemoHost"),
-            w!("ItemListView Demo (#492 async icons)"),
+            title,
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -170,25 +212,11 @@ pub fn run_demo() -> Result<(), windows::core::Error> {
 
     theme.apply_dark_titlebar(host);
 
-    // モデル用の合成アイテムと、ロール解決の入力 RoleItem を作る。
-    let items = build_items(HOST_ITEM_COUNT);
-    let role_items = build_role_items(&items);
-
-    // 所有モデル（Vec を保持）をビューへ渡す。ビューがモデルを所有するため寿命管理は不要。
-    let view = ItemListView::new(host, DEMO_CHILD_ID, &theme)?;
-    view.set_model(Box::new(FileItemModel::new(items)));
-
-    // ロール解決パイプラインを組み立て、ホスト窓へ格納する（子のリサイズ通知より前に必須）。
-    let tx = spawn_resolver_worker(host);
-    let mut updater = ViewportRolesUpdater::new();
-    updater.set_items(DEMO_VIEW_ID, role_items, |_| {});
-    let demo = Box::new(DemoState {
-        view,
-        updater,
-        view_id: DEMO_VIEW_ID,
-        tx,
-        job_counter: 1,
-    });
+    let demo = if tree {
+        build_tree_demo(host, &theme)?
+    } else {
+        build_list_demo(host, &theme)?
+    };
     unsafe {
         SetWindowLongPtrW(host, GWLP_USERDATA, Box::into_raw(demo) as isize);
     }
@@ -217,6 +245,35 @@ pub fn run_demo() -> Result<(), windows::core::Error> {
     }
 
     Ok(())
+}
+
+/// List モードのデモ状態（10 万件＋非同期アイコン解決パイプライン）を組み立てる。
+fn build_list_demo(host: HWND, theme: &Theme) -> Result<Box<DemoState>, windows::core::Error> {
+    let items = build_items(HOST_ITEM_COUNT);
+    let role_items = build_role_items(&items);
+
+    let view = ItemListView::new(host, DEMO_CHILD_ID, theme)?;
+    view.set_model(Box::new(FileItemModel::new(items)));
+
+    let tx = spawn_resolver_worker(host);
+    let mut updater = ViewportRolesUpdater::new();
+    updater.set_items(DEMO_VIEW_ID, role_items, |_| {});
+    Ok(Box::new(DemoState {
+        view,
+        roles: Some(RolesPipeline {
+            updater,
+            view_id: DEMO_VIEW_ID,
+            tx,
+            job_counter: 1,
+        }),
+    }))
+}
+
+/// Tree モードのデモ状態（合成ツリー＋遅延 populate）を組み立てる。アイコン解決は使わない。
+fn build_tree_demo(host: HWND, theme: &Theme) -> Result<Box<DemoState>, windows::core::Error> {
+    let view = ItemListView::new_with_mode(host, DEMO_CHILD_ID, theme, ViewMode::Tree)?;
+    view.set_model(Box::new(TreeItemModel::new(build_tree_roots())));
+    Ok(Box::new(DemoState { view, roles: None }))
 }
 
 /// ワーカースレッドを起動し、解決対象 `RoleItem` を送る送信端を返す。
@@ -280,7 +337,7 @@ unsafe extern "system" fn host_wnd_proc(
                 LRESULT(0)
             }
             WM_NOTIFY => {
-                // 子ビューからのスクロール/可視範囲通知でロール解決を駆動する。
+                // 子ビューからの通知でロール解決（List）/ 遅延 populate（Tree）を駆動する。
                 let nmhdr = lparam.0 as *const NMHDR;
                 if !nmhdr.is_null() {
                     let code = (*nmhdr).code;
@@ -289,6 +346,7 @@ unsafe extern "system" fn host_wnd_proc(
                             ILVN_SCROLL_BEGIN => demo.pause(),
                             ILVN_SCROLL_END => demo.resume_and_submit(),
                             ILVN_VIEWPORT_CHANGED => demo.submit_current_viewport(),
+                            ILVN_EXPAND_NEEDED => demo.populate_pending_expand(),
                             _ => {}
                         }
                     }
@@ -298,14 +356,14 @@ unsafe extern "system" fn host_wnd_proc(
             WM_APP_DEMO_ROLE_RESOLVED => {
                 let index = wparam.0;
                 let icon = lparam.0 as i32;
-                if let Some(demo) = demo_state_mut(hwnd) {
+                if let Some(demo) = demo_state_mut(hwnd)
+                    && let Some(roles) = demo.roles.as_mut()
                     // 古い結果（範囲外で破棄済み）は mark_resolved が false を返す。
-                    if demo
+                    && roles
                         .updater
-                        .mark_resolved(demo.view_id, index, RoleKind::Icon)
-                    {
-                        demo.view.apply_resolved_icon(index, icon);
-                    }
+                        .mark_resolved(roles.view_id, index, RoleKind::Icon)
+                {
+                    demo.view.apply_resolved_icon(index, icon);
                 }
                 LRESULT(0)
             }
@@ -378,4 +436,45 @@ fn build_items(count: usize) -> Vec<FileItem> {
         }
     }
     items
+}
+
+/// Tree モードのルートノード群（フォルダー 6 個）を作る。
+fn build_tree_roots() -> Vec<FileItem> {
+    (0..6)
+        .map(|i| {
+            let name = format!("node_{i}");
+            let path = PathBuf::from(&name);
+            FileItem::new(name, path, FileType::Directory, 0, None, 0)
+        })
+        .collect()
+}
+
+/// 遅延 populate で `parent` の子を合成する。`TREE_MAX_DEPTH` 未満ではサブフォルダー 3 個＋
+/// ファイル 2 個、最大深さ以上ではファイルのみを返す。深さはパスのコンポーネント数で測る。
+fn gen_tree_children(parent: &Path) -> Vec<FileItem> {
+    let depth = parent.components().count();
+    let mut children = Vec::new();
+    if depth < TREE_MAX_DEPTH {
+        for i in 0..3 {
+            let name = format!("dir_{depth}_{i}");
+            let path = parent.join(&name);
+            children.push(FileItem::new(name, path, FileType::Directory, 0, None, 0));
+        }
+    }
+    let exts = ["txt", "rs", "png", "md"];
+    for i in 0..2 {
+        let ext = exts[(depth + i) % exts.len()];
+        let name = format!("file_{depth}_{i}.{ext}");
+        let path = parent.join(&name);
+        let size = ((depth as u64 + 1) * 1000 + i as u64) % 5_000_000;
+        children.push(FileItem::new(
+            name,
+            path,
+            FileType::File,
+            size,
+            Some(UNIX_EPOCH + Duration::from_secs(1_600_000_000)),
+            0,
+        ));
+    }
+    children
 }

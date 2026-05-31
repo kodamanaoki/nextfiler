@@ -16,12 +16,14 @@
 
 use crate::application::item_model::ItemModel;
 use crate::application::roles_updater::ViewportRange;
+use crate::domain::file_system::FileItem;
 use crate::presentation::icon_helper;
 use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
 use crate::presentation::itemviews::layouter::{Column, ColumnSpec, LayoutMetrics, Layouter};
 use crate::presentation::itemviews::selection_manager::SelectionManager;
 use crate::presentation::theme::{Theme, ThemeMode};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Once;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -29,24 +31,26 @@ use windows::Win32::Graphics::Gdi::{
     BACKGROUND_MODE, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
     CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
     DeleteDC, DeleteObject, DrawFocusRect, DrawTextW, EndPaint, FillRect, HFONT, HGDIOBJ, HPEN,
-    IntersectClipRect, PAINTSTRUCT, PS_SOLID, Polyline, SRCCOPY, SelectClipRgn, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    IntersectClipRect, PAINTSTRUCT, PS_SOLID, Polygon, Polyline, SRCCOPY, SelectClipRgn,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw, NMHDR, SetScrollInfo, SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_DOWN, VK_END, VK_HOME, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_SPACE, VK_UP,
+    GetKeyState, SetFocus, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT,
+    VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-    GetParent, GetWindowLongPtrW, HMENU, KillTimer, MoveWindow, RegisterClassW, SB_BOTTOM,
-    SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP,
-    SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, SendMessageW,
-    SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT,
-    WM_SIZE, WM_TIMER, WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
+    CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+    GetClientRect, GetParent, GetWindowLongPtrW, HMENU, KillTimer, MoveWindow, RegisterClassW,
+    SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
+    SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW,
+    SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_SIZE, WM_TIMER, WM_VSCROLL, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -96,11 +100,23 @@ pub const ILVN_SCROLL_BEGIN: u32 = 0x1B00;
 pub const ILVN_SCROLL_END: u32 = 0x1B01;
 /// 可視範囲の変化（スクロール中・リサイズ）。親は現在の可視範囲で `update_viewport` する。
 pub const ILVN_VIEWPORT_CHANGED: u32 = 0x1B02;
+/// ツリーモードでノードが展開されたが子が未ロード。親は [`ItemListView::take_pending_expand`] で
+/// ノードハンドルを取り出し、子を取得して [`ItemListView::set_children`] で戻す（遅延 populate）。
+pub const ILVN_EXPAND_NEEDED: u32 = 0x1B03;
 
 /// スクロール停止を検出する `SetTimer` の ID。
 const SCROLL_END_TIMER_ID: usize = 1;
 /// 最後のスクロール操作から `ILVN_SCROLL_END` を送るまでの遅延（ミリ秒）。
 const SCROLL_END_DELAY_MS: u32 = 120;
+
+/// ビューの表示モード。
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ViewMode {
+    /// details 一覧（ヘッダー＋複数列＋チェックボックス）。
+    List,
+    /// 階層ツリー（ヘッダー無し・名前 1 列・インデント＋展開トグル）。現行の左ペイン TreeView 相当。
+    Tree,
+}
 
 // ============================================================
 // 配色
@@ -170,6 +186,8 @@ struct ViewState {
     headers: Vec<String>,
     /// 現在のクライアント高（ヘッダー込み, px）。スクロールバーのページ算出に使う。
     viewport_height: i32,
+    /// 現在のクライアント幅（px）。ツリーモードで名前列をフル幅に追従させるのに使う。
+    client_width: i32,
     /// 現在の DPI。
     dpi: u32,
     /// 配色。
@@ -186,6 +204,11 @@ struct ViewState {
     ctrl_id: i32,
     /// スクロール中か（`ILVN_SCROLL_BEGIN`/`END` の二重送出防止）。
     scrolling: bool,
+    /// 表示モード（List / Tree）。
+    mode: ViewMode,
+    /// ツリーモードで展開され子取得待ちのノードハンドル（[`ItemModel::pending_load`] 由来）。
+    /// 親が `ILVN_EXPAND_NEEDED` を受けて [`ItemListView::take_pending_expand`] で取り出す。
+    pending_expand: Option<usize>,
 }
 
 impl ViewState {
@@ -225,6 +248,47 @@ fn build_metrics(dpi: u32) -> LayoutMetrics {
             },
         ],
     }
+}
+
+/// ツリーモードの列定義を作る。ヘッダー無し（`header_height = 0`）・名前 1 列のみ。
+/// 名前列の幅はクライアント幅へ追従させるため、初期値を入れておき `WM_SIZE` で更新する。
+fn build_tree_metrics(dpi: u32) -> LayoutMetrics {
+    let scale = |v: i32| v * dpi as i32 / 96;
+    LayoutMetrics {
+        row_height: scale(ROW_HEIGHT),
+        header_height: 0,
+        indent_per_level: scale(INDENT_PER_LEVEL),
+        columns: vec![ColumnSpec {
+            column: Column::Name,
+            width: scale(COL_NAME_WIDTH),
+            right_aligned: false,
+        }],
+    }
+}
+
+/// モードに応じた列定義を作る。
+fn build_metrics_for(mode: ViewMode, dpi: u32) -> LayoutMetrics {
+    match mode {
+        ViewMode::List => build_metrics(dpi),
+        ViewMode::Tree => build_tree_metrics(dpi),
+    }
+}
+
+/// ツリーモードのとき、唯一の名前列をクライアント幅へ追従させる（行がフル幅に広がる）。
+/// クライアント幅未確定時はスケール後の既定幅を使う。List モードでは何もしない。
+fn sync_tree_column_width(state: &mut ViewState) {
+    if state.mode != ViewMode::Tree {
+        return;
+    }
+    let width = if state.client_width > 0 {
+        state.client_width
+    } else {
+        COL_NAME_WIDTH * state.dpi as i32 / 96
+    };
+    if let Some(col) = state.metrics.columns.first_mut() {
+        col.width = width;
+    }
+    state.layouter.set_columns(state.metrics.columns.clone());
 }
 
 /// 列のローカライズ済みヘッダーラベル。
@@ -270,13 +334,28 @@ pub struct ItemListView {
 }
 
 impl ItemListView {
-    /// 親ウィンドウの子として生成する。`id` は子ウィンドウ ID（`HMENU` 兼用）。
+    /// details 一覧モードの子ウィンドウを生成する。`id` は子ウィンドウ ID（`HMENU` 兼用）。
     pub fn new(parent: HWND, id: i32, theme: &Theme) -> Result<Self, windows::core::Error> {
+        Self::new_with_mode(parent, id, theme, ViewMode::List)
+    }
+
+    /// ツリーモードの子ウィンドウを生成する（ヘッダー無し・名前 1 列・展開トグル）。
+    pub fn new_tree(parent: HWND, id: i32, theme: &Theme) -> Result<Self, windows::core::Error> {
+        Self::new_with_mode(parent, id, theme, ViewMode::Tree)
+    }
+
+    /// 表示モードを指定して子ウィンドウを生成する。
+    pub fn new_with_mode(
+        parent: HWND,
+        id: i32,
+        theme: &Theme,
+        mode: ViewMode,
+    ) -> Result<Self, windows::core::Error> {
         ensure_class_registered();
 
         let dpi = current_dpi(parent);
         let is_dark = theme.get_current_mode() == ThemeMode::Dark;
-        let metrics = build_metrics(dpi);
+        let metrics = build_metrics_for(mode, dpi);
         let headers = metrics
             .columns
             .iter()
@@ -291,6 +370,7 @@ impl ItemListView {
             metrics,
             headers,
             viewport_height: 0,
+            client_width: 0,
             dpi,
             palette: Palette::for_mode(is_dark),
             font,
@@ -298,6 +378,8 @@ impl ItemListView {
             icon_overrides: HashMap::new(),
             ctrl_id: id,
             scrolling: false,
+            mode,
+            pending_expand: None,
         });
 
         let style = WS_CHILD.0 | WS_VISIBLE.0 | WS_VSCROLL.0 | WS_CLIPSIBLINGS.0;
@@ -371,7 +453,7 @@ impl ItemListView {
 
         // 件数・スクロール量・ビューポート高を保ったまま新しい DPI でレイアウトを作り直す。
         let count = state.model.as_ref().map_or(0, |m| m.count());
-        let metrics = build_metrics(dpi);
+        let metrics = build_metrics_for(state.mode, dpi);
         let mut layouter = Layouter::new(metrics.clone());
         layouter.set_item_count(count);
         layouter.set_viewport_height(state.viewport_height);
@@ -386,6 +468,8 @@ impl ItemListView {
         state.layouter = layouter;
         state.dpi = dpi;
         state.palette = Palette::for_mode(is_dark);
+        // ツリーモードは名前列をクライアント幅へ追従させる（DPI 変更で列幅が変わるため）。
+        sync_tree_column_width(state);
 
         if let Ok(font) = create_font(theme, dpi) {
             let old = std::mem::replace(&mut state.font, font);
@@ -426,6 +510,41 @@ impl ItemListView {
         };
         let (start, end) = state.layouter.visible_range();
         ViewportRange { start, end }
+    }
+
+    /// ツリーモードで展開され子取得待ちのノードハンドルを取り出す（取り出すとクリアする）。
+    ///
+    /// 親は `ILVN_EXPAND_NEEDED` 通知を受けてこれを呼び、[`Self::node_load_path`] で取得元パスを
+    /// 得て子を列挙し、[`Self::set_children`] で戻す（遅延 populate）。
+    pub fn take_pending_expand(&self) -> Option<usize> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.pending_expand.take()
+    }
+
+    /// ノードハンドル `node` の子取得に使うパス。[`Self::take_pending_expand`] が返した値を渡す。
+    pub fn node_load_path(&self, node: usize) -> Option<PathBuf> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.model.as_deref().and_then(|m| m.node_load_path(node))
+    }
+
+    /// 遅延取得した子 `children` をノード `node` に取り付けてツリーを更新する。
+    ///
+    /// 件数変化に合わせてレイアウタ・選択・スクロールバーを更新し、再描画する。
+    pub fn set_children(&self, node: usize, children: Vec<FileItem>) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let count = {
+            let Some(model) = state.model.as_deref_mut() else {
+                return;
+            };
+            model.set_children(node, children);
+            model.count()
+        };
+        state.layouter.set_item_count(count);
+        state.selection.set_count(count);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
     }
 
     /// 非同期に解決された実アイコンを 1 行へ反映する（解決完了時に親から呼ぶ）。
@@ -482,6 +601,8 @@ fn ensure_class_registered() {
         let instance =
             windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap_or_default();
         let wc = windows::Win32::UI::WindowsAndMessaging::WNDCLASSW {
+            // ツリーノードのダブルクリック展開を受けるため `CS_DBLCLKS` を付ける。
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS_NAME,
@@ -591,9 +712,13 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_SIZE => {
                 if let Some(state) = state_mut(hwnd) {
+                    let width = (lparam.0 & 0xFFFF) as i32;
                     let height = ((lparam.0 >> 16) & 0xFFFF) as i32;
                     state.viewport_height = height;
+                    state.client_width = width;
                     state.layouter.set_viewport_height(height);
+                    // ツリーモードは名前列をクライアント幅へ追従させる。
+                    sync_tree_column_width(state);
                     update_scrollbar(hwnd, state);
                 }
                 // リサイズで可視範囲が変わる。スクロールではないので scrolling は触らない。
@@ -633,7 +758,19 @@ unsafe extern "system" fn wnd_proc(
                     let shift = wparam.0 & MK_SHIFT_BIT != 0;
                     handle_click(hwnd, state, x, y, ctrl, shift);
                 }
+                // 借用を手放してからツリー展開要求（遅延 populate）を親へ通知する。
+                notify_expand_if_pending(hwnd);
                 // クリック（Shift 範囲選択等）でフォーカス追従スクロールが起き得るため通知。
+                notify_viewport_changed(hwnd);
+                LRESULT(0)
+            }
+            WM_LBUTTONDBLCLK => {
+                if let Some(state) = state_mut(hwnd) {
+                    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    handle_dblclick(hwnd, state, x, y);
+                }
+                notify_expand_if_pending(hwnd);
                 notify_viewport_changed(hwnd);
                 LRESULT(0)
             }
@@ -641,6 +778,8 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(state) = state_mut(hwnd) {
                     handle_keydown(hwnd, state, wparam.0 as u16);
                 }
+                // 借用を手放してからツリー展開要求（遅延 populate）を親へ通知する。
+                notify_expand_if_pending(hwnd);
                 // 矢印・PageUp/Down 等でスクロールし可視範囲が変わり得るため通知。
                 notify_viewport_changed(hwnd);
                 LRESULT(0)
@@ -794,6 +933,26 @@ fn notify_viewport_changed(hwnd: HWND) {
 
 /// 左クリックを選択操作へ変換する。チェックボックス領域・行・余白を判別する。
 fn handle_click(hwnd: HWND, state: &mut ViewState, x: i32, y: i32, ctrl: bool, shift: bool) {
+    // ツリーモード: 展開トグル領域なら展開/折り畳み、それ以外は単独選択（複数選択しない）。
+    if state.mode == ViewMode::Tree {
+        match state.layouter.hit_test(x, y) {
+            Some(index) => {
+                if click_in_expander(state, index, x, y) {
+                    on_tree_toggle(hwnd, state, index);
+                } else {
+                    let outcome =
+                        ItemListController::on_row_click(&mut state.selection, index, false, false);
+                    apply_outcome(hwnd, state, outcome);
+                }
+            }
+            None => {
+                let outcome = ItemListController::on_empty_click(&mut state.selection);
+                apply_outcome(hwnd, state, outcome);
+            }
+        }
+        return;
+    }
+
     let outcome = match state.layouter.hit_test(x, y) {
         Some(index) => {
             if click_in_checkbox(state, index, x, y) {
@@ -827,6 +986,88 @@ fn click_in_checkbox(state: &ViewState, index: usize, x: i32, y: i32) -> bool {
     x >= cb.left && x < cb.right && y >= cb.top && y < cb.bottom
 }
 
+/// ツリーモードで、クリック座標が行 `index` の展開トグル glyph 内かを返す。
+/// 展開不可（ファイル）ノードでは常に `false`。
+fn click_in_expander(state: &ViewState, index: usize, x: i32, y: i32) -> bool {
+    let Some(row_rect) = state.layouter.row_rect(index) else {
+        return false;
+    };
+    let Some(roles) = state.model.as_deref().and_then(|m| m.data(index)) else {
+        return false;
+    };
+    if !roles.expandable {
+        return false;
+    }
+    let indent = state.layouter.indent_x(roles.level);
+    let g = checkbox_rect(state, 0, row_rect.y, row_rect.height, indent);
+    x >= g.left && x < g.right && y >= g.top && y < g.bottom
+}
+
+/// ツリーモードのダブルクリック。展開可能ノードのラベル/アイコン領域なら展開/折り畳みをトグルする。
+///
+/// トグル glyph 上のダブルクリックは除外する。glyph 上は先行する `WM_LBUTTONDOWN`
+/// （[`handle_click`]→[`on_tree_toggle`]）が既に 1 回トグルしており、ここで再トグルすると
+/// 「開いてすぐ閉じる」になってしまうため。
+fn handle_dblclick(hwnd: HWND, state: &mut ViewState, x: i32, y: i32) {
+    if state.mode != ViewMode::Tree {
+        return;
+    }
+    let Some(index) = state.layouter.hit_test(x, y) else {
+        return;
+    };
+    if click_in_expander(state, index, x, y) {
+        return;
+    }
+    let expandable = state
+        .model
+        .as_deref()
+        .and_then(|m| m.data(index))
+        .is_some_and(|r| r.expandable);
+    if expandable {
+        on_tree_toggle(hwnd, state, index);
+    }
+}
+
+/// ツリーモードでノード `index` の展開状態をトグルする。件数変化に伴いレイアウタ・選択・
+/// スクロールバーを更新し、トグル行を単独選択する。展開で子が未ロードなら `pending_expand`
+/// を立てる（親への `ILVN_EXPAND_NEEDED` 通知は借用を手放した後に [`notify_expand_if_pending`]
+/// が行う）。
+fn on_tree_toggle(hwnd: HWND, state: &mut ViewState, index: usize) {
+    let (count, pending) = {
+        let Some(model) = state.model.as_deref_mut() else {
+            return;
+        };
+        let was = model.is_expanded(index);
+        model.set_expanded(index, !was);
+        // 展開（折り畳みではない）かつ子未ロードのときだけロード要求を立てる。
+        let pending = if was { None } else { model.pending_load(index) };
+        (model.count(), pending)
+    };
+    state.layouter.set_item_count(count);
+    state.selection.set_count(count);
+    state.selection.select_single(index);
+    state.pending_expand = pending;
+    update_scrollbar(hwnd, state);
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// `pending_expand` が立っていれば親へ `ILVN_EXPAND_NEEDED` を送る。`ViewState` の借用を
+/// 必ず手放してから呼ぶこと（親ハンドラが `take_pending_expand` / `set_children` で再借用するため）。
+fn notify_expand_if_pending(hwnd: HWND) {
+    let ctrl_id = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        if state.pending_expand.is_none() {
+            return;
+        }
+        state.ctrl_id
+    };
+    notify_parent(hwnd, ctrl_id, ILVN_EXPAND_NEEDED);
+}
+
 /// 仮想キーコードをキーボード操作へ変換し選択状態へ反映する。
 ///
 /// **本ビュー内でのキー処理は Phase D のデモ検証用の足場**で、割り当ては現行アプリの
@@ -834,6 +1075,11 @@ fn click_in_checkbox(state: &ViewState, index: usize, x: i32, y: i32) -> bool {
 /// `Ctrl+A` はインクリメンタルサーチ用に予約＝ここでは扱わない）。実アプリへの統合（#494
 /// Phase G）では、ビューがキーを直接掴むのではなく keyboard 層がプリミティブを呼ぶ形にする。
 fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
+    if state.mode == ViewMode::Tree {
+        handle_tree_keydown(hwnd, state, vk);
+        return;
+    }
+
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     let row_h = state.metrics.row_height;
     let page = if row_h > 0 {
@@ -859,6 +1105,91 @@ fn handle_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
         return;
     };
     apply_outcome(hwnd, state, outcome);
+}
+
+/// ツリーモードのキー操作。←/→で折畳/展開・親子移動、Home/End/矢印/PageUp/Down でフォーカス移動。
+fn handle_tree_keydown(hwnd: HWND, state: &mut ViewState, vk: u16) {
+    let row_h = state.metrics.row_height;
+    let page = if row_h > 0 {
+        (state.rows_viewport_height() / row_h).max(1) as usize
+    } else {
+        1
+    };
+
+    if vk == VK_LEFT.0 {
+        tree_collapse_or_parent(hwnd, state);
+    } else if vk == VK_RIGHT.0 {
+        tree_expand_or_child(hwnd, state);
+    } else if vk == VK_HOME.0 {
+        // ツリーでは Home は先頭ノードへ（List の全チェックトグルとは異なる）。
+        let outcome = ItemListController::on_nav(&mut state.selection, NavKey::Home, false, page);
+        apply_outcome(hwnd, state, outcome);
+    } else if let Some(nav) = nav_from_vk(vk) {
+        // ツリーは単独選択のため Shift 拡張は使わない。
+        let outcome = ItemListController::on_nav(&mut state.selection, nav, false, page);
+        apply_outcome(hwnd, state, outcome);
+    }
+}
+
+/// ← キー: 展開中なら折り畳み、折り畳み中（または末端）なら親ノードへフォーカス移動。
+fn tree_collapse_or_parent(hwnd: HWND, state: &mut ViewState) {
+    let Some(index) = state.selection.current() else {
+        return;
+    };
+    let expanded = state.model.as_deref().is_some_and(|m| m.is_expanded(index));
+    if expanded {
+        on_tree_toggle(hwnd, state, index);
+    } else if let Some(parent) = tree_parent_index(state, index) {
+        let outcome = ItemListController::on_row_click(&mut state.selection, parent, false, false);
+        apply_outcome(hwnd, state, outcome);
+    }
+}
+
+/// → キー: 折り畳み中の展開可能ノードなら展開、展開中なら先頭の子へフォーカス移動。
+fn tree_expand_or_child(hwnd: HWND, state: &mut ViewState) {
+    let Some(index) = state.selection.current() else {
+        return;
+    };
+    let Some(roles) = state.model.as_deref().and_then(|m| m.data(index)) else {
+        return;
+    };
+    if !roles.expandable {
+        return;
+    }
+    if !roles.expanded {
+        on_tree_toggle(hwnd, state, index);
+        return;
+    }
+    // 展開済み: 直後の行が子（level が大きい）ならそこへ移動する。
+    let next = index + 1;
+    let has_child = state
+        .model
+        .as_deref()
+        .and_then(|m| m.data(next))
+        .is_some_and(|r| r.level > roles.level);
+    if has_child {
+        let outcome = ItemListController::on_row_click(&mut state.selection, next, false, false);
+        apply_outcome(hwnd, state, outcome);
+    }
+}
+
+/// 可視リスト上で `index` の親ノード（直前にある level の小さい行）の表示順 index を返す。
+fn tree_parent_index(state: &ViewState, index: usize) -> Option<usize> {
+    let model = state.model.as_deref()?;
+    let level = model.data(index)?.level;
+    if level == 0 {
+        return None;
+    }
+    let mut i = index;
+    while i > 0 {
+        i -= 1;
+        if let Some(r) = model.data(i)
+            && r.level < level
+        {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// 矢印・End・PageUp/Down の仮想キーを [`NavKey`] へ。それ以外は `None`。
@@ -919,8 +1250,10 @@ fn paint(hwnd: HWND, state: &ViewState) {
         let old_font = SelectObject(mem_dc, state.font.into());
         SetBkMode(mem_dc, BACKGROUND_MODE(TRANSPARENT.0));
 
-        // ヘッダーを先に描く。
-        draw_header(mem_dc, state, width);
+        // ヘッダーを先に描く（ツリーモードはヘッダー無しなので省略）。
+        if state.metrics.header_height > 0 {
+            draw_header(mem_dc, state, width);
+        }
 
         // 行はヘッダーより下にだけ描く（クリップ）。
         let header_h = state.metrics.header_height;
@@ -1033,10 +1366,17 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState) {
             let mut x = 0;
             for spec in &state.metrics.columns {
                 if spec.column == Column::Name {
-                    // チェックボックス → アイコン → 名前。
+                    // 名前列の先頭: List はチェックボックス、Tree は展開トグル。
                     let indent = state.layouter.indent_x(roles.level);
-                    let cb = checkbox_rect(state, x, row_y, row_h, indent);
-                    draw_checkbox(hdc, cb, state.selection.is_checked(index), state.palette);
+                    let glyph = checkbox_rect(state, x, row_y, row_h, indent);
+                    if state.mode == ViewMode::Tree {
+                        if roles.expandable {
+                            draw_expander(hdc, glyph, roles.expanded, state.palette);
+                        }
+                    } else {
+                        draw_checkbox(hdc, glyph, state.selection.is_checked(index), state.palette);
+                    }
+                    let cb = glyph;
                     let icon_x = cb.right + CELL_PADDING;
                     let icon_y = row_y + (row_h - icon_size) / 2;
                     let _ = ImageList_Draw(
@@ -1139,6 +1479,67 @@ fn draw_checkbox(
     }
 }
 
+/// ツリーの展開トグル（折り畳み = ▶ / 展開 = ▼）を `rect` 内に小さな塗り三角で描く。
+///
+/// `rect` はチェックボックスと共通の glyph 矩形で、ヒットテスト（[`click_in_expander`]）と一致する。
+fn draw_expander(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    rect: RECT,
+    expanded: bool,
+    palette: Palette,
+) {
+    unsafe {
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        let s = (w.min(h) * 6 / 10).max(4);
+        let cx = rect.left + w / 2;
+        let cy = rect.top + h / 2;
+        let half = s / 2;
+        let pts = if expanded {
+            // ▼ 下向き。
+            [
+                POINT {
+                    x: cx - half,
+                    y: cy - half,
+                },
+                POINT {
+                    x: cx + half,
+                    y: cy - half,
+                },
+                POINT {
+                    x: cx,
+                    y: cy + half,
+                },
+            ]
+        } else {
+            // ▶ 右向き。
+            [
+                POINT {
+                    x: cx - half,
+                    y: cy - half,
+                },
+                POINT {
+                    x: cx + half,
+                    y: cy,
+                },
+                POINT {
+                    x: cx - half,
+                    y: cy + half,
+                },
+            ]
+        };
+        let brush = CreateSolidBrush(palette.text);
+        let pen: HPEN = CreatePen(PS_SOLID, 1, palette.text);
+        let old_brush = SelectObject(hdc, brush.into());
+        let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+        let _ = Polygon(hdc, &pts);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(brush.into());
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+    }
+}
+
 /// 1 セルのテキストを単一行・垂直中央・末尾省略で描く。
 fn draw_text(
     hdc: windows::Win32::Graphics::Gdi::HDC,
@@ -1185,6 +1586,23 @@ mod tests {
         assert!(!m.columns[0].right_aligned);
         assert_eq!(m.columns[1].column, Column::Size);
         assert!(m.columns[1].right_aligned);
+    }
+
+    #[test]
+    fn tree_metrics_have_no_header_and_single_name_column() {
+        let m = build_tree_metrics(96);
+        assert_eq!(m.header_height, 0);
+        assert_eq!(m.row_height, ROW_HEIGHT);
+        assert_eq!(m.indent_per_level, INDENT_PER_LEVEL);
+        assert_eq!(m.columns.len(), 1);
+        assert_eq!(m.columns[0].column, Column::Name);
+        assert!(!m.columns[0].right_aligned);
+    }
+
+    #[test]
+    fn build_metrics_for_selects_mode() {
+        assert_eq!(build_metrics_for(ViewMode::List, 96).columns.len(), 4);
+        assert_eq!(build_metrics_for(ViewMode::Tree, 96).header_height, 0);
     }
 
     #[test]
