@@ -1003,7 +1003,11 @@ fn click_in_expander(state: &ViewState, index: usize, x: i32, y: i32) -> bool {
     x >= g.left && x < g.right && y >= g.top && y < g.bottom
 }
 
-/// ツリーモードのダブルクリック。展開可能ノードなら展開/折り畳みをトグルする。
+/// ツリーモードのダブルクリック。展開可能ノードのラベル/アイコン領域なら展開/折り畳みをトグルする。
+///
+/// トグル glyph 上のダブルクリックは除外する。glyph 上は先行する `WM_LBUTTONDOWN`
+/// （[`handle_click`]→[`on_tree_toggle`]）が既に 1 回トグルしており、ここで再トグルすると
+/// 「開いてすぐ閉じる」になってしまうため。
 fn handle_dblclick(hwnd: HWND, state: &mut ViewState, x: i32, y: i32) {
     if state.mode != ViewMode::Tree {
         return;
@@ -1011,6 +1015,9 @@ fn handle_dblclick(hwnd: HWND, state: &mut ViewState, x: i32, y: i32) {
     let Some(index) = state.layouter.hit_test(x, y) else {
         return;
     };
+    if click_in_expander(state, index, x, y) {
+        return;
+    }
     let expandable = state
         .model
         .as_deref()
