@@ -1,11 +1,17 @@
 use super::specs::{ListViewOperation, TabControlOperation};
+use crate::presentation::itemviews::item_list_view::ItemListView;
+use crate::presentation::theme::Theme;
 use windows::Win32::Foundation::HWND;
 
 /// UIコントロールを生成するための抽象インターフェース
 pub trait ViewFactory: Send + Sync {
-    /// ListView を生成する
-    fn create_list_view(&self, parent: HWND, id: i32)
-    -> anyhow::Result<Box<dyn ListViewOperation>>;
+    /// ListView（オーナードロー統一ビュー）を生成する。
+    fn create_list_view(
+        &self,
+        parent: HWND,
+        id: i32,
+        theme: &Theme,
+    ) -> anyhow::Result<Box<dyn ListViewOperation>>;
 
     /// TabControl を生成する
     fn create_tab_control(
@@ -22,8 +28,9 @@ impl ViewFactory for WindowsViewFactory {
         &self,
         parent: HWND,
         id: i32,
+        theme: &Theme,
     ) -> anyhow::Result<Box<dyn ListViewOperation>> {
-        let lv = crate::presentation::components::listview::ListView::new(parent, id)?;
+        let lv = ItemListView::new(parent, id, theme)?;
         Ok(Box::new(lv))
     }
 

@@ -211,6 +211,27 @@ pub(super) fn delete_all_items(handle: HWND) {
     }
 }
 
+/// 1 アイテムのアイコン（iImage）を差し替える（ロール解決完了時）。
+pub(super) fn set_list_view_icon(handle: HWND, index: i32, icon_index: i32) {
+    if handle.0.is_null() || index < 0 {
+        return;
+    }
+    unsafe {
+        let mut item = LVITEMW {
+            mask: LVIF_IMAGE,
+            iItem: index,
+            iImage: icon_index,
+            ..Default::default()
+        };
+        let _ = SendMessageW(
+            handle,
+            LVM_SETITEMW,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut item as *mut _ as isize)),
+        );
+    }
+}
+
 pub(super) fn invalidate(handle: HWND) {
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(handle), None, true);

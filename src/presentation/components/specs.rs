@@ -1,9 +1,21 @@
+use crate::application::item_model::ItemModel;
+use crate::application::roles_updater::ViewportRange;
 use crate::presentation::theme::Theme;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
-/// ListView操作の抽象インターフェース
+/// ListView 操作の抽象インターフェース（プレゼンテーション層のポート）。
+///
+/// アプリ層（pane_controller / command_handler / keyboard 等）はこのトレイト越しに
+/// リストビューを駆動する。本番実装はオーナードロー統一ビュー
+/// [`ItemListView`](crate::presentation::itemviews::item_list_view::ItemListView)。
+/// データは行単位の `add_item` ではなく [`ItemModel`] を `set_model` で渡す（#480）。
+///
+/// 選択の二系統語彙: ハイライト選択／フォーカス（`set_selected_item` /
+/// `get_selected_item_index(es)` / `get_focused_item_index` / `remove_selection_and_focus` /
+/// `clear_all_selection_and_focus`）と、ファイル操作の対象となるチェック集合
+/// （`is_selected` ＝チェック判定 / `toggle_selection` / `select_all` / `has_any_checked`）。
 pub trait ListViewOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
@@ -12,17 +24,14 @@ pub trait ListViewOperation {
     fn set_visible(&self, visible: bool);
     fn set_columns(&self, theme: &Theme);
     fn update_column_headers(&self, theme: &Theme);
-    fn add_item(
-        &self,
-        index: i32,
-        name: &str,
-        size: &str,
-        type_: &str,
-        modified: &str,
-        icon_index: i32,
-    );
-    fn set_item_state_image(&self, index: i32, image_index: i32);
-    fn delete_all_items(&self);
+    /// 表示するモデルを差し替える（一覧の反映）。ビューがモデルを所有する。
+    fn set_model(&self, model: Box<dyn ItemModel>);
+    /// 非同期に解決された実アイコンを 1 行へ反映する（`WM_APP_ROLE_RESOLVED` 受信時）。
+    fn apply_resolved_icon(&self, index: usize, icon: i32);
+    /// 現在の可視範囲（ロール解決の viewport 起動に使う）。
+    fn viewport_range(&self) -> ViewportRange {
+        ViewportRange::default()
+    }
     fn get_selected_item_index(&self) -> Option<i32>;
     fn get_selected_item_indices(&self) -> Vec<i32>;
     fn get_focused_item_index(&self) -> Option<i32>;

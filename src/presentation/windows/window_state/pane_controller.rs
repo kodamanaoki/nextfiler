@@ -1,36 +1,10 @@
 use super::{WindowState, layout_controller::LayoutController};
-use crate::application::item_model::{FileItemModel, ItemModel};
+use crate::application::item_model::FileItemModel;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Controls::{LVIF_IMAGE, LVITEMW, LVM_SETITEMW};
-use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
-
-/// 1 ListView アイテムのアイコンを差し替える（解決完了時に使用）。
-///
-/// 列挙直後は仮アイコン（[crate::presentation::icon_helper::placeholder_icon_index]）で描画しており、
-/// `RoleResolveJob` の結果を受けてここで `LVM_SETITEMW` を実行する。
-fn set_list_view_icon(handle: HWND, index: i32, icon_index: i32) {
-    if handle.0.is_null() || index < 0 {
-        return;
-    }
-    let mut item = LVITEMW {
-        mask: LVIF_IMAGE,
-        iItem: index,
-        iImage: icon_index,
-        ..Default::default()
-    };
-    unsafe {
-        let _ = SendMessageW(
-            handle,
-            LVM_SETITEMW,
-            Some(WPARAM(0)),
-            Some(LPARAM(&mut item as *mut _ as isize)),
-        );
-    }
-}
+use windows::Win32::Foundation::{HWND, LPARAM};
 
 pub struct PaneController;
 
@@ -129,27 +103,16 @@ impl PaneController {
                     SelectionStrategy::Restore(lv.get_selected_item_index())
                 };
 
-                lv.delete_all_items();
                 tab.current_items = items;
 
                 // 表示ロール（名前/サイズ/種別/日時/仮アイコン）の整形は ItemModel 層へ集約する
                 // (#480)。列挙直後は仮アイコンで先に描画し、可視範囲のロール解決ジョブ
                 // (`RoleResolveJob`) が完了したら `WM_APP_ROLE_RESOLVED` 経由で実アイコンへ
                 // 差し替える（#477）。FileItemModel は既定で入力順を保つため、FS/ジョブ層の
-                // ソート済みの並びをそのまま維持する。
-                let model = FileItemModel::new(&tab.current_items);
-                for i in 0..model.count() {
-                    let roles = model.data(i).expect("index < count() なので必ず Some");
-                    lv.add_item(
-                        i as i32,
-                        &roles.name,
-                        &roles.size_text,
-                        &roles.type_text,
-                        &roles.modified_text,
-                        roles.icon_index,
-                    );
-                    lv.set_item_state_image(i as i32, 0);
-                }
+                // ソート済みの並びをそのまま維持する。ビューがモデルを所有するため `current_items`
+                // を複製して渡す。
+                let model = FileItemModel::new(tab.current_items.clone());
+                lv.set_model(Box::new(model));
 
                 let index_to_select = strategy.determine_index(&tab.current_items);
 
@@ -188,7 +151,6 @@ impl PaneController {
         };
         let tab = pane.active_tab();
         let view_id = tab.view_id;
-        let lv_handle = tab.list_view.as_ref().map(|lv| lv.get_handle());
         let role_items: Vec<crate::application::roles_updater::RoleItem> = tab
             .current_items
             .iter()
@@ -208,8 +170,11 @@ impl PaneController {
             })
             .collect();
 
-        let viewport = lv_handle
-            .map(crate::presentation::components::listview::viewport::get_viewport_range)
+        let viewport = pane
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map(|lv| lv.viewport_range())
             .unwrap_or_default();
         Self::submit_role_jobs(state, view_id, Some(role_items), viewport);
     }
@@ -306,7 +271,7 @@ impl PaneController {
                 crate::application::roles_updater::RoleKind::Icon,
                 crate::application::roles_updater::RoleValue::Icon(icon),
             ) => {
-                set_list_view_icon(lv.get_handle(), index as i32, icon);
+                lv.apply_resolved_icon(index, icon);
             }
         }
     }
@@ -325,6 +290,22 @@ impl PaneController {
             .ui
             .roles_updater
             .clear(view_id, |id| jm.request_cancel(id));
+    }
+
+    /// ListView 可視範囲変化（スクロール中・リサイズ）: 現在の可視範囲で `update_viewport` する。
+    /// `ILVN_VIEWPORT_CHANGED` を受けて呼ぶ。
+    pub fn update_roles_viewport_for_active_tab(state: &mut WindowState, pane_index: usize) {
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        let view_id = pane.active_tab().view_id;
+        let viewport = pane
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map(|lv| lv.viewport_range())
+            .unwrap_or_default();
+        Self::submit_role_jobs(state, view_id, None, viewport);
     }
 
     /// ListView スクロール開始: 新規ロール解決投入を止める。
@@ -346,11 +327,7 @@ impl PaneController {
             .active_tab()
             .list_view
             .as_ref()
-            .map(|lv| {
-                crate::presentation::components::listview::viewport::get_viewport_range(
-                    lv.get_handle(),
-                )
-            })
+            .map(|lv| lv.viewport_range())
             .unwrap_or_default();
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
@@ -738,16 +715,11 @@ impl PaneController {
                 );
 
                 // Init ListView with ID 6 (LIST_VIEW_2)
-                if let Ok(boxed_lv) = state
-                    .services
-                    .view_factory
-                    .create_list_view(window, crate::presentation::constants::id::LIST_VIEW_2)
-                {
-                    boxed_lv.set_columns(&state.ui.theme_state.theme);
-                    if let Some(font) = state.ui.theme_state.h_font {
-                        boxed_lv.apply_theme(&state.ui.theme_state.theme, font);
-                    }
-
+                if let Ok(boxed_lv) = state.services.view_factory.create_list_view(
+                    window,
+                    crate::presentation::constants::id::LIST_VIEW_2,
+                    &state.ui.theme_state.theme,
+                ) {
                     pane.active_tab_mut().list_view = Some(boxed_lv);
                 }
 

@@ -1,6 +1,6 @@
-use crate::presentation::components::listview::ListView;
 use crate::presentation::components::specs::ListViewOperation;
 use crate::presentation::constants::id;
+use crate::presentation::itemviews::item_list_view::ItemListView;
 use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR};
@@ -43,14 +43,8 @@ pub unsafe fn handle(
         }
 
         // Create new ListView for the new tab
-        if let Ok(lv) = ListView::new(window, listview_id) {
+        if let Ok(lv) = ItemListView::new(window, listview_id, &state.ui.theme_state.theme) {
             let boxed_lv: Box<dyn ListViewOperation> = Box::new(lv);
-            boxed_lv.set_columns(&state.ui.theme_state.theme);
-            // Apply theme and font if possible
-            if let Some(font) = state.ui.theme_state.h_font {
-                boxed_lv.apply_theme(&state.ui.theme_state.theme, font);
-            }
-
             let pane = &mut state.ui.pane_manager.panes[pane_idx];
             pane.active_tab_mut().list_view = Some(boxed_lv);
             if let Some(lv_ref) = &pane.active_tab().list_view {
