@@ -145,6 +145,20 @@ impl SelectionManager {
         self.anchor = None;
     }
 
+    /// `index` 単独をハイライト選択から外す（チェックは保持）。
+    ///
+    /// `index` がフォーカス行・アンカーなら併せて解除する。ネイティブ ListView の
+    /// `remove_selection_and_focus`（`LVIS_SELECTED | LVIS_FOCUSED` を 1 行ぶん落とす）相当。
+    pub fn deselect(&mut self, index: usize) {
+        self.selected.remove(&index);
+        if self.current == Some(index) {
+            self.current = None;
+        }
+        if self.anchor == Some(index) {
+            self.anchor = None;
+        }
+    }
+
     // ---- チェック集合 ----
 
     /// `index` がチェックされているか。
@@ -263,6 +277,25 @@ mod tests {
         assert!(m.selected_indices().is_empty());
         assert_eq!(m.current(), None);
         assert!(m.is_checked(2));
+    }
+
+    #[test]
+    fn deselect_removes_index_and_clears_focus_anchor() {
+        let mut m = manager(10);
+        m.select_single(2); // current = anchor = 2
+        m.toggle_select(4); // current = anchor = 4, selected = {2,4}
+        // フォーカス・アンカーでない 2 を外す（current/anchor は 4 のまま）。
+        m.deselect(2);
+        assert_eq!(m.selected_indices(), vec![4]);
+        assert_eq!(m.current(), Some(4));
+        // フォーカス兼アンカーの 4 を外すと current/anchor も消える。
+        m.deselect(4);
+        assert!(m.selected_indices().is_empty());
+        assert_eq!(m.current(), None);
+        // チェックは保持される。
+        m.set_checked(3, true);
+        m.deselect(3);
+        assert!(m.is_checked(3));
     }
 
     #[test]

@@ -580,6 +580,153 @@ impl ItemListView {
             );
         }
     }
+
+    // ========================================================
+    // 選択 / フォーカス / チェックの公開 API（#480 Phase G-1）
+    //
+    // 実アプリ（pane_controller / command_handler / keyboard）が現行ネイティブ ListView の
+    // `ListViewOperation` 相当を呼べるよう、`SelectionManager` への操作を公開する。配線は
+    // 後続フェーズ（G-2/G-3）で行い、ここでは API のみを足す。意味論は `SelectionManager` の
+    // 二系統語彙に従う（selected = ハイライト選択 / checked = チェック集合）。
+    // ========================================================
+
+    /// ハイライト選択されている表示順インデックス（昇順）。
+    pub fn selected_indices(&self) -> Vec<usize> {
+        unsafe { state_mut(self.handle) }.map_or_else(Vec::new, |s| s.selection.selected_indices())
+    }
+
+    /// フォーカス行（現在行）。未確定なら `None`。
+    pub fn focused_index(&self) -> Option<usize> {
+        unsafe { state_mut(self.handle) }.and_then(|s| s.selection.current())
+    }
+
+    /// `index` がハイライト選択されているか。
+    pub fn is_selected(&self, index: usize) -> bool {
+        unsafe { state_mut(self.handle) }.is_some_and(|s| s.selection.is_selected(index))
+    }
+
+    /// アイテム総数。
+    pub fn item_count(&self) -> usize {
+        unsafe { state_mut(self.handle) }.map_or(0, |s| s.selection.count())
+    }
+
+    /// チェックが 1 つでもあるか。
+    pub fn has_any_checked(&self) -> bool {
+        unsafe { state_mut(self.handle) }.is_some_and(|s| s.selection.has_any_checked())
+    }
+
+    /// チェックされている表示順インデックス（昇順）。
+    pub fn checked_indices(&self) -> Vec<usize> {
+        unsafe { state_mut(self.handle) }.map_or_else(Vec::new, |s| s.selection.checked_indices())
+    }
+
+    /// `index` 単独をハイライト選択し、フォーカスを置く（他の選択は解除）。
+    pub fn set_selected(&self, index: usize) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        state.selection.select_single(index);
+        self.invalidate();
+    }
+
+    /// 全チェック / 全チェック解除（トグルではない）。`..` は常にチェックしない。
+    pub fn select_all(&self, select: bool) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        ItemListController::on_select_all(&mut state.selection, model, select);
+        self.invalidate();
+    }
+
+    /// `index` のチェックを反転する（選択は伴わない）。`..` は反転しない。
+    pub fn toggle_selection(&self, index: usize) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        ItemListController::on_toggle_check(&mut state.selection, model, index);
+        self.invalidate();
+    }
+
+    /// ハイライト選択とフォーカスをすべて解除する（チェックは保持）。
+    pub fn clear_selection_and_focus(&self) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        state.selection.clear_selection();
+        self.invalidate();
+    }
+
+    /// `index` 単独をハイライト選択・フォーカスから外す（チェックは保持）。
+    pub fn remove_selection_and_focus(&self, index: usize) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        state.selection.deselect(index);
+        self.invalidate();
+    }
+
+    /// `index` 行全体が見えるようにスクロールする。
+    pub fn ensure_visible(&self, index: usize) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let offset = state.layouter.offset_to_reveal(index);
+        if offset != state.layouter.scroll_offset() {
+            state.layouter.set_scroll_offset(offset);
+            sync_scroll_pos(self.handle, state); // スクロールバー反映＋再描画
+        }
+    }
+
+    /// 列定義（モードと現在の DPI に応じた列・幅・ラベル）を作り直して反映する。
+    ///
+    /// ネイティブ ListView の `set_columns(theme)` 相当。DPI は `state.dpi` を、ラベルは
+    /// `column_label`（`fl!`）を使うため引数は不要。ツリーモードは名前列をクライアント幅へ追従させる。
+    pub fn set_columns(&self) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let metrics = build_metrics_for(state.mode, state.dpi);
+        state.headers = metrics
+            .columns
+            .iter()
+            .map(|c| column_label(c.column))
+            .collect();
+        state.layouter.set_columns(metrics.columns.clone());
+        state.metrics = metrics;
+        sync_tree_column_width(state);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// 列ヘッダーのラベルだけを現在のロケールで作り直して再描画する。
+    ///
+    /// ネイティブ ListView の `update_column_headers(theme)` 相当（ロケール切替時）。列幅・列構成は
+    /// 変えない。引数 `theme` はネイティブでも未使用のため取らない。
+    pub fn update_column_headers(&self) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        state.headers = state
+            .metrics
+            .columns
+            .iter()
+            .map(|c| column_label(c.column))
+            .collect();
+        self.invalidate();
+    }
+
+    /// このビューへキーボードフォーカスを移す。
+    pub fn set_focus(&self) {
+        unsafe {
+            let _ = SetFocus(Some(self.handle));
+        }
+    }
 }
 
 impl Drop for ItemListView {

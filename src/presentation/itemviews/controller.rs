@@ -176,6 +176,30 @@ impl ItemListController {
             ensure_visible: None,
         }
     }
+
+    /// 全チェック / 全チェック解除（トグルではない）。`..` は常にチェックしない。
+    ///
+    /// 現行ネイティブ ListView の `select_all(select)`
+    /// （[`selection::select_all`](crate::presentation::components::listview)）相当。
+    pub fn on_select_all(sel: &mut SelectionManager, model: &dyn ItemModel, select: bool) {
+        for index in 0..sel.count() {
+            if select && is_protected(model, index) {
+                continue;
+            }
+            sel.set_checked(index, select);
+        }
+    }
+
+    /// `index` のチェックを反転する（選択は伴わない）。`..` は反転しない。
+    ///
+    /// 現行ネイティブ ListView の `toggle_selection(index)`
+    /// （[`selection::toggle_selection`](crate::presentation::components::listview)、実体はチェック反転）相当。
+    pub fn on_toggle_check(sel: &mut SelectionManager, model: &dyn ItemModel, index: usize) {
+        if is_protected(model, index) {
+            return;
+        }
+        sel.toggle_check(index);
+    }
 }
 
 #[cfg(test)]
@@ -347,6 +371,33 @@ mod tests {
         assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
         // もう一度で全解除。
         ItemListController::on_toggle_check_all(&mut sel, &m);
+        assert!(!sel.has_any_checked());
+    }
+
+    #[test]
+    fn select_all_checks_all_but_parent_and_clears() {
+        let (mut sel, m) = setup(4);
+        ItemListController::on_select_all(&mut sel, &m, true);
+        // ".."(0) 以外を全チェック。
+        assert_eq!(sel.checked_indices(), vec![1, 2, 3]);
+        // 解除は `..` 含め全件対象（保護は select 時のみ）。
+        ItemListController::on_select_all(&mut sel, &m, false);
+        assert!(!sel.has_any_checked());
+    }
+
+    #[test]
+    fn toggle_check_flips_without_selecting() {
+        let (mut sel, m) = setup(5);
+        ItemListController::on_toggle_check(&mut sel, &m, 2);
+        assert_eq!(sel.checked_indices(), vec![2]);
+        // 選択（フォーカス）は伴わない。
+        assert_eq!(sel.current(), None);
+        assert!(sel.selected_indices().is_empty());
+        // もう一度で外れる。
+        ItemListController::on_toggle_check(&mut sel, &m, 2);
+        assert!(!sel.has_any_checked());
+        // ".." は反転しない。
+        ItemListController::on_toggle_check(&mut sel, &m, 0);
         assert!(!sel.has_any_checked());
     }
 }
