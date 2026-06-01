@@ -53,6 +53,7 @@ pub struct TreeItemModel {
 
 impl TreeItemModel {
     /// ルート群を指定して生成する。各ルートはディレクトリなら展開可能・未ロード。
+    /// ルートは**与えた順序を保つ**（並べ替えない）。表示順ハンドルは [`Self::root_nodes`] が返す。
     pub fn new(roots: Vec<FileItem>) -> Self {
         let mut model = Self {
             nodes: Vec::new(),
@@ -96,11 +97,11 @@ impl TreeItemModel {
         });
     }
 
-    /// ルートと全ノードの子リストを現在のソート基準で並べ替える。
+    /// 全ノードの子リストを現在のソート基準で並べ替える。
+    ///
+    /// **ルートは並べ替えない**。ルートは呼び出し側が与えた意図的な順序（シェル名前空間ルートや
+    /// クラウドルートの固定配置）を保つ必要があるため。子（フォルダーの中身）のみソートする。
     fn sort_all(&mut self) {
-        let mut roots = std::mem::take(&mut self.roots);
-        self.sort_order(&mut roots);
-        self.roots = roots;
         for i in 0..self.nodes.len() {
             let mut children = std::mem::take(&mut self.nodes[i].children);
             self.sort_order(&mut children);
@@ -292,7 +293,11 @@ impl ItemModel for TreeItemModel {
     fn data(&self, index: usize) -> Option<ItemRoles> {
         let arena = self.arena_index(index)?;
         let node = &self.nodes[arena];
-        let mut roles = file_item_roles(&node.item, node.level, node.expandable, node.expanded);
+        // 展開トグル（▶）を出すか: ディレクトリで、かつ「未ロード（中身不明）」または
+        // 「ロード済みで子あり」のとき。ロード済みで子が 0 件なら末端として三角を出さない
+        // （ネイティブ TreeView と同じ）。
+        let has_expander = node.expandable && (!node.loaded || !node.children.is_empty());
+        let mut roles = file_item_roles(&node.item, node.level, has_expander, node.expanded);
         // 非同期解決済みの実アイコンがあれば placeholder へ優先適用する。
         if let Some(&icon) = self.icon_overrides.get(&arena) {
             roles.icon_index = icon;
@@ -445,6 +450,19 @@ mod tests {
     }
 
     #[test]
+    fn loaded_empty_dir_is_not_expandable() {
+        let mut model = TreeItemModel::new(vec![dir("a")]);
+        // 未ロードのうちは展開可能（中身不明なので三角を出す）。
+        assert!(model.data(0).unwrap().expandable);
+        model.set_node_expanded(0, true);
+        let node = model.pending_load(0).unwrap();
+        // 空の子を取り付ける（ロード済み・子0件）。
+        model.set_children(node, vec![]);
+        // ロード済みで子が無いので末端＝展開トグルを出さない。
+        assert!(!model.data(0).unwrap().expandable);
+    }
+
+    #[test]
     fn files_are_not_expandable() {
         let model = TreeItemModel::new(vec![file("x.txt", 1)]);
         let roles = model.data(0).unwrap();
@@ -510,6 +528,30 @@ mod tests {
         assert!(model.is_expanded(0));
         model.toggle(0);
         assert!(!model.is_expanded(0));
+    }
+
+    #[test]
+    fn roots_preserve_insertion_order_not_sorted() {
+        // ルートは与えた順序を保つ（アルファベット順に並べ替えない）。
+        // シェル名前空間ルートやクラウドルートの固定配置を崩さないため。
+        let model = TreeItemModel::new(vec![dir("zebra"), dir("apple"), dir("mango")]);
+        assert_eq!(names(&model), vec!["zebra", "apple", "mango"]);
+        // root_nodes() の順序も挿入順（入力順 push）と一致する。
+        let roots = model.root_nodes();
+        assert_eq!(model.node_text(roots[0]).as_deref(), Some("zebra"));
+        assert_eq!(model.node_text(roots[1]).as_deref(), Some("apple"));
+        assert_eq!(model.node_text(roots[2]).as_deref(), Some("mango"));
+    }
+
+    #[test]
+    fn children_are_sorted_even_though_roots_are_not() {
+        // ルートは未ソートでも、子（フォルダーの中身）はソートされる。
+        let mut model = TreeItemModel::new(vec![dir("zroot"), dir("aroot")]);
+        let roots = model.root_nodes();
+        model.set_node_expanded(roots[0], true);
+        model.set_node_children(roots[0], vec![dir("zchild"), dir("achild")]);
+        // ルートは zroot, aroot のまま。zroot の子は achild, zchild（ソート済み）。
+        assert_eq!(names(&model), vec!["zroot", "achild", "zchild", "aroot"]);
     }
 
     #[test]

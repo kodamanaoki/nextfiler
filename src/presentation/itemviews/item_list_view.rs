@@ -36,7 +36,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Controls::{
     HIMAGELIST, ILD_TRANSPARENT, ImageList_Destroy, ImageList_Draw, ImageList_Duplicate,
-    ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme,
+    ImageList_GetIconSize, ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -648,8 +648,12 @@ impl ItemListView {
     }
 
     /// ノード `node` の解決済み実アイコンを反映する（ロール解決完了時に親から呼ぶ）。
-    /// 表示順 index ではなく安定なノードハンドルで指定するため、展開/折り畳みで行が動いても
-    /// 正しいノードへ反映できる。可視なら部分再描画する。
+    /// 表示順 index ではなく安定なノードハンドルで **モデルへ** 保持するため、展開/折り畳みで
+    /// 行が動いても正しいノードへ反映できる。可視なら部分再描画する。
+    ///
+    /// **View 側の index キー override（`icon_overrides`）は使わない**。ツリーは展開/折り畳みで
+    /// 表示順 index が動き、index キーだと別ノードへ誤適用されるため。描画時は `data()` が
+    /// モデルの node キー override を畳んで返す。
     pub fn apply_resolved_icon_for_node(&self, node: usize, icon: i32) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
@@ -663,7 +667,7 @@ impl ItemListView {
         };
         // 可視行のみ部分再描画。不可視ならアイコンはモデルに保持され、可視化時に描画される。
         if let Some(index) = visible_index {
-            self.apply_resolved_icon(index, icon);
+            invalidate_row(self.handle, state, index);
         }
     }
 
@@ -801,29 +805,7 @@ impl ItemListView {
             return;
         };
         state.icon_overrides.insert(index, icon);
-        // 可視行のみ再描画（不可視なら row_rect は画面外だが Win32 がクリップするので無害）。
-        let Some(rect) = state.layouter.row_rect(index) else {
-            return;
-        };
-        let header_h = state.metrics.header_height;
-        let top = rect.y.max(header_h);
-        let bottom = rect.y + rect.height;
-        if bottom <= top {
-            return;
-        }
-        let invalid = RECT {
-            left: 0,
-            top,
-            right: rect.width,
-            bottom,
-        };
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
-                Some(self.handle),
-                Some(&invalid),
-                false,
-            );
-        }
+        invalidate_row(self.handle, state, index);
     }
 
     // ========================================================
@@ -1459,6 +1441,29 @@ fn handle_vscroll(hwnd: HWND, state: &mut ViewState, command: u32) {
     sync_scroll_pos(hwnd, state);
 }
 
+/// 行 `index` の領域だけを `InvalidateRect` して部分再描画する（不可視なら Win32 がクリップ）。
+/// アイコン解決反映（List の index キー / Tree の node キー）から共用する。
+fn invalidate_row(hwnd: HWND, state: &ViewState, index: usize) {
+    let Some(rect) = state.layouter.row_rect(index) else {
+        return;
+    };
+    let header_h = state.metrics.header_height;
+    let top = rect.y.max(header_h);
+    let bottom = rect.y + rect.height;
+    if bottom <= top {
+        return;
+    }
+    let invalid = RECT {
+        left: 0,
+        top,
+        right: rect.width,
+        bottom,
+    };
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), Some(&invalid), false);
+    }
+}
+
 /// レイアウタの現在位置をスクロールバーへ反映し、再描画する。
 fn sync_scroll_pos(hwnd: HWND, state: &ViewState) {
     let si = SCROLLINFO {
@@ -2005,9 +2010,21 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
         return;
     };
     unsafe {
-        let icon_size = ICON_SIZE * state.dpi as i32 / 96;
         // カスタムアイコン（クラウドルート SVG 等）があればシステム上位集合の複製を使う。
         let image_list = state.custom_image_list.unwrap_or(state.image_list);
+        // アイコンの実サイズをイメージリストから取得し、描画位置・テキスト開始位置を実幅に追従させる
+        // （`ICON_SIZE` のハードコードだとシステム小アイコンが 16px でない環境でラベルと被るため）。
+        let (icon_w, icon_h) = {
+            let mut cx = 0i32;
+            let mut cy = 0i32;
+            let ok = ImageList_GetIconSize(image_list, Some(&mut cx), Some(&mut cy)).as_bool();
+            let fallback = ICON_SIZE * state.dpi as i32 / 96;
+            if ok && cx > 0 && cy > 0 {
+                (cx, cy)
+            } else {
+                (fallback, fallback)
+            }
+        };
         let total_width = state.layouter.total_columns_width();
         // フォーカスなし（非アクティブペイン）は淡色で選択を描き、アクティブと区別する。
         let (sel_bg, sel_text) = if has_focus {
@@ -2066,7 +2083,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     }
                     let cb = glyph;
                     let icon_x = cb.right + CELL_PADDING;
-                    let icon_y = row_y + (row_h - icon_size) / 2;
+                    let icon_y = row_y + (row_h - icon_h) / 2;
                     let _ = ImageList_Draw(
                         image_list,
                         effective_icon(&state.icon_overrides, index, roles.icon_index),
@@ -2075,7 +2092,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                         icon_y,
                         ILD_TRANSPARENT,
                     );
-                    let text_left = icon_x + icon_size + CELL_PADDING;
+                    let text_left = icon_x + icon_w + CELL_PADDING;
                     let cell = RECT {
                         left: text_left,
                         top: row_y,

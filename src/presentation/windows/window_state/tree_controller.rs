@@ -872,6 +872,10 @@ impl TreeController {
                 state.ui.tree_view_state.item_map.insert(node, vp);
                 state.ui.tree_view_state.resolved_role_handles.insert(node);
             }
+            // ログイン直後の再 populate では当ノードが折り畳まれている場合がある（未ログイン時に
+            // collapse_to_unloaded したため）。子取付け後に展開して可視化する。通常の展開フローでは
+            // 既に展開済みのため no-op。
+            tv.expand_node(h_item);
         }
     }
 

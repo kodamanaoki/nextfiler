@@ -599,10 +599,21 @@ impl PaneController {
             }
         }
 
-        // active pane でパスが移動した (Push/Back/Forward) ならツリー同期 + ListView フォーカス。
+        // active pane でパスが移動した (Push/Back/Forward) ならツリー同期 + フォーカス調整。
         if is_active_pane && kind != NavKind::Replace {
             TreeController::sync_tree_with_current_path(state, window);
-            if let Some(lv) = &state.ui.pane_manager.panes[pane_idx].active_tab().list_view {
+            // ツリー操作由来のナビゲーション（直前にツリーがフォーカスを持っていた）では、
+            // フォーカスをツリーに残してカーソル上下移動を継続できるようにする。それ以外
+            // （リストのダブルクリック・アドレスバー・Back/Forward 等）は従来どおりリストへ。
+            let keep_tree_focus = state.ui.layout_state.last_focused_pane
+                == crate::presentation::windows::window_state::FocusedPane::TreeView
+                && state.ui.layout_state.show_tree_view
+                && state.ui.tree_view_state.view.is_some();
+            if keep_tree_focus {
+                if let Some(tv) = &state.ui.tree_view_state.view {
+                    tv.set_focus();
+                }
+            } else if let Some(lv) = &state.ui.pane_manager.panes[pane_idx].active_tab().list_view {
                 lv.set_focus();
             }
         }
