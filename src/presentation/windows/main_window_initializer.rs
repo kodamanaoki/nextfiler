@@ -1,12 +1,14 @@
 use crate::application::job_manager::JobManager;
+use crate::application::tree_item_model::TreeItemModel;
+use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::{
-    AddressBarOperation, DriveBarOperation, ListViewOperation, TreeViewOperation,
+    AddressBarOperation, DriveBarOperation, ListViewOperation,
 };
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
-use crate::presentation::components::treeview::TreeView;
+use crate::presentation::itemviews::item_list_view::ItemListView;
 use crate::presentation::windows::window_state::{WindowState, pane_controller::PaneController};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
@@ -16,6 +18,195 @@ use windows::core::w;
 pub struct MainWindowInitializer;
 
 impl MainWindowInitializer {
+    /// ツリーのルートノード群（シェル名前空間ルート・This PC ドライブ・各クラウドルート）を
+    /// オーナードロー統一ビュー（tree モード）へ構築する。#480 Phase G-3。
+    ///
+    /// ネイティブ TreeView の逐次 `insert_item` に代わり、ルートを `TreeItemModel` として
+    /// 一括 `set_model` し、返ったノードハンドルへ VirtualPath・実アイコン・（クラウドは）
+    /// カスタム SVG アイコンを割り当てる。クラウドルートはロール解決対象から外す (#477)。
+    fn build_tree_roots(state: &mut WindowState, tv: &ItemListView) {
+        use crate::presentation::icon_helper::get_file_icon_index;
+
+        // ルート 1 件分の仕様: 表示名・パス・VirtualPath・初期 iIcon・クラウド(SVG)か。
+        struct RootSpec {
+            item: FileItem,
+            vpath: VirtualPath,
+            icon: i32,
+            is_cloud: bool,
+        }
+
+        // シェルネームスペースのルート（各: parsing_name, フォールバック表示名）。
+        let shell_roots: [(&str, String); 4] = [
+            // {59031a47-...} は UsersFiles の有効なシェル名前空間 CLSID
+            (
+                "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}",
+                crate::fl!("shell-users-files"),
+            ),
+            (
+                "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+                crate::fl!("shell-this-pc"),
+            ),
+            (
+                "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
+                crate::fl!("shell-network"),
+            ),
+            (
+                "::{645FF040-5081-101B-9F08-00AA002F954E}",
+                crate::fl!("shell-recycle-bin"),
+            ),
+        ];
+
+        let this_pc_parsing = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+        let mut specs: Vec<RootSpec> = Vec::new();
+        let mut this_pc_idx: Option<usize> = None;
+
+        for (parsing_name, fallback) in &shell_roots {
+            let path = std::path::PathBuf::from(parsing_name);
+            let display_name = state
+                .services
+                .shell_fs
+                .get_display_name(&path)
+                .unwrap_or_else(|| fallback.clone());
+            let icon = get_file_icon_index(&path);
+            if *parsing_name == this_pc_parsing {
+                this_pc_idx = Some(specs.len());
+            }
+            specs.push(RootSpec {
+                item: FileItem::new(display_name, path, FileType::Directory, 0, None, 0),
+                vpath: VirtualPath::Shell(parsing_name.to_string()),
+                icon,
+                is_cloud: false,
+            });
+        }
+
+        // クラウドルート（認証状態を問わず常に表示）。SVG をカスタムアイコンとして追加する。
+        let load_cloud_icon = |res_id: u16| -> i32 {
+            match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(res_id, 16, 16)
+            {
+                Ok(h_icon) => {
+                    let idx = tv.add_custom_icon(h_icon);
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
+                    }
+                    idx
+                }
+                Err(_) => -1,
+            }
+        };
+        specs.push(RootSpec {
+            item: FileItem::new(
+                crate::fl!("tree-sharepoint"),
+                std::path::PathBuf::from("sharepoint-root://"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            vpath: VirtualPath::Physical(std::path::PathBuf::from("sharepoint-root://")),
+            icon: load_cloud_icon(107),
+            is_cloud: true,
+        });
+        specs.push(RootSpec {
+            item: FileItem::new(
+                crate::fl!("tree-onedrive"),
+                std::path::PathBuf::from("onedrive-root://"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            vpath: VirtualPath::Physical(std::path::PathBuf::from("onedrive-root://")),
+            icon: load_cloud_icon(108),
+            is_cloud: true,
+        });
+        specs.push(RootSpec {
+            item: FileItem::new(
+                crate::fl!("tree-google-drive"),
+                std::path::PathBuf::from("gdrive://root"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            vpath: VirtualPath::GoogleDrive {
+                segments: vec![("root".into(), "Google Drive".into())],
+            },
+            icon: load_cloud_icon(109),
+            is_cloud: true,
+        });
+        specs.push(RootSpec {
+            item: FileItem::new(
+                crate::fl!("tree-dropbox"),
+                std::path::PathBuf::from("https://www.dropbox.com/home"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            vpath: VirtualPath::Dropbox {
+                url: "https://www.dropbox.com/home".to_string(),
+            },
+            icon: load_cloud_icon(111),
+            is_cloud: true,
+        });
+
+        // ルートをモデルへ一括投入し、入力順のノードハンドルを得る。
+        let roots: Vec<FileItem> = specs.iter().map(|s| s.item.clone()).collect();
+        tv.set_model(Box::new(TreeItemModel::new(roots)));
+        let root_handles = tv.root_nodes();
+
+        for (node, spec) in root_handles.iter().zip(specs.iter()) {
+            if spec.icon >= 0 {
+                tv.apply_resolved_icon_for_node(*node, spec.icon);
+            }
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .insert(*node, spec.vpath.clone());
+            // クラウドルートは SVG カスタムアイコン設定済みのためロール解決対象から外す (#477)。
+            if spec.is_cloud {
+                state.ui.tree_view_state.resolved_role_handles.insert(*node);
+            }
+        }
+
+        // This PC の直下にドライブを展開済みで追加する。
+        if let Some(idx) = this_pc_idx
+            && let Some(&this_pc_node) = root_handles.get(idx)
+            && let Ok(drives) = state.services.file_system.list_drives()
+        {
+            let drive_items: Vec<FileItem> = drives
+                .iter()
+                .map(|d| {
+                    FileItem::new(
+                        d.clone(),
+                        std::path::PathBuf::from(d),
+                        FileType::Directory,
+                        0,
+                        None,
+                        0,
+                    )
+                })
+                .collect();
+            let drive_icons: Vec<i32> = drives
+                .iter()
+                .map(|d| get_file_icon_index(std::path::Path::new(d)))
+                .collect();
+            let drive_vpaths: Vec<VirtualPath> = drives
+                .iter()
+                .map(|d| VirtualPath::Physical(std::path::PathBuf::from(d)))
+                .collect();
+            let handles = tv.set_children(this_pc_node, drive_items);
+            for ((node, vpath), icon) in handles.iter().zip(drive_vpaths).zip(drive_icons) {
+                if icon >= 0 {
+                    tv.apply_resolved_icon_for_node(*node, icon);
+                }
+                state.ui.tree_view_state.item_map.insert(*node, vpath);
+            }
+            tv.expand_node(this_pc_node);
+        }
+    }
+
     /// # Safety
     ///
     /// This function is unsafe because it registers a window class with Win32 API and handles raw pointer operations.
@@ -52,7 +243,7 @@ impl MainWindowInitializer {
             crate::presentation::components::address_bar::AddressBar::new(window, id::ADDRESS_BAR);
         let toolbar = Toolbar::new(window, id::DRIVE_BAR);
         let status_bar = StatusBar::new(window, id::STATUS_BAR);
-        let tree_view = TreeView::new(window, id::TREE_VIEW);
+        let tree_view = ItemListView::new_tree(window, id::TREE_VIEW, &state.ui.theme_state.theme);
         // 上書き競合ダイアログをワーカースレッドから表示するための UI 委譲先。
         let ui_delegate = std::sync::Arc::new(
             crate::presentation::windows::job_ui_delegate::Win32JobUiDelegate::new(
@@ -156,170 +347,8 @@ impl MainWindowInitializer {
         }
 
         if let Ok(tv) = tree_view {
-            // シェルネームスペースのルートフォルダーを順番に追加する
-            // 各エントリ: (parsing_name, フォールバック表示名)
-            let shell_roots: Vec<(&str, String)> = vec![
-                // {59031a47-...} は UsersFiles の有効なシェル名前空間 CLSID
-                // TODO: シェルはフォルダーアイコンを返すが、将来は shell32.dll / imageres.dll から
-                //       ユーザーを示す専用アイコンに変更する。
-                (
-                    "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}",
-                    crate::fl!("shell-users-files"),
-                ),
-                (
-                    "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
-                    crate::fl!("shell-this-pc"),
-                ),
-                (
-                    "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
-                    crate::fl!("shell-network"),
-                ),
-                (
-                    "::{645FF040-5081-101B-9F08-00AA002F954E}",
-                    crate::fl!("shell-recycle-bin"),
-                ),
-            ];
-
-            let mut h_pc = 0isize;
-            for (parsing_name, fallback) in &shell_roots {
-                let path = std::path::PathBuf::from(parsing_name);
-                let display_name = state
-                    .services
-                    .shell_fs
-                    .get_display_name(&path)
-                    .unwrap_or_else(|| fallback.clone());
-                let icon_index = crate::presentation::icon_helper::get_file_icon_index(&path);
-                let h_item = tv.insert_item(&display_name, None, 0, icon_index);
-                state
-                    .ui
-                    .tree_view_state
-                    .item_map
-                    .insert(h_item, VirtualPath::Shell(parsing_name.to_string()));
-                tv.insert_item("", Some(h_item), 0, -1);
-
-                if *parsing_name == "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}" {
-                    h_pc = h_item;
-                }
-            }
-
-            // PC の直下にドライブを展開済みで追加する
-            if h_pc != 0 {
-                // 先に挿入したダミーを削除してからドライブを追加する
-                let h_dummy = tv.get_child(h_pc);
-                if h_dummy != 0 {
-                    tv.delete_item(h_dummy);
-                }
-                if let Ok(drives) = state.services.file_system.list_drives() {
-                    for drive in drives {
-                        let path = std::path::Path::new(&drive);
-                        let icon_index =
-                            crate::presentation::icon_helper::get_file_icon_index(path);
-                        let h_drive = tv.insert_item(&drive, Some(h_pc), 0, icon_index);
-                        state
-                            .ui
-                            .tree_view_state
-                            .item_map
-                            .insert(h_drive, VirtualPath::Physical(path.to_path_buf()));
-                        tv.insert_item("", Some(h_drive), 0, -1);
-                    }
-                }
-                tv.expand(h_pc);
-            }
-
-            // SharePoint 親ノードを追加する（認証状態を問わず常に表示）
-            let sp_label = crate::fl!("tree-sharepoint");
-            let sp_icon = match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(
-                107, 16, 16,
-            ) {
-                Ok(h_icon) => {
-                    let idx = tv.add_icon_to_list(h_icon);
-                    unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
-                    }
-                    idx
-                }
-                Err(_) => -1,
-            };
-            let h_sp = tv.insert_item(&sp_label, None, 0, sp_icon);
-            state.ui.tree_view_state.item_map.insert(
-                h_sp,
-                VirtualPath::Physical(std::path::PathBuf::from("sharepoint-root://")),
-            );
-            // SVG カスタムアイコン設定済みなのでロール解決対象から外す (#477)。
-            state.ui.tree_view_state.resolved_role_handles.insert(h_sp);
-            tv.insert_item("", Some(h_sp), 0, -1);
-
-            // OneDrive 親ノードを追加する（認証状態を問わず常に表示）
-            let od_label = crate::fl!("tree-onedrive");
-            let od_icon = match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(
-                108, 16, 16,
-            ) {
-                Ok(h_icon) => {
-                    let idx = tv.add_icon_to_list(h_icon);
-                    unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
-                    }
-                    idx
-                }
-                Err(_) => -1,
-            };
-            let h_od = tv.insert_item(&od_label, None, 0, od_icon);
-            state.ui.tree_view_state.item_map.insert(
-                h_od,
-                VirtualPath::Physical(std::path::PathBuf::from("onedrive-root://")),
-            );
-            state.ui.tree_view_state.resolved_role_handles.insert(h_od);
-            tv.insert_item("", Some(h_od), 0, -1);
-
-            // Google Drive 親ノードを追加する（認証状態を問わず常に表示）
-            let gd_label = crate::fl!("tree-google-drive");
-            let gd_icon = match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(
-                109, 16, 16,
-            ) {
-                Ok(h_icon) => {
-                    let idx = tv.add_icon_to_list(h_icon);
-                    unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
-                    }
-                    idx
-                }
-                Err(_) => -1,
-            };
-            let h_gd = tv.insert_item(&gd_label, None, 0, gd_icon);
-            state.ui.tree_view_state.item_map.insert(
-                h_gd,
-                VirtualPath::GoogleDrive {
-                    segments: vec![("root".into(), "Google Drive".into())],
-                },
-            );
-            state.ui.tree_view_state.resolved_role_handles.insert(h_gd);
-            tv.insert_item("", Some(h_gd), 0, -1);
-
-            // Dropbox 親ノードを追加する（認証状態を問わず常に表示）
-            let db_label = crate::fl!("tree-dropbox");
-            let db_icon = match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(
-                111, 16, 16,
-            ) {
-                Ok(h_icon) => {
-                    let idx = tv.add_icon_to_list(h_icon);
-                    unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
-                    }
-                    idx
-                }
-                Err(_) => -1,
-            };
-            let h_db = tv.insert_item(&db_label, None, 0, db_icon);
-            state.ui.tree_view_state.item_map.insert(
-                h_db,
-                VirtualPath::Dropbox {
-                    url: "https://www.dropbox.com/home".to_string(),
-                },
-            );
-            state.ui.tree_view_state.resolved_role_handles.insert(h_db);
-            tv.insert_item("", Some(h_db), 0, -1);
-
-            state.ui.tree_view_state.view = Some(tv);
+            Self::build_tree_roots(state, &tv);
+            state.ui.tree_view_state.view = Some(Box::new(tv));
         }
 
         state.services.job_manager = Some(job_manager);

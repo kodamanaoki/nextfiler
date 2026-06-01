@@ -1,6 +1,6 @@
 use crate::application::job_manager::JobId;
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::treeview::TreeView;
+use crate::presentation::components::specs::TreeViewOperation;
 use std::collections::{HashMap, HashSet};
 
 /// ログイン後にナビゲートする OneDrive の種別
@@ -10,18 +10,24 @@ pub enum OneDrivePending {
     Business,
 }
 
+/// ツリーのノードハンドル。`#480` Phase G-3 で本番ビューがオーナードロー統一ビュー
+/// （`ItemListView` tree モード）へ移行し、ノード識別子はネイティブ TreeView の `HTREEITEM`
+/// （`isize`）から [`TreeItemModel`](crate::application::tree_item_model::TreeItemModel) の
+/// **安定なアリーナ index**（`usize`）になった。展開/折り畳み/ソートでも不変。
+pub type NodeHandle = usize;
+
 #[derive(Default)]
 pub struct TreeViewState {
-    pub view: Option<TreeView>,
+    pub view: Option<Box<dyn TreeViewOperation>>,
     pub ignore_selection_change: bool,
-    pub item_map: HashMap<isize, VirtualPath>,
+    pub item_map: HashMap<NodeHandle, VirtualPath>,
     pub pending_selection_path: Option<VirtualPath>,
-    /// 実行中のツリー展開ジョブ ID。h_item → JobId。
+    /// 実行中のツリー展開ジョブ ID。node → JobId。
     /// - 二重ロード防止: 新規投入時に既存エントリがあれば `request_cancel(old_id)` で
     ///   旧ジョブを止め、新ジョブで上書きする。
-    /// - 古い completion の破棄: 受信側は `completion.job_id == self[h_item]` の場合のみ
+    /// - 古い completion の破棄: 受信側は `completion.job_id == self[node]` の場合のみ
     ///   ツリーを更新し、不一致 (キャンセル済み/上書き済み) なら payload を破棄する。
-    pub in_flight_expansions: HashMap<isize, JobId>,
+    pub in_flight_expansions: HashMap<NodeHandle, JobId>,
     /// SharePoint ログイン後に登録するサイト (url, label)
     pub pending_sharepoint_site: Option<(String, String)>,
     /// OneDrive ログイン後にナビゲートする種別
@@ -30,12 +36,12 @@ pub struct TreeViewState {
     pub pending_cloud_nav: Option<VirtualPath>,
     /// SharePoint ログイン後に SP ルートノードを展開するフラグ
     pub pending_sharepoint_root_expand: bool,
-    /// アイコン解決済みの HTREEITEM 集合 (#477)。次回スクロール時に再投入しないためのフラグ。
+    /// アイコン解決済みのノード集合 (#477)。次回スクロール時に再投入しないためのフラグ。
     /// 該当ノードが削除された場合は `gc_role_bookkeeping` で掃除する。
-    pub resolved_role_handles: HashSet<isize>,
-    /// 投入済み未完了のロール解決ジョブ (HTREEITEM → JobId)。スクロールで可視範囲外に
+    pub resolved_role_handles: HashSet<NodeHandle>,
+    /// 投入済み未完了のロール解決ジョブ (node → JobId)。スクロールで可視範囲外に
     /// なったものは `request_cancel` してから削除し、可視範囲内に戻ったら再投入する。
-    pub in_flight_role_jobs: HashMap<isize, JobId>,
+    pub in_flight_role_jobs: HashMap<NodeHandle, JobId>,
 }
 
 impl TreeViewState {

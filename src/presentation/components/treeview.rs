@@ -20,6 +20,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+/// 旧ネイティブ Win32 TreeView（#480 Phase G-3 で休眠、G-4 で削除予定）。
+/// 本番は `ItemListView`（tree モード）へ移行済みのため未使用。ロールバック用に残置する。
+#[allow(dead_code)]
 pub struct TreeView {
     handle: HWND,
     /// システムイメージリストの複製（所有権あり）。
@@ -39,6 +42,7 @@ impl Drop for TreeView {
     }
 }
 
+#[allow(dead_code)]
 impl TreeView {
     pub fn new(parent: HWND, id: i32) -> Result<Self, windows::core::Error> {
         unsafe {
@@ -153,6 +157,7 @@ unsafe extern "system" fn viewport_subclass_proc(
     result
 }
 
+#[allow(dead_code)]
 impl TreeView {
     /// カスタムアイコンを複製イメージリストに追加してインデックスを返す。
     /// 複製リストが存在しない場合は -1 を返す。
@@ -164,7 +169,12 @@ impl TreeView {
     }
 }
 
-impl crate::presentation::components::specs::TreeViewOperation for TreeView {
+// #480 Phase G-3: 本番のツリービューはオーナードロー統一ビュー ItemListView（tree モード）へ
+// 移行した。旧ネイティブ TreeView は G-4 でまとめて削除するまでロールバック用に残置するが、
+// 再設計後の node ハンドル版 `TreeViewOperation` ポートは満たせない（HTREEITEM≠アリーナ index）
+// ため、以下は trait impl ではなく inherent メソッドとして休眠させる（未使用 dead_code を許可）。
+#[allow(dead_code)]
+impl TreeView {
     fn get_handle(&self) -> HWND {
         self.handle
     }

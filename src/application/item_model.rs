@@ -102,6 +102,23 @@ pub trait ItemModel {
 
     /// ノードハンドル `node` へ遅延取得した子 `children` を取り付ける（フラットモデルは no-op）。
     fn set_children(&mut self, _node: usize, _children: Vec<FileItem>) {}
+
+    // ---- ツリー専用の node ハンドル API へのダウンキャスト（フラットモデルは `None`）----
+    //
+    // ビューは `Box<dyn ItemModel>` を 1 つ所有するため、ツリーモードで
+    // [`TreeItemModel`](crate::application::tree_item_model::TreeItemModel) の node ハンドル
+    // 操作（root_nodes / set_node_children / set_node_icon 等）を呼ぶには具象へ降りる必要がある。
+    // トレイトを多数のツリー専用メソッドで汚さないよう、ここでは 2 つの down-cast だけ提供する。
+
+    /// ツリーモデルなら `&TreeItemModel` を返す（フラットモデルは `None`）。
+    fn as_tree(&self) -> Option<&crate::application::tree_item_model::TreeItemModel> {
+        None
+    }
+
+    /// ツリーモデルなら `&mut TreeItemModel` を返す（フラットモデルは `None`）。
+    fn as_tree_mut(&mut self) -> Option<&mut crate::application::tree_item_model::TreeItemModel> {
+        None
+    }
 }
 
 /// `FileItem` 列を `ItemModel` として具象化する。

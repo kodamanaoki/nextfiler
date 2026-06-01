@@ -35,7 +35,8 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
-    HIMAGELIST, ILD_TRANSPARENT, ImageList_Draw, NMHDR, SetScrollInfo, SetWindowTheme,
+    HIMAGELIST, ILD_TRANSPARENT, ImageList_Destroy, ImageList_Draw, ImageList_Duplicate,
+    ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -44,7 +45,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetClientRect, GetDlgCtrlID, GetParent, GetWindowLongPtrW, HMENU, KillTimer, MoveWindow,
+    GetClientRect, GetDlgCtrlID, GetParent, GetWindowLongPtrW, HICON, HMENU, KillTimer, MoveWindow,
     RegisterClassW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION,
     SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE,
     SW_SHOW, SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
@@ -113,6 +114,11 @@ pub const ILVN_ITEM_ACTIVATED: u32 = 0x1B05;
 /// Backspace が押された。ネイティブ ListView の `LVN_KEYDOWN`(VK_BACK) 相当。親は検索中なら
 /// クエリ末尾を削り、そうでなければ親フォルダーへ移動する。
 pub const ILVN_BACKSPACE: u32 = 0x1B06;
+/// ツリーモードで選択ノードがユーザー操作（クリック・矢印キー）で変わった。ネイティブ TreeView の
+/// `TVN_SELCHANGEDW` 相当。親は [`ItemListView::selected_node`] で対象ノードを読み、
+/// `item_map` から VirtualPath を引いてナビゲートする。プログラム的な
+/// [`ItemListView::select_node`] では送出しない（ナビのループ防止）。
+pub const ILVN_TREE_SELECTION_CHANGED: u32 = 0x1B07;
 
 /// スクロール停止を検出する `SetTimer` の ID。
 const SCROLL_END_TIMER_ID: usize = 1;
@@ -215,6 +221,11 @@ struct ViewState {
     font: HFONT,
     /// システムイメージリスト（共有ハンドル。破棄してはいけない）。
     image_list: HIMAGELIST,
+    /// カスタムアイコン（クラウドルートの SVG 等）を追加するための複製イメージリスト。
+    /// `None` の間はシステムリストを直接描画に使う。[`ItemListView::add_custom_icon`] が初回に
+    /// システムリストを複製して所有し、以降の描画はこの複製（システムアイコンを内包する上位集合）を
+    /// 使う。`Drop` で破棄する。
+    custom_image_list: Option<HIMAGELIST>,
     /// 非同期に解決された実アイコン（表示順 index → iIcon）。
     /// 列挙直後はモデルの仮アイコンで描画し、[roles_updater](crate::application::roles_updater)
     /// が解決した値をここへ上書き保持する。`set_model` でクリアする。
@@ -226,6 +237,10 @@ struct ViewState {
     /// ツリーモードで展開され子取得待ちのノードハンドル（[`ItemModel::pending_load`] 由来）。
     /// 親が `ILVN_EXPAND_NEEDED` を受けて [`ItemListView::take_pending_expand`] で取り出す。
     pending_expand: Option<usize>,
+    /// ツリーモードで最後に親へ `ILVN_TREE_SELECTION_CHANGED` を送ったときの選択ノードハンドル。
+    /// ユーザー操作で選択ノードが変わったときだけ通知するための差分検出に使う。
+    /// プログラム的な [`ItemListView::select_node`] でも更新し、直後の重複通知を防ぐ。
+    last_selected_node: Option<usize>,
 }
 
 impl ViewState {
@@ -392,10 +407,12 @@ impl ItemListView {
             palette: Palette::for_mode(is_dark),
             font,
             image_list: icon_helper::get_system_image_list(true),
+            custom_image_list: None,
             icon_overrides: HashMap::new(),
             scrolling: false,
             mode,
             pending_expand: None,
+            last_selected_node: None,
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -441,6 +458,7 @@ impl ItemListView {
         state.layouter.set_scroll_offset(0);
         // 旧一覧で解決した実アイコンは新一覧では無効なので破棄する。
         state.icon_overrides.clear();
+        state.last_selected_node = None;
         state.selection.reset();
         state.selection.set_count(count);
         // 現行 ListView と同じく、一覧反映時は先頭行へ選択・フォーカスを作る
@@ -547,22 +565,231 @@ impl ItemListView {
 
     /// 遅延取得した子 `children` をノード `node` に取り付けてツリーを更新する。
     ///
+    /// 取り付けた子ノードのハンドル列（表示順）を返す。駆動側（`tree_controller`）は返した
+    /// ハンドルで node→VirtualPath 対応を登録し、ロール解決ジョブを投入する。
     /// 件数変化に合わせてレイアウタ・選択・スクロールバーを更新し、再描画する。
-    pub fn set_children(&self, node: usize, children: Vec<FileItem>) {
+    pub fn set_children(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
-            return;
+            return Vec::new();
         };
-        let count = {
+        let (handles, count) = {
             let Some(model) = state.model.as_deref_mut() else {
-                return;
+                return Vec::new();
             };
-            model.set_children(node, children);
-            model.count()
+            // ツリーモデルならハンドルを受け取り、フラットモデルなら no-op。
+            let handles = match model.as_tree_mut() {
+                Some(tree) => tree.set_node_children(node, children),
+                None => {
+                    model.set_children(node, children);
+                    Vec::new()
+                }
+            };
+            (handles, model.count())
         };
         state.layouter.set_item_count(count);
         state.selection.set_count(count);
         update_scrollbar(self.handle, state);
         self.invalidate();
+        handles
+    }
+
+    // ========================================================
+    // ツリーモードの node ハンドル公開 API（#480 Phase G-3 実アプリ配線用）
+    //
+    // 駆動側（tree_controller）は HTREEITEM の代わりに安定なノードハンドル（アリーナ index）で
+    // ツリーを操作する。いずれもツリーモデル以外（List）では空/no-op に縮退する。
+    // ========================================================
+
+    /// ルートノードのハンドル列（表示順）。`set_model` 直後に呼び root→VirtualPath を登録する。
+    pub fn root_nodes(&self) -> Vec<usize> {
+        unsafe { state_mut(self.handle) }
+            .and_then(|s| s.model.as_deref())
+            .and_then(|m| m.as_tree())
+            .map(|t| t.root_nodes())
+            .unwrap_or_default()
+    }
+
+    /// ノード `node` の直下の子ハンドル列（表示順）。
+    pub fn node_children(&self, node: usize) -> Vec<usize> {
+        unsafe { state_mut(self.handle) }
+            .and_then(|s| s.model.as_deref())
+            .and_then(|m| m.as_tree())
+            .map(|t| t.node_children(node))
+            .unwrap_or_default()
+    }
+
+    /// ノード `node` の表示テキスト（`gdrive://{id}` 等パスと乖離する表示名も保持）。
+    pub fn node_text(&self, node: usize) -> Option<String> {
+        unsafe { state_mut(self.handle) }
+            .and_then(|s| s.model.as_deref())
+            .and_then(|m| m.as_tree())
+            .and_then(|t| t.node_text(node))
+    }
+
+    /// ノード `node` が子取得済みか。未ロードのコンテナ展開時に遅延ロードが要る判定に使う
+    /// （ネイティブ TreeView の「ダミー子あり」判定の置き換え）。
+    pub fn is_node_loaded(&self, node: usize) -> bool {
+        unsafe { state_mut(self.handle) }
+            .and_then(|s| s.model.as_deref())
+            .and_then(|m| m.as_tree())
+            .is_some_and(|t| t.is_node_loaded(node))
+    }
+
+    /// 現在ユーザー選択（フォーカス）されているノードハンドル。ネイティブ TreeView の
+    /// `get_selected_item` 相当。
+    pub fn selected_node(&self) -> Option<usize> {
+        let state = unsafe { state_mut(self.handle) }?;
+        let index = state.selection.current()?;
+        state
+            .model
+            .as_deref()
+            .and_then(|m| m.as_tree())?
+            .node_at_visible(index)
+    }
+
+    /// ノード `node` の解決済み実アイコンを反映する（ロール解決完了時に親から呼ぶ）。
+    /// 表示順 index ではなく安定なノードハンドルで指定するため、展開/折り畳みで行が動いても
+    /// 正しいノードへ反映できる。可視なら部分再描画する。
+    pub fn apply_resolved_icon_for_node(&self, node: usize, icon: i32) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let visible_index = {
+            let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
+                return;
+            };
+            tree.set_node_icon(node, icon);
+            tree.visible_index_of(node)
+        };
+        // 可視行のみ部分再描画。不可視ならアイコンはモデルに保持され、可視化時に描画される。
+        if let Some(index) = visible_index {
+            self.apply_resolved_icon(index, icon);
+        }
+    }
+
+    /// ノード `node` を展開する（プログラム的展開。`sync_tree_with_current_path` 等から呼ぶ）。
+    /// 子取得（populate）は駆動側が別途行うため、ここでは可視状態のみ更新する。
+    pub fn expand_node(&self, node: usize) {
+        self.set_node_expanded(node, true);
+    }
+
+    /// ノード `node` を折り畳む。
+    pub fn collapse_node(&self, node: usize) {
+        self.set_node_expanded(node, false);
+    }
+
+    fn set_node_expanded(&self, node: usize, expanded: bool) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let count = {
+            let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
+                return;
+            };
+            tree.set_node_expanded(node, expanded);
+            tree.count()
+        };
+        state.layouter.set_item_count(count);
+        state.selection.set_count(count);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// ノード `node` を単独選択・フォーカスし、可視へスクロールする（プログラム的選択）。
+    /// `ILVN_TREE_SELECTION_CHANGED` は**送出しない**（ナビのループ防止）。`last_selected_node`
+    /// を更新し、直後のユーザー操作が同一ノードなら重複通知しないようにする。
+    pub fn select_node(&self, node: usize) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(index) = state
+            .model
+            .as_deref()
+            .and_then(|m| m.as_tree())
+            .and_then(|t| t.visible_index_of(node))
+        else {
+            return;
+        };
+        state.selection.select_single(index);
+        state.last_selected_node = Some(node);
+        let offset = state.layouter.offset_to_reveal(index);
+        if offset != state.layouter.scroll_offset() {
+            state.layouter.set_scroll_offset(offset);
+            sync_scroll_pos(self.handle, state);
+        } else {
+            self.invalidate();
+        }
+    }
+
+    /// 展開済みノード `parent` へ子 `item` を 1 件追加し、そのハンドルを返す（既存子は保持）。
+    /// ネイティブ TreeView の単発 `insert_item` 相当（SharePoint サイト/ライブラリの動的追加用）。
+    pub fn append_child(&self, parent: usize, item: FileItem) -> Option<usize> {
+        let state = (unsafe { state_mut(self.handle) })?;
+        let (handle, count) = {
+            let tree = state.model.as_deref_mut().and_then(|m| m.as_tree_mut())?;
+            let handle = tree.append_child(parent, item)?;
+            (handle, tree.count())
+        };
+        state.layouter.set_item_count(count);
+        state.selection.set_count(count);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+        Some(handle)
+    }
+
+    /// ノード `node` を「未展開・未ロード・子なし」へ戻す（クラウドルートの refresh 用）。
+    /// ネイティブ TreeView の `delete_children` + ダミー再挿入の置き換え。
+    pub fn reset_node_children(&self, node: usize) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let count = {
+            let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
+                return;
+            };
+            tree.reset_node_children(node);
+            tree.count()
+        };
+        state.layouter.set_item_count(count);
+        state.selection.set_count(count);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// カスタムアイコン（クラウドルートの SVG 等）を描画用イメージリストへ追加し、その iIcon を返す。
+    /// 初回呼び出しでシステムイメージリストを複製して所有し、以降の描画はその複製を使う
+    /// （ネイティブ TreeView の `add_icon_to_list` 相当）。複製に失敗した場合は -1 を返す。
+    pub fn add_custom_icon(&self, icon: HICON) -> i32 {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return -1;
+        };
+        let list = match state.custom_image_list {
+            Some(list) => list,
+            None => {
+                let dup = unsafe { ImageList_Duplicate(state.image_list) };
+                if dup.0 == 0 {
+                    return -1;
+                }
+                state.custom_image_list = Some(dup);
+                dup
+            }
+        };
+        unsafe { ImageList_ReplaceIcon(list, -1, icon) }
+    }
+
+    /// 現在可視（スクロール範囲内）なノードハンドル列。ロール解決の対象収集に使う
+    /// （ネイティブ TreeView の `viewport::get_visible_handles` 相当）。
+    pub fn visible_nodes(&self) -> Vec<usize> {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return Vec::new();
+        };
+        let Some(tree) = state.model.as_deref().and_then(|m| m.as_tree()) else {
+            return Vec::new();
+        };
+        let (start, end) = state.layouter.visible_range();
+        (start..end)
+            .filter_map(|i| tree.node_at_visible(i))
+            .collect()
     }
 
     /// 非同期に解決された実アイコンを 1 行へ反映する（解決完了時に親から呼ぶ）。
@@ -851,6 +1078,82 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
 }
 
+/// アプリ層が依存するプレゼンテーション層ポート [`TreeViewOperation`] の本番実装（tree モード）。
+///
+/// ネイティブ TreeView の HTREEITEM 語彙に代わり、安定なノードハンドル（`TreeItemModel` の
+/// アリーナ index）でツリーを駆動する。各メソッドは同名の inherent メソッドへ委譲する。
+impl crate::presentation::components::specs::TreeViewOperation for ItemListView {
+    fn get_handle(&self) -> HWND {
+        self.get_handle()
+    }
+    fn set_focus(&self) {
+        self.set_focus();
+    }
+    fn invalidate(&self) {
+        self.invalidate();
+    }
+    fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
+        self.resize(x, y, width, height);
+    }
+    fn set_visible(&self, visible: bool) {
+        self.set_visible(visible);
+    }
+    fn set_model(&self, model: Box<dyn ItemModel>) {
+        self.set_model(model);
+    }
+    fn root_nodes(&self) -> Vec<usize> {
+        self.root_nodes()
+    }
+    fn set_children(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
+        self.set_children(node, children)
+    }
+    fn append_child(&self, parent: usize, item: FileItem) -> Option<usize> {
+        self.append_child(parent, item)
+    }
+    fn node_children(&self, node: usize) -> Vec<usize> {
+        self.node_children(node)
+    }
+    fn node_text(&self, node: usize) -> Option<String> {
+        self.node_text(node)
+    }
+    fn is_node_loaded(&self, node: usize) -> bool {
+        self.is_node_loaded(node)
+    }
+    fn reset_node_children(&self, node: usize) {
+        self.reset_node_children(node);
+    }
+    fn expand_node(&self, node: usize) {
+        self.expand_node(node);
+    }
+    fn collapse_node(&self, node: usize) {
+        self.collapse_node(node);
+    }
+    fn select_node(&self, node: usize) {
+        self.select_node(node);
+    }
+    fn selected_node(&self) -> Option<usize> {
+        self.selected_node()
+    }
+    fn apply_resolved_icon_for_node(&self, node: usize, icon: i32) {
+        self.apply_resolved_icon_for_node(node, icon);
+    }
+    fn add_custom_icon(&self, icon: HICON) -> i32 {
+        self.add_custom_icon(icon)
+    }
+    fn take_pending_expand(&self) -> Option<usize> {
+        self.take_pending_expand()
+    }
+    fn visible_nodes(&self) -> Vec<usize> {
+        self.visible_nodes()
+    }
+    fn viewport_range(&self) -> ViewportRange {
+        self.viewport_range()
+    }
+    fn apply_theme(&self, theme: &Theme, _font: HFONT) {
+        self.apply_theme(theme);
+    }
+}
+
 impl Drop for ItemListView {
     fn drop(&mut self) {
         unsafe {
@@ -1029,6 +1332,8 @@ unsafe extern "system" fn wnd_proc(
                 }
                 // 借用を手放してからツリー展開要求（遅延 populate）を親へ通知する。
                 notify_expand_if_pending(hwnd);
+                // ツリーモードで選択ノードが変わったら親へ通知（ナビゲーション駆動）。
+                notify_tree_select_if_changed(hwnd);
                 // クリック（Shift 範囲選択等）でフォーカス追従スクロールが起き得るため通知。
                 notify_viewport_changed(hwnd);
                 LRESULT(0)
@@ -1068,6 +1373,7 @@ unsafe extern "system" fn wnd_proc(
                     handle_dblclick(hwnd, state, x, y);
                 }
                 notify_expand_if_pending(hwnd);
+                notify_tree_select_if_changed(hwnd);
                 notify_viewport_changed(hwnd);
                 // List モードのダブルクリックは行の活性化（フォルダ進入・実行）を親へ通知する。
                 if is_list {
@@ -1092,6 +1398,8 @@ unsafe extern "system" fn wnd_proc(
                 }
                 // 借用を手放してからツリー展開要求（遅延 populate）を親へ通知する。
                 notify_expand_if_pending(hwnd);
+                // 矢印キーでの選択ノード移動を親へ通知（ナビゲーション駆動）。
+                notify_tree_select_if_changed(hwnd);
                 // 矢印・PageUp/Down 等でスクロールし可視範囲が変わり得るため通知。
                 notify_viewport_changed(hwnd);
                 LRESULT(0)
@@ -1103,7 +1411,10 @@ unsafe extern "system" fn wnd_proc(
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let state = Box::from_raw(ptr);
                     let _ = DeleteObject(state.font.into());
-                    // image_list は共有ハンドルのため破棄しない。
+                    // image_list（システム共有）は破棄しない。複製した custom_image_list のみ破棄する。
+                    if let Some(list) = state.custom_image_list {
+                        let _ = ImageList_Destroy(Some(list));
+                    }
                     drop(state);
                 }
                 LRESULT(0)
@@ -1264,7 +1575,8 @@ fn handle_click(hwnd: HWND, state: &mut ViewState, x: i32, y: i32, ctrl: bool, s
         match state.layouter.hit_test(x, y) {
             Some(index) => {
                 if click_in_expander(state, index, x, y) {
-                    on_tree_toggle(hwnd, state, index);
+                    // 展開トグル glyph のクリックは選択（ナビ）を変えずに展開のみ行う。
+                    on_tree_toggle(hwnd, state, index, false);
                 } else {
                     let outcome =
                         ItemListController::on_row_click(&mut state.selection, index, false, false);
@@ -1350,15 +1662,19 @@ fn handle_dblclick(hwnd: HWND, state: &mut ViewState, x: i32, y: i32) {
         .and_then(|m| m.data(index))
         .is_some_and(|r| r.expandable);
     if expandable {
-        on_tree_toggle(hwnd, state, index);
+        // ラベルのダブルクリック: 直前の単一クリックで当該行は選択済み。
+        on_tree_toggle(hwnd, state, index, true);
     }
 }
 
-/// ツリーモードでノード `index` の展開状態をトグルする。件数変化に伴いレイアウタ・選択・
-/// スクロールバーを更新し、トグル行を単独選択する。展開で子が未ロードなら `pending_expand`
-/// を立てる（親への `ILVN_EXPAND_NEEDED` 通知は借用を手放した後に [`notify_expand_if_pending`]
-/// が行う）。
-fn on_tree_toggle(hwnd: HWND, state: &mut ViewState, index: usize) {
+/// ツリーモードでノード `index` の展開状態をトグルする。件数変化に伴いレイアウタ・選択件数・
+/// スクロールバーを更新する。展開で子が未ロードなら `pending_expand` を立てる（親への
+/// `ILVN_EXPAND_NEEDED` 通知は借用を手放した後に [`notify_expand_if_pending`] が行う）。
+///
+/// `select` が true のときだけトグル行を単独選択する。展開トグル glyph のクリックは
+/// `select = false` とし、ネイティブ TreeView と同じく選択（＝ナビゲーション）を変えない。
+/// ←/→ キーやラベルのダブルクリックは既に当該ノードが選択済みのため `select = true`。
+fn on_tree_toggle(hwnd: HWND, state: &mut ViewState, index: usize, select: bool) {
     let (count, pending) = {
         let Some(model) = state.model.as_deref_mut() else {
             return;
@@ -1371,11 +1687,43 @@ fn on_tree_toggle(hwnd: HWND, state: &mut ViewState, index: usize) {
     };
     state.layouter.set_item_count(count);
     state.selection.set_count(count);
-    state.selection.select_single(index);
+    if select {
+        state.selection.select_single(index);
+    }
     state.pending_expand = pending;
     update_scrollbar(hwnd, state);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// ツリーモードで選択ノードがユーザー操作により変わったとき、親へ `ILVN_TREE_SELECTION_CHANGED`
+/// を送る。`last_selected_node` との差分検出で重複通知を避ける。`ViewState` の借用を必ず手放して
+/// から `notify_parent` する（親ハンドラが `selected_node` 等で再借用するため）。
+fn notify_tree_select_if_changed(hwnd: HWND) {
+    let changed = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        if state.mode != ViewMode::Tree {
+            return;
+        }
+        let current_node = state.selection.current().and_then(|i| {
+            state
+                .model
+                .as_deref()
+                .and_then(|m| m.as_tree())
+                .and_then(|t| t.node_at_visible(i))
+        });
+        if current_node.is_some() && current_node != state.last_selected_node {
+            state.last_selected_node = current_node;
+            true
+        } else {
+            false
+        }
+    };
+    if changed {
+        notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_TREE_SELECTION_CHANGED);
     }
 }
 
@@ -1463,7 +1811,8 @@ fn tree_collapse_or_parent(hwnd: HWND, state: &mut ViewState) {
     };
     let expanded = state.model.as_deref().is_some_and(|m| m.is_expanded(index));
     if expanded {
-        on_tree_toggle(hwnd, state, index);
+        // 当該ノードは既に選択中（current）なので select=true で維持する。
+        on_tree_toggle(hwnd, state, index, true);
     } else if let Some(parent) = tree_parent_index(state, index) {
         let outcome = ItemListController::on_row_click(&mut state.selection, parent, false, false);
         apply_outcome(hwnd, state, outcome);
@@ -1482,7 +1831,8 @@ fn tree_expand_or_child(hwnd: HWND, state: &mut ViewState) {
         return;
     }
     if !roles.expanded {
-        on_tree_toggle(hwnd, state, index);
+        // 当該ノードは既に選択中（current）なので select=true で維持する。
+        on_tree_toggle(hwnd, state, index, true);
         return;
     }
     // 展開済み: 直後の行が子（level が大きい）ならそこへ移動する。
@@ -1656,6 +2006,8 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
     };
     unsafe {
         let icon_size = ICON_SIZE * state.dpi as i32 / 96;
+        // カスタムアイコン（クラウドルート SVG 等）があればシステム上位集合の複製を使う。
+        let image_list = state.custom_image_list.unwrap_or(state.image_list);
         let total_width = state.layouter.total_columns_width();
         // フォーカスなし（非アクティブペイン）は淡色で選択を描き、アクティブと区別する。
         let (sel_bg, sel_text) = if has_focus {
@@ -1716,7 +2068,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     let icon_x = cb.right + CELL_PADDING;
                     let icon_y = row_y + (row_h - icon_size) / 2;
                     let _ = ImageList_Draw(
-                        state.image_list,
+                        image_list,
                         effective_icon(&state.icon_overrides, index, roles.icon_index),
                         hdc,
                         icon_x,
