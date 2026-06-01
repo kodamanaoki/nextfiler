@@ -1,5 +1,6 @@
 use crate::application::item_model::ItemModel;
 use crate::application::roles_updater::ViewportRange;
+use crate::domain::file_system::FileItem;
 use crate::presentation::theme::Theme;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
@@ -68,28 +69,60 @@ pub trait TabControlOperation {
     fn hit_test(&self, pt: POINT) -> Option<usize>;
 }
 
-/// TreeView操作の抽象インターフェース
+/// TreeView 操作の抽象インターフェース（プレゼンテーション層のポート）。
+///
+/// アプリ層（tree_controller / treeview_notify_handler / keyboard 等）はこのトレイト越しに
+/// ツリーを駆動する。本番実装はオーナードロー統一ビュー
+/// [`ItemListView`](crate::presentation::itemviews::item_list_view::ItemListView) の tree モード。
+///
+/// ネイティブ TreeView の `HTREEITEM` に代わり、**安定なノードハンドル**（`usize` ＝
+/// [`TreeItemModel`](crate::application::tree_item_model::TreeItemModel) のアリーナ index）で
+/// ノードを識別する。展開/折り畳み/ソートで表示順が変わってもハンドルは不変のため、
+/// node→VirtualPath 対応と非同期ロール解決の bookkeeping を駆動側（`tree_controller`）が安全に
+/// 保持できる（List 側の `current_items` / roles_updater と同じ責務配置）。
 pub trait TreeViewOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
     fn invalidate(&self);
     fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     fn set_visible(&self, visible: bool);
-    fn insert_item(
-        &self,
-        text: &str,
-        parent: Option<isize>,
-        param: isize,
-        icon_index: i32,
-    ) -> isize;
-    fn delete_all_items(&self);
-    fn delete_item(&self, h_item: isize);
-    fn delete_children(&self, h_item: isize);
-    fn expand(&self, h_item: isize);
-    fn get_selected_item(&self) -> isize;
-    fn get_child(&self, h_item: isize) -> isize;
-    fn get_item_text(&self, h_item: isize) -> String;
-    fn select_item(&self, h_item: isize);
+    /// ルート群を含むツリーモデルを差し替える（ビューがモデルを所有する）。
+    fn set_model(&self, model: Box<dyn ItemModel>);
+    /// ルートノードのハンドル列（表示順）。`set_model` 直後に root→VirtualPath を登録する。
+    fn root_nodes(&self) -> Vec<usize>;
+    /// ノード `node` へ遅延取得した子を取り付け、取り付けた子ハンドル列（表示順）を返す。
+    fn set_children(&self, node: usize, children: Vec<FileItem>) -> Vec<usize>;
+    /// 展開済みノード `parent` へ子 `item` を 1 件追加し、そのハンドルを返す（既存子は保持）。
+    fn append_child(&self, parent: usize, item: FileItem) -> Option<usize>;
+    /// ノード `node` の直下の子ハンドル列（表示順）。
+    fn node_children(&self, node: usize) -> Vec<usize>;
+    /// ノード `node` の表示テキスト（`gdrive://{id}` 等パスと乖離する表示名も保持）。
+    fn node_text(&self, node: usize) -> Option<String>;
+    /// ノード `node` が子取得済みか（未ロードのコンテナ展開時に遅延ロードが要る判定）。
+    fn is_node_loaded(&self, node: usize) -> bool;
+    /// ノード `node` を「未展開・未ロード・子なし」へ戻す（クラウドルート refresh 用）。
+    fn reset_node_children(&self, node: usize);
+    /// ノード `node` をプログラム的に展開する（子取得は駆動側が別途行う）。
+    fn expand_node(&self, node: usize);
+    /// ノード `node` をプログラム的に折り畳む。
+    fn collapse_node(&self, node: usize);
+    /// ノード `node` を単独選択・フォーカスし可視へスクロールする（選択変化通知は送らない）。
+    fn select_node(&self, node: usize);
+    /// 現在ユーザー選択されているノードハンドル。ネイティブ TreeView の `get_selected_item` 相当。
+    fn selected_node(&self) -> Option<usize>;
+    /// ノード `node` の解決済み実アイコンを反映する（ロール解決完了時に呼ぶ）。
+    fn apply_resolved_icon_for_node(&self, node: usize, icon: i32);
+    /// カスタムアイコン（クラウドルートの SVG 等）を描画用イメージリストへ追加し iIcon を返す。
+    /// `apply_resolved_icon_for_node` でこの iIcon をノードへ設定して使う。失敗時は -1。
+    fn add_custom_icon(&self, icon: HICON) -> i32;
+    /// 展開され子取得待ちのノードハンドルを取り出す（`ILVN_EXPAND_NEEDED` 受信時）。
+    fn take_pending_expand(&self) -> Option<usize>;
+    /// 現在可視なノードハンドル列（ロール解決の対象収集に使う）。
+    fn visible_nodes(&self) -> Vec<usize>;
+    /// 現在の可視範囲（既定 default。将来の拡張用）。
+    fn viewport_range(&self) -> ViewportRange {
+        ViewportRange::default()
+    }
     fn apply_theme(&self, theme: &Theme, font: HFONT);
 }
 

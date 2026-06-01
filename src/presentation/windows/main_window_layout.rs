@@ -1,5 +1,5 @@
 use super::pane_layout::{PaneLayoutStrategy, dual::DualPaneLayout, single::SinglePaneLayout};
-use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
+use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::constants::layout;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, RECT};

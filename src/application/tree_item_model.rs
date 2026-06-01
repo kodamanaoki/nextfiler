@@ -16,6 +16,7 @@
 use crate::application::item_model::{ItemModel, ItemRoles, SortRole, file_item_roles};
 use crate::domain::file_system::FileItem;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 /// アリーナに格納する 1 ノード。
 struct Node {
@@ -43,16 +44,23 @@ pub struct TreeItemModel {
     visible: Vec<usize>,
     /// 兄弟の並び替え基準。
     sort: SortRole,
+    /// 非同期に解決された実アイコン（アリーナ index → iIcon）。
+    ///
+    /// ツリーは展開/折り畳みで表示順 index が動くため、List のような表示 index キーではなく
+    /// **安定なノードハンドル（アリーナ index）キー**で保持する。`data()` が placeholder へ優先適用する。
+    icon_overrides: HashMap<usize, i32>,
 }
 
 impl TreeItemModel {
     /// ルート群を指定して生成する。各ルートはディレクトリなら展開可能・未ロード。
+    /// ルートは**与えた順序を保つ**（並べ替えない）。表示順ハンドルは [`Self::root_nodes`] が返す。
     pub fn new(roots: Vec<FileItem>) -> Self {
         let mut model = Self {
             nodes: Vec::new(),
             roots: Vec::new(),
             visible: Vec::new(),
             sort: SortRole::default(),
+            icon_overrides: HashMap::new(),
         };
         let root_indices: Vec<usize> = roots
             .into_iter()
@@ -89,11 +97,11 @@ impl TreeItemModel {
         });
     }
 
-    /// ルートと全ノードの子リストを現在のソート基準で並べ替える。
+    /// 全ノードの子リストを現在のソート基準で並べ替える。
+    ///
+    /// **ルートは並べ替えない**。ルートは呼び出し側が与えた意図的な順序（シェル名前空間ルートや
+    /// クラウドルートの固定配置）を保つ必要があるため。子（フォルダーの中身）のみソートする。
     fn sort_all(&mut self) {
-        let mut roots = std::mem::take(&mut self.roots);
-        self.sort_order(&mut roots);
-        self.roots = roots;
         for i in 0..self.nodes.len() {
             let mut children = std::mem::take(&mut self.nodes[i].children);
             self.sort_order(&mut children);
@@ -134,19 +142,127 @@ impl TreeItemModel {
 
     /// `node`（アリーナ index）へ子 `children` を取り付ける実体。ロード済みにし、子をソートして
     /// 可視リストを作り直す。ノードが既に展開済みなら子が可視に現れる。
-    fn attach_children(&mut self, node: usize, children: Vec<FileItem>) {
+    ///
+    /// 戻り値は取り付けた子ノードのハンドル列を**入力 `children` と同じ順**で返す（表示は
+    /// ソート順だが、駆動側が入力メタデータ（VirtualPath 等）とジップして登録できるよう
+    /// 入力順を保つ）。表示順の子ハンドルは [`Self::node_children`] で得る。
+    fn attach_children(&mut self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
         let Some(n) = self.nodes.get(node) else {
-            return;
+            return Vec::new();
         };
         let level = n.level.saturating_add(1);
-        let mut child_indices: Vec<usize> = children
+        // 入力順でアリーナへ積む（戻り値はこの順）。
+        let pushed: Vec<usize> = children
             .into_iter()
             .map(|item| self.push_node(item, level))
             .collect();
-        self.sort_order(&mut child_indices);
+        // 表示用の子リストはソート順で保持する。
+        let mut sorted = pushed.clone();
+        self.sort_order(&mut sorted);
         let n = &mut self.nodes[node];
-        n.children = child_indices;
+        n.children = sorted;
         n.loaded = true;
+        self.rebuild_visible();
+        pushed
+    }
+
+    // ========================================================
+    // node ハンドル基準の公開 API（#480 Phase G-3 実アプリ配線用）
+    //
+    // 駆動側（tree_controller）は HTREEITEM の代わりに**安定なノードハンドル（アリーナ index）**で
+    // ツリーを操作する。展開/折り畳み/ソートで表示順 index が動いてもハンドルは不変のため、
+    // node→VirtualPath 対応・非同期ロール解決の bookkeeping を controller 側で安全に保持できる。
+    // ========================================================
+
+    /// ルートノードのハンドル列（表示順）。
+    pub fn root_nodes(&self) -> Vec<usize> {
+        self.roots.clone()
+    }
+
+    /// ノード `node` の直下の子ハンドル列（表示順）。未ロード/範囲外なら空。
+    pub fn node_children(&self, node: usize) -> Vec<usize> {
+        self.nodes
+            .get(node)
+            .map(|n| n.children.clone())
+            .unwrap_or_default()
+    }
+
+    /// ノード `node` の表示テキスト（`FileItem.name`）。範囲外なら `None`。
+    pub fn node_text(&self, node: usize) -> Option<String> {
+        self.nodes.get(node).map(|n| n.item.name.clone())
+    }
+
+    /// ノード `node` が子取得済みか。`expandable && !loaded` のとき展開で遅延ロードが要る。
+    pub fn is_node_loaded(&self, node: usize) -> bool {
+        self.nodes.get(node).is_some_and(|n| n.loaded)
+    }
+
+    /// ノード `node` が現在展開されているか。
+    pub fn is_node_expanded(&self, node: usize) -> bool {
+        self.nodes.get(node).is_some_and(|n| n.expanded)
+    }
+
+    /// 表示順 `index` のアリーナ index（ノードハンドル）を返す。範囲外なら `None`。
+    pub fn node_at_visible(&self, index: usize) -> Option<usize> {
+        self.arena_index(index)
+    }
+
+    /// ノード `node` の現在の表示順 index を返す。可視（展開済み祖先の配下）でなければ `None`。
+    pub fn visible_index_of(&self, node: usize) -> Option<usize> {
+        self.visible.iter().position(|&n| n == node)
+    }
+
+    /// ノード `node` の展開状態をハンドル指定で設定する。可視リストを作り直す。
+    pub fn set_node_expanded(&mut self, node: usize, expanded: bool) {
+        let Some(n) = self.nodes.get_mut(node) else {
+            return;
+        };
+        if !n.expandable || n.expanded == expanded {
+            return;
+        }
+        n.expanded = expanded;
+        self.rebuild_visible();
+    }
+
+    /// ノード `node` の解決済み実アイコンを設定する（非同期ロール解決の反映）。
+    pub fn set_node_icon(&mut self, node: usize, icon: i32) {
+        if node < self.nodes.len() {
+            self.icon_overrides.insert(node, icon);
+        }
+    }
+
+    /// ノード `node` へ子 `children` を取り付け、取り付けた子ハンドル列を返す（[`Self::set_children`]
+    /// のハンドル返却版）。駆動側は返したハンドルで node→VirtualPath 対応を登録する。
+    pub fn set_node_children(&mut self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
+        self.attach_children(node, children)
+    }
+
+    /// 展開済み・ロード済みの `parent` へ子 `item` を 1 件追加し、そのハンドルを返す。
+    /// 既存の子は保持したまま表示順へソート挿入する（SharePoint サイト/ライブラリの動的追加用）。
+    pub fn append_child(&mut self, parent: usize, item: FileItem) -> Option<usize> {
+        let p = self.nodes.get(parent)?;
+        let level = p.level.saturating_add(1);
+        let idx = self.push_node(item, level);
+        let n = &mut self.nodes[parent];
+        n.children.push(idx);
+        n.loaded = true;
+        // 表示順を保つため子をソートし直す。
+        let mut children = std::mem::take(&mut self.nodes[parent].children);
+        self.sort_order(&mut children);
+        self.nodes[parent].children = children;
+        self.rebuild_visible();
+        Some(idx)
+    }
+
+    /// ノード `node` を「未展開・未ロード・子なし」へ戻す（クラウドルートの refresh 用）。
+    /// 旧子ノードはアリーナに残るが参照されなくなる。可視リストを作り直す。
+    pub fn reset_node_children(&mut self, node: usize) {
+        let Some(n) = self.nodes.get_mut(node) else {
+            return;
+        };
+        n.children.clear();
+        n.loaded = false;
+        n.expanded = false;
         self.rebuild_visible();
     }
 }
@@ -177,12 +293,16 @@ impl ItemModel for TreeItemModel {
     fn data(&self, index: usize) -> Option<ItemRoles> {
         let arena = self.arena_index(index)?;
         let node = &self.nodes[arena];
-        Some(file_item_roles(
-            &node.item,
-            node.level,
-            node.expandable,
-            node.expanded,
-        ))
+        // 展開トグル（▶）を出すか: ディレクトリで、かつ「未ロード（中身不明）」または
+        // 「ロード済みで子あり」のとき。ロード済みで子が 0 件なら末端として三角を出さない
+        // （ネイティブ TreeView と同じ）。
+        let has_expander = node.expandable && (!node.loaded || !node.children.is_empty());
+        let mut roles = file_item_roles(&node.item, node.level, has_expander, node.expanded);
+        // 非同期解決済みの実アイコンがあれば placeholder へ優先適用する。
+        if let Some(&icon) = self.icon_overrides.get(&arena) {
+            roles.icon_index = icon;
+        }
+        Some(roles)
     }
 
     fn sort_role(&self) -> SortRole {
@@ -224,6 +344,14 @@ impl ItemModel for TreeItemModel {
 
     fn set_children(&mut self, node: usize, children: Vec<FileItem>) {
         self.attach_children(node, children);
+    }
+
+    fn as_tree(&self) -> Option<&TreeItemModel> {
+        Some(self)
+    }
+
+    fn as_tree_mut(&mut self) -> Option<&mut TreeItemModel> {
+        Some(self)
     }
 }
 
@@ -322,6 +450,19 @@ mod tests {
     }
 
     #[test]
+    fn loaded_empty_dir_is_not_expandable() {
+        let mut model = TreeItemModel::new(vec![dir("a")]);
+        // 未ロードのうちは展開可能（中身不明なので三角を出す）。
+        assert!(model.data(0).unwrap().expandable);
+        model.set_node_expanded(0, true);
+        let node = model.pending_load(0).unwrap();
+        // 空の子を取り付ける（ロード済み・子0件）。
+        model.set_children(node, vec![]);
+        // ロード済みで子が無いので末端＝展開トグルを出さない。
+        assert!(!model.data(0).unwrap().expandable);
+    }
+
+    #[test]
     fn files_are_not_expandable() {
         let model = TreeItemModel::new(vec![file("x.txt", 1)]);
         let roles = model.data(0).unwrap();
@@ -387,5 +528,87 @@ mod tests {
         assert!(model.is_expanded(0));
         model.toggle(0);
         assert!(!model.is_expanded(0));
+    }
+
+    #[test]
+    fn roots_preserve_insertion_order_not_sorted() {
+        // ルートは与えた順序を保つ（アルファベット順に並べ替えない）。
+        // シェル名前空間ルートやクラウドルートの固定配置を崩さないため。
+        let model = TreeItemModel::new(vec![dir("zebra"), dir("apple"), dir("mango")]);
+        assert_eq!(names(&model), vec!["zebra", "apple", "mango"]);
+        // root_nodes() の順序も挿入順（入力順 push）と一致する。
+        let roots = model.root_nodes();
+        assert_eq!(model.node_text(roots[0]).as_deref(), Some("zebra"));
+        assert_eq!(model.node_text(roots[1]).as_deref(), Some("apple"));
+        assert_eq!(model.node_text(roots[2]).as_deref(), Some("mango"));
+    }
+
+    #[test]
+    fn children_are_sorted_even_though_roots_are_not() {
+        // ルートは未ソートでも、子（フォルダーの中身）はソートされる。
+        let mut model = TreeItemModel::new(vec![dir("zroot"), dir("aroot")]);
+        let roots = model.root_nodes();
+        model.set_node_expanded(roots[0], true);
+        model.set_node_children(roots[0], vec![dir("zchild"), dir("achild")]);
+        // ルートは zroot, aroot のまま。zroot の子は achild, zchild（ソート済み）。
+        assert_eq!(names(&model), vec!["zroot", "achild", "zchild", "aroot"]);
+    }
+
+    #[test]
+    fn root_nodes_and_set_node_children_return_stable_handles() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        let roots = model.root_nodes();
+        assert_eq!(roots.len(), 2);
+        // ルートは未ロード（展開で遅延ロードが要る）。
+        assert!(!model.is_node_loaded(roots[0]));
+        // ノード a を展開し子を取り付ける。返ったハンドルは入力順で安定。
+        model.set_node_expanded(roots[0], true);
+        let children = model.set_node_children(roots[0], vec![file("a2.txt", 1), dir("a1")]);
+        assert_eq!(children.len(), 2);
+        assert!(model.is_node_loaded(roots[0]));
+        // 戻り値は入力順（a2.txt, a1）。
+        assert_eq!(model.node_text(children[0]).as_deref(), Some("a2.txt"));
+        assert_eq!(model.node_text(children[1]).as_deref(), Some("a1"));
+        // node_children は表示（ソート）順: ディレクトリ優先で a1 → a2.txt。
+        let display = model.node_children(roots[0]);
+        assert_eq!(display.len(), 2);
+        assert_eq!(model.node_text(display[0]).as_deref(), Some("a1"));
+        assert_eq!(model.node_text(display[1]).as_deref(), Some("a2.txt"));
+    }
+
+    #[test]
+    fn node_icon_override_applies_to_data() {
+        let mut model = TreeItemModel::new(vec![dir("a")]);
+        let node = model.root_nodes()[0];
+        let before = model.data(0).unwrap().icon_index;
+        model.set_node_icon(node, before + 999);
+        assert_eq!(model.data(0).unwrap().icon_index, before + 999);
+    }
+
+    #[test]
+    fn visible_index_of_tracks_expansion() {
+        let mut model = TreeItemModel::new(vec![dir("a"), dir("b")]);
+        let roots = model.root_nodes();
+        // b は折り畳み時は表示順 1。
+        assert_eq!(model.visible_index_of(roots[1]), Some(1));
+        // a を展開し子を入れると b は後ろへずれるがハンドルは不変。
+        model.set_node_expanded(roots[0], true);
+        let kids = model.set_node_children(roots[0], vec![dir("a1")]);
+        assert_eq!(model.visible_index_of(roots[1]), Some(2));
+        assert_eq!(model.node_at_visible(1), Some(kids[0]));
+    }
+
+    #[test]
+    fn reset_node_children_collapses_and_unloads() {
+        let mut model = TreeItemModel::new(vec![dir("a")]);
+        let node = model.root_nodes()[0];
+        model.set_node_expanded(node, true);
+        model.set_node_children(node, vec![dir("a1")]);
+        assert_eq!(model.count(), 2);
+        model.reset_node_children(node);
+        // 折り畳み・未ロードへ戻り、子は可視から消える。
+        assert_eq!(model.count(), 1);
+        assert!(!model.is_node_loaded(node));
+        assert!(!model.is_node_expanded(node));
     }
 }

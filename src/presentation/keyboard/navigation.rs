@@ -4,7 +4,7 @@ use crate::application::smb_connection_service::SmbConnectionService;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
-use crate::presentation::components::specs::{AddressBarOperation, TreeViewOperation};
+use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
 use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};

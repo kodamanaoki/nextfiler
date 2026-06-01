@@ -3,7 +3,6 @@
 //! アプリケーション全体のキーボードイベントを処理する
 
 use super::constants;
-use crate::presentation::components::specs::TreeViewOperation;
 use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};

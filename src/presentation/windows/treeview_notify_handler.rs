@@ -1,5 +1,17 @@
+//! ツリービュー（オーナードロー統一ビュー `ItemListView` の tree モード）からの `WM_NOTIFY`
+//! カスタム通知 `ILVN_*` を処理する。#480 Phase G-3 でネイティブ TreeView の `TVN_*` / `NM_*`
+//! 通知から全面置換した。
+//!
+//! - `ILVN_TREE_SELECTION_CHANGED`（ネイティブの `TVN_SELCHANGEDW` 相当）: 選択ノードへナビゲート。
+//!   クラウドルート/プレースホルダーは未ログイン時にログイン確認を表示する。
+//! - `ILVN_EXPAND_NEEDED`（`TVN_ITEMEXPANDINGW` 相当）: 展開された未ロードノードの子を遅延 populate。
+//! - `ILVN_GOT_FOCUS`（`NM_SETFOCUS` 相当）: 最後にフォーカスしたペインをツリーとして記録。
+//! - `ILVN_VIEWPORT_CHANGED`（スクロール/リサイズ）: 可視ノードのアイコンをロール解決ジョブで投入。
+
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::components::specs::TreeViewOperation;
+use crate::presentation::itemviews::item_list_view::{
+    ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_TREE_SELECTION_CHANGED, ILVN_VIEWPORT_CHANGED,
+};
 use crate::presentation::windows::window_state::tree_controller::{
     ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
 };
@@ -8,10 +20,7 @@ use crate::presentation::windows::window_state::{
     PaneController, SearchController, TreeController, WindowState,
 };
 use windows::Win32::Foundation::{LPARAM, LRESULT};
-use windows::Win32::UI::Controls::{
-    NM_SETFOCUS, NMHDR, NMTREEVIEWW, TVE_EXPAND, TVN_ITEMEXPANDEDW, TVN_ITEMEXPANDINGW,
-    TVN_SELCHANGEDW,
-};
+use windows::Win32::UI::Controls::NMHDR;
 
 /// # Safety
 ///
@@ -19,194 +28,241 @@ use windows::Win32::UI::Controls::{
 pub unsafe fn handle(
     state: &mut WindowState,
     window: windows::Win32::Foundation::HWND,
-    lparam: LPARAM,
+    _lparam: LPARAM,
     _nmhdr: *const NMHDR,
     code: u32,
 ) -> Option<LRESULT> {
-    if code == TVN_SELCHANGEDW {
-        if state.ui.tree_view_state.ignore_selection_change {
-            return Some(LRESULT(0));
-        }
-        let nm_tree = lparam.0 as *const NMTREEVIEWW;
-        if !nm_tree.is_null() {
-            let h_item = unsafe { (*nm_tree).itemNew.hItem };
-            let vpath_opt = state.ui.tree_view_state.item_map.get(&h_item.0).cloned();
-            if let Some(vpath) = vpath_opt {
-                let active_idx = state.ui.pane_manager.active_pane_index;
-                // コンテナノード（sharepoint-site:// 等）はナビゲートしない
-                if let VirtualPath::Physical(p) = &vpath {
-                    let s = p.to_string_lossy();
-                    if s.starts_with("sharepoint-site://") || s == "onedrive-root://" {
-                        return Some(LRESULT(0));
-                    }
-                    // SharePoint ルート: 未ログイン時はログイン確認を表示
-                    if s == "sharepoint-root://" {
-                        let is_authed = state
-                            .services
-                            .auth_service
-                            .as_ref()
-                            .and_then(|a| a.is_authenticated().ok())
-                            .unwrap_or(false);
-                        if !is_authed {
-                            let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                                window,
-                                "SharePoint",
-                            );
-                            if confirmed && let Some(auth) = state.services.auth_service.clone() {
-                                state.ui.tree_view_state.pending_sharepoint_root_expand = true;
-                                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                                use crate::presentation::constants::msg::*;
-                                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                                AuthenticationOrchestrator::run_login(
-                                    window.0 as isize,
-                                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                    auth,
-                                    "SharePoint/OneDrive Business",
-                                    WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-                                    WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
-                                );
-                            }
-                        }
-                        return Some(LRESULT(0));
-                    }
-                    // OneDrive プレースホルダーノード: 未ログイン時はログイン確認を表示
-                    if s == ONEDRIVE_PERSONAL_PATH {
-                        let is_authed = state
-                            .services
-                            .onedrive_personal_auth_service
-                            .as_ref()
-                            .and_then(|a| a.is_authenticated().ok())
-                            .unwrap_or(false);
-                        if !is_authed {
-                            let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(window, "OneDrive Personal");
-                            if confirmed
-                                && let Some(auth) =
-                                    state.services.onedrive_personal_auth_service.clone()
-                            {
-                                state.ui.tree_view_state.pending_onedrive_nav =
-                                    Some(OneDrivePending::Personal);
-                                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                                use crate::presentation::constants::msg::*;
-                                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                                AuthenticationOrchestrator::run_login(
-                                    window.0 as isize,
-                                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                    auth,
-                                    "OneDrive Personal",
-                                    WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
-                                    WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
-                                );
-                            }
-                        }
-                        return Some(LRESULT(0));
-                    }
-                    if s == ONEDRIVE_BUSINESS_PATH {
-                        let is_authed = state
-                            .services
-                            .onedrive_business_auth_service
-                            .as_ref()
-                            .and_then(|a| a.is_authenticated().ok())
-                            .unwrap_or(false);
-                        if !is_authed {
-                            let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(window, "OneDrive Business");
-                            if confirmed && let Some(auth) = state.services.auth_service.clone() {
-                                state.ui.tree_view_state.pending_onedrive_nav =
-                                    Some(OneDrivePending::Business);
-                                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                                use crate::presentation::constants::msg::*;
-                                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                                AuthenticationOrchestrator::run_login(
-                                    window.0 as isize,
-                                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                    auth,
-                                    "SharePoint/OneDrive Business",
-                                    WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-                                    WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
-                                );
-                            }
-                        }
-                        return Some(LRESULT(0));
-                    }
-                }
-                // Dropbox ルートノード: 未ログイン時はログイン確認を表示
-                if let VirtualPath::Dropbox { .. } = &vpath {
-                    let is_authed = state
-                        .services
-                        .dropbox_auth_service
-                        .as_ref()
-                        .and_then(|a| a.is_authenticated().ok())
-                        .unwrap_or(false);
-                    if !is_authed {
-                        let confirmed =
-                            crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                                window, "Dropbox",
-                            );
-                        if confirmed && let Some(auth) = state.services.dropbox_auth_service.clone()
-                        {
-                            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                            use crate::presentation::constants::msg::*;
-                            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-                            AuthenticationOrchestrator::run_login(
-                                window.0 as isize,
-                                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                auth,
-                                "Dropbox",
-                                WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
-                                WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_ERROR,
-                            );
-                        }
-                        return Some(LRESULT(0));
-                    }
-                }
-
-                // item_map から VirtualPath を直接使用することで表示名（name）が保持される。
-                // 描画・履歴登録は handle_list_dir_complete に集約。
-                if state.ui.search_state.is_searching {
-                    SearchController::end_search(state, window);
-                }
-                PaneController::navigate_to_path(state, window, active_idx, vpath, None);
-            }
-        }
-        return Some(LRESULT(0));
-    } else if code == NM_SETFOCUS {
-        let nmhdr = lparam.0 as *const NMHDR;
-        if !nmhdr.is_null() {
-            let hwnd_from = unsafe { (*nmhdr).hwndFrom };
-            state.ui.layout_state.last_focused_pane =
-                crate::presentation::windows::window_state::FocusedPane::TreeView;
-            state.ui.last_focused_hwnd = Some(hwnd_from);
-        }
-        return Some(LRESULT(0));
-    } else if code == TVN_ITEMEXPANDINGW {
-        let nm_tree = lparam.0 as *const NMTREEVIEWW;
-        if !nm_tree.is_null() {
-            let action = unsafe { (*nm_tree).action };
-            if action.0 == TVE_EXPAND.0 {
-                let h_item = unsafe { (*nm_tree).itemNew.hItem };
-                let h_item_isize = h_item.0;
-
-                // Check for dummy child and populate if needed
-                // data.populate_tree_children handles the check for dummy item (empty text)
-                // so we can just call it directly. It is idempotent for already populated items.
-                if let Some(vpath) = state
-                    .ui
-                    .tree_view_state
-                    .item_map
-                    .get(&h_item_isize)
-                    .cloned()
-                {
-                    let path_buf = vpath.to_path_buf();
-                    TreeController::populate_tree_children(state, window, h_item_isize, &path_buf);
-                }
-            }
-        }
-        return Some(LRESULT(0));
-    } else if code == TVN_ITEMEXPANDEDW {
-        // 描画崩れを防ぐために強制再描画を行う
+    if code == ILVN_TREE_SELECTION_CHANGED {
+        handle_selection_changed(state, window);
+        Some(LRESULT(0))
+    } else if code == ILVN_GOT_FOCUS {
+        state.ui.layout_state.last_focused_pane =
+            crate::presentation::windows::window_state::FocusedPane::TreeView;
         if let Some(tv) = &state.ui.tree_view_state.view {
-            tv.invalidate();
+            state.ui.last_focused_hwnd = Some(tv.get_handle());
         }
-        return Some(LRESULT(0));
+        Some(LRESULT(0))
+    } else if code == ILVN_EXPAND_NEEDED {
+        handle_expand_needed(state, window);
+        Some(LRESULT(0))
+    } else if code == ILVN_VIEWPORT_CHANGED {
+        // スクロール/リサイズで可視範囲が変わった。新たに可視になったノードのアイコンを
+        // ロール解決ジョブで投入し、範囲外の in-flight はキャンセルする (#477)。
+        TreeController::submit_role_resolves_for_visible_tree_nodes(state);
+        Some(LRESULT(0))
+    } else {
+        None
     }
-    None
+}
+
+/// 選択ノードへナビゲートする。コンテナ/クラウドルートはナビせずログイン確認等を行う。
+fn handle_selection_changed(state: &mut WindowState, window: windows::Win32::Foundation::HWND) {
+    if state.ui.tree_view_state.ignore_selection_change {
+        return;
+    }
+    let Some(node) = state
+        .ui
+        .tree_view_state
+        .view
+        .as_ref()
+        .and_then(|tv| tv.selected_node())
+    else {
+        return;
+    };
+    let Some(vpath) = state.ui.tree_view_state.item_map.get(&node).cloned() else {
+        return;
+    };
+
+    let active_idx = state.ui.pane_manager.active_pane_index;
+
+    // コンテナノード（sharepoint-site:// 等）はナビゲートしない。クラウドルート/プレースホルダーは
+    // 未ログイン時にログイン確認を表示する。
+    if let VirtualPath::Physical(p) = &vpath {
+        let s = p.to_string_lossy();
+        if s.starts_with("sharepoint-site://") || s == "onedrive-root://" {
+            return;
+        }
+        if s == "sharepoint-root://" {
+            confirm_login_if_needed(state, window, LoginTarget::SharePointRoot);
+            return;
+        }
+        if s == ONEDRIVE_PERSONAL_PATH {
+            confirm_login_if_needed(state, window, LoginTarget::OneDrivePersonal);
+            return;
+        }
+        if s == ONEDRIVE_BUSINESS_PATH {
+            confirm_login_if_needed(state, window, LoginTarget::OneDriveBusiness);
+            return;
+        }
+    }
+    if let VirtualPath::Dropbox { .. } = &vpath
+        && confirm_dropbox_login_if_needed(state, window)
+    {
+        return;
+    }
+
+    // item_map から VirtualPath を直接使用することで表示名（name）が保持される。
+    // 描画・履歴登録は handle_list_dir_complete に集約。
+    if state.ui.search_state.is_searching {
+        SearchController::end_search(state, window);
+    }
+    PaneController::navigate_to_path(state, window, active_idx, vpath, None);
+}
+
+/// 展開された未ロードノードの子を遅延 populate する。
+fn handle_expand_needed(state: &mut WindowState, window: windows::Win32::Foundation::HWND) {
+    let Some(node) = state
+        .ui
+        .tree_view_state
+        .view
+        .as_ref()
+        .and_then(|tv| tv.take_pending_expand())
+    else {
+        return;
+    };
+    let Some(vpath) = state.ui.tree_view_state.item_map.get(&node).cloned() else {
+        return;
+    };
+    let path_buf = vpath.to_path_buf();
+    TreeController::populate_tree_children(state, window, node, &path_buf);
+}
+
+/// ログイン確認の対象種別。
+enum LoginTarget {
+    SharePointRoot,
+    OneDrivePersonal,
+    OneDriveBusiness,
+}
+
+/// SharePoint / OneDrive の各ルートで未ログインならログイン確認ダイアログを表示し、確認時は
+/// ログインフローを起動する。
+fn confirm_login_if_needed(
+    state: &mut WindowState,
+    window: windows::Win32::Foundation::HWND,
+    target: LoginTarget,
+) {
+    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+    use crate::presentation::constants::msg::*;
+    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+    let font = state.ui.theme_state.h_font.unwrap_or_default().0 as isize;
+    let hwnd_raw = window.0 as isize;
+
+    match target {
+        LoginTarget::SharePointRoot => {
+            let is_authed = state
+                .services
+                .auth_service
+                .as_ref()
+                .and_then(|a| a.is_authenticated().ok())
+                .unwrap_or(false);
+            if is_authed {
+                return;
+            }
+            let confirmed =
+                crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                    window,
+                    "SharePoint",
+                );
+            if confirmed && let Some(auth) = state.services.auth_service.clone() {
+                state.ui.tree_view_state.pending_sharepoint_root_expand = true;
+                AuthenticationOrchestrator::run_login(
+                    hwnd_raw,
+                    font,
+                    auth,
+                    "SharePoint/OneDrive Business",
+                    WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+                    WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                );
+            }
+        }
+        LoginTarget::OneDrivePersonal => {
+            let is_authed = state
+                .services
+                .onedrive_personal_auth_service
+                .as_ref()
+                .and_then(|a| a.is_authenticated().ok())
+                .unwrap_or(false);
+            if is_authed {
+                return;
+            }
+            let confirmed =
+                crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                    window,
+                    "OneDrive Personal",
+                );
+            if confirmed && let Some(auth) = state.services.onedrive_personal_auth_service.clone() {
+                state.ui.tree_view_state.pending_onedrive_nav = Some(OneDrivePending::Personal);
+                AuthenticationOrchestrator::run_login(
+                    hwnd_raw,
+                    font,
+                    auth,
+                    "OneDrive Personal",
+                    WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
+                    WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
+                );
+            }
+        }
+        LoginTarget::OneDriveBusiness => {
+            let is_authed = state
+                .services
+                .onedrive_business_auth_service
+                .as_ref()
+                .and_then(|a| a.is_authenticated().ok())
+                .unwrap_or(false);
+            if is_authed {
+                return;
+            }
+            let confirmed =
+                crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                    window,
+                    "OneDrive Business",
+                );
+            if confirmed && let Some(auth) = state.services.auth_service.clone() {
+                state.ui.tree_view_state.pending_onedrive_nav = Some(OneDrivePending::Business);
+                AuthenticationOrchestrator::run_login(
+                    hwnd_raw,
+                    font,
+                    auth,
+                    "SharePoint/OneDrive Business",
+                    WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
+                    WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                );
+            }
+        }
+    }
+}
+
+/// Dropbox ルートで未ログインならログイン確認を表示し、確認時はログインフローを起動する。
+/// 未ログイン（ナビゲートすべきでない）なら `true` を返す。
+fn confirm_dropbox_login_if_needed(
+    state: &mut WindowState,
+    window: windows::Win32::Foundation::HWND,
+) -> bool {
+    let is_authed = state
+        .services
+        .dropbox_auth_service
+        .as_ref()
+        .and_then(|a| a.is_authenticated().ok())
+        .unwrap_or(false);
+    if is_authed {
+        return false;
+    }
+    let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+        window, "Dropbox",
+    );
+    if confirmed && let Some(auth) = state.services.dropbox_auth_service.clone() {
+        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+        use crate::presentation::constants::msg::*;
+        use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+        AuthenticationOrchestrator::run_login(
+            window.0 as isize,
+            state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+            auth,
+            "Dropbox",
+            WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
+            WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_ERROR,
+        );
+    }
+    true
 }

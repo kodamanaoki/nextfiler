@@ -260,23 +260,42 @@ impl TreeViewOperation for MockTreeView {
     fn invalidate(&self) {}
     fn resize(&self, _: i32, _: i32, _: i32, _: i32) {}
     fn set_visible(&self, _: bool) {}
-    fn insert_item(&self, _: &str, _: Option<isize>, _: isize, _: i32) -> isize {
-        0
+    fn set_model(&self, _: Box<dyn ItemModel>) {}
+    fn root_nodes(&self) -> Vec<usize> {
+        Vec::new()
     }
-    fn delete_all_items(&self) {}
-    fn delete_item(&self, _: isize) {}
-    fn delete_children(&self, _: isize) {}
-    fn expand(&self, _: isize) {}
-    fn get_selected_item(&self) -> isize {
-        0
+    fn set_children(&self, _: usize, _: Vec<crate::domain::file_system::FileItem>) -> Vec<usize> {
+        Vec::new()
     }
-    fn get_child(&self, _: isize) -> isize {
-        0
+    fn append_child(&self, _: usize, _: crate::domain::file_system::FileItem) -> Option<usize> {
+        None
     }
-    fn get_item_text(&self, _: isize) -> String {
-        String::new()
+    fn node_children(&self, _: usize) -> Vec<usize> {
+        Vec::new()
     }
-    fn select_item(&self, _: isize) {}
+    fn node_text(&self, _: usize) -> Option<String> {
+        None
+    }
+    fn is_node_loaded(&self, _: usize) -> bool {
+        false
+    }
+    fn reset_node_children(&self, _: usize) {}
+    fn expand_node(&self, _: usize) {}
+    fn collapse_node(&self, _: usize) {}
+    fn select_node(&self, _: usize) {}
+    fn selected_node(&self) -> Option<usize> {
+        None
+    }
+    fn apply_resolved_icon_for_node(&self, _: usize, _: i32) {}
+    fn add_custom_icon(&self, _: HICON) -> i32 {
+        -1
+    }
+    fn take_pending_expand(&self) -> Option<usize> {
+        None
+    }
+    fn visible_nodes(&self) -> Vec<usize> {
+        Vec::new()
+    }
     fn apply_theme(&self, _: &Theme, _: HFONT) {}
 }
 

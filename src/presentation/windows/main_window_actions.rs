@@ -1,6 +1,5 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
-use crate::presentation::components::specs::TreeViewOperation;
 use crate::presentation::windows::window_state::{PaneController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
@@ -164,25 +163,12 @@ impl MainWindowActions {
                 && let Some(tv) = &state.ui.tree_view_state.view
                 && tv.get_handle() == hwnd_target
             {
-                // TVM_HITTEST でカーソル位置のアイテムを特定する（選択アイテムとは異なる場合がある）
+                // ItemListView は右クリック (WM_RBUTTONDOWN) で既にカーソル下のノードを
+                // 単独選択しているため、選択ノードをそのまま対象にする。
                 let mut screen_pt = POINT::default();
                 let _ = GetCursorPos(&mut screen_pt);
-                let tv_hwnd = tv.get_handle();
-                let mut client_pt = screen_pt;
-                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(tv_hwnd, &mut client_pt);
-                let mut ht = windows::Win32::UI::Controls::TVHITTESTINFO {
-                    pt: client_pt,
-                    ..Default::default()
-                };
-                let h_hit = SendMessageW(
-                    tv_hwnd,
-                    windows::Win32::UI::Controls::TVM_HITTEST,
-                    None,
-                    Some(LPARAM(&mut ht as *mut _ as isize)),
-                );
-                let h_item = h_hit.0 as isize;
-                if h_item != 0
-                    && let Some(vpath) = state.ui.tree_view_state.item_map.get(&h_item)
+                if let Some(node) = tv.selected_node()
+                    && let Some(vpath) = state.ui.tree_view_state.item_map.get(&node)
                     && is_cloud_root_vpath(vpath)
                 {
                     use crate::presentation::components::menu_builder::MenuBuilder;
