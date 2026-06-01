@@ -6,8 +6,7 @@
 //! に対する操作へ落とし込む。Win32 のメッセージ・仮想キーコードには依存せず、ビュー側が
 //! [`NavKey`] などの抽象入力に変換して渡す前提にすることで単体テスト可能にしている。
 //!
-//! 現行ネイティブ ListView との等価性のため、`..`（親フォルダー, 表示順 0）は **チェック対象から
-//! 除外**する（[`selection::select_all`](crate::presentation::components::listview) 等と同じ）。
+//! `..`（親フォルダー, 表示順 0）は **チェック対象から除外**する。
 
 use crate::application::item_model::ItemModel;
 use crate::presentation::itemviews::selection_manager::SelectionManager;
@@ -178,9 +177,6 @@ impl ItemListController {
     }
 
     /// 全チェック / 全チェック解除（トグルではない）。`..` は常にチェックしない。
-    ///
-    /// 現行ネイティブ ListView の `select_all(select)`
-    /// （[`selection::select_all`](crate::presentation::components::listview)）相当。
     pub fn on_select_all(sel: &mut SelectionManager, model: &dyn ItemModel, select: bool) {
         for index in 0..sel.count() {
             if select && is_protected(model, index) {
@@ -191,9 +187,6 @@ impl ItemListController {
     }
 
     /// `index` のチェックを反転する（選択は伴わない）。`..` は反転しない。
-    ///
-    /// 現行ネイティブ ListView の `toggle_selection(index)`
-    /// （[`selection::toggle_selection`](crate::presentation::components::listview)、実体はチェック反転）相当。
     pub fn on_toggle_check(sel: &mut SelectionManager, model: &dyn ItemModel, index: usize) {
         if is_protected(model, index) {
             return;

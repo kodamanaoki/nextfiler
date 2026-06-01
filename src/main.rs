@@ -32,13 +32,6 @@ mod logging;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     logging::init()?;
 
-    // #480 Phase C 検証用: 環境変数が立っているときは ItemListView デモ窓だけを開いて終了する。
-    if std::env::var("NEXTFILER_ITEMLISTVIEW").is_ok() {
-        infrastructure::i18n::init(None)?;
-        nextfiler::presentation::itemviews::item_list_view::run_demo()?;
-        return Ok(());
-    }
-
     let exe_path = std::env::current_exe().unwrap_or_default();
     let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
     let config_path = exe_dir.join("config.toml");

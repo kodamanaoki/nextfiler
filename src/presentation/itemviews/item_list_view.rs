@@ -55,10 +55,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-mod demo;
-
-pub use demo::run_demo;
-
 // ---- レイアウト定数（96 DPI 基準の論理ピクセル値）----
 const ROW_HEIGHT: i32 = 20;
 const HEADER_HEIGHT: i32 = 24;
@@ -537,8 +533,7 @@ impl ItemListView {
 
     /// 現在スクロールで可視となっている表示順インデックスの半開区間。
     ///
-    /// ネイティブ ListView の `LVM_GETTOPINDEX` + `LVM_GETCOUNTPERPAGE`
-    /// （[viewport](crate::presentation::components::listview::viewport)）に相当する、
+    /// ネイティブ ListView の `LVM_GETTOPINDEX` + `LVM_GETCOUNTPERPAGE` に相当する、
     /// オーナードロービュー用の可視範囲取得。親はスクロール/リサイズ通知を受けたとき
     /// これを読んで [roles_updater](crate::application::roles_updater) の `update_viewport`
     /// に渡す。
