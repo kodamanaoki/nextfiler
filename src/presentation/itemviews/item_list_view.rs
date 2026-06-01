@@ -461,10 +461,12 @@ impl ItemListView {
         state.last_selected_node = None;
         state.selection.reset();
         state.selection.set_count(count);
-        // 現行 ListView と同じく、一覧反映時は先頭行へ選択・フォーカスを作る
-        // （pane_controller の set_selected_item(index_to_select) 相当）。これにより初期表示
-        // 直後の矢印・Space が現行と一致する。
-        if count > 0 {
+        // List モードは現行 ListView と同じく一覧反映時に先頭行へ選択・フォーカスを作る
+        // （pane_controller の set_selected_item(index_to_select) 相当）。
+        // Tree モードは既定選択を作らない。ツリーの選択は sync_tree_with_current_path が
+        // 「現在パスのノード」を選択して与える。既定で先頭ルート（ユーザーフォルダー等）を選ぶと、
+        // クラウド展開等の構造変更時にその無関係なノードへ選択が残って見える (#503 実機指摘 #10)。
+        if count > 0 && state.mode != ViewMode::Tree {
             state.selection.select_single(0);
         }
         state.model = Some(model);

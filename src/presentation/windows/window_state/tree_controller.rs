@@ -168,21 +168,14 @@ impl TreeController {
                         None => continue,
                     }
                 };
-                if let Some(tv) = &state.ui.tree_view_state.view {
+                // 祖先ノードは展開して対象を可視化するが、**対象（カレント）ノード自身は展開しない**。
+                // - 矢印カーソルでの移動先フォルダーを勝手に展開しない（実機指摘 #11）。
+                // - 起動時カレント C:\ が「▼ 展開済み表示なのに子が無い」不整合にならない（#9）。
+                // 対象ノードの子は、ユーザーが ▶ クリック/→ キーで明示展開したときに populate される。
+                if path != &current_vpath
+                    && let Some(tv) = &state.ui.tree_view_state.view
+                {
                     tv.expand_node(h_item);
-                }
-                // programmatic な expand_node は `ILVN_EXPAND_NEEDED` を発火しないため、未ロードなら
-                // ここで明示的に子を populate する（ネイティブ TreeView の展開時自動 populate 相当）。
-                // 例: 起動時カレント C:\ のノードを展開しても子が出ない問題 (#503 実機指摘) を解消。
-                let needs_populate = state
-                    .ui
-                    .tree_view_state
-                    .view
-                    .as_ref()
-                    .is_some_and(|tv| !tv.is_node_loaded(h_item));
-                if needs_populate {
-                    Self::populate_tree_children(state, hwnd, h_item, &path.to_path_buf());
-                    async_load_triggered = true;
                 }
                 // OneDrive/GD/Dropbox ルート/ドライブの展開は非同期のためリトライを設定する
                 if matches!(path, VirtualPath::Physical(p) if p.to_string_lossy() == ONEDRIVE_ROOT_PATH)
