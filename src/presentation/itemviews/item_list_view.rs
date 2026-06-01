@@ -1719,6 +1719,11 @@ fn handle_dblclick(hwnd: HWND, state: &mut ViewState, x: i32, y: i32) {
 /// `select = false` とし、ネイティブ TreeView と同じく選択（＝ナビゲーション）を変えない。
 /// ←/→ キーやラベルのダブルクリックは既に当該ノードが選択済みのため `select = true`。
 fn on_tree_toggle(hwnd: HWND, state: &mut ViewState, index: usize, select: bool) {
+    // 構造変更で表示 index がズレても選択を同じノードへ維持するため、変更前の選択ノードを保存する。
+    // 選択は index で保持しているため、選択中ノードより上を展開すると挿入された子に同じ index が
+    // 移り、直後の `notify_tree_select_if_changed` が別ノード選択として誤通知してしまう（glyph
+    // クリックで意図しないナビが起きる）。`select == false` のときはこの保存ノードへ戻す。
+    let prev_selected = current_selected_node(state);
     let (count, pending) = {
         let Some(model) = state.model.as_deref_mut() else {
             return;
@@ -1733,6 +1738,9 @@ fn on_tree_toggle(hwnd: HWND, state: &mut ViewState, index: usize, select: bool)
     state.selection.set_count(count);
     if select {
         state.selection.select_single(index);
+    } else {
+        // glyph クリック: 選択（ナビ）を変えない。index ズレを補正して元のノードへ戻す。
+        restore_selection_to_node(state, prev_selected);
     }
     state.pending_expand = pending;
     update_scrollbar(hwnd, state);
