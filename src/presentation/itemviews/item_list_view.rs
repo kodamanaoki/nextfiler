@@ -35,8 +35,8 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
-    HIMAGELIST, ILD_TRANSPARENT, ImageList_Destroy, ImageList_Draw, ImageList_Duplicate,
-    ImageList_GetIconSize, ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme,
+    HIMAGELIST, ILD_TRANSPARENT, ImageList_Destroy, ImageList_DrawEx, ImageList_Duplicate,
+    ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -572,6 +572,8 @@ impl ItemListView {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return Vec::new();
         };
+        // 子挿入で表示 index がズレても選択を同じノードへ維持する。
+        let prev_selected = current_selected_node(state);
         let (handles, count) = {
             let Some(model) = state.model.as_deref_mut() else {
                 return Vec::new();
@@ -588,6 +590,7 @@ impl ItemListView {
         };
         state.layouter.set_item_count(count);
         state.selection.set_count(count);
+        restore_selection_to_node(state, prev_selected);
         update_scrollbar(self.handle, state);
         self.invalidate();
         handles
@@ -686,6 +689,8 @@ impl ItemListView {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
+        // 展開/折り畳みで子の表示 index がズレても選択を同じノードへ維持する。
+        let prev_selected = current_selected_node(state);
         let count = {
             let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
                 return;
@@ -695,6 +700,7 @@ impl ItemListView {
         };
         state.layouter.set_item_count(count);
         state.selection.set_count(count);
+        restore_selection_to_node(state, prev_selected);
         update_scrollbar(self.handle, state);
         self.invalidate();
     }
@@ -729,6 +735,7 @@ impl ItemListView {
     /// ネイティブ TreeView の単発 `insert_item` 相当（SharePoint サイト/ライブラリの動的追加用）。
     pub fn append_child(&self, parent: usize, item: FileItem) -> Option<usize> {
         let state = (unsafe { state_mut(self.handle) })?;
+        let prev_selected = current_selected_node(state);
         let (handle, count) = {
             let tree = state.model.as_deref_mut().and_then(|m| m.as_tree_mut())?;
             let handle = tree.append_child(parent, item)?;
@@ -736,6 +743,7 @@ impl ItemListView {
         };
         state.layouter.set_item_count(count);
         state.selection.set_count(count);
+        restore_selection_to_node(state, prev_selected);
         update_scrollbar(self.handle, state);
         self.invalidate();
         Some(handle)
@@ -747,6 +755,7 @@ impl ItemListView {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
+        let prev_selected = current_selected_node(state);
         let count = {
             let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
                 return;
@@ -756,6 +765,7 @@ impl ItemListView {
         };
         state.layouter.set_item_count(count);
         state.selection.set_count(count);
+        restore_selection_to_node(state, prev_selected);
         update_scrollbar(self.handle, state);
         self.invalidate();
     }
@@ -1441,6 +1451,33 @@ fn handle_vscroll(hwnd: HWND, state: &mut ViewState, command: u32) {
     sync_scroll_pos(hwnd, state);
 }
 
+/// 現在ハイライト選択中のノードハンドル（ツリーモードのみ。フラット/未選択は `None`）。
+fn current_selected_node(state: &ViewState) -> Option<usize> {
+    let idx = state.selection.current()?;
+    state
+        .model
+        .as_deref()
+        .and_then(|m| m.as_tree())
+        .and_then(|t| t.node_at_visible(idx))
+}
+
+/// 構造変更（子追加・展開・折り畳み）後に、変更前の選択ノードを新しい表示 index へ追従させる。
+/// ツリーは index で選択を保持するため、子の挿入で index がズレると別ノードを選択してしまうのを
+/// 防ぐ（ネイティブ TreeView の HTREEITEM 安定選択の代替）。変更後に不可視なら据え置く。
+fn restore_selection_to_node(state: &mut ViewState, node: Option<usize>) {
+    let Some(node) = node else {
+        return;
+    };
+    if let Some(idx) = state
+        .model
+        .as_deref()
+        .and_then(|m| m.as_tree())
+        .and_then(|t| t.visible_index_of(node))
+    {
+        state.selection.select_single(idx);
+    }
+}
+
 /// 行 `index` の領域だけを `InvalidateRect` して部分再描画する（不可視なら Win32 がクリップ）。
 /// アイコン解決反映（List の index キー / Tree の node キー）から共用する。
 fn invalidate_row(hwnd: HWND, state: &ViewState, index: usize) {
@@ -2012,19 +2049,11 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
     unsafe {
         // カスタムアイコン（クラウドルート SVG 等）があればシステム上位集合の複製を使う。
         let image_list = state.custom_image_list.unwrap_or(state.image_list);
-        // アイコンの実サイズをイメージリストから取得し、描画位置・テキスト開始位置を実幅に追従させる
-        // （`ICON_SIZE` のハードコードだとシステム小アイコンが 16px でない環境でラベルと被るため）。
-        let (icon_w, icon_h) = {
-            let mut cx = 0i32;
-            let mut cy = 0i32;
-            let ok = ImageList_GetIconSize(image_list, Some(&mut cx), Some(&mut cy)).as_bool();
-            let fallback = ICON_SIZE * state.dpi as i32 / 96;
-            if ok && cx > 0 && cy > 0 {
-                (cx, cy)
-            } else {
-                (fallback, fallback)
-            }
-        };
+        // 描画サイズは **ウィンドウ DPI 基準**（100% = 16px）に固定する。システムイメージリストの
+        // アイコンはシステム DPI 依存（例: 150% で 24px）でウィンドウ DPI と不一致になり得るため、
+        // `ImageList_DrawEx` でこのサイズへスケール描画して行高に収め、ラベルとの被りも防ぐ。
+        let icon_size = ICON_SIZE * state.dpi as i32 / 96;
+        let (icon_w, icon_h) = (icon_size, icon_size);
         let total_width = state.layouter.total_columns_width();
         // フォーカスなし（非アクティブペイン）は淡色で選択を描き、アクティブと区別する。
         let (sel_bg, sel_text) = if has_focus {
@@ -2084,12 +2113,17 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     let cb = glyph;
                     let icon_x = cb.right + CELL_PADDING;
                     let icon_y = row_y + (row_h - icon_h) / 2;
-                    let _ = ImageList_Draw(
+                    // DrawEx で icon_w×icon_h（ウィンドウ DPI 基準）へスケール描画する。
+                    let _ = ImageList_DrawEx(
                         image_list,
                         effective_icon(&state.icon_overrides, index, roles.icon_index),
                         hdc,
                         icon_x,
                         icon_y,
+                        icon_w,
+                        icon_h,
+                        COLORREF(0xFFFF_FFFF), // CLR_NONE（背景は透過）
+                        COLORREF(0xFFFF_FFFF), // CLR_NONE
                         ILD_TRANSPARENT,
                     );
                     let text_left = icon_x + icon_w + CELL_PADDING;
