@@ -42,18 +42,29 @@ pub fn get_system_image_list(small: bool) -> HIMAGELIST {
 ///
 /// 戻り値は呼び出し元が所有する `HICON`。
 /// ImageList に追加した後は `DestroyIcon` で解放すること。
-///
-/// # 将来の拡張
-/// `Physical` パスについては現在は汎用フォルダアイコンを返すが、
-/// 将来は `path` が指す実際のフォルダアイコンを返す実装に切り替えられる。
 pub fn get_tab_icon(path: &VirtualPath) -> HICON {
     unsafe {
         match path {
-            VirtualPath::Physical(_) => {
-                // SHGFI_USEFILEATTRIBUTES でファイルシステムアクセスなしに汎用フォルダアイコンを取得
+            VirtualPath::Physical(p) => {
+                let path_str = p.to_string_lossy();
+                let path_hstring = windows::core::HSTRING::from(path_str.as_ref());
+                // 実パスから本来のアイコンを取得する。
+                // ドライブルート (C:\) はドライブアイコン、通常フォルダーはフォルダーアイコンになる。
                 let mut shfi: SHFILEINFOW = std::mem::zeroed();
                 let result = SHGetFileInfoW(
-                    windows::core::w!("C:\\"),
+                    PCWSTR(path_hstring.as_ptr()),
+                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    Some(&mut shfi),
+                    std::mem::size_of::<SHFILEINFOW>() as u32,
+                    SHGFI_ICON | SHGFI_SMALLICON,
+                );
+                if result != 0 && !shfi.hIcon.is_invalid() {
+                    return shfi.hIcon;
+                }
+                // 実パスにアクセスできない場合は汎用フォルダーアイコンにフォールバック
+                let mut shfi: SHFILEINFOW = std::mem::zeroed();
+                let result = SHGetFileInfoW(
+                    PCWSTR(path_hstring.as_ptr()),
                     FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_DIRECTORY.0),
                     Some(&mut shfi),
                     std::mem::size_of::<SHFILEINFOW>() as u32,
@@ -81,17 +92,25 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                 load_stock_icon_copy(SIID_DESKTOPPC)
             }
             VirtualPath::Shell(shell_str) => {
+                // シェル仮想フォルダー (::{GUID}) はファイルシステム上に存在しないため、
+                // SHParseDisplayName で PIDL を取得してから SHGFI_PIDL 経由で正規アイコンを取得する。
                 let hstring = windows::core::HSTRING::from(shell_str.as_str());
-                let mut shfi: SHFILEINFOW = std::mem::zeroed();
-                let result = SHGetFileInfoW(
-                    PCWSTR(hstring.as_ptr()),
-                    FILE_FLAGS_AND_ATTRIBUTES(0),
-                    Some(&mut shfi),
-                    std::mem::size_of::<SHFILEINFOW>() as u32,
-                    SHGFI_ICON | SHGFI_SMALLICON,
-                );
-                if result != 0 && !shfi.hIcon.is_invalid() {
-                    return shfi.hIcon;
+                let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+                if SHParseDisplayName(PCWSTR(hstring.as_ptr()), None, &mut pidl, 0, None).is_ok()
+                    && !pidl.is_null()
+                {
+                    let mut shfi: SHFILEINFOW = std::mem::zeroed();
+                    let result = SHGetFileInfoW(
+                        PCWSTR(pidl as *const u16),
+                        FILE_FLAGS_AND_ATTRIBUTES(0),
+                        Some(&mut shfi),
+                        std::mem::size_of::<SHFILEINFOW>() as u32,
+                        SHGFI_PIDL | SHGFI_ICON | SHGFI_SMALLICON,
+                    );
+                    windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
+                    if result != 0 && !shfi.hIcon.is_invalid() {
+                        return shfi.hIcon;
+                    }
                 }
                 load_stock_icon_copy(SIID_DESKTOPPC)
             }
