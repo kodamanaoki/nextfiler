@@ -668,7 +668,14 @@ impl PaneController {
                 let text = crate::fl!("status-processing", count = state.ui.processing_tasks_count);
                 sb.set_text(&text);
             } else {
-                let count = pane.active_tab().current_items.len();
+                let count = pane
+                    .active_tab()
+                    .current_items
+                    .iter()
+                    .filter(|item| {
+                        item.file_type != crate::domain::file_system::FileType::ParentDir
+                    })
+                    .count();
                 let text = crate::fl!("status-items", count = count);
                 sb.set_text(&text);
             }
