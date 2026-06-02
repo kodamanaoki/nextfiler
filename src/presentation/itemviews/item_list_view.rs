@@ -1167,6 +1167,12 @@ fn ensure_class_registered() {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance.into(),
+            // ウィンドウ端のリサイズカーソルがビュー内へ残らないよう矢印カーソルを設定する。
+            hCursor: windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                None,
+                windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+            )
+            .unwrap_or_default(),
             lpszClassName: CLASS_NAME,
             ..Default::default()
         };
