@@ -35,7 +35,7 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
-    HIMAGELIST, ILD_TRANSPARENT, ImageList_Destroy, ImageList_DrawEx, ImageList_Duplicate,
+    HIMAGELIST, ILD_TRANSPARENT, ImageList_Destroy, ImageList_Duplicate, ImageList_GetIcon,
     ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -44,14 +44,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
-    GetClientRect, GetDlgCtrlID, GetParent, GetWindowLongPtrW, HICON, HMENU, KillTimer, MoveWindow,
-    RegisterClassW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION,
-    SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE,
-    SW_SHOW, SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE,
-    WM_TIMER, WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
+    CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
+    DestroyWindow, DrawIconEx, GWLP_USERDATA, GetClientRect, GetDlgCtrlID, GetParent,
+    GetWindowLongPtrW, HICON, HMENU, KillTimer, MoveWindow, RegisterClassW, SB_BOTTOM, SB_LINEDOWN,
+    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
+    SCROLLINFO, SIF_ALL, SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, SendMessageW, SetTimer,
+    SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_NCCREATE,
+    WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_VSCROLL, WS_BORDER,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -2056,7 +2057,9 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
         let image_list = state.custom_image_list.unwrap_or(state.image_list);
         // 描画サイズは **ウィンドウ DPI 基準**（100% = 16px）に固定する。システムイメージリストの
         // アイコンはシステム DPI 依存（例: 150% で 24px）でウィンドウ DPI と不一致になり得るため、
-        // `ImageList_DrawEx` でこのサイズへスケール描画して行高に収め、ラベルとの被りも防ぐ。
+        // `ImageList_GetIcon` で実 HICON を取り出し `DrawIconEx` でこの枠サイズへスケール描画して
+        // 行高に収め、ラベルとの被りも防ぐ。`ImageList_DrawEx` の dx/dy はソース左上の切り出し幅と
+        // して効きスケールにならない（DPI 不一致時にアイコンが欠ける）ため使わない。
         let icon_size = ICON_SIZE * state.dpi as i32 / 96;
         let (icon_w, icon_h) = (icon_size, icon_size);
         let total_width = state.layouter.total_columns_width();
@@ -2118,19 +2121,19 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     let cb = glyph;
                     let icon_x = cb.right + CELL_PADDING;
                     let icon_y = row_y + (row_h - icon_h) / 2;
-                    // DrawEx で icon_w×icon_h（ウィンドウ DPI 基準）へスケール描画する。
-                    let _ = ImageList_DrawEx(
+                    // 実 HICON を取り出し DrawIconEx で icon_w×icon_h（ウィンドウ DPI 基準）へ
+                    // スケール描画する。GDI の補間が効き、ソースサイズに関わらず欠けずに収まる。
+                    let icon = ImageList_GetIcon(
                         image_list,
                         effective_icon(&state.icon_overrides, index, roles.icon_index),
-                        hdc,
-                        icon_x,
-                        icon_y,
-                        icon_w,
-                        icon_h,
-                        COLORREF(0xFFFF_FFFF), // CLR_NONE（背景は透過）
-                        COLORREF(0xFFFF_FFFF), // CLR_NONE
                         ILD_TRANSPARENT,
                     );
+                    if !icon.is_invalid() {
+                        let _ = DrawIconEx(
+                            hdc, icon_x, icon_y, icon, icon_w, icon_h, 0, None, DI_NORMAL,
+                        );
+                        let _ = DestroyIcon(icon);
+                    }
                     let text_left = icon_x + icon_w + CELL_PADDING;
                     let cell = RECT {
                         left: text_left,
