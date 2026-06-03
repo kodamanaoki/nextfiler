@@ -509,13 +509,13 @@ impl FileOperationController {
         let ctx = OperationContext::from_state(state);
         let title = crate::fl!("op-compress-title");
 
-        // 単一選択時の既定名は実名 (`FileItem.name`) を使う。パス由来の `file_name()` は
-        // GD では file_id になってしまうため避ける。
-        let default_name = if items.len() == 1 {
-            items[0].1.clone()
-        } else {
-            crate::fl!("op-archive-default-name")
-        } + ".zip";
+        // 既定名は先頭選択ファイルの実名 (`FileItem.name`) を基底にする。パス由来の
+        // `file_name()` は GD では file_id になるため避ける。拡張子は除いて `<stem>.zip` とする。
+        let base_name = std::path::Path::new(&items[0].1)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| items[0].1.clone());
+        let default_name = base_name + ".zip";
 
         let paths: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
 

@@ -258,9 +258,6 @@ settings-font-family-label = Font Family
 settings-font-size-label = Font Size
 settings-bookmarks-btn-add = Add
 
-# Compress archive default name
-op-archive-default-name = Archive
-
 # Go to location dialog title
 op-goto-title = Go to Location
 
