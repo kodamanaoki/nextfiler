@@ -11,7 +11,7 @@ use crate::presentation::windows::window_state::{LayoutController, PaneControlle
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
+    GetFocus, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetParent, IsChild};
 
@@ -26,6 +26,7 @@ impl KeyboardHandler {
             v if v == VK_RETURN.0 => Self::handle_return_key(state, window),
             v if v == VK_SPACE.0 => Self::handle_space_key(state),
             v if v == VK_HOME.0 => Self::handle_home_key(state),
+            v if v == VK_END.0 => Self::handle_end_key(),
             KEY_L if shift_pressed => Self::handle_shift_l_key(state, window),
             KEY_L => Self::handle_l_key(state, window),
             KEY_BACKSLASH => Self::handle_backslash_key(state, window),
@@ -211,6 +212,16 @@ impl KeyboardHandler {
                 lv.select_all(!any_checked);
             }
         }
+        Some(LRESULT(0))
+    }
+
+    /// End キー。現状は何もしない予約キー。
+    ///
+    /// ItemListView の既定動作（末尾へ移動）はコンポーネントとして残しつつ、
+    /// NextFiler のキーバインドとしては End を横取りして無効化する
+    /// （[`super::key_mapping::should_handle_in_list_view`] が消費）。
+    /// 将来 End へ別コマンドを割り当てる場合はここに処理を追加する。
+    fn handle_end_key() -> Option<LRESULT> {
         Some(LRESULT(0))
     }
 
