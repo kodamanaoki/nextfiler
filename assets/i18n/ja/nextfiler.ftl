@@ -258,9 +258,6 @@ settings-font-family-label = フォント名
 settings-font-size-label = フォントサイズ
 settings-bookmarks-btn-add = 追加
 
-# 圧縮アーカイブのデフォルト名
-op-archive-default-name = アーカイブ
-
 # 場所を指定して移動ダイアログタイトル
 op-goto-title = 場所を指定して移動
 
