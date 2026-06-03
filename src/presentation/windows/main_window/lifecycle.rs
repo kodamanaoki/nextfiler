@@ -21,8 +21,9 @@ pub unsafe fn handle(
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
     use crate::presentation::components::menu::{
-        IDM_NET_GD_LOGIN, IDM_NET_GD_LOGOUT, IDM_NET_M365_LOGIN, IDM_NET_M365_LOGOUT,
-        IDM_NET_ODP_LOGIN, IDM_NET_ODP_LOGOUT, IDM_TOGGLE_REGISTERED_FOLDER,
+        IDM_NET_DROPBOX_LOGIN, IDM_NET_DROPBOX_LOGOUT, IDM_NET_GD_LOGIN, IDM_NET_GD_LOGOUT,
+        IDM_NET_M365_LOGIN, IDM_NET_M365_LOGOUT, IDM_NET_ODP_LOGIN, IDM_NET_ODP_LOGOUT,
+        IDM_TOGGLE_REGISTERED_FOLDER,
     };
     use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
@@ -167,6 +168,48 @@ pub unsafe fn handle(
                                 IDM_NET_GD_LOGOUT as u32,
                                 MF_BYCOMMAND | MF_STRING,
                                 IDM_NET_GD_LOGIN,
+                                windows::core::PCWSTR(wide_text.as_ptr()),
+                            );
+                        }
+                    }
+                }
+
+                // Dropbox
+                if let Some(dropbox_auth) = &state.services.dropbox_auth_service {
+                    let is_dropbox_auth = dropbox_auth.is_authenticated().unwrap_or_else(|e| {
+                        log::error!("is_authenticated failed: {e}");
+                        false
+                    });
+                    let dropbox_login_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_DROPBOX_LOGIN as u32, MF_BYCOMMAND) };
+                    let dropbox_logout_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_DROPBOX_LOGOUT as u32, MF_BYCOMMAND) };
+
+                    if is_dropbox_auth {
+                        if dropbox_login_state != 0xFFFFFFFF {
+                            let text = crate::fl!("menu-dropbox-logout");
+                            let wide_text: Vec<u16> =
+                                text.encode_utf16().chain(std::iter::once(0)).collect();
+                            unsafe {
+                                let _ = ModifyMenuW(
+                                    hmenu,
+                                    IDM_NET_DROPBOX_LOGIN as u32,
+                                    MF_BYCOMMAND | MF_STRING,
+                                    IDM_NET_DROPBOX_LOGOUT,
+                                    windows::core::PCWSTR(wide_text.as_ptr()),
+                                );
+                            }
+                        }
+                    } else if dropbox_logout_state != 0xFFFFFFFF {
+                        let text = crate::fl!("menu-dropbox-login");
+                        let wide_text: Vec<u16> =
+                            text.encode_utf16().chain(std::iter::once(0)).collect();
+                        unsafe {
+                            let _ = ModifyMenuW(
+                                hmenu,
+                                IDM_NET_DROPBOX_LOGOUT as u32,
+                                MF_BYCOMMAND | MF_STRING,
+                                IDM_NET_DROPBOX_LOGIN,
                                 windows::core::PCWSTR(wide_text.as_ptr()),
                             );
                         }
