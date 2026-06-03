@@ -1,12 +1,14 @@
 use super::pane_layout::{PaneLayoutStrategy, dual::DualPaneLayout, single::SinglePaneLayout};
+use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
 use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::constants::layout;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetClientRect, HDWP, IDC_SIZEWE,
-    LoadCursorW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
+    LoadCursorW, SM_CXVSCROLL, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor,
 };
 
 pub struct MainWindowLayout;
@@ -81,8 +83,12 @@ impl MainWindowLayout {
         let theme = &state.ui.theme_state.theme;
         let sb_height = theme.scale(layout::STATUS_BAR_HEIGHT);
         if let Some(sb) = &state.ui.ui_components.status_bar {
-            // 右端にクラウドアイコン表示領域（最大 3 アイコン分）を確保
-            let icon_area = theme.scale(80);
+            // 右端にクラウドアイコン表示領域を確保。
+            // 必要幅はアイコン数に応じて cloud_status_icons 側で算出する（px）。
+            // 最終パートの SB_GETRECT.right はサイズグリップ幅を除いた値を返すため、
+            // その分も上乗せして確保しないと最左アイコンが見切れる。
+            let grip = unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, theme.dpi) };
+            let icon_area = CloudStatusIcons::required_width_px(theme.dpi) + grip;
             let mut pt0 = width - icon_area;
             if pt0 < 100 {
                 pt0 = 100;

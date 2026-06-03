@@ -18,23 +18,40 @@ const RES_ODP: u16 = 108;
 const RES_GD: u16 = 109;
 const RES_DROPBOX: u16 = 111;
 
+/// 管理するクラウドサービス数（= ステータスバーに並ぶアイコン数）。
+/// 配列サイズ・描画ループ・必要幅算出の基準とする単一の真実。
+const ICON_COUNT: usize = 4;
+
 const ICON_SIZE_DIP: f32 = 16.0;
 const ICON_GAP: i32 = 4;
 const ICON_MARGIN_RIGHT: i32 = 5;
+/// アイコン群の左側に確保する余白（隣接パートとの間隔）。
+const ICON_MARGIN_LEFT: i32 = 10;
 
 /// ステータスバー右端に表示するクラウドサービス接続状態アイコン。
 /// [0]=M365, [1]=OneDrive Personal, [2]=Google Drive, [3]=Dropbox の順で管理する。
 pub struct CloudStatusIcons {
     status_bar: HWND,
-    icons: [Option<HICON>; 4],
+    icons: [Option<HICON>; ICON_COUNT],
     tooltip: HWND,
     icon_size: i32,
-    icon_rects: [RECT; 4],
-    connected: [bool; 4],
-    tooltip_texts: [Vec<u16>; 4],
+    icon_rects: [RECT; ICON_COUNT],
+    connected: [bool; ICON_COUNT],
+    tooltip_texts: [Vec<u16>; ICON_COUNT],
 }
 
 impl CloudStatusIcons {
+    /// 接続アイコンを並べるのに必要な幅（px）。左余白を含む。
+    /// レイアウト側がステータスバー右端のアイコン領域を確保する際に参照する。
+    /// `update_state` の配置ロジック（アイコンサイズのみ DPI スケール、ギャップと
+    /// マージンは非スケール）と一致させ、アイコン数（`ICON_COUNT`）が変わっても追従する。
+    pub fn required_width_px(dpi: u32) -> i32 {
+        ICON_MARGIN_LEFT
+            + ICON_COUNT as i32 * icon_size_px(dpi)
+            + (ICON_COUNT as i32 - 1) * ICON_GAP
+            + ICON_MARGIN_RIGHT
+    }
+
     pub fn create(parent: HWND, status_bar: HWND, dpi: u32) -> Option<Self> {
         let icon_size = icon_size_px(dpi);
         let icons = load_icons(icon_size as u32);
@@ -45,9 +62,9 @@ impl CloudStatusIcons {
             icons,
             tooltip,
             icon_size,
-            icon_rects: [RECT::default(); 4],
-            connected: [false; 4],
-            tooltip_texts: [vec![0u16], vec![0u16], vec![0u16], vec![0u16]],
+            icon_rects: [RECT::default(); ICON_COUNT],
+            connected: [false; ICON_COUNT],
+            tooltip_texts: std::array::from_fn(|_| vec![0u16]),
         })
     }
 
@@ -82,8 +99,8 @@ impl CloudStatusIcons {
         let part_h = part_rect.bottom - part_rect.top;
         let y = part_rect.top + (part_h - self.icon_size).max(0) / 2;
 
-        let mut new_rects = [RECT::default(); 4];
-        for i in (0..4).rev() {
+        let mut new_rects = [RECT::default(); ICON_COUNT];
+        for i in (0..ICON_COUNT).rev() {
             if connected[i] {
                 x -= self.icon_size;
                 new_rects[i] = RECT {
@@ -115,7 +132,7 @@ impl CloudStatusIcons {
             let dis = &*dis;
             FillRect(dis.hDC, &dis.rcItem, GetSysColorBrush(COLOR_BTNFACE));
 
-            for i in 0..4 {
+            for i in 0..ICON_COUNT {
                 if self.connected[i]
                     && let Some(icon) = self.icons[i]
                 {
@@ -224,7 +241,7 @@ unsafe fn create_tooltip(parent: HWND, target: HWND) -> Option<HWND> {
 
     // ツール 4 個を事前登録（テキストは update_tooltips で更新）
     let empty: Vec<u16> = vec![0u16];
-    for i in 0usize..4 {
+    for i in 0usize..ICON_COUNT {
         let ti = TTTOOLINFOW {
             cbSize: mem::size_of::<TTTOOLINFOW>() as u32,
             uFlags: TTF_SUBCLASS,
@@ -263,7 +280,7 @@ fn icon_size_px(dpi: u32) -> i32 {
     (ICON_SIZE_DIP * dpi as f32 / 96.0) as i32
 }
 
-fn load_icons(size: u32) -> [Option<HICON>; 4] {
+fn load_icons(size: u32) -> [Option<HICON>; ICON_COUNT] {
     [
         ImageLoader::load_svg_as_hicon(RES_M365, size, size).ok(),
         ImageLoader::load_svg_as_hicon(RES_ODP, size, size).ok(),
