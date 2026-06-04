@@ -2,8 +2,6 @@
 pub const KEY_T: u16 = 0x54;
 pub const KEY_INSERT: u16 = 0x2D;
 pub const KEY_F4: u16 = 0x73;
-pub const KEY_PAGEUP: u16 = 0x21;
-pub const KEY_PAGEDOWN: u16 = 0x22;
 pub const KEY_C: u16 = 0x43;
 pub const KEY_D: u16 = 0x44;
 pub const KEY_K: u16 = 0x4B;

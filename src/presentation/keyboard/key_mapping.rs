@@ -22,8 +22,17 @@ pub fn is_navigation_key(vkey: u16) -> bool {
 }
 
 /// ツリービューの基本操作キー
+///
+/// PageUp/Down はリストと同様に ItemListView の既定（1 ページ分フォーカス移動）へ
+/// 素通しさせる。これらを `should_handle_in_list_view` に横取りさせると `handler.rs`
+/// 側に処理が無いため no-op になり、リストとの挙動が非対称になる。
 pub fn is_tree_navigation_key(vkey: u16) -> bool {
-    vkey == VK_UP.0 || vkey == VK_DOWN.0 || vkey == VK_LEFT.0 || vkey == VK_RIGHT.0
+    vkey == VK_UP.0
+        || vkey == VK_DOWN.0
+        || vkey == VK_LEFT.0
+        || vkey == VK_RIGHT.0
+        || vkey == VK_PRIOR.0
+        || vkey == VK_NEXT.0
 }
 
 /// リストビューでコマンドとして処理すべきキーかどうかを判定
@@ -62,8 +71,6 @@ pub fn should_handle_in_list_view(
         || vkey == KEY_Q
         || vkey == KEY_INSERT
         || vkey == KEY_F4
-        || vkey == KEY_PAGEUP
-        || vkey == KEY_PAGEDOWN
         || vkey == KEY_BACKSLASH
         || vkey == VK_ESCAPE.0
     {
@@ -110,7 +117,18 @@ mod tests {
     fn test_is_tree_navigation_key() {
         assert!(is_tree_navigation_key(VK_UP.0));
         assert!(is_tree_navigation_key(VK_LEFT.0));
+        // PageUp/Down はリストと同様にコンポーネント既定（ページ移動）へ素通しさせる。
+        assert!(is_tree_navigation_key(VK_PRIOR.0));
+        assert!(is_tree_navigation_key(VK_NEXT.0));
         assert!(!is_tree_navigation_key(VK_RETURN.0));
+    }
+
+    #[test]
+    fn test_should_handle_in_list_view_page_keys_pass_through() {
+        // PageUp/Down はリスト/ツリーとも is_(tree_)navigation_key で素通しさせるため、
+        // コマンドとして横取りしない（横取りすると handler.rs に処理が無く no-op になる）。
+        assert!(!should_handle_in_list_view(VK_PRIOR.0, false, false, false));
+        assert!(!should_handle_in_list_view(VK_NEXT.0, false, false, false));
     }
 
     #[test]
