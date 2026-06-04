@@ -552,7 +552,10 @@ fn test_to_input_default_cloud_keeps_canonical_url() {
     };
     assert_eq!(archive.to_input_default(), archive.to_canonical_url());
     assert!(archive.to_input_default().starts_with("archive://"));
-    assert_eq!(VirtualPath::from_string(&archive.to_input_default()), archive);
+    assert_eq!(
+        VirtualPath::from_string(&archive.to_input_default()),
+        archive
+    );
 }
 
 #[test]
