@@ -1,7 +1,7 @@
 use super::constants::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F5, VK_HOME, VK_LEFT, VK_MENU,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 
 /// ナビゲーションキーかどうかを判定
@@ -40,6 +40,9 @@ pub fn should_handle_in_list_view(
         || vkey == KEY_3
         || vkey == KEY_4
         || vkey == VK_HOME.0
+        // End は ItemListView の既定（末尾移動）を使わせず、NextFiler のキーバインドとして
+        // 横取りする。現状は何もしない予約キー（将来別コマンドへ割り当て可能）。
+        || vkey == VK_END.0
         || vkey == KEY_K
         || vkey == KEY_C
         || vkey == KEY_M
@@ -126,6 +129,13 @@ mod tests {
 
         // Normal alpha input (not command, not search mode)
         assert!(!should_handle_in_list_view(KEY_F, false, true, false));
+    }
+
+    #[test]
+    fn test_should_handle_in_list_view_key_end() {
+        // End は NextFiler のキーバインドとして横取りする（予約キー）。
+        // ItemListView の既定（末尾移動）には到達させない。
+        assert!(should_handle_in_list_view(VK_END.0, false, false, false));
     }
 
     #[test]
