@@ -519,6 +519,46 @@ fn test_address_bar_path_decodes_url() {
 }
 
 #[test]
+fn test_to_input_default_local_is_native_and_roundtrips() {
+    // ローカルパスはネイティブ表記（file:// にならない）
+    let phys = VirtualPath::Physical(PathBuf::from("C:\\foo\\My Docs"));
+    assert_eq!(phys.to_input_default(), "C:\\foo\\My Docs");
+    // from_string で Physical に復元できる（round-trip）
+    assert_eq!(VirtualPath::from_string(&phys.to_input_default()), phys);
+
+    // UNC パスもネイティブ表記で round-trip する
+    let unc = VirtualPath::Physical(PathBuf::from("\\\\server\\share\\folder"));
+    assert_eq!(unc.to_input_default(), "\\\\server\\share\\folder");
+    assert_eq!(VirtualPath::from_string(&unc.to_input_default()), unc);
+}
+
+#[test]
+fn test_to_input_default_cloud_keeps_canonical_url() {
+    // Google Drive は正規 URL（gdrive://）を保持し round-trip する
+    let gd = VirtualPath::GoogleDrive {
+        segments: vec![
+            ("root".to_string(), "Google Drive".to_string()),
+            ("abc123".to_string(), "My Folder".to_string()),
+        ],
+    };
+    assert_eq!(gd.to_input_default(), gd.to_canonical_url());
+    assert!(gd.to_input_default().starts_with("gdrive://"));
+    assert_eq!(VirtualPath::from_string(&gd.to_input_default()), gd);
+
+    // アーカイブは archive:// を保持する（address_bar_path だと Physical に誤判定される）
+    let archive = VirtualPath::Archive {
+        archive_path: PathBuf::from("C:\\data.zip"),
+        internal_path: PathBuf::from("images\\pic.jpg"),
+    };
+    assert_eq!(archive.to_input_default(), archive.to_canonical_url());
+    assert!(archive.to_input_default().starts_with("archive://"));
+    assert_eq!(
+        VirtualPath::from_string(&archive.to_input_default()),
+        archive
+    );
+}
+
+#[test]
 fn test_normalize_https_url_for_input() {
     // 未エンコードのスペースをエンコードする
     let result = super::url_normalizer::normalize_https_url_for_input(
