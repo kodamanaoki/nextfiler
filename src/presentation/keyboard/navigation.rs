@@ -346,7 +346,7 @@ impl KeyboardHandler {
             .active_tab()
             .navigator
             .get_current_path()
-            .to_string_lossy();
+            .to_input_default();
         let dialog = crate::presentation::dialogs::file_operation_dialog::FileOperationDialog::new(
             window,
             state.services.history_manager.clone(),
