@@ -222,8 +222,7 @@ impl FileOperationController {
             };
             let current_path = state.ui.pane_manager.panes[active_index]
                 .get_current_path()
-                .to_string_lossy()
-                .to_string();
+                .to_input_default();
 
             if let Some(dest_path_str) = ctx
                 .dialog_service
@@ -555,8 +554,7 @@ impl FileOperationController {
         let active_idx = state.ui.pane_manager.active_pane_index;
         let current_path = state.ui.pane_manager.panes[active_idx]
             .get_current_path()
-            .to_string_lossy()
-            .to_string();
+            .to_input_default();
         let ctx = OperationContext::from_state(state);
         let title = crate::fl!("toolbar-unpack");
 

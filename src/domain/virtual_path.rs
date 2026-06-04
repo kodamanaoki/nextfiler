@@ -253,6 +253,18 @@ impl VirtualPath {
         display::VirtualPathDisplay::address_bar_path(self)
     }
 
+    /// パス入力ダイアログの初期値用文字列を返す。
+    /// ローカルパス(`Physical`)はネイティブ表記（`C:\folder`）、それ以外は
+    /// `from_string()` で復元可能な正規 URL を返す。
+    /// クラウド系（`gdrive://` 等）やアーカイブ（`archive://`）は `address_bar_path()` の
+    /// 表示用文字列だと round-trip できないため、正規 URL を保持する。
+    pub fn to_input_default(&self) -> String {
+        match self {
+            VirtualPath::Physical(_) => self.address_bar_path(),
+            _ => self.to_canonical_url(),
+        }
+    }
+
     // ─── 後方互換ラッパー（ops trait） ───────────────────────────────────
     // これらのメソッドは VirtualPathOps trait の実装に委譲する。
 
