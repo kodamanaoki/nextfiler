@@ -202,6 +202,19 @@ impl MainWindow {
 
             notifier.set_hwnd(handle);
 
+            // 初期ビューのロール解決（アイコン）を HWND 確定後に再シードする。
+            // 初期表示は WM_CREATE 内で同期構築されるが、その時点では ListView が未サイズで
+            // viewport が空のためジョブが投入されない。続く WM_SIZE で投入されたジョブは
+            // `set_hwnd` 前のため完了通知が HWND=0 で破棄され、かつ `in_flight` に残って
+            // 以降の再投入もブロックされる（フォルダー移動するまでアイコンが直らない原因）。
+            // ここで `set_items` 経由の再シードを行い、有効な HWND と viewport で投入し直す。
+            if !state_ptr.is_null() {
+                let state = &mut *state_ptr;
+                for pane_index in 0..state.ui.pane_manager.panes.len() {
+                    PaneController::seed_roles_updater_for_pane(state, pane_index);
+                }
+            }
+
             if config.window.is_maximized {
                 let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
                     handle,

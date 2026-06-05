@@ -145,7 +145,7 @@ impl PaneController {
 
     /// 当該ペインのアクティブタブの items を `roles_updater` に登録し、
     /// ListView の現在の可視範囲を反映してロール解決ジョブを投入する。
-    fn seed_roles_updater_for_pane(state: &mut WindowState, pane_index: usize) {
+    pub(crate) fn seed_roles_updater_for_pane(state: &mut WindowState, pane_index: usize) {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
