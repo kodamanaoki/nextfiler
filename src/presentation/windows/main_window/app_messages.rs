@@ -1,6 +1,7 @@
 use crate::application::job_manager::WM_APP_FILE_OP_CANCEL;
 use crate::application::job_manager::WM_APP_FILE_OP_COMPLETE;
 use crate::presentation::keyboard::KeyboardHandler;
+use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::{
     WindowState, file_operation_controller::FileOperationController,
@@ -608,7 +609,8 @@ pub unsafe fn handle(
     if msg == WM_APP_SYNC_TREE {
         if !state_ptr.is_null() {
             unsafe {
-                TreeController::sync_tree_with_current_path(&mut *state_ptr, hwnd);
+                // 明示的なツリー同期要求: 同一 URL でも強制的に全 Panel を再同期する。
+                PanelHost::reload(&mut *state_ptr, hwnd);
             }
         }
         return Some(LRESULT(0));
@@ -687,7 +689,8 @@ pub unsafe fn handle(
                 } else if pane_idx != state.ui.pane_manager.active_pane_index {
                     // 別ペインのタブをクリックしたときはアクティブペインだけ切り替える
                     state.ui.pane_manager.active_pane_index = pane_idx;
-                    PaneController::update_ui_state(state);
+                    // ペイン切替もアクティブ URL の変更。全 Panel へ通知する。
+                    PanelHost::url_changed(state, hwnd);
                     use crate::presentation::windows::window_state::LayoutController;
                     LayoutController::restore_active_pane_focus(state);
                 }
@@ -764,9 +767,9 @@ pub unsafe fn handle(
             );
         }
 
-        // ツリービューを表示した場合は現在パスと同期
+        // ツリービューを表示した場合は現在パスと同期（同一 URL でも強制再同期）
         if want_tree && !have_tree {
-            TreeController::sync_tree_with_current_path(state, hwnd);
+            PanelHost::reload(state, hwnd);
         } else if !want_tree {
             LayoutController::restore_active_pane_focus(state);
         }
@@ -805,6 +808,9 @@ pub unsafe fn handle(
                 }
             }
         }
+
+        // 設定変更を全 Panel へ通知する（Dolphin の Panel::readSettings 相当の足場）。
+        PanelHost::refresh_settings(state, hwnd);
 
         return Some(LRESULT(0));
     }

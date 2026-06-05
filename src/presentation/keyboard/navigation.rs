@@ -7,6 +7,7 @@ use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 use crate::presentation::dialogs::smb_connect_dialog::SmbConnectDialog;
+use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LRESULT};
@@ -30,7 +31,7 @@ impl KeyboardHandler {
             KEY_L if shift_pressed => Self::handle_shift_l_key(state, window),
             KEY_L => Self::handle_l_key(state, window),
             KEY_BACKSLASH => Self::handle_backslash_key(state, window),
-            v if v == VK_TAB.0 => Self::handle_tab_key(state),
+            v if v == VK_TAB.0 => Self::handle_tab_key(state, window),
             v if v == VK_ESCAPE.0 => Self::handle_escape_key(state, window),
             _ => None,
         }
@@ -471,7 +472,7 @@ impl KeyboardHandler {
         Some(LRESULT(0))
     }
 
-    fn handle_tab_key(state: &mut WindowState) -> Option<LRESULT> {
+    fn handle_tab_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
         // アドレスバーにフォーカスがあるか確認
         let is_ab_focus = if let Some(ab) = &state.ui.ui_components.address_bar {
             let focus_hwnd = unsafe { GetFocus() };
@@ -528,8 +529,8 @@ impl KeyboardHandler {
             // Tree -> Pane 0 (if valid)
             if !state.ui.pane_manager.panes.is_empty() {
                 state.ui.pane_manager.active_pane_index = 0;
-                // Trigger UI update to refresh address bar and list view
-                PaneController::update_ui_state(state);
+                // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
+                PanelHost::url_changed(state, window);
                 if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
                     lv.set_focus();
                 }
@@ -540,8 +541,8 @@ impl KeyboardHandler {
             if next_idx < state.ui.pane_manager.panes.len() {
                 // Go to next pane
                 state.ui.pane_manager.active_pane_index = next_idx;
-                // Trigger UI update to refresh address bar and list view
-                PaneController::update_ui_state(state);
+                // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
+                PanelHost::url_changed(state, window);
                 if let Some(lv) = &state.ui.pane_manager.panes[next_idx].active_tab().list_view {
                     lv.set_focus();
                 }
@@ -554,7 +555,8 @@ impl KeyboardHandler {
                 } else {
                     // Loop to Pane 0
                     state.ui.pane_manager.active_pane_index = 0;
-                    PaneController::update_ui_state(state);
+                    // ペイン切替もアクティブ URL の変更。全 Panel へ通知する。
+                    PanelHost::url_changed(state, window);
                     if let Some(lv) = &state.ui.pane_manager.panes[0].active_tab().list_view {
                         lv.set_focus();
                     }

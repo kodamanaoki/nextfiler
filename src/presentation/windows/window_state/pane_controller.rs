@@ -4,6 +4,7 @@ use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
+use crate::presentation::panels::PanelHost;
 use windows::Win32::Foundation::{HWND, LPARAM};
 
 pub struct PaneController;
@@ -599,9 +600,14 @@ impl PaneController {
             }
         }
 
-        // active pane でパスが移動した (Push/Back/Forward) ならツリー同期 + フォーカス調整。
+        // active pane なら全 Panel へ URL 変更を通知する。差分判定により、パスが変わった
+        // (Push/Back/Forward) ときのみツリー同期等が走り、同パス再列挙 (Replace) では
+        // スキップされる（旧 `kind != Replace` ガードと等価）。
+        if is_active_pane {
+            PanelHost::url_changed(state, window);
+        }
+        // パスが移動した (Push/Back/Forward) ときのみフォーカスを調整する。
         if is_active_pane && kind != NavKind::Replace {
-            TreeController::sync_tree_with_current_path(state, window);
             // ツリー操作由来のナビゲーション（直前にツリーがフォーカスを持っていた）では、
             // フォーカスをツリーに残してカーソル上下移動を継続できるようにする。それ以外
             // （リストのダブルクリック・アドレスバー・Back/Forward 等）は従来どおりリストへ。
@@ -620,38 +626,45 @@ impl PaneController {
     }
 
     pub fn update_ui_state(state: &mut WindowState) {
+        Self::refresh_address_drive_bar(state);
+        Self::update_status_bar(state);
+    }
+
+    /// アドレスバー文字列とドライブバー選択をアクティブペインの現在パスへ同期する。
+    /// URL 追従要素として [`AddressBarPanel`] からも呼ばれる。
+    ///
+    /// [`AddressBarPanel`]: crate::presentation::panels::AddressBarPanel
+    pub fn refresh_address_drive_bar(state: &mut WindowState) {
         let pane_index = state.ui.pane_manager.active_pane_index;
-        if let Some(pane) = state.ui.pane_manager.panes.get(pane_index) {
-            // Update Address Bar
-            if let Some(ab) = &state.ui.ui_components.address_bar {
-                let path = pane.get_current_path();
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
+        // Update Address Bar
+        if let Some(ab) = &state.ui.ui_components.address_bar {
+            let path = pane.get_current_path();
 
-                // 表示名を取得
-                let display_name = if let VirtualPath::Shell(s) = path {
-                    state
-                        .services
-                        .shell_fs
-                        .get_display_name(&std::path::PathBuf::from(s))
-                        .unwrap_or_else(|| path.address_bar_path())
-                } else {
-                    path.address_bar_path()
-                };
+            // 表示名を取得
+            let display_name = if let VirtualPath::Shell(s) = path {
+                state
+                    .services
+                    .shell_fs
+                    .get_display_name(&std::path::PathBuf::from(s))
+                    .unwrap_or_else(|| path.address_bar_path())
+            } else {
+                path.address_bar_path()
+            };
 
-                ab.set_path(&display_name);
+            ab.set_path(&display_name);
 
-                // Synch drive bar
-                // canonical URL ではなくネイティブパス（C:\...）を渡す。
-                // select_drive_from_path は Path::components() の Prefix::Disk から
-                // ドライブを判定するため、file:///C:/ ではドライブを検出できない。
-                if let Some(tb) = &state.ui.ui_components.toolbar
-                    && let Some(db) = tb.get_drive_bar()
-                {
-                    db.select_drive_from_path(&path.address_bar_path());
-                }
+            // Synch drive bar
+            // canonical URL ではなくネイティブパス（C:\...）を渡す。
+            // select_drive_from_path は Path::components() の Prefix::Disk から
+            // ドライブを判定するため、file:///C:/ ではドライブを検出できない。
+            if let Some(tb) = &state.ui.ui_components.toolbar
+                && let Some(db) = tb.get_drive_bar()
+            {
+                db.select_drive_from_path(&path.address_bar_path());
             }
-
-            // Update Status Bar
-            Self::update_status_bar(state);
         }
     }
 
@@ -824,7 +837,8 @@ impl PaneController {
                     lv.set_visible(true);
                 }
 
-                Self::update_ui_state(state);
+                // タブ削除でアクティブタブの URL が変わるため、全 Panel へ通知する。
+                PanelHost::url_changed(state, window);
 
                 // Layout update for new tab button positions
                 use crate::presentation::windows::main_window_layout::MainWindowLayout;
@@ -1027,6 +1041,7 @@ mod tests {
                 last_focused_hwnd: None,
                 toast_manager: None,
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
+                panels: Vec::new(),
             },
             services: WindowServices {
                 job_manager: None,
@@ -1108,6 +1123,7 @@ mod tests {
                 last_focused_hwnd: None,
                 toast_manager: None,
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
+                panels: Vec::new(),
             },
             services: WindowServices {
                 job_manager: None,

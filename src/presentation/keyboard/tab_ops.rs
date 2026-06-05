@@ -1,6 +1,7 @@
 use crate::presentation::components::specs::ListViewOperation;
 use crate::presentation::constants::id;
 use crate::presentation::itemviews::item_list_view::ItemListView;
+use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{LayoutController, PaneController, WindowState};
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR};
@@ -59,7 +60,8 @@ pub unsafe fn handle(
         }
 
         let _ = PaneController::refresh_pane(state, pane_idx, None);
-        PaneController::update_ui_state(state);
+        // 新規タブでアクティブ URL が変わるため、全 Panel へ通知する。
+        PanelHost::url_changed(state, window);
         trigger_layout(window, state);
         return Some(LRESULT(0));
     }
@@ -100,7 +102,8 @@ pub unsafe fn handle(
                 lv.set_visible(true);
             }
             let _ = PaneController::refresh_pane(state, pane_idx, None);
-            PaneController::update_ui_state(state);
+            // タブクローズでアクティブタブの URL が変わるため、全 Panel へ通知する。
+            PanelHost::url_changed(state, window);
             // Restore focus to the list view in the newly active tab
             LayoutController::restore_active_pane_focus(state);
             trigger_layout(window, state);
@@ -143,7 +146,8 @@ pub unsafe fn handle(
             }
 
             let _ = PaneController::refresh_pane(state, pane_idx, None);
-            PaneController::update_ui_state(state);
+            // タブ切替でアクティブタブの URL が変わるため、全 Panel へ通知する。
+            PanelHost::url_changed(state, window);
             trigger_layout(window, state);
         }
         return Some(LRESULT(0));

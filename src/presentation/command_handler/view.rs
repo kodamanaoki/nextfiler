@@ -1,10 +1,10 @@
 use crate::presentation::components::menu;
 use crate::presentation::components::toolbar;
 use crate::presentation::dialogs::settings_dialog::SettingsDialog;
+use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::{
     WindowState, layout_controller::LayoutController, pane_controller::PaneController,
-    tree_controller::TreeController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
@@ -48,7 +48,8 @@ impl ViewHandler {
                 );
             }
             if state.ui.layout_state.show_tree_view {
-                TreeController::sync_tree_with_current_path(state, window);
+                // ツリー表示 ON: 同一 URL でも強制的に現在パスへ同期する。
+                PanelHost::reload(state, window);
             } else {
                 state.ui.layout_state.last_focused_pane =
                     crate::presentation::windows::window_state::FocusedPane::ListView;

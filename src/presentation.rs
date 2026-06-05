@@ -9,6 +9,7 @@ pub mod image_loader;
 pub mod itemviews;
 pub mod key_event_filter;
 pub mod keyboard;
+pub mod panels;
 pub mod theme;
 pub mod utils;
 pub mod windows;

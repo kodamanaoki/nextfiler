@@ -91,6 +91,10 @@ pub struct UIState {
     /// 可視範囲ロール解決の中央管理。LV/TV 共通で 1 インスタンスを持ち、
     /// ViewId 単位で `set_items` / `update_viewport` / `pause` / `resume` する。
     pub roles_updater: ViewportRolesUpdater,
+
+    /// サイドバー Panel 群（Issue #483）。アクティブ URL の変更を `PanelHost` が一括通知する。
+    /// アドレスバー / ツリービュー等の「アクティブ URL 追従」要素を共通基底へ統一する。
+    pub panels: Vec<Box<dyn crate::presentation::panels::Panel>>,
 }
 
 pub struct WindowState {
