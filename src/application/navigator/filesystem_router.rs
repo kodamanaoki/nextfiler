@@ -77,15 +77,21 @@ impl FileSystemRouter {
                 // 親アーカイブの中身 FS を再帰的に取得し、内側アーカイブのバイトを読み出す。
                 let parent_fs = self.open_archive_fs(archive_path)?;
                 let mut reader = parent_fs.open_read(internal_path)?;
-                // Seek を要する provider のため、内側アーカイブを一時ファイルへ実体化する。
-                let temp_path = spill_to_temp(&mut reader)?;
+                // Seek を要する provider のため、内側アーカイブを実体ファイルへ展開する。
+                // 拡張子で decoder を選ぶ tar/gz 系のため、元のファイル名を保持して
+                // 一時ディレクトリ内へ書き出す。
+                let file_name = internal_path.file_name().ok_or_else(|| {
+                    AppError::ArchiveError(format!(
+                        "内側アーカイブ名を取得できません: {}",
+                        internal_path.display()
+                    ))
+                })?;
+                let (temp_dir, file_path) = spill_to_temp(&mut reader, file_name)?;
                 // provider 選択は内側アーカイブのファイル名（拡張子）で判定する。
-                let provider = self.find_archive_provider(internal_path)?;
-                Ok(self.archive_fs_factory.create(
-                    temp_path.to_path_buf(),
-                    provider,
-                    vec![temp_path],
-                ))
+                let provider = self.find_archive_provider(&file_path)?;
+                Ok(self
+                    .archive_fs_factory
+                    .create(file_path, provider, vec![temp_dir]))
             }
             other => Err(AppError::ArchiveError(format!(
                 "Not an archive path: {}",
@@ -278,17 +284,25 @@ impl FileSystemRouter {
     }
 }
 
-/// 読み取りストリームの全バイトを一時ファイルへ書き出し、その `TempPath` を返す。
-/// アーカイブ provider の多くは `Seek` 可能な実体ファイルを要求するため、
-/// ネストした内側アーカイブのバイト列を一時ファイルへ展開する用途で使う。
+/// 読み取りストリームの全バイトを、一時ディレクトリ内に `file_name` の名前で書き出し、
+/// `(ディレクトリ guard, 書き出したファイルパス)` を返す。
+///
+/// アーカイブ provider の多くは `Seek` 可能な実体ファイルを要求し、tar/gz 系は
+/// パスの拡張子から decoder を判定するため、元のファイル名（拡張子）を保持する必要がある。
+/// `tempfile::NamedTempFile` は名前にランダム文字列が混ざり拡張子を保持できないため、
+/// 一時ディレクトリを作りその中へ元の名前そのままで書き出す。
 fn spill_to_temp(
     reader: &mut Box<dyn std::io::Read + Send>,
-) -> Result<tempfile::TempPath, AppError> {
-    let mut temp = tempfile::NamedTempFile::new()
+    file_name: &std::ffi::OsStr,
+) -> Result<(tempfile::TempDir, PathBuf), AppError> {
+    let dir = tempfile::tempdir()
+        .map_err(|e| AppError::ArchiveError(format!("一時ディレクトリの作成に失敗: {e}")))?;
+    let file_path = dir.path().join(file_name);
+    let mut out = std::fs::File::create(&file_path)
         .map_err(|e| AppError::ArchiveError(format!("一時ファイルの作成に失敗: {e}")))?;
-    std::io::copy(reader, &mut temp)
+    std::io::copy(reader, &mut out)
         .map_err(|e| AppError::ArchiveError(format!("内側アーカイブの展開に失敗: {e}")))?;
-    Ok(temp.into_temp_path())
+    Ok((dir, file_path))
 }
 
 #[cfg(test)]
@@ -314,7 +328,7 @@ mod tests {
             &self,
             _: PathBuf,
             _: Arc<dyn ArchiveProvider>,
-            _: Vec<tempfile::TempPath>,
+            _: Vec<tempfile::TempDir>,
         ) -> Arc<dyn FileSystem> {
             *self.create_count.lock().unwrap() += 1;
             Arc::new(MockFileSystem::new(vec![]))

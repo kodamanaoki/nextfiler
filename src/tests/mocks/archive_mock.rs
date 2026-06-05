@@ -32,7 +32,7 @@ impl ArchiveFileSystemFactory for MockFactory {
         &self,
         _: PathBuf,
         _: Arc<dyn ArchiveProvider>,
-        _: Vec<tempfile::TempPath>,
+        _: Vec<tempfile::TempDir>,
     ) -> Arc<dyn FileSystem> {
         Arc::new(MockFileSystem::new(vec![]))
     }

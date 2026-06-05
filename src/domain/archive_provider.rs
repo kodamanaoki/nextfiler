@@ -125,14 +125,16 @@ pub trait ArchiveProvider: Send + Sync {
 pub trait ArchiveFileSystemFactory: Send + Sync {
     /// 指定したアーカイブパスとプロバイダーから `FileSystem` を生成する。
     ///
-    /// `temp_guards` はネストしたアーカイブを開く際に展開した一時ファイルの
-    /// 生存管理ハンドル。生成した `FileSystem` がこれらを保持し、破棄時に
-    /// 一時ファイルを削除する。物理アーカイブを直接開く場合は空でよい。
+    /// `temp_guards` はネストしたアーカイブを開く際に展開した一時ディレクトリの
+    /// 生存管理ハンドル。内側アーカイブは元のファイル名のまま一時ディレクトリ内へ
+    /// 書き出されるため（拡張子で decoder を選ぶ tar/gz 系のため）、ディレクトリごと
+    /// 保持する。生成した `FileSystem` がこれらを保持し、破棄時に削除する。
+    /// 物理アーカイブを直接開く場合は空でよい。
     fn create(
         &self,
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
-        temp_guards: Vec<tempfile::TempPath>,
+        temp_guards: Vec<tempfile::TempDir>,
     ) -> Arc<dyn FileSystem>;
 
     /// トレイトオブジェクトとしてクローンするためのヘルパー。

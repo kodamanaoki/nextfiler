@@ -21,9 +21,9 @@ use std::sync::Arc;
 pub struct ArchiveFileSystem {
     archive_path: PathBuf,
     provider: Arc<dyn ArchiveProvider>,
-    /// ネストしたアーカイブを開くために展開した一時ファイルの生存管理ハンドル。
-    /// Drop 時に一時ファイルが削除される。物理アーカイブ直開きの場合は空。
-    _temp_guards: Vec<tempfile::TempPath>,
+    /// ネストしたアーカイブを開くために展開した一時ディレクトリの生存管理ハンドル。
+    /// Drop 時に一時ディレクトリごと削除される。物理アーカイブ直開きの場合は空。
+    _temp_guards: Vec<tempfile::TempDir>,
 }
 
 impl ArchiveFileSystem {
@@ -35,11 +35,11 @@ impl ArchiveFileSystem {
         }
     }
 
-    /// 一時ファイル guard 付きで生成する（ネストしたアーカイブ用）。
+    /// 一時ディレクトリ guard 付きで生成する（ネストしたアーカイブ用）。
     pub fn with_temp_guards(
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
-        temp_guards: Vec<tempfile::TempPath>,
+        temp_guards: Vec<tempfile::TempDir>,
     ) -> Self {
         Self {
             archive_path,
@@ -190,7 +190,7 @@ impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
         &self,
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
-        temp_guards: Vec<tempfile::TempPath>,
+        temp_guards: Vec<tempfile::TempDir>,
     ) -> Arc<dyn FileSystem> {
         Arc::new(ArchiveFileSystem::with_temp_guards(
             archive_path,
