@@ -143,6 +143,49 @@ fn test_archive_fs_list_directory() {
 }
 
 #[test]
+fn test_archive_fs_nested_archive_is_typed_as_archive() {
+    // アーカイブ内のアーカイブ（例: outer.zip 内の inner.zip）は、物理FS と同様に
+    // FileType::Archive へ分類され、Enter で進入できる必要がある。
+    let entries = vec![
+        ArchiveEntry {
+            name: "inner.zip".to_string(),
+            path: "inner.zip".to_string(),
+            is_dir: false,
+            size: 100,
+            compressed_size: 50,
+            last_modified: None,
+        },
+        ArchiveEntry {
+            name: "readme.txt".to_string(),
+            path: "readme.txt".to_string(),
+            is_dir: false,
+            size: 5,
+            compressed_size: 5,
+            last_modified: None,
+        },
+    ];
+    let provider = Arc::new(MockArchiveProvider { entries });
+    let fs = ArchiveFileSystem::new(PathBuf::from("outer.zip"), provider);
+
+    let items = fs.list_directory(Path::new("")).expect("list root");
+    let inner = items
+        .iter()
+        .find(|i| i.name == "inner.zip")
+        .expect("inner.zip present");
+    assert_eq!(inner.file_type, FileType::Archive);
+
+    let txt = items
+        .iter()
+        .find(|i| i.name == "readme.txt")
+        .expect("readme.txt present");
+    assert_eq!(txt.file_type, FileType::File);
+
+    // get_item でも同様に Archive 判定されること。
+    let inner_item = fs.get_item(Path::new("inner.zip")).expect("get inner.zip");
+    assert_eq!(inner_item.file_type, FileType::Archive);
+}
+
+#[test]
 fn test_archive_fs_get_item() {
     let entries = vec![ArchiveEntry {
         name: "file1.txt".to_string(),

@@ -1,4 +1,6 @@
-use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::archive_provider::{
+    ArchiveFileSystemFactory, ArchiveProvider, is_archive_extension,
+};
 use crate::domain::error::AppError;
 use crate::domain::{FileItem, FileSystem, FileType};
 use std::path::{Path, PathBuf};
@@ -77,6 +79,9 @@ impl FileSystem for ArchiveFileSystem {
         for entry in entries {
             let file_type = if entry.is_dir {
                 FileType::Directory
+            } else if is_archive_extension(&entry.name) {
+                // アーカイブ内のアーカイブ（ネスト）も、物理FS と同様に進入可能とする。
+                FileType::Archive
             } else {
                 FileType::File
             };
@@ -142,14 +147,18 @@ impl FileSystem for ArchiveFileSystem {
         let is_dir =
             path.to_string_lossy().ends_with('/') || path.to_string_lossy().ends_with('\\'); // 簡易判定
 
+        let file_type = if is_dir {
+            FileType::Directory
+        } else if is_archive_extension(&name) {
+            FileType::Archive
+        } else {
+            FileType::File
+        };
+
         Ok(FileItem::new(
             name,
             path.to_path_buf(),
-            if is_dir {
-                FileType::Directory
-            } else {
-                FileType::File
-            },
+            file_type,
             0,
             None,
             0,
