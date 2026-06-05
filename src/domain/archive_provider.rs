@@ -83,8 +83,8 @@ pub trait ArchiveProvider: Send + Sync {
 
     /// `entry_path` のエントリ内容をバイト列として読み取る。
     ///
-    /// この機能は `file-viewer` feature が有効な場合のみコンパイルされる。
-    #[cfg(feature = "file-viewer")]
+    /// ファイルビューア表示と、ネストしたアーカイブの一時展開（内側アーカイブの
+    /// バイト取得）の双方で使用するため、常時コンパイルされる。
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError>;
 }
 
@@ -94,10 +94,15 @@ pub trait ArchiveProvider: Send + Sync {
 /// 生成するために使用される。テスト時はモック実装に差し替え可能。
 pub trait ArchiveFileSystemFactory: Send + Sync {
     /// 指定したアーカイブパスとプロバイダーから `FileSystem` を生成する。
+    ///
+    /// `temp_guards` はネストしたアーカイブを開く際に展開した一時ファイルの
+    /// 生存管理ハンドル。生成した `FileSystem` がこれらを保持し、破棄時に
+    /// 一時ファイルを削除する。物理アーカイブを直接開く場合は空でよい。
     fn create(
         &self,
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
+        temp_guards: Vec<tempfile::TempPath>,
     ) -> Arc<dyn FileSystem>;
 
     /// トレイトオブジェクトとしてクローンするためのヘルパー。
@@ -122,7 +127,6 @@ mod tests {
         fn exists(&self, _: &Path, _: &Path) -> bool {
             unimplemented!()
         }
-        #[cfg(feature = "file-viewer")]
         fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
             unimplemented!()
         }

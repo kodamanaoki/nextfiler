@@ -1,10 +1,7 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
-#[cfg(feature = "file-viewer")]
 use bzip2::read::BzDecoder;
-#[cfg(feature = "file-viewer")]
 use flate2::read::GzDecoder;
-#[cfg(feature = "file-viewer")]
 use std::io::Read;
 use std::path::Path;
 
@@ -115,7 +112,6 @@ impl ArchiveProvider for GzArchiveProvider {
         path_str == inner_name(archive_path)
     }
 
-    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
         let expected = inner_name(archive_path);
         let path_str = entry_path.to_string_lossy();

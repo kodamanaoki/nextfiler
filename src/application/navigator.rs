@@ -543,7 +543,7 @@ mod tests {
 
         // 1. アーカイブ内に移動 (ルート)
         let archive_path = VirtualPath::Archive {
-            archive_path: PathBuf::from("C:\\test\\data.zip"),
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\test\\data.zip"))),
             internal_path: PathBuf::from(""),
         };
 
@@ -595,7 +595,7 @@ mod tests {
         );
 
         let archive_path = VirtualPath::Archive {
-            archive_path: PathBuf::from("C:\\test\\data.zip"),
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\test\\data.zip"))),
             internal_path: PathBuf::from("nonexistent_folder"),
         };
 
@@ -618,7 +618,9 @@ mod tests {
         );
 
         let archive_path = VirtualPath::Archive {
-            archive_path: PathBuf::from("C:\\test\\data.unknown"),
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from(
+                "C:\\test\\data.unknown",
+            ))),
             internal_path: PathBuf::from(""),
         };
 

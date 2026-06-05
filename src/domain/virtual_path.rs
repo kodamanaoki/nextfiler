@@ -16,10 +16,11 @@ pub enum VirtualPath {
     /// 通常の物理ファイルシステム上のパス
     Physical(PathBuf),
     /// 圧縮ファイル内のパス
-    /// archive_path: 圧縮ファイルの物理パス
+    /// archive_path: この圧縮ファイル自身の場所。物理パス(`Physical`)または
+    ///   ネストした別アーカイブ(`Archive`)を指す（多段ネスト対応）。
     /// internal_path: 圧縮ファイル内の相対パス
     Archive {
-        archive_path: PathBuf,
+        archive_path: Box<VirtualPath>,
         internal_path: PathBuf,
     },
     /// シェルネームスペース（仮想フォルダ）
@@ -82,11 +83,41 @@ impl VirtualPath {
         Self::Physical(path)
     }
 
-    /// 圧縮ファイル内パスを生成
+    /// 圧縮ファイル内パスを生成（物理アーカイブを前提とした後方互換コンストラクタ）
     pub fn from_archive(archive_path: PathBuf, internal_path: PathBuf) -> Self {
         Self::Archive {
-            archive_path,
+            archive_path: Box::new(Self::Physical(archive_path)),
             internal_path,
+        }
+    }
+
+    /// 現在のパス `current` 内にあるアーカイブファイル（`item_path`）へ侵入した
+    /// `VirtualPath`（そのアーカイブの中身ルート）を返す。
+    /// - `current` が `Archive` の場合は `item_path` をアーカイブ内相対パスとして扱い、
+    ///   ネスト（アーカイブ内アーカイブ）として構築する。
+    /// - それ以外（物理など）は `item_path` を物理パスとして扱う。
+    pub fn enter_archive(current: &VirtualPath, item_path: PathBuf) -> Self {
+        let archive_file = match current {
+            VirtualPath::Archive { archive_path, .. } => VirtualPath::Archive {
+                archive_path: archive_path.clone(),
+                internal_path: item_path,
+            },
+            _ => VirtualPath::Physical(item_path),
+        };
+        Self::Archive {
+            archive_path: Box::new(archive_file),
+            internal_path: PathBuf::new(),
+        }
+    }
+
+    /// ネストの最外にある物理アーカイブファイルのパスを返す。
+    /// `archive_path` チェーンを辿り、最初に到達した `Physical` の `PathBuf` を返す。
+    /// アイコン取得など「実体ファイルの場所」が必要な箇所で使う。
+    pub fn outermost_physical_path(&self) -> Option<&PathBuf> {
+        match self {
+            VirtualPath::Physical(p) => Some(p),
+            VirtualPath::Archive { archive_path, .. } => archive_path.outermost_physical_path(),
+            _ => None,
         }
     }
 
@@ -214,7 +245,7 @@ impl VirtualPath {
                 // But for FileSystem operations expecting a physical path, this is dangerous.
                 // However, to satisfy compilation where PathBuf is expected (e.g. logging, simple display),
                 // we can return a constructed path.
-                let mut p = archive_path.clone();
+                let mut p = archive_path.to_path_buf();
                 p.push(internal_path);
                 p
             }

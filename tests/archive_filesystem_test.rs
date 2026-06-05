@@ -77,7 +77,6 @@ impl ArchiveProvider for MockArchiveProvider {
             || path_str == "/"
     }
 
-    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, _archive_path: &Path, _entry_path: &Path) -> Result<Vec<u8>, AppError> {
         Ok(vec![])
     }
@@ -364,7 +363,7 @@ fn test_archive_fs_with_zip_provider_nested_subdirs() {
 }
 
 #[test]
-fn test_archive_fs_open_read_not_supported() {
+fn test_archive_fs_open_read_returns_entry_bytes() {
     let dir = tempfile::tempdir().unwrap();
     let zip_path = dir.path().join("test.zip");
     make_test_zip(&zip_path);
@@ -372,7 +371,9 @@ fn test_archive_fs_open_read_not_supported() {
     let provider = Arc::new(ZipArchiveProvider::default());
     let fs = ArchiveFileSystem::new(zip_path, provider);
 
-    // ArchiveFileSystem does not implement open_read; default returns Unsupported
-    let result = fs.open_read(Path::new("readme.txt"));
-    assert!(result.is_err());
+    // ネストしたアーカイブを開くために、open_read はエントリのバイト列を返す。
+    let mut reader = fs.open_read(Path::new("readme.txt")).expect("open_read");
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut buf).expect("read_to_end");
+    assert_eq!(buf, b"hello");
 }

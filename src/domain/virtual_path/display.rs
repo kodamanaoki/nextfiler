@@ -53,28 +53,41 @@ fn physical_to_url_body(p: &Path) -> String {
     }
 }
 
+/// `Archive` の archive_path チェーンを最外物理パスまで辿り、
+/// `(物理パスの URL ボディ, 浅い順に並べた各階層 internal のリスト)` を返す。
+/// 各 internal はセグメント単位でパーセントエンコード済み（`!`→`%21`）。
+fn archive_url_parts(vp: &VirtualPath) -> (String, Vec<String>) {
+    match vp {
+        VirtualPath::Archive {
+            archive_path,
+            internal_path,
+        } => {
+            let (body, mut internals) = archive_url_parts(archive_path);
+            let internal = internal_path
+                .to_string_lossy()
+                .split(['\\', '/'])
+                .filter(|s| !s.is_empty())
+                .map(encode_segment)
+                .collect::<Vec<_>>()
+                .join("/");
+            internals.push(internal);
+            (body, internals)
+        }
+        // archive_path チェーンの末端は必ず Physical。
+        other => (physical_to_url_body(&other.to_path_buf()), Vec::new()),
+    }
+}
+
 impl VirtualPathDisplay for VirtualPath {
     fn to_canonical_url(&self) -> String {
         match self {
             Self::Physical(p) => format!("file://{}", physical_to_url_body(p)),
-            Self::Archive {
-                archive_path,
-                internal_path,
-            } => {
-                // 内部パスもセグメント単位でエンコードする。archive_path 側の `!` が
-                // `%21` になるため `!/` 区切りが実パスと衝突しない。
-                let internal = internal_path
-                    .to_string_lossy()
-                    .split(['\\', '/'])
-                    .filter(|s| !s.is_empty())
-                    .map(encode_segment)
-                    .collect::<Vec<_>>()
-                    .join("/");
-                format!(
-                    "archive://{}!/{}",
-                    physical_to_url_body(archive_path),
-                    internal
-                )
+            Self::Archive { .. } => {
+                // ネストチェーンを最外物理パスまで辿り、各階層の internal を `!/` で連結する。
+                // 例: outer.zip 内 dir/inner.zip 内 foo
+                //     → archive:///C:/outer.zip!/dir/inner.zip!/foo
+                let (body, internals) = archive_url_parts(self);
+                format!("archive://{}!/{}", body, internals.join("!/"))
             }
             Self::Shell(s) => format!("shell://{}", s),
             Self::SharePoint { url } => url.clone(),
@@ -111,10 +124,11 @@ impl VirtualPathDisplay for VirtualPath {
                 archive_path,
                 internal_path,
             } => {
-                let archive_str = archive_path.to_string_lossy();
+                // ネストしたアーカイブも再帰的にネイティブ表記で連結する。
+                let archive_str = archive_path.address_bar_path();
                 let internal_str = internal_path.to_string_lossy();
                 if internal_str.is_empty() {
-                    archive_str.to_string()
+                    archive_str
                 } else {
                     format!("{}\\{}", archive_str, internal_str)
                 }

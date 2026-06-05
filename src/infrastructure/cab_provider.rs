@@ -257,7 +257,6 @@ impl ArchiveProvider for CabArchiveProvider {
         entries.iter().any(|e| e.path.starts_with(&dir_prefix))
     }
 
-    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
         let raw_names = read_raw_file_names(archive_path)?;
         let target_path = normalize_cab_path(&entry_path.to_string_lossy());

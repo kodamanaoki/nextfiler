@@ -1,7 +1,6 @@
 use crate::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use crate::domain::error::AppError;
 use std::collections::HashSet;
-#[cfg(feature = "file-viewer")]
 use std::io::Read;
 use std::path::Path;
 use std::time::SystemTime;
@@ -292,7 +291,6 @@ impl ArchiveProvider for LzhArchiveProvider {
         entries.iter().any(|e| e.path.starts_with(&dir_prefix))
     }
 
-    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
         let target = normalize_path(&entry_path.to_string_lossy().replace('\\', "/"));
 

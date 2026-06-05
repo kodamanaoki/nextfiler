@@ -307,7 +307,6 @@ impl ArchiveProvider for IsoArchiveProvider {
         false
     }
 
-    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
         let path_str = entry_path.to_string_lossy().replace('\\', "/");
         let path_str = path_str.trim_matches('/').to_string();

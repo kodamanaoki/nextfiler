@@ -92,7 +92,6 @@ impl ArchiveProvider for ZstArchiveProvider {
         path_str == inner_name(archive_path)
     }
 
-    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
         let expected = inner_name(archive_path);
         let path_str = entry_path.to_string_lossy();

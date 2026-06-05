@@ -19,6 +19,9 @@ use std::sync::Arc;
 pub struct ArchiveFileSystem {
     archive_path: PathBuf,
     provider: Arc<dyn ArchiveProvider>,
+    /// ネストしたアーカイブを開くために展開した一時ファイルの生存管理ハンドル。
+    /// Drop 時に一時ファイルが削除される。物理アーカイブ直開きの場合は空。
+    _temp_guards: Vec<tempfile::TempPath>,
 }
 
 impl ArchiveFileSystem {
@@ -26,6 +29,20 @@ impl ArchiveFileSystem {
         Self {
             archive_path,
             provider,
+            _temp_guards: Vec::new(),
+        }
+    }
+
+    /// 一時ファイル guard 付きで生成する（ネストしたアーカイブ用）。
+    pub fn with_temp_guards(
+        archive_path: PathBuf,
+        provider: Arc<dyn ArchiveProvider>,
+        temp_guards: Vec<tempfile::TempPath>,
+    ) -> Self {
+        Self {
+            archive_path,
+            provider,
+            _temp_guards: temp_guards,
         }
     }
 }
@@ -143,6 +160,15 @@ impl FileSystem for ArchiveFileSystem {
     fn get_display_name(&self, path: &Path) -> Option<String> {
         path.file_name().map(|n| n.to_string_lossy().to_string())
     }
+
+    /// アーカイブ内エントリの内容をバイト列として読み出し、読み取りストリームを返す。
+    ///
+    /// ネストしたアーカイブを開く際、ルーターがこの経路で内側アーカイブのバイトを
+    /// 取得して一時ファイルへ展開する。`ArchiveProvider::read_entry` に委譲する。
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        let bytes = self.provider.read_entry(&self.archive_path, path)?;
+        Ok(Box::new(std::io::Cursor::new(bytes)))
+    }
 }
 
 /// `ArchiveFileSystemFactory` の本番実装。
@@ -155,8 +181,13 @@ impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
         &self,
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
+        temp_guards: Vec<tempfile::TempPath>,
     ) -> Arc<dyn FileSystem> {
-        Arc::new(ArchiveFileSystem::new(archive_path, provider))
+        Arc::new(ArchiveFileSystem::with_temp_guards(
+            archive_path,
+            provider,
+            temp_guards,
+        ))
     }
 
     fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory> {
@@ -238,7 +269,7 @@ mod tests {
     fn test_factory_creates_archive_filesystem() {
         let factory = ArchiveFileSystemFactoryImpl;
         let provider = Arc::new(MockArchiveProvider);
-        let fs = factory.create(PathBuf::from("test.zip"), provider);
+        let fs = factory.create(PathBuf::from("test.zip"), provider, Vec::new());
         assert!(fs.list_drives().is_ok());
     }
 }

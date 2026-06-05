@@ -4,7 +4,6 @@ use bzip2::read::BzDecoder;
 use flate2::read::GzDecoder;
 use std::collections::HashMap;
 use std::fs::File;
-#[cfg(feature = "file-viewer")]
 use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -235,7 +234,6 @@ impl ArchiveProvider for TarArchiveProvider {
         false
     }
 
-    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
         let mut archive = open_tar(archive_path)?;
         let path_str = normalize_path(&entry_path.to_string_lossy());

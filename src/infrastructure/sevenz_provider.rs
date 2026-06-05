@@ -173,7 +173,6 @@ impl ArchiveProvider for SevenZArchiveProvider {
         })
     }
 
-    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
         let mut reader = ArchiveReader::open(archive_path, Password::empty())
             .map_err(|e| AppError::ArchiveError(e.to_string()))?;

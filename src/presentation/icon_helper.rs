@@ -76,7 +76,11 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                 load_stock_icon_copy(SIID_DESKTOPPC)
             }
             VirtualPath::Archive { archive_path, .. } => {
-                let path_str = archive_path.to_string_lossy().to_string();
+                // アイコンは最外の実アーカイブファイルから取得する。
+                let path_str = archive_path
+                    .outermost_physical_path()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let path_hstring = windows::core::HSTRING::from(&path_str);
                 let mut shfi: SHFILEINFOW = std::mem::zeroed();
                 let result = SHGetFileInfoW(

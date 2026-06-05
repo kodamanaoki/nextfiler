@@ -50,19 +50,26 @@ impl VirtualPath {
         }
         if let Some(rest) = path_str.strip_prefix("archive://") {
             debug!("[VirtualPath::from_string] → archive://");
-            // archive_path 側はセグメントが percent-encode 済みで `!` を含まないため、
-            // 最初の `!/` が必ず区切りになる。
-            let (body, internal) = rest.split_once("!/").unwrap_or((rest, ""));
-            let internal_decoded = internal
-                .split('/')
-                .filter(|s| !s.is_empty())
-                .map(decode_segment)
-                .collect::<Vec<_>>()
-                .join("\\");
-            return Self::Archive {
-                archive_path: url_body_to_physical(body),
-                internal_path: std::path::PathBuf::from(internal_decoded),
-            };
+            // セグメントは percent-encode 済みで `!` を含まないため、`!/` が必ず階層境界になる。
+            // 多段ネスト: 先頭が最外物理パス、以降は浅い順に各階層の internal_path。
+            // 例: "/C:/outer.zip!/dir/inner.zip!/foo"
+            //     → Archive{ Archive{ Physical(outer.zip), "dir\inner.zip" }, "foo" }
+            let mut parts = rest.split("!/");
+            let body = parts.next().unwrap_or("");
+            let mut vp = Self::Physical(url_body_to_physical(body));
+            for internal in parts {
+                let internal_decoded = internal
+                    .split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(decode_segment)
+                    .collect::<Vec<_>>()
+                    .join("\\");
+                vp = Self::Archive {
+                    archive_path: Box::new(vp),
+                    internal_path: std::path::PathBuf::from(internal_decoded),
+                };
+            }
+            return vp;
         }
         if let Some(rest) = path_str.strip_prefix("shell://") {
             debug!("[VirtualPath::from_string] → shell://");

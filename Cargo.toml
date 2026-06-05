@@ -77,12 +77,12 @@ cab = "0.6.0"
 hadris-iso = "1"
 delharc = { version = "0.6.1", features = ["lhx"] }
 encoding_rs = "0.8"
+tempfile = "3.27.0"
 
 [features]
 file-viewer = []
 
 [dev-dependencies]
-tempfile = "3.27.0"
 mockito = "1.7.2"
 
 [build-dependencies]

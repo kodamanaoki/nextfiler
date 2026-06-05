@@ -18,7 +18,7 @@ fn test_display_path() {
     assert_eq!(physical.to_canonical_url(), "file:///C:/foo/bar");
 
     let archive = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("images\\pic.jpg"),
     };
     assert_eq!(
@@ -27,7 +27,7 @@ fn test_display_path() {
     );
 
     let archive_root = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from(""),
     };
     assert_eq!(archive_root.to_canonical_url(), "archive:///C:/data.zip!/");
@@ -45,35 +45,35 @@ fn test_parent() {
 
     // Archive internal parent
     let a1 = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("folder\\sub"),
     };
     let ap1 = a1.parent();
     assert_eq!(
         ap1,
         Some(VirtualPath::Archive {
-            archive_path: PathBuf::from("C:\\data.zip"),
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
             internal_path: PathBuf::from("folder"),
         })
     );
 
     // Archive internal root parent -> Archive root
     let a2 = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("folder"),
     };
     let ap2 = a2.parent();
     assert_eq!(
         ap2,
         Some(VirtualPath::Archive {
-            archive_path: PathBuf::from("C:\\data.zip"),
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
             internal_path: PathBuf::from(""),
         })
     );
 
     // Archive root parent -> Physical folder
     let a3 = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from(""),
     };
     let ap3 = a3.parent();
@@ -87,14 +87,14 @@ fn test_join() {
     assert_eq!(child, VirtualPath::Physical(PathBuf::from("C:\\foo\\bar")));
 
     let a = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("folder"),
     };
     let child_a = a.join("file.txt");
     assert_eq!(
         child_a,
         VirtualPath::Archive {
-            archive_path: PathBuf::from("C:\\data.zip"),
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
             internal_path: PathBuf::from("folder\\file.txt"),
         }
     );
@@ -113,7 +113,7 @@ fn test_file_name_physical() {
 #[test]
 fn test_file_name_archive_root() {
     let a = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from(""),
     };
     // Should return archive file name
@@ -123,7 +123,7 @@ fn test_file_name_archive_root() {
 #[test]
 fn test_file_name_archive_internal() {
     let a = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("folder\\file.txt"),
     };
     assert_eq!(a.file_name(), Some("file.txt".to_string()));
@@ -135,7 +135,7 @@ fn test_is_in_archive() {
     assert!(!p.is_in_archive());
 
     let a = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from(""),
     };
     assert!(a.is_in_archive());
@@ -148,7 +148,7 @@ fn test_as_physical_path() {
     assert_eq!(p.as_physical_path(), Some(&p_buf));
 
     let a = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from(""),
     };
     assert_eq!(a.as_physical_path(), None);
@@ -157,7 +157,7 @@ fn test_as_physical_path() {
 #[test]
 fn test_to_path_buf_archive() {
     let a = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("inner\\file.txt"),
     };
     let pb = a.to_path_buf();
@@ -168,7 +168,7 @@ fn test_to_path_buf_archive() {
 #[test]
 fn test_to_string_lossy() {
     let a = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("inner\\file.txt"),
     };
     assert_eq!(
@@ -224,7 +224,7 @@ fn test_very_long_path() {
 #[test]
 fn test_archive_internal_normalization() {
     let a = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("a\\b\\..\\c"),
     };
     // Normalize 実行
@@ -239,7 +239,7 @@ fn test_archive_internal_normalization() {
     assert_eq!(
         joined,
         VirtualPath::Archive {
-            archive_path: PathBuf::from("C:\\data.zip"),
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
             internal_path: PathBuf::from("a\\d"),
         }
     );
@@ -261,7 +261,7 @@ fn test_normalization_physical() {
 fn test_normalization_archive() {
     // アーカイブ内パスの正規化
     let a = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("foo/bar/../baz"),
     };
 
@@ -547,7 +547,7 @@ fn test_to_input_default_cloud_keeps_canonical_url() {
 
     // アーカイブは archive:// を保持する（address_bar_path だと Physical に誤判定される）
     let archive = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("images\\pic.jpg"),
     };
     assert_eq!(archive.to_input_default(), archive.to_canonical_url());
@@ -1318,7 +1318,9 @@ fn test_roundtrip_archive_bang_in_path() {
     // 親ディレクトリ名が `!` で終わる合法 Windows パスでも、archive_path 側が
     // percent-encode されるため `!/` 区切りと衝突せず往復できる。
     let vp = VirtualPath::Archive {
-        archive_path: std::path::PathBuf::from("C:\\bang!\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(std::path::PathBuf::from(
+            "C:\\bang!\\data.zip",
+        ))),
         internal_path: std::path::PathBuf::from("x"),
     };
     assert_eq!(vp.to_canonical_url(), "archive:///C:/bang%21/data.zip!/x");
@@ -1335,7 +1337,9 @@ fn test_roundtrip_physical_unc() {
 #[test]
 fn test_roundtrip_archive() {
     let vp = VirtualPath::Archive {
-        archive_path: std::path::PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(std::path::PathBuf::from(
+            "C:\\data.zip",
+        ))),
         internal_path: std::path::PathBuf::from("folder\\file.txt"),
     };
     assert_eq!(
@@ -1348,7 +1352,9 @@ fn test_roundtrip_archive() {
 #[test]
 fn test_roundtrip_archive_root() {
     let vp = VirtualPath::Archive {
-        archive_path: std::path::PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(std::path::PathBuf::from(
+            "C:\\data.zip",
+        ))),
         internal_path: std::path::PathBuf::new(),
     };
     assert_eq!(vp.to_canonical_url(), "archive:///C:/data.zip!/");
@@ -1615,13 +1621,13 @@ fn test_from_string_sharepoint_host_only_is_sharepoint() {
 fn test_parent_archive_root_level_file() {
     // ルート直下のファイルから parent() → Archive ルート（internal_path が空）が返る
     let a = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("file.txt"),
     };
     assert_eq!(
         a.parent(),
         Some(VirtualPath::Archive {
-            archive_path: PathBuf::from("C:\\data.zip"),
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
             internal_path: PathBuf::new(),
         }),
         "ルート直下ファイルの parent() は Archive ルートを返す"
@@ -1632,7 +1638,7 @@ fn test_parent_archive_root_level_file() {
 fn test_parent_archive_dot_internal_path() {
     // internal_path = "." はルートと同様に扱われ、Physical 親フォルダが返る
     let a = VirtualPath::Archive {
-        archive_path: PathBuf::from("C:\\data.zip"),
+        archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\data.zip"))),
         internal_path: PathBuf::from("."),
     };
     assert_eq!(
