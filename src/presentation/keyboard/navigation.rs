@@ -451,7 +451,7 @@ impl KeyboardHandler {
         let physical = match &current_path {
             crate::domain::virtual_path::VirtualPath::Physical(p) => Some(p),
             crate::domain::virtual_path::VirtualPath::Archive { archive_path, .. } => {
-                Some(archive_path)
+                archive_path.outermost_physical_path()
             }
             _ => None,
         };

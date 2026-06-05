@@ -1,3 +1,4 @@
+use crate::domain::archive_provider::is_archive_extension;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
@@ -9,32 +10,6 @@ use windows::Win32::Storage::FileSystem::{
     GetLongPathNameW, WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
-
-fn is_archive_extension(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower.ends_with(".zip")
-        || lower.ends_with(".7z")
-        || lower.ends_with(".rar")
-        || lower.ends_with(".tar")
-        || lower.ends_with(".tar.gz")
-        || lower.ends_with(".tgz")
-        || lower.ends_with(".tar.bz2")
-        || lower.ends_with(".tbz2")
-        || lower.ends_with(".tar.xz")
-        || lower.ends_with(".txz")
-        || lower.ends_with(".tar.zst")
-        || lower.ends_with(".tar.lz4")
-        || lower.ends_with(".tlz4")
-        || lower.ends_with(".gz")
-        || lower.ends_with(".bz2")
-        || lower.ends_with(".xz")
-        || lower.ends_with(".zst")
-        || lower.ends_with(".lz4")
-        || lower.ends_with(".cab")
-        || lower.ends_with(".iso")
-        || lower.ends_with(".lzh")
-        || lower.ends_with(".lha")
-}
 
 /// Win32 の GetLongPathNameW を使ってファイルシステム上の実際のパス表記に正規化する。
 /// GetLongPathNameW はフォルダー名のケーシングを実際のファイルシステム情報で正規化するが、

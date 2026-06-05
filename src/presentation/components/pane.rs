@@ -210,9 +210,13 @@ impl Pane {
                 let path = t.navigator.get_current_path();
                 match path {
                     VirtualPath::Archive { archive_path, .. } => archive_path
-                        .parent()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_else(|| archive_path.to_string_lossy().to_string()),
+                        .outermost_physical_path()
+                        .map(|p| {
+                            p.parent()
+                                .map(|pp| pp.to_string_lossy().to_string())
+                                .unwrap_or_else(|| p.to_string_lossy().to_string())
+                        })
+                        .unwrap_or_default(),
                     _ => path.to_string_lossy(),
                 }
             })
@@ -387,7 +391,9 @@ mod tests {
         pane.active_tab_mut()
             .navigator
             .set_current_path_for_test(VirtualPath::Archive {
-                archive_path: PathBuf::from("C:\\docs\\archive.zip"),
+                archive_path: Box::new(VirtualPath::Physical(PathBuf::from(
+                    "C:\\docs\\archive.zip",
+                ))),
                 internal_path: PathBuf::from("folder\\sub"),
             });
 
@@ -402,7 +408,7 @@ mod tests {
         pane.active_tab_mut()
             .navigator
             .set_current_path_for_test(VirtualPath::Archive {
-                archive_path: PathBuf::from("C:\\archive.zip"),
+                archive_path: Box::new(VirtualPath::Physical(PathBuf::from("C:\\archive.zip"))),
                 internal_path: PathBuf::new(),
             });
 

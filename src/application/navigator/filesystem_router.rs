@@ -4,7 +4,7 @@ use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// パスの種別に応じて適切な `FileSystem` 実装を選択する。
@@ -56,6 +56,61 @@ impl FileSystemRouter {
         self.local_fs.clone()
     }
 
+    /// アーカイブファイル（物理またはネスト）を開いて中身を扱う `FileSystem` を生成する。
+    /// `archive_file` が `Archive`（ネスト＝アーカイブ内アーカイブ）の場合は親アーカイブを
+    /// 再帰的に開き、内側アーカイブを一時ファイルへ展開してから provider に渡す。
+    fn open_archive_fs(
+        &mut self,
+        archive_file: &VirtualPath,
+    ) -> Result<Arc<dyn FileSystem>, AppError> {
+        match archive_file {
+            VirtualPath::Physical(p) => {
+                let provider = self.find_archive_provider(p)?;
+                Ok(self
+                    .archive_fs_factory
+                    .create(p.clone(), provider, Vec::new()))
+            }
+            VirtualPath::Archive {
+                archive_path,
+                internal_path,
+            } => {
+                // 親アーカイブの中身 FS を再帰的に取得し、内側アーカイブのバイトを読み出す。
+                let parent_fs = self.open_archive_fs(archive_path)?;
+                let mut reader = parent_fs.open_read(internal_path)?;
+                // Seek を要する provider のため、内側アーカイブを実体ファイルへ展開する。
+                // 拡張子で decoder を選ぶ tar/gz 系のため、元のファイル名を保持して
+                // 一時ディレクトリ内へ書き出す。
+                let file_name = internal_path.file_name().ok_or_else(|| {
+                    AppError::ArchiveError(format!(
+                        "内側アーカイブ名を取得できません: {}",
+                        internal_path.display()
+                    ))
+                })?;
+                let (temp_dir, file_path) = spill_to_temp(&mut reader, file_name)?;
+                // provider 選択は内側アーカイブのファイル名（拡張子）で判定する。
+                let provider = self.find_archive_provider(&file_path)?;
+                Ok(self
+                    .archive_fs_factory
+                    .create(file_path, provider, vec![temp_dir]))
+            }
+            other => Err(AppError::ArchiveError(format!(
+                "Not an archive path: {}",
+                other.to_string_lossy()
+            ))),
+        }
+    }
+
+    /// 拡張子に対応する `ArchiveProvider` を選択する。
+    fn find_archive_provider(&self, path: &Path) -> Result<Arc<dyn ArchiveProvider>, AppError> {
+        self.providers
+            .iter()
+            .find(|p| p.supports(path))
+            .cloned()
+            .ok_or_else(|| {
+                AppError::ArchiveError(format!("No provider found for archive: {}", path.display()))
+            })
+    }
+
     /// パスに対応する `FileSystem` 実装を返す。
     /// アーカイブ FS の再利用判定のために `current_fs` と `current_path` を受け取る。
     pub fn resolve(
@@ -78,18 +133,7 @@ impl FileSystemRouter {
                 );
 
                 let fs = if need_create_fs {
-                    let provider = self
-                        .providers
-                        .iter()
-                        .find(|p| p.supports(archive_path))
-                        .ok_or_else(|| {
-                            AppError::ArchiveError(format!(
-                                "No provider found for archive: {}",
-                                archive_path.display()
-                            ))
-                        })?;
-                    self.archive_fs_factory
-                        .create(archive_path.clone(), provider.clone())
+                    self.open_archive_fs(archive_path)?
                 } else {
                     current_fs.clone()
                 };
@@ -240,6 +284,27 @@ impl FileSystemRouter {
     }
 }
 
+/// 読み取りストリームの全バイトを、一時ディレクトリ内に `file_name` の名前で書き出し、
+/// `(ディレクトリ guard, 書き出したファイルパス)` を返す。
+///
+/// アーカイブ provider の多くは `Seek` 可能な実体ファイルを要求し、tar/gz 系は
+/// パスの拡張子から decoder を判定するため、元のファイル名（拡張子）を保持する必要がある。
+/// `tempfile::NamedTempFile` は名前にランダム文字列が混ざり拡張子を保持できないため、
+/// 一時ディレクトリを作りその中へ元の名前そのままで書き出す。
+fn spill_to_temp(
+    reader: &mut Box<dyn std::io::Read + Send>,
+    file_name: &std::ffi::OsStr,
+) -> Result<(tempfile::TempDir, PathBuf), AppError> {
+    let dir = tempfile::tempdir()
+        .map_err(|e| AppError::ArchiveError(format!("一時ディレクトリの作成に失敗: {e}")))?;
+    let file_path = dir.path().join(file_name);
+    let mut out = std::fs::File::create(&file_path)
+        .map_err(|e| AppError::ArchiveError(format!("一時ファイルの作成に失敗: {e}")))?;
+    std::io::copy(reader, &mut out)
+        .map_err(|e| AppError::ArchiveError(format!("内側アーカイブの展開に失敗: {e}")))?;
+    Ok((dir, file_path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,7 +324,12 @@ mod tests {
     }
 
     impl crate::domain::archive_provider::ArchiveFileSystemFactory for TrackingFactory {
-        fn create(&self, _: PathBuf, _: Arc<dyn ArchiveProvider>) -> Arc<dyn FileSystem> {
+        fn create(
+            &self,
+            _: PathBuf,
+            _: Arc<dyn ArchiveProvider>,
+            _: Vec<tempfile::TempDir>,
+        ) -> Arc<dyn FileSystem> {
             *self.create_count.lock().unwrap() += 1;
             Arc::new(MockFileSystem::new(vec![]))
         }
@@ -430,7 +500,7 @@ mod tests {
         );
         // internal_path を空にすることで MockFileSystem::exists() が true を返す
         let path = VirtualPath::Archive {
-            archive_path: PathBuf::from("archive.zip"),
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("archive.zip"))),
             internal_path: PathBuf::new(),
         };
         router.resolve(&path, &local_fs, &dummy_physical()).unwrap();
@@ -443,7 +513,7 @@ mod tests {
 
     #[test]
     fn archive_same_path_reuses_current_fs() {
-        let archive_path = PathBuf::from("archive.zip");
+        let archive_path = Box::new(VirtualPath::Physical(PathBuf::from("archive.zip")));
         let mut router = make_router(None);
         let archive_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let current_path = VirtualPath::Archive {
@@ -467,7 +537,7 @@ mod tests {
         let local = router.local_fs();
         // .rar は MockArchiveProvider が未対応
         let path = VirtualPath::Archive {
-            archive_path: PathBuf::from("archive.rar"),
+            archive_path: Box::new(VirtualPath::Physical(PathBuf::from("archive.rar"))),
             internal_path: PathBuf::new(),
         };
         let err = router

@@ -20,7 +20,6 @@ impl ArchiveProvider for MockArchiveProvider {
     fn exists(&self, _: &Path, _: &Path) -> bool {
         true
     }
-    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
         Ok(vec![])
     }
@@ -29,7 +28,12 @@ impl ArchiveProvider for MockArchiveProvider {
 pub struct MockFactory;
 
 impl ArchiveFileSystemFactory for MockFactory {
-    fn create(&self, _: PathBuf, _: Arc<dyn ArchiveProvider>) -> Arc<dyn FileSystem> {
+    fn create(
+        &self,
+        _: PathBuf,
+        _: Arc<dyn ArchiveProvider>,
+        _: Vec<tempfile::TempDir>,
+    ) -> Arc<dyn FileSystem> {
         Arc::new(MockFileSystem::new(vec![]))
     }
 

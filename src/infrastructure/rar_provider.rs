@@ -182,7 +182,6 @@ impl ArchiveProvider for RarArchiveProvider {
         false
     }
 
-    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
         let path_str = normalize_path(&entry_path.to_string_lossy());
 

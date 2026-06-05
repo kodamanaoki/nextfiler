@@ -1,4 +1,6 @@
-use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::archive_provider::{
+    ArchiveFileSystemFactory, ArchiveProvider, is_archive_extension,
+};
 use crate::domain::error::AppError;
 use crate::domain::{FileItem, FileSystem, FileType};
 use std::path::{Path, PathBuf};
@@ -19,6 +21,9 @@ use std::sync::Arc;
 pub struct ArchiveFileSystem {
     archive_path: PathBuf,
     provider: Arc<dyn ArchiveProvider>,
+    /// ネストしたアーカイブを開くために展開した一時ディレクトリの生存管理ハンドル。
+    /// Drop 時に一時ディレクトリごと削除される。物理アーカイブ直開きの場合は空。
+    _temp_guards: Vec<tempfile::TempDir>,
 }
 
 impl ArchiveFileSystem {
@@ -26,6 +31,20 @@ impl ArchiveFileSystem {
         Self {
             archive_path,
             provider,
+            _temp_guards: Vec::new(),
+        }
+    }
+
+    /// 一時ディレクトリ guard 付きで生成する（ネストしたアーカイブ用）。
+    pub fn with_temp_guards(
+        archive_path: PathBuf,
+        provider: Arc<dyn ArchiveProvider>,
+        temp_guards: Vec<tempfile::TempDir>,
+    ) -> Self {
+        Self {
+            archive_path,
+            provider,
+            _temp_guards: temp_guards,
         }
     }
 }
@@ -60,6 +79,9 @@ impl FileSystem for ArchiveFileSystem {
         for entry in entries {
             let file_type = if entry.is_dir {
                 FileType::Directory
+            } else if is_archive_extension(&entry.name) {
+                // アーカイブ内のアーカイブ（ネスト）も、物理FS と同様に進入可能とする。
+                FileType::Archive
             } else {
                 FileType::File
             };
@@ -125,14 +147,18 @@ impl FileSystem for ArchiveFileSystem {
         let is_dir =
             path.to_string_lossy().ends_with('/') || path.to_string_lossy().ends_with('\\'); // 簡易判定
 
+        let file_type = if is_dir {
+            FileType::Directory
+        } else if is_archive_extension(&name) {
+            FileType::Archive
+        } else {
+            FileType::File
+        };
+
         Ok(FileItem::new(
             name,
             path.to_path_buf(),
-            if is_dir {
-                FileType::Directory
-            } else {
-                FileType::File
-            },
+            file_type,
             0,
             None,
             0,
@@ -142,6 +168,15 @@ impl FileSystem for ArchiveFileSystem {
     /// パスの最終コンポーネントを表示名として返す。
     fn get_display_name(&self, path: &Path) -> Option<String> {
         path.file_name().map(|n| n.to_string_lossy().to_string())
+    }
+
+    /// アーカイブ内エントリの内容をバイト列として読み出し、読み取りストリームを返す。
+    ///
+    /// ネストしたアーカイブを開く際、ルーターがこの経路で内側アーカイブのバイトを
+    /// 取得して一時ファイルへ展開する。`ArchiveProvider::read_entry` に委譲する。
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        let bytes = self.provider.read_entry(&self.archive_path, path)?;
+        Ok(Box::new(std::io::Cursor::new(bytes)))
     }
 }
 
@@ -155,8 +190,13 @@ impl ArchiveFileSystemFactory for ArchiveFileSystemFactoryImpl {
         &self,
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
+        temp_guards: Vec<tempfile::TempDir>,
     ) -> Arc<dyn FileSystem> {
-        Arc::new(ArchiveFileSystem::new(archive_path, provider))
+        Arc::new(ArchiveFileSystem::with_temp_guards(
+            archive_path,
+            provider,
+            temp_guards,
+        ))
     }
 
     fn clone_box(&self) -> Box<dyn ArchiveFileSystemFactory> {
@@ -238,7 +278,7 @@ mod tests {
     fn test_factory_creates_archive_filesystem() {
         let factory = ArchiveFileSystemFactoryImpl;
         let provider = Arc::new(MockArchiveProvider);
-        let fs = factory.create(PathBuf::from("test.zip"), provider);
+        let fs = factory.create(PathBuf::from("test.zip"), provider, Vec::new());
         assert!(fs.list_drives().is_ok());
     }
 }

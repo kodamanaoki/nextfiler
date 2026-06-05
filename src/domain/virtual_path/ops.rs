@@ -37,10 +37,10 @@ impl VirtualPathOps for VirtualPath {
             } => {
                 let internal_str = internal_path.to_string_lossy();
                 if internal_str.is_empty() || internal_str == "." {
-                    // ルート（圧縮ファイル自体）の親は、圧縮ファイルのあるディレクトリ（物理パス）
-                    archive_path
-                        .parent()
-                        .map(|p| Self::Physical(p.to_path_buf()))
+                    // ルート（圧縮ファイル自体）の親は、圧縮ファイルが置かれている場所。
+                    // archive_path が Physical ならそのディレクトリ、Archive（ネスト）なら
+                    // 親アーカイブ内のディレクトリへ再帰的に遡る。
+                    archive_path.parent()
                 } else {
                     // 圧縮ファイル内の親へ移動
                     let parent_internal = internal_path.parent().map(|p| p.to_path_buf());
@@ -235,11 +235,9 @@ impl VirtualPathOps for VirtualPath {
                 internal_path,
             } => {
                 if internal_path.as_os_str().is_empty() {
-                    // ルート（圧縮ファイル自体）の親は、圧縮ファイルのあるディレクトリ（物理パス）
-                    // 圧縮ファイル名（xxx.zip）を返す
-                    archive_path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
+                    // ルート（圧縮ファイル自体）の表示名は圧縮ファイル名（xxx.zip）。
+                    // archive_path が Physical / Archive どちらでも file_name() で取得できる。
+                    archive_path.file_name()
                 } else {
                     internal_path
                         .file_name()
@@ -293,7 +291,7 @@ impl VirtualPathOps for VirtualPath {
                 archive_path,
                 internal_path,
             } => Self::Archive {
-                archive_path: normalize_path_buf(archive_path),
+                archive_path: Box::new(archive_path.normalize()),
                 internal_path: normalize_path_buf(internal_path),
             },
             Self::Shell(s) => Self::Shell(s.clone()),

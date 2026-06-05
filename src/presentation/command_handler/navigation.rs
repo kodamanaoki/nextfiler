@@ -46,12 +46,9 @@ impl NavigationHandler {
                             });
                     }
                     crate::domain::FileType::Archive => {
-                        let path = item.path.clone();
+                        let current = active_pane.active_tab().navigator.get_current_path();
                         target_virtual_path =
-                            Some(crate::domain::virtual_path::VirtualPath::Archive {
-                                archive_path: path,
-                                internal_path: std::path::PathBuf::from(""),
-                            });
+                            Some(VirtualPath::enter_archive(current, item.path.clone()));
                     }
                     _ => {
                         FileExecuteController::handle_execute_file(state, active_idx, window);

@@ -15,7 +15,6 @@ use crate::presentation::itemviews::item_list_view::{
 };
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
-use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT};
 use windows::Win32::UI::Controls::NMHDR;
 
@@ -153,11 +152,13 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
             );
         }
         crate::domain::FileType::Archive => {
-            // アーカイブに入る（現在は物理パスからの遷移のみ想定）
-            let new_path = VirtualPath::Archive {
-                archive_path: item.path.clone(),
-                internal_path: PathBuf::from(""),
-            };
+            // アーカイブに入る。現在地が物理／アーカイブ内のいずれでも、
+            // enter_archive がネスト（アーカイブ内アーカイブ）を含めて解決する。
+            let current = state.ui.pane_manager.panes[active_idx]
+                .active_tab()
+                .navigator
+                .get_current_path();
+            let new_path = VirtualPath::enter_archive(current, item.path.clone());
             PaneController::navigate_to_path(
                 state,
                 window,

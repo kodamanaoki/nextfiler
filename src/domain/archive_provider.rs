@@ -31,6 +31,36 @@ pub struct ArchiveEntry {
     pub last_modified: Option<std::time::SystemTime>,
 }
 
+/// ファイル名（または末尾コンポーネント）がアーカイブ拡張子かどうかを判定する。
+///
+/// 物理ファイルシステム（`local_filesystem`）とアーカイブ内エントリの双方で、
+/// アイテムを `FileType::Archive` として扱うべきか判断するために共有する。
+pub fn is_archive_extension(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.ends_with(".zip")
+        || lower.ends_with(".7z")
+        || lower.ends_with(".rar")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.bz2")
+        || lower.ends_with(".tbz2")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".txz")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tar.lz4")
+        || lower.ends_with(".tlz4")
+        || lower.ends_with(".gz")
+        || lower.ends_with(".bz2")
+        || lower.ends_with(".xz")
+        || lower.ends_with(".zst")
+        || lower.ends_with(".lz4")
+        || lower.ends_with(".cab")
+        || lower.ends_with(".iso")
+        || lower.ends_with(".lzh")
+        || lower.ends_with(".lha")
+}
+
 /// 圧縮形式プロバイダーのトレイト。
 ///
 /// ZIP / RAR / 7z / tar 系 / gz 系など各圧縮形式がこのトレイトを実装する。
@@ -83,8 +113,8 @@ pub trait ArchiveProvider: Send + Sync {
 
     /// `entry_path` のエントリ内容をバイト列として読み取る。
     ///
-    /// この機能は `file-viewer` feature が有効な場合のみコンパイルされる。
-    #[cfg(feature = "file-viewer")]
+    /// ファイルビューア表示と、ネストしたアーカイブの一時展開（内側アーカイブの
+    /// バイト取得）の双方で使用するため、常時コンパイルされる。
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError>;
 }
 
@@ -94,10 +124,17 @@ pub trait ArchiveProvider: Send + Sync {
 /// 生成するために使用される。テスト時はモック実装に差し替え可能。
 pub trait ArchiveFileSystemFactory: Send + Sync {
     /// 指定したアーカイブパスとプロバイダーから `FileSystem` を生成する。
+    ///
+    /// `temp_guards` はネストしたアーカイブを開く際に展開した一時ディレクトリの
+    /// 生存管理ハンドル。内側アーカイブは元のファイル名のまま一時ディレクトリ内へ
+    /// 書き出されるため（拡張子で decoder を選ぶ tar/gz 系のため）、ディレクトリごと
+    /// 保持する。生成した `FileSystem` がこれらを保持し、破棄時に削除する。
+    /// 物理アーカイブを直接開く場合は空でよい。
     fn create(
         &self,
         archive_path: PathBuf,
         provider: Arc<dyn ArchiveProvider>,
+        temp_guards: Vec<tempfile::TempDir>,
     ) -> Arc<dyn FileSystem>;
 
     /// トレイトオブジェクトとしてクローンするためのヘルパー。
@@ -122,7 +159,6 @@ mod tests {
         fn exists(&self, _: &Path, _: &Path) -> bool {
             unimplemented!()
         }
-        #[cfg(feature = "file-viewer")]
         fn read_entry(&self, _: &Path, _: &Path) -> Result<Vec<u8>, AppError> {
             unimplemented!()
         }
