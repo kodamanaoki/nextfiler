@@ -605,6 +605,9 @@ impl PaneController {
         // スキップされる（旧 `kind != Replace` ガードと等価）。
         if is_active_pane {
             PanelHost::url_changed(state, window);
+            // アクティブペインの表示フォルダーが変わったので監視を張り替える (#536)。
+            // 同一パス再列挙 (Replace) では `reattach_watcher` 側で no-op になる。
+            Self::reattach_watcher(state, window, pane_idx);
         }
         // パスが移動した (Push/Back/Forward) ときのみフォーカスを調整する。
         if is_active_pane && kind != NavKind::Replace {
@@ -720,6 +723,66 @@ impl PaneController {
         // Part 1: クラウドサービス接続アイコン（オーナードロー）
         if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
             icons.update_state(&state.services);
+        }
+    }
+
+    /// アクティブペインの現在パスに合わせてローカルフォルダー監視 (#536) を張り替える。
+    ///
+    /// `Physical` フォルダーなら（未監視 or 監視先が異なるとき）`DirectoryWatcher` を生成し、
+    /// 監視中だった旧フォルダーは `Drop` で停止させる。非ローカル（クラウド/アーカイブ/Shell）
+    /// なら監視を解除する。同一パスへの再装着は no-op（refresh での無駄な張り替えを防ぐ）。
+    pub fn reattach_watcher(state: &mut WindowState, window: HWND, pane_index: usize) {
+        let new_path = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|p| {
+                p.active_tab()
+                    .navigator
+                    .get_current_path()
+                    .as_physical_path()
+            })
+            .cloned();
+
+        match new_path {
+            Some(path) => {
+                // 同一ペインの同一パスを既に監視中なら何もしない。
+                if let Some(active) = &state.ui.active_dir_watcher
+                    && active.pane_index == pane_index
+                    && active.path == path
+                {
+                    return;
+                }
+                // 旧監視を停止してから新規装着する（生成失敗時は監視なしへフォールバック）。
+                state.ui.active_dir_watcher = None;
+                let msg = windows::Win32::UI::WindowsAndMessaging::WM_APP
+                    + crate::presentation::constants::msg::WM_APP_OFFSET_FS_CHANGED;
+                match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
+                    &path, window, msg, pane_index,
+                ) {
+                    Ok(watcher) => {
+                        state.ui.active_dir_watcher = Some(
+                            crate::presentation::windows::window_state::state::ActiveDirWatcher {
+                                pane_index,
+                                path,
+                                watcher,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        log::warn!("Failed to watch directory {:?}: {}", path, e);
+                    }
+                }
+            }
+            None => {
+                // 非ローカル表示: アクティブペインの監視は解除する。
+                if let Some(active) = &state.ui.active_dir_watcher
+                    && active.pane_index == pane_index
+                {
+                    state.ui.active_dir_watcher = None;
+                }
+            }
         }
     }
 
@@ -1065,6 +1128,7 @@ mod tests {
                 toast_manager: None,
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
                 panels: Vec::new(),
+                active_dir_watcher: None,
             },
             services: WindowServices {
                 job_manager: None,
@@ -1147,6 +1211,7 @@ mod tests {
                 toast_manager: None,
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
                 panels: Vec::new(),
+                active_dir_watcher: None,
             },
             services: WindowServices {
                 job_manager: None,

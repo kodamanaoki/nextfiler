@@ -95,6 +95,19 @@ pub struct UIState {
     /// サイドバー Panel 群（Issue #483）。アクティブ URL の変更を `PanelHost` が一括通知する。
     /// アドレスバー / ツリービュー等の「アクティブ URL 追従」要素を共通基底へ統一する。
     pub panels: Vec<Box<dyn crate::presentation::panels::Panel>>,
+
+    /// アクティブペインのローカルフォルダー監視 (#536)。表示中の `Physical` フォルダーに
+    /// 1 つだけ装着し、ナビゲーションで監視先が変わると張り替える。非ローカル表示時は `None`。
+    /// `Drop` でワーカースレッドが確実に停止するため、アプリ終了時の解放は RAII に委ねる。
+    pub active_dir_watcher: Option<ActiveDirWatcher>,
+}
+
+/// アクティブペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着
+/// （refresh 等）を無駄に張り替えないための判定に使う。
+pub struct ActiveDirWatcher {
+    pub pane_index: usize,
+    pub path: std::path::PathBuf,
+    pub watcher: crate::infrastructure::directory_watcher::DirectoryWatcher,
 }
 
 pub struct WindowState {

@@ -213,6 +213,10 @@ impl MainWindow {
                 for pane_index in 0..state.ui.pane_manager.panes.len() {
                     PaneController::seed_roles_updater_for_pane(state, pane_index);
                 }
+                // 初期表示フォルダーの監視を装着する (#536)。WM_CREATE での初期列挙は
+                // `handle_list_dir_complete` を通らないため、HWND 確定後にここで一度張る。
+                let active = state.ui.pane_manager.active_pane_index;
+                PaneController::reattach_watcher(state, handle, active);
             }
 
             if config.window.is_maximized {

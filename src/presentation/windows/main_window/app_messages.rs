@@ -616,6 +616,21 @@ pub unsafe fn handle(
         return Some(LRESULT(0));
     }
 
+    // ローカルフォルダー監視 (#536) が外部変更を検知したときの通知。WPARAM に対象ペイン
+    // index が載る。該当ペインをフル再列挙する（`navigate_refresh` が `in_flight_listing`
+    // 中はスキップするため、連続通知や自分の操作由来の二重 refresh は自然に集約される）。
+    let wm_app_fs_changed = WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_FS_CHANGED;
+    if msg == wm_app_fs_changed {
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            let pane_idx = wparam.0;
+            if let Err(e) = PaneController::refresh_pane(state, pane_idx, None) {
+                log::error!("Failed to refresh pane {} on fs change: {}", pane_idx, e);
+            }
+        }
+        return Some(LRESULT(0));
+    }
+
     // TreeView の subclass が WM_VSCROLL/WM_HSCROLL/WM_MOUSEWHEEL/キー入力後に
     // PostMessage する通知。可視 HTREEITEM 集合に対してロール解決ジョブを追加投入する (#477)。
     let wm_app_tv_viewport_changed =
@@ -675,6 +690,9 @@ pub unsafe fn handle(
                     // タブ切替でアクティブ URL が変わるため、列挙完了を待たず即時に全 Panel へ
                     // 通知する（キーボード Ctrl+PageUp/Down 経路と挙動を揃える）。
                     PanelHost::url_changed(state, hwnd);
+
+                    // 切替後タブの表示フォルダーへ監視を張り替える (#536)。
+                    PaneController::reattach_watcher(state, hwnd, pane_idx);
 
                     unsafe {
                         use crate::presentation::windows::window_state::LayoutController;
