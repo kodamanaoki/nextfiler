@@ -358,6 +358,7 @@ mod tests {
                 last_focused_hwnd: None,
                 toast_manager: None,
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
+                panels: Vec::new(),
             },
             services: WindowServices {
                 job_manager: None,

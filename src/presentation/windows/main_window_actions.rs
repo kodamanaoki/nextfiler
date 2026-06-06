@@ -1,5 +1,6 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
+use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{PaneController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
@@ -53,7 +54,8 @@ impl MainWindowActions {
 
             if let Some(idx) = active_pane_idx {
                 state.ui.pane_manager.active_pane_index = idx;
-                PaneController::update_ui_state(state);
+                // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
+                PanelHost::url_changed(state, window);
 
                 let mut point = POINT::default();
                 let _ = GetCursorPos(&mut point);

@@ -14,6 +14,7 @@ use crate::presentation::itemviews::item_list_view::{
     ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
+use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT};
 use windows::Win32::UI::Controls::NMHDR;
@@ -60,7 +61,7 @@ pub unsafe fn handle(
             Some(LRESULT(0))
         }
         ILVN_GOT_FOCUS => {
-            handle_got_focus(state, pane_index, unsafe { (*nmhdr).hwndFrom });
+            handle_got_focus(state, window, pane_index, unsafe { (*nmhdr).hwndFrom });
             Some(LRESULT(0))
         }
         ILVN_ITEM_ACTIVATED => {
@@ -77,12 +78,13 @@ pub unsafe fn handle(
 
 /// フォーカス獲得（`ILVN_GOT_FOCUS`）: アクティブペインを切り替え、フォーカス追跡を更新する。
 /// ネイティブ ListView の `NM_SETFOCUS` + `NM_CLICK`（アクティブペイン化）相当。
-fn handle_got_focus(state: &mut WindowState, pane_index: usize, hwnd_from: HWND) {
+fn handle_got_focus(state: &mut WindowState, window: HWND, pane_index: usize, hwnd_from: HWND) {
     state.ui.pane_manager.active_pane_index = pane_index;
     state.ui.layout_state.last_focused_pane =
         crate::presentation::windows::window_state::FocusedPane::ListView;
     state.ui.last_focused_hwnd = Some(hwnd_from);
-    PaneController::update_ui_state(state);
+    // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
+    PanelHost::url_changed(state, window);
 }
 
 /// 行の活性化（`ILVN_ITEM_ACTIVATED` = List のダブルクリック / Enter）。

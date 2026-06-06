@@ -95,7 +95,8 @@ impl FileOperationController {
 
     pub(self) fn refresh_ui_after_op(state: &mut WindowState, hwnd: HWND) {
         let _ = PaneController::refresh_all_panes(state);
-        super::tree_controller::TreeController::sync_tree_with_current_path(state, hwnd);
+        // ファイル操作後はパス不変でもツリー内容が変わり得るため、強制再同期する。
+        crate::presentation::panels::PanelHost::reload(state, hwnd);
         LayoutController::restore_focus(state);
     }
 
@@ -282,6 +283,7 @@ mod tests {
             last_focused_hwnd: None,
             toast_manager: None,
             roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
+            panels: Vec::new(),
         };
 
         (WindowState { ui, services }, dialog_service, file_system)
