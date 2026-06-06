@@ -216,7 +216,7 @@ impl WindowState {
                 Box::new(crate::presentation::panels::AddressBarPanel::new()),
                 Box::new(crate::presentation::panels::TreeViewPanel::new()),
             ],
-            active_dir_watcher: None,
+            dir_watchers: Vec::new(),
         };
 
         let services = WindowServices {

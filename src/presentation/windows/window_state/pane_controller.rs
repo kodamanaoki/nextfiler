@@ -605,10 +605,11 @@ impl PaneController {
         // スキップされる（旧 `kind != Replace` ガードと等価）。
         if is_active_pane {
             PanelHost::url_changed(state, window);
-            // アクティブペインの表示フォルダーが変わったので監視を張り替える (#536)。
-            // 同一パス再列挙 (Replace) では `reattach_watcher` 側で no-op になる。
-            Self::reattach_watcher(state, window, pane_idx);
         }
+        // ナビ完了したペイン（アクティブタブ）の表示フォルダーへ監視を張り替える (#536)。
+        // 2ペイン時は非アクティブ側のナビでも各々のフォルダーを監視する。同一パス再列挙
+        // (Replace) では `reattach_watcher` 側で no-op になる。
+        Self::reattach_watcher(state, window, pane_idx);
         // パスが移動した (Push/Back/Forward) ときのみフォーカスを調整する。
         if is_active_pane && kind != NavKind::Replace {
             // ツリー操作由来のナビゲーション（直前にツリーがフォーカスを持っていた）では、
@@ -726,7 +727,7 @@ impl PaneController {
         }
     }
 
-    /// アクティブペインの現在パスに合わせてローカルフォルダー監視 (#536) を張り替える。
+    /// 指定ペインの現在パスに合わせてローカルフォルダー監視 (#536) を張り替える。
     ///
     /// `Physical` フォルダーなら（未監視 or 監視先が異なるとき）`DirectoryWatcher` を生成し、
     /// 監視中だった旧フォルダーは `Drop` で停止させる。非ローカル（クラウド/アーカイブ/Shell）
@@ -745,26 +746,31 @@ impl PaneController {
             })
             .cloned();
 
+        // `dir_watchers` をペイン数に追従させる（縮小時に消えた要素は Drop で停止）。
+        let pane_count = state.ui.pane_manager.panes.len();
+        state.ui.dir_watchers.resize_with(pane_count, || None);
+        let Some(slot) = state.ui.dir_watchers.get_mut(pane_index) else {
+            return;
+        };
+
         match new_path {
             Some(path) => {
-                // 同一ペインの同一パスを既に監視中なら何もしない。
-                if let Some(active) = &state.ui.active_dir_watcher
-                    && active.pane_index == pane_index
+                // 同一パスを既に監視中なら何もしない。
+                if let Some(active) = slot
                     && active.path == path
                 {
                     return;
                 }
                 // 旧監視を停止してから新規装着する（生成失敗時は監視なしへフォールバック）。
-                state.ui.active_dir_watcher = None;
+                *slot = None;
                 let msg = windows::Win32::UI::WindowsAndMessaging::WM_APP
                     + crate::presentation::constants::msg::WM_APP_OFFSET_FS_CHANGED;
                 match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
                     &path, window, msg, pane_index,
                 ) {
                     Ok(watcher) => {
-                        state.ui.active_dir_watcher = Some(
+                        *slot = Some(
                             crate::presentation::windows::window_state::state::ActiveDirWatcher {
-                                pane_index,
                                 path,
                                 watcher,
                             },
@@ -776,13 +782,20 @@ impl PaneController {
                 }
             }
             None => {
-                // 非ローカル表示: アクティブペインの監視は解除する。
-                if let Some(active) = &state.ui.active_dir_watcher
-                    && active.pane_index == pane_index
-                {
-                    state.ui.active_dir_watcher = None;
-                }
+                // 非ローカル表示: このペインの監視は解除する。
+                *slot = None;
             }
+        }
+    }
+
+    /// 全ペインの監視を現在の表示フォルダーへ張り替える (#536)。ペインの追加・削除や
+    /// 左ペイン削除による index ずれ（pane 1 → 0 昇格）が起きたときに呼び、各 index の
+    /// 監視先を正しく対応させ直す。余剰スロットは `resize_with` で切り詰められ Drop で停止する。
+    pub fn reattach_all_watchers(state: &mut WindowState, window: HWND) {
+        let pane_count = state.ui.pane_manager.panes.len();
+        state.ui.dir_watchers.resize_with(pane_count, || None);
+        for pane_index in 0..pane_count {
+            Self::reattach_watcher(state, window, pane_index);
         }
     }
 
@@ -882,6 +895,9 @@ impl PaneController {
 
         // Ensure UI update
         let _ = Self::refresh_all_panes(state);
+
+        // ペイン追加/削除に合わせて全ペインの監視を張り替える (#536)。
+        Self::reattach_all_watchers(state, window);
     }
 
     pub fn close_tab(
@@ -1013,6 +1029,10 @@ impl PaneController {
                         let _ = InvalidateRect(Some(window), None, TRUE.into());
                     }
 
+                    // ペイン削除（左ペイン削除時は pane 1 → 0 へ index ずれ）に合わせて
+                    // 全ペインの監視を正しい表示フォルダーへ張り替える (#536)。
+                    Self::reattach_all_watchers(state, window);
+
                     // Focus should already be on pane 0
                     LayoutController::restore_active_pane_focus(state);
                 } else {
@@ -1128,7 +1148,7 @@ mod tests {
                 toast_manager: None,
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
                 panels: Vec::new(),
-                active_dir_watcher: None,
+                dir_watchers: Vec::new(),
             },
             services: WindowServices {
                 job_manager: None,
@@ -1211,7 +1231,7 @@ mod tests {
                 toast_manager: None,
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
                 panels: Vec::new(),
-                active_dir_watcher: None,
+                dir_watchers: Vec::new(),
             },
             services: WindowServices {
                 job_manager: None,

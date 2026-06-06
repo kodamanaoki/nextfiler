@@ -17,7 +17,7 @@
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::thread::JoinHandle;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
@@ -29,6 +29,11 @@ use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::PCWSTR;
+
+/// 変更検知後、追加の変更をまとめるデバウンス窓（ミリ秒）。窓内に変更が続けば延長し、
+/// 落ち着いてから 1 回だけ通知する。大量変更（一括コピー/削除）や overflow を 1 回の
+/// フル再列挙に収束させる。デバウンスはこのワーカースレッド側のみに集約する。
+const DEBOUNCE_MS: u32 = 150;
 
 /// 監視する通知種別。作成/削除/リネーム（FILE_NAME・DIR_NAME）、サイズ・更新日時・属性。
 const NOTIFY_FILTER: windows::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE =
@@ -147,54 +152,80 @@ fn watch_loop(dir_raw: isize, stop_raw: isize, hwnd_raw: isize, msg: u32, token:
     let mut buf = vec![0u32; 1024]; // 4 KiB
     let buf_len = (buf.len() * std::mem::size_of::<u32>()) as u32;
 
-    loop {
-        let mut overlapped = OVERLAPPED {
-            hEvent: io_event,
-            ..Default::default()
-        };
+    // 保留中の overlapped IO はカーネルが完了まで参照するため、ループ外で保持する。
+    let mut overlapped = OVERLAPPED {
+        hEvent: io_event,
+        ..Default::default()
+    };
+    let handles = [io_event, stop_event];
+    // `io_pending`: ReadDirectoryChangesW が発行済みで完了待ち。
+    // `pending_change`: 未通知の変更を保留中（デバウンス窓を計測中）。
+    let mut io_pending = false;
+    let mut pending_change = false;
 
-        let issued = unsafe {
-            ReadDirectoryChangesW(
-                dir,
-                buf.as_mut_ptr().cast(),
-                buf_len,
-                false, // bWatchSubtree = FALSE（非再帰）
-                NOTIFY_FILTER,
-                None,
-                Some(&mut overlapped),
-                None,
-            )
-        };
-        if issued.is_err() {
-            break;
+    loop {
+        if !io_pending {
+            overlapped = OVERLAPPED {
+                hEvent: io_event,
+                ..Default::default()
+            };
+            let issued = unsafe {
+                ReadDirectoryChangesW(
+                    dir,
+                    buf.as_mut_ptr().cast(),
+                    buf_len,
+                    false, // bWatchSubtree = FALSE（非再帰）
+                    NOTIFY_FILTER,
+                    None,
+                    Some(&mut overlapped),
+                    None,
+                )
+            };
+            if issued.is_err() {
+                break;
+            }
+            io_pending = true;
         }
 
-        let handles = [io_event, stop_event];
-        // INFINITE 待機。完了 or 停止のどちらかで起床する。
-        let wait = unsafe {
-            WaitForMultipleObjects(&handles, false, windows::Win32::System::Threading::INFINITE)
+        // 変更保留中はデバウンス窓で待ち、追加変更が来なければ TIMEOUT で確定通知する。
+        // 保留が無ければ次の変更まで無限待機する。
+        let timeout = if pending_change {
+            DEBOUNCE_MS
+        } else {
+            windows::Win32::System::Threading::INFINITE
         };
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout) };
 
         if wait == WAIT_OBJECT_0 {
-            // 変更通知（バッファ溢れ時は bytes==0 だが、いずれもフル再列挙で吸収するため区別不要）。
+            // 変更通知（溢れ時は bytes==0 だが、いずれもフル再列挙で吸収するため区別不要）。
+            // ここでは通知せず保留にし、デバウンス窓が満了したらまとめて 1 回通知する。
             let mut bytes = 0u32;
             let _ = unsafe { GetOverlappedResult(dir, &overlapped, &mut bytes, false) };
-            unsafe {
-                let _ = PostMessageW(
-                    Some(windows::Win32::Foundation::HWND(hwnd_raw as *mut _)),
-                    msg,
-                    WPARAM(token),
-                    LPARAM(0),
-                );
+            io_pending = false;
+            pending_change = true;
+        } else if wait == WAIT_TIMEOUT {
+            // デバウンス窓が満了。保留中の変更を 1 回だけ UI へ通知する。
+            // 発行済みの IO はそのまま（io_pending=true）で次の変更を待ち続ける。
+            if pending_change {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(windows::Win32::Foundation::HWND(hwnd_raw as *mut _)),
+                        msg,
+                        WPARAM(token),
+                        LPARAM(0),
+                    );
+                }
+                pending_change = false;
             }
-            // 次の変更を監視するためループ継続（次の周回で ReadDirectoryChangesW を再発行）。
         } else {
             // 停止要求（WAIT_OBJECT_0 + 1）または待機失敗。保留中の IO を中断して終了する。
-            unsafe {
-                let _ = CancelIoEx(dir, Some(&overlapped));
-                let mut bytes = 0u32;
-                // キャンセル完了まで待ってからハンドルを閉じる（カーネルのバッファ書き込み防止）。
-                let _ = GetOverlappedResult(dir, &overlapped, &mut bytes, true);
+            if io_pending {
+                unsafe {
+                    let _ = CancelIoEx(dir, Some(&overlapped));
+                    let mut bytes = 0u32;
+                    // キャンセル完了まで待ってからハンドルを閉じる（カーネルのバッファ書き込み防止）。
+                    let _ = GetOverlappedResult(dir, &overlapped, &mut bytes, true);
+                }
             }
             break;
         }

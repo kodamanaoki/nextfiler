@@ -359,7 +359,7 @@ mod tests {
                 toast_manager: None,
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
                 panels: Vec::new(),
-                active_dir_watcher: None,
+                dir_watchers: Vec::new(),
             },
             services: WindowServices {
                 job_manager: None,
