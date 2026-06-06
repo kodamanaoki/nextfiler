@@ -626,21 +626,44 @@ impl PaneController {
     }
 
     pub fn update_ui_state(state: &mut WindowState) {
-        Self::refresh_address_drive_bar(state);
+        // 汎用 UI 更新経路。バックグラウンドのファイル操作完了等で走る自動 refresh も
+        // ここを通るため、アドレスバー編集中は上書きしない (force=false) (#531)。
+        Self::refresh_address_drive_bar(state, false);
         Self::update_status_bar(state);
     }
 
     /// アドレスバー文字列とドライブバー選択をアクティブペインの現在パスへ同期する。
     /// URL 追従要素として [`AddressBarPanel`] からも呼ばれる。
     ///
+    /// `force` が `false` のときは、ユーザーがアドレスバーに別パスを入力中
+    /// （コンボボックスのエディット部にフォーカス）なら更新をスキップする。これは
+    /// バックグラウンドのファイル操作完了等で走る自動 refresh が入力を上書きするのを
+    /// 防ぐためで、汎用経路 [`Self::update_ui_state`] から `false` で呼ばれる (#531)。
+    /// URL が実際に変わったときだけ発火する [`AddressBarPanel`]（Push/Back/Forward の
+    /// ナビゲーション完了）からは `true` で呼ばれ、入力中フォーカスでも表示名・ドライブバーを
+    /// 確実に同期する。
+    ///
     /// [`AddressBarPanel`]: crate::presentation::panels::AddressBarPanel
-    pub fn refresh_address_drive_bar(state: &mut WindowState) {
+    pub fn refresh_address_drive_bar(state: &mut WindowState, force: bool) {
         let pane_index = state.ui.pane_manager.active_pane_index;
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
         // Update Address Bar
         if let Some(ab) = &state.ui.ui_components.address_bar {
+            if !force {
+                let ab_hwnd = ab.get_handle();
+                let is_editing = unsafe {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+                    use windows::Win32::UI::WindowsAndMessaging::IsChild;
+                    let focus = GetFocus();
+                    ab_hwnd == focus || IsChild(ab_hwnd, focus).as_bool()
+                };
+                if is_editing {
+                    return;
+                }
+            }
+
             let path = pane.get_current_path();
 
             // 表示名を取得

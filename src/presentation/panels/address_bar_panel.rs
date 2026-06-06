@@ -30,7 +30,9 @@ impl Panel for AddressBarPanel {
     }
 
     fn on_url_changed(&mut self, ctx: &mut PanelContext) -> bool {
-        PaneController::refresh_address_drive_bar(ctx.state);
+        // URL が実際に変わったときだけ呼ばれる（Push/Back/Forward）。アドレスバー入力中の
+        // フォーカスでも表示名・ドライブバーを確実に同期するため force=true で更新する (#531)。
+        PaneController::refresh_address_drive_bar(ctx.state, true);
         true
     }
 }
