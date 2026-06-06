@@ -58,6 +58,14 @@ pub trait Panel {
     /// URL 変更に追従して自身を更新する（Dolphin の純粋仮想 `urlChanged()`）。
     fn on_url_changed(&mut self, ctx: &mut PanelContext) -> bool;
 
+    /// 同一 URL のままでも表示内容が変わり得るため、強制再同期 ([`PanelHost::reload`]) の
+    /// 対象にすべきかどうか。既定は `false`（表示内容が URL の純粋な関数である Panel、
+    /// 例: アドレスバーは同一 URL での再同期が無意味、かつ入力中テキストを上書きし得るため
+    /// 除外する）。ツリービューのようにフォルダー内容が URL と独立に変わる Panel は `true`。
+    fn supports_forced_reload(&self) -> bool {
+        false
+    }
+
     /// コンテキストメニューへ追加するカスタムアクション（既定は無し）。
     fn custom_context_menu_actions(&self) -> Vec<PanelAction> {
         Vec::new()
@@ -107,8 +115,12 @@ impl PanelHost {
         PaneController::update_status_bar(state);
     }
 
-    /// 同一 URL でも全 Panel を強制的に再同期する（差分判定をバイパス）。
+    /// 同一 URL でも内容が変わり得る Panel を強制的に再同期する（差分判定をバイパス）。
     /// ツリービュー表示の ON 切替・ファイル操作後の再描画・明示的なツリー同期要求などで使う。
+    ///
+    /// アドレスバーのように表示内容が URL の純粋な関数である Panel
+    /// ([`Panel::supports_forced_reload`] が `false`) は対象外。これにより、ファイル操作完了が
+    /// アドレスバー入力中に割り込んでもユーザー入力を上書きしない。
     pub fn reload(state: &mut WindowState, window: HWND) {
         let Some(url) = Self::active_url(state) else {
             return;
@@ -120,6 +132,9 @@ impl PanelHost {
                 window,
             };
             for panel in panels.iter_mut() {
+                if !panel.supports_forced_reload() {
+                    continue;
+                }
                 panel.set_stored_url(url.clone());
                 panel.on_url_changed(&mut ctx);
             }

@@ -672,6 +672,10 @@ pub unsafe fn handle(
                         log::error!("Failed to refresh pane {}: {}", pane_idx, e);
                     }
 
+                    // タブ切替でアクティブ URL が変わるため、列挙完了を待たず即時に全 Panel へ
+                    // 通知する（キーボード Ctrl+PageUp/Down 経路と挙動を揃える）。
+                    PanelHost::url_changed(state, hwnd);
+
                     unsafe {
                         use crate::presentation::windows::window_state::LayoutController;
                         LayoutController::restore_active_pane_focus(state);

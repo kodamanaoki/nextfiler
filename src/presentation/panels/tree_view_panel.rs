@@ -32,4 +32,9 @@ impl Panel for TreeViewPanel {
         TreeController::sync_tree_with_current_path(ctx.state, ctx.window);
         true
     }
+
+    /// フォルダー内容は URL と独立に変わり得る（ファイル操作後など）ため、強制再同期に応答する。
+    fn supports_forced_reload(&self) -> bool {
+        true
+    }
 }
