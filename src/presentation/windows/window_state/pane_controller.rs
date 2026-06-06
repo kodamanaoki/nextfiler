@@ -932,6 +932,10 @@ impl PaneController {
                 // Refresh UI
                 let _ = Self::refresh_pane(state, pane_index, None);
 
+                // タブ削除でアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える
+                // (#536)。async refresh 完了や in_flight スキップを待たずに stale を防ぐ。
+                Self::reattach_watcher(state, window, pane_index);
+
                 // Ensure the active tab's list view is visible
                 if let Some(pane) = state.ui.pane_manager.panes.get(pane_index)
                     && let Some(lv) = &pane.active_tab().list_view

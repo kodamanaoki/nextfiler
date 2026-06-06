@@ -60,6 +60,8 @@ pub unsafe fn handle(
         }
 
         let _ = PaneController::refresh_pane(state, pane_idx, None);
+        // 新規タブでアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
+        PaneController::reattach_watcher(state, window, pane_idx);
         // 新規タブでアクティブ URL が変わるため、全 Panel へ通知する。
         PanelHost::url_changed(state, window);
         trigger_layout(window, state);
@@ -102,6 +104,8 @@ pub unsafe fn handle(
                 lv.set_visible(true);
             }
             let _ = PaneController::refresh_pane(state, pane_idx, None);
+            // タブクローズでアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
+            PaneController::reattach_watcher(state, window, pane_idx);
             // タブクローズでアクティブタブの URL が変わるため、全 Panel へ通知する。
             PanelHost::url_changed(state, window);
             // Restore focus to the list view in the newly active tab
@@ -146,6 +150,8 @@ pub unsafe fn handle(
             }
 
             let _ = PaneController::refresh_pane(state, pane_idx, None);
+            // タブ切替でアクティブタブが変わるため、監視を新タブのフォルダーへ即時張り替える (#536)。
+            PaneController::reattach_watcher(state, window, pane_idx);
             // タブ切替でアクティブタブの URL が変わるため、全 Panel へ通知する。
             PanelHost::url_changed(state, window);
             trigger_layout(window, state);
