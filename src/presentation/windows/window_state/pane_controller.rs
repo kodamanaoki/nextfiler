@@ -641,6 +641,21 @@ impl PaneController {
         };
         // Update Address Bar
         if let Some(ab) = &state.ui.ui_components.address_bar {
+            // バックグラウンドのファイル操作完了等で自動 refresh が走った際、ユーザーが
+            // アドレスバーに別パスを入力中（コンボボックスのエディット部にフォーカス）なら、
+            // SetWindowTextW による上書きを避けるためアドレスバー/ドライブバー更新をスキップする。
+            // フォーカスが無い通常ナビゲーション時は従来どおり更新する (#531)。
+            let ab_hwnd = ab.get_handle();
+            let is_editing = unsafe {
+                use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+                use windows::Win32::UI::WindowsAndMessaging::IsChild;
+                let focus = GetFocus();
+                ab_hwnd == focus || IsChild(ab_hwnd, focus).as_bool()
+            };
+            if is_editing {
+                return;
+            }
+
             let path = pane.get_current_path();
 
             // 表示名を取得
