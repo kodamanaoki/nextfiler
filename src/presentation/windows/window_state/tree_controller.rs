@@ -924,9 +924,17 @@ impl TreeController {
         // 浅い順（コンポーネント数の昇順）に処理して祖先を先に再取得する。
         dirs.sort_by_key(|p| p.components().count());
 
-        // refresh_tree_path は set_children で子を総入れ替えするため、現在地（選択ノード）が
-        // 再取得ノードの子孫だと選択ハンドルが破棄され、可視 index 保持の選択が無関係なノードへ
-        // ずれる。再取得中の選択変化は無視し、適用後に現在地へ選択・展開を再確立する。
+        // 再取得前の選択ノードの VirtualPath を控える。refresh_tree_path は set_children で子を
+        // 総入れ替えするため、選択ノードが再取得ノードの子孫だと選択ハンドルが破棄され、可視
+        // index 保持の選択が無関係なノードへずれる。再取得中の選択変化は無視し、適用後に復元する。
+        let selected_vpath = state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .and_then(|tv| tv.selected_node())
+            .and_then(|n| state.ui.tree_view_state.item_map.get(&n).cloned());
+
         let prev_ignore = state.ui.tree_view_state.ignore_selection_change;
         state.ui.tree_view_state.ignore_selection_change = true;
 
@@ -945,10 +953,20 @@ impl TreeController {
 
         state.ui.tree_view_state.ignore_selection_change = prev_ignore;
 
-        // 何か更新したら、畳まれた可能性のある現在地へ選択・展開を戻す
-        // （sync 内で ignore_selection_change を制御し、select_node は通知を出さない）。
-        if !applied.is_empty() {
-            Self::sync_tree_with_current_path(state, hwnd);
+        // 選択を復元する。選択ノードが健在（自身や非祖先の更新）なら選択だけ戻す
+        // （展開状態は refresh_tree_path が維持済み。sync はカレントノードを展開しないため呼ばない）。
+        // 祖先 refresh で選択ノードが畳まれて消えた場合のみ、sync で現在地へ再展開・再選択する。
+        if !applied.is_empty()
+            && let Some(vp) = &selected_vpath
+        {
+            match Self::find_tree_item_by_virtual_path(state, vp) {
+                Some(h) => {
+                    if let Some(tv) = &state.ui.tree_view_state.view {
+                        tv.select_node(h);
+                    }
+                }
+                None => Self::sync_tree_with_current_path(state, hwnd),
+            }
         }
     }
 
