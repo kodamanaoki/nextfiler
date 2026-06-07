@@ -910,7 +910,7 @@ impl TreeController {
     /// 浅いパスから処理し、既に再取得した祖先の配下にある子孫はスキップする
     /// （`refresh_tree_path` は対象ノードの子を総入れ替えして深い展開を畳むため、祖先の再取得が
     /// 子孫の再取得を内包する）。バッファ溢れ時は監視ルートが集合に入るため、ルートから再同期する。
-    pub fn handle_tree_fs_change(state: &mut WindowState) {
+    pub fn handle_tree_fs_change(state: &mut WindowState, hwnd: HWND) {
         let mut dirs: Vec<PathBuf> = {
             let Some(active) = &state.ui.tree_watcher else {
                 return;
@@ -926,6 +926,12 @@ impl TreeController {
         // 浅い順（コンポーネント数の昇順）に処理して祖先を先に再取得する。
         dirs.sort_by_key(|p| p.components().count());
 
+        // refresh_tree_path は set_children で子を総入れ替えするため、現在地（選択ノード）が
+        // 再取得ノードの子孫だと選択ハンドルが破棄され、可視 index 保持の選択が無関係なノードへ
+        // ずれる。再取得中の選択変化は無視し、適用後に現在地へ選択・展開を再確立する。
+        let prev_ignore = state.ui.tree_view_state.ignore_selection_change;
+        state.ui.tree_view_state.ignore_selection_change = true;
+
         let mut applied: Vec<PathBuf> = Vec::new();
         for dir in dirs {
             // 既に再取得した祖先の配下は省く（祖先の refresh で畳み直されるため重複・無駄）。
@@ -937,6 +943,14 @@ impl TreeController {
                 Self::refresh_tree_path(state, &dir);
                 applied.push(dir);
             }
+        }
+
+        state.ui.tree_view_state.ignore_selection_change = prev_ignore;
+
+        // 何か更新したら、畳まれた可能性のある現在地へ選択・展開を戻す
+        // （sync 内で ignore_selection_change を制御し、select_node は通知を出さない）。
+        if !applied.is_empty() {
+            Self::sync_tree_with_current_path(state, hwnd);
         }
     }
 

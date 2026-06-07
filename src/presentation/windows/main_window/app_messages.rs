@@ -638,7 +638,7 @@ pub unsafe fn handle(
     if msg == wm_app_tree_fs_changed {
         if !state_ptr.is_null() {
             unsafe {
-                TreeController::handle_tree_fs_change(&mut *state_ptr);
+                TreeController::handle_tree_fs_change(&mut *state_ptr, hwnd);
             }
         }
         return Some(LRESULT(0));
