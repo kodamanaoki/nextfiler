@@ -85,9 +85,13 @@ impl PaneController {
     pub fn apply_items_to_pane(
         state: &mut WindowState,
         pane_index: usize,
-        items: Vec<crate::domain::FileItem>,
+        mut items: Vec<crate::domain::FileItem>,
         target_name: Option<&str>,
     ) -> Result<(), windows::core::Error> {
+        // current_items と FileItemModel を同一の表示順に正規化する（全モデル構築の
+        // チョークポイント）。ローカル列挙は FindFirstFileW 順（混在）のため、ここで
+        // `..` 先頭・ディレクトリ優先・名前順へ整列し、差分挿入の二分探索前提も満たす (#538)。
+        crate::application::item_model::sort_in_display_order(&mut items);
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             let tab = pane.active_tab_mut();
             if let Some(lv) = &tab.list_view {
@@ -109,9 +113,9 @@ impl PaneController {
                 // 表示ロール（名前/サイズ/種別/日時/仮アイコン）の整形は ItemModel 層へ集約する
                 // (#480)。列挙直後は仮アイコンで先に描画し、可視範囲のロール解決ジョブ
                 // (`RoleResolveJob`) が完了したら `WM_APP_ROLE_RESOLVED` 経由で実アイコンへ
-                // 差し替える（#477）。FileItemModel は既定で入力順を保つため、FS/ジョブ層の
-                // ソート済みの並びをそのまま維持する。ビューがモデルを所有するため `current_items`
-                // を複製して渡す。
+                // 差し替える（#477）。current_items は直前に sort_in_display_order で整列済みで、
+                // FileItemModel は既定でその並びを保つため両者は同一順序。ビューがモデルを所有する
+                // ため `current_items` を複製して渡す。
                 let model = FileItemModel::new(tab.current_items.clone());
                 lv.set_model(Box::new(model));
 
@@ -550,6 +554,10 @@ impl PaneController {
 
         if !is_active_tab_in_pane {
             // 非アクティブタブ: current_items だけ更新 (次回 active 時に表示される)。
+            // アクティブ経路（apply_items_to_pane）と同じ表示順に正規化し、index アクセスの
+            // 整合と差分挿入前提を保つ (#538)。
+            let mut items = items;
+            crate::application::item_model::sort_in_display_order(&mut items);
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].current_items = items;
             return;
         }

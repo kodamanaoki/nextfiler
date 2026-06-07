@@ -121,27 +121,78 @@ pub trait ItemModel {
     }
 }
 
+/// 2 つの `FileItem` を `sort` ロールで比較する。`order` のソートと、差分挿入時の
+/// 二分探索による挿入点決定で共用する。`..`（`ParentDir`）を常に先頭、ディレクトリを
+/// ファイルより前に置き、同値は名前（小文字）で安定化する。
+fn item_cmp(a: &FileItem, b: &FileItem, sort: SortRole) -> std::cmp::Ordering {
+    // `ParentDir` は常に先頭。
+    let pa = a.file_type == FileType::ParentDir;
+    let pb = b.file_type == FileType::ParentDir;
+    if pa != pb {
+        return pb.cmp(&pa);
+    }
+    // ディレクトリをファイルより前に。
+    if a.is_dir() != b.is_dir() {
+        return b.is_dir().cmp(&a.is_dir());
+    }
+    match sort {
+        SortRole::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        SortRole::Size => a.size.cmp(&b.size),
+        SortRole::ModifiedTime => a.last_modified.cmp(&b.last_modified),
+        SortRole::Type => {
+            let ea = a.path.extension().map(|e| e.to_ascii_lowercase());
+            let eb = b.path.extension().map(|e| e.to_ascii_lowercase());
+            ea.cmp(&eb)
+        }
+    }
+    // 同値時は名前で安定化。
+    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+}
+
+/// 一覧を表示順（既定ロール `Name`: `..` 先頭・ディレクトリ優先・名前 case-insensitive）へ
+/// 整列する。list view の `current_items` と [`FileItemModel`] を**同一順序**に保ち、差分挿入
+/// [`FileItemModel::insert_item`] の二分探索前提（`order` が [`item_cmp`] 順にソート済み）を
+/// 満たすため、列挙直後（`current_items` へ格納する直前）に呼ぶ。ローカル FS の `list_directory`
+/// は `FindFirstFileW` の列挙順（ディレクトリ・ファイル混在）をそのまま返すため、ここで正規化
+/// する。アーカイブ / クラウドは自前で整列済みだが、ここで再整列しても結果は同値。
+pub fn sort_in_display_order(items: &mut [FileItem]) {
+    items.sort_by(|a, b| item_cmp(a, b, SortRole::default()));
+}
+
 /// `FileItem` 列を `ItemModel` として具象化する。
 ///
-/// コンテナ `S` を総称化し、借用（`&[FileItem]`）でも所有（`Vec<FileItem>` /
-/// `Arc<[FileItem]>` など）でも扱える。所有形にすれば `Box<dyn ItemModel>` として
-/// ビューに渡し、ビュー側が安全に保持できる。表示順は `order`（`items` への
-/// インデックス列）で表し、既定は恒等（入力順を保存）で FS / ジョブ層が既にソート済みの
-/// 並び（`..` 先頭・ディレクトリ優先など）をそのまま維持する。`set_sort_role` を
-/// 呼んだときだけ並べ替える。
-pub struct FileItemModel<S> {
-    items: S,
-    /// 表示順 → `items` のインデックス。
+/// `items` は **追加専用のアリーナ**で、各エントリの位置（source index）はモデルの生存期間中
+/// 変わらない安定 ID として機能する。表示順は `order`（生存中の source index 列）で表し、
+/// 既定は恒等（入力順を保存）。入力は列挙チョークポイントが [`sort_in_display_order`] で既定
+/// ロール（`Name`: `..` 先頭・ディレクトリ優先・名前順）に整列済みとし、その並びをそのまま
+/// 維持する。`set_sort_role` を呼んだときだけ並べ替える。
+///
+/// 差分更新（#538）では [`insert_item`](Self::insert_item) /
+/// [`remove_item`](Self::remove_item) / [`update_item`](Self::update_item) /
+/// [`rename_item`](Self::rename_item) で `order` をソート規則に従って維持する。削除は
+/// `order` からの除去のみで、`items` のエントリは tombstone として残す（source index を
+/// 安定に保つため再利用しない）。これにより View / `roles_updater` 側は source index を
+/// 安定キーとして解決済みアイコン等を index ずれなく追従できる。
+///
+/// **不変条件**: `order` は常に `self.sort` のロールで [`item_cmp`] 順にソート済み。
+/// [`new`](Self::new) に渡す入力は既定ロール（`Name`）で整列済みであることを前提とする
+/// （FS / ジョブ層がそう整列する）。差分挿入の二分探索はこの不変条件に依存する。
+pub struct FileItemModel {
+    /// 追加専用アリーナ。削除されたエントリは tombstone として残る（`order` から外すだけ）。
+    items: Vec<FileItem>,
+    /// 表示順 → `items` の source index（生存中のもののみ）。
     order: Vec<usize>,
     sort: SortRole,
-    /// 展開済みアイテムの `items` インデックス集合（ツリー表示時に使用）。
+    /// 展開済みアイテムの source index 集合（ツリー表示時に使用）。
     expanded: HashSet<usize>,
 }
 
-impl<S: AsRef<[FileItem]>> FileItemModel<S> {
-    /// 入力順を保ったモデルを作る。
-    pub fn new(items: S) -> Self {
-        let len = items.as_ref().len();
+impl FileItemModel {
+    /// 入力順を保ったモデルを作る。差分 API（[`insert_item`](Self::insert_item) 等）を使う場合、
+    /// 入力は既定ロール（`Name`）で [`sort_in_display_order`] により整列済みである必要がある
+    /// （列挙チョークポイントが保証する）。`set_sort_role` のみ使う場合は任意順でよい。
+    pub fn new(items: Vec<FileItem>) -> Self {
+        let len = items.len();
         Self {
             items,
             order: (0..len).collect(),
@@ -150,12 +201,19 @@ impl<S: AsRef<[FileItem]>> FileItemModel<S> {
         }
     }
 
-    /// 元データのスライス。
-    fn items(&self) -> &[FileItem] {
-        self.items.as_ref()
+    /// `order` が現在の `self.sort` で [`item_cmp`] 昇順に整列しているか（不変条件の検証用）。
+    fn order_is_sorted(&self) -> bool {
+        self.order
+            .windows(2)
+            .all(|w| item_cmp(&self.items[w[0]], &self.items[w[1]], self.sort).is_le())
     }
 
-    /// 表示順 `index` に対応する元スライスのインデックスを返す。
+    /// 元データのスライス。
+    fn items(&self) -> &[FileItem] {
+        &self.items
+    }
+
+    /// 表示順 `index` に対応する source index（安定 ID）を返す。範囲外なら `None`。
     fn source_index(&self, index: usize) -> Option<usize> {
         self.order.get(index).copied()
     }
@@ -163,34 +221,79 @@ impl<S: AsRef<[FileItem]>> FileItemModel<S> {
     /// 現在の `sort` に従って `order` を並べ替える。
     fn rebuild_order(&mut self) {
         // `order`（可変借用）と `items`（不変借用）はフィールドが異なるため同時借用できる。
-        let items = self.items.as_ref();
+        let items = &self.items;
         let sort = self.sort;
-        self.order.sort_by(|&a, &b| {
-            let ia = &items[a];
-            let ib = &items[b];
-            // `ParentDir` は常に先頭。
-            let pa = ia.file_type == FileType::ParentDir;
-            let pb = ib.file_type == FileType::ParentDir;
-            if pa != pb {
-                return pb.cmp(&pa);
-            }
-            // ディレクトリをファイルより前に。
-            if ia.is_dir() != ib.is_dir() {
-                return ib.is_dir().cmp(&ia.is_dir());
-            }
-            match sort {
-                SortRole::Name => ia.name.to_lowercase().cmp(&ib.name.to_lowercase()),
-                SortRole::Size => ia.size.cmp(&ib.size),
-                SortRole::ModifiedTime => ia.last_modified.cmp(&ib.last_modified),
-                SortRole::Type => {
-                    let ea = ia.path.extension().map(|e| e.to_ascii_lowercase());
-                    let eb = ib.path.extension().map(|e| e.to_ascii_lowercase());
-                    ea.cmp(&eb)
-                }
-            }
-            // 同値時は名前で安定化。
-            .then_with(|| ia.name.to_lowercase().cmp(&ib.name.to_lowercase()))
-        });
+        self.order
+            .sort_by(|&a, &b| item_cmp(&items[a], &items[b], sort));
+    }
+
+    /// `order` 内で source index `arena_id` の項目を `self.sort` 順に挿入すべき位置を返す。
+    /// `order` がソート済みである不変条件に依存した二分探索（`partition_point`）。
+    fn insertion_point(&self, arena_id: usize) -> usize {
+        // 二分探索はここで初めて「order が self.sort 順にソート済み」前提に依存する。
+        // 列挙チョークポイントが sort_in_display_order で整列済みの入力を渡すことを担保する。
+        debug_assert!(
+            self.order_is_sorted(),
+            "insert/diff requires order sorted by current sort role; \
+             call sort_in_display_order on the listing before using diff APIs"
+        );
+        let items = &self.items;
+        let sort = self.sort;
+        self.order
+            .partition_point(|&aid| item_cmp(&items[aid], &items[arena_id], sort).is_lt())
+    }
+
+    /// 表示順 `name` のアイテムを `order` 内で線形探索し、その表示インデックスを返す。
+    /// ローカルフォルダー内では名前が一意なので名前で一意に特定できる。
+    fn position_by_name(&self, name: &str) -> Option<usize> {
+        self.order
+            .iter()
+            .position(|&aid| self.items[aid].name == name)
+    }
+
+    /// 1 件をソート順を保って挿入する。挿入後の表示インデックスを返す（#538）。
+    pub fn insert_item(&mut self, item: FileItem) -> usize {
+        let arena_id = self.items.len();
+        self.items.push(item);
+        let pos = self.insertion_point(arena_id);
+        self.order.insert(pos, arena_id);
+        pos
+    }
+
+    /// 名前 `name` のアイテムを 1 件除去する。除去前の表示インデックスを返す（無ければ `None`）。
+    /// `items` のエントリは tombstone として残し、source index を安定に保つ（#538）。
+    pub fn remove_item(&mut self, name: &str) -> Option<usize> {
+        let pos = self.position_by_name(name)?;
+        self.order.remove(pos);
+        Some(pos)
+    }
+
+    /// 名前 `lookup_name` のアイテムを `new_item` で置換し、`self.sort` 順に再配置する。
+    /// `(置換前の表示インデックス, 置換後の表示インデックス)` を返す。
+    fn replace_and_reposition(
+        &mut self,
+        lookup_name: &str,
+        new_item: FileItem,
+    ) -> Option<(usize, usize)> {
+        let old_pos = self.position_by_name(lookup_name)?;
+        let arena_id = self.order[old_pos];
+        self.items[arena_id] = new_item;
+        self.order.remove(old_pos);
+        let new_pos = self.insertion_point(arena_id);
+        self.order.insert(new_pos, arena_id);
+        Some((old_pos, new_pos))
+    }
+
+    /// 名前 `name`（不変）のアイテムの内容を `new_item` へ更新し、必要なら再配置する（#538）。
+    /// サイズ / 更新日時の変更（`FILE_ACTION_MODIFIED`）で、ソートロールが該当する場合の並び替えに使う。
+    pub fn update_item(&mut self, name: &str, new_item: FileItem) -> Option<(usize, usize)> {
+        self.replace_and_reposition(name, new_item)
+    }
+
+    /// `old_name` のアイテムを `new_item`（新しい名前 / パス）へリネームし、名前順に再配置する（#538）。
+    /// `FILE_ACTION_RENAMED_OLD_NAME` + `RENAMED_NEW_NAME` のペアを 1 件のリネームとして反映する用途。
+    pub fn rename_item(&mut self, old_name: &str, new_item: FileItem) -> Option<(usize, usize)> {
+        self.replace_and_reposition(old_name, new_item)
     }
 
     /// 1 アイテムの表示ロールを整形する。
@@ -251,7 +354,7 @@ pub fn file_item_roles(item: &FileItem, level: u16, expandable: bool, expanded: 
     }
 }
 
-impl<S: AsRef<[FileItem]>> ItemModel for FileItemModel<S> {
+impl ItemModel for FileItemModel {
     fn count(&self) -> usize {
         self.order.len()
     }
@@ -305,17 +408,34 @@ mod tests {
     }
 
     #[test]
-    fn count_and_order_preserve_input_by_default() {
-        let items = vec![
+    fn count_and_order_preserve_presorted_input() {
+        // 入力は sort_in_display_order で整列済みである前提。new() はその並びを保つ。
+        let mut items = vec![
             item("b.txt", FileType::File, 10, 100),
             item("a.txt", FileType::File, 20, 200),
         ];
-        let model = FileItemModel::new(&items);
+        sort_in_display_order(&mut items);
+        let model = FileItemModel::new(items);
         assert_eq!(model.count(), 2);
-        // 既定では入力順を保つ。
-        assert_eq!(model.data(0).unwrap().name, "b.txt");
-        assert_eq!(model.data(1).unwrap().name, "a.txt");
+        assert_eq!(model.data(0).unwrap().name, "a.txt");
+        assert_eq!(model.data(1).unwrap().name, "b.txt");
         assert!(model.data(2).is_none());
+    }
+
+    #[test]
+    fn sort_in_display_order_normalizes_dirs_first_and_parentdir_first() {
+        // FindFirstFileW 風の混在・未整列入力を正規化する。
+        let mut items = vec![
+            item("file.txt", FileType::File, 0, 0),
+            item("zdir", FileType::Directory, 0, 0),
+            item("..", FileType::ParentDir, 0, 0),
+            item("adir", FileType::Directory, 0, 0),
+            item("Apple.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let names: Vec<_> = items.iter().map(|i| i.name.clone()).collect();
+        // `..` → ディレクトリ(名前順) → ファイル(名前順, case-insensitive)。
+        assert_eq!(names, vec!["..", "adir", "zdir", "Apple.txt", "file.txt"]);
     }
 
     #[test]
@@ -326,7 +446,7 @@ mod tests {
             item("..", FileType::ParentDir, 0, 0),
             item("adir", FileType::Directory, 0, 0),
         ];
-        let mut model = FileItemModel::new(&items);
+        let mut model = FileItemModel::new(items);
         model.set_sort_role(SortRole::Name);
         let names: Vec<_> = (0..model.count())
             .map(|i| model.data(i).unwrap().name)
@@ -342,7 +462,7 @@ mod tests {
             item("small", FileType::File, 100, 0),
             item("mid", FileType::File, 200, 0),
         ];
-        let mut model = FileItemModel::new(&items);
+        let mut model = FileItemModel::new(items);
         model.set_sort_role(SortRole::Size);
         let names: Vec<_> = (0..model.count())
             .map(|i| model.data(i).unwrap().name)
@@ -353,7 +473,7 @@ mod tests {
     #[test]
     fn dir_roles_have_empty_size_bytes_and_expandable() {
         let items = vec![item("d", FileType::Directory, 0, 0)];
-        let model = FileItemModel::new(&items);
+        let model = FileItemModel::new(items);
         let roles = model.data(0).unwrap();
         assert!(roles.is_dir);
         assert!(roles.expandable);
@@ -367,7 +487,7 @@ mod tests {
             item("z", FileType::Directory, 0, 0),
             item("a", FileType::Directory, 0, 0),
         ];
-        let mut model = FileItemModel::new(&items);
+        let mut model = FileItemModel::new(items);
         // 入力順で index 0 = "z" を展開。
         model.set_expanded(0, true);
         assert!(model.is_expanded(0));
@@ -378,5 +498,144 @@ mod tests {
         assert!(!model.is_expanded(0));
         assert!(model.is_expanded(1));
         assert!(model.data(1).unwrap().expanded);
+    }
+
+    /// モデルの表示名を表示順に並べたヘルパ。
+    fn names(model: &FileItemModel) -> Vec<String> {
+        (0..model.count())
+            .map(|i| model.data(i).unwrap().name)
+            .collect()
+    }
+
+    #[test]
+    fn insert_item_keeps_name_sorted_order_and_returns_index() {
+        // 既定（Name）整列済みの入力。
+        let items = vec![
+            item("a.txt", FileType::File, 0, 0),
+            item("c.txt", FileType::File, 0, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        // "b.txt" は a と c の間に入る。
+        let pos = model.insert_item(item("b.txt", FileType::File, 0, 0));
+        assert_eq!(pos, 1);
+        assert_eq!(names(&model), vec!["a.txt", "b.txt", "c.txt"]);
+    }
+
+    #[test]
+    fn insert_item_places_dir_before_files() {
+        let items = vec![
+            item("a.txt", FileType::File, 0, 0),
+            item("b.txt", FileType::File, 0, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        // ディレクトリは名前に関わらずファイルより前へ。
+        let pos = model.insert_item(item("zdir", FileType::Directory, 0, 0));
+        assert_eq!(pos, 0);
+        assert_eq!(names(&model), vec!["zdir", "a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn insert_item_never_precedes_parent_dir() {
+        let items = vec![
+            item("..", FileType::ParentDir, 0, 0),
+            item("m.txt", FileType::File, 0, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        // "0.txt" は名前的には先頭だが `..` の後ろに入る。
+        let pos = model.insert_item(item("0.txt", FileType::File, 0, 0));
+        assert_eq!(pos, 1);
+        assert_eq!(names(&model), vec!["..", "0.txt", "m.txt"]);
+    }
+
+    #[test]
+    fn remove_item_drops_row_and_returns_index() {
+        let items = vec![
+            item("a.txt", FileType::File, 0, 0),
+            item("b.txt", FileType::File, 0, 0),
+            item("c.txt", FileType::File, 0, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        let pos = model.remove_item("b.txt");
+        assert_eq!(pos, Some(1));
+        assert_eq!(names(&model), vec!["a.txt", "c.txt"]);
+        // 存在しない名前は None。
+        assert_eq!(model.remove_item("zzz"), None);
+    }
+
+    #[test]
+    fn update_item_repositions_when_sort_key_changes() {
+        let items = vec![
+            item("a", FileType::File, 100, 0),
+            item("b", FileType::File, 200, 0),
+            item("c", FileType::File, 300, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        model.set_sort_role(SortRole::Size);
+        assert_eq!(names(&model), vec!["a", "b", "c"]);
+        // "a" のサイズを最大へ更新 → 末尾へ移動。
+        let moved = model.update_item("a", item("a", FileType::File, 999, 0));
+        assert_eq!(moved, Some((0, 2)));
+        assert_eq!(names(&model), vec!["b", "c", "a"]);
+    }
+
+    #[test]
+    fn update_item_keeps_position_when_sort_key_unchanged() {
+        let items = vec![
+            item("a", FileType::File, 100, 0),
+            item("b", FileType::File, 200, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        // 既定（Name）では size 更新は並びに影響しない。位置は不変で内容だけ更新される。
+        let moved = model.update_item("b", item("b", FileType::File, 999, 0));
+        assert_eq!(moved, Some((1, 1)));
+        assert_eq!(names(&model), vec!["a", "b"]);
+        // 新しいサイズが表示ロールへ反映されている。
+        assert_eq!(
+            model.data(1).unwrap().size_text,
+            crate::presentation::utils::format_with_commas(999)
+        );
+    }
+
+    #[test]
+    fn rename_item_moves_to_new_sorted_position() {
+        let items = vec![
+            item("a.txt", FileType::File, 0, 0),
+            item("b.txt", FileType::File, 0, 0),
+            item("c.txt", FileType::File, 0, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        // "a.txt" → "z.txt" にリネーム → 末尾へ。
+        let moved = model.rename_item("a.txt", item("z.txt", FileType::File, 0, 0));
+        assert_eq!(moved, Some((0, 2)));
+        assert_eq!(names(&model), vec!["b.txt", "c.txt", "z.txt"]);
+    }
+
+    #[test]
+    fn source_index_is_stable_across_remove() {
+        // 先頭を削除しても残った項目の source index（安定 ID）は不変。
+        let items = vec![
+            item("a", FileType::File, 0, 0),
+            item("b", FileType::File, 0, 0),
+            item("c", FileType::File, 0, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        let sid_c_before = model.source_index(2); // arena id of "c" == 2
+        model.remove_item("a");
+        // "c" は表示 index 1 へ前詰めされるが source index は 2 のまま。
+        assert_eq!(model.data(1).unwrap().name, "c");
+        assert_eq!(model.source_index(1), sid_c_before);
+    }
+
+    #[test]
+    fn insert_after_remove_assigns_fresh_arena_id() {
+        // 削除済み source index は再利用されない（tombstone）。
+        let items = vec![item("a", FileType::File, 0, 0)];
+        let mut model = FileItemModel::new(items);
+        model.remove_item("a"); // arena id 0 を tombstone
+        let pos = model.insert_item(item("b", FileType::File, 0, 0));
+        assert_eq!(pos, 0);
+        // 新規は arena id 1（len() ベース）で、表示は正しい。
+        assert_eq!(model.source_index(0), Some(1));
+        assert_eq!(names(&model), vec!["b"]);
     }
 }
