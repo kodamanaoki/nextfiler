@@ -149,12 +149,23 @@ fn item_cmp(a: &FileItem, b: &FileItem, sort: SortRole) -> std::cmp::Ordering {
     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
 }
 
+/// 一覧を表示順（既定ロール `Name`: `..` 先頭・ディレクトリ優先・名前 case-insensitive）へ
+/// 整列する。list view の `current_items` と [`FileItemModel`] を**同一順序**に保ち、差分挿入
+/// [`FileItemModel::insert_item`] の二分探索前提（`order` が [`item_cmp`] 順にソート済み）を
+/// 満たすため、列挙直後（`current_items` へ格納する直前）に呼ぶ。ローカル FS の `list_directory`
+/// は `FindFirstFileW` の列挙順（ディレクトリ・ファイル混在）をそのまま返すため、ここで正規化
+/// する。アーカイブ / クラウドは自前で整列済みだが、ここで再整列しても結果は同値。
+pub fn sort_in_display_order(items: &mut [FileItem]) {
+    items.sort_by(|a, b| item_cmp(a, b, SortRole::default()));
+}
+
 /// `FileItem` 列を `ItemModel` として具象化する。
 ///
 /// `items` は **追加専用のアリーナ**で、各エントリの位置（source index）はモデルの生存期間中
 /// 変わらない安定 ID として機能する。表示順は `order`（生存中の source index 列）で表し、
-/// 既定は恒等（入力順を保存）で FS / ジョブ層が既にソート済みの並び（`..` 先頭・ディレクトリ
-/// 優先・名前順）をそのまま維持する。`set_sort_role` を呼んだときだけ並べ替える。
+/// 既定は恒等（入力順を保存）。入力は列挙チョークポイントが [`sort_in_display_order`] で既定
+/// ロール（`Name`: `..` 先頭・ディレクトリ優先・名前順）に整列済みとし、その並びをそのまま
+/// 維持する。`set_sort_role` を呼んだときだけ並べ替える。
 ///
 /// 差分更新（#538）では [`insert_item`](Self::insert_item) /
 /// [`remove_item`](Self::remove_item) / [`update_item`](Self::update_item) /
@@ -177,7 +188,9 @@ pub struct FileItemModel {
 }
 
 impl FileItemModel {
-    /// 入力順を保ったモデルを作る。入力は既定ロール（`Name`）で整列済みであることを前提とする。
+    /// 入力順を保ったモデルを作る。差分 API（[`insert_item`](Self::insert_item) 等）を使う場合、
+    /// 入力は既定ロール（`Name`）で [`sort_in_display_order`] により整列済みである必要がある
+    /// （列挙チョークポイントが保証する）。`set_sort_role` のみ使う場合は任意順でよい。
     pub fn new(items: Vec<FileItem>) -> Self {
         let len = items.len();
         Self {
@@ -186,6 +199,13 @@ impl FileItemModel {
             sort: SortRole::default(),
             expanded: HashSet::new(),
         }
+    }
+
+    /// `order` が現在の `self.sort` で [`item_cmp`] 昇順に整列しているか（不変条件の検証用）。
+    fn order_is_sorted(&self) -> bool {
+        self.order
+            .windows(2)
+            .all(|w| item_cmp(&self.items[w[0]], &self.items[w[1]], self.sort).is_le())
     }
 
     /// 元データのスライス。
@@ -210,6 +230,13 @@ impl FileItemModel {
     /// `order` 内で source index `arena_id` の項目を `self.sort` 順に挿入すべき位置を返す。
     /// `order` がソート済みである不変条件に依存した二分探索（`partition_point`）。
     fn insertion_point(&self, arena_id: usize) -> usize {
+        // 二分探索はここで初めて「order が self.sort 順にソート済み」前提に依存する。
+        // 列挙チョークポイントが sort_in_display_order で整列済みの入力を渡すことを担保する。
+        debug_assert!(
+            self.order_is_sorted(),
+            "insert/diff requires order sorted by current sort role; \
+             call sort_in_display_order on the listing before using diff APIs"
+        );
         let items = &self.items;
         let sort = self.sort;
         self.order
@@ -381,17 +408,34 @@ mod tests {
     }
 
     #[test]
-    fn count_and_order_preserve_input_by_default() {
-        let items = vec![
+    fn count_and_order_preserve_presorted_input() {
+        // 入力は sort_in_display_order で整列済みである前提。new() はその並びを保つ。
+        let mut items = vec![
             item("b.txt", FileType::File, 10, 100),
             item("a.txt", FileType::File, 20, 200),
         ];
+        sort_in_display_order(&mut items);
         let model = FileItemModel::new(items);
         assert_eq!(model.count(), 2);
-        // 既定では入力順を保つ。
-        assert_eq!(model.data(0).unwrap().name, "b.txt");
-        assert_eq!(model.data(1).unwrap().name, "a.txt");
+        assert_eq!(model.data(0).unwrap().name, "a.txt");
+        assert_eq!(model.data(1).unwrap().name, "b.txt");
         assert!(model.data(2).is_none());
+    }
+
+    #[test]
+    fn sort_in_display_order_normalizes_dirs_first_and_parentdir_first() {
+        // FindFirstFileW 風の混在・未整列入力を正規化する。
+        let mut items = vec![
+            item("file.txt", FileType::File, 0, 0),
+            item("zdir", FileType::Directory, 0, 0),
+            item("..", FileType::ParentDir, 0, 0),
+            item("adir", FileType::Directory, 0, 0),
+            item("Apple.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let names: Vec<_> = items.iter().map(|i| i.name.clone()).collect();
+        // `..` → ディレクトリ(名前順) → ファイル(名前順, case-insensitive)。
+        assert_eq!(names, vec!["..", "adir", "zdir", "Apple.txt", "file.txt"]);
     }
 
     #[test]
