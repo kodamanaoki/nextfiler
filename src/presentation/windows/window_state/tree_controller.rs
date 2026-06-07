@@ -201,6 +201,9 @@ impl TreeController {
                 state.ui.tree_view_state.pending_selection_path = Some(current_vpath);
             }
         }
+
+        // 表示中ドライブのローカルサブツリー再帰監視 (#537) を張り替える。
+        Self::reattach_tree_watcher(state, hwnd);
     }
 
     /// 指定された `(fs, path)` で `h_item` の子要素展開ジョブを Concurrent レーンに投入する。
@@ -836,6 +839,104 @@ impl TreeController {
         // (古い子孫の bookkeeping は set_children 前の `clear_tree_subtree_state` で除去済み。)
         if let Some(h_parent) = Self::find_tree_item_by_virtual_path(state, &vpath) {
             Self::submit_role_resolves_for_children(state, h_parent);
+        }
+    }
+
+    /// ツリーのローカルサブツリー再帰監視 (#537) を現在の表示ドライブへ張り替える。
+    ///
+    /// アクティブペインの表示中パスが `Physical` なら、そのドライブルート（`C:\` 等）を 1 点だけ
+    /// `bWatchSubtree=TRUE` で再帰監視する。既に同一ルートを監視中なら no-op、非ローカル表示時は
+    /// 監視を解除する。`sync_tree_with_current_path`（URL 追従）から呼ぶ。
+    pub fn reattach_tree_watcher(state: &mut WindowState, window: HWND) {
+        use crate::presentation::windows::window_state::state::ActiveTreeWatcher;
+
+        let new_root = state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)
+            .and_then(|p| {
+                p.active_tab()
+                    .navigator
+                    .get_current_path()
+                    .as_physical_path()
+            })
+            // ドライブルート（ancestors の最上位 = `C:\`）を監視ルートにする。
+            .and_then(|p| p.ancestors().last().map(Path::to_path_buf));
+
+        match new_root {
+            Some(root) => {
+                // 同一ルートを既に監視中なら張り替えない。
+                if let Some(active) = &state.ui.tree_watcher
+                    && active.root == root
+                {
+                    return;
+                }
+                // 旧監視を停止してから新規装着する（生成失敗時は監視なしへフォールバック）。
+                state.ui.tree_watcher = None;
+                let changes = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+                let msg = windows::Win32::UI::WindowsAndMessaging::WM_APP
+                    + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_FS_CHANGED;
+                match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
+                    &root,
+                    window,
+                    msg,
+                    0,
+                    true,
+                    Some(changes.clone()),
+                ) {
+                    Ok(watcher) => {
+                        state.ui.tree_watcher = Some(ActiveTreeWatcher {
+                            root,
+                            watcher,
+                            changes,
+                        });
+                    }
+                    Err(e) => {
+                        log::warn!("Failed to recursively watch tree root {:?}: {}", root, e);
+                    }
+                }
+            }
+            None => {
+                // 非ローカル表示: ツリー監視を解除する。
+                state.ui.tree_watcher = None;
+            }
+        }
+    }
+
+    /// ツリー再帰監視 (#537) の変更通知を処理する。監視スレッドが蓄積した「変更された親
+    /// ディレクトリ」集合をドレインし、現在ツリーにロード済みのノードだけを再取得する。
+    ///
+    /// 浅いパスから処理し、既に再取得した祖先の配下にある子孫はスキップする
+    /// （`refresh_tree_path` は対象ノードの子を総入れ替えして深い展開を畳むため、祖先の再取得が
+    /// 子孫の再取得を内包する）。バッファ溢れ時は監視ルートが集合に入るため、ルートから再同期する。
+    pub fn handle_tree_fs_change(state: &mut WindowState) {
+        let mut dirs: Vec<PathBuf> = {
+            let Some(active) = &state.ui.tree_watcher else {
+                return;
+            };
+            let Ok(mut guard) = active.changes.lock() else {
+                return;
+            };
+            guard.drain().collect()
+        };
+        if dirs.is_empty() {
+            return;
+        }
+        // 浅い順（コンポーネント数の昇順）に処理して祖先を先に再取得する。
+        dirs.sort_by_key(|p| p.components().count());
+
+        let mut applied: Vec<PathBuf> = Vec::new();
+        for dir in dirs {
+            // 既に再取得した祖先の配下は省く（祖先の refresh で畳み直されるため重複・無駄）。
+            if applied.iter().any(|a| dir.starts_with(a)) {
+                continue;
+            }
+            // 現在ツリーにロード済み（可視 or 展開済み）のノードだけ更新する。
+            if Self::find_tree_item_by_path(state, &dir).is_some() {
+                Self::refresh_tree_path(state, &dir);
+                applied.push(dir);
+            }
         }
     }
 

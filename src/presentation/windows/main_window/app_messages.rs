@@ -631,6 +631,19 @@ pub unsafe fn handle(
         return Some(LRESULT(0));
     }
 
+    // ツリーの再帰監視 (#537) が外部変更を検知したときの通知。監視サービスが蓄積した「変更
+    // された親ディレクトリ」集合をドレインし、該当ツリーノードだけを再取得する。
+    let wm_app_tree_fs_changed =
+        WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_FS_CHANGED;
+    if msg == wm_app_tree_fs_changed {
+        if !state_ptr.is_null() {
+            unsafe {
+                TreeController::handle_tree_fs_change(&mut *state_ptr);
+            }
+        }
+        return Some(LRESULT(0));
+    }
+
     // TreeView の subclass が WM_VSCROLL/WM_HSCROLL/WM_MOUSEWHEEL/キー入力後に
     // PostMessage する通知。可視 HTREEITEM 集合に対してロール解決ジョブを追加投入する (#477)。
     let wm_app_tv_viewport_changed =

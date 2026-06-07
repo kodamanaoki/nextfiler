@@ -97,6 +97,9 @@ pub mod msg {
     /// ローカルフォルダーの外部変更を `DirectoryWatcher` が検知したことの通知 (#536)。
     /// `WPARAM` に対象ペイン index を載せ、受信側は該当ペインをフル再列挙する。
     pub const WM_APP_OFFSET_FS_CHANGED: u32 = 36;
+    /// ツリービューの再帰監視 (#537) が外部変更を検知したことの通知。受信側は監視サービスが
+    /// 蓄積した「変更された親ディレクトリ」集合をドレインし、該当ツリーノードを再取得する。
+    pub const WM_APP_OFFSET_TREE_FS_CHANGED: u32 = 37;
 }
 
 pub mod file_op {
