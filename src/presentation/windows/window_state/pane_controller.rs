@@ -778,7 +778,7 @@ impl PaneController {
                 let msg = windows::Win32::UI::WindowsAndMessaging::WM_APP
                     + crate::presentation::constants::msg::WM_APP_OFFSET_FS_CHANGED;
                 match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
-                    &path, window, msg, pane_index, None,
+                    &path, window, msg, pane_index, None, None,
                 ) {
                     Ok(watcher) => {
                         *slot = Some(
