@@ -1,0 +1,238 @@
+//! ローカルフォルダーの非再帰ファイル監視（Issue #536 / 改善候補テーマ2 T2-1〜T2-3）。
+//!
+//! 1 フォルダーにつき専用スレッドで overlapped [`ReadDirectoryChangesW`] を回し、外部
+//! （Explorer・他プロセス）での変更を検知したら `msg`（呼び出し側が渡す `WM_APP_*`）を
+//! UI スレッドへ `PostMessageW` する。受信側はデバウンス付きフル再列挙で取り込むため、
+//! ここでは変更内容を解析せず「変化があった」ことだけを通知する。バッファ溢れ
+//! （`ReadDirectoryChangesW` が 0 バイトで返る）も同じく 1 回の通知に集約され、フル
+//! 再列挙で自然に吸収される。
+//!
+//! 監視対象は実体のあるローカルディレクトリ（[`VirtualPath::Physical`]）のみ。生成に失敗
+//! （実体のないパス等）したら呼び出し側は監視なしへフォールバックする。停止は [`Drop`] で
+//! 停止イベントを発火し、ワーカースレッド側で `CancelIoEx` → ハンドル解放 → スレッド終了
+//! まで確実に行う（ハンドルリーク無し）。
+//!
+//! [`VirtualPath::Physical`]: crate::domain::virtual_path::VirtualPath::Physical
+
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::thread::JoinHandle;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+};
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::core::PCWSTR;
+
+/// 変更検知後、追加の変更をまとめるデバウンス窓（ミリ秒）。窓内に変更が続けば延長し、
+/// 落ち着いてから 1 回だけ通知する。大量変更（一括コピー/削除）や overflow を 1 回の
+/// フル再列挙に収束させる。デバウンスはこのワーカースレッド側のみに集約する。
+const DEBOUNCE_MS: u32 = 150;
+
+/// 監視する通知種別。作成/削除/リネーム（FILE_NAME・DIR_NAME）、サイズ・更新日時・属性。
+const NOTIFY_FILTER: windows::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE =
+    windows::Win32::Storage::FileSystem::FILE_NOTIFY_CHANGE(
+        FILE_NOTIFY_CHANGE_FILE_NAME.0
+            | FILE_NOTIFY_CHANGE_DIR_NAME.0
+            | FILE_NOTIFY_CHANGE_SIZE.0
+            | FILE_NOTIFY_CHANGE_LAST_WRITE.0
+            | FILE_NOTIFY_CHANGE_ATTRIBUTES.0,
+    );
+
+/// 1 フォルダーの非再帰監視スレッドを保持するハンドル。`Drop` で確実に停止する。
+pub struct DirectoryWatcher {
+    /// ワーカースレッドへ停止を伝える手動リセットイベント（生ハンドルを `isize` で保持）。
+    stop_event: isize,
+    thread: Option<JoinHandle<()>>,
+}
+
+// SAFETY: 保持する `stop_event` は OS のイベントハンドルを表す `isize` 値で、`SetEvent` は
+// スレッド安全。スレッドは生成時にハンドルの所有権を受け取り、内部で完結して解放する。
+unsafe impl Send for DirectoryWatcher {}
+unsafe impl Sync for DirectoryWatcher {}
+
+impl DirectoryWatcher {
+    /// `path` フォルダーの非再帰監視を開始する。変更検知時に `PostMessageW(hwnd, msg,
+    /// WPARAM(token), 0)` を送る。`token` は受信側が対象ペインを識別するための値。
+    ///
+    /// 監視ハンドルを開けない（実体のないパス・アクセス不可）場合は `Err` を返すので、
+    /// 呼び出し側は監視なしにフォールバックする。
+    pub fn new(
+        path: &Path,
+        hwnd: windows::Win32::Foundation::HWND,
+        msg: u32,
+        token: usize,
+    ) -> windows::core::Result<Self> {
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // ディレクトリハンドルは overlapped + BACKUP_SEMANTICS（ディレクトリを開くのに必須）。
+        // 監視中に他プロセスが読み書き・削除できるよう共有モードを広く取る。
+        let dir = unsafe {
+            CreateFileW(
+                PCWSTR(wide.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                None,
+            )?
+        };
+
+        // 停止用の手動リセットイベント。Drop から SetEvent し、スレッドが待機を抜ける。
+        let stop_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) };
+        let stop_event = match stop_event {
+            Ok(h) => h,
+            Err(e) => {
+                unsafe {
+                    let _ = CloseHandle(dir);
+                }
+                return Err(e);
+            }
+        };
+
+        let dir_raw = dir.0 as isize;
+        let stop_raw = stop_event.0 as isize;
+        let hwnd_raw = hwnd.0 as isize;
+
+        let thread = std::thread::spawn(move || {
+            watch_loop(dir_raw, stop_raw, hwnd_raw, msg, token);
+        });
+
+        Ok(Self {
+            stop_event: stop_raw,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for DirectoryWatcher {
+    fn drop(&mut self) {
+        // 停止イベントを発火 → スレッドが CancelIoEx で保留 IO を中断しハンドルを解放して終了。
+        unsafe {
+            let _ = SetEvent(HANDLE(self.stop_event as *mut _));
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        // 停止イベント自体はここで閉じる（ディレクトリ/IO イベントはスレッド側で解放済み）。
+        unsafe {
+            let _ = CloseHandle(HANDLE(self.stop_event as *mut _));
+        }
+    }
+}
+
+/// ワーカースレッド本体。`dir` を所有し、終了時に IO イベントと共に解放する。
+fn watch_loop(dir_raw: isize, stop_raw: isize, hwnd_raw: isize, msg: u32, token: usize) {
+    let dir = HANDLE(dir_raw as *mut _);
+    let stop_event = HANDLE(stop_raw as *mut _);
+
+    // overlapped 完了用の自動リセットイベント。WaitForMultipleObjects 後に自動でリセットされる。
+    let io_event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
+        Ok(h) => h,
+        Err(_) => {
+            unsafe {
+                let _ = CloseHandle(dir);
+            }
+            return;
+        }
+    };
+
+    // FILE_NOTIFY_INFORMATION は DWORD 境界に整列する必要があるため u32 バッファで確保する。
+    let mut buf = vec![0u32; 1024]; // 4 KiB
+    let buf_len = (buf.len() * std::mem::size_of::<u32>()) as u32;
+
+    // 保留中の overlapped IO はカーネルが完了まで参照するため、ループ外で保持する。
+    let mut overlapped = OVERLAPPED {
+        hEvent: io_event,
+        ..Default::default()
+    };
+    let handles = [io_event, stop_event];
+    // `io_pending`: ReadDirectoryChangesW が発行済みで完了待ち。
+    // `pending_change`: 未通知の変更を保留中（デバウンス窓を計測中）。
+    let mut io_pending = false;
+    let mut pending_change = false;
+
+    loop {
+        if !io_pending {
+            overlapped = OVERLAPPED {
+                hEvent: io_event,
+                ..Default::default()
+            };
+            let issued = unsafe {
+                ReadDirectoryChangesW(
+                    dir,
+                    buf.as_mut_ptr().cast(),
+                    buf_len,
+                    false, // bWatchSubtree = FALSE（非再帰）
+                    NOTIFY_FILTER,
+                    None,
+                    Some(&mut overlapped),
+                    None,
+                )
+            };
+            if issued.is_err() {
+                break;
+            }
+            io_pending = true;
+        }
+
+        // 変更保留中はデバウンス窓で待ち、追加変更が来なければ TIMEOUT で確定通知する。
+        // 保留が無ければ次の変更まで無限待機する。
+        let timeout = if pending_change {
+            DEBOUNCE_MS
+        } else {
+            windows::Win32::System::Threading::INFINITE
+        };
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout) };
+
+        if wait == WAIT_OBJECT_0 {
+            // 変更通知（溢れ時は bytes==0 だが、いずれもフル再列挙で吸収するため区別不要）。
+            // ここでは通知せず保留にし、デバウンス窓が満了したらまとめて 1 回通知する。
+            let mut bytes = 0u32;
+            let _ = unsafe { GetOverlappedResult(dir, &overlapped, &mut bytes, false) };
+            io_pending = false;
+            pending_change = true;
+        } else if wait == WAIT_TIMEOUT {
+            // デバウンス窓が満了。保留中の変更を 1 回だけ UI へ通知する。
+            // 発行済みの IO はそのまま（io_pending=true）で次の変更を待ち続ける。
+            if pending_change {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(windows::Win32::Foundation::HWND(hwnd_raw as *mut _)),
+                        msg,
+                        WPARAM(token),
+                        LPARAM(0),
+                    );
+                }
+                pending_change = false;
+            }
+        } else {
+            // 停止要求（WAIT_OBJECT_0 + 1）または待機失敗。保留中の IO を中断して終了する。
+            if io_pending {
+                unsafe {
+                    let _ = CancelIoEx(dir, Some(&overlapped));
+                    let mut bytes = 0u32;
+                    // キャンセル完了まで待ってからハンドルを閉じる（カーネルのバッファ書き込み防止）。
+                    let _ = GetOverlappedResult(dir, &overlapped, &mut bytes, true);
+                }
+            }
+            break;
+        }
+    }
+
+    unsafe {
+        let _ = CloseHandle(io_event);
+        let _ = CloseHandle(dir);
+    }
+}

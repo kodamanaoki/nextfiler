@@ -94,6 +94,9 @@ pub mod msg {
     /// TreeView スクロール/ホイールで可視範囲が変化したことの通知。
     /// 受信側は可視 HTREEITEM 集合に対してロール解決ジョブを再投入する。
     pub const WM_APP_OFFSET_TV_VIEWPORT_CHANGED: u32 = 35;
+    /// ローカルフォルダーの外部変更を `DirectoryWatcher` が検知したことの通知 (#536)。
+    /// `WPARAM` に対象ペイン index を載せ、受信側は該当ペインをフル再列挙する。
+    pub const WM_APP_OFFSET_FS_CHANGED: u32 = 36;
 }
 
 pub mod file_op {

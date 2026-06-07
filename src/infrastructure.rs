@@ -4,6 +4,7 @@ pub mod auth;
 pub mod cab_provider;
 pub(crate) mod chunk_uploader;
 pub mod config_repository;
+pub mod directory_watcher;
 pub mod dropbox_filesystem;
 pub mod filetime_utils;
 pub mod google_drive_filesystem;
