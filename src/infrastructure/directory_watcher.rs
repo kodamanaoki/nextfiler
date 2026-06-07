@@ -32,10 +32,11 @@ use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+    CreateFileW, FILE_ACTION_MODIFIED, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
@@ -283,9 +284,11 @@ fn watch_loop(
 /// エントリの「親ディレクトリ」絶対パスの集合を返す。`buf` は DWORD 整列の生バッファ、`bytes`
 /// は実際に書き込まれたバイト数、`root` は監視ルート（相対パスの起点）。
 ///
-/// 各エントリの `FileName` は監視ルートからの相対パス（バックスラッシュ区切り）。作成/削除/
-/// リネーム/属性変更いずれも「そのエントリを含むディレクトリ」の子一覧が変化するので、親
-/// ディレクトリを更新対象として集約する。
+/// 各エントリの `FileName` は監視ルートからの相対パス（バックスラッシュ区切り）。ツリーは
+/// 「直下の子リストが変わったノード」だけ再取得すれば足りるので、子リストを変える **作成/削除/
+/// リネーム** のみを対象にし、既存エントリの **`FILE_ACTION_MODIFIED`（mtime/サイズ/属性変更）は
+/// 除外**する。これを含めると、子ディレクトリ配下の変更で親ディレクトリの mtime が更新されたとき
+/// に親まで再取得対象になり、`set_children` で展開中の子ノードが畳まれてしまう (#537)。
 fn parse_changed_parent_dirs(buf: &[u32], bytes: usize, root: &Path) -> HashSet<PathBuf> {
     let mut dirs = HashSet::new();
     let base = buf.as_ptr() as *const u8;
@@ -296,15 +299,18 @@ fn parse_changed_parent_dirs(buf: &[u32], bytes: usize, root: &Path) -> HashSet<
         }
         // SAFETY: offset はバッファ範囲内で、FILE_NOTIFY_INFORMATION は DWORD 整列。
         let info = unsafe { &*(base.add(offset) as *const FILE_NOTIFY_INFORMATION) };
-        let name_len = info.FileNameLength as usize / std::mem::size_of::<u16>();
-        let name_ptr = info.FileName.as_ptr();
-        // SAFETY: FileName は FileNameLength バイト分の UTF-16 列がバッファ内に連続する。
-        let name = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
-        let rel = String::from_utf16_lossy(name);
-        if !rel.is_empty() {
-            let abs = root.join(&rel);
-            if let Some(parent) = abs.parent() {
-                dirs.insert(parent.to_path_buf());
+        // 既存エントリの内容変更（mtime/サイズ/属性）は子リストを変えないので親を再取得しない。
+        if info.Action != FILE_ACTION_MODIFIED {
+            let name_len = info.FileNameLength as usize / std::mem::size_of::<u16>();
+            let name_ptr = info.FileName.as_ptr();
+            // SAFETY: FileName は FileNameLength バイト分の UTF-16 列がバッファ内に連続する。
+            let name = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
+            let rel = String::from_utf16_lossy(name);
+            if !rel.is_empty() {
+                let abs = root.join(&rel);
+                if let Some(parent) = abs.parent() {
+                    dirs.insert(parent.to_path_buf());
+                }
             }
         }
         let next = info.NextEntryOffset as usize;
