@@ -201,6 +201,9 @@ impl TreeController {
                 state.ui.tree_view_state.pending_selection_path = Some(current_vpath);
             }
         }
+
+        // ツリーのローカルディレクトリ監視 (#537) を現在の展開状態へ追従させる。
+        Self::reconcile_tree_watchers(state, hwnd);
     }
 
     /// 指定された `(fs, path)` で `h_item` の子要素展開ジョブを Concurrent レーンに投入する。
@@ -573,6 +576,9 @@ impl TreeController {
         // HTREEITEM 経由でアイコンを差し替える（#477）。
         Self::submit_role_resolves_for_children(state, h_item);
 
+        // 新たに展開されたローカルノードに監視を張る (#537)。
+        Self::reconcile_tree_watchers(state, hwnd);
+
         // sync_tree_with_current_path が非同期読み込み待ちで中断していた場合、
         // 子の挿入が完了したのでリトライする。take() でフラグをクリアしてから呼ぶ。
         if state
@@ -836,6 +842,142 @@ impl TreeController {
         // (古い子孫の bookkeeping は set_children 前の `clear_tree_subtree_state` で除去済み。)
         if let Some(h_parent) = Self::find_tree_item_by_virtual_path(state, &vpath) {
             Self::submit_role_resolves_for_children(state, h_parent);
+        }
+    }
+
+    /// ツリーのローカルディレクトリ監視 (#537) を現在の展開状態へ追従させる。
+    ///
+    /// 望ましい監視対象 = 「現在展開中のローカルディレクトリノード」のパス集合。各ノードを
+    /// 非再帰（`bWatchSubtree=FALSE`）で監視し、その直下の作成/削除/リネームを検知する。
+    /// 不要になった監視（折りたたみ・別ルート移動）は `Drop` で停止し、新たに展開された
+    /// ノードには監視を張る。`sync_tree_with_current_path`（URL 追従）と展開完了から呼ぶ。
+    pub fn reconcile_tree_watchers(state: &mut WindowState, window: HWND) {
+        // 望ましい監視対象パスを収集する。ビュー無しなら全停止。
+        let desired: std::collections::HashSet<PathBuf> = {
+            let Some(tv) = &state.ui.tree_view_state.view else {
+                state.ui.tree_watch.watchers.clear();
+                return;
+            };
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .iter()
+                .filter(|(node, vpath)| {
+                    // 「可視ツリー上に存在し（全祖先が展開済み）かつ展開中」の実ローカル
+                    // ディレクトリのみ。親を折りたたむとモデルは子孫の expanded フラグを保持した
+                    // まま不可視化するため、is_node_expanded だけでは折りたたんだサブツリー配下の
+                    // 監視が残る。is_node_visible で可視ツリー上に限定して不要監視を停止する。
+                    // 疑似 Physical パス（sharepoint-root:// 等）は is_absolute=false で除外。
+                    matches!(vpath, VirtualPath::Physical(p) if p.is_absolute())
+                        && tv.is_node_visible(**node)
+                        && tv.is_node_expanded(**node)
+                })
+                .filter_map(|(_, vpath)| vpath.as_physical_path().cloned())
+                .collect()
+        };
+
+        // 不要になった監視を停止（Drop でスレッド終了）。
+        state
+            .ui
+            .tree_watch
+            .watchers
+            .retain(|path, _| desired.contains(path));
+
+        // 新規に必要な監視を張る（非再帰・共有 changes、生成失敗は監視なしへフォールバック）。
+        let changes = state.ui.tree_watch.changes.clone();
+        let msg = windows::Win32::UI::WindowsAndMessaging::WM_APP
+            + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_FS_CHANGED;
+        for path in desired {
+            if state.ui.tree_watch.watchers.contains_key(&path) {
+                continue;
+            }
+            match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
+                &path,
+                window,
+                msg,
+                0,
+                Some(changes.clone()),
+            ) {
+                Ok(watcher) => {
+                    state.ui.tree_watch.watchers.insert(path, watcher);
+                }
+                Err(e) => {
+                    log::warn!("Failed to watch tree node {:?}: {}", path, e);
+                }
+            }
+        }
+    }
+
+    /// ツリー監視 (#537) の変更通知を処理する。各 watcher が蓄積した「変更された親
+    /// ディレクトリ」集合をドレインし、現在ツリーにロード済みのノードだけを再取得する。
+    ///
+    /// 浅いパスから処理し、既に再取得した祖先の配下にある子孫はスキップする
+    /// （`refresh_tree_path` は対象ノードの子を総入れ替えして深い展開を畳むため、祖先の再取得が
+    /// 子孫の再取得を内包する）。バッファ溢れ時は監視ディレクトリ自身が集合に入る。
+    pub fn handle_tree_fs_change(state: &mut WindowState, hwnd: HWND) {
+        let mut dirs: Vec<PathBuf> = {
+            let Ok(mut guard) = state.ui.tree_watch.changes.lock() else {
+                return;
+            };
+            guard.drain().collect()
+        };
+        if dirs.is_empty() {
+            return;
+        }
+        // 浅い順（コンポーネント数の昇順）に処理して祖先を先に再取得する。
+        dirs.sort_by_key(|p| p.components().count());
+
+        // 再取得前の選択ノードの VirtualPath を控える。refresh_tree_path は set_children で子を
+        // 総入れ替えするため、選択ノードが再取得ノードの子孫だと選択ハンドルが破棄され、可視
+        // index 保持の選択が無関係なノードへずれる。再取得中の選択変化は無視し、適用後に復元する。
+        let selected_vpath = state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .and_then(|tv| tv.selected_node())
+            .and_then(|n| state.ui.tree_view_state.item_map.get(&n).cloned());
+
+        let prev_ignore = state.ui.tree_view_state.ignore_selection_change;
+        state.ui.tree_view_state.ignore_selection_change = true;
+
+        let mut applied: Vec<PathBuf> = Vec::new();
+        for dir in dirs {
+            // 既に再取得した祖先の配下は省く（祖先の refresh で畳み直されるため重複・無駄）。
+            if applied.iter().any(|a| dir.starts_with(a)) {
+                continue;
+            }
+            // 現在「展開中」のノードだけ更新する。折りたたみ済みノードは子が不可視で更新不要な上、
+            // refresh_tree_path の expand_node がユーザーの閉じたノードを開き直してしまうため除外する。
+            let expanded = Self::find_tree_item_by_virtual_path(
+                state,
+                &VirtualPath::from_string(&dir.to_string_lossy()),
+            )
+            .zip(state.ui.tree_view_state.view.as_ref())
+            .is_some_and(|(h, tv)| tv.is_node_expanded(h));
+            if expanded {
+                Self::refresh_tree_path(state, &dir);
+                applied.push(dir);
+            }
+        }
+
+        state.ui.tree_view_state.ignore_selection_change = prev_ignore;
+
+        // 選択を復元する。選択ノードが健在（自身や非祖先の更新）なら選択だけ戻す
+        // （展開状態は refresh_tree_path が維持済み。sync はカレントノードを展開しないため呼ばない）。
+        // 祖先 refresh で選択ノードが畳まれて消えた場合のみ、sync で現在地へ再展開・再選択する。
+        if !applied.is_empty()
+            && let Some(vp) = &selected_vpath
+        {
+            match Self::find_tree_item_by_virtual_path(state, vp) {
+                Some(h) => {
+                    if let Some(tv) = &state.ui.tree_view_state.view {
+                        tv.select_node(h);
+                    }
+                }
+                None => Self::sync_tree_with_current_path(state, hwnd),
+            }
         }
     }
 

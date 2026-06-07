@@ -285,6 +285,7 @@ mod tests {
             roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
             panels: Vec::new(),
             dir_watchers: Vec::new(),
+            tree_watch: Default::default(),
         };
 
         (WindowState { ui, services }, dialog_service, file_system)

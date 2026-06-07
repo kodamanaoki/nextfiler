@@ -766,7 +766,7 @@ impl PaneController {
                 let msg = windows::Win32::UI::WindowsAndMessaging::WM_APP
                     + crate::presentation::constants::msg::WM_APP_OFFSET_FS_CHANGED;
                 match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
-                    &path, window, msg, pane_index,
+                    &path, window, msg, pane_index, None,
                 ) {
                     Ok(watcher) => {
                         *slot = Some(
@@ -1153,6 +1153,7 @@ mod tests {
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
                 panels: Vec::new(),
                 dir_watchers: Vec::new(),
+                tree_watch: Default::default(),
             },
             services: WindowServices {
                 job_manager: None,
@@ -1236,6 +1237,7 @@ mod tests {
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
                 panels: Vec::new(),
                 dir_watchers: Vec::new(),
+                tree_watch: Default::default(),
             },
             services: WindowServices {
                 job_manager: None,

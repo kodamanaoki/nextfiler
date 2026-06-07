@@ -101,6 +101,11 @@ pub struct UIState {
     /// `None`。ペイン数に追従して伸縮させ、縮んだ要素は `Drop` でスレッドが停止する。
     /// `Drop` で確実に停止するため、アプリ終了時の解放も RAII に委ねる。
     pub dir_watchers: Vec<Option<ActiveDirWatcher>>,
+
+    /// ツリービューのローカルディレクトリ監視 (#537)。展開中のローカルノードごとに非再帰
+    /// 監視を張り（`bWatchSubtree=FALSE`）、外部での作成/削除/リネームをツリーへ反映する。
+    /// 展開/折りたたみ・ナビに追従して `reconcile_tree_watchers` が張り替える。`Drop` で確実に停止。
+    pub tree_watch: TreeWatch,
 }
 
 /// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着
@@ -108,6 +113,18 @@ pub struct UIState {
 pub struct ActiveDirWatcher {
     pub path: std::path::PathBuf,
     pub watcher: crate::infrastructure::directory_watcher::DirectoryWatcher,
+}
+
+/// ツリーに張る非再帰監視群 (#537)。展開中のローカルディレクトリごとに watcher を持ち、
+/// パスをキーに張り替える。`changes` は全 watcher が共有する「変更された親ディレクトリ」集合で、
+/// 受信ハンドラがドレインして該当ノードを再取得する。`Drop` で各 watcher が確実に停止する。
+#[derive(Default)]
+pub struct TreeWatch {
+    pub changes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>>,
+    pub watchers: std::collections::HashMap<
+        std::path::PathBuf,
+        crate::infrastructure::directory_watcher::DirectoryWatcher,
+    >,
 }
 
 pub struct WindowState {

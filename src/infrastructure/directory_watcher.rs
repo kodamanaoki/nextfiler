@@ -12,18 +12,31 @@
 //! 停止イベントを発火し、ワーカースレッド側で `CancelIoEx` → ハンドル解放 → スレッド終了
 //! まで確実に行う（ハンドルリーク無し）。
 //!
+//! # 変更パスの収集（Issue #537）
+//!
+//! ツリービューのように「どのノードを更新すべきか」を知る必要がある呼び出し側は、`changes`
+//! （`Arc<Mutex<HashSet<PathBuf>>>`）を渡す。するとワーカースレッドが `FILE_NOTIFY_INFORMATION`
+//! を解析して「変更されたエントリの親ディレクトリ」の絶対パスを集合へ蓄積する。受信側は通知
+//! を受けたら集合をドレインし、該当ノードだけを再取得できる。バッファ溢れ時は監視フォルダー
+//! 自身を集合へ入れ、再同期を促す。`changes = None`（リスト監視 #536）のときは従来どおり解析
+//! せず「変化あり」だけを通知する。いずれも `bWatchSubtree=FALSE` の非再帰監視で、ツリーは
+//! 展開中ノードごとに浅い監視を張ることで再帰監視のコストを避ける。
+//!
 //! [`VirtualPath::Physical`]: crate::domain::virtual_path::VirtualPath::Physical
 
+use std::collections::HashSet;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
-    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+    CreateFileW, FILE_ACTION_MODIFIED, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
@@ -59,7 +72,10 @@ unsafe impl Sync for DirectoryWatcher {}
 
 impl DirectoryWatcher {
     /// `path` フォルダーの非再帰監視を開始する。変更検知時に `PostMessageW(hwnd, msg,
-    /// WPARAM(token), 0)` を送る。`token` は受信側が対象ペインを識別するための値。
+    /// WPARAM(token), 0)` を送る。`token` は受信側が対象（ペイン等）を識別するための値。
+    ///
+    /// - `changes`: `Some` のとき、変更されたエントリの親ディレクトリ絶対パスを集合へ蓄積する
+    ///   （ツリー更新用）。`None`（リスト監視）では解析せず通知のみ。
     ///
     /// 監視ハンドルを開けない（実体のないパス・アクセス不可）場合は `Err` を返すので、
     /// 呼び出し側は監視なしにフォールバックする。
@@ -68,7 +84,9 @@ impl DirectoryWatcher {
         hwnd: windows::Win32::Foundation::HWND,
         msg: u32,
         token: usize,
+        changes: Option<Arc<Mutex<HashSet<PathBuf>>>>,
     ) -> windows::core::Result<Self> {
+        let root = path.to_path_buf();
         let wide: Vec<u16> = path
             .as_os_str()
             .encode_wide()
@@ -106,7 +124,7 @@ impl DirectoryWatcher {
         let hwnd_raw = hwnd.0 as isize;
 
         let thread = std::thread::spawn(move || {
-            watch_loop(dir_raw, stop_raw, hwnd_raw, msg, token);
+            watch_loop(dir_raw, stop_raw, hwnd_raw, msg, token, root, changes);
         });
 
         Ok(Self {
@@ -133,7 +151,16 @@ impl Drop for DirectoryWatcher {
 }
 
 /// ワーカースレッド本体。`dir` を所有し、終了時に IO イベントと共に解放する。
-fn watch_loop(dir_raw: isize, stop_raw: isize, hwnd_raw: isize, msg: u32, token: usize) {
+#[allow(clippy::too_many_arguments)]
+fn watch_loop(
+    dir_raw: isize,
+    stop_raw: isize,
+    hwnd_raw: isize,
+    msg: u32,
+    token: usize,
+    root: PathBuf,
+    changes: Option<Arc<Mutex<HashSet<PathBuf>>>>,
+) {
     let dir = HANDLE(dir_raw as *mut _);
     let stop_event = HANDLE(stop_raw as *mut _);
 
@@ -197,10 +224,26 @@ fn watch_loop(dir_raw: isize, stop_raw: isize, hwnd_raw: isize, msg: u32, token:
         let wait = unsafe { WaitForMultipleObjects(&handles, false, timeout) };
 
         if wait == WAIT_OBJECT_0 {
-            // 変更通知（溢れ時は bytes==0 だが、いずれもフル再列挙で吸収するため区別不要）。
-            // ここでは通知せず保留にし、デバウンス窓が満了したらまとめて 1 回通知する。
+            // 変更通知。ここでは通知せず保留にし、デバウンス窓が満了したらまとめて 1 回通知する。
             let mut bytes = 0u32;
             let _ = unsafe { GetOverlappedResult(dir, &overlapped, &mut bytes, false) };
+            // ツリー監視（changes=Some）では変更エントリの親ディレクトリを集合へ蓄積し、受信側が
+            // 該当ノードだけ再取得できるようにする。bytes==0 は溢れ（情報欠落）なので監視ルート
+            // 自身を入れ、ルートからの再同期を促す。リスト監視（None）は解析せず通知に集約する。
+            if let Some(set) = &changes {
+                if bytes == 0 {
+                    if let Ok(mut g) = set.lock() {
+                        g.insert(root.clone());
+                    }
+                } else {
+                    let dirs = parse_changed_parent_dirs(&buf, bytes as usize, &root);
+                    if !dirs.is_empty()
+                        && let Ok(mut g) = set.lock()
+                    {
+                        g.extend(dirs);
+                    }
+                }
+            }
             io_pending = false;
             pending_change = true;
         } else if wait == WAIT_TIMEOUT {
@@ -235,4 +278,46 @@ fn watch_loop(dir_raw: isize, stop_raw: isize, hwnd_raw: isize, msg: u32, token:
         let _ = CloseHandle(io_event);
         let _ = CloseHandle(dir);
     }
+}
+
+/// `ReadDirectoryChangesW` が書き込んだ `FILE_NOTIFY_INFORMATION` 列を走査し、変更された各
+/// エントリの「親ディレクトリ」絶対パスの集合を返す。`buf` は DWORD 整列の生バッファ、`bytes`
+/// は実際に書き込まれたバイト数、`root` は監視ルート（相対パスの起点）。
+///
+/// 各エントリの `FileName` は監視ルートからの相対パス（バックスラッシュ区切り）。ツリーは
+/// 「直下の子リストが変わったノード」だけ再取得すれば足りるので、子リストを変える **作成/削除/
+/// リネーム** のみを対象にし、既存エントリの **`FILE_ACTION_MODIFIED`（mtime/サイズ/属性変更）は
+/// 除外**する。これを含めると、子ディレクトリ配下の変更で親ディレクトリの mtime が更新されたとき
+/// に親まで再取得対象になり、`set_children` で展開中の子ノードが畳まれてしまう (#537)。
+fn parse_changed_parent_dirs(buf: &[u32], bytes: usize, root: &Path) -> HashSet<PathBuf> {
+    let mut dirs = HashSet::new();
+    let base = buf.as_ptr() as *const u8;
+    let mut offset = 0usize;
+    loop {
+        if offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() > bytes {
+            break;
+        }
+        // SAFETY: offset はバッファ範囲内で、FILE_NOTIFY_INFORMATION は DWORD 整列。
+        let info = unsafe { &*(base.add(offset) as *const FILE_NOTIFY_INFORMATION) };
+        // 既存エントリの内容変更（mtime/サイズ/属性）は子リストを変えないので親を再取得しない。
+        if info.Action != FILE_ACTION_MODIFIED {
+            let name_len = info.FileNameLength as usize / std::mem::size_of::<u16>();
+            let name_ptr = info.FileName.as_ptr();
+            // SAFETY: FileName は FileNameLength バイト分の UTF-16 列がバッファ内に連続する。
+            let name = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
+            let rel = String::from_utf16_lossy(name);
+            if !rel.is_empty() {
+                let abs = root.join(&rel);
+                if let Some(parent) = abs.parent() {
+                    dirs.insert(parent.to_path_buf());
+                }
+            }
+        }
+        let next = info.NextEntryOffset as usize;
+        if next == 0 {
+            break;
+        }
+        offset += next;
+    }
+    dirs
 }
