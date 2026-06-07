@@ -117,6 +117,10 @@ pub const ILVN_BACKSPACE: u32 = 0x1B06;
 /// [`ItemListView::select_node`] では送出しない（ナビのループ防止）。
 pub const ILVN_TREE_SELECTION_CHANGED: u32 = 0x1B07;
 
+/// ツリーモードでユーザー操作により展開/折りたたみ状態が変わった (#537)。親はツリー監視 watcher を
+/// 現在の展開状態へ再追従させる（折りたたまれたノードの監視を停止する）。
+pub const ILVN_TREE_EXPANSION_CHANGED: u32 = 0x1B08;
+
 /// スクロール停止を検出する `SetTimer` の ID。
 const SCROLL_END_TIMER_ID: usize = 1;
 /// 最後のスクロール操作から `ILVN_SCROLL_END` を送るまでの遅延（ミリ秒）。
@@ -238,6 +242,10 @@ struct ViewState {
     /// ユーザー操作で選択ノードが変わったときだけ通知するための差分検出に使う。
     /// プログラム的な [`ItemListView::select_node`] でも更新し、直後の重複通知を防ぐ。
     last_selected_node: Option<usize>,
+    /// ユーザー操作で展開/折りたたみ状態が変わったことを親へ通知すべきか (#537)。`on_tree_toggle`
+    /// で立て、借用解放後に `notify_tree_expansion_changed_if_pending` が `ILVN_TREE_EXPANSION_CHANGED`
+    /// を送る。受信側はツリー監視 watcher を展開状態へ再追従（折りたたみで停止）させる。
+    pending_expansion_changed: bool,
 }
 
 impl ViewState {
@@ -410,6 +418,7 @@ impl ItemListView {
             mode,
             pending_expand: None,
             last_selected_node: None,
+            pending_expansion_changed: false,
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -1339,6 +1348,8 @@ unsafe extern "system" fn wnd_proc(
                 }
                 // 借用を手放してからツリー展開要求（遅延 populate）を親へ通知する。
                 notify_expand_if_pending(hwnd);
+                // 展開/折りたたみ状態が変わったらツリー監視の再追従を親へ通知する (#537)。
+                notify_tree_expansion_changed_if_pending(hwnd);
                 // ツリーモードで選択ノードが変わったら親へ通知（ナビゲーション駆動）。
                 notify_tree_select_if_changed(hwnd);
                 // クリック（Shift 範囲選択等）でフォーカス追従スクロールが起き得るため通知。
@@ -1380,6 +1391,7 @@ unsafe extern "system" fn wnd_proc(
                     handle_dblclick(hwnd, state, x, y);
                 }
                 notify_expand_if_pending(hwnd);
+                notify_tree_expansion_changed_if_pending(hwnd);
                 notify_tree_select_if_changed(hwnd);
                 notify_viewport_changed(hwnd);
                 // List モードのダブルクリックは行の活性化（フォルダ進入・実行）を親へ通知する。
@@ -1405,6 +1417,8 @@ unsafe extern "system" fn wnd_proc(
                 }
                 // 借用を手放してからツリー展開要求（遅延 populate）を親へ通知する。
                 notify_expand_if_pending(hwnd);
+                // 展開/折りたたみ状態が変わったらツリー監視の再追従を親へ通知する (#537)。
+                notify_tree_expansion_changed_if_pending(hwnd);
                 // 矢印キーでの選択ノード移動を親へ通知（ナビゲーション駆動）。
                 notify_tree_select_if_changed(hwnd);
                 // 矢印・PageUp/Down 等でスクロールし可視範囲が変わり得るため通知。
@@ -1756,6 +1770,8 @@ fn on_tree_toggle(hwnd: HWND, state: &mut ViewState, index: usize, select: bool)
         restore_selection_to_node(state, prev_selected);
     }
     state.pending_expand = pending;
+    // 展開状態が変わったので、借用解放後にツリー監視の再追従（折りたたみ停止含む）を親へ通知する。
+    state.pending_expansion_changed = true;
     update_scrollbar(hwnd, state);
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
@@ -1804,6 +1820,21 @@ fn notify_expand_if_pending(hwnd: HWND) {
         }
     }
     notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_EXPAND_NEEDED);
+}
+
+/// `pending_expansion_changed` が立っていれば親へ `ILVN_TREE_EXPANSION_CHANGED` を送る (#537)。
+/// `ViewState` の借用を必ず手放してから呼ぶこと（親ハンドラが reconcile で再借用するため）。
+fn notify_tree_expansion_changed_if_pending(hwnd: HWND) {
+    {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        if !state.pending_expansion_changed {
+            return;
+        }
+        state.pending_expansion_changed = false;
+    }
+    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_TREE_EXPANSION_CHANGED);
 }
 
 /// 仮想キーコードをキーボード操作へ変換し選択状態へ反映する。

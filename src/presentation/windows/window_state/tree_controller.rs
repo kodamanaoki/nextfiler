@@ -944,8 +944,15 @@ impl TreeController {
             if applied.iter().any(|a| dir.starts_with(a)) {
                 continue;
             }
-            // 現在ツリーにロード済み（可視 or 展開済み）のノードだけ更新する。
-            if Self::find_tree_item_by_path(state, &dir).is_some() {
+            // 現在「展開中」のノードだけ更新する。折りたたみ済みノードは子が不可視で更新不要な上、
+            // refresh_tree_path の expand_node がユーザーの閉じたノードを開き直してしまうため除外する。
+            let expanded = Self::find_tree_item_by_virtual_path(
+                state,
+                &VirtualPath::from_string(&dir.to_string_lossy()),
+            )
+            .zip(state.ui.tree_view_state.view.as_ref())
+            .is_some_and(|(h, tv)| tv.is_node_expanded(h));
+            if expanded {
                 Self::refresh_tree_path(state, &dir);
                 applied.push(dir);
             }

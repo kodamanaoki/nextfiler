@@ -10,7 +10,8 @@
 
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::itemviews::item_list_view::{
-    ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_TREE_SELECTION_CHANGED, ILVN_VIEWPORT_CHANGED,
+    ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_TREE_EXPANSION_CHANGED, ILVN_TREE_SELECTION_CHANGED,
+    ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::windows::window_state::tree_controller::{
     ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
@@ -44,6 +45,10 @@ pub unsafe fn handle(
         Some(LRESULT(0))
     } else if code == ILVN_EXPAND_NEEDED {
         handle_expand_needed(state, window);
+        Some(LRESULT(0))
+    } else if code == ILVN_TREE_EXPANSION_CHANGED {
+        // 展開/折りたたみでツリー監視 watcher を再追従させる（折りたたみで停止）(#537)。
+        TreeController::reconcile_tree_watchers(state, window);
         Some(LRESULT(0))
     } else if code == ILVN_VIEWPORT_CHANGED {
         // スクロール/リサイズで可視範囲が変わった。新たに可視になったノードのアイコンを
