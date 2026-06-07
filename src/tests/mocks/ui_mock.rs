@@ -282,6 +282,9 @@ impl TreeViewOperation for MockTreeView {
     fn is_node_expanded(&self, _: usize) -> bool {
         false
     }
+    fn is_node_visible(&self, _: usize) -> bool {
+        false
+    }
     fn reset_node_children(&self, _: usize) {}
     fn expand_node(&self, _: usize) {}
     fn collapse_node(&self, _: usize) {}

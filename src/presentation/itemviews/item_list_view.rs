@@ -653,6 +653,14 @@ impl ItemListView {
             .is_some_and(|t| t.is_node_expanded(node))
     }
 
+    /// ノード `node` が可視ツリー上に存在するか（全祖先が展開済み。ビューポート可視とは別 #537）。
+    pub fn is_node_visible(&self, node: usize) -> bool {
+        unsafe { state_mut(self.handle) }
+            .and_then(|s| s.model.as_deref())
+            .and_then(|m| m.as_tree())
+            .is_some_and(|t| t.visible_index_of(node).is_some())
+    }
+
     /// 現在ユーザー選択（フォーカス）されているノードハンドル。ネイティブ TreeView の
     /// `get_selected_item` 相当。
     pub fn selected_node(&self) -> Option<usize> {
@@ -1128,6 +1136,9 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     }
     fn is_node_expanded(&self, node: usize) -> bool {
         self.is_node_expanded(node)
+    }
+    fn is_node_visible(&self, node: usize) -> bool {
+        self.is_node_visible(node)
     }
     fn reset_node_children(&self, node: usize) {
         self.reset_node_children(node);

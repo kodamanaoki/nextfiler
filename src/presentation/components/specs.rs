@@ -102,6 +102,9 @@ pub trait TreeViewOperation {
     fn is_node_loaded(&self, node: usize) -> bool;
     /// ノード `node` が現在展開されているか（ツリー監視の対象収集に使う #537）。
     fn is_node_expanded(&self, node: usize) -> bool;
+    /// ノード `node` が可視ツリー上に存在するか（＝全祖先が展開済み。ビューポート可視とは別）。
+    /// ツリー監視は「可視ツリー上かつ展開中」のノードだけを対象にする (#537)。
+    fn is_node_visible(&self, node: usize) -> bool;
     /// ノード `node` を「未展開・未ロード・子なし」へ戻す（クラウドルート refresh 用）。
     fn reset_node_children(&self, node: usize);
     /// ノード `node` をプログラム的に展開する（子取得は駆動側が別途行う）。

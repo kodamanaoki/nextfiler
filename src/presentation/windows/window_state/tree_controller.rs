@@ -864,9 +864,13 @@ impl TreeController {
                 .item_map
                 .iter()
                 .filter(|(node, vpath)| {
-                    // 展開中の実ローカルディレクトリのみ（疑似 Physical パス
-                    // = sharepoint-root:// 等は is_absolute=false で除外される）。
+                    // 「可視ツリー上に存在し（全祖先が展開済み）かつ展開中」の実ローカル
+                    // ディレクトリのみ。親を折りたたむとモデルは子孫の expanded フラグを保持した
+                    // まま不可視化するため、is_node_expanded だけでは折りたたんだサブツリー配下の
+                    // 監視が残る。is_node_visible で可視ツリー上に限定して不要監視を停止する。
+                    // 疑似 Physical パス（sharepoint-root:// 等）は is_absolute=false で除外。
                     matches!(vpath, VirtualPath::Physical(p) if p.is_absolute())
+                        && tv.is_node_visible(**node)
                         && tv.is_node_expanded(**node)
                 })
                 .filter_map(|(_, vpath)| vpath.as_physical_path().cloned())
