@@ -100,6 +100,8 @@ pub trait TreeViewOperation {
     fn node_text(&self, node: usize) -> Option<String>;
     /// ノード `node` が子取得済みか（未ロードのコンテナ展開時に遅延ロードが要る判定）。
     fn is_node_loaded(&self, node: usize) -> bool;
+    /// ノード `node` が現在展開されているか（ツリー監視の対象収集に使う #537）。
+    fn is_node_expanded(&self, node: usize) -> bool;
     /// ノード `node` を「未展開・未ロード・子なし」へ戻す（クラウドルート refresh 用）。
     fn reset_node_children(&self, node: usize);
     /// ノード `node` をプログラム的に展開する（子取得は駆動側が別途行う）。

@@ -360,7 +360,7 @@ mod tests {
                 roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
                 panels: Vec::new(),
                 dir_watchers: Vec::new(),
-                tree_watcher: None,
+                tree_watch: Default::default(),
             },
             services: WindowServices {
                 job_manager: None,

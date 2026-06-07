@@ -202,8 +202,8 @@ impl TreeController {
             }
         }
 
-        // 表示中ドライブのローカルサブツリー再帰監視 (#537) を張り替える。
-        Self::reattach_tree_watcher(state, hwnd);
+        // ツリーのローカルディレクトリ監視 (#537) を現在の展開状態へ追従させる。
+        Self::reconcile_tree_watchers(state, hwnd);
     }
 
     /// 指定された `(fs, path)` で `h_item` の子要素展開ジョブを Concurrent レーンに投入する。
@@ -576,6 +576,9 @@ impl TreeController {
         // HTREEITEM 経由でアイコンを差し替える（#477）。
         Self::submit_role_resolves_for_children(state, h_item);
 
+        // 新たに展開されたローカルノードに監視を張る (#537)。
+        Self::reconcile_tree_watchers(state, hwnd);
+
         // sync_tree_with_current_path が非同期読み込み待ちで中断していた場合、
         // 子の挿入が完了したのでリトライする。take() でフラグをクリアしてから呼ぶ。
         if state
@@ -842,80 +845,75 @@ impl TreeController {
         }
     }
 
-    /// ツリーのローカルサブツリー再帰監視 (#537) を現在の表示ドライブへ張り替える。
+    /// ツリーのローカルディレクトリ監視 (#537) を現在の展開状態へ追従させる。
     ///
-    /// アクティブペインの表示中パスが `Physical` なら、そのドライブルート（`C:\` 等）を 1 点だけ
-    /// `bWatchSubtree=TRUE` で再帰監視する。既に同一ルートを監視中なら no-op、非ローカル表示時は
-    /// 監視を解除する。`sync_tree_with_current_path`（URL 追従）から呼ぶ。
-    pub fn reattach_tree_watcher(state: &mut WindowState, window: HWND) {
-        use crate::presentation::windows::window_state::state::ActiveTreeWatcher;
+    /// 望ましい監視対象 = 「現在展開中のローカルディレクトリノード」のパス集合。各ノードを
+    /// 非再帰（`bWatchSubtree=FALSE`）で監視し、その直下の作成/削除/リネームを検知する。
+    /// 不要になった監視（折りたたみ・別ルート移動）は `Drop` で停止し、新たに展開された
+    /// ノードには監視を張る。`sync_tree_with_current_path`（URL 追従）と展開完了から呼ぶ。
+    pub fn reconcile_tree_watchers(state: &mut WindowState, window: HWND) {
+        // 望ましい監視対象パスを収集する。ビュー無しなら全停止。
+        let desired: std::collections::HashSet<PathBuf> = {
+            let Some(tv) = &state.ui.tree_view_state.view else {
+                state.ui.tree_watch.watchers.clear();
+                return;
+            };
+            state
+                .ui
+                .tree_view_state
+                .item_map
+                .iter()
+                .filter(|(node, vpath)| {
+                    // 展開中の実ローカルディレクトリのみ（疑似 Physical パス
+                    // = sharepoint-root:// 等は is_absolute=false で除外される）。
+                    matches!(vpath, VirtualPath::Physical(p) if p.is_absolute())
+                        && tv.is_node_expanded(**node)
+                })
+                .filter_map(|(_, vpath)| vpath.as_physical_path().cloned())
+                .collect()
+        };
 
-        let new_root = state
+        // 不要になった監視を停止（Drop でスレッド終了）。
+        state
             .ui
-            .pane_manager
-            .panes
-            .get(state.ui.pane_manager.active_pane_index)
-            .and_then(|p| {
-                p.active_tab()
-                    .navigator
-                    .get_current_path()
-                    .as_physical_path()
-            })
-            // ドライブルート（ancestors の最上位 = `C:\`）を監視ルートにする。
-            .and_then(|p| p.ancestors().last().map(Path::to_path_buf));
+            .tree_watch
+            .watchers
+            .retain(|path, _| desired.contains(path));
 
-        match new_root {
-            Some(root) => {
-                // 同一ルートを既に監視中なら張り替えない。
-                if let Some(active) = &state.ui.tree_watcher
-                    && active.root == root
-                {
-                    return;
-                }
-                // 旧監視を停止してから新規装着する（生成失敗時は監視なしへフォールバック）。
-                state.ui.tree_watcher = None;
-                let changes = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-                let msg = windows::Win32::UI::WindowsAndMessaging::WM_APP
-                    + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_FS_CHANGED;
-                match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
-                    &root,
-                    window,
-                    msg,
-                    0,
-                    true,
-                    Some(changes.clone()),
-                ) {
-                    Ok(watcher) => {
-                        state.ui.tree_watcher = Some(ActiveTreeWatcher {
-                            root,
-                            watcher,
-                            changes,
-                        });
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to recursively watch tree root {:?}: {}", root, e);
-                    }
-                }
+        // 新規に必要な監視を張る（非再帰・共有 changes、生成失敗は監視なしへフォールバック）。
+        let changes = state.ui.tree_watch.changes.clone();
+        let msg = windows::Win32::UI::WindowsAndMessaging::WM_APP
+            + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_FS_CHANGED;
+        for path in desired {
+            if state.ui.tree_watch.watchers.contains_key(&path) {
+                continue;
             }
-            None => {
-                // 非ローカル表示: ツリー監視を解除する。
-                state.ui.tree_watcher = None;
+            match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
+                &path,
+                window,
+                msg,
+                0,
+                Some(changes.clone()),
+            ) {
+                Ok(watcher) => {
+                    state.ui.tree_watch.watchers.insert(path, watcher);
+                }
+                Err(e) => {
+                    log::warn!("Failed to watch tree node {:?}: {}", path, e);
+                }
             }
         }
     }
 
-    /// ツリー再帰監視 (#537) の変更通知を処理する。監視スレッドが蓄積した「変更された親
+    /// ツリー監視 (#537) の変更通知を処理する。各 watcher が蓄積した「変更された親
     /// ディレクトリ」集合をドレインし、現在ツリーにロード済みのノードだけを再取得する。
     ///
     /// 浅いパスから処理し、既に再取得した祖先の配下にある子孫はスキップする
     /// （`refresh_tree_path` は対象ノードの子を総入れ替えして深い展開を畳むため、祖先の再取得が
-    /// 子孫の再取得を内包する）。バッファ溢れ時は監視ルートが集合に入るため、ルートから再同期する。
+    /// 子孫の再取得を内包する）。バッファ溢れ時は監視ディレクトリ自身が集合に入る。
     pub fn handle_tree_fs_change(state: &mut WindowState, hwnd: HWND) {
         let mut dirs: Vec<PathBuf> = {
-            let Some(active) = &state.ui.tree_watcher else {
-                return;
-            };
-            let Ok(mut guard) = active.changes.lock() else {
+            let Ok(mut guard) = state.ui.tree_watch.changes.lock() else {
                 return;
             };
             guard.drain().collect()

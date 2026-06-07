@@ -12,15 +12,15 @@
 //! 停止イベントを発火し、ワーカースレッド側で `CancelIoEx` → ハンドル解放 → スレッド終了
 //! まで確実に行う（ハンドルリーク無し）。
 //!
-//! # 再帰監視（Issue #537）
+//! # 変更パスの収集（Issue #537）
 //!
-//! `recursive = true` で `bWatchSubtree = TRUE` のサブツリー再帰監視になる。ツリービューの
-//! ように「どのノードを更新すべきか」を知る必要がある呼び出し側は、`changes`
-//! （`Arc<Mutex<HashSet<PathBuf>>>`）を渡すと、ワーカースレッドが `FILE_NOTIFY_INFORMATION`
+//! ツリービューのように「どのノードを更新すべきか」を知る必要がある呼び出し側は、`changes`
+//! （`Arc<Mutex<HashSet<PathBuf>>>`）を渡す。するとワーカースレッドが `FILE_NOTIFY_INFORMATION`
 //! を解析して「変更されたエントリの親ディレクトリ」の絶対パスを集合へ蓄積する。受信側は通知
-//! を受けたら集合をドレインし、該当ノードだけを再取得できる。バッファ溢れ時は監視ルート自身を
-//! 集合へ入れ、ルートからの再同期を促す。`changes = None`（リスト監視 #536）のときは従来どおり
-//! 解析せず「変化あり」だけを通知する。
+//! を受けたら集合をドレインし、該当ノードだけを再取得できる。バッファ溢れ時は監視フォルダー
+//! 自身を集合へ入れ、再同期を促す。`changes = None`（リスト監視 #536）のときは従来どおり解析
+//! せず「変化あり」だけを通知する。いずれも `bWatchSubtree=FALSE` の非再帰監視で、ツリーは
+//! 展開中ノードごとに浅い監視を張ることで再帰監視のコストを避ける。
 //!
 //! [`VirtualPath::Physical`]: crate::domain::virtual_path::VirtualPath::Physical
 
@@ -70,10 +70,9 @@ unsafe impl Send for DirectoryWatcher {}
 unsafe impl Sync for DirectoryWatcher {}
 
 impl DirectoryWatcher {
-    /// `path` フォルダーの監視を開始する。変更検知時に `PostMessageW(hwnd, msg,
+    /// `path` フォルダーの非再帰監視を開始する。変更検知時に `PostMessageW(hwnd, msg,
     /// WPARAM(token), 0)` を送る。`token` は受信側が対象（ペイン等）を識別するための値。
     ///
-    /// - `recursive`: `true` で `bWatchSubtree = TRUE` のサブツリー再帰監視。
     /// - `changes`: `Some` のとき、変更されたエントリの親ディレクトリ絶対パスを集合へ蓄積する
     ///   （ツリー更新用）。`None`（リスト監視）では解析せず通知のみ。
     ///
@@ -84,7 +83,6 @@ impl DirectoryWatcher {
         hwnd: windows::Win32::Foundation::HWND,
         msg: u32,
         token: usize,
-        recursive: bool,
         changes: Option<Arc<Mutex<HashSet<PathBuf>>>>,
     ) -> windows::core::Result<Self> {
         let root = path.to_path_buf();
@@ -125,9 +123,7 @@ impl DirectoryWatcher {
         let hwnd_raw = hwnd.0 as isize;
 
         let thread = std::thread::spawn(move || {
-            watch_loop(
-                dir_raw, stop_raw, hwnd_raw, msg, token, recursive, root, changes,
-            );
+            watch_loop(dir_raw, stop_raw, hwnd_raw, msg, token, root, changes);
         });
 
         Ok(Self {
@@ -161,7 +157,6 @@ fn watch_loop(
     hwnd_raw: isize,
     msg: u32,
     token: usize,
-    recursive: bool,
     root: PathBuf,
     changes: Option<Arc<Mutex<HashSet<PathBuf>>>>,
 ) {
@@ -205,7 +200,7 @@ fn watch_loop(
                     dir,
                     buf.as_mut_ptr().cast(),
                     buf_len,
-                    recursive, // bWatchSubtree（true=再帰 #537 / false=非再帰 #536）
+                    false, // bWatchSubtree = FALSE（非再帰）
                     NOTIFY_FILTER,
                     None,
                     Some(&mut overlapped),
