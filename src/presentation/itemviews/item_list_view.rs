@@ -227,9 +227,10 @@ struct ViewState {
     /// システムリストを複製して所有し、以降の描画はこの複製（システムアイコンを内包する上位集合）を
     /// 使う。`Drop` で破棄する。
     custom_image_list: Option<HIMAGELIST>,
-    /// 非同期に解決された実アイコン（表示順 index → iIcon）。
+    /// 非同期に解決された実アイコン（**安定 ID（source index）** → iIcon, #548）。
     /// 列挙直後はモデルの仮アイコンで描画し、[roles_updater](crate::application::roles_updater)
-    /// が解決した値をここへ上書き保持する。`set_model` でクリアする。
+    /// が解決した値をここへ上書き保持する。差分で表示 index がずれても安定 ID キーなので誤適用
+    /// しない。`set_model` でクリアする。
     icon_overrides: HashMap<usize, i32>,
     /// スクロール中か（`ILVN_SCROLL_BEGIN`/`END` の二重送出防止）。
     scrolling: bool,
@@ -831,14 +832,24 @@ impl ItemListView {
 
     /// 非同期に解決された実アイコンを 1 行へ反映する（解決完了時に親から呼ぶ）。
     ///
-    /// ネイティブ ListView の `set_list_view_icon`（`LVM_SETITEMW`）相当。override へ
-    /// 保存し、その行だけを `InvalidateRect` して部分再描画する。
-    pub fn apply_resolved_icon(&self, index: usize, icon: i32) {
+    /// ネイティブ ListView の `set_list_view_icon`（`LVM_SETITEMW`）相当。`source_id` は
+    /// モデルの安定 ID（[`ItemModel::stable_id`]）で、差分で表示 index がずれても正しい行へ
+    /// 反映できる (#548)。override へ保存し、可視範囲のみ走査して該当行を部分再描画する。
+    pub fn apply_resolved_icon(&self, source_id: usize, icon: i32) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        state.icon_overrides.insert(index, icon);
-        invalidate_row(self.handle, state, index);
+        state.icon_overrides.insert(source_id, icon);
+        // 可視範囲だけ走査して source_id の現在行を invalidate（O(viewport)）。
+        // 不可視ならアイコンは override に保持され、スクロールで可視化時に描画される。
+        let (start, end) = state.layouter.visible_range();
+        let model = state.model.as_deref();
+        for i in start..end {
+            if model.and_then(|m| m.stable_id(i)) == Some(source_id) {
+                invalidate_row(self.handle, state, i);
+                break;
+            }
+        }
     }
 
     // ========================================================
@@ -2182,9 +2193,13 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     let icon_y = row_y + (row_h - icon_h) / 2;
                     // 実 HICON を取り出し DrawIconEx で icon_w×icon_h（ウィンドウ DPI 基準）へ
                     // スケール描画する。GDI の補間が効き、ソースサイズに関わらず欠けずに収まる。
+                    // 解決済み override は安定 ID（source index）キー。差分で表示 index が
+                    // ずれても正しいアイテムのアイコンを引く (#548)。ツリーは stable_id 既定が
+                    // index 恒等で icon_overrides は空のため placeholder（data() 畳み込み済み）を使う。
+                    let icon_key = model.stable_id(index).unwrap_or(index);
                     let icon = ImageList_GetIcon(
                         image_list,
-                        effective_icon(&state.icon_overrides, index, roles.icon_index),
+                        effective_icon(&state.icon_overrides, icon_key, roles.icon_index),
                         ILD_TRANSPARENT,
                     );
                     if !icon.is_invalid() {

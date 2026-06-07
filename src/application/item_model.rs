@@ -82,6 +82,23 @@ pub trait ItemModel {
     /// 表示順 `index` のアイテムの展開状態を設定する。
     fn set_expanded(&mut self, index: usize, expanded: bool);
 
+    // ---- 安定キー（source index）変換（#548 差分更新）----
+    //
+    // ビューの解決済みアイコン (`icon_overrides`) や roles_updater の resolved/in_flight を、
+    // 差分で表示 index がずれても誤適用しないよう「安定 ID」で扱うための変換。フラットモデルは
+    // source index（アリーナ ID）を、ツリーは既定（表示 index 恒等）を返す（ツリーは別途 node
+    // ハンドルと `data()` 畳み込みで解決アイコンを保持するため icon_overrides を使わない）。
+
+    /// 表示順 `index` の安定 ID を返す。フラットモデルは source index、既定は `index` 恒等。
+    fn stable_id(&self, index: usize) -> Option<usize> {
+        Some(index)
+    }
+
+    /// 安定 ID `id` の現在の表示順 index を返す。フラットモデルのみ実装、既定は `None`。
+    fn visible_index_of(&self, _id: usize) -> Option<usize> {
+        None
+    }
+
     // ---- ツリー遅延 populate のフック（フラットモデルは既定で no-op）----
     //
     // ビューはモデルを `Box<dyn ItemModel>` として 1 つだけ所有するため、ツリーの遅延ロードに
@@ -117,6 +134,12 @@ pub trait ItemModel {
 
     /// ツリーモデルなら `&mut TreeItemModel` を返す（フラットモデルは `None`）。
     fn as_tree_mut(&mut self) -> Option<&mut crate::application::tree_item_model::TreeItemModel> {
+        None
+    }
+
+    /// フラットモデルなら `&mut FileItemModel` を返す（ツリーモデルは `None`）。
+    /// ビューの `apply_diff` が変更系メソッド（insert/remove/update/rename）を呼ぶための down-cast (#548)。
+    fn as_flat_mut(&mut self) -> Option<&mut FileItemModel> {
         None
     }
 }
@@ -363,6 +386,19 @@ impl ItemModel for FileItemModel {
         let src_idx = self.source_index(index)?;
         let item = &self.items()[src_idx];
         Some(self.roles_for(item, src_idx))
+    }
+
+    fn stable_id(&self, index: usize) -> Option<usize> {
+        // フラットモデルの安定 ID は source index（アリーナ ID）。差分で表示 index がずれても不変。
+        self.source_index(index)
+    }
+
+    fn visible_index_of(&self, id: usize) -> Option<usize> {
+        self.order.iter().position(|&aid| aid == id)
+    }
+
+    fn as_flat_mut(&mut self) -> Option<&mut FileItemModel> {
+        Some(self)
     }
 
     fn sort_role(&self) -> SortRole {
@@ -624,6 +660,27 @@ mod tests {
         // "c" は表示 index 1 へ前詰めされるが source index は 2 のまま。
         assert_eq!(model.data(1).unwrap().name, "c");
         assert_eq!(model.source_index(1), sid_c_before);
+    }
+
+    #[test]
+    fn stable_id_and_visible_index_track_item_across_diff() {
+        // 安定 ID（source index）が差分で表示 index がずれても同一アイテムを指す。
+        let items = vec![
+            item("a", FileType::File, 0, 0),
+            item("b", FileType::File, 0, 0),
+            item("c", FileType::File, 0, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        let sid_c = model.stable_id(2).unwrap(); // "c" の安定 ID
+        // 先頭に "0" を挿入 → "c" は表示 index 2→3 へずれるが安定 ID は不変。
+        model.insert_item(item("0", FileType::File, 0, 0));
+        assert_eq!(model.data(3).unwrap().name, "c");
+        assert_eq!(model.stable_id(3), Some(sid_c));
+        assert_eq!(model.visible_index_of(sid_c), Some(3));
+        // "a" を削除 → "c" は表示 index 3→2 へ戻るが安定 ID は不変。
+        model.remove_item("a");
+        assert_eq!(model.data(2).unwrap().name, "c");
+        assert_eq!(model.visible_index_of(sid_c), Some(2));
     }
 
     #[test]

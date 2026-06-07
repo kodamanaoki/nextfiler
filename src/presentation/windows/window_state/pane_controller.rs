@@ -156,6 +156,10 @@ impl PaneController {
         };
         let tab = pane.active_tab();
         let view_id = tab.view_id;
+        // seed は新規列挙時のみ呼ばれ、このときモデルの order は恒等（表示 index == source index）。
+        // したがって `RoleItem.index = i` はそのまま安定 ID（source index）として機能し、解決結果の
+        // `apply_resolved_icon` / icon_overrides も同じ安定 ID で引ける (#548)。差分発生後の
+        // roles_updater の更新は再 seed ではなく増分適用で行う（CP-C）。
         let role_items: Vec<crate::application::roles_updater::RoleItem> = tab
             .current_items
             .iter()
