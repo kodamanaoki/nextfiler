@@ -17,6 +17,7 @@
 use crate::application::item_model::ItemModel;
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
+use crate::presentation::components::specs::{ListDiff, ListDiffApplied};
 use crate::presentation::icon_helper;
 use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
 use crate::presentation::itemviews::layouter::{Column, ColumnSpec, LayoutMetrics, Layouter};
@@ -852,6 +853,111 @@ impl ItemListView {
         }
     }
 
+    /// 1 件のファイルシステム差分をモデル・選択・スクロール・解決済みアイコンへ反映する (#548)。
+    ///
+    /// 全 `set_model` 置換ではなく該当アイテムだけを更新し、スクロール offset と選択（安定 ID
+    /// 基準）を保持する。フラットモデル以外（ツリー）や対象不在時は `None` を返す。受信側は戻り値の
+    /// 表示位置で `roles_updater` を増分更新する。
+    pub fn apply_diff(&self, diff: ListDiff) -> Option<ListDiffApplied> {
+        let state = unsafe { state_mut(self.handle) }?;
+
+        // 変更前の選択アイテムの安定 ID を退避（表示 index がずれても同一アイテムへ復元するため）。
+        let prev_sel_sid = state
+            .selection
+            .current()
+            .and_then(|i| state.model.as_deref().and_then(|m| m.stable_id(i)));
+
+        // モデルを変更し、`(結果, 解決アイコン override を破棄すべきか)` を得る。model 借用は
+        // このブロック内で完結させ、後段の icon_overrides / selection 借用と衝突させない。
+        let (applied, drop_override): (ListDiffApplied, bool) = {
+            let flat = state.model.as_deref_mut()?.as_flat_mut()?;
+            match diff {
+                ListDiff::Insert(item) => {
+                    let name = item.name.clone();
+                    // 既に同名があれば重複挿入を避け内容更新として扱う（ADDED の重複/競合救済）。
+                    if let Some(source_id) = flat.source_id_of(&name) {
+                        let (old_pos, new_pos) = flat.update_item(&name, item)?;
+                        (
+                            ListDiffApplied {
+                                old_pos: Some(old_pos),
+                                new_pos: Some(new_pos),
+                                source_id,
+                            },
+                            false,
+                        )
+                    } else {
+                        let pos = flat.insert_item(item);
+                        let source_id = flat.stable_id(pos)?;
+                        (
+                            ListDiffApplied {
+                                old_pos: None,
+                                new_pos: Some(pos),
+                                source_id,
+                            },
+                            false,
+                        )
+                    }
+                }
+                ListDiff::Remove(name) => {
+                    let source_id = flat.source_id_of(&name)?;
+                    let pos = flat.remove_item(&name)?;
+                    (
+                        ListDiffApplied {
+                            old_pos: Some(pos),
+                            new_pos: None,
+                            source_id,
+                        },
+                        true, // 削除アイテムの解決済みアイコンを破棄。
+                    )
+                }
+                ListDiff::Update { name, item } => {
+                    let source_id = flat.source_id_of(&name)?;
+                    let (old_pos, new_pos) = flat.update_item(&name, item)?;
+                    // 内容更新（サイズ/日時）ではアイコンは不変なので override は維持。
+                    (
+                        ListDiffApplied {
+                            old_pos: Some(old_pos),
+                            new_pos: Some(new_pos),
+                            source_id,
+                        },
+                        false,
+                    )
+                }
+                ListDiff::Rename { old_name, item } => {
+                    let source_id = flat.source_id_of(&old_name)?;
+                    let (old_pos, new_pos) = flat.rename_item(&old_name, item)?;
+                    // 拡張子が変わるとアイコンが変わり得るため override を破棄し再解決させる。
+                    (
+                        ListDiffApplied {
+                            old_pos: Some(old_pos),
+                            new_pos: Some(new_pos),
+                            source_id,
+                        },
+                        true,
+                    )
+                }
+            }
+        };
+
+        if drop_override {
+            state.icon_overrides.remove(&applied.source_id);
+        }
+
+        // 件数・選択・スクロールバーを更新。set_item_count は clamp_scroll のみでスクロール
+        // offset（px）を保持する。選択は安定 ID で同一アイテムへ復元する。
+        let count = state.model.as_deref().map_or(0, |m| m.count());
+        state.layouter.set_item_count(count);
+        state.selection.set_count(count);
+        if let Some(sid) = prev_sel_sid
+            && let Some(i) = state.model.as_deref().and_then(|m| m.visible_index_of(sid))
+        {
+            state.selection.select_single(i);
+        }
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+        Some(applied)
+    }
+
     // ========================================================
     // 選択 / フォーカス / チェックの公開 API（#480 Phase G-1）
     //
@@ -1044,8 +1150,11 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn set_model(&self, model: Box<dyn ItemModel>) {
         self.set_model(model);
     }
-    fn apply_resolved_icon(&self, index: usize, icon: i32) {
-        self.apply_resolved_icon(index, icon);
+    fn apply_resolved_icon(&self, source_id: usize, icon: i32) {
+        self.apply_resolved_icon(source_id, icon);
+    }
+    fn apply_diff(&self, diff: ListDiff) -> Option<ListDiffApplied> {
+        self.apply_diff(diff)
     }
     fn viewport_range(&self) -> ViewportRange {
         self.viewport_range()

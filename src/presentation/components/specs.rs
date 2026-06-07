@@ -17,6 +17,26 @@ use windows::Win32::UI::WindowsAndMessaging::HICON;
 /// `get_selected_item_index(es)` / `get_focused_item_index` / `remove_selection_and_focus` /
 /// `clear_all_selection_and_focus`）と、ファイル操作の対象となるチェック集合
 /// （`is_selected` ＝チェック判定 / `toggle_selection` / `select_all` / `has_any_checked`）。
+/// リスト差分更新（#548）の 1 操作。ファイル監視イベントを正規化した [`FileItem`] 単位の変更。
+pub enum ListDiff {
+    /// 追加（ソート順を保って挿入）。
+    Insert(FileItem),
+    /// 削除（名前で特定）。
+    Remove(String),
+    /// 内容更新（名前は不変、サイズ/更新日時のみ変化）。
+    Update { name: String, item: FileItem },
+    /// リネーム（`old_name` を `item`(新名/パス) へ）。
+    Rename { old_name: String, item: FileItem },
+}
+
+/// [`ListViewOperation::apply_diff`] の結果。受信側が `roles_updater` を増分更新するための表示
+/// 位置と安定 ID。`old_pos` は除去/移動元、`new_pos` は挿入/移動先の表示インデックス。
+pub struct ListDiffApplied {
+    pub old_pos: Option<usize>,
+    pub new_pos: Option<usize>,
+    pub source_id: usize,
+}
+
 pub trait ListViewOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
@@ -28,7 +48,13 @@ pub trait ListViewOperation {
     /// 表示するモデルを差し替える（一覧の反映）。ビューがモデルを所有する。
     fn set_model(&self, model: Box<dyn ItemModel>);
     /// 非同期に解決された実アイコンを 1 行へ反映する（`WM_APP_ROLE_RESOLVED` 受信時）。
-    fn apply_resolved_icon(&self, index: usize, icon: i32);
+    /// `source_id` はモデルの安定 ID（差分で表示 index がずれても正しい行へ反映, #548）。
+    fn apply_resolved_icon(&self, source_id: usize, icon: i32);
+    /// 1 件のファイルシステム差分をモデル・選択・スクロール・解決アイコンへ反映する (#548)。
+    /// フラットモデル以外や対象不在なら `None`。既定は no-op。
+    fn apply_diff(&self, _diff: ListDiff) -> Option<ListDiffApplied> {
+        None
+    }
     /// 現在の可視範囲（ロール解決の viewport 起動に使う）。
     fn viewport_range(&self) -> ViewportRange {
         ViewportRange::default()

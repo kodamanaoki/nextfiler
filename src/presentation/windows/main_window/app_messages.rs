@@ -616,17 +616,15 @@ pub unsafe fn handle(
         return Some(LRESULT(0));
     }
 
-    // ローカルフォルダー監視 (#536) が外部変更を検知したときの通知。WPARAM に対象ペイン
-    // index が載る。該当ペインをフル再列挙する（`navigate_refresh` が `in_flight_listing`
-    // 中はスキップするため、連続通知や自分の操作由来の二重 refresh は自然に集約される）。
+    // ローカルフォルダー監視が外部変更を検知したときの通知。WPARAM に対象ペイン index が載る。
+    // 監視スレッドが蓄積した FsEvent をドレインしてリストへ差分適用する (#548)。Overflow や
+    // 適用不能ケースは `apply_fs_events` 内でフル再列挙 (#536) へフォールバックする。
     let wm_app_fs_changed = WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_FS_CHANGED;
     if msg == wm_app_fs_changed {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
             let pane_idx = wparam.0;
-            if let Err(e) = PaneController::refresh_pane(state, pane_idx, None) {
-                log::error!("Failed to refresh pane {} on fs change: {}", pane_idx, e);
-            }
+            PaneController::apply_fs_events(state, pane_idx);
         }
         return Some(LRESULT(0));
     }

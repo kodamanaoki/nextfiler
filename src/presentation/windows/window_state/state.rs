@@ -113,6 +113,10 @@ pub struct UIState {
 pub struct ActiveDirWatcher {
     pub path: std::path::PathBuf,
     pub watcher: crate::infrastructure::directory_watcher::DirectoryWatcher,
+    /// 監視スレッドが蓄積する正規化済みファイルシステムイベント列 (#548)。`WM_APP_FS_CHANGED`
+    /// 受信時に受信側がドレインし、リストへ差分適用する（Overflow ならフル再列挙へフォールバック）。
+    pub events:
+        std::sync::Arc<std::sync::Mutex<Vec<crate::infrastructure::directory_watcher::FsEvent>>>,
 }
 
 /// ツリーに張る非再帰監視群 (#537)。展開中のローカルディレクトリごとに watcher を持ち、

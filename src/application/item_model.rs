@@ -274,6 +274,13 @@ impl FileItemModel {
             .position(|&aid| self.items[aid].name == name)
     }
 
+    /// 名前 `name` のアイテムの安定 ID（source index）を返す（#548 差分適用で削除/リネーム前に
+    /// 解決済みアイコンの override をクリーンするために使う）。
+    pub fn source_id_of(&self, name: &str) -> Option<usize> {
+        self.position_by_name(name)
+            .and_then(|pos| self.order.get(pos).copied())
+    }
+
     /// 1 件をソート順を保って挿入する。挿入後の表示インデックスを返す（#538）。
     pub fn insert_item(&mut self, item: FileItem) -> usize {
         let arena_id = self.items.len();
