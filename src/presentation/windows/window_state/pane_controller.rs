@@ -859,12 +859,19 @@ impl PaneController {
             .and_then(|s| s.as_ref())
             .map(|w| w.path.clone());
         let overflow = events.iter().any(|e| matches!(e, FsEvent::Overflow));
+
+        // フル再列挙へフォールバックする際の選択追従名 (#546)。フル再列挙は既定で選択を
+        // index 復元するため、リネームで名前が動くと同じ index が別ファイルを指してしまう。
+        // フォーカス中アイテムがこのバッチでリネームされていれば、その新名を載せて追従する。
+        let focused_name = Self::get_focused_item(state, pane_index).map(|i| i.name.clone());
+        let fallback_target = rename_follow_target(focused_name.as_deref(), &events);
+
         let (Some(dir), Some(watch_path)) = (dir, watch_path) else {
-            let _ = Self::refresh_pane(state, pane_index, None);
+            let _ = Self::refresh_pane(state, pane_index, fallback_target.as_deref());
             return;
         };
         if overflow || dir != watch_path {
-            let _ = Self::refresh_pane(state, pane_index, None);
+            let _ = Self::refresh_pane(state, pane_index, fallback_target.as_deref());
             return;
         }
 
@@ -882,7 +889,7 @@ impl PaneController {
                 FsEvent::Added(name) => match fs.get_item(&dir.join(&name)) {
                     Ok(item) => (ListDiff::Insert(item.clone()), Some(item)),
                     Err(_) => {
-                        let _ = Self::refresh_pane(state, pane_index, None);
+                        let _ = Self::refresh_pane(state, pane_index, fallback_target.as_deref());
                         return;
                     }
                 },
@@ -895,7 +902,7 @@ impl PaneController {
                         Some(item),
                     ),
                     Err(_) => {
-                        let _ = Self::refresh_pane(state, pane_index, None);
+                        let _ = Self::refresh_pane(state, pane_index, fallback_target.as_deref());
                         return;
                     }
                 },
@@ -909,7 +916,8 @@ impl PaneController {
                             Some(item),
                         ),
                         Err(_) => {
-                            let _ = Self::refresh_pane(state, pane_index, None);
+                            let _ =
+                                Self::refresh_pane(state, pane_index, fallback_target.as_deref());
                             return;
                         }
                     }
@@ -1288,6 +1296,29 @@ impl SelectionStrategy {
         }
     }
 }
+
+/// フォールバック再列挙時に選択を追従させる名前を決める純粋関数 (#546)。`focused` は
+/// フォーカス中アイテムの名前、`events` はこのデバウンスバッチの `FsEvent` 列。focused が
+/// このバッチでリネームされていれば、連鎖を辿った最終的な新名を返す（best-effort）。
+/// リネームが無い／focused が対象でない場合は `None` を返し、既存の index 復元動作に委ねる。
+fn rename_follow_target(
+    focused: Option<&str>,
+    events: &[crate::infrastructure::directory_watcher::FsEvent],
+) -> Option<String> {
+    use crate::infrastructure::directory_watcher::FsEvent;
+    let mut cur = focused?.to_string();
+    let mut renamed = false;
+    for ev in events {
+        if let FsEvent::Renamed { old_name, new_name } = ev
+            && *old_name == cur
+        {
+            cur = new_name.clone();
+            renamed = true;
+        }
+    }
+    renamed.then_some(cur)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1516,5 +1547,55 @@ mod tests {
 
         PaneController::set_dual_mode(&mut state, false, dummy_hwnd);
         assert_eq!(state.ui.pane_manager.panes.len(), 1);
+    }
+
+    // ---- rename_follow_target (#546) ----
+    use crate::infrastructure::directory_watcher::FsEvent;
+
+    fn renamed(old: &str, new: &str) -> FsEvent {
+        FsEvent::Renamed {
+            old_name: old.to_string(),
+            new_name: new.to_string(),
+        }
+    }
+
+    #[test]
+    fn rename_follow_target_follows_focused_rename() {
+        let events = vec![FsEvent::Added("x.txt".into()), renamed("a.txt", "b.txt")];
+        assert_eq!(
+            rename_follow_target(Some("a.txt"), &events),
+            Some("b.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn rename_follow_target_ignores_unrelated_rename() {
+        let events = vec![renamed("other.txt", "renamed.txt")];
+        // フォーカス中アイテムが対象でなければ None（index 復元動作を温存）。
+        assert_eq!(rename_follow_target(Some("a.txt"), &events), None);
+    }
+
+    #[test]
+    fn rename_follow_target_follows_chain() {
+        // デバウンス窓内で連鎖した場合は最終新名まで辿る。
+        let events = vec![renamed("a.txt", "b.txt"), renamed("b.txt", "c.txt")];
+        assert_eq!(
+            rename_follow_target(Some("a.txt"), &events),
+            Some("c.txt".to_string())
+        );
+    }
+
+    #[test]
+    fn rename_follow_target_none_without_rename() {
+        let events = vec![
+            FsEvent::Added("x.txt".into()),
+            FsEvent::Removed("y.txt".into()),
+        ];
+        assert_eq!(rename_follow_target(Some("a.txt"), &events), None);
+        // focused 自体が無い場合も None。
+        assert_eq!(
+            rename_follow_target(None, &[renamed("a.txt", "b.txt")]),
+            None
+        );
     }
 }
