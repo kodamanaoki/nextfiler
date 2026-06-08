@@ -120,6 +120,11 @@ pub trait TreeViewOperation {
     fn set_children(&self, node: usize, children: Vec<FileItem>) -> Vec<usize>;
     /// 展開済みノード `parent` へ子 `item` を 1 件追加し、そのハンドルを返す（既存子は保持）。
     fn append_child(&self, parent: usize, item: FileItem) -> Option<usize>;
+    /// `parent` の子 `child` を取り除く（ツリー差分更新の REMOVED 用 #549）。除去できたら `true`。
+    fn remove_child(&self, parent: usize, child: usize) -> bool;
+    /// `parent` の子 `child` の表示元データを `item` へ差し替え、表示位置を再ソートする
+    /// （ツリー差分更新の RENAMED 用 #549）。展開状態・子ノードは保持する。
+    fn update_child(&self, parent: usize, child: usize, item: FileItem);
     /// ノード `node` の直下の子ハンドル列（表示順）。
     fn node_children(&self, node: usize) -> Vec<usize>;
     /// ノード `node` の表示テキスト（`gdrive://{id}` 等パスと乖離する表示名も保持）。

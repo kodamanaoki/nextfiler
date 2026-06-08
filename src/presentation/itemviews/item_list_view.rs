@@ -795,6 +795,52 @@ impl ItemListView {
         self.invalidate();
     }
 
+    /// ノード `parent` の子 `child` を取り除く（ツリー差分更新の REMOVED 用 #549）。除去できたら
+    /// `true`。子削除で表示 index がズレても選択を同じノードへ維持する。
+    pub fn remove_child(&self, parent: usize, child: usize) -> bool {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return false;
+        };
+        let prev_selected = current_selected_node(state);
+        let (removed, count) = {
+            let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
+                return false;
+            };
+            let removed = tree.remove_child(parent, child);
+            (removed, tree.count())
+        };
+        if !removed {
+            return false;
+        }
+        state.layouter.set_item_count(count);
+        state.selection.set_count(count);
+        restore_selection_to_node(state, prev_selected);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+        true
+    }
+
+    /// ノード `parent` の子 `child` の表示元データを `item` へ差し替え、表示位置を再ソートする
+    /// （ツリー差分更新の RENAMED 用 #549）。並び替えで表示 index がズレても選択を同じノードへ維持する。
+    pub fn update_child(&self, parent: usize, child: usize, item: FileItem) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let prev_selected = current_selected_node(state);
+        let count = {
+            let Some(tree) = state.model.as_deref_mut().and_then(|m| m.as_tree_mut()) else {
+                return;
+            };
+            tree.update_child(parent, child, item);
+            tree.count()
+        };
+        state.layouter.set_item_count(count);
+        state.selection.set_count(count);
+        restore_selection_to_node(state, prev_selected);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
     /// カスタムアイコン（クラウドルートの SVG 等）を描画用イメージリストへ追加し、その iIcon を返す。
     /// 初回呼び出しでシステムイメージリストを複製して所有し、以降の描画はその複製を使う
     /// （ネイティブ TreeView の `add_icon_to_list` 相当）。複製に失敗した場合は -1 を返す。
@@ -1268,6 +1314,12 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     }
     fn append_child(&self, parent: usize, item: FileItem) -> Option<usize> {
         self.append_child(parent, item)
+    }
+    fn remove_child(&self, parent: usize, child: usize) -> bool {
+        self.remove_child(parent, child)
+    }
+    fn update_child(&self, parent: usize, child: usize, item: FileItem) {
+        self.update_child(parent, child, item);
     }
     fn node_children(&self, node: usize) -> Vec<usize> {
         self.node_children(node)

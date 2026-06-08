@@ -254,6 +254,40 @@ impl TreeItemModel {
         Some(idx)
     }
 
+    /// `parent` の子から `child` を取り除く（ツリー差分更新の REMOVED 用 #549）。除去できたら
+    /// `true`。`child` ノードはアリーナに残るが参照されなくなる（[`Self::reset_node_children`] と
+    /// 同じ方針）。可視リストを作り直す。`parent` の子でない/範囲外なら `false`。
+    pub fn remove_child(&mut self, parent: usize, child: usize) -> bool {
+        let Some(p) = self.nodes.get_mut(parent) else {
+            return false;
+        };
+        let Some(pos) = p.children.iter().position(|&c| c == child) else {
+            return false;
+        };
+        p.children.remove(pos);
+        self.rebuild_visible();
+        true
+    }
+
+    /// `parent` の子 `child` の表示元データを `item` へ差し替え、`parent` の子をソートし直して
+    /// 表示位置を再配置する（ツリー差分更新の RENAMED 用 #549）。`child` の展開状態・ロード状態・
+    /// 子ノードはそのまま保持する。可視リストを作り直す。`parent`/`child` が範囲外、または
+    /// `child` が `parent` の子でなければ何もしない。
+    pub fn update_child(&mut self, parent: usize, child: usize, item: FileItem) {
+        if parent >= self.nodes.len() || child >= self.nodes.len() {
+            return;
+        }
+        if !self.nodes[parent].children.contains(&child) {
+            return;
+        }
+        self.nodes[child].item = item;
+        // 表示順を保つため親の子をソートし直す。
+        let mut children = std::mem::take(&mut self.nodes[parent].children);
+        self.sort_order(&mut children);
+        self.nodes[parent].children = children;
+        self.rebuild_visible();
+    }
+
     /// ノード `node` を「未展開・未ロード・子なし」へ戻す（クラウドルートの refresh 用）。
     /// 旧子ノードはアリーナに残るが参照されなくなる。可視リストを作り直す。
     pub fn reset_node_children(&mut self, node: usize) {
@@ -596,6 +630,52 @@ mod tests {
         let kids = model.set_node_children(roots[0], vec![dir("a1")]);
         assert_eq!(model.visible_index_of(roots[1]), Some(2));
         assert_eq!(model.node_at_visible(1), Some(kids[0]));
+    }
+
+    #[test]
+    fn remove_child_drops_node_from_visible() {
+        let mut model = TreeItemModel::new(vec![dir("root")]);
+        let root = model.root_nodes()[0];
+        model.set_node_expanded(root, true);
+        let kids = model.set_node_children(root, vec![dir("a"), dir("b"), dir("c")]);
+        // kids は入力順（a, b, c）。表示も a, b, c。
+        assert_eq!(names(&model), vec!["root", "a", "b", "c"]);
+        // 真ん中の b を除去。
+        assert!(model.remove_child(root, kids[1]));
+        assert_eq!(names(&model), vec!["root", "a", "c"]);
+        // 子でないハンドルや範囲外は false。
+        assert!(!model.remove_child(root, kids[1]));
+        assert!(!model.remove_child(root, 999));
+    }
+
+    #[test]
+    fn update_child_renames_and_reorders() {
+        let mut model = TreeItemModel::new(vec![dir("root")]);
+        let root = model.root_nodes()[0];
+        model.set_node_expanded(root, true);
+        let kids = model.set_node_children(root, vec![dir("a"), dir("c")]);
+        assert_eq!(names(&model), vec!["root", "a", "c"]);
+        // a を z へリネーム → ソートで c の後ろへ再配置される。ハンドルは不変。
+        model.update_child(root, kids[0], dir("z"));
+        assert_eq!(names(&model), vec!["root", "c", "z"]);
+        assert_eq!(model.node_text(kids[0]).as_deref(), Some("z"));
+    }
+
+    #[test]
+    fn update_child_preserves_expansion_of_renamed_node() {
+        let mut model = TreeItemModel::new(vec![dir("root")]);
+        let root = model.root_nodes()[0];
+        model.set_node_expanded(root, true);
+        let kids = model.set_node_children(root, vec![dir("a"), dir("b")]);
+        // a を展開して子を入れる。
+        model.set_node_expanded(kids[0], true);
+        model.set_node_children(kids[0], vec![dir("a1")]);
+        assert_eq!(names(&model), vec!["root", "a", "a1", "b"]);
+        // a を c へリネーム → b の前のまま（c < b ではないので c は b の後ろ）。展開・子は保持。
+        model.update_child(root, kids[0], dir("c"));
+        assert_eq!(names(&model), vec!["root", "b", "c", "a1"]);
+        assert!(model.is_node_expanded(kids[0]));
+        assert!(model.is_node_loaded(kids[0]));
     }
 
     #[test]

@@ -784,7 +784,6 @@ impl PaneController {
                     window,
                     msg,
                     pane_index,
-                    None,
                     Some(events.clone()),
                 ) {
                     Ok(watcher) => {
