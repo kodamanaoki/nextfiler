@@ -270,6 +270,10 @@ impl TreeViewOperation for MockTreeView {
     fn append_child(&self, _: usize, _: crate::domain::file_system::FileItem) -> Option<usize> {
         None
     }
+    fn remove_child(&self, _: usize, _: usize) -> bool {
+        false
+    }
+    fn update_child(&self, _: usize, _: usize, _: crate::domain::file_system::FileItem) {}
     fn node_children(&self, _: usize) -> Vec<usize> {
         Vec::new()
     }

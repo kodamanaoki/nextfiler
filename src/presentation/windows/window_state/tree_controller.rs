@@ -5,6 +5,7 @@ use crate::domain::FileSystem;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::directory_watcher::FsEvent;
 use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::presentation::components::specs::TreeViewOperation;
 use std::path::{Path, PathBuf};
@@ -884,24 +885,31 @@ impl TreeController {
             .watchers
             .retain(|path, _| desired.contains(path));
 
-        // 新規に必要な監視を張る（非再帰・共有 changes、生成失敗は監視なしへフォールバック）。
-        let changes = state.ui.tree_watch.changes.clone();
+        // 新規に必要な監視を張る（非再帰・watcher ごとの専用 events 列、生成失敗は監視なしへ
+        // フォールバック）。各 watcher の監視ルート = 親ディレクトリパスなので、events が運ぶ
+        // 基底名はその直下の子の名前に直接対応する (#549)。
         let msg = windows::Win32::UI::WindowsAndMessaging::WM_APP
             + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_FS_CHANGED;
         for path in desired {
             if state.ui.tree_watch.watchers.contains_key(&path) {
                 continue;
             }
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
                 &path,
                 window,
                 msg,
                 0,
-                Some(changes.clone()),
-                None,
+                Some(events.clone()),
             ) {
                 Ok(watcher) => {
-                    state.ui.tree_watch.watchers.insert(path, watcher);
+                    state.ui.tree_watch.watchers.insert(
+                        path,
+                        crate::presentation::windows::window_state::state::TreeNodeWatcher {
+                            watcher,
+                            events,
+                        },
+                    );
                 }
                 Err(e) => {
                     log::warn!("Failed to watch tree node {:?}: {}", path, e);
@@ -910,28 +918,34 @@ impl TreeController {
         }
     }
 
-    /// ツリー監視 (#537) の変更通知を処理する。各 watcher が蓄積した「変更された親
-    /// ディレクトリ」集合をドレインし、現在ツリーにロード済みのノードだけを再取得する。
+    /// ツリー監視 (#537 / #549) の変更通知を処理する。各 watcher が蓄積した正規化済み
+    /// [`FsEvent`] 列を親ディレクトリ（= watcher の map キー）ごとにドレインし、該当ノードの
+    /// 子へ**種別ごとに差分適用**する（子の全 re-list を避ける）。
     ///
-    /// 浅いパスから処理し、既に再取得した祖先の配下にある子孫はスキップする
-    /// （`refresh_tree_path` は対象ノードの子を総入れ替えして深い展開を畳むため、祖先の再取得が
-    /// 子孫の再取得を内包する）。バッファ溢れ時は監視ディレクトリ自身が集合に入る。
+    /// 浅いパスから処理し、フォールバック（Overflow / stat 失敗 / ロード済みサブツリーのリネーム）
+    /// で `refresh_tree_path` が走った祖先の配下はスキップする（祖先の再取得が子孫を内包し畳み直す
+    /// ため）。差分適用後は展開状態・選択・解決済みアイコンが保たれる。
     pub fn handle_tree_fs_change(state: &mut WindowState, hwnd: HWND) {
-        let mut dirs: Vec<PathBuf> = {
-            let Ok(mut guard) = state.ui.tree_watch.changes.lock() else {
-                return;
-            };
-            guard.drain().collect()
-        };
-        if dirs.is_empty() {
+        // 各 watcher が蓄積したイベントを親ディレクトリ（map のキー）ごとにドレインする。
+        let mut batches: Vec<(PathBuf, Vec<FsEvent>)> = state
+            .ui
+            .tree_watch
+            .watchers
+            .iter()
+            .filter_map(|(path, w)| {
+                let evs = w.events.lock().ok().map(|mut g| std::mem::take(&mut *g))?;
+                (!evs.is_empty()).then(|| (path.clone(), evs))
+            })
+            .collect();
+        if batches.is_empty() {
             return;
         }
-        // 浅い順（コンポーネント数の昇順）に処理して祖先を先に再取得する。
-        dirs.sort_by_key(|p| p.components().count());
+        // 浅い順（コンポーネント数の昇順）に処理して祖先を先に扱う。
+        batches.sort_by_key(|(p, _)| p.components().count());
 
-        // 再取得前の選択ノードの VirtualPath を控える。refresh_tree_path は set_children で子を
-        // 総入れ替えするため、選択ノードが再取得ノードの子孫だと選択ハンドルが破棄され、可視
-        // index 保持の選択が無関係なノードへずれる。再取得中の選択変化は無視し、適用後に復元する。
+        // 適用前の選択ノードの VirtualPath を控える。削除やフォールバック refresh で選択ハンドルが
+        // 破棄されると、可視 index 保持の選択が無関係なノードへずれるため、適用中の選択変化は無視し、
+        // 適用後に vpath で復元する。
         let selected_vpath = state
             .ui
             .tree_view_state
@@ -943,43 +957,217 @@ impl TreeController {
         let prev_ignore = state.ui.tree_view_state.ignore_selection_change;
         state.ui.tree_view_state.ignore_selection_change = true;
 
-        let mut applied: Vec<PathBuf> = Vec::new();
-        for dir in dirs {
-            // 既に再取得した祖先の配下は省く（祖先の refresh で畳み直されるため重複・無駄）。
-            if applied.iter().any(|a| dir.starts_with(a)) {
+        let mut applied_any = false;
+        let mut refreshed: Vec<PathBuf> = Vec::new();
+        for (dir, events) in batches {
+            // フォールバック refresh 済みの祖先配下は省く（祖先の refresh が畳み直して内包するため）。
+            if refreshed.iter().any(|a| dir.starts_with(a)) {
                 continue;
             }
-            // 現在「展開中」のノードだけ更新する。折りたたみ済みノードは子が不可視で更新不要な上、
-            // refresh_tree_path の expand_node がユーザーの閉じたノードを開き直してしまうため除外する。
-            let expanded = Self::find_tree_item_by_virtual_path(
-                state,
-                &VirtualPath::from_string(&dir.to_string_lossy()),
-            )
-            .zip(state.ui.tree_view_state.view.as_ref())
-            .is_some_and(|(h, tv)| tv.is_node_expanded(h));
-            if expanded {
-                Self::refresh_tree_path(state, &dir);
-                applied.push(dir);
-            }
+            applied_any |= Self::apply_tree_fs_events_for_dir(state, &dir, events, &mut refreshed);
         }
 
         state.ui.tree_view_state.ignore_selection_change = prev_ignore;
 
-        // 選択を復元する。選択ノードが健在（自身や非祖先の更新）なら選択だけ戻す
-        // （展開状態は refresh_tree_path が維持済み。sync はカレントノードを展開しないため呼ばない）。
-        // 祖先 refresh で選択ノードが畳まれて消えた場合のみ、sync で現在地へ再展開・再選択する。
-        if !applied.is_empty()
-            && let Some(vp) = &selected_vpath
-        {
-            match Self::find_tree_item_by_virtual_path(state, vp) {
-                Some(h) => {
-                    if let Some(tv) = &state.ui.tree_view_state.view {
-                        tv.select_node(h);
+        if applied_any {
+            // 削除/リネームで不要になった監視（折りたたみ・消失ノード配下）を張り替える。
+            Self::reconcile_tree_watchers(state, hwnd);
+            // 選択を復元する。選択ノードが健在なら選択だけ戻す。フォールバック refresh で選択ノードが
+            // 畳まれて消えた場合のみ sync で現在地へ再展開・再選択する。
+            if let Some(vp) = &selected_vpath {
+                match Self::find_tree_item_by_virtual_path(state, vp) {
+                    Some(h) => {
+                        if let Some(tv) = &state.ui.tree_view_state.view {
+                            tv.select_node(h);
+                        }
                     }
+                    None => Self::sync_tree_with_current_path(state, hwnd),
                 }
-                None => Self::sync_tree_with_current_path(state, hwnd),
             }
         }
+    }
+
+    /// 親ディレクトリ `dir` の [`FsEvent`] 列を、その親ノードの子へ種別ごとに差分適用する (#549)。
+    /// 何か変更したら `true`。差分適用不能なケース（Overflow / stat 失敗 / ロード済みサブツリーの
+    /// リネーム）は `refresh_tree_path` で当該親を全再取得し `refreshed` へ記録して `true` を返す。
+    ///
+    /// 親ノードが「展開中・ロード済み」でなければ何もしない（子が不可視で更新不要。再展開時に
+    /// populate される）。監視対象は reconcile で Physical 絶対パスのみに限定済みのためローカル
+    /// `file_system` で stat する。
+    fn apply_tree_fs_events_for_dir(
+        state: &mut WindowState,
+        dir: &Path,
+        events: Vec<FsEvent>,
+        refreshed: &mut Vec<PathBuf>,
+    ) -> bool {
+        let dir_vpath = VirtualPath::from_string(&dir.to_string_lossy());
+        let Some(parent) = Self::find_tree_item_by_virtual_path(state, &dir_vpath) else {
+            return false;
+        };
+        let ready = state
+            .ui
+            .tree_view_state
+            .view
+            .as_ref()
+            .is_some_and(|tv| tv.is_node_expanded(parent) && tv.is_node_loaded(parent));
+        if !ready {
+            return false;
+        }
+
+        let fs = state.services.file_system.clone();
+        let mut changed = false;
+        let mut inserted = false;
+        for ev in events {
+            match ev {
+                // ツリーは名前/アイコンのみ表示。既存エントリの mtime/サイズ/属性変更は無関係。
+                FsEvent::Modified(_) => {}
+                // バッファ溢れ: 情報欠落のため当該親を全再取得へフォールバック。
+                FsEvent::Overflow => {
+                    Self::refresh_tree_path(state, dir);
+                    refreshed.push(dir.to_path_buf());
+                    return true;
+                }
+                FsEvent::Added(name) => match fs.get_item(&dir.join(&name)) {
+                    Ok(item) if item.file_type.is_dir() => {
+                        if Self::find_tree_child_by_name(state, parent, &name).is_none() {
+                            Self::insert_tree_child(state, parent, item);
+                            changed = true;
+                            inserted = true;
+                        }
+                    }
+                    // ファイルはツリー非表示。
+                    Ok(_) => {}
+                    // stat 失敗（直後に削除/移動された等）→ 全再取得へフォールバック。
+                    Err(_) => {
+                        Self::refresh_tree_path(state, dir);
+                        refreshed.push(dir.to_path_buf());
+                        return true;
+                    }
+                },
+                FsEvent::Removed(name) => {
+                    if let Some(child) = Self::find_tree_child_by_name(state, parent, &name) {
+                        Self::remove_tree_child(state, parent, child);
+                        changed = true;
+                    }
+                    // ツリーに無い（元々ファイル）なら無視。
+                }
+                FsEvent::Renamed { old_name, new_name } => {
+                    match Self::find_tree_child_by_name(state, parent, &old_name) {
+                        Some(child) => {
+                            // 配下にロード済みサブツリーがあると子孫のパスが stale 化するため、
+                            // 当該親を全再取得へフォールバックする（深い展開は畳まれるが正しい）。
+                            let loaded = state
+                                .ui
+                                .tree_view_state
+                                .view
+                                .as_ref()
+                                .is_some_and(|tv| tv.is_node_loaded(child));
+                            if loaded {
+                                Self::refresh_tree_path(state, dir);
+                                refreshed.push(dir.to_path_buf());
+                                return true;
+                            }
+                            match fs.get_item(&dir.join(&new_name)) {
+                                Ok(item) if item.file_type.is_dir() => {
+                                    Self::update_tree_child(state, parent, child, item);
+                                    changed = true;
+                                }
+                                // ディレクトリでなくなった/消えた → 旧ノードをツリーから外す。
+                                Ok(_) => {
+                                    Self::remove_tree_child(state, parent, child);
+                                    changed = true;
+                                }
+                                Err(_) => {
+                                    Self::refresh_tree_path(state, dir);
+                                    refreshed.push(dir.to_path_buf());
+                                    return true;
+                                }
+                            }
+                        }
+                        // 旧名がツリーに無い（元々ファイル/未表示）→ 新名がディレクトリなら追加。
+                        None => {
+                            if let Ok(item) = fs.get_item(&dir.join(&new_name))
+                                && item.file_type.is_dir()
+                                && Self::find_tree_child_by_name(state, parent, &new_name).is_none()
+                            {
+                                Self::insert_tree_child(state, parent, item);
+                                changed = true;
+                                inserted = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // 新規挿入があれば、可視になった子のアイコンを非同期ロール解決する
+        //（既に解決済み/投入済みは安定キーでスキップされる）。
+        if inserted {
+            Self::submit_role_resolves_for_children(state, parent);
+        }
+        changed
+    }
+
+    /// `parent` の直下にある、表示名 `name` の子ノードハンドルを返す（ツリー差分の名前照合用 #549）。
+    fn find_tree_child_by_name(
+        state: &WindowState,
+        parent: NodeHandle,
+        name: &str,
+    ) -> Option<NodeHandle> {
+        let tv = state.ui.tree_view_state.view.as_ref()?;
+        tv.node_children(parent)
+            .into_iter()
+            .find(|&c| tv.node_text(c).as_deref() == Some(name))
+    }
+
+    /// ローカルディレクトリ `item` を `parent` の子へ差分挿入し、node→VirtualPath を登録する (#549)。
+    fn insert_tree_child(state: &mut WindowState, parent: NodeHandle, item: FileItem) {
+        let vpath = VirtualPath::from_string(&item.path.to_string_lossy());
+        let node = {
+            let Some(tv) = &state.ui.tree_view_state.view else {
+                return;
+            };
+            tv.append_child(parent, item)
+        };
+        if let Some(node) = node {
+            state.ui.tree_view_state.item_map.insert(node, vpath);
+        }
+    }
+
+    /// `parent` の子 `child` をツリーから差分除去し、子孫を含む bookkeeping を掃除する (#549)。
+    fn remove_tree_child(state: &mut WindowState, parent: NodeHandle, child: NodeHandle) {
+        // 子孫の item_map / 解決済み / in-flight ジョブを先に掃除する。
+        Self::clear_tree_subtree_state(state, child);
+        // 子自身の bookkeeping を掃除する。
+        state.ui.tree_view_state.item_map.remove(&child);
+        state
+            .ui
+            .tree_view_state
+            .resolved_role_handles
+            .remove(&child);
+        if let Some(id) = state.ui.tree_view_state.in_flight_role_jobs.remove(&child)
+            && let Some(jm) = state.services.job_manager.as_ref()
+        {
+            jm.request_cancel(id);
+        }
+        if let Some(tv) = &state.ui.tree_view_state.view {
+            tv.remove_child(parent, child);
+        }
+    }
+
+    /// `parent` の子 `child` の表示元データを `item`（新名/パス）へ差し替え、node→VirtualPath を
+    /// 更新する (#549)。ディレクトリ→ディレクトリのリネームなのでアイコン（フォルダー）は不変で、
+    /// 解決済みフラグはそのまま保持する。
+    fn update_tree_child(
+        state: &mut WindowState,
+        parent: NodeHandle,
+        child: NodeHandle,
+        item: FileItem,
+    ) {
+        let vpath = VirtualPath::from_string(&item.path.to_string_lossy());
+        if let Some(tv) = &state.ui.tree_view_state.view {
+            tv.update_child(parent, child, item);
+        }
+        state.ui.tree_view_state.item_map.insert(child, vpath);
     }
 
     /// クラウドルート等を「未展開・未ロード・子なし」へ戻す（bookkeeping も掃除）。

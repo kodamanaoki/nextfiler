@@ -119,16 +119,24 @@ pub struct ActiveDirWatcher {
         std::sync::Arc<std::sync::Mutex<Vec<crate::infrastructure::directory_watcher::FsEvent>>>,
 }
 
-/// ツリーに張る非再帰監視群 (#537)。展開中のローカルディレクトリごとに watcher を持ち、
-/// パスをキーに張り替える。`changes` は全 watcher が共有する「変更された親ディレクトリ」集合で、
-/// 受信ハンドラがドレインして該当ノードを再取得する。`Drop` で各 watcher が確実に停止する。
+/// ツリーに張る非再帰監視群 (#537 / #549)。展開中のローカルディレクトリごとに watcher を持ち、
+/// パスをキーに張り替える。各 watcher は自分専用の `events`（正規化済み [`FsEvent`] 列）へ変更を
+/// 蓄積し、受信ハンドラが親ディレクトリ（= map のキー）ごとにドレインして子ノードへ差分適用する
+/// (#549)。`Drop` で各 watcher が確実に停止する。
 #[derive(Default)]
 pub struct TreeWatch {
-    pub changes: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>>,
-    pub watchers: std::collections::HashMap<
-        std::path::PathBuf,
-        crate::infrastructure::directory_watcher::DirectoryWatcher,
-    >,
+    pub watchers: std::collections::HashMap<std::path::PathBuf, TreeNodeWatcher>,
+}
+
+/// ツリーの 1 ノード（展開中ローカルディレクトリ）に張る監視と、その変更イベント列。
+/// 監視ルート = 親ディレクトリパスなので、`events` の各 [`FsEvent`] が運ぶ基底名はその直下の
+/// 子の名前に直接対応する。
+pub struct TreeNodeWatcher {
+    pub watcher: crate::infrastructure::directory_watcher::DirectoryWatcher,
+    /// 監視スレッドが蓄積する正規化済みファイルシステムイベント列 (#549)。`WM_APP_TREE_FS_CHANGED`
+    /// 受信時に受信側がドレインし、子ノードへ差分適用する（Overflow ならフル再列挙へフォールバック）。
+    pub events:
+        std::sync::Arc<std::sync::Mutex<Vec<crate::infrastructure::directory_watcher::FsEvent>>>,
 }
 
 pub struct WindowState {
