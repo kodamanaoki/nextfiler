@@ -1015,10 +1015,36 @@ impl ItemListView {
                 .filter_map(|&s| m2.and_then(|m| m.visible_index_of(s)))
                 .collect()
         };
-        let selected = to_idx(&sel_sids);
+        let mut selected = to_idx(&sel_sids);
         let checked = to_idx(&chk_sids);
-        let current = cur_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
-        let anchor = anc_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        let mut current = cur_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        let mut anchor = anc_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+
+        // 削除でフォーカス中アイテムが消えた場合、選択を失わず隣（削除位置に繰り上がった
+        // アイテム、末尾削除なら直前）へ移す (#546)。Remove は old_pos=Some / new_pos=None で
+        // 識別する。フル再列挙経路（refresh_pane の SelectionStrategy::Restore）が削除後も
+        // 選択を残すのに揃え、差分適用でも同じ操作感にする。複数選択で生存項目が残る場合は
+        // それらを維持し、フォーカスだけ隣へ寄せる。
+        if let Some(old_pos) = applied.old_pos
+            && applied.new_pos.is_none()
+            && cur_sid == Some(applied.source_id)
+            && let Some(neighbor) = removal_focus_neighbor(old_pos, count)
+        {
+            current = Some(neighbor);
+            if selected.is_empty() {
+                selected = vec![neighbor];
+            }
+            if anchor.is_none() {
+                anchor = Some(neighbor);
+            }
+            // 新しい選択が画面外なら可視範囲へスクロールする（ensure_visible 相当をインライン
+            // 展開。state を既に可変借用中のため自己メソッドは呼べない）。
+            let offset = state.layouter.offset_to_reveal(neighbor);
+            if offset != state.layouter.scroll_offset() {
+                state.layouter.set_scroll_offset(offset);
+            }
+        }
+
         state
             .selection
             .remap(count, selected, checked, current, anchor);
@@ -2569,9 +2595,27 @@ fn draw_text(
     }
 }
 
+/// 削除でフォーカス行が消えたとき、選択を移す隣接表示 index を返す (#546)。`old_pos` は
+/// 削除された行の表示位置、`count` は削除後の件数。削除位置に繰り上がった行（同じ index）を
+/// 選び、末尾削除では直前の行へ寄せる。空リストなら `None`。
+fn removal_focus_neighbor(old_pos: usize, count: usize) -> Option<usize> {
+    (count > 0).then(|| old_pos.min(count - 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_focus_neighbor_picks_promoted_row() {
+        // 中間の行を削除 → 同じ index に繰り上がった次の行へ。
+        assert_eq!(removal_focus_neighbor(2, 5), Some(2));
+        // 末尾の行を削除 → 直前の行（新しい末尾）へ。
+        assert_eq!(removal_focus_neighbor(5, 5), Some(4));
+        assert_eq!(removal_focus_neighbor(3, 3), Some(2));
+        // 最後の 1 件を削除して空 → None。
+        assert_eq!(removal_focus_neighbor(0, 0), None);
+    }
 
     #[test]
     fn metrics_scale_with_dpi() {
