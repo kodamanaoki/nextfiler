@@ -860,17 +860,26 @@ impl PaneController {
             .map(|w| w.path.clone());
         let overflow = events.iter().any(|e| matches!(e, FsEvent::Overflow));
 
-        // フル再列挙へフォールバックする際の選択追従名 (#546)。フル再列挙は既定で選択を
-        // index 復元するため、リネームで名前が動くと同じ index が別ファイルを指してしまう。
-        // フォーカス中アイテムがこのバッチでリネームされていれば、その新名を載せて追従する。
+        // 非ローカル / 監視先不一致は「イベントの監視元」と「現在表示中ディレクトリ」が異なる
+        // 防御経路。別ディレクトリに溜まった rename target を現在側へ適用すると誤選択になるため、
+        // ここではリネーム追従名を使わず None でフル再列挙する。
+        let (Some(dir), Some(watch_path)) = (dir, watch_path) else {
+            let _ = Self::refresh_pane(state, pane_index, None);
+            return;
+        };
+        if dir != watch_path {
+            let _ = Self::refresh_pane(state, pane_index, None);
+            return;
+        }
+
+        // ここから先は dir == watch_path 確定。overflow / stat 失敗でフル再列挙へフォールバック
+        // する際の選択追従名 (#546)。フル再列挙は既定で選択を index 復元するため、リネームで
+        // 名前が動くと同じ index が別ファイルを指してしまう。フォーカス中アイテムがこのバッチで
+        // リネームされていれば、その新名を載せて追従する（非リネーム時は None で従来動作を温存）。
         let focused_name = Self::get_focused_item(state, pane_index).map(|i| i.name.clone());
         let fallback_target = rename_follow_target(focused_name.as_deref(), &events);
 
-        let (Some(dir), Some(watch_path)) = (dir, watch_path) else {
-            let _ = Self::refresh_pane(state, pane_index, fallback_target.as_deref());
-            return;
-        };
-        if overflow || dir != watch_path {
+        if overflow {
             let _ = Self::refresh_pane(state, pane_index, fallback_target.as_deref());
             return;
         }
