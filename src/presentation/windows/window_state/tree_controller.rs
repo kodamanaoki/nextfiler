@@ -898,6 +898,7 @@ impl TreeController {
                 msg,
                 0,
                 Some(changes.clone()),
+                None,
             ) {
                 Ok(watcher) => {
                     state.ui.tree_watch.watchers.insert(path, watcher);

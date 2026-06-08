@@ -181,6 +181,38 @@ impl ViewportRolesUpdater {
         entry.viewport = ViewportRange::default();
     }
 
+    /// 差分挿入: 表示位置 `pos` に 1 件の `RoleItem` を挿入する（#548）。`entry.items` を表示順に
+    /// 保つだけで、`resolved`/`in_flight`（安定キー = `RoleItem.index`）は不変。挿入後に呼び出し側が
+    /// `update_viewport` を再実行すると、新規に可視となった未解決アイテムへ解決ジョブが投入される。
+    pub fn insert_role_item(&mut self, view_id: ViewId, pos: usize, item: RoleItem) {
+        let entry = self.views.entry(view_id).or_default();
+        let pos = pos.min(entry.items.len());
+        entry.items.insert(pos, item);
+    }
+
+    /// 差分削除: 表示位置 `pos` の `RoleItem` を除去する（#548）。除去アイテムの安定キーに紐づく
+    /// `resolved`/`in_flight` も破棄する（in_flight はキャンセル）。
+    pub fn remove_role_item<C>(&mut self, view_id: ViewId, pos: usize, mut canceler: C)
+    where
+        C: FnMut(JobId),
+    {
+        let Some(entry) = self.views.get_mut(&view_id) else {
+            return;
+        };
+        if pos >= entry.items.len() {
+            return;
+        }
+        let removed = entry.items.remove(pos);
+        let key_index = removed.index;
+        const KINDS: &[RoleKind] = &[RoleKind::Icon];
+        for &kind in KINDS {
+            entry.resolved.remove(&(key_index, kind));
+            if let Some(job) = entry.in_flight.remove(&(key_index, kind)) {
+                canceler(job);
+            }
+        }
+    }
+
     /// 可視範囲を更新する。範囲外に出た in-flight ジョブを cancel し、
     /// 範囲内で未解決のアイテムを `submitter` で投入する。
     /// `paused` 状態では viewport の保存のみ行い、投入は `resume` まで待つ。

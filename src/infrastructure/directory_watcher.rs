@@ -32,16 +32,36 @@ use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ACTION_MODIFIED, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-    ReadDirectoryChangesW,
+    CreateFileW, FILE_ACTION, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
+    FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::PCWSTR;
+
+/// リスト差分更新（#548）の正規化済みファイルシステムイベント。監視ルート直下の **基底名**
+/// （非再帰監視なので相対名 = 直下の子の名前）を運ぶ。`Renamed` は監視スレッド側で
+/// `FILE_ACTION_RENAMED_OLD_NAME` + `RENAMED_NEW_NAME` をペアリングして 1 件に合成したもの。
+/// `Overflow` は `ReadDirectoryChangesW` のバッファ溢れ（情報欠落）で、受信側はフル再列挙へ
+/// フォールバックする。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FsEvent {
+    /// エントリ追加。
+    Added(String),
+    /// エントリ削除。
+    Removed(String),
+    /// 既存エントリの内容変更（サイズ / 更新日時 / 属性）。
+    Modified(String),
+    /// リネーム（OLD/NEW ペアを 1 件に合成）。
+    Renamed { old_name: String, new_name: String },
+    /// バッファ溢れ。差分適用不能としてフル再列挙へフォールバックさせる。
+    Overflow,
+}
 
 /// 変更検知後、追加の変更をまとめるデバウンス窓（ミリ秒）。窓内に変更が続けば延長し、
 /// 落ち着いてから 1 回だけ通知する。大量変更（一括コピー/削除）や overflow を 1 回の
@@ -75,7 +95,11 @@ impl DirectoryWatcher {
     /// WPARAM(token), 0)` を送る。`token` は受信側が対象（ペイン等）を識別するための値。
     ///
     /// - `changes`: `Some` のとき、変更されたエントリの親ディレクトリ絶対パスを集合へ蓄積する
-    ///   （ツリー更新用）。`None`（リスト監視）では解析せず通知のみ。
+    ///   （ツリー更新用 #537）。`None` では蓄積しない。
+    /// - `events`: `Some` のとき、変更を [`FsEvent`] へ正規化（rename ペアリング込み）して列へ
+    ///   蓄積する（リスト差分更新用 #548）。`None`（従来のフル再列挙 #536）では解析せず通知のみ。
+    ///
+    /// `changes` と `events` は用途別の独立したチャネルで、いずれか一方のみ `Some` を渡す想定。
     ///
     /// 監視ハンドルを開けない（実体のないパス・アクセス不可）場合は `Err` を返すので、
     /// 呼び出し側は監視なしにフォールバックする。
@@ -85,6 +109,7 @@ impl DirectoryWatcher {
         msg: u32,
         token: usize,
         changes: Option<Arc<Mutex<HashSet<PathBuf>>>>,
+        events: Option<Arc<Mutex<Vec<FsEvent>>>>,
     ) -> windows::core::Result<Self> {
         let root = path.to_path_buf();
         let wide: Vec<u16> = path
@@ -124,7 +149,9 @@ impl DirectoryWatcher {
         let hwnd_raw = hwnd.0 as isize;
 
         let thread = std::thread::spawn(move || {
-            watch_loop(dir_raw, stop_raw, hwnd_raw, msg, token, root, changes);
+            watch_loop(
+                dir_raw, stop_raw, hwnd_raw, msg, token, root, changes, events,
+            );
         });
 
         Ok(Self {
@@ -160,6 +187,7 @@ fn watch_loop(
     token: usize,
     root: PathBuf,
     changes: Option<Arc<Mutex<HashSet<PathBuf>>>>,
+    events: Option<Arc<Mutex<Vec<FsEvent>>>>,
 ) {
     let dir = HANDLE(dir_raw as *mut _);
     let stop_event = HANDLE(stop_raw as *mut _);
@@ -189,6 +217,10 @@ fn watch_loop(
     // `pending_change`: 未通知の変更を保留中（デバウンス窓を計測中）。
     let mut io_pending = false;
     let mut pending_change = false;
+    // リスト差分（events=Some）の rename ペアリング用。`RENAMED_OLD_NAME` を保持し、続く
+    // `RENAMED_NEW_NAME`（同一バッファ or 次バッファ）と合成する。窓跨ぎで NEW が来ないまま
+    // デバウンス満了したら削除として確定する (#548)。
+    let mut pending_old: Option<String> = None;
 
     loop {
         if !io_pending {
@@ -244,12 +276,37 @@ fn watch_loop(
                     }
                 }
             }
+            // リスト差分（events=Some）: 変更を FsEvent へ正規化（rename ペアリング込み）して
+            // 列へ蓄積する。bytes==0 は溢れなので Overflow を入れ、受信側にフル再列挙を促す。
+            if let Some(ev) = &events {
+                if bytes == 0 {
+                    pending_old = None;
+                    if let Ok(mut g) = ev.lock() {
+                        g.push(FsEvent::Overflow);
+                    }
+                } else {
+                    let raw = parse_raw_events(&buf, bytes as usize);
+                    let mut out = Vec::new();
+                    pair_events(&raw, &mut pending_old, &mut out);
+                    if !out.is_empty()
+                        && let Ok(mut g) = ev.lock()
+                    {
+                        g.extend(out);
+                    }
+                }
+            }
             io_pending = false;
             pending_change = true;
         } else if wait == WAIT_TIMEOUT {
             // デバウンス窓が満了。保留中の変更を 1 回だけ UI へ通知する。
             // 発行済みの IO はそのまま（io_pending=true）で次の変更を待ち続ける。
             if pending_change {
+                // 窓内に NEW が来なかった rename OLD は削除として確定する（窓跨ぎ救済 #548）。
+                if let (Some(ev), Some(old)) = (&events, pending_old.take())
+                    && let Ok(mut g) = ev.lock()
+                {
+                    g.push(FsEvent::Removed(old));
+                }
                 unsafe {
                     let _ = PostMessageW(
                         Some(windows::Win32::Foundation::HWND(hwnd_raw as *mut _)),
@@ -320,4 +377,183 @@ fn parse_changed_parent_dirs(buf: &[u32], bytes: usize, root: &Path) -> HashSet<
         offset += next;
     }
     dirs
+}
+
+/// `ReadDirectoryChangesW` が書き込んだ `FILE_NOTIFY_INFORMATION` 列を走査し、`(Action, 名前)` の
+/// 生イベント列を返す（リスト差分更新 #548）。非再帰監視なので `FileName` は監視ルート直下の
+/// 基底名。ペアリング前の素のイベント列で、合成は [`pair_events`] が行う。
+fn parse_raw_events(buf: &[u32], bytes: usize) -> Vec<(FILE_ACTION, String)> {
+    let mut out = Vec::new();
+    let base = buf.as_ptr() as *const u8;
+    let mut offset = 0usize;
+    loop {
+        if offset + std::mem::size_of::<FILE_NOTIFY_INFORMATION>() > bytes {
+            break;
+        }
+        // SAFETY: offset はバッファ範囲内で、FILE_NOTIFY_INFORMATION は DWORD 整列。
+        let info = unsafe { &*(base.add(offset) as *const FILE_NOTIFY_INFORMATION) };
+        let name_len = info.FileNameLength as usize / std::mem::size_of::<u16>();
+        let name_ptr = info.FileName.as_ptr();
+        // SAFETY: FileName は FileNameLength バイト分の UTF-16 列がバッファ内に連続する。
+        let name = unsafe { std::slice::from_raw_parts(name_ptr, name_len) };
+        let rel = String::from_utf16_lossy(name);
+        if !rel.is_empty() {
+            out.push((info.Action, rel));
+        }
+        let next = info.NextEntryOffset as usize;
+        if next == 0 {
+            break;
+        }
+        offset += next;
+    }
+    out
+}
+
+/// 保持中の rename OLD があれば削除イベントとして確定し、`pending_old` をクリアする。
+fn flush_pending(pending_old: &mut Option<String>, out: &mut Vec<FsEvent>) {
+    if let Some(old) = pending_old.take() {
+        out.push(FsEvent::Removed(old));
+    }
+}
+
+/// 生イベント列 `raw`（`(Action, 名前)`）を正規化済み [`FsEvent`] へ変換する（rename coherence #548）。
+///
+/// `FILE_ACTION_RENAMED_OLD_NAME` を `pending_old` に保持し、続く `RENAMED_NEW_NAME` と合成して
+/// 1 件の `Renamed` にする。OLD/NEW はバッファを跨ぐことがあるため `pending_old` は呼び出し間で
+/// 持ち越す。OLD の直後に NEW 以外が来た場合（ありえないが防御的に）保持中の OLD を削除として
+/// 確定する。NEW が単独で来た場合（先行 OLD が窓外）は追加として扱う。
+fn pair_events(
+    raw: &[(FILE_ACTION, String)],
+    pending_old: &mut Option<String>,
+    out: &mut Vec<FsEvent>,
+) {
+    // FILE_ACTION は newtype のため const パターンに使えず `==` 比較で分岐する。
+    for (action, name) in raw {
+        let a = *action;
+        if a == FILE_ACTION_ADDED {
+            flush_pending(pending_old, out);
+            out.push(FsEvent::Added(name.clone()));
+        } else if a == FILE_ACTION_REMOVED {
+            flush_pending(pending_old, out);
+            out.push(FsEvent::Removed(name.clone()));
+        } else if a == FILE_ACTION_MODIFIED {
+            flush_pending(pending_old, out);
+            out.push(FsEvent::Modified(name.clone()));
+        } else if a == FILE_ACTION_RENAMED_OLD_NAME {
+            flush_pending(pending_old, out);
+            *pending_old = Some(name.clone());
+        } else if a == FILE_ACTION_RENAMED_NEW_NAME {
+            match pending_old.take() {
+                Some(old) => out.push(FsEvent::Renamed {
+                    old_name: old,
+                    new_name: name.clone(),
+                }),
+                None => out.push(FsEvent::Added(name.clone())),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(action: FILE_ACTION, name: &str) -> (FILE_ACTION, String) {
+        (action, name.to_string())
+    }
+
+    #[test]
+    fn pairs_adjacent_old_and_new_into_single_rename() {
+        let input = vec![
+            raw(FILE_ACTION_RENAMED_OLD_NAME, "old.txt"),
+            raw(FILE_ACTION_RENAMED_NEW_NAME, "new.txt"),
+        ];
+        let mut pending = None;
+        let mut out = Vec::new();
+        pair_events(&input, &mut pending, &mut out);
+        assert_eq!(
+            out,
+            vec![FsEvent::Renamed {
+                old_name: "old.txt".into(),
+                new_name: "new.txt".into(),
+            }]
+        );
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn pairs_old_and_new_across_buffers() {
+        // OLD がバッファ末尾、NEW が次バッファ先頭に分かれても 1 件に合成する。
+        let mut pending = None;
+        let mut out = Vec::new();
+        pair_events(
+            &[raw(FILE_ACTION_RENAMED_OLD_NAME, "a")],
+            &mut pending,
+            &mut out,
+        );
+        assert!(out.is_empty());
+        assert_eq!(pending, Some("a".to_string()));
+        pair_events(
+            &[raw(FILE_ACTION_RENAMED_NEW_NAME, "b")],
+            &mut pending,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![FsEvent::Renamed {
+                old_name: "a".into(),
+                new_name: "b".into(),
+            }]
+        );
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn lone_new_name_becomes_added() {
+        let mut pending = None;
+        let mut out = Vec::new();
+        pair_events(
+            &[raw(FILE_ACTION_RENAMED_NEW_NAME, "moved-in.txt")],
+            &mut pending,
+            &mut out,
+        );
+        assert_eq!(out, vec![FsEvent::Added("moved-in.txt".into())]);
+    }
+
+    #[test]
+    fn translates_basic_actions() {
+        let input = vec![
+            raw(FILE_ACTION_ADDED, "a"),
+            raw(FILE_ACTION_MODIFIED, "b"),
+            raw(FILE_ACTION_REMOVED, "c"),
+        ];
+        let mut pending = None;
+        let mut out = Vec::new();
+        pair_events(&input, &mut pending, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                FsEvent::Added("a".into()),
+                FsEvent::Modified("b".into()),
+                FsEvent::Removed("c".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn pending_old_followed_by_unrelated_action_flushes_as_removed() {
+        // OLD の直後に NEW でない動作が来たら、保持中の OLD は削除として確定する。
+        let input = vec![
+            raw(FILE_ACTION_RENAMED_OLD_NAME, "x"),
+            raw(FILE_ACTION_ADDED, "y"),
+        ];
+        let mut pending = None;
+        let mut out = Vec::new();
+        pair_events(&input, &mut pending, &mut out);
+        assert_eq!(
+            out,
+            vec![FsEvent::Removed("x".into()), FsEvent::Added("y".into())]
+        );
+        assert!(pending.is_none());
+    }
 }

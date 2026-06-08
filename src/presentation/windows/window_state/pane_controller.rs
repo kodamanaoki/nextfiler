@@ -3,7 +3,7 @@ use crate::application::item_model::FileItemModel;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
-use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
+use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation, ListDiff};
 use crate::presentation::panels::PanelHost;
 use windows::Win32::Foundation::{HWND, LPARAM};
 
@@ -156,6 +156,10 @@ impl PaneController {
         };
         let tab = pane.active_tab();
         let view_id = tab.view_id;
+        // seed は新規列挙時のみ呼ばれ、このときモデルの order は恒等（表示 index == source index）。
+        // したがって `RoleItem.index = i` はそのまま安定 ID（source index）として機能し、解決結果の
+        // `apply_resolved_icon` / icon_overrides も同じ安定 ID で引ける (#548)。差分発生後の
+        // roles_updater の更新は再 seed ではなく増分適用で行う（CP-C）。
         let role_items: Vec<crate::application::roles_updater::RoleItem> = tab
             .current_items
             .iter()
@@ -773,14 +777,22 @@ impl PaneController {
                 *slot = None;
                 let msg = windows::Win32::UI::WindowsAndMessaging::WM_APP
                     + crate::presentation::constants::msg::WM_APP_OFFSET_FS_CHANGED;
+                // リスト差分更新 (#548): 監視スレッドが FsEvent を蓄積する共有列を渡す。
+                let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                 match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
-                    &path, window, msg, pane_index, None,
+                    &path,
+                    window,
+                    msg,
+                    pane_index,
+                    None,
+                    Some(events.clone()),
                 ) {
                     Ok(watcher) => {
                         *slot = Some(
                             crate::presentation::windows::window_state::state::ActiveDirWatcher {
                                 path,
                                 watcher,
+                                events,
                             },
                         );
                     }
@@ -804,6 +816,186 @@ impl PaneController {
         state.ui.dir_watchers.resize_with(pane_count, || None);
         for pane_index in 0..pane_count {
             Self::reattach_watcher(state, window, pane_index);
+        }
+    }
+
+    /// `WM_APP_FS_CHANGED` 受信時にペインの監視イベントをドレインし、リストへ差分適用する (#548)。
+    ///
+    /// Overflow（バッファ溢れ）や監視先とアクティブタブの不一致、stat 不能な場合はフル再列挙
+    /// （[`refresh_pane`](Self::refresh_pane)）へフォールバックして #536 の経路を温存する。
+    pub fn apply_fs_events(state: &mut WindowState, pane_index: usize) {
+        use crate::infrastructure::directory_watcher::FsEvent;
+
+        // 監視スレッドが蓄積したイベントをドレインする。
+        let events = {
+            let Some(Some(w)) = state.ui.dir_watchers.get(pane_index) else {
+                return;
+            };
+            let Ok(mut g) = w.events.lock() else {
+                return;
+            };
+            std::mem::take(&mut *g)
+        };
+        if events.is_empty() {
+            return;
+        }
+
+        // アクティブタブの表示フォルダーと監視先パス。非ローカルや不一致ならフル再列挙。
+        let dir = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|p| {
+                p.active_tab()
+                    .navigator
+                    .get_current_path()
+                    .as_physical_path()
+            })
+            .cloned();
+        let watch_path = state
+            .ui
+            .dir_watchers
+            .get(pane_index)
+            .and_then(|s| s.as_ref())
+            .map(|w| w.path.clone());
+        let overflow = events.iter().any(|e| matches!(e, FsEvent::Overflow));
+        let (Some(dir), Some(watch_path)) = (dir, watch_path) else {
+            let _ = Self::refresh_pane(state, pane_index, None);
+            return;
+        };
+        if overflow || dir != watch_path {
+            let _ = Self::refresh_pane(state, pane_index, None);
+            return;
+        }
+
+        let view_id = state.ui.pane_manager.panes[pane_index].active_tab().view_id;
+        let fs = state.services.file_system.clone();
+
+        for ev in events {
+            // FsEvent を ListDiff + current_items 用 FileItem へ変換する。追加/更新/リネームは
+            // 1 件だけ stat してメタデータを得る（全件再 stat を避ける）。stat 失敗（リネーム直後
+            // の削除/移動などで対象が既に消えた等）は差分適用不能なので、このバッチを中断して
+            // フル再列挙へフォールバックする（古いエントリが残らないよう #536 経路に委ねる）。
+            let (diff, item) = match ev {
+                FsEvent::Overflow => continue, // 直上で除外済みだが防御的に。
+                FsEvent::Removed(name) => (ListDiff::Remove(name), None),
+                FsEvent::Added(name) => match fs.get_item(&dir.join(&name)) {
+                    Ok(item) => (ListDiff::Insert(item.clone()), Some(item)),
+                    Err(_) => {
+                        let _ = Self::refresh_pane(state, pane_index, None);
+                        return;
+                    }
+                },
+                FsEvent::Modified(name) => match fs.get_item(&dir.join(&name)) {
+                    Ok(item) => (
+                        ListDiff::Update {
+                            name: name.clone(),
+                            item: item.clone(),
+                        },
+                        Some(item),
+                    ),
+                    Err(_) => {
+                        let _ = Self::refresh_pane(state, pane_index, None);
+                        return;
+                    }
+                },
+                FsEvent::Renamed { old_name, new_name } => {
+                    match fs.get_item(&dir.join(&new_name)) {
+                        Ok(item) => (
+                            ListDiff::Rename {
+                                old_name,
+                                item: item.clone(),
+                            },
+                            Some(item),
+                        ),
+                        Err(_) => {
+                            let _ = Self::refresh_pane(state, pane_index, None);
+                            return;
+                        }
+                    }
+                }
+            };
+            Self::apply_one_list_diff(state, pane_index, view_id, diff, item);
+        }
+
+        // 新規に可視となったアイテムのロール解決を投入する（既存の解決済みは安定キーで保持）。
+        let viewport = state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .list_view
+            .as_ref()
+            .map(|lv| lv.viewport_range())
+            .unwrap_or_default();
+        Self::submit_role_jobs(state, view_id, None, viewport);
+
+        if pane_index == state.ui.pane_manager.active_pane_index {
+            Self::update_ui_state(state);
+            Self::update_status_bar(state);
+        }
+    }
+
+    /// 1 件の [`ListDiff`] を View（モデル）・`current_items`・`roles_updater` へ整合的に適用する。
+    fn apply_one_list_diff(
+        state: &mut WindowState,
+        pane_index: usize,
+        view_id: crate::application::roles_updater::ViewId,
+        diff: ListDiff,
+        item: Option<crate::domain::FileItem>,
+    ) {
+        // View（モデル）へ適用。表示位置・安定 ID を得る。対象不在等で None ならスキップ。
+        let applied = {
+            let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+                return;
+            };
+            let Some(lv) = pane.active_tab().list_view.as_ref() else {
+                return;
+            };
+            lv.apply_diff(diff)
+        };
+        let Some(applied) = applied else {
+            return;
+        };
+
+        // current_items をモデルと同じ表示位置・順序で更新する（remove(old) → insert(new)）。
+        {
+            let tab = state.ui.pane_manager.panes[pane_index].active_tab_mut();
+            if let Some(old) = applied.old_pos
+                && old < tab.current_items.len()
+            {
+                tab.current_items.remove(old);
+            }
+            if let (Some(new), Some(it)) = (applied.new_pos, item.as_ref()) {
+                let new = new.min(tab.current_items.len());
+                tab.current_items.insert(new, it.clone());
+            }
+        }
+
+        // roles_updater をモデルと同じ位置で増分更新する（resolved/in_flight は安定キーで不変）。
+        if let Some(old) = applied.old_pos {
+            if let Some(jm) = state.services.job_manager.as_ref() {
+                state
+                    .ui
+                    .roles_updater
+                    .remove_role_item(view_id, old, |id| jm.request_cancel(id));
+            } else {
+                state
+                    .ui
+                    .roles_updater
+                    .remove_role_item(view_id, old, |_| {});
+            }
+        }
+        if let (Some(new), Some(it)) = (applied.new_pos, item.as_ref()) {
+            let role_item = crate::application::roles_updater::RoleItem {
+                index: applied.source_id,
+                path: it.path.clone(),
+                file_type: it.file_type,
+                name: it.name.clone(),
+                is_virtual: false, // ローカル監視のみ（#548 スコープ）。
+            };
+            state
+                .ui
+                .roles_updater
+                .insert_role_item(view_id, new, role_item);
         }
     }
 

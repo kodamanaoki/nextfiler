@@ -48,6 +48,30 @@ impl SelectionManager {
         self.checked.retain(|&i| i < count);
     }
 
+    /// 差分適用（#548）に伴う再マップ。件数と、ハイライト選択・チェック集合・フォーカス・
+    /// アンカーを、呼び出し側が安定 ID で再計算した新インデックスへ一括で置き換える。
+    /// `set_count` が範囲外を落とすだけなのに対し、こちらは挿入/削除で全 index がずれても
+    /// 「同じアイテム」へ選択・チェックを追従させるために使う。範囲外は防御的に除外する。
+    pub fn remap(
+        &mut self,
+        count: usize,
+        selected: impl IntoIterator<Item = usize>,
+        checked: impl IntoIterator<Item = usize>,
+        current: Option<usize>,
+        anchor: Option<usize>,
+    ) {
+        self.count = count;
+        self.selected = selected.into_iter().filter(|&i| i < count).collect();
+        self.checked = checked.into_iter().filter(|&i| i < count).collect();
+        self.current = current.filter(|&i| i < count);
+        self.anchor = anchor.filter(|&i| i < count);
+    }
+
+    /// Shift 範囲選択の起点（アンカー）。差分再マップで安定 ID 退避に使う。
+    pub fn anchor(&self) -> Option<usize> {
+        self.anchor
+    }
+
     /// 一覧の差し替えに伴い全状態を初期化する。
     pub fn reset(&mut self) {
         self.current = None;
@@ -320,6 +344,25 @@ mod tests {
         assert_eq!(m.current(), None);
         m.toggle_check(9);
         assert!(!m.has_any_checked());
+    }
+
+    #[test]
+    fn remap_replaces_all_sets_and_drops_out_of_range() {
+        let mut m = manager(3);
+        m.select_single(2);
+        m.set_checked(2, true);
+        // 先頭に 1 件挿入された想定: 旧 index 2 のアイテムは新 index 3 へ（4 件）。
+        m.remap(4, [3], [3], Some(3), Some(3));
+        assert_eq!(m.selected_indices(), vec![3]);
+        assert_eq!(m.checked_indices(), vec![3]);
+        assert_eq!(m.current(), Some(3));
+        assert_eq!(m.anchor(), Some(3));
+        // 範囲外は防御的に除外。
+        m.remap(2, [5], [1, 9], Some(5), Some(0));
+        assert!(m.selected_indices().is_empty());
+        assert_eq!(m.checked_indices(), vec![1]);
+        assert_eq!(m.current(), None);
+        assert_eq!(m.anchor(), Some(0));
     }
 
     #[test]

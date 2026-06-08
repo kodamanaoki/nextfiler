@@ -17,6 +17,7 @@
 use crate::application::item_model::ItemModel;
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
+use crate::presentation::components::specs::{ListDiff, ListDiffApplied};
 use crate::presentation::icon_helper;
 use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
 use crate::presentation::itemviews::layouter::{Column, ColumnSpec, LayoutMetrics, Layouter};
@@ -227,9 +228,10 @@ struct ViewState {
     /// システムリストを複製して所有し、以降の描画はこの複製（システムアイコンを内包する上位集合）を
     /// 使う。`Drop` で破棄する。
     custom_image_list: Option<HIMAGELIST>,
-    /// 非同期に解決された実アイコン（表示順 index → iIcon）。
+    /// 非同期に解決された実アイコン（**安定 ID（source index）** → iIcon, #548）。
     /// 列挙直後はモデルの仮アイコンで描画し、[roles_updater](crate::application::roles_updater)
-    /// が解決した値をここへ上書き保持する。`set_model` でクリアする。
+    /// が解決した値をここへ上書き保持する。差分で表示 index がずれても安定 ID キーなので誤適用
+    /// しない。`set_model` でクリアする。
     icon_overrides: HashMap<usize, i32>,
     /// スクロール中か（`ILVN_SCROLL_BEGIN`/`END` の二重送出防止）。
     scrolling: bool,
@@ -831,14 +833,153 @@ impl ItemListView {
 
     /// 非同期に解決された実アイコンを 1 行へ反映する（解決完了時に親から呼ぶ）。
     ///
-    /// ネイティブ ListView の `set_list_view_icon`（`LVM_SETITEMW`）相当。override へ
-    /// 保存し、その行だけを `InvalidateRect` して部分再描画する。
-    pub fn apply_resolved_icon(&self, index: usize, icon: i32) {
+    /// ネイティブ ListView の `set_list_view_icon`（`LVM_SETITEMW`）相当。`source_id` は
+    /// モデルの安定 ID（[`ItemModel::stable_id`]）で、差分で表示 index がずれても正しい行へ
+    /// 反映できる (#548)。override へ保存し、可視範囲のみ走査して該当行を部分再描画する。
+    pub fn apply_resolved_icon(&self, source_id: usize, icon: i32) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        state.icon_overrides.insert(index, icon);
-        invalidate_row(self.handle, state, index);
+        state.icon_overrides.insert(source_id, icon);
+        // 可視範囲だけ走査して source_id の現在行を invalidate（O(viewport)）。
+        // 不可視ならアイコンは override に保持され、スクロールで可視化時に描画される。
+        let (start, end) = state.layouter.visible_range();
+        let model = state.model.as_deref();
+        for i in start..end {
+            if model.and_then(|m| m.stable_id(i)) == Some(source_id) {
+                invalidate_row(self.handle, state, i);
+                break;
+            }
+        }
+    }
+
+    /// 1 件のファイルシステム差分をモデル・選択・スクロール・解決済みアイコンへ反映する (#548)。
+    ///
+    /// 全 `set_model` 置換ではなく該当アイテムだけを更新し、スクロール offset と選択（安定 ID
+    /// 基準）を保持する。フラットモデル以外（ツリー）や対象不在時は `None` を返す。受信側は戻り値の
+    /// 表示位置で `roles_updater` を増分更新する。
+    pub fn apply_diff(&self, diff: ListDiff) -> Option<ListDiffApplied> {
+        let state = unsafe { state_mut(self.handle) }?;
+
+        // 変更前のハイライト選択・チェック集合・フォーカス・アンカーを **安定 ID** で退避する。
+        // 差分で全 index がずれても「同じアイテム」へ追従させる。特にチェック集合（ファイル操作
+        // 対象）を index のまま残すと、先頭挿入等でユーザー未選択のファイルへ操作が向くため必須。
+        let to_sids = |idxs: Vec<usize>, m: Option<&dyn ItemModel>| -> Vec<usize> {
+            idxs.into_iter()
+                .filter_map(|i| m.and_then(|m| m.stable_id(i)))
+                .collect()
+        };
+        let model_ref = state.model.as_deref();
+        let sel_sids = to_sids(state.selection.selected_indices(), model_ref);
+        let chk_sids = to_sids(state.selection.checked_indices(), model_ref);
+        let cur_sid = state
+            .selection
+            .current()
+            .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+        let anc_sid = state
+            .selection
+            .anchor()
+            .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+
+        // モデルを変更し、`(結果, 解決アイコン override を破棄すべきか)` を得る。model 借用は
+        // このブロック内で完結させ、後段の icon_overrides / selection 借用と衝突させない。
+        let (applied, drop_override): (ListDiffApplied, bool) = {
+            let flat = state.model.as_deref_mut()?.as_flat_mut()?;
+            match diff {
+                ListDiff::Insert(item) => {
+                    let name = item.name.clone();
+                    // 既に同名があれば重複挿入を避け内容更新として扱う（ADDED の重複/競合救済）。
+                    if let Some(source_id) = flat.source_id_of(&name) {
+                        let (old_pos, new_pos) = flat.update_item(&name, item)?;
+                        (
+                            ListDiffApplied {
+                                old_pos: Some(old_pos),
+                                new_pos: Some(new_pos),
+                                source_id,
+                            },
+                            false,
+                        )
+                    } else {
+                        let pos = flat.insert_item(item);
+                        let source_id = flat.stable_id(pos)?;
+                        (
+                            ListDiffApplied {
+                                old_pos: None,
+                                new_pos: Some(pos),
+                                source_id,
+                            },
+                            false,
+                        )
+                    }
+                }
+                ListDiff::Remove(name) => {
+                    let source_id = flat.source_id_of(&name)?;
+                    let pos = flat.remove_item(&name)?;
+                    (
+                        ListDiffApplied {
+                            old_pos: Some(pos),
+                            new_pos: None,
+                            source_id,
+                        },
+                        true, // 削除アイテムの解決済みアイコンを破棄。
+                    )
+                }
+                ListDiff::Update { name, item } => {
+                    let source_id = flat.source_id_of(&name)?;
+                    let (old_pos, new_pos) = flat.update_item(&name, item)?;
+                    // 内容更新（サイズ/日時）ではアイコンは不変なので override は維持。
+                    (
+                        ListDiffApplied {
+                            old_pos: Some(old_pos),
+                            new_pos: Some(new_pos),
+                            source_id,
+                        },
+                        false,
+                    )
+                }
+                ListDiff::Rename { old_name, item } => {
+                    let source_id = flat.source_id_of(&old_name)?;
+                    let (old_pos, new_pos) = flat.rename_item(&old_name, item)?;
+                    // 拡張子が変わるとアイコンが変わり得るため override を破棄し再解決させる。
+                    (
+                        ListDiffApplied {
+                            old_pos: Some(old_pos),
+                            new_pos: Some(new_pos),
+                            source_id,
+                        },
+                        true,
+                    )
+                }
+            }
+        };
+
+        if drop_override {
+            state.icon_overrides.remove(&applied.source_id);
+        }
+
+        // 件数を更新。set_item_count は clamp_scroll のみでスクロール offset（px）を保持する。
+        let count = state.model.as_deref().map_or(0, |m| m.count());
+        state.layouter.set_item_count(count);
+
+        // 退避した安定 ID を新しい表示 index へ再マップし、選択・チェック・フォーカス・アンカーを
+        // 「同じアイテム」へ追従させる（削除されたアイテムは visible_index_of=None で自然に脱落）。
+        let m2 = state.model.as_deref();
+        let to_idx = |sids: &[usize]| -> Vec<usize> {
+            sids.iter()
+                .filter_map(|&s| m2.and_then(|m| m.visible_index_of(s)))
+                .collect()
+        };
+        let selected = to_idx(&sel_sids);
+        let checked = to_idx(&chk_sids);
+        let current = cur_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        let anchor = anc_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        state
+            .selection
+            .remap(count, selected, checked, current, anchor);
+
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+        Some(applied)
     }
 
     // ========================================================
@@ -1033,8 +1174,11 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn set_model(&self, model: Box<dyn ItemModel>) {
         self.set_model(model);
     }
-    fn apply_resolved_icon(&self, index: usize, icon: i32) {
-        self.apply_resolved_icon(index, icon);
+    fn apply_resolved_icon(&self, source_id: usize, icon: i32) {
+        self.apply_resolved_icon(source_id, icon);
+    }
+    fn apply_diff(&self, diff: ListDiff) -> Option<ListDiffApplied> {
+        self.apply_diff(diff)
     }
     fn viewport_range(&self) -> ViewportRange {
         self.viewport_range()
@@ -2182,9 +2326,13 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     let icon_y = row_y + (row_h - icon_h) / 2;
                     // 実 HICON を取り出し DrawIconEx で icon_w×icon_h（ウィンドウ DPI 基準）へ
                     // スケール描画する。GDI の補間が効き、ソースサイズに関わらず欠けずに収まる。
+                    // 解決済み override は安定 ID（source index）キー。差分で表示 index が
+                    // ずれても正しいアイテムのアイコンを引く (#548)。ツリーは stable_id 既定が
+                    // index 恒等で icon_overrides は空のため placeholder（data() 畳み込み済み）を使う。
+                    let icon_key = model.stable_id(index).unwrap_or(index);
                     let icon = ImageList_GetIcon(
                         image_list,
-                        effective_icon(&state.icon_overrides, index, roles.icon_index),
+                        effective_icon(&state.icon_overrides, icon_key, roles.icon_index),
                         ILD_TRANSPARENT,
                     );
                     if !icon.is_invalid() {
