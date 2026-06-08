@@ -874,14 +874,18 @@ impl PaneController {
 
         for ev in events {
             // FsEvent を ListDiff + current_items 用 FileItem へ変換する。追加/更新/リネームは
-            // 1 件だけ stat してメタデータを得る（全件再 stat を避ける）。stat 失敗（作成直後削除
-            // 等の競合）はその 1 件をスキップする。
+            // 1 件だけ stat してメタデータを得る（全件再 stat を避ける）。stat 失敗（リネーム直後
+            // の削除/移動などで対象が既に消えた等）は差分適用不能なので、このバッチを中断して
+            // フル再列挙へフォールバックする（古いエントリが残らないよう #536 経路に委ねる）。
             let (diff, item) = match ev {
                 FsEvent::Overflow => continue, // 直上で除外済みだが防御的に。
                 FsEvent::Removed(name) => (ListDiff::Remove(name), None),
                 FsEvent::Added(name) => match fs.get_item(&dir.join(&name)) {
                     Ok(item) => (ListDiff::Insert(item.clone()), Some(item)),
-                    Err(_) => continue,
+                    Err(_) => {
+                        let _ = Self::refresh_pane(state, pane_index, None);
+                        return;
+                    }
                 },
                 FsEvent::Modified(name) => match fs.get_item(&dir.join(&name)) {
                     Ok(item) => (
@@ -891,7 +895,10 @@ impl PaneController {
                         },
                         Some(item),
                     ),
-                    Err(_) => continue,
+                    Err(_) => {
+                        let _ = Self::refresh_pane(state, pane_index, None);
+                        return;
+                    }
                 },
                 FsEvent::Renamed { old_name, new_name } => {
                     match fs.get_item(&dir.join(&new_name)) {
@@ -902,7 +909,10 @@ impl PaneController {
                             },
                             Some(item),
                         ),
-                        Err(_) => continue,
+                        Err(_) => {
+                            let _ = Self::refresh_pane(state, pane_index, None);
+                            return;
+                        }
                     }
                 }
             };

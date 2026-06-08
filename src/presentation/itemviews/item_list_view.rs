@@ -861,11 +861,25 @@ impl ItemListView {
     pub fn apply_diff(&self, diff: ListDiff) -> Option<ListDiffApplied> {
         let state = unsafe { state_mut(self.handle) }?;
 
-        // 変更前の選択アイテムの安定 ID を退避（表示 index がずれても同一アイテムへ復元するため）。
-        let prev_sel_sid = state
+        // 変更前のハイライト選択・チェック集合・フォーカス・アンカーを **安定 ID** で退避する。
+        // 差分で全 index がずれても「同じアイテム」へ追従させる。特にチェック集合（ファイル操作
+        // 対象）を index のまま残すと、先頭挿入等でユーザー未選択のファイルへ操作が向くため必須。
+        let to_sids = |idxs: Vec<usize>, m: Option<&dyn ItemModel>| -> Vec<usize> {
+            idxs.into_iter()
+                .filter_map(|i| m.and_then(|m| m.stable_id(i)))
+                .collect()
+        };
+        let model_ref = state.model.as_deref();
+        let sel_sids = to_sids(state.selection.selected_indices(), model_ref);
+        let chk_sids = to_sids(state.selection.checked_indices(), model_ref);
+        let cur_sid = state
             .selection
             .current()
-            .and_then(|i| state.model.as_deref().and_then(|m| m.stable_id(i)));
+            .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+        let anc_sid = state
+            .selection
+            .anchor()
+            .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
 
         // モデルを変更し、`(結果, 解決アイコン override を破棄すべきか)` を得る。model 借用は
         // このブロック内で完結させ、後段の icon_overrides / selection 借用と衝突させない。
@@ -943,16 +957,26 @@ impl ItemListView {
             state.icon_overrides.remove(&applied.source_id);
         }
 
-        // 件数・選択・スクロールバーを更新。set_item_count は clamp_scroll のみでスクロール
-        // offset（px）を保持する。選択は安定 ID で同一アイテムへ復元する。
+        // 件数を更新。set_item_count は clamp_scroll のみでスクロール offset（px）を保持する。
         let count = state.model.as_deref().map_or(0, |m| m.count());
         state.layouter.set_item_count(count);
-        state.selection.set_count(count);
-        if let Some(sid) = prev_sel_sid
-            && let Some(i) = state.model.as_deref().and_then(|m| m.visible_index_of(sid))
-        {
-            state.selection.select_single(i);
-        }
+
+        // 退避した安定 ID を新しい表示 index へ再マップし、選択・チェック・フォーカス・アンカーを
+        // 「同じアイテム」へ追従させる（削除されたアイテムは visible_index_of=None で自然に脱落）。
+        let m2 = state.model.as_deref();
+        let to_idx = |sids: &[usize]| -> Vec<usize> {
+            sids.iter()
+                .filter_map(|&s| m2.and_then(|m| m.visible_index_of(s)))
+                .collect()
+        };
+        let selected = to_idx(&sel_sids);
+        let checked = to_idx(&chk_sids);
+        let current = cur_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        let anchor = anc_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        state
+            .selection
+            .remap(count, selected, checked, current, anchor);
+
         update_scrollbar(self.handle, state);
         self.invalidate();
         Some(applied)
