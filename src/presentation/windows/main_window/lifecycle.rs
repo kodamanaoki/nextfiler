@@ -300,6 +300,18 @@ pub unsafe fn handle(
                     };
                     log::info!("Token refresh timer started at window creation");
                 }
+
+                // 表示中ローカルフォルダーの存在確認タイマー (#552) を常時起動する。親より上の
+                // 階層の外部削除は監視 (#536/#552 parent_watcher) では検知できないため、1 秒ごとに
+                // 全ペインのフォルダー存在を確認し、消えていれば最寄りの祖先へフォールバックする。
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                        Some(hwnd),
+                        crate::presentation::constants::timer::FOLDER_EXISTENCE_TIMER_ID,
+                        1000,
+                        None,
+                    )
+                };
             }
             Some(LRESULT(0))
         }
@@ -312,6 +324,12 @@ pub unsafe fn handle(
                 windows::Win32::UI::WindowsAndMessaging::KillTimer(
                     Some(hwnd),
                     crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
+                )
+            };
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(hwnd),
+                    crate::presentation::constants::timer::FOLDER_EXISTENCE_TIMER_ID,
                 )
             };
             unsafe { handle_wm_destroy(hwnd, state_ptr) };

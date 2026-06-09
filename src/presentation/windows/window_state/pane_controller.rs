@@ -534,6 +534,13 @@ impl PaneController {
             Ok(p) => p,
             Err(AppError::OperationCancelled) => return,
             Err(e) => {
+                // 列挙失敗が「表示中ローカルフォルダー自身の消失」由来なら、エラーダイアログを
+                // 出さず最寄りの祖先へフォールバックする (#552)。BackSpace で削除済み親へ移動
+                // しようとしたケース等。それ以外（権限・ネットワーク等で表示元は健在）は従来
+                // どおりエラー表示する。
+                if Self::handle_self_deletion(state, window, pane_idx) {
+                    return;
+                }
                 let title = crate::fl!("error-title-default");
                 crate::presentation::error_notification::ErrorPresenter::show_error(
                     state.services.dialog_service.as_ref(),
@@ -869,6 +876,16 @@ impl PaneController {
             None,
         );
         true
+    }
+
+    /// 全ペインについて [`handle_self_deletion`](Self::handle_self_deletion) を実行する (#552)。
+    /// 親より上の階層の外部削除は監視で検知できないため、存在確認タイマー (`WM_TIMER`) から
+    /// 定期的に呼び、表示中ローカルフォルダーが消えていれば最寄りの祖先へフォールバックさせる。
+    pub fn check_panes_self_deletion(state: &mut WindowState, window: HWND) {
+        let pane_count = state.ui.pane_manager.panes.len();
+        for pane_index in 0..pane_count {
+            Self::handle_self_deletion(state, window, pane_index);
+        }
     }
 
     /// `WM_APP_FS_CHANGED` 受信時にペインの監視イベントをドレインし、リストへ差分適用する (#548)。

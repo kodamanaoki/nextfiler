@@ -489,6 +489,12 @@ impl MainWindow {
                                         }
                                     });
                                 }
+                            } else if timer_id
+                                == crate::presentation::constants::timer::FOLDER_EXISTENCE_TIMER_ID
+                            {
+                                // 表示中ローカルフォルダーが外部削除（親より上の階層含む）で消えて
+                                // いれば最寄りの祖先へフォールバックする (#552)。
+                                PaneController::check_panes_self_deletion(&mut *state_ptr, hwnd);
                             }
                         }
                         LRESULT(0)
