@@ -39,11 +39,9 @@ impl FileSystem for LocalFileSystem {
         &self,
         path: &Path,
         sink: &mut dyn ListingSink,
-        _cancel: Option<&AtomicBool>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        let items = query::list_directory(path)?;
-        sink.push_batch(items);
-        Ok(())
+        query::list_directory(path, sink, cancel)
     }
 
     fn exists(&self, path: &Path) -> bool {

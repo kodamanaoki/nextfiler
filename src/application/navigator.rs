@@ -13,10 +13,11 @@ pub use sharing_url_resolver::SharingUrlResolver;
 use crate::application::auth_service::AuthService;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
-use crate::domain::file_system::collect_directory;
+use crate::domain::file_system::{VecSink, collect_directory};
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// ナビゲーションの種別。`commit_navigation` での履歴操作を決める。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -233,8 +234,18 @@ impl Navigator {
     }
 
     /// ワーカースレッドで列挙と（Push 時のみ）パス後処理を実行する。`&self` を取らない。
-    pub fn list_for_request(req: &NavigationRequest) -> Result<PreparedListing, AppError> {
-        let items = collect_directory(req.fs.as_ref(), &req.path.to_fs_path())?;
+    ///
+    /// `cancel` は列挙スキャンの中途キャンセル用トークン。巨大ディレクトリのスキャン中に
+    /// 新しいナビゲーションが来た場合、ジョブ側がこのトークンをセットすることで
+    /// `list_directory` がバッチ境界で `OperationCancelled` を返して停止する。
+    pub fn list_for_request(
+        req: &NavigationRequest,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<PreparedListing, AppError> {
+        let mut sink = VecSink::default();
+        req.fs
+            .list_directory(&req.path.to_fs_path(), &mut sink, cancel)?;
+        let items = sink.items;
 
         // Push のみ set_path と同じパス正規化を行う。Back/Forward/Replace は
         // 履歴/現在の正規化済みパスをそのまま使う（既存の apply_path / list_current 挙動）。

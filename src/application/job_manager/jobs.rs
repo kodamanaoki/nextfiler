@@ -567,16 +567,17 @@ impl FileJob for ListDirectoryJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        // 実行直前/直後にキャンセルトークンを確認する。`list_directory` 自体は同期 API なので
-        // 途中での中断はできないが、(1) キュー/spawn 直後の早期キャンセルと (2) 長時間 I/O
-        // 完了後に古いナビゲーション要求として捨てる、の 2 ケースを拾える。
+        // 実行直前にキャンセルトークンを確認しつつ、スキャン自体にもトークンを渡して
+        // バッチ境界での中途キャンセルを効かせる（巨大ディレクトリのスキャンが
+        // ナビ切替後に数百件以内で停止する）。完了後の load は、列挙完了後に
+        // 古いナビゲーション要求として捨てるケースを拾う。
         let cancelled_before = ctx
             .cancellation_token
             .load(std::sync::atomic::Ordering::Relaxed);
         let result = if cancelled_before {
             Err(AppError::OperationCancelled)
         } else {
-            match Navigator::list_for_request(&self.req) {
+            match Navigator::list_for_request(&self.req, Some(ctx.cancellation_token)) {
                 Ok(prep) => {
                     if ctx
                         .cancellation_token

@@ -72,6 +72,59 @@ fn test_list_directory() {
     assert_eq!(parent_entry.path, temp_path.to_path_buf());
 }
 
+/// スキャン途中でキャンセルトークンがセットされると、バッチ境界で
+/// `OperationCancelled` を返し、全件をスキャンしきらずに停止する（#533 Phase 2）。
+#[test]
+fn test_list_directory_cancellation_stops_midscan() {
+    use crate::domain::error::AppError;
+    use crate::domain::file_system::{ListingSink, VecSink};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // バッチサイズ(256)を十分上回る数のファイルを用意し、複数バッチにまたがるようにする。
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    for i in 0..600 {
+        File::create(temp_path.join(format!("f{i:04}.txt"))).expect("create file");
+    }
+
+    // 最初のバッチを受け取った瞬間にキャンセルをセットするシンク。
+    // ナビ切替でスキャン途中にトークンが立つ状況を模す。
+    struct CancelOnFirstBatch {
+        cancel: std::sync::Arc<AtomicBool>,
+        received: usize,
+    }
+    impl ListingSink for CancelOnFirstBatch {
+        fn push_batch(&mut self, items: Vec<crate::domain::file_system::FileItem>) {
+            self.received += items.len();
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let mut sink = CancelOnFirstBatch {
+        cancel: cancel.clone(),
+        received: 0,
+    };
+
+    let res = super::query::list_directory(temp_path, &mut sink, Some(&cancel));
+
+    assert!(
+        matches!(res, Err(AppError::OperationCancelled)),
+        "expected OperationCancelled, got {res:?}"
+    );
+    // 全 600 件は届かず、次のバッチ境界（おおよそ 512 件付近）までで停止する。
+    assert!(
+        sink.received < 600,
+        "scan should stop mid-way, received {}",
+        sink.received
+    );
+
+    // キャンセルなしなら全件 + ".." が VecSink に集まることも確認しておく。
+    let mut all = VecSink::default();
+    super::query::list_directory(temp_path, &mut all, None).expect("full scan");
+    assert_eq!(all.items.len(), 601); // 600 files + ".."
+}
+
 #[test]
 fn test_create_dir() {
     let _com = ComGuard::new();

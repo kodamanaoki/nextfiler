@@ -1,9 +1,10 @@
 use crate::domain::archive_provider::is_archive_extension;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::file_system::{FileItem, FileType, ListingSink};
 use crate::infrastructure::filetime_utils::filetime_to_system_time;
 use crate::infrastructure::local_filesystem::validation;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FindClose, FindFirstFileW, FindNextFileW, GetLogicalDrives,
@@ -51,7 +52,15 @@ fn uppercase_drive_letter(path: &str) -> String {
     }
 }
 
-pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
+/// 1 回の `sink.push_batch` で渡すエントリ数。巨大ディレクトリでも全件スキャンの完了を
+/// 待たずに逐次表示でき、かつバッチ境界でキャンセルを確認できる粒度。
+const LISTING_BATCH_SIZE: usize = 256;
+
+pub fn list_directory(
+    path: &Path,
+    sink: &mut dyn ListingSink,
+    cancel: Option<&AtomicBool>,
+) -> Result<(), AppError> {
     // パスの各コンポーネントを検証
     for component in path.components() {
         if let std::path::Component::Normal(name) = component {
@@ -59,10 +68,12 @@ pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
         }
     }
 
-    let mut items = Vec::new();
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+
+    let mut batch: Vec<FileItem> = Vec::with_capacity(LISTING_BATCH_SIZE);
 
     if let Some(parent) = path.parent() {
-        items.push(FileItem::new(
+        batch.push(FileItem::new(
             "..".to_string(),
             parent.to_path_buf(),
             FileType::ParentDir,
@@ -92,7 +103,9 @@ pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
                     if !path.exists() {
                         return Err(AppError::PathNotFound(path.display().to_string()));
                     }
-                    return Ok(items);
+                    // 空ディレクトリ: 蓄積済みの ".." だけを渡して完了する
+                    sink.push_batch(batch);
+                    return Ok(());
                 }
                 // その他のエラー（アクセス拒否など）はエラーとして返す
                 return Err(AppError::Io(e.into()));
@@ -106,7 +119,8 @@ pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
                 if !path.exists() {
                     return Err(AppError::PathNotFound(path.display().to_string()));
                 }
-                return Ok(items);
+                sink.push_batch(batch);
+                return Ok(());
             }
             return Err(AppError::Io(e.into()));
         }
@@ -140,7 +154,7 @@ pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
                 let last_modified = filetime_to_system_time(find_data.ftLastWriteTime);
                 let full_path = path.join(&name);
 
-                items.push(FileItem::new(
+                batch.push(FileItem::new(
                     name,
                     full_path,
                     file_type,
@@ -148,6 +162,17 @@ pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
                     last_modified,
                     find_data.dwFileAttributes,
                 ));
+
+                // バッチが満ちたら逐次配信する。境界でキャンセルを確認し、
+                // セットされていれば FindClose 後に中断する。
+                if batch.len() >= LISTING_BATCH_SIZE {
+                    if is_cancelled() {
+                        let _ = FindClose(handle);
+                        return Err(AppError::OperationCancelled);
+                    }
+                    sink.push_batch(std::mem::take(&mut batch));
+                    batch.reserve(LISTING_BATCH_SIZE);
+                }
             }
 
             if FindNextFileW(handle, &mut find_data).is_err() {
@@ -157,7 +182,11 @@ pub fn list_directory(path: &Path) -> Result<Vec<FileItem>, AppError> {
         let _ = FindClose(handle);
     }
 
-    Ok(items)
+    if is_cancelled() {
+        return Err(AppError::OperationCancelled);
+    }
+    sink.push_batch(batch);
+    Ok(())
 }
 
 pub fn exists(path: &Path) -> bool {
