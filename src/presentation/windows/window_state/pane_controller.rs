@@ -863,8 +863,22 @@ impl PaneController {
         if current.exists() {
             return false;
         }
-        // 消えている。最寄りの存在する祖先を探してフォールバックナビする。祖先が全滅
-        // （理論上ドライブ消失）なら何もしない（残骸は残るが無理に遷移先を作らない）。
+        // 消えているが、既にこのペインで列挙が進行中ならフォールバックを再投入しない
+        // (#552 PR #555 P1)。削除済みフォルダーは列挙完了まで `current_path` が更新されない
+        // ため、存在確認タイマーが毎秒 `request_navigation` を再実行すると in-flight の祖先列挙を
+        // キャンセルし続け、低速 FS（ネットワーク/巨大ディレクトリ）でフォールバックが完了しない。
+        // 「消えている」ことは確定なので差分適用はスキップさせる（`true` を返す）。
+        if state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .is_some_and(|p| p.active_tab().in_flight_listing.is_some())
+        {
+            return true;
+        }
+        // 最寄りの存在する祖先を探してフォールバックナビする。祖先が全滅（理論上ドライブ消失）
+        // なら何もしない（残骸は残るが無理に遷移先を作らない）。
         let Some(ancestor) = nearest_existing_ancestor(&current, |p| p.exists()) else {
             return true;
         };
