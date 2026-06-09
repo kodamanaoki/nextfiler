@@ -13,7 +13,7 @@ pub use sharing_url_resolver::SharingUrlResolver;
 use crate::application::auth_service::AuthService;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
-use crate::domain::file_system::{VecSink, collect_directory};
+use crate::domain::file_system::{ListingSink, collect_directory};
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
 use std::sync::Arc;
@@ -52,6 +52,22 @@ pub struct PreparedListing {
     pub kind: NavKind,
     /// 列挙完了後にフォーカスする項目名（`go_up` で元のフォルダー名等）。
     pub target_name: Option<String>,
+}
+
+/// `list_for_request` 用の [`ListingSink`]。各バッチを `on_batch` フックへ転送しつつ
+/// 全件を `items` に蓄積する。最終的な `PreparedListing.items` に使う (#533)。
+struct StreamingSink<'a> {
+    items: Vec<FileItem>,
+    on_batch: Option<&'a dyn Fn(Vec<FileItem>)>,
+}
+
+impl ListingSink for StreamingSink<'_> {
+    fn push_batch(&mut self, batch: Vec<FileItem>) {
+        if let Some(cb) = self.on_batch {
+            cb(batch.clone());
+        }
+        self.items.extend(batch);
+    }
 }
 
 pub struct Navigator {
@@ -238,11 +254,18 @@ impl Navigator {
     /// `cancel` は列挙スキャンの中途キャンセル用トークン。巨大ディレクトリのスキャン中に
     /// 新しいナビゲーションが来た場合、ジョブ側がこのトークンをセットすることで
     /// `list_directory` がバッチ境界で `OperationCancelled` を返して停止する。
+    ///
+    /// `on_batch` は各バッチ到着ごとに呼ばれるフック (#533)。UI への逐次 append 通知に使う。
+    /// `Some` の場合でも最終的な全件 `Vec` は従来どおり `PreparedListing.items` に入る。
     pub fn list_for_request(
         req: &NavigationRequest,
         cancel: Option<&AtomicBool>,
+        on_batch: Option<&dyn Fn(Vec<FileItem>)>,
     ) -> Result<PreparedListing, AppError> {
-        let mut sink = VecSink::default();
+        let mut sink = StreamingSink {
+            items: Vec::new(),
+            on_batch,
+        };
         req.fs
             .list_directory(&req.path.to_fs_path(), &mut sink, cancel)?;
         let items = sink.items;

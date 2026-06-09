@@ -47,6 +47,9 @@ pub trait ListViewOperation {
     fn update_column_headers(&self, theme: &Theme);
     /// 表示するモデルを差し替える（一覧の反映）。ビューがモデルを所有する。
     fn set_model(&self, model: Box<dyn ItemModel>);
+    /// ストリーミング列挙のバッチを到着順のまま末尾へ追記する (#533)。スクロール・選択を
+    /// 保持し件数だけ増やす。フラットモデル以外では no-op。既定は no-op。
+    fn append_streaming_batch(&self, _items: Vec<FileItem>) {}
     /// 非同期に解決された実アイコンを 1 行へ反映する（`WM_APP_ROLE_RESOLVED` 受信時）。
     /// `source_id` はモデルの安定 ID（差分で表示 index がずれても正しい行へ反映, #548）。
     fn apply_resolved_icon(&self, source_id: usize, icon: i32);

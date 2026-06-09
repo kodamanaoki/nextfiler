@@ -100,6 +100,9 @@ pub mod msg {
     /// ツリービューの再帰監視 (#537) が外部変更を検知したことの通知。受信側は監視サービスが
     /// 蓄積した「変更された親ディレクトリ」集合をドレインし、該当ツリーノードを再取得する。
     pub const WM_APP_OFFSET_TREE_FS_CHANGED: u32 = 37;
+    /// ディレクトリ列挙ジョブの部分バッチ通知 (#533)。巨大ディレクトリのスキャン途中で
+    /// 到着したバッチを逐次表示するために使う。ペイロードは `Box<ListDirPartial>` のポインタ。
+    pub const WM_APP_OFFSET_LIST_DIR_PARTIAL: u32 = 38;
 }
 
 pub mod file_op {

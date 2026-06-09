@@ -486,6 +486,9 @@ impl PaneController {
         if let Some(old) = tab.in_flight_listing.take() {
             jm.request_cancel(old);
         }
+        // 旧ジョブの逐次表示追跡を破棄する。新ジョブの partial は別 job_id で初回バッチ扱い
+        // となり、モデルを差し替えてから逐次 append される (#533)。
+        tab.streaming_listing = None;
         if let Some(job_id) = jm.request_list_directory(req, pane_index) {
             tab.in_flight_listing = Some(job_id);
         }
@@ -527,8 +530,10 @@ impl PaneController {
             return;
         };
 
-        // in_flight をクリアしてから結果処理へ進む。
+        // in_flight をクリアしてから結果処理へ進む。逐次表示の追跡もここで終える
+        // （成功時は apply_items_to_pane が全件で最終モデルを作り直す, #533）。
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].in_flight_listing = None;
+        state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing = None;
 
         let prepared = match result {
             Ok(p) => p,
@@ -645,6 +650,71 @@ impl PaneController {
             } else if let Some(lv) = &state.ui.pane_manager.panes[pane_idx].active_tab().list_view {
                 lv.set_focus();
             }
+        }
+    }
+
+    /// `WM_APP_LIST_DIR_PARTIAL` を受けて、列挙スキャン途中のバッチを逐次表示する (#533)。
+    ///
+    /// `job_id` で対象タブを照合し（complete と同一ロジック）、そのタブが**アクティブ可視タブ**
+    /// のときのみ描画する（非可視タブは完了時に一括反映）。初回バッチでモデルを到着順の新規
+    /// モデルへ差し替え（旧フォルダー表示をクリア）、以降は末尾へ append する。確定（最終ソート・
+    /// 履歴・監視・フォーカス）は `handle_list_dir_complete` 側で行う。
+    pub fn handle_list_dir_partial(state: &mut WindowState, payload_ptr: isize) {
+        if payload_ptr == 0 {
+            return;
+        }
+        // SAFETY: `payload_ptr` は非ゼロ（直上で保証）。`FileOperationWindowsNotifier::
+        // notify_list_partial` 内の `Box::into_raw(Box::new(ListDirPartial))` で生成された
+        // 有効なポインタで、単一ウィンドウへの配送につき所有権移転はちょうど一度。
+        let payload: Box<crate::application::job_manager::ListDirPartial> = unsafe {
+            Box::from_raw(payload_ptr as *mut crate::application::job_manager::ListDirPartial)
+        };
+        let crate::application::job_manager::ListDirPartial { job_id, items, .. } = *payload;
+
+        // in_flight_listing == job_id のタブを特定。古い/キャンセル済みは破棄。
+        let target = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .enumerate()
+            .find_map(|(pi, pane)| {
+                pane.tabs
+                    .iter()
+                    .position(|t| t.in_flight_listing == Some(job_id))
+                    .map(|ti| (pi, ti))
+            });
+        let Some((pane_idx, tab_idx)) = target else {
+            return;
+        };
+
+        // アクティブ可視タブのみ逐次描画する（背景タブは完了時に current_items 経由で反映）。
+        if tab_idx != state.ui.pane_manager.panes[pane_idx].active_tab_index {
+            return;
+        }
+
+        let is_first =
+            state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing != Some(job_id);
+
+        let pane = &mut state.ui.pane_manager.panes[pane_idx];
+        let tab = &mut pane.tabs[tab_idx];
+        let Some(lv) = tab.list_view.as_ref() else {
+            return;
+        };
+
+        if is_first {
+            // 初回バッチ: 旧フォルダー表示をクリアし、到着順の新規モデルで描画を開始する。
+            tab.current_items = items.clone();
+            lv.set_model(Box::new(FileItemModel::new(items)));
+            tab.streaming_listing = Some(job_id);
+        } else {
+            // 後続バッチ: 末尾へ追記する。
+            tab.current_items.extend(items.iter().cloned());
+            lv.append_streaming_batch(items);
+        }
+
+        if pane_idx == state.ui.pane_manager.active_pane_index {
+            Self::update_status_bar(state);
         }
     }
 

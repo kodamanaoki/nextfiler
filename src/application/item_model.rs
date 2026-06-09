@@ -281,6 +281,20 @@ impl FileItemModel {
             .and_then(|pos| self.order.get(pos).copied())
     }
 
+    /// 複数件を**到着順のまま末尾へ追記**する（#533 ストリーミング表示用）。ソートは行わない。
+    ///
+    /// 巨大ディレクトリの逐次列挙中に到着したバッチを、再ソートのコストなく即座に末尾へ
+    /// 並べるための高速経路。追記後は `order` がソート済みである不変条件を満たさなくなるため、
+    /// このメソッドを使った後に差分 API（[`insert_item`](Self::insert_item) 等）を呼んではならない。
+    /// 列挙完了時にモデルを丸ごと作り直す（最終ソート）前提で使う。
+    pub fn append_items(&mut self, items: impl IntoIterator<Item = FileItem>) {
+        for item in items {
+            let arena_id = self.items.len();
+            self.items.push(item);
+            self.order.push(arena_id);
+        }
+    }
+
     /// 1 件をソート順を保って挿入する。挿入後の表示インデックスを返す（#538）。
     pub fn insert_item(&mut self, item: FileItem) -> usize {
         let arena_id = self.items.len();
@@ -463,6 +477,23 @@ mod tests {
         assert_eq!(model.data(0).unwrap().name, "a.txt");
         assert_eq!(model.data(1).unwrap().name, "b.txt");
         assert!(model.data(2).is_none());
+    }
+
+    #[test]
+    fn append_items_keeps_arrival_order_and_grows_count() {
+        // #533 ストリーミング表示: append_items はソートせず到着順のまま末尾へ足す。
+        let mut model = FileItemModel::new(vec![item("a.txt", FileType::File, 0, 0)]);
+        model.append_items(vec![
+            item("z.txt", FileType::File, 0, 0),
+            item("m.txt", FileType::File, 0, 0),
+        ]);
+        model.append_items(vec![item("b.txt", FileType::File, 0, 0)]);
+
+        let names: Vec<_> = (0..model.count())
+            .map(|i| model.data(i).unwrap().name)
+            .collect();
+        // 並べ替えは行わず、new() の初期項目＋append の到着順をそのまま保つ。
+        assert_eq!(names, vec!["a.txt", "z.txt", "m.txt", "b.txt"]);
     }
 
     #[test]

@@ -577,7 +577,21 @@ impl FileJob for ListDirectoryJob {
         let result = if cancelled_before {
             Err(AppError::OperationCancelled)
         } else {
-            match Navigator::list_for_request(&self.req, Some(ctx.cancellation_token)) {
+            // 各バッチ到着ごとに WM_APP_LIST_DIR_PARTIAL を UI へ送り、巨大ディレクトリでも
+            // 全件スキャン完了を待たずに行を逐次表示する (#533)。確定は notify_list_complete。
+            let on_batch = |items: Vec<FileItem>| {
+                self.list_notifier
+                    .notify_list_partial(super::ListDirPartial {
+                        job_id: ctx.job_id,
+                        pane_index: self.pane_index,
+                        items,
+                    });
+            };
+            match Navigator::list_for_request(
+                &self.req,
+                Some(ctx.cancellation_token),
+                Some(&on_batch),
+            ) {
                 Ok(prep) => {
                     if ctx
                         .cancellation_token
