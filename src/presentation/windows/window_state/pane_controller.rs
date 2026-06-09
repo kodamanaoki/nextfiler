@@ -534,6 +534,13 @@ impl PaneController {
             Ok(p) => p,
             Err(AppError::OperationCancelled) => return,
             Err(e) => {
+                // 列挙失敗が「表示中ローカルフォルダー自身の消失」由来なら、エラーダイアログを
+                // 出さず最寄りの祖先へフォールバックする (#552)。BackSpace で削除済み親へ移動
+                // しようとしたケース等。それ以外（権限・ネットワーク等で表示元は健在）は従来
+                // どおりエラー表示する。
+                if Self::handle_self_deletion(state, window, pane_idx) {
+                    return;
+                }
                 let title = crate::fl!("error-title-default");
                 crate::presentation::error_notification::ErrorPresenter::show_error(
                     state.services.dialog_service.as_ref(),
@@ -787,11 +794,21 @@ impl PaneController {
                     Some(events.clone()),
                 ) {
                     Ok(watcher) => {
+                        // 親ディレクトリにも監視を張り、表示フォルダー自身の削除/リネームでも通知が
+                        // 飛ぶようにする (#552)。`events=None` で「変化あり」通知のみ。生成失敗（親が
+                        // 無いドライブルート等）は親監視なしへフォールバックする。
+                        let parent_watcher = path.parent().and_then(|parent| {
+                            crate::infrastructure::directory_watcher::DirectoryWatcher::new(
+                                parent, window, msg, pane_index, None,
+                            )
+                            .ok()
+                        });
                         *slot = Some(
                             crate::presentation::windows::window_state::state::ActiveDirWatcher {
                                 path,
                                 watcher,
                                 events,
+                                parent_watcher,
                             },
                         );
                     }
@@ -815,6 +832,73 @@ impl PaneController {
         state.ui.dir_watchers.resize_with(pane_count, || None);
         for pane_index in 0..pane_count {
             Self::reattach_watcher(state, window, pane_index);
+        }
+    }
+
+    /// 表示中ローカルフォルダー自身が外部で削除/リネームされていないか確認し、消えていれば
+    /// 最寄りの存在する祖先へナビゲートする (#552)。フォールバックした場合は `true` を返し、
+    /// 呼び出し側（`WM_APP_FS_CHANGED` ハンドラ）は差分適用をスキップする。
+    ///
+    /// 親ディレクトリ監視 (#552) は self-watcher が報告できない自身の削除/リネームでも通知を
+    /// 飛ばすが、通知はあくまで「再確認のきっかけ」であり、存在確認 (`exists`) が真の判定。
+    /// これにより親通知の取りこぼし（深い階層の一括削除等）にも頑健になる。非ローカル表示や
+    /// フォルダーが健在な場合は `false`（従来の差分適用へ進む）。
+    pub fn handle_self_deletion(state: &mut WindowState, window: HWND, pane_index: usize) -> bool {
+        let current = state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .and_then(|p| {
+                p.active_tab()
+                    .navigator
+                    .get_current_path()
+                    .as_physical_path()
+            })
+            .cloned();
+        // 非ローカル表示は対象外（クラウド/アーカイブ/Shell）。
+        let Some(current) = current else {
+            return false;
+        };
+        if current.exists() {
+            return false;
+        }
+        // 消えているが、既にこのペインで列挙が進行中ならフォールバックを再投入しない
+        // (#552 PR #555 P1)。削除済みフォルダーは列挙完了まで `current_path` が更新されない
+        // ため、存在確認タイマーが毎秒 `request_navigation` を再実行すると in-flight の祖先列挙を
+        // キャンセルし続け、低速 FS（ネットワーク/巨大ディレクトリ）でフォールバックが完了しない。
+        // 「消えている」ことは確定なので差分適用はスキップさせる（`true` を返す）。
+        if state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .is_some_and(|p| p.active_tab().in_flight_listing.is_some())
+        {
+            return true;
+        }
+        // 最寄りの存在する祖先を探してフォールバックナビする。祖先が全滅（理論上ドライブ消失）
+        // なら何もしない（残骸は残るが無理に遷移先を作らない）。
+        let Some(ancestor) = nearest_existing_ancestor(&current, |p| p.exists()) else {
+            return true;
+        };
+        Self::navigate_to_path(
+            state,
+            window,
+            pane_index,
+            VirtualPath::from_physical(ancestor),
+            None,
+        );
+        true
+    }
+
+    /// 全ペインについて [`handle_self_deletion`](Self::handle_self_deletion) を実行する (#552)。
+    /// 親より上の階層の外部削除は監視で検知できないため、存在確認タイマー (`WM_TIMER`) から
+    /// 定期的に呼び、表示中ローカルフォルダーが消えていれば最寄りの祖先へフォールバックさせる。
+    pub fn check_panes_self_deletion(state: &mut WindowState, window: HWND) {
+        let pane_count = state.ui.pane_manager.panes.len();
+        for pane_index in 0..pane_count {
+            Self::handle_self_deletion(state, window, pane_index);
         }
     }
 
@@ -1328,6 +1412,19 @@ fn rename_follow_target(
     renamed.then_some(cur)
 }
 
+/// `path` の祖先のうち、`exists` 判定で最初に存在するものを返す (#552)。`path` 自身は除外し、
+/// 親→祖父→…の順に遡る。表示フォルダーが外部削除された際のフォールバック先を求めるのに使う。
+/// 存在判定を引数で受けることで I/O に依存せず単体テストできる。
+fn nearest_existing_ancestor(
+    path: &std::path::Path,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    path.ancestors()
+        .skip(1)
+        .find(|p| exists(p))
+        .map(|p| p.to_path_buf())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1606,5 +1703,35 @@ mod tests {
             rename_follow_target(None, &[renamed("a.txt", "b.txt")]),
             None
         );
+    }
+
+    #[test]
+    fn nearest_existing_ancestor_skips_self_and_missing_parents() {
+        // C:\a\b\c が表示中で a だけが残っている（b, c は削除済み）→ C:\a へ遡る。
+        let existing: std::collections::HashSet<PathBuf> =
+            [PathBuf::from("C:\\a"), PathBuf::from("C:\\")]
+                .into_iter()
+                .collect();
+        let path = PathBuf::from("C:\\a\\b\\c");
+        assert_eq!(
+            nearest_existing_ancestor(&path, |p| existing.contains(p)),
+            Some(PathBuf::from("C:\\a"))
+        );
+    }
+
+    #[test]
+    fn nearest_existing_ancestor_returns_immediate_parent_when_present() {
+        let path = PathBuf::from("C:\\foo\\bar");
+        // 親 C:\foo が健在ならそれを返す（自身 bar は除外）。
+        assert_eq!(
+            nearest_existing_ancestor(&path, |p| p == std::path::Path::new("C:\\foo")),
+            Some(PathBuf::from("C:\\foo"))
+        );
+    }
+
+    #[test]
+    fn nearest_existing_ancestor_none_when_all_gone() {
+        let path = PathBuf::from("C:\\foo\\bar");
+        assert_eq!(nearest_existing_ancestor(&path, |_| false), None);
     }
 }

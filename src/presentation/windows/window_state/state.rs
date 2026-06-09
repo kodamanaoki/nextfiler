@@ -117,6 +117,11 @@ pub struct ActiveDirWatcher {
     /// 受信時に受信側がドレインし、リストへ差分適用する（Overflow ならフル再列挙へフォールバック）。
     pub events:
         std::sync::Arc<std::sync::Mutex<Vec<crate::infrastructure::directory_watcher::FsEvent>>>,
+    /// 表示フォルダーの **親ディレクトリ** の監視 (#552)。self-watcher は自分自身の削除/リネームを
+    /// 報告しないため、親も監視して「変化あり」通知だけを飛ばす（`events=None`）。受信側は通知時に
+    /// 表示フォルダーの存在を確認し、消えていれば最寄りの祖先へフォールバックする。親が無い
+    /// （ドライブルート）場合や生成失敗時は `None`。
+    pub parent_watcher: Option<crate::infrastructure::directory_watcher::DirectoryWatcher>,
 }
 
 /// ツリーに張る非再帰監視群 (#537 / #549)。展開中のローカルディレクトリごとに watcher を持ち、

@@ -624,6 +624,11 @@ pub unsafe fn handle(
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
             let pane_idx = wparam.0;
+            // 表示フォルダー自身が外部削除/リネームで消えていれば最寄りの祖先へフォールバックし、
+            // 差分適用はスキップする (#552)。健在なら従来どおり差分適用へ進む。
+            if PaneController::handle_self_deletion(state, hwnd, pane_idx) {
+                return Some(LRESULT(0));
+            }
             PaneController::apply_fs_events(state, pane_idx);
         }
         return Some(LRESULT(0));

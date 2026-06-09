@@ -140,6 +140,9 @@ pub mod timer {
     pub const ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID: usize = 4;
     pub const GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID: usize = 5;
     pub const DROPBOX_TOKEN_REFRESH_TIMER_ID: usize = 6;
+    /// 表示中ローカルフォルダーの存在確認 (#552)。親より上の階層の外部削除は監視で検知
+    /// できないため、定期的に存在を確認し、消えていれば最寄りの祖先へフォールバックする。
+    pub const FOLDER_EXISTENCE_TIMER_ID: usize = 7;
 }
 
 pub mod shell {
