@@ -1,7 +1,7 @@
 //! LocalFileSystem のテストモジュール
 
 use super::*;
-use crate::domain::file_system::{FileSystem, FileType};
+use crate::domain::file_system::{FileSystem, FileType, collect_directory};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use std::fs::File;
 use std::path::Path;
@@ -40,9 +40,7 @@ fn test_list_directory() {
     std::fs::create_dir(&dir_path).expect("Failed to create test subdir");
 
     let fs = LocalFileSystem::new();
-    let items = fs
-        .list_directory(temp_path)
-        .expect("Failed to list directory");
+    let items = collect_directory(&fs, temp_path).expect("Failed to list directory");
 
     let mut found_file = false;
     let mut found_dir = false;
@@ -61,9 +59,7 @@ fn test_list_directory() {
     assert!(found_dir);
 
     // Test listing subdirectory to verify ".." exists and points to parent
-    let sub_items = fs
-        .list_directory(&dir_path)
-        .expect("Failed to list subdirectory");
+    let sub_items = collect_directory(&fs, &dir_path).expect("Failed to list subdirectory");
 
     // Find ".."
     let parent_entry = sub_items.iter().find(|i| i.name == "..");
@@ -448,7 +444,7 @@ fn test_get_item_non_existent() {
 #[test]
 fn test_list_directory_non_existent() {
     let fs = LocalFileSystem::new();
-    let res = fs.list_directory(Path::new("Z:\\non_existent_path_lkjasdf_123456789"));
+    let res = collect_directory(&fs, Path::new("Z:\\non_existent_path_lkjasdf_123456789"));
     assert!(res.is_err());
 }
 

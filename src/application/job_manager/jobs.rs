@@ -645,7 +645,7 @@ impl TreeExpansionJob {
         Self::new_custom(
             h_item,
             Box::new(move |_token| {
-                let items = fs.list_directory(&path)?;
+                let items = crate::domain::file_system::collect_directory(fs.as_ref(), &path)?;
                 let mut dirs: Vec<FileItem> =
                     items.into_iter().filter(|i| i.file_type.is_dir()).collect();
                 dirs.sort_by(|a, b| a.name.cmp(&b.name));

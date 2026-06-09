@@ -13,6 +13,7 @@ pub use sharing_url_resolver::SharingUrlResolver;
 use crate::application::auth_service::AuthService;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
+use crate::domain::file_system::collect_directory;
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
 use std::sync::Arc;
@@ -126,7 +127,7 @@ impl Navigator {
             .resolve(&path, &self.current_fs, &self.current_path)?;
 
         // そのパスでリスト取得ができるか試みる
-        let items = next_fs.list_directory(&path.to_fs_path())?;
+        let items = collect_directory(next_fs.as_ref(), &path.to_fs_path())?;
 
         // 成功した場合のみ状態を更新
         self.current_fs = next_fs;
@@ -233,7 +234,7 @@ impl Navigator {
 
     /// ワーカースレッドで列挙と（Push 時のみ）パス後処理を実行する。`&self` を取らない。
     pub fn list_for_request(req: &NavigationRequest) -> Result<PreparedListing, AppError> {
-        let items = req.fs.list_directory(&req.path.to_fs_path())?;
+        let items = collect_directory(req.fs.as_ref(), &req.path.to_fs_path())?;
 
         // Push のみ set_path と同じパス正規化を行う。Back/Forward/Replace は
         // 履歴/現在の正規化済みパスをそのまま使う（既存の apply_path / list_current 挙動）。
@@ -272,8 +273,7 @@ impl Navigator {
     }
 
     pub fn list_current(&self) -> Result<Vec<FileItem>, AppError> {
-        self.current_fs
-            .list_directory(&self.current_path.to_fs_path())
+        collect_directory(self.current_fs.as_ref(), &self.current_path.to_fs_path())
     }
 
     pub fn go_up(&mut self) -> Result<Vec<FileItem>, AppError> {

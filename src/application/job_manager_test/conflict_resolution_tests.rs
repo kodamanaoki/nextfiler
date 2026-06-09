@@ -38,8 +38,13 @@ fn run_cross_fs_copy(
 struct DestMockFs(Arc<MockFileSystem>);
 
 impl FileSystem for DestMockFs {
-    fn list_directory(&self, p: &std::path::Path) -> Result<Vec<FileItem>, AppError> {
-        self.0.list_directory(p)
+    fn list_directory(
+        &self,
+        p: &std::path::Path,
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.0.list_directory(p, sink, cancel)
     }
     fn exists(&self, p: &std::path::Path) -> bool {
         self.0.exists(p)

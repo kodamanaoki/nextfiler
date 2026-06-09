@@ -2,9 +2,10 @@
 
 use crate::domain::{
     error::AppError,
-    file_system::{FileItem, FileSystem, FileType, ShellActionFileSystem},
+    file_system::{FileItem, FileSystem, FileType, ListingSink, ShellActionFileSystem},
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use windows::Win32::System::SystemServices::SFGAO_FLAGS;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, IEnumShellItems, IShellItem, SHCreateItemFromParsingName,
@@ -54,7 +55,12 @@ unsafe fn pwstr_to_string(pwstr: windows::core::PWSTR) -> String {
 }
 
 impl FileSystem for ShellFileSystem {
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
         let path_str = path.to_string_lossy();
         let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
 
@@ -123,7 +129,8 @@ impl FileSystem for ShellFileSystem {
                 }
             }
 
-            Ok(items)
+            sink.push_batch(items);
+            Ok(())
         }
     }
 

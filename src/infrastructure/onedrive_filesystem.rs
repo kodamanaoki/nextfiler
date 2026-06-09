@@ -1,6 +1,8 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileSystem, ProgressInfo, WritableFileSystem};
+use crate::domain::file_system::{
+    FileItem, FileSystem, ListingSink, ProgressInfo, WritableFileSystem,
+};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::graph_api_utils;
 use crate::infrastructure::transfer_utils::{
@@ -139,8 +141,15 @@ impl OneDriveFileSystem {
 
 impl FileSystem for OneDriveFileSystem {
     /// #54: ディレクトリ一覧取得（ページネーション対応）
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        block_on_async(self.list_directory_async(path))?
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        let items = block_on_async(self.list_directory_async(path))??;
+        sink.push_batch(items);
+        Ok(())
     }
 
     /// #56: アイテム存在確認（404 = 存在しない）

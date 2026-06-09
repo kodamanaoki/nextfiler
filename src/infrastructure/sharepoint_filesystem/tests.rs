@@ -1,5 +1,6 @@
 use super::*;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
+use crate::domain::file_system::collect_directory;
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use mockito::Server;
 use std::sync::Arc;
@@ -554,7 +555,7 @@ fn test_list_directory_unauthenticated() {
     // start_login を意図的に呼ばない
     let fs = SharePointFileSystem::new(auth_service).with_base_url("http://localhost:1");
 
-    let res = fs.list_directory(Path::new("testsite|testdrive|folder"));
+    let res = collect_directory(&fs, Path::new("testsite|testdrive|folder"));
     assert!(res.is_err());
     assert!(
         matches!(res.unwrap_err(), AppError::AuthenticationError(_)),
@@ -587,7 +588,7 @@ fn test_list_directory_500() {
         .create();
 
     let fs = create_test_fs(&server.url());
-    let res = fs.list_directory(path);
+    let res = collect_directory(&fs, path);
 
     assert!(res.is_err());
     match res {
@@ -624,7 +625,7 @@ fn test_list_directory_401() {
         .create();
 
     let fs = create_test_fs(&server.url());
-    let res = fs.list_directory(path);
+    let res = collect_directory(&fs, path);
 
     // list_directory_async が Unauthorized を返す
     // → 同期ラッパーが force_refresh() を試みる
@@ -821,8 +822,8 @@ fn test_list_directory_cache_hit() {
 
     let fs = create_test_fs(&server.url());
 
-    let items1 = fs.list_directory(path).unwrap();
-    let items2 = fs.list_directory(path).unwrap();
+    let items1 = collect_directory(&fs, path).unwrap();
+    let items2 = collect_directory(&fs, path).unwrap();
 
     assert_eq!(items1.len(), 2); // ".." + file1.txt
     assert_eq!(items2.len(), 2);
@@ -857,7 +858,7 @@ fn test_list_directory_empty() {
         .create();
 
     let fs = create_test_fs(&server.url());
-    let items = fs.list_directory(path).unwrap();
+    let items = collect_directory(&fs, path).unwrap();
 
     assert_eq!(items.len(), 0, "空フォルダは空 Vec を返すべき");
     _mock_children.assert();
@@ -1011,7 +1012,7 @@ fn test_list_directory_401_with_refresh() {
         .create();
 
     let fs = create_test_fs_refreshable(&server.url());
-    let items = fs.list_directory(path).unwrap();
+    let items = collect_directory(&fs, path).unwrap();
 
     // ".." + file1.txt
     assert_eq!(items.len(), 2);

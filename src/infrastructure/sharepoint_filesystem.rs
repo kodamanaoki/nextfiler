@@ -1,6 +1,6 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileSystem, WritableFileSystem};
+use crate::domain::file_system::{FileItem, FileSystem, ListingSink, WritableFileSystem};
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::graph_api_utils;
 use crate::infrastructure::transfer_utils::{
@@ -9,6 +9,7 @@ use crate::infrastructure::transfer_utils::{
 use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::SystemTime;
 
@@ -103,14 +104,22 @@ impl SharePointFileSystem {
 }
 
 impl FileSystem for SharePointFileSystem {
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
         let result = block_on_async(self.list_directory_async(path))?;
         // 401 を受けた場合、block_in_place を使わない同期コンテキストでリフレッシュして再試行する
-        if matches!(result, Err(AppError::Unauthorized)) {
+        let items = if matches!(result, Err(AppError::Unauthorized)) {
             self.auth_service.force_refresh()?;
-            return block_on_async(self.list_directory_async(path))?;
-        }
-        result
+            block_on_async(self.list_directory_async(path))??
+        } else {
+            result?
+        };
+        sink.push_batch(items);
+        Ok(())
     }
 
     fn exists(&self, path: &Path) -> bool {

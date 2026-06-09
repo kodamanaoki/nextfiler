@@ -1,9 +1,10 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CompressibleFileSystem, FileItem, FileSystem, ProgressInfo, ShellActionFileSystem,
+    CompressibleFileSystem, FileItem, FileSystem, ListingSink, ProgressInfo, ShellActionFileSystem,
     WritableFileSystem,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 pub mod archive;
@@ -34,8 +35,15 @@ impl LocalFileSystem {
 }
 
 impl FileSystem for LocalFileSystem {
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        query::list_directory(path)
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        let items = query::list_directory(path)?;
+        sink.push_batch(items);
+        Ok(())
     }
 
     fn exists(&self, path: &Path) -> bool {

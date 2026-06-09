@@ -804,7 +804,9 @@ fn copy_one_item(
             }
 
             // list inner (skip parent-dir ".." entries to avoid infinite recursion)
-            if let Ok(children) = ctx.src_fs.list_directory(&src_path) {
+            if let Ok(children) =
+                crate::domain::file_system::collect_directory(ctx.src_fs.as_ref(), &src_path)
+            {
                 for child in children {
                     if child.file_type != crate::domain::file_system::FileType::ParentDir {
                         copy_queue.push((child.path, created_dir.clone()));

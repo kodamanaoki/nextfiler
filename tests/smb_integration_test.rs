@@ -1,6 +1,6 @@
 #[cfg(target_os = "windows")]
 mod smb_integration {
-    use nextfiler::domain::file_system::{FileItem, FileSystem, FileType};
+    use nextfiler::domain::file_system::{FileItem, FileSystem, FileType, collect_directory};
     use nextfiler::infrastructure::smb_filesystem::SmbConnectionManager;
     use nextfiler::tests::mocks::MockFileSystem;
     use std::io::{Read, Write};
@@ -33,7 +33,7 @@ mod smb_integration {
         ];
         mock.set_directory_listing(share_path.clone(), items);
 
-        let result = mock.list_directory(&share_path).unwrap();
+        let result = collect_directory(&mock, &share_path).unwrap();
         assert_eq!(result.len(), 2);
         assert!(result.iter().any(|i| i.name == "doc.txt"));
         assert!(result.iter().any(|i| i.name == "subdir"));

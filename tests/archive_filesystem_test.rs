@@ -1,5 +1,6 @@
 use nextfiler::domain::archive_provider::{ArchiveEntry, ArchiveProvider};
 use nextfiler::domain::error::AppError;
+use nextfiler::domain::file_system::collect_directory;
 use nextfiler::domain::{FileSystem, FileType};
 use nextfiler::infrastructure::archive_filesystem::ArchiveFileSystem;
 use nextfiler::infrastructure::zip_provider::ZipArchiveProvider;
@@ -123,9 +124,7 @@ fn test_archive_fs_list_directory() {
     let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
 
     // Root list
-    let root_items = fs
-        .list_directory(Path::new(""))
-        .expect("Failed to list root");
+    let root_items = collect_directory(&fs, Path::new("")).expect("Failed to list root");
     // items include ".." + "file1.txt" + "dir1"
     assert_eq!(root_items.len(), 3);
     assert!(root_items.iter().any(|i| i.name == ".."));
@@ -133,9 +132,7 @@ fn test_archive_fs_list_directory() {
     assert!(root_items.iter().any(|i| i.name == "dir1"));
 
     // Subdir list
-    let sub_items = fs
-        .list_directory(Path::new("dir1"))
-        .expect("Failed to list dir1");
+    let sub_items = collect_directory(&fs, Path::new("dir1")).expect("Failed to list dir1");
     // items include ".." + "file2.txt"
     assert_eq!(sub_items.len(), 2);
     assert!(sub_items.iter().any(|i| i.name == ".."));
@@ -167,7 +164,7 @@ fn test_archive_fs_nested_archive_is_typed_as_archive() {
     let provider = Arc::new(MockArchiveProvider { entries });
     let fs = ArchiveFileSystem::new(PathBuf::from("outer.zip"), provider);
 
-    let items = fs.list_directory(Path::new("")).expect("list root");
+    let items = collect_directory(&fs, Path::new("")).expect("list root");
     let inner = items
         .iter()
         .find(|i| i.name == "inner.zip")
@@ -272,15 +269,11 @@ fn test_archive_fs_list_directory_with_trailing_slash() {
     let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
 
     // List with trailing slash
-    let items = fs
-        .list_directory(Path::new("dir1/"))
-        .expect("Failed to list dir1/");
+    let items = collect_directory(&fs, Path::new("dir1/")).expect("Failed to list dir1/");
     assert!(items.iter().any(|i| i.name == "file2.txt"));
 
     // List with backslash
-    let items_bs = fs
-        .list_directory(Path::new("dir1\\"))
-        .expect("Failed to list dir1\\");
+    let items_bs = collect_directory(&fs, Path::new("dir1\\")).expect("Failed to list dir1\\");
     assert!(items_bs.iter().any(|i| i.name == "file2.txt"));
 }
 
@@ -310,7 +303,7 @@ fn test_archive_fs_with_zip_provider_list_root() {
     let provider = Arc::new(ZipArchiveProvider::default());
     let fs = ArchiveFileSystem::new(zip_path, provider);
 
-    let items = fs.list_directory(Path::new("")).expect("list root");
+    let items = collect_directory(&fs, Path::new("")).expect("list root");
     // ".." + "folder" + "readme.txt"
     assert_eq!(items.len(), 3);
     assert!(
@@ -339,7 +332,7 @@ fn test_archive_fs_with_zip_provider_list_subdir() {
     let provider = Arc::new(ZipArchiveProvider::default());
     let fs = ArchiveFileSystem::new(zip_path, provider);
 
-    let items = fs.list_directory(Path::new("folder")).expect("list folder");
+    let items = collect_directory(&fs, Path::new("folder")).expect("list folder");
     // ".." + "inner.txt"
     assert_eq!(items.len(), 2);
     assert!(items.iter().any(|i| i.name == ".."));
@@ -384,21 +377,21 @@ fn test_archive_fs_with_zip_provider_nested_subdirs() {
     let fs = ArchiveFileSystem::new(zip_path, provider);
 
     // Root: ".." + "a"
-    let root = fs.list_directory(Path::new("")).expect("list root");
+    let root = collect_directory(&fs, Path::new("")).expect("list root");
     assert!(
         root.iter()
             .any(|i| i.name == "a" && i.file_type == FileType::Directory)
     );
 
     // a: ".." + "b"
-    let a = fs.list_directory(Path::new("a")).expect("list a");
+    let a = collect_directory(&fs, Path::new("a")).expect("list a");
     assert!(
         a.iter()
             .any(|i| i.name == "b" && i.file_type == FileType::Directory)
     );
 
     // a/b: ".." + "c.txt"
-    let ab = fs.list_directory(Path::new("a/b")).expect("list a/b");
+    let ab = collect_directory(&fs, Path::new("a/b")).expect("list a/b");
     assert!(
         ab.iter()
             .any(|i| i.name == "c.txt" && i.file_type == FileType::File)
@@ -473,12 +466,12 @@ fn test_nested_tar_gz_opens_when_extension_preserved() {
     let named = dir.path().join("inner.tar.gz");
     std::fs::write(&named, &buf).unwrap();
     let inner_fs = ArchiveFileSystem::new(named, tar_provider.clone());
-    let items = inner_fs.list_directory(Path::new("")).expect("list inner");
+    let items = collect_directory(&inner_fs, Path::new("")).expect("list inner");
     assert!(items.iter().any(|i| i.name == "hello.txt"));
 
     // 拡張子を失った名前では decoder を選べず開けない（修正の根拠を回帰テスト化）。
     let unnamed = dir.path().join("tmpNoExt");
     std::fs::write(&unnamed, &buf).unwrap();
     let bad_fs = ArchiveFileSystem::new(unnamed, tar_provider);
-    assert!(bad_fs.list_directory(Path::new("")).is_err());
+    assert!(collect_directory(&bad_fs, Path::new("")).is_err());
 }

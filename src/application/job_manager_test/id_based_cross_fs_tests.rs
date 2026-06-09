@@ -57,8 +57,13 @@ impl GdMockFs {
 }
 
 impl FileSystem for GdMockFs {
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        self.inner.list_directory(path)
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.inner.list_directory(path, sink, cancel)
     }
     fn exists(&self, path: &Path) -> bool {
         self.inner.exists(path)

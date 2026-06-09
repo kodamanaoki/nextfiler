@@ -20,8 +20,13 @@ use std::time::SystemTime;
 struct NoNativeFs(MockFileSystem);
 
 impl FileSystem for NoNativeFs {
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        self.0.list_directory(path)
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.0.list_directory(path, sink, cancel)
     }
     fn exists(&self, path: &Path) -> bool {
         self.0.exists(path)
