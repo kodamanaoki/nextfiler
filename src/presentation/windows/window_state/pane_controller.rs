@@ -634,6 +634,12 @@ impl PaneController {
         // 2ペイン時は非アクティブ側のナビでも各々のフォルダーを監視する。同一パス再列挙
         // (Replace) では `reattach_watcher` 側で no-op になる。
         Self::reattach_watcher(state, window, pane_idx);
+        // 列挙中（in-flight）は `apply_fs_events` が差分適用を見送りイベントを watcher バッファに
+        // 残している。完了後の権威的モデルに対して保留分を反映する (#533 / PR #556 再レビュー P2)。
+        // 同一フォルダー refresh ではスキャン後に起きた変更（列挙済み項目の削除等）の取りこぼしを
+        // 防ぐ。別フォルダー遷移では直前の `reattach_watcher` が watcher ごと差し替えており、
+        // 旧フォルダーのイベントは既に破棄済みで、ここでは新 watcher の空イベントを drain するだけ。
+        Self::apply_fs_events(state, pane_idx);
         // パスが移動した (Push/Back/Forward) ときのみフォーカスを調整する。
         if is_active_pane && kind != NavKind::Replace {
             // ツリー操作由来のナビゲーション（直前にツリーがフォーカスを持っていた）では、
@@ -979,6 +985,26 @@ impl PaneController {
     pub fn apply_fs_events(state: &mut WindowState, pane_index: usize) {
         use crate::infrastructure::directory_watcher::FsEvent;
 
+        // 列挙ジョブが in-flight の間（ストリーミング表示中・refresh 中）は差分を適用しない (#533)。
+        // この間の表示 model は遷移先の部分列挙で `append_items` により未ソート（到着順）であり、
+        // ソート済みを前提とする `apply_diff`/`insert_item` を適用すると不変条件を破って panic /
+        // モデル破損を招く。また commit 前は `current_path`/watcher が旧フォルダーを指す。
+        //
+        // ここではイベントを**ドレインせず watcher のバッファに残す**。`handle_list_dir_complete`
+        // が列挙完了後（in-flight クリア・モデル再構築・watcher 張り替え後）に本関数を再度呼んで
+        // 保留分を処理する。別フォルダーへ遷移した場合は完了時の `reattach_watcher` が watcher ごと
+        // 差し替えて旧イベントを破棄し、同一フォルダー refresh（Replace）の場合は watcher 据え置きの
+        // ため保留イベントが取りこぼしなく反映される（PR #556 再レビュー P2）。
+        if state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .is_some_and(|p| p.active_tab().in_flight_listing.is_some())
+        {
+            return;
+        }
+
         // 監視スレッドが蓄積したイベントをドレインする。
         let events = {
             let Some(Some(w)) = state.ui.dir_watchers.get(pane_index) else {
@@ -990,23 +1016,6 @@ impl PaneController {
             std::mem::take(&mut *g)
         };
         if events.is_empty() {
-            return;
-        }
-
-        // 列挙ジョブが in-flight の間（ストリーミング表示中・refresh 中）は差分を適用せず、
-        // ドレイン済みイベントを破棄する (#533)。この間の表示 model は遷移先の部分列挙で
-        // `append_items` により未ソート（到着順）であり、ソート済みを前提とする
-        // `apply_diff`/`insert_item` を適用すると不変条件を破って panic / モデル破損を招く。
-        // また commit 前は `current_path`/watcher が旧フォルダーを指すため、旧フォルダー由来の
-        // 差分が新しい部分表示へ混入し得る。列挙完了時に `apply_items_to_pane` が全件で権威的な
-        // model を作り直すので、この間に来たイベントはそれに吸収させてよい（破棄して取りこぼし無し）。
-        if state
-            .ui
-            .pane_manager
-            .panes
-            .get(pane_index)
-            .is_some_and(|p| p.active_tab().in_flight_listing.is_some())
-        {
             return;
         }
 
