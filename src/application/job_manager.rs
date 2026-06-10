@@ -57,6 +57,10 @@ pub const WM_APP_FILE_OP_CANCEL: u32 =
 /// ペイロードは `Box::into_raw(Box<ListDirCompletion>)` のポインタを `LPARAM` に載せる。
 pub const WM_APP_LIST_DIR_COMPLETE: u32 =
     WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_LIST_DIR_COMPLETE;
+/// list view のディレクトリ列挙ジョブの部分バッチ通知 (#533)。Concurrent レーン専用。
+/// ペイロードは `Box::into_raw(Box<ListDirPartial>)` のポインタを `LPARAM` に載せる。
+pub const WM_APP_LIST_DIR_PARTIAL: u32 =
+    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_LIST_DIR_PARTIAL;
 /// tree view の子要素展開ジョブ完了通知。Concurrent レーン専用。
 /// ペイロードは `Box::into_raw(Box<TreeExpansionCompletion>)` のポインタを `LPARAM` に載せる。
 pub const WM_APP_TREE_EXPAND_COMPLETE: u32 =
@@ -76,6 +80,11 @@ pub trait FileOperationNotifier: Send + Sync {
 /// `Vec<FileItem>` を運べないため、`ListDirectoryJob` 専用に別経路を持つ。
 pub trait ListDirectoryNotifier: Send + Sync {
     fn notify_list_complete(&self, completion: ListDirCompletion);
+
+    /// 列挙スキャン途中で到着したバッチを UI へ逐次通知する (#533)。巨大ディレクトリで
+    /// 全件スキャン完了を待たずに行を表示するために使う。完了は別途
+    /// `notify_list_complete` で確定する。デフォルトは no-op（部分表示は任意の最適化）。
+    fn notify_list_partial(&self, _partial: ListDirPartial) {}
 }
 
 /// `WM_APP_LIST_DIR_COMPLETE` のペイロード。
@@ -89,6 +98,17 @@ pub struct ListDirCompletion {
     /// 投入時の要求パス（ログ・アドレスバー補助用）。最終確定パスは `result` 側に入る。
     pub path: crate::domain::virtual_path::VirtualPath,
     pub result: Result<crate::application::navigator::PreparedListing, AppError>,
+}
+
+/// `WM_APP_LIST_DIR_PARTIAL` のペイロード (#533)。
+///
+/// 受信側 (UI スレッド) は `pane_index` と `job_id` で対象タブを照合し、アクティブ可視
+/// タブにのみバッチを逐次描画する（`Tab.in_flight_listing != Some(job_id)` の場合は
+/// 古い/キャンセル済みの結果として破棄）。確定は別途 `ListDirCompletion` で行う。
+pub struct ListDirPartial {
+    pub job_id: JobId,
+    pub pane_index: usize,
+    pub items: Vec<crate::domain::FileItem>,
 }
 
 /// テスト/ヘッドレス向けの no-op `ListDirectoryNotifier`。`JobManager::new` のほか、
@@ -804,7 +824,9 @@ fn copy_one_item(
             }
 
             // list inner (skip parent-dir ".." entries to avoid infinite recursion)
-            if let Ok(children) = ctx.src_fs.list_directory(&src_path) {
+            if let Ok(children) =
+                crate::domain::file_system::collect_directory(ctx.src_fs.as_ref(), &src_path)
+            {
                 for child in children {
                     if child.file_type != crate::domain::file_system::FileType::ParentDir {
                         copy_queue.push((child.path, created_dir.clone()));

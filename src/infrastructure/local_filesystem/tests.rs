@@ -1,7 +1,7 @@
 //! LocalFileSystem のテストモジュール
 
 use super::*;
-use crate::domain::file_system::{FileSystem, FileType};
+use crate::domain::file_system::{FileSystem, FileType, collect_directory};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use std::fs::File;
 use std::path::Path;
@@ -40,9 +40,7 @@ fn test_list_directory() {
     std::fs::create_dir(&dir_path).expect("Failed to create test subdir");
 
     let fs = LocalFileSystem::new();
-    let items = fs
-        .list_directory(temp_path)
-        .expect("Failed to list directory");
+    let items = collect_directory(&fs, temp_path).expect("Failed to list directory");
 
     let mut found_file = false;
     let mut found_dir = false;
@@ -61,9 +59,7 @@ fn test_list_directory() {
     assert!(found_dir);
 
     // Test listing subdirectory to verify ".." exists and points to parent
-    let sub_items = fs
-        .list_directory(&dir_path)
-        .expect("Failed to list subdirectory");
+    let sub_items = collect_directory(&fs, &dir_path).expect("Failed to list subdirectory");
 
     // Find ".."
     let parent_entry = sub_items.iter().find(|i| i.name == "..");
@@ -74,6 +70,59 @@ fn test_list_directory() {
     let parent_entry = parent_entry.unwrap();
     assert_eq!(parent_entry.file_type, FileType::ParentDir);
     assert_eq!(parent_entry.path, temp_path.to_path_buf());
+}
+
+/// スキャン途中でキャンセルトークンがセットされると、バッチ境界で
+/// `OperationCancelled` を返し、全件をスキャンしきらずに停止する（#533 Phase 2）。
+#[test]
+fn test_list_directory_cancellation_stops_midscan() {
+    use crate::domain::error::AppError;
+    use crate::domain::file_system::{ListingSink, VecSink};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // バッチサイズ(256)を十分上回る数のファイルを用意し、複数バッチにまたがるようにする。
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let temp_path = temp_dir.path();
+    for i in 0..600 {
+        File::create(temp_path.join(format!("f{i:04}.txt"))).expect("create file");
+    }
+
+    // 最初のバッチを受け取った瞬間にキャンセルをセットするシンク。
+    // ナビ切替でスキャン途中にトークンが立つ状況を模す。
+    struct CancelOnFirstBatch {
+        cancel: std::sync::Arc<AtomicBool>,
+        received: usize,
+    }
+    impl ListingSink for CancelOnFirstBatch {
+        fn push_batch(&mut self, items: Vec<crate::domain::file_system::FileItem>) {
+            self.received += items.len();
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let mut sink = CancelOnFirstBatch {
+        cancel: cancel.clone(),
+        received: 0,
+    };
+
+    let res = super::query::list_directory(temp_path, &mut sink, Some(&cancel));
+
+    assert!(
+        matches!(res, Err(AppError::OperationCancelled)),
+        "expected OperationCancelled, got {res:?}"
+    );
+    // 全 600 件は届かず、次のバッチ境界（おおよそ 512 件付近）までで停止する。
+    assert!(
+        sink.received < 600,
+        "scan should stop mid-way, received {}",
+        sink.received
+    );
+
+    // キャンセルなしなら全件 + ".." が VecSink に集まることも確認しておく。
+    let mut all = VecSink::default();
+    super::query::list_directory(temp_path, &mut all, None).expect("full scan");
+    assert_eq!(all.items.len(), 601); // 600 files + ".."
 }
 
 #[test]
@@ -448,7 +497,7 @@ fn test_get_item_non_existent() {
 #[test]
 fn test_list_directory_non_existent() {
     let fs = LocalFileSystem::new();
-    let res = fs.list_directory(Path::new("Z:\\non_existent_path_lkjasdf_123456789"));
+    let res = collect_directory(&fs, Path::new("Z:\\non_existent_path_lkjasdf_123456789"));
     assert!(res.is_err());
 }
 

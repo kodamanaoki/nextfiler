@@ -18,6 +18,10 @@ pub struct Tab {
     /// このタブで実行中の listing ジョブ。新ナビ投入時に旧ジョブを `request_cancel` し、
     /// 完了通知時に JobId 一致で stale 結果を破棄するための識別子。
     pub in_flight_listing: Option<JobId>,
+    /// 逐次表示中（partial バッチを描画中）の listing ジョブ (#533)。partial 受信時、
+    /// この値と異なる job_id の初回バッチでモデルを差し替え、以降は逐次 insert する。
+    /// 完了/新ナビ投入時にクリアする。
+    pub streaming_listing: Option<JobId>,
     /// 可視範囲ロール解決（RolesUpdater）で 1 タブを識別する ID。タブ生成時に発行する。
     pub view_id: ViewId,
 }
@@ -64,6 +68,7 @@ impl Tab {
             current_items: Vec::new(),
             temp_focused_index: None,
             in_flight_listing: None,
+            streaming_listing: None,
             view_id: next_lv_view_id(),
         }
     }

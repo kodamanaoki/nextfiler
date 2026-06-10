@@ -40,8 +40,10 @@ impl crate::domain::file_system::FileSystem for DestMockFs {
     fn list_directory(
         &self,
         path: &std::path::Path,
-    ) -> Result<Vec<crate::domain::file_system::FileItem>, AppError> {
-        self.0.list_directory(path)
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.0.list_directory(path, sink, cancel)
     }
     fn exists(&self, path: &std::path::Path) -> bool {
         self.0.exists(path)
@@ -100,8 +102,10 @@ fn test_cross_fs_copy_with_mock_filesystems_data_integrity() {
         fn list_directory(
             &self,
             p: &std::path::Path,
-        ) -> Result<Vec<crate::domain::file_system::FileItem>, AppError> {
-            self.0.list_directory(p)
+            sink: &mut dyn crate::domain::file_system::ListingSink,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.0.list_directory(p, sink, cancel)
         }
         fn exists(&self, p: &std::path::Path) -> bool {
             self.0.exists(p)
@@ -158,8 +162,10 @@ fn test_cross_fs_copy_cancellation_with_mock() {
         fn list_directory(
             &self,
             p: &std::path::Path,
-        ) -> Result<Vec<crate::domain::file_system::FileItem>, AppError> {
-            self.0.list_directory(p)
+            sink: &mut dyn crate::domain::file_system::ListingSink,
+            cancel: Option<&std::sync::atomic::AtomicBool>,
+        ) -> Result<(), AppError> {
+            self.0.list_directory(p, sink, cancel)
         }
         fn exists(&self, p: &std::path::Path) -> bool {
             self.0.exists(p)

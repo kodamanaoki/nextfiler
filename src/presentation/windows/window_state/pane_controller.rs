@@ -486,6 +486,9 @@ impl PaneController {
         if let Some(old) = tab.in_flight_listing.take() {
             jm.request_cancel(old);
         }
+        // 旧ジョブの逐次表示追跡を破棄する。新ジョブの partial は別 job_id で初回バッチ扱い
+        // となり、モデルを差し替えてから逐次 append される (#533)。
+        tab.streaming_listing = None;
         if let Some(job_id) = jm.request_list_directory(req, pane_index) {
             tab.in_flight_listing = Some(job_id);
         }
@@ -527,8 +530,10 @@ impl PaneController {
             return;
         };
 
-        // in_flight をクリアしてから結果処理へ進む。
+        // in_flight をクリアしてから結果処理へ進む。逐次表示の追跡もここで終える
+        // （成功時は apply_items_to_pane が全件で最終モデルを作り直す, #533）。
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].in_flight_listing = None;
+        state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing = None;
 
         let prepared = match result {
             Ok(p) => p,
@@ -629,6 +634,12 @@ impl PaneController {
         // 2ペイン時は非アクティブ側のナビでも各々のフォルダーを監視する。同一パス再列挙
         // (Replace) では `reattach_watcher` 側で no-op になる。
         Self::reattach_watcher(state, window, pane_idx);
+        // 列挙中（in-flight）は `apply_fs_events` が差分適用を見送りイベントを watcher バッファに
+        // 残している。完了後の権威的モデルに対して保留分を反映する (#533 / PR #556 再レビュー P2)。
+        // 同一フォルダー refresh ではスキャン後に起きた変更（列挙済み項目の削除等）の取りこぼしを
+        // 防ぐ。別フォルダー遷移では直前の `reattach_watcher` が watcher ごと差し替えており、
+        // 旧フォルダーのイベントは既に破棄済みで、ここでは新 watcher の空イベントを drain するだけ。
+        Self::apply_fs_events(state, pane_idx);
         // パスが移動した (Push/Back/Forward) ときのみフォーカスを調整する。
         if is_active_pane && kind != NavKind::Replace {
             // ツリー操作由来のナビゲーション（直前にツリーがフォーカスを持っていた）では、
@@ -645,6 +656,71 @@ impl PaneController {
             } else if let Some(lv) = &state.ui.pane_manager.panes[pane_idx].active_tab().list_view {
                 lv.set_focus();
             }
+        }
+    }
+
+    /// `WM_APP_LIST_DIR_PARTIAL` を受けて、列挙スキャン途中のバッチを逐次表示する (#533)。
+    ///
+    /// `job_id` で対象タブを照合し（complete と同一ロジック）、そのタブが**アクティブ可視タブ**
+    /// のときのみ描画する（非可視タブは完了時に一括反映）。初回バッチでモデルを到着順の新規
+    /// モデルへ差し替え（旧フォルダー表示をクリア）、以降は末尾へ append する。確定（最終ソート・
+    /// 履歴・監視・フォーカス）は `handle_list_dir_complete` 側で行う。
+    pub fn handle_list_dir_partial(state: &mut WindowState, payload_ptr: isize) {
+        if payload_ptr == 0 {
+            return;
+        }
+        // SAFETY: `payload_ptr` は非ゼロ（直上で保証）。`FileOperationWindowsNotifier::
+        // notify_list_partial` 内の `Box::into_raw(Box::new(ListDirPartial))` で生成された
+        // 有効なポインタで、単一ウィンドウへの配送につき所有権移転はちょうど一度。
+        let payload: Box<crate::application::job_manager::ListDirPartial> = unsafe {
+            Box::from_raw(payload_ptr as *mut crate::application::job_manager::ListDirPartial)
+        };
+        let crate::application::job_manager::ListDirPartial { job_id, items, .. } = *payload;
+
+        // in_flight_listing == job_id のタブを特定。古い/キャンセル済みは破棄。
+        let target = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .enumerate()
+            .find_map(|(pi, pane)| {
+                pane.tabs
+                    .iter()
+                    .position(|t| t.in_flight_listing == Some(job_id))
+                    .map(|ti| (pi, ti))
+            });
+        let Some((pane_idx, tab_idx)) = target else {
+            return;
+        };
+
+        // アクティブ可視タブのみ逐次描画する（背景タブは完了時に current_items 経由で反映）。
+        if tab_idx != state.ui.pane_manager.panes[pane_idx].active_tab_index {
+            return;
+        }
+
+        let is_first =
+            state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing != Some(job_id);
+
+        let pane = &mut state.ui.pane_manager.panes[pane_idx];
+        let tab = &mut pane.tabs[tab_idx];
+        let Some(lv) = tab.list_view.as_ref() else {
+            return;
+        };
+
+        if is_first {
+            // 初回バッチ: 旧フォルダー表示をクリアし、到着順の新規モデルで描画を開始する。
+            tab.current_items = items.clone();
+            lv.set_model(Box::new(FileItemModel::new(items)));
+            tab.streaming_listing = Some(job_id);
+        } else {
+            // 後続バッチ: 末尾へ追記する。
+            tab.current_items.extend(items.iter().cloned());
+            lv.append_streaming_batch(items);
+        }
+
+        if pane_idx == state.ui.pane_manager.active_pane_index {
+            Self::update_status_bar(state);
         }
     }
 
@@ -908,6 +984,26 @@ impl PaneController {
     /// （[`refresh_pane`](Self::refresh_pane)）へフォールバックして #536 の経路を温存する。
     pub fn apply_fs_events(state: &mut WindowState, pane_index: usize) {
         use crate::infrastructure::directory_watcher::FsEvent;
+
+        // 列挙ジョブが in-flight の間（ストリーミング表示中・refresh 中）は差分を適用しない (#533)。
+        // この間の表示 model は遷移先の部分列挙で `append_items` により未ソート（到着順）であり、
+        // ソート済みを前提とする `apply_diff`/`insert_item` を適用すると不変条件を破って panic /
+        // モデル破損を招く。また commit 前は `current_path`/watcher が旧フォルダーを指す。
+        //
+        // ここではイベントを**ドレインせず watcher のバッファに残す**。`handle_list_dir_complete`
+        // が列挙完了後（in-flight クリア・モデル再構築・watcher 張り替え後）に本関数を再度呼んで
+        // 保留分を処理する。別フォルダーへ遷移した場合は完了時の `reattach_watcher` が watcher ごと
+        // 差し替えて旧イベントを破棄し、同一フォルダー refresh（Replace）の場合は watcher 据え置きの
+        // ため保留イベントが取りこぼしなく反映される（PR #556 再レビュー P2）。
+        if state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .is_some_and(|p| p.active_tab().in_flight_listing.is_some())
+        {
+            return;
+        }
 
         // 監視スレッドが蓄積したイベントをドレインする。
         let events = {

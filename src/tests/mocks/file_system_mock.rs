@@ -1,9 +1,11 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CompressibleFileSystem, FileItem, FileSystem, FileType, ProgressInfo, WritableFileSystem,
+    CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, ProgressInfo,
+    WritableFileSystem,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 pub struct MockFileSystem {
@@ -116,7 +118,12 @@ impl MockFileSystem {
 }
 
 impl FileSystem for MockFileSystem {
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
         self.calls
             .lock()
             .unwrap()
@@ -124,30 +131,33 @@ impl FileSystem for MockFileSystem {
 
         // Return custom listing if set — bypasses exists() to support pipe-format paths.
         let custom = self.directory_listings.lock().unwrap().get(path).cloned();
-        if let Some(items) = custom {
-            return Ok(items);
-        }
+        let items = if let Some(items) = custom {
+            items
+        } else {
+            if !self.exists(path) {
+                return Err(AppError::PathNotFound(path.display().to_string()));
+            }
 
-        if !self.exists(path) {
-            return Err(AppError::PathNotFound(path.display().to_string()));
-        }
+            if let Some(err) = self.errors.lock().unwrap().get(path) {
+                return Err(AppError::Unknown(err.clone()));
+            }
 
-        if let Some(err) = self.errors.lock().unwrap().get(path) {
-            return Err(AppError::Unknown(err.clone()));
-        }
+            if *self.should_fail.lock().unwrap() {
+                return Err(AppError::Unknown("Mock error: list_directory".to_string()));
+            }
 
-        if *self.should_fail.lock().unwrap() {
-            return Err(AppError::Unknown("Mock error: list_directory".to_string()));
-        }
+            vec![FileItem::new(
+                "dummy.txt".to_string(),
+                path.join("dummy.txt"),
+                FileType::File,
+                100,
+                None,
+                0,
+            )]
+        };
 
-        Ok(vec![FileItem::new(
-            "dummy.txt".to_string(),
-            path.join("dummy.txt"),
-            FileType::File,
-            100,
-            None,
-            0,
-        )])
+        sink.push_batch(items);
+        Ok(())
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -486,8 +496,13 @@ impl WritableFileSystem for MockFileSystem {
 pub struct MockReadOnlyFs(pub MockFileSystem);
 
 impl FileSystem for MockReadOnlyFs {
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        self.0.list_directory(path)
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        self.0.list_directory(path, sink, cancel)
     }
 
     fn exists(&self, path: &Path) -> bool {

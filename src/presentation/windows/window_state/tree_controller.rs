@@ -818,16 +818,17 @@ impl TreeController {
         } else {
             state.services.file_system.clone()
         };
-        let children: Vec<FileItem> = if let Ok(items) = fs.list_directory(path) {
-            let mut dirs: Vec<_> = items
-                .into_iter()
-                .filter(|i| i.file_type.is_dir() && i.name != "." && i.name != "..")
-                .collect();
-            dirs.sort_by(|a, b| a.name.cmp(&b.name));
-            dirs
-        } else {
-            Vec::new()
-        };
+        let children: Vec<FileItem> =
+            if let Ok(items) = crate::domain::file_system::collect_directory(fs.as_ref(), path) {
+                let mut dirs: Vec<_> = items
+                    .into_iter()
+                    .filter(|i| i.file_type.is_dir() && i.name != "." && i.name != "..")
+                    .collect();
+                dirs.sort_by(|a, b| a.name.cmp(&b.name));
+                dirs
+            } else {
+                Vec::new()
+            };
         let child_vpaths: Vec<VirtualPath> = children
             .iter()
             .map(|dir| VirtualPath::from_string(&dir.path.to_string_lossy()))

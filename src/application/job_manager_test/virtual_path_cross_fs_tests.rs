@@ -15,8 +15,10 @@ impl FileSystem for SpMockFs {
     fn list_directory(
         &self,
         p: &std::path::Path,
-    ) -> Result<Vec<FileItem>, crate::domain::error::AppError> {
-        self.0.list_directory(p)
+        sink: &mut dyn crate::domain::file_system::ListingSink,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(), crate::domain::error::AppError> {
+        self.0.list_directory(p, sink, cancel)
     }
     fn exists(&self, p: &std::path::Path) -> bool {
         self.0.exists(p)

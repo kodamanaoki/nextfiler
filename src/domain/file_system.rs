@@ -2,6 +2,7 @@ use super::error::AppError;
 use super::virtual_path::VirtualPath;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]
@@ -64,6 +65,36 @@ impl FileItem {
     }
 }
 
+/// 列挙された項目のバッチ受け取り先。
+///
+/// `list_directory` は走査を進めながら、得られた項目を 1 回以上の
+/// `push_batch` 呼び出しに分けて渡す。実装は呼ばれるたびに追記する。
+/// 全件を 1 つの `Vec` で受け取りたい呼び出し側は [`collect_directory`] を使う。
+pub trait ListingSink {
+    fn push_batch(&mut self, items: Vec<FileItem>);
+}
+
+/// 受け取った項目をすべて 1 つの `Vec` に蓄積する [`ListingSink`]。
+/// [`collect_directory`] の内部実装に使う。
+#[derive(Default)]
+pub struct VecSink {
+    pub items: Vec<FileItem>,
+}
+
+impl ListingSink for VecSink {
+    fn push_batch(&mut self, items: Vec<FileItem>) {
+        self.items.extend(items);
+    }
+}
+
+/// `list_directory` をストリーミングではなく従来どおり全件 `Vec` で受け取るヘルパー。
+/// 内部で [`VecSink`] を使い、キャンセルトークンは渡さない。
+pub fn collect_directory(fs: &dyn FileSystem, path: &Path) -> Result<Vec<FileItem>, AppError> {
+    let mut sink = VecSink::default();
+    fs.list_directory(path, &mut sink, None)?;
+    Ok(sink.items)
+}
+
 /// Returns true if `a` and `b` are the **same filesystem instance**.
 ///
 /// Uses pointer (instance) identity only. Two independently-constructed
@@ -80,8 +111,17 @@ pub fn is_same_filesystem(a: &dyn FileSystem, b: &dyn FileSystem) -> bool {
 
 /// Abstract interactions with the file system
 pub trait FileSystem: Send + Sync {
-    /// List items in the directory
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError>;
+    /// List items in the directory.
+    ///
+    /// 走査中の項目は `sink` に 1 回以上のバッチで渡す。`cancel` がセットされた場合は
+    /// 走査を中断し `Err(AppError::OperationCancelled)` を返してよい（細粒度キャンセル）。
+    /// 全件を `Vec` で得たい場合は [`collect_directory`] を使う。
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError>;
 
     /// Check if path exists
     fn exists(&self, path: &Path) -> bool;
@@ -351,7 +391,12 @@ mod tests {
     struct FsB;
 
     impl FileSystem for FsA {
-        fn list_directory(&self, _: &Path) -> Result<Vec<FileItem>, AppError> {
+        fn list_directory(
+            &self,
+            _: &Path,
+            _: &mut dyn ListingSink,
+            _: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
             unimplemented!()
         }
         fn exists(&self, _: &Path) -> bool {
@@ -366,7 +411,12 @@ mod tests {
     }
 
     impl FileSystem for FsB {
-        fn list_directory(&self, _: &Path) -> Result<Vec<FileItem>, AppError> {
+        fn list_directory(
+            &self,
+            _: &Path,
+            _: &mut dyn ListingSink,
+            _: Option<&AtomicBool>,
+        ) -> Result<(), AppError> {
             unimplemented!()
         }
         fn exists(&self, _: &Path) -> bool {

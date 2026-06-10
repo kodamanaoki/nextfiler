@@ -567,16 +567,31 @@ impl FileJob for ListDirectoryJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        // 実行直前/直後にキャンセルトークンを確認する。`list_directory` 自体は同期 API なので
-        // 途中での中断はできないが、(1) キュー/spawn 直後の早期キャンセルと (2) 長時間 I/O
-        // 完了後に古いナビゲーション要求として捨てる、の 2 ケースを拾える。
+        // 実行直前にキャンセルトークンを確認しつつ、スキャン自体にもトークンを渡して
+        // バッチ境界での中途キャンセルを効かせる（巨大ディレクトリのスキャンが
+        // ナビ切替後に数百件以内で停止する）。完了後の load は、列挙完了後に
+        // 古いナビゲーション要求として捨てるケースを拾う。
         let cancelled_before = ctx
             .cancellation_token
             .load(std::sync::atomic::Ordering::Relaxed);
         let result = if cancelled_before {
             Err(AppError::OperationCancelled)
         } else {
-            match Navigator::list_for_request(&self.req) {
+            // 各バッチ到着ごとに WM_APP_LIST_DIR_PARTIAL を UI へ送り、巨大ディレクトリでも
+            // 全件スキャン完了を待たずに行を逐次表示する (#533)。確定は notify_list_complete。
+            let on_batch = |items: Vec<FileItem>| {
+                self.list_notifier
+                    .notify_list_partial(super::ListDirPartial {
+                        job_id: ctx.job_id,
+                        pane_index: self.pane_index,
+                        items,
+                    });
+            };
+            match Navigator::list_for_request(
+                &self.req,
+                Some(ctx.cancellation_token),
+                Some(&on_batch),
+            ) {
                 Ok(prep) => {
                     if ctx
                         .cancellation_token
@@ -645,7 +660,7 @@ impl TreeExpansionJob {
         Self::new_custom(
             h_item,
             Box::new(move |_token| {
-                let items = fs.list_directory(&path)?;
+                let items = crate::domain::file_system::collect_directory(fs.as_ref(), &path)?;
                 let mut dirs: Vec<FileItem> =
                     items.into_iter().filter(|i| i.file_type.is_dir()).collect();
                 dirs.sort_by(|a, b| a.name.cmp(&b.name));

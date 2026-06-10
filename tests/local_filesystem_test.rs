@@ -1,4 +1,4 @@
-use nextfiler::domain::file_system::{FileSystem, WritableFileSystem};
+use nextfiler::domain::file_system::{FileSystem, WritableFileSystem, collect_directory};
 use nextfiler::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use nextfiler::infrastructure::local_filesystem::LocalFileSystem;
 use std::fs;
@@ -43,9 +43,7 @@ fn test_local_fs_basic_ops() {
     assert!(!fs.exists(&root_path.join("nonexistent")));
 
     // 4. リスト表示
-    let items = fs
-        .list_directory(&subdir)
-        .expect("Failed to list directory");
+    let items = collect_directory(&fs, &subdir).expect("Failed to list directory");
     // items[0] は ".." (ParentDir), items[1] は "test_file.txt"
     assert_eq!(items.len(), 2);
     assert!(items.iter().any(|i| i.name == "test_file.txt"));

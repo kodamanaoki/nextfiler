@@ -1,6 +1,8 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileSystem, ProgressInfo, WritableFileSystem};
+use crate::domain::file_system::{
+    FileItem, FileSystem, ListingSink, ProgressInfo, WritableFileSystem,
+};
 use crate::infrastructure::async_utils::block_on_async;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,8 +65,15 @@ impl DropboxFileSystem {
 // ─── FileSystem トレイト実装 ───────────────────────────────────────────────
 
 impl FileSystem for DropboxFileSystem {
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        block_on_async(self.list_children_async(path))?
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        let items = block_on_async(self.list_children_async(path))??;
+        sink.push_batch(items);
+        Ok(())
     }
 
     fn exists(&self, path: &Path) -> bool {

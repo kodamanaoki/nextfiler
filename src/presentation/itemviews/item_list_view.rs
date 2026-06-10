@@ -482,6 +482,28 @@ impl ItemListView {
         self.invalidate();
     }
 
+    /// ストリーミング列挙のバッチを**到着順のまま末尾へ追記**する (#533)。
+    ///
+    /// 巨大ディレクトリの逐次表示用。`set_model` と異なりスクロール位置・選択を保持し、
+    /// 件数だけ増やして再描画する。ソートは行わない（列挙完了時にモデルを丸ごと作り直す）。
+    /// フラットモデルでない場合は何もしない。
+    pub fn append_streaming_batch(&self, items: Vec<FileItem>) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let count = {
+            let Some(flat) = state.model.as_deref_mut().and_then(|m| m.as_flat_mut()) else {
+                return;
+            };
+            flat.append_items(items);
+            flat.count()
+        };
+        state.layouter.set_item_count(count);
+        state.selection.set_count(count);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
     /// 親レイアウトに合わせて位置・サイズを変更する。
     pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
@@ -1245,6 +1267,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
     fn set_model(&self, model: Box<dyn ItemModel>) {
         self.set_model(model);
+    }
+    fn append_streaming_batch(&self, items: Vec<FileItem>) {
+        self.append_streaming_batch(items);
     }
     fn apply_resolved_icon(&self, source_id: usize, icon: i32) {
         self.apply_resolved_icon(source_id, icon);

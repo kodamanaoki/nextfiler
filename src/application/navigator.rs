@@ -13,9 +13,11 @@ pub use sharing_url_resolver::SharingUrlResolver;
 use crate::application::auth_service::AuthService;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
+use crate::domain::file_system::{ListingSink, collect_directory};
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::{FileItem, FileSystem};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// ナビゲーションの種別。`commit_navigation` での履歴操作を決める。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,6 +52,22 @@ pub struct PreparedListing {
     pub kind: NavKind,
     /// 列挙完了後にフォーカスする項目名（`go_up` で元のフォルダー名等）。
     pub target_name: Option<String>,
+}
+
+/// `list_for_request` 用の [`ListingSink`]。各バッチを `on_batch` フックへ転送しつつ
+/// 全件を `items` に蓄積する。最終的な `PreparedListing.items` に使う (#533)。
+struct StreamingSink<'a> {
+    items: Vec<FileItem>,
+    on_batch: Option<&'a dyn Fn(Vec<FileItem>)>,
+}
+
+impl ListingSink for StreamingSink<'_> {
+    fn push_batch(&mut self, batch: Vec<FileItem>) {
+        if let Some(cb) = self.on_batch {
+            cb(batch.clone());
+        }
+        self.items.extend(batch);
+    }
 }
 
 pub struct Navigator {
@@ -126,7 +144,7 @@ impl Navigator {
             .resolve(&path, &self.current_fs, &self.current_path)?;
 
         // そのパスでリスト取得ができるか試みる
-        let items = next_fs.list_directory(&path.to_fs_path())?;
+        let items = collect_directory(next_fs.as_ref(), &path.to_fs_path())?;
 
         // 成功した場合のみ状態を更新
         self.current_fs = next_fs;
@@ -232,8 +250,25 @@ impl Navigator {
     }
 
     /// ワーカースレッドで列挙と（Push 時のみ）パス後処理を実行する。`&self` を取らない。
-    pub fn list_for_request(req: &NavigationRequest) -> Result<PreparedListing, AppError> {
-        let items = req.fs.list_directory(&req.path.to_fs_path())?;
+    ///
+    /// `cancel` は列挙スキャンの中途キャンセル用トークン。巨大ディレクトリのスキャン中に
+    /// 新しいナビゲーションが来た場合、ジョブ側がこのトークンをセットすることで
+    /// `list_directory` がバッチ境界で `OperationCancelled` を返して停止する。
+    ///
+    /// `on_batch` は各バッチ到着ごとに呼ばれるフック (#533)。UI への逐次 append 通知に使う。
+    /// `Some` の場合でも最終的な全件 `Vec` は従来どおり `PreparedListing.items` に入る。
+    pub fn list_for_request(
+        req: &NavigationRequest,
+        cancel: Option<&AtomicBool>,
+        on_batch: Option<&dyn Fn(Vec<FileItem>)>,
+    ) -> Result<PreparedListing, AppError> {
+        let mut sink = StreamingSink {
+            items: Vec::new(),
+            on_batch,
+        };
+        req.fs
+            .list_directory(&req.path.to_fs_path(), &mut sink, cancel)?;
+        let items = sink.items;
 
         // Push のみ set_path と同じパス正規化を行う。Back/Forward/Replace は
         // 履歴/現在の正規化済みパスをそのまま使う（既存の apply_path / list_current 挙動）。
@@ -272,8 +307,7 @@ impl Navigator {
     }
 
     pub fn list_current(&self) -> Result<Vec<FileItem>, AppError> {
-        self.current_fs
-            .list_directory(&self.current_path.to_fs_path())
+        collect_directory(self.current_fs.as_ref(), &self.current_path.to_fs_path())
     }
 
     pub fn go_up(&mut self) -> Result<Vec<FileItem>, AppError> {

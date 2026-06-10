@@ -2,9 +2,11 @@ use crate::domain::archive_provider::{
     ArchiveFileSystemFactory, ArchiveProvider, is_archive_extension,
 };
 use crate::domain::error::AppError;
+use crate::domain::file_system::ListingSink;
 use crate::domain::{FileItem, FileSystem, FileType};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// アーカイブファイルを `FileSystem` トレイトとして扱うアダプター。
 ///
@@ -54,7 +56,12 @@ impl FileSystem for ArchiveFileSystem {
     ///
     /// `path` が空文字列または `"."` の場合はルートとみなし、`".."` の `path` フィールドを
     /// `".."` に設定する。それ以外は `path.parent()` を `".."` のパスとして使用する。
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
         let entries = self.provider.list_directory(&self.archive_path, path)?;
 
         let mut items = Vec::new();
@@ -96,7 +103,8 @@ impl FileSystem for ArchiveFileSystem {
             ));
         }
 
-        Ok(items)
+        sink.push_batch(items);
+        Ok(())
     }
 
     /// `path` に対応するエントリが存在するか返す。判定は `ArchiveProvider` に委譲する。
@@ -215,8 +223,7 @@ mod tests {
         let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
 
         // MockArchiveProvider returns empty entries, but ArchiveFileSystem adds ".."
-        let items = fs
-            .list_directory(Path::new("folder"))
+        let items = crate::domain::file_system::collect_directory(&fs, Path::new("folder"))
             .expect("Failed to list");
 
         assert_eq!(items.len(), 1);
@@ -229,7 +236,8 @@ mod tests {
         let provider = Arc::new(MockArchiveProvider);
         let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
 
-        let items = fs.list_directory(Path::new("")).expect("Failed to list");
+        let items = crate::domain::file_system::collect_directory(&fs, Path::new(""))
+            .expect("Failed to list");
 
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "..");
