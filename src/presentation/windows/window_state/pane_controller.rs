@@ -993,6 +993,23 @@ impl PaneController {
             return;
         }
 
+        // 列挙ジョブが in-flight の間（ストリーミング表示中・refresh 中）は差分を適用せず、
+        // ドレイン済みイベントを破棄する (#533)。この間の表示 model は遷移先の部分列挙で
+        // `append_items` により未ソート（到着順）であり、ソート済みを前提とする
+        // `apply_diff`/`insert_item` を適用すると不変条件を破って panic / モデル破損を招く。
+        // また commit 前は `current_path`/watcher が旧フォルダーを指すため、旧フォルダー由来の
+        // 差分が新しい部分表示へ混入し得る。列挙完了時に `apply_items_to_pane` が全件で権威的な
+        // model を作り直すので、この間に来たイベントはそれに吸収させてよい（破棄して取りこぼし無し）。
+        if state
+            .ui
+            .pane_manager
+            .panes
+            .get(pane_index)
+            .is_some_and(|p| p.active_tab().in_flight_listing.is_some())
+        {
+            return;
+        }
+
         // アクティブタブの表示フォルダーと監視先パス。非ローカルや不一致ならフル再列挙。
         let dir = state
             .ui
