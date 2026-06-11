@@ -579,14 +579,16 @@ impl FileJob for ListDirectoryJob {
         } else {
             // 各バッチ到着ごとに WM_APP_LIST_DIR_PARTIAL を UI へ送り、巨大ディレクトリでも
             // 全件スキャン完了を待たずに行を逐次表示する (#533)。確定は notify_list_complete。
-            let on_batch = |items: Vec<FileItem>| {
-                self.list_notifier
-                    .notify_list_partial(super::ListDirPartial {
-                        job_id: ctx.job_id,
-                        pane_index: self.pane_index,
-                        items,
-                    });
-            };
+            let on_batch =
+                |items: Vec<FileItem>, nav: Option<crate::application::navigator::NavCommit>| {
+                    self.list_notifier
+                        .notify_list_partial(super::ListDirPartial {
+                            job_id: ctx.job_id,
+                            pane_index: self.pane_index,
+                            items,
+                            nav,
+                        });
+                };
             match Navigator::list_for_request(
                 &self.req,
                 Some(ctx.cancellation_token),

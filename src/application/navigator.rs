@@ -44,6 +44,21 @@ pub struct NavigationRequest {
     pub target_name: Option<String>,
 }
 
+/// 列挙成功後に navigator 状態を確定するための情報（`PreparedListing` から items を
+/// 除いたもの）。確定パス・FS・種別・フォーカス対象名を運ぶ。
+///
+/// 列挙完了時 (`commit_navigation`) と、ストリーミング初回バッチ到着時
+/// (`begin_navigation`, #557) の両方で使う。初回バッチで navigator を確定することで、
+/// 列挙完了前の数秒間に `current_path` が遷移元に取り残される split-brain を防ぐ。
+#[derive(Clone)]
+pub struct NavCommit {
+    pub path: VirtualPath,
+    pub fs: Arc<dyn FileSystem>,
+    pub kind: NavKind,
+    /// 列挙完了後にフォーカスする項目名（`go_up` で元のフォルダー名等）。
+    pub target_name: Option<String>,
+}
+
 /// 列挙と後処理が完了した結果。UI スレッドで `commit_navigation` に渡す。
 pub struct PreparedListing {
     pub path: VirtualPath,
@@ -56,15 +71,20 @@ pub struct PreparedListing {
 
 /// `list_for_request` 用の [`ListingSink`]。各バッチを `on_batch` フックへ転送しつつ
 /// 全件を `items` に蓄積する。最終的な `PreparedListing.items` に使う (#533)。
+///
+/// 初回バッチには確定情報 [`NavCommit`] を同梱し、UI 側が到着時点で
+/// `begin_navigation` を呼べるようにする (#557)。
 struct StreamingSink<'a> {
     items: Vec<FileItem>,
-    on_batch: Option<&'a dyn Fn(Vec<FileItem>)>,
+    on_batch: Option<&'a dyn Fn(Vec<FileItem>, Option<NavCommit>)>,
+    /// 初回バッチに載せる確定情報。1 回 take して以降は `None`。
+    commit: Option<NavCommit>,
 }
 
 impl ListingSink for StreamingSink<'_> {
     fn push_batch(&mut self, batch: Vec<FileItem>) {
         if let Some(cb) = self.on_batch {
-            cb(batch.clone());
+            cb(batch.clone(), self.commit.take());
         }
         self.items.extend(batch);
     }
@@ -257,19 +277,14 @@ impl Navigator {
     ///
     /// `on_batch` は各バッチ到着ごとに呼ばれるフック (#533)。UI への逐次 append 通知に使う。
     /// `Some` の場合でも最終的な全件 `Vec` は従来どおり `PreparedListing.items` に入る。
+    /// 初回バッチの第 2 引数には確定情報 [`NavCommit`] が `Some` で渡る (#557)。
     pub fn list_for_request(
         req: &NavigationRequest,
         cancel: Option<&AtomicBool>,
-        on_batch: Option<&dyn Fn(Vec<FileItem>)>,
+        on_batch: Option<&dyn Fn(Vec<FileItem>, Option<NavCommit>)>,
     ) -> Result<PreparedListing, AppError> {
-        let mut sink = StreamingSink {
-            items: Vec::new(),
-            on_batch,
-        };
-        req.fs
-            .list_directory(&req.path.to_fs_path(), &mut sink, cancel)?;
-        let items = sink.items;
-
+        // 確定パスの正規化を列挙の前に済ませ、初回バッチへ同梱する確定情報を組み立てる
+        // (#557)。列挙自体は従来どおり `req.path.to_fs_path()` を使うため挙動は不変。
         // Push のみ set_path と同じパス正規化を行う。Back/Forward/Replace は
         // 履歴/現在の正規化済みパスをそのまま使う（既存の apply_path / list_current 挙動）。
         let path = if req.kind == NavKind::Push {
@@ -283,6 +298,21 @@ impl Navigator {
         } else {
             req.path.clone()
         };
+        let commit = NavCommit {
+            path: path.clone(),
+            fs: req.fs.clone(),
+            kind: req.kind,
+            target_name: req.target_name.clone(),
+        };
+
+        let mut sink = StreamingSink {
+            items: Vec::new(),
+            on_batch,
+            commit: Some(commit),
+        };
+        req.fs
+            .list_directory(&req.path.to_fs_path(), &mut sink, cancel)?;
+        let items = sink.items;
 
         Ok(PreparedListing {
             path,
@@ -293,17 +323,41 @@ impl Navigator {
         })
     }
 
-    /// 列挙成功後に UI スレッドで状態を確定し、描画用の items を返す。
-    pub fn commit_navigation(&mut self, prepared: PreparedListing) -> Vec<FileItem> {
-        self.current_fs = prepared.fs;
-        self.current_path = prepared.path.clone();
-        match prepared.kind {
-            NavKind::Push => self.history.push(prepared.path),
+    /// navigator 状態（`current_fs` / `current_path` / 履歴）を確定する。
+    ///
+    /// ストリーミング初回バッチ到着時に UI スレッドから呼ばれ、列挙完了を待たずに
+    /// `current_path` を遷移先へ進める (#557)。確定パスは列挙前に正規化済み
+    /// （`list_for_request`）のため、完了時の `commit_navigation` と同一値になる。
+    pub fn begin_navigation(&mut self, commit: NavCommit) {
+        self.current_fs = commit.fs;
+        self.current_path = commit.path.clone();
+        match commit.kind {
+            NavKind::Push => self.history.push(commit.path),
             NavKind::Back => self.history.commit_back(),
             NavKind::Forward => self.history.commit_forward(),
             NavKind::Replace => {}
         }
-        prepared.items
+    }
+
+    /// 列挙成功後に UI スレッドで状態を確定し、描画用の items を返す。
+    ///
+    /// ストリーミングで既に `begin_navigation` 済みの場合、UI 側はこれを呼ばず
+    /// `PreparedListing.items` を直接使う（二重の履歴 push を避けるため, #557）。
+    pub fn commit_navigation(&mut self, prepared: PreparedListing) -> Vec<FileItem> {
+        let PreparedListing {
+            path,
+            fs,
+            items,
+            kind,
+            target_name,
+        } = prepared;
+        self.begin_navigation(NavCommit {
+            path,
+            fs,
+            kind,
+            target_name,
+        });
+        items
     }
 
     pub fn list_current(&self) -> Result<Vec<FileItem>, AppError> {
@@ -562,6 +616,81 @@ mod tests {
             nav.get_current_path().as_physical_path().unwrap(),
             &PathBuf::from("C:\\d")
         );
+    }
+
+    // ─── ストリーミング初回バッチでの早期確定 (#557) ──────────────────────────
+
+    /// `list_for_request` の初回バッチにのみ `NavCommit` が同梱され、`begin_navigation`
+    /// による早期確定 → 完了時 `commit_navigation` 省略が二重 push にならないこと。
+    #[test]
+    fn test_streaming_first_batch_commit_no_double_push() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
+        let mut nav = make_navigator(fs, "C:\\a", vec![]);
+
+        let req = nav
+            .prepare_set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
+            .unwrap();
+
+        // 列挙し、初回バッチで渡る NavCommit を捕捉する。
+        let captured: std::cell::RefCell<Vec<Option<NavCommit>>> =
+            std::cell::RefCell::new(Vec::new());
+        let on_batch =
+            |_items: Vec<FileItem>, commit: Option<NavCommit>| captured.borrow_mut().push(commit);
+        let prepared = Navigator::list_for_request(&req, None, Some(&on_batch)).unwrap();
+
+        // 初回バッチにのみ NavCommit が載る。
+        let captured = captured.into_inner();
+        assert!(!captured.is_empty());
+        assert!(captured[0].is_some(), "初回バッチに NavCommit が無い");
+        assert!(
+            captured[1..].iter().all(Option::is_none),
+            "後続バッチに NavCommit が載っている"
+        );
+
+        // 初回バッチ相当の早期確定。current_path が遷移先 B へ進む。
+        nav.begin_navigation(captured.into_iter().next().unwrap().unwrap());
+        assert_eq!(
+            nav.get_current_path().as_physical_path().unwrap(),
+            &PathBuf::from("C:\\b")
+        );
+        let (_, idx_after_begin) = nav.get_history();
+
+        // 完了時は早期確定済みのため commit_navigation を呼ばない（UI 側の早期確定経路）。
+        // 履歴 index が二重 push で進んでいないことを確認する。
+        let _ = prepared; // items は描画用。ここでは履歴の整合のみ検証。
+        let (history, idx) = nav.get_history();
+        assert_eq!(idx, idx_after_begin);
+        assert_eq!(
+            history.last().unwrap().as_physical_path().unwrap(),
+            &PathBuf::from("C:\\b")
+        );
+        assert!(!nav.can_go_forward());
+    }
+
+    /// 早期確定（Back）後も履歴 index が正しく一手戻ること。
+    #[test]
+    fn test_streaming_first_batch_commit_back() {
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\a", "C:\\b"]));
+        let mut nav = make_navigator(fs, "C:\\a", vec![]);
+        nav.set_path(VirtualPath::from_physical(PathBuf::from("C:\\b")))
+            .unwrap();
+        assert!(nav.can_go_back());
+
+        let req = nav.prepare_go_back().unwrap();
+        let prepared = Navigator::list_for_request(&req, None, None).unwrap();
+        nav.begin_navigation(NavCommit {
+            path: prepared.path,
+            fs: prepared.fs,
+            kind: prepared.kind,
+            target_name: prepared.target_name,
+        });
+
+        assert_eq!(
+            nav.get_current_path().as_physical_path().unwrap(),
+            &PathBuf::from("C:\\a")
+        );
+        assert!(!nav.can_go_back());
+        assert!(nav.can_go_forward());
     }
 
     // --- 追加のエッジケーステスト ---
