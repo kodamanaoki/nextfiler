@@ -39,7 +39,7 @@ impl OneDriveFileSystem {
     pub fn new(auth_service: Arc<AuthService>, drive_type: OneDriveType) -> Self {
         Self {
             auth_service,
-            client: reqwest::Client::new(),
+            client: crate::infrastructure::http_client::new_client(),
             drive_type,
             base_url: "https://graph.microsoft.com/v1.0".to_string(),
             sharing_url_cache: std::sync::RwLock::new(std::collections::HashMap::new()),

@@ -36,7 +36,7 @@ impl SharePointFileSystem {
     pub fn new(auth_service: Arc<AuthService>) -> Self {
         Self {
             auth_service,
-            client: reqwest::Client::new(),
+            client: crate::infrastructure::http_client::new_client(),
             drive_id_cache: RwLock::new(HashMap::new()),
             sharing_url_cache: RwLock::new(HashMap::new()),
             base_url: "https://graph.microsoft.com/v1.0".to_string(),
