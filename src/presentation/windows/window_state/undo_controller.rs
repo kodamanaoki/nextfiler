@@ -68,13 +68,17 @@ impl OperationRecord {
     /// このレコードが現在 Undo 可能か。
     ///
     /// Phase 1 では安全側に倒し、操作対象 FS がごみ箱（`ShellActionFileSystem`）を
-    /// 持つ＝ローカル FS の場合のみ可逆とする。これにより Undo の削除が常にごみ箱送りに
-    /// なり、クラウド FS の永続削除を Undo 経由で引き起こさない。
+    /// 持つ＝ローカル FS の場合のみ可逆とする。これにより Undo の削除（create/duplicate の
+    /// 逆操作）が常にごみ箱送りになり、クラウド FS の永続削除を Undo 経由で引き起こさない。
     pub fn is_undoable(&self) -> bool {
         match self {
-            OperationRecord::Rename { fs, .. }
-            | OperationRecord::Create { fs, .. }
-            | OperationRecord::Delete { fs, .. } => fs.as_shell_actionable().is_some(),
+            OperationRecord::Rename { fs, .. } | OperationRecord::Create { fs, .. } => {
+                fs.as_shell_actionable().is_some()
+            }
+            // Delete の Undo（ごみ箱からの復元）は、削除時にごみ箱内の新パスを捕捉する基盤が
+            // 未実装のため Phase 1 では不可（元パスでは `ShellFileSystem::restore_items` が復元
+            // できない）。記録は残し厳密逆順は保つ。真の delete-undo は #563 で対応する。
+            OperationRecord::Delete { .. } => false,
             OperationRecord::Opaque { .. } => false,
         }
     }
@@ -102,10 +106,11 @@ pub struct UndoState {
 
 impl UndoState {
     /// 完了したジョブの履歴文脈を解決し、成否に応じてスタック間でレコードを移動する。
-    /// 当該ジョブが履歴に無関係なら何もしない。WindowState を介さない純粋ロジック（テスト容易）。
-    pub fn apply_completion(&mut self, job_id: JobId, success: bool) {
+    /// 当該ジョブが履歴に関与していれば（pending を消費したら）`true` を返す。無関係なら
+    /// `false`（呼び出し側が非可逆操作の記録判断に使う）。WindowState を介さない純粋ロジック。
+    pub fn apply_completion(&mut self, job_id: JobId, success: bool) -> bool {
         let Some(ctx) = self.pending.remove(&job_id) else {
-            return;
+            return false;
         };
         match ctx {
             JobHistoryContext::Forward(record) => {
@@ -131,6 +136,16 @@ impl UndoState {
                 }
             }
         }
+        true
+    }
+
+    /// 非可逆な前向き操作（copy/move/compress/extract/属性/timestamp）を記録のみの
+    /// `Opaque` として `undo_stack` に積む。これにより全操作が履歴に乗り、非可逆操作が
+    /// 先頭にあるときの Undo は「何もしない」（厳密逆順を維持し、古い操作を飛び越えない）。
+    fn record_opaque(&mut self, op_type: usize) {
+        self.undo_stack.push(OperationRecord::Opaque { op_type });
+        // 新規前向き操作なので redo 系列を無効化する。
+        self.redo_stack.clear();
     }
 }
 
@@ -148,10 +163,36 @@ impl UndoController {
             .insert(job_id, JobHistoryContext::Forward(record));
     }
 
-    /// 完了通知受信時に、当該ジョブが Undo 履歴に関与していれば解決する。
-    /// 関与していなければ何もしない（読み取り系ジョブ等）。
-    pub fn handle_completion(state: &mut WindowState, job_id: JobId, success: bool) {
-        state.ui.undo.apply_completion(job_id, success);
+    /// 完了通知受信時の履歴解決。
+    ///
+    /// 1. 当該ジョブが前向き/Undo/Redo に関与していればスタック間でレコードを移動する。
+    /// 2. 関与せず成功し、かつ変更系の非可逆操作（copy/move/compress/extract/属性/timestamp）
+    ///    なら `Opaque` として記録する。これで全操作が履歴に乗り、厳密逆順が保たれる。
+    pub fn handle_completion(
+        state: &mut WindowState,
+        job_id: JobId,
+        op_type: usize,
+        success: bool,
+    ) {
+        let consumed = state.ui.undo.apply_completion(job_id, success);
+        if !consumed && success && Self::is_recordable_mutation(op_type) {
+            state.ui.undo.record_opaque(op_type);
+        }
+    }
+
+    /// 履歴に記録すべき非可逆な変更系操作か（可逆系 create/rename/delete/duplicate は
+    /// pending 経由で記録されるためここには含めない）。
+    fn is_recordable_mutation(op_type: usize) -> bool {
+        use crate::presentation::constants::file_op as op;
+        matches!(
+            op_type,
+            op::COPY_ITEMS
+                | op::MOVE_ITEMS
+                | op::COMPRESS_ITEMS
+                | op::EXTRACT_ITEMS
+                | op::CHANGE_ATTRIBUTES
+                | op::UPDATE_TIMESTAMPS
+        )
     }
 
     /// 直近の可逆操作を取り消す（Ctrl 相当の単一キー `Z`）。
@@ -354,9 +395,18 @@ mod tests {
     #[test]
     fn unrelated_job_is_ignored() {
         let mut s = UndoState::default();
-        s.apply_completion(JobId::from_raw(42), true);
+        let consumed = s.apply_completion(JobId::from_raw(42), true);
+        assert!(!consumed);
         assert!(s.undo_stack.is_empty());
         assert!(s.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn apply_completion_reports_consumed() {
+        let mut s = UndoState::default();
+        let id = JobId::from_raw(7);
+        s.pending.insert(id, JobHistoryContext::Forward(opaque()));
+        assert!(s.apply_completion(id, true));
     }
 
     #[test]
@@ -365,9 +415,19 @@ mod tests {
     }
 
     #[test]
-    fn record_without_trash_capability_is_not_undoable() {
-        // MockFileSystem は as_shell_actionable を持たない（= ごみ箱なし）ため、
-        // Phase 1 の可逆性ゲートにより Undo 不可と判定される。
+    fn delete_is_not_undoable_in_phase1() {
+        // Delete はごみ箱内の新パス捕捉が未実装のため Phase 1 では Undo 不可（#563）。
+        // FS のごみ箱能力に関わらず false を返す。
         assert!(!delete_record().is_undoable());
+    }
+
+    #[test]
+    fn record_opaque_is_recordable_mutation() {
+        use crate::presentation::constants::file_op as op;
+        assert!(UndoController::is_recordable_mutation(op::COPY_ITEMS));
+        assert!(UndoController::is_recordable_mutation(op::MOVE_ITEMS));
+        // 可逆系（pending 経由で記録）は Opaque 記録対象に含めない。
+        assert!(!UndoController::is_recordable_mutation(op::RENAME));
+        assert!(!UndoController::is_recordable_mutation(op::DELETE_ITEMS));
     }
 }
