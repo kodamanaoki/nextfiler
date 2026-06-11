@@ -10,6 +10,7 @@ pub mod filetime_utils;
 pub mod google_drive_filesystem;
 pub(crate) mod graph_api_utils;
 pub mod gz_provider;
+pub mod http_client;
 pub mod i18n;
 pub mod iso_provider;
 pub mod local_filesystem;

@@ -32,6 +32,10 @@ mod logging;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     logging::init()?;
 
+    // reqwest を rustls-no-provider 構成にしているため、TLS 用の暗号 provider (ring) を
+    // プロセス既定として起動時に登録しておく (登録前に Client を生成すると panic する)。
+    infrastructure::http_client::ensure_crypto_provider();
+
     let exe_path = std::env::current_exe().unwrap_or_default();
     let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
     let config_path = exe_dir.join("config.toml");

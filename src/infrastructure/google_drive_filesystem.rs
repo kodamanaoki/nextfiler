@@ -32,7 +32,7 @@ impl GoogleDriveFileSystem {
     pub fn new(auth_service: Arc<AuthService>) -> Self {
         Self {
             auth_service,
-            client: reqwest::Client::new(),
+            client: crate::infrastructure::http_client::new_client(),
             base_url: BASE_URL.to_string(),
         }
     }

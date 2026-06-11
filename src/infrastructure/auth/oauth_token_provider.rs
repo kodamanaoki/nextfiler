@@ -80,7 +80,7 @@ impl OAuthTokenProvider {
     ) -> Result<AuthToken, AppError> {
         let token_url = Self::token_endpoint_url(config);
 
-        let client = reqwest::Client::new();
+        let client = crate::infrastructure::http_client::new_client();
         let scope = config.scopes.join(" ");
         let mut params = vec![
             ("client_id", config.client_id.as_str()),
@@ -170,7 +170,7 @@ impl OAuthTokenProvider {
     async fn fetch_dropbox_user_info(
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
-        let client = reqwest::Client::new();
+        let client = crate::infrastructure::http_client::new_client();
         let response = client
             .post("https://api.dropboxapi.com/2/users/get_current_account")
             .bearer_auth(access_token)
@@ -203,7 +203,7 @@ impl OAuthTokenProvider {
     async fn fetch_google_user_info(
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
-        let client = reqwest::Client::new();
+        let client = crate::infrastructure::http_client::new_client();
         let response = client
             .get("https://www.googleapis.com/oauth2/v2/userinfo")
             .bearer_auth(access_token)
@@ -230,7 +230,7 @@ impl OAuthTokenProvider {
         base_url: &str,
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
-        let client = reqwest::Client::new();
+        let client = crate::infrastructure::http_client::new_client();
         let url = format!(
             "{}/me?$select=displayName,mail,userPrincipalName,companyName",
             base_url
@@ -304,7 +304,7 @@ impl OAuthTokenProvider {
         refresh_token: &str,
     ) -> Result<AuthToken, AppError> {
         let token_url = Self::token_endpoint_url(config);
-        let client = reqwest::Client::new();
+        let client = crate::infrastructure::http_client::new_client();
         let scope = config.scopes.join(" ");
         let mut params = vec![
             ("client_id", config.client_id.as_str()),
