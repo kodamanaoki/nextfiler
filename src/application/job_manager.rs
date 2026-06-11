@@ -109,6 +109,9 @@ pub struct ListDirPartial {
     pub job_id: JobId,
     pub pane_index: usize,
     pub items: Vec<crate::domain::FileItem>,
+    /// 初回バッチのみ `Some`。UI 側が到着時点で `Navigator::begin_navigation` を呼び、
+    /// 列挙完了前に `current_path` を遷移先へ確定するための情報 (#557)。
+    pub nav: Option<crate::application::navigator::NavCommit>,
 }
 
 /// テスト/ヘッドレス向けの no-op `ListDirectoryNotifier`。`JobManager::new` のほか、

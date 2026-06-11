@@ -530,6 +530,12 @@ impl PaneController {
             return;
         };
 
+        // ストリーミング初回バッチで navigator を既に確定済みか (#557)。`streaming_listing`
+        // はアクティブ可視タブで初回バッチを描画したときのみ立つため、これが立っていれば
+        // `begin_navigation` も実行済み。クリア前に捕捉する。
+        let early_committed =
+            state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].streaming_listing == Some(job_id);
+
         // in_flight をクリアしてから結果処理へ進む。逐次表示の追跡もここで終える
         // （成功時は apply_items_to_pane が全件で最終モデルを作り直す, #533）。
         state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].in_flight_listing = None;
@@ -560,9 +566,16 @@ impl PaneController {
         // 状態コミット (current_fs / current_path / history) と成功時後処理。
         let target_name = prepared.target_name.clone();
         let kind = prepared.kind;
-        let items = state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
-            .navigator
-            .commit_navigation(prepared);
+        let items = if early_committed {
+            // ストリーミング初回バッチで `begin_navigation` 済み。navigator 状態は確定パスで
+            // 確定済みのため再コミットせず（履歴の二重 push を避ける, #557）、最終ソート用の
+            // 全件 items だけ取り出す。
+            prepared.items
+        } else {
+            state.ui.pane_manager.panes[pane_idx].tabs[tab_idx]
+                .navigator
+                .commit_navigation(prepared)
+        };
 
         let active_tab_idx = state.ui.pane_manager.panes[pane_idx].active_tab_index;
         let is_active_tab_in_pane = tab_idx == active_tab_idx;
@@ -675,7 +688,9 @@ impl PaneController {
         let payload: Box<crate::application::job_manager::ListDirPartial> = unsafe {
             Box::from_raw(payload_ptr as *mut crate::application::job_manager::ListDirPartial)
         };
-        let crate::application::job_manager::ListDirPartial { job_id, items, .. } = *payload;
+        let crate::application::job_manager::ListDirPartial {
+            job_id, items, nav, ..
+        } = *payload;
 
         // in_flight_listing == job_id のタブを特定。古い/キャンセル済みは破棄。
         let target = state
@@ -713,6 +728,13 @@ impl PaneController {
             tab.current_items = items.clone();
             lv.set_model(Box::new(FileItemModel::new(items)));
             tab.streaming_listing = Some(job_id);
+            // 初回バッチ到着 = 列挙成功確定とみなし、navigator 状態（current_path / FS /
+            // 履歴）を遷移先へ確定する (#557)。これで列挙完了を待たずに新規作成・貼り付け等の
+            // 「現在ディレクトリ基準」操作が表示中フォルダーを対象にする。確定パスは列挙前に
+            // 正規化済みのため、完了時の commit_navigation と同一値になり二重 push しない。
+            if let Some(commit) = nav {
+                tab.navigator.begin_navigation(commit);
+            }
         } else {
             // 後続バッチ: 末尾へ追記する。
             tab.current_items.extend(items.iter().cloned());
@@ -720,6 +742,11 @@ impl PaneController {
         }
 
         if pane_idx == state.ui.pane_manager.active_pane_index {
+            // 早期確定したアドレスバー表示も遷移先へ同期する（入力中でも force=true で確実に
+            // 更新, #557）。背景ペインのストリーミングでは active ペインの表示を乱さない。
+            if is_first {
+                Self::refresh_address_drive_bar(state, true);
+            }
             Self::update_status_bar(state);
         }
     }
