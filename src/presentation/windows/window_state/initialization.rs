@@ -218,6 +218,7 @@ impl WindowState {
             ],
             dir_watchers: Vec::new(),
             tree_watch: Default::default(),
+            undo: Default::default(),
         };
 
         let services = WindowServices {

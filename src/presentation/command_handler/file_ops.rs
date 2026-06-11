@@ -72,6 +72,16 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_EDIT_UNDO {
+            crate::presentation::windows::window_state::UndoController::perform_undo(state, window);
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_EDIT_REDO {
+            crate::presentation::windows::window_state::UndoController::perform_redo(state, window);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_FILE_PROPERTIES {
             FilePropertiesController::handle_show_properties(
                 state,

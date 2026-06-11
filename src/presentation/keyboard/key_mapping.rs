@@ -69,6 +69,8 @@ pub fn should_handle_in_list_view(
         || vkey == KEY_R
         || vkey == KEY_X
         || vkey == KEY_Q
+        || vkey == KEY_Z
+        || vkey == KEY_Y
         || vkey == KEY_INSERT
         || vkey == KEY_F4
         || vkey == KEY_BACKSLASH

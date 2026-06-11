@@ -13,6 +13,7 @@ pub mod search_controller;
 mod state;
 pub mod tab;
 pub mod tree_controller;
+pub mod undo_controller;
 
 pub mod layout_state;
 pub mod pane_manager;
@@ -29,3 +30,4 @@ pub use pane_controller::PaneController;
 pub use search_controller::SearchController;
 pub use state::{FocusedPane, UIState, WindowServices, WindowState};
 pub use tree_controller::TreeController;
+pub use undo_controller::{OperationRecord, UndoController};

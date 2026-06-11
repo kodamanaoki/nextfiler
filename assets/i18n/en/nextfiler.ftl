@@ -16,6 +16,8 @@ menu-edit-move = Move(&M)
 menu-edit-delete = Delete(&D)
 menu-edit-rename = Rename(&R)
 menu-edit-restore = Restore(&U)
+menu-edit-undo = Undo(&Z)
+menu-edit-redo = Redo(&Y)
 menu-edit-select-all = Select All(&A)
 menu-view = View(&V)
 menu-view-refresh = Refresh(&R)
@@ -73,6 +75,7 @@ toolbar-unpack = Extract
 op-run-title = Run
 op-compress-title = Compress
 op-extract-title = Extract
+op-restore-title = Restore
 op-create-file = Create File
 op-change-attributes = Change Attributes
 
@@ -138,6 +141,8 @@ progress-dialog-cancelling = Cancelling...
 progress-operation-copy = Copying...
 progress-operation-move = Moving...
 progress-operation-delete = Deleting...
+progress-operation-undo = Undoing...
+progress-operation-redo = Redoing...
 progress-remaining-jobs = {" "}({$count} queued)
 
 # Errors and generic labels

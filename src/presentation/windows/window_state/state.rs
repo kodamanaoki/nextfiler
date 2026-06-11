@@ -106,6 +106,10 @@ pub struct UIState {
     /// 監視を張り（`bWatchSubtree=FALSE`）、外部での作成/削除/リネームをツリーへ反映する。
     /// 展開/折りたたみ・ナビに追従して `reconcile_tree_watchers` が張り替える。`Drop` で確実に停止。
     pub tree_watch: TreeWatch,
+
+    /// Undo/Redo の統一履歴スタック (#541)。全ファイル操作を記録し、逆操作が定義済みの
+    /// エントリのみ Undo 可能とする。完了通知時に `pending` を参照してスタック間を移動する。
+    pub undo: super::undo_controller::UndoState,
 }
 
 /// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着

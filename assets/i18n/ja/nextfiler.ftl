@@ -16,6 +16,8 @@ menu-edit-move = 移動(&M)
 menu-edit-delete = 削除(&D)
 menu-edit-rename = 名前変更(&R)
 menu-edit-restore = 元に戻す(&U)
+menu-edit-undo = 取り消し(&Z)
+menu-edit-redo = やり直し(&Y)
 menu-edit-select-all = すべて選択(&A)
 menu-view = 表示(&V)
 menu-view-refresh = 最新の情報に更新(&R)
@@ -73,6 +75,7 @@ toolbar-unpack = 展開
 op-run-title = 実行
 op-compress-title = 圧縮
 op-extract-title = 展開
+op-restore-title = 復元
 op-create-file = ファイル作成
 op-change-attributes = 属性変更
 
@@ -138,6 +141,8 @@ progress-dialog-cancelling = キャンセル処理中...
 progress-operation-copy = コピー中...
 progress-operation-move = 移動中...
 progress-operation-delete = 削除中...
+progress-operation-undo = 取り消し中...
+progress-operation-redo = やり直し中...
 progress-remaining-jobs = {" "}（残り {$count} 件）
 
 # Errors and generic labels
