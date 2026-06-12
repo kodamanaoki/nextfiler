@@ -26,6 +26,7 @@ impl FileOperationController {
             job_id,
             op_type,
             result,
+            transfer_undo,
         } = *payload;
 
         // `ListDirectoryJob` / `TreeExpansionJob` / `RoleResolveJob` (Concurrent レーン) は
@@ -42,9 +43,10 @@ impl FileOperationController {
             return;
         }
 
-        // Undo 履歴の解決（#541）。前向き/Undo/Redo のスタック移動に加え、非可逆な変更系
-        // 操作（copy/move 等）を Opaque として記録し、全操作の厳密逆順を保つ。
-        UndoController::handle_completion(state, job_id, op_type, result.is_ok());
+        // Undo 履歴の解決（#541, #560）。前向き/Undo/Redo のスタック移動に加え、copy/move は
+        // `transfer_undo`（実際に作られた宛先）から可逆なら Copy/Move レコードを、不可逆なら
+        // Opaque を記録し、全操作の厳密逆順を保つ。
+        UndoController::handle_completion(state, job_id, op_type, result.is_ok(), transfer_undo);
 
         state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
         state.ui.pending_op_labels.remove(&job_id);

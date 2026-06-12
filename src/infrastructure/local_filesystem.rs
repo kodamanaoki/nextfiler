@@ -1,7 +1,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CompressibleFileSystem, FileItem, FileSystem, ListingSink, ProgressInfo, ShellActionFileSystem,
-    WritableFileSystem,
+    CompressibleFileSystem, FileItem, FileSystem, ListingSink, NativeTrackedTransfer, ProgressInfo,
+    ShellActionFileSystem, TransferDest, WritableFileSystem,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -92,6 +92,10 @@ impl FileSystem for LocalFileSystem {
     fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
         Some(self)
     }
+
+    fn as_native_tracked_transfer(&self) -> Option<&dyn NativeTrackedTransfer> {
+        Some(self)
+    }
 }
 
 impl ShellActionFileSystem for LocalFileSystem {
@@ -109,6 +113,36 @@ impl ShellActionFileSystem for LocalFileSystem {
 
     fn restore_items(&self, _paths: &[PathBuf], _window: Option<isize>) -> Result<(), AppError> {
         Err(AppError::Unsupported)
+    }
+}
+
+impl NativeTrackedTransfer for LocalFileSystem {
+    fn copy_items_tracked(
+        &self,
+        srcs: &[PathBuf],
+        // ローカル FS は paths から file_name() で実名を導けるため names は使わない（#467）
+        _names: Option<&[String]>,
+        dest: &Path,
+        owner: Option<isize>,
+        // ローカル FS は Win32 IFileOperation が自前で競合 UI を表示するため delegate は使わない
+        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        transfer::copy_items_tracked(srcs, dest, owner, progress_callback, cancellation_token)
+    }
+
+    fn move_items_tracked(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest: &Path,
+        owner: Option<isize>,
+        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError> {
+        transfer::move_items_tracked(srcs, dest, owner, progress_callback, cancellation_token)
     }
 }
 

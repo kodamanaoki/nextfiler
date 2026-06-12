@@ -1,6 +1,8 @@
 use crate::domain::file_system::ProgressInfo;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::{
     Win32::{
@@ -19,17 +21,34 @@ struct SinkState {
     current_item_name: String,
 }
 
+/// ネイティブ copy/move で実宛先を捕捉する設定（#560）。
+///
+/// `captured` は成功した PostCopy/PostMove ごとに `(src, 実宛先)` を貯める共有バッファ。
+/// トップレベルの絞り込みと src 照合（短縮名↔長形のロングパス正規化を含む）は transfer 側が行う。
+pub struct TransferCapture {
+    pub captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>>,
+}
+
 #[implement(IFileOperationProgressSink)]
 pub struct ProgressSink {
     cancellation_token: Option<*const AtomicBool>,
     progress_callback: Option<*const (dyn Fn(ProgressInfo) + Send + Sync)>,
     state: RefCell<SinkState>,
+    capture: Option<TransferCapture>,
 }
 
 impl ProgressSink {
     pub fn new(
         cancellation_token: Option<*const AtomicBool>,
         progress_callback: Option<*const (dyn Fn(ProgressInfo) + Send + Sync)>,
+    ) -> Self {
+        Self::with_capture(cancellation_token, progress_callback, None)
+    }
+
+    pub fn with_capture(
+        cancellation_token: Option<*const AtomicBool>,
+        progress_callback: Option<*const (dyn Fn(ProgressInfo) + Send + Sync)>,
+        capture: Option<TransferCapture>,
     ) -> Self {
         Self {
             cancellation_token,
@@ -39,7 +58,30 @@ impl ProgressSink {
                 processed_items: 0,
                 current_item_name: String::new(),
             }),
+            capture,
         }
+    }
+
+    /// PostCopyItem/PostMoveItem 共通: 成功イベントの `(src, 実宛先)` を捕捉する。
+    /// トップレベル絞り込みは transfer 側が src 照合で行う（ここでは全件貯める）。
+    fn capture_event(
+        &self,
+        src_item: windows::core::Result<&IShellItem>,
+        new_item: windows::core::Result<&IShellItem>,
+        hr: HRESULT,
+    ) {
+        let Some(cap) = &self.capture else { return };
+        if hr.is_err() {
+            return;
+        }
+        let src_path = Self::get_item_name(src_item);
+        let dest_path = Self::get_item_name(new_item);
+        if src_path.is_empty() || dest_path.is_empty() {
+            return;
+        }
+        cap.captured
+            .borrow_mut()
+            .push((PathBuf::from(src_path), PathBuf::from(dest_path)));
     }
 
     fn check_cancel(&self) -> Result<()> {
@@ -148,12 +190,13 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostMoveItem(
         &self,
         _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
+        psiitem: Ref<'_, IShellItem>,
         _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
-        _hrmove: HRESULT,
-        _psinewlycreated: Ref<'_, IShellItem>,
+        hrmove: HRESULT,
+        psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
+        self.capture_event(psiitem.ok(), psinewlycreated.ok(), hrmove);
         self.check_cancel()
     }
 
@@ -179,12 +222,13 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostCopyItem(
         &self,
         _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
+        psiitem: Ref<'_, IShellItem>,
         _psidestinationfolder: Ref<'_, IShellItem>,
         _psznewname: &PCWSTR,
-        _hrcopy: HRESULT,
-        _psinewlycreated: Ref<'_, IShellItem>,
+        hrcopy: HRESULT,
+        psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
+        self.capture_event(psiitem.ok(), psinewlycreated.ok(), hrcopy);
         self.check_cancel()
     }
 

@@ -36,7 +36,13 @@ impl FileOperationNotifier for CapturingFileOperationNotifier {
         self.progress.lock().unwrap().push(info);
     }
 
-    fn notify_complete(&self, _job_id: JobId, op_type: usize, result: Result<(), AppError>) {
+    fn notify_complete(
+        &self,
+        _job_id: JobId,
+        op_type: usize,
+        result: Result<(), AppError>,
+        _transfer_undo: Option<crate::application::job_manager::TransferUndoInfo>,
+    ) {
         let res: Result<(), String> = result.map_err(|e| e.to_string());
         self.completions.lock().unwrap().push((op_type, res));
     }

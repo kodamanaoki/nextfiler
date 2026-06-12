@@ -334,6 +334,71 @@ fn test_move_items() {
 }
 
 #[test]
+fn test_copy_items_tracked_reports_dest_without_overwrite() {
+    // 衝突なしのコピーでは実宛先を捕捉し overwrote=false を返す（#560）。
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let temp_path = temp_dir.path();
+    let source_dir = temp_path.join("source");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    let file_path = source_dir.join("tracked.txt");
+    File::create(&file_path).expect("file");
+    let dest_dir = temp_path.join("dest");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+
+    let dests = transfer::copy_items_tracked(
+        std::slice::from_ref(&file_path),
+        &dest_dir,
+        None,
+        None,
+        None,
+    )
+    .expect("tracked copy");
+
+    assert_eq!(dests.len(), 1);
+    // 捕捉した実宛先はシェルの長形パス、期待値は tempfile の短縮名パスになり得るため、
+    // フルパス文字列ではなく file_name と実体の存在で検証する（CI ランナーの 8.3 名対策）。
+    assert_eq!(
+        dests[0].dest.file_name().and_then(|n| n.to_str()),
+        Some("tracked.txt")
+    );
+    assert!(dests[0].dest.exists());
+    assert!(!dests[0].overwrote);
+    assert!(dest_dir.join("tracked.txt").exists());
+}
+
+// 上書き判定（事前存在ありの宛先へコピー）は Win32 が OS の確認ダイアログを出し、
+// テストがブロックされるため、ここでは行わない。判定ロジックは transfer.rs の
+// `build_outcomes` 純粋関数の単体テスト（build_outcomes_existing_dest_is_overwrite 等）で検証する。
+
+#[test]
+fn test_move_items_tracked_reports_dest() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let temp_path = temp_dir.path();
+    let source_dir = temp_path.join("source");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    let file_path = source_dir.join("mv.txt");
+    File::create(&file_path).expect("file");
+    let dest_dir = temp_path.join("dest");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+
+    let dests = transfer::move_items_tracked(
+        std::slice::from_ref(&file_path),
+        &dest_dir,
+        None,
+        None,
+        None,
+    )
+    .expect("tracked move");
+
+    assert_eq!(dests.len(), 1);
+    assert!(!dests[0].overwrote);
+    assert!(!file_path.exists());
+    assert!(dest_dir.join("mv.txt").exists());
+}
+
+#[test]
 fn test_delete_items() {
     let _com = ComGuard::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");

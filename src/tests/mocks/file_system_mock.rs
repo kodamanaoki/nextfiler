@@ -1,7 +1,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, ProgressInfo,
-    WritableFileSystem,
+    ShellActionFileSystem, WritableFileSystem,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,9 @@ pub struct MockFileSystem {
     pub directory_listings: Arc<Mutex<HashMap<PathBuf, Vec<FileItem>>>>,
     /// Paths that `get_item()` should report as `FileType::Dir`.
     pub dir_paths: Arc<Mutex<Vec<PathBuf>>>,
+    /// When true, `as_shell_actionable()` returns `Some(self)`（ローカル FS 相当の
+    /// ごみ箱能力を持つとみなす）。Undo 基盤（#560）の可逆判定テスト用。
+    pub shell_actionable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,7 +83,14 @@ impl MockFileSystem {
             open_write_fail: Arc::new(Mutex::new(false)),
             directory_listings: Arc::new(Mutex::new(HashMap::new())),
             dir_paths: Arc::new(Mutex::new(Vec::new())),
+            shell_actionable: false,
         }
+    }
+
+    /// `as_shell_actionable()` が `Some` を返す（ローカル FS 相当）モックにする。
+    pub fn shell_actionable(mut self) -> Self {
+        self.shell_actionable = true;
+        self
     }
 
     pub fn get_calls(&self) -> Vec<CallLog> {
@@ -244,6 +254,30 @@ impl FileSystem for MockFileSystem {
 
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
         Some(self)
+    }
+
+    fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
+        self.shell_actionable
+            .then_some(self as &dyn ShellActionFileSystem)
+    }
+}
+
+/// 可逆判定（#560）テスト用の no-op 実装。実際のシェル操作は行わない。
+impl ShellActionFileSystem for MockFileSystem {
+    fn execute(&self, _path: &Path, _window: Option<isize>) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn edit(&self, _path: &Path, _window: Option<isize>) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn show_properties(&self, _path: &Path, _window: Option<isize>) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    fn restore_items(&self, _paths: &[PathBuf], _window: Option<isize>) -> Result<(), AppError> {
+        Ok(())
     }
 }
 

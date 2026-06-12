@@ -13,8 +13,10 @@
 
 use super::WindowState;
 use super::pane_controller::PaneController;
-use crate::application::job_manager::{JobId, JobManager};
+use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::domain::FileSystem;
+use crate::domain::file_system::is_same_filesystem;
+use crate::presentation::constants::file_op;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,6 +62,23 @@ pub enum OperationRecord {
         paths: Vec<PathBuf>,
         names: Vec<String>,
     },
+    /// 同一 FS・上書きなしのコピー（#560）。`items` はトップレベルの `(src, dest)` 対。
+    /// Undo = 生成した `dest` 群をごみ箱送り。Redo = `src` 群を `dest_dir` へ再コピー。
+    Copy {
+        src_fs: Arc<dyn FileSystem>,
+        dest_fs: Arc<dyn FileSystem>,
+        dest_dir: PathBuf,
+        items: Vec<(PathBuf, PathBuf)>,
+    },
+    /// 同一 FS・上書きなしの移動（#560）。`src_parent` は出所の共通親（Undo の戻し先）。
+    /// Undo = `dest` 群を `src_parent` へ move（元の場所へ戻す）。Redo = `src` 群を `dest_dir` へ。
+    Move {
+        src_fs: Arc<dyn FileSystem>,
+        dest_fs: Arc<dyn FileSystem>,
+        dest_dir: PathBuf,
+        items: Vec<(PathBuf, PathBuf)>,
+        src_parent: PathBuf,
+    },
     /// 記録のみ（現状 Undo 不可）。種別は `op_type` で保持し将来の reverse 実装で拡張する。
     Opaque { op_type: usize },
 }
@@ -79,8 +98,96 @@ impl OperationRecord {
             // 未実装のため Phase 1 では不可（元パスでは `ShellFileSystem::restore_items` が復元
             // できない）。記録は残し厳密逆順は保つ。真の delete-undo は #563 で対応する。
             OperationRecord::Delete { .. } => false,
+            // Copy/Move は可逆条件を満たしたときのみ構築されるため常に Undo 可能（#560）。
+            OperationRecord::Copy { .. } | OperationRecord::Move { .. } => true,
             OperationRecord::Opaque { .. } => false,
         }
+    }
+}
+
+/// copy/move 投入時に保持し、完了通知の `TransferUndoInfo`（実宛先）と突き合わせて
+/// Copy/Move レコードを確定するための文脈（#560）。
+pub struct PendingTransfer {
+    pub is_move: bool,
+    pub src_fs: Arc<dyn FileSystem>,
+    pub dest_fs: Arc<dyn FileSystem>,
+    pub dest_dir: PathBuf,
+}
+
+/// `paths` の各要素の表示名（`file_name`）を返す。Copy/Move の Undo は常にローカル FS が
+/// 対象（`as_shell_actionable` 必須）のため、`file_name` が実名になる。
+fn file_names(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// `PendingTransfer` と完了時の `TransferUndoInfo` から Copy/Move レコードを確定する（#560）。
+///
+/// 可逆条件（clean / 同一 FS インスタンス / ごみ箱能力あり / move は共通親あり）を満たさない
+/// 場合は記録のみの `Opaque` を返す。WindowState を介さない純粋ロジック。
+fn build_transfer_record(
+    pt: PendingTransfer,
+    undo_info: Option<TransferUndoInfo>,
+) -> OperationRecord {
+    let opaque = OperationRecord::Opaque {
+        op_type: if pt.is_move {
+            file_op::MOVE_ITEMS
+        } else {
+            file_op::COPY_ITEMS
+        },
+    };
+
+    let Some(info) = undo_info else {
+        return opaque;
+    };
+    // 完全コピー＆上書きゼロ、かつ宛先が判明していること。
+    if !info.clean || info.items.is_empty() {
+        return opaque;
+    }
+    // 同一 FS インスタンス内で完結し、かつごみ箱能力を持つ（＝ローカル）こと。
+    if !is_same_filesystem(pt.src_fs.as_ref(), pt.dest_fs.as_ref())
+        || pt.dest_fs.as_shell_actionable().is_none()
+    {
+        return opaque;
+    }
+
+    let items = info.items;
+    if pt.is_move {
+        // move の Undo は dest を出所の親へ戻すため、全 src が共通の親を持つ必要がある。
+        let Some(src_parent) = common_parent(&items) else {
+            return opaque;
+        };
+        OperationRecord::Move {
+            src_fs: pt.src_fs,
+            dest_fs: pt.dest_fs,
+            dest_dir: pt.dest_dir,
+            items,
+            src_parent,
+        }
+    } else {
+        OperationRecord::Copy {
+            src_fs: pt.src_fs,
+            dest_fs: pt.dest_fs,
+            dest_dir: pt.dest_dir,
+            items,
+        }
+    }
+}
+
+/// 全 `(src, _)` が同一の親ディレクトリを持つならそれを返す。異なる/親無しなら `None`。
+fn common_parent(items: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
+    let mut parents = items.iter().map(|(src, _)| src.parent());
+    let first = parents.next().flatten()?;
+    if parents.all(|p| p == Some(first)) {
+        Some(first.to_path_buf())
+    } else {
+        None
     }
 }
 
@@ -89,6 +196,9 @@ impl OperationRecord {
 pub enum JobHistoryContext {
     /// 通常の前向き操作。成功で `undo_stack` に push し、`redo_stack` をクリアする。
     Forward(OperationRecord),
+    /// copy/move の前向き操作（#560）。成功時に完了通知の実宛先（`TransferUndoInfo`）と
+    /// 突き合わせて Copy/Move か Opaque を確定し `undo_stack` へ push、`redo_stack` をクリアする。
+    ForwardTransfer(PendingTransfer),
     /// Undo の逆操作。成功で `redo_stack` へ、失敗で `undo_stack` へ戻す。
     Undo(OperationRecord),
     /// Redo の再適用。成功で `undo_stack` へ、失敗で `redo_stack` へ戻す。
@@ -108,7 +218,12 @@ impl UndoState {
     /// 完了したジョブの履歴文脈を解決し、成否に応じてスタック間でレコードを移動する。
     /// 当該ジョブが履歴に関与していれば（pending を消費したら）`true` を返す。無関係なら
     /// `false`（呼び出し側が非可逆操作の記録判断に使う）。WindowState を介さない純粋ロジック。
-    pub fn apply_completion(&mut self, job_id: JobId, success: bool) -> bool {
+    pub fn apply_completion(
+        &mut self,
+        job_id: JobId,
+        success: bool,
+        undo_info: Option<TransferUndoInfo>,
+    ) -> bool {
         let Some(ctx) = self.pending.remove(&job_id) else {
             return false;
         };
@@ -117,6 +232,13 @@ impl UndoState {
                 if success {
                     self.undo_stack.push(record);
                     // 新規前向き操作で redo 系列は無効化する（標準的な undo セマンティクス）。
+                    self.redo_stack.clear();
+                }
+            }
+            JobHistoryContext::ForwardTransfer(pt) => {
+                if success {
+                    // 実宛先から可逆なら Copy/Move、不可逆なら Opaque を積む（厳密逆順を維持）。
+                    self.undo_stack.push(build_transfer_record(pt, undo_info));
                     self.redo_stack.clear();
                 }
             }
@@ -173,11 +295,26 @@ impl UndoController {
         job_id: JobId,
         op_type: usize,
         success: bool,
+        undo_info: Option<TransferUndoInfo>,
     ) {
-        let consumed = state.ui.undo.apply_completion(job_id, success);
+        let consumed = state.ui.undo.apply_completion(job_id, success, undo_info);
         if !consumed && success && Self::is_recordable_mutation(op_type) {
             state.ui.undo.record_opaque(op_type);
         }
+    }
+
+    /// copy/move 投入時に `ForwardTransfer` 文脈を pending 登録する（#560）。完了成功で
+    /// 実宛先（`TransferUndoInfo`）と突き合わせ、可逆なら Copy/Move として `undo_stack` へ積む。
+    pub fn register_forward_transfer(
+        state: &mut WindowState,
+        job_id: JobId,
+        pending: PendingTransfer,
+    ) {
+        state
+            .ui
+            .undo
+            .pending
+            .insert(job_id, JobHistoryContext::ForwardTransfer(pending));
     }
 
     /// 履歴に記録すべき非可逆な変更系操作か（可逆系 create/rename/delete/duplicate は
@@ -236,6 +373,31 @@ impl UndoController {
             OperationRecord::Delete { fs, paths, .. } => {
                 jm.request_restore_items(paths.clone(), fs.clone(), hwnd)
             }
+            // Copy の Undo: 生成した dest 群をごみ箱送り。
+            OperationRecord::Copy { dest_fs, items, .. } => {
+                let dests: Vec<PathBuf> = items.iter().map(|(_, dest)| dest.clone()).collect();
+                let names = file_names(&dests);
+                jm.request_delete_items(dests, names, dest_fs.clone(), hwnd)
+            }
+            // Move の Undo: dest 群を出所の親（src_parent）へ戻す。
+            OperationRecord::Move {
+                src_fs,
+                dest_fs,
+                items,
+                src_parent,
+                ..
+            } => {
+                let dests: Vec<PathBuf> = items.iter().map(|(_, dest)| dest.clone()).collect();
+                let names = file_names(&dests);
+                jm.request_move_items(
+                    dests,
+                    names,
+                    dest_fs.clone(),
+                    src_parent.clone(),
+                    src_fs.clone(),
+                    hwnd,
+                )
+            }
             OperationRecord::Opaque { .. } => None,
         });
         Self::finish_submit(
@@ -276,6 +438,43 @@ impl UndoController {
             },
             OperationRecord::Delete { fs, paths, names } => {
                 jm.request_delete_items(paths.clone(), names.clone(), fs.clone(), hwnd)
+            }
+            // Copy の Redo: src 群を dest_dir へ再コピー。
+            OperationRecord::Copy {
+                src_fs,
+                dest_fs,
+                dest_dir,
+                items,
+            } => {
+                let srcs: Vec<PathBuf> = items.iter().map(|(src, _)| src.clone()).collect();
+                let names = file_names(&srcs);
+                jm.request_copy_items(
+                    srcs,
+                    names,
+                    src_fs.clone(),
+                    dest_dir.clone(),
+                    dest_fs.clone(),
+                    hwnd,
+                )
+            }
+            // Move の Redo: src 群を dest_dir へ再移動。
+            OperationRecord::Move {
+                src_fs,
+                dest_fs,
+                dest_dir,
+                items,
+                ..
+            } => {
+                let srcs: Vec<PathBuf> = items.iter().map(|(src, _)| src.clone()).collect();
+                let names = file_names(&srcs);
+                jm.request_move_items(
+                    srcs,
+                    names,
+                    src_fs.clone(),
+                    dest_dir.clone(),
+                    dest_fs.clone(),
+                    hwnd,
+                )
             }
             OperationRecord::Opaque { .. } => None,
         });
@@ -337,7 +536,7 @@ mod tests {
         let id = JobId::from_raw(1);
         s.pending.insert(id, JobHistoryContext::Forward(opaque()));
 
-        s.apply_completion(id, true);
+        s.apply_completion(id, true, None);
 
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.redo_stack.is_empty());
@@ -350,7 +549,7 @@ mod tests {
         let id = JobId::from_raw(2);
         s.pending.insert(id, JobHistoryContext::Forward(opaque()));
 
-        s.apply_completion(id, false);
+        s.apply_completion(id, false, None);
 
         assert!(s.undo_stack.is_empty());
         assert!(s.redo_stack.is_empty());
@@ -362,7 +561,7 @@ mod tests {
         let id = JobId::from_raw(3);
         s.pending.insert(id, JobHistoryContext::Undo(opaque()));
 
-        s.apply_completion(id, true);
+        s.apply_completion(id, true, None);
 
         assert!(s.undo_stack.is_empty());
         assert_eq!(s.redo_stack.len(), 1);
@@ -374,7 +573,7 @@ mod tests {
         let id = JobId::from_raw(4);
         s.pending.insert(id, JobHistoryContext::Undo(opaque()));
 
-        s.apply_completion(id, false);
+        s.apply_completion(id, false, None);
 
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.redo_stack.is_empty());
@@ -386,7 +585,7 @@ mod tests {
         let id = JobId::from_raw(5);
         s.pending.insert(id, JobHistoryContext::Redo(opaque()));
 
-        s.apply_completion(id, true);
+        s.apply_completion(id, true, None);
 
         assert_eq!(s.undo_stack.len(), 1);
         assert!(s.redo_stack.is_empty());
@@ -395,7 +594,7 @@ mod tests {
     #[test]
     fn unrelated_job_is_ignored() {
         let mut s = UndoState::default();
-        let consumed = s.apply_completion(JobId::from_raw(42), true);
+        let consumed = s.apply_completion(JobId::from_raw(42), true, None);
         assert!(!consumed);
         assert!(s.undo_stack.is_empty());
         assert!(s.redo_stack.is_empty());
@@ -406,7 +605,7 @@ mod tests {
         let mut s = UndoState::default();
         let id = JobId::from_raw(7);
         s.pending.insert(id, JobHistoryContext::Forward(opaque()));
-        assert!(s.apply_completion(id, true));
+        assert!(s.apply_completion(id, true, None));
     }
 
     #[test]
@@ -429,5 +628,173 @@ mod tests {
         // 可逆系（pending 経由で記録）は Opaque 記録対象に含めない。
         assert!(!UndoController::is_recordable_mutation(op::RENAME));
         assert!(!UndoController::is_recordable_mutation(op::DELETE_ITEMS));
+    }
+
+    // ─── #560 copy/move Undo ────────────────────────────────────────────────
+
+    /// ごみ箱能力あり（ローカル相当）の共有 FS を 1 つ返す。src/dest を同一 Arc にすると
+    /// `is_same_filesystem`（ptr_eq）が true になり、同一 FS 条件を満たす。
+    fn local_fs() -> Arc<dyn FileSystem> {
+        Arc::new(MockFileSystem::new(vec![]).shell_actionable())
+    }
+
+    fn clean_info() -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("C:\\src\\a.txt"),
+                PathBuf::from("C:\\dst\\a.txt"),
+            )],
+            clean: true,
+        }
+    }
+
+    fn pending_copy(fs: &Arc<dyn FileSystem>, is_move: bool) -> PendingTransfer {
+        PendingTransfer {
+            is_move,
+            src_fs: fs.clone(),
+            dest_fs: fs.clone(),
+            dest_dir: PathBuf::from("C:\\dst"),
+        }
+    }
+
+    #[test]
+    fn clean_same_fs_copy_builds_copy_record() {
+        let fs = local_fs();
+        let rec = build_transfer_record(pending_copy(&fs, false), Some(clean_info()));
+        assert!(matches!(rec, OperationRecord::Copy { .. }));
+        assert!(rec.is_undoable());
+    }
+
+    #[test]
+    fn clean_same_fs_move_builds_move_record() {
+        let fs = local_fs();
+        let rec = build_transfer_record(pending_copy(&fs, true), Some(clean_info()));
+        match &rec {
+            OperationRecord::Move { src_parent, .. } => {
+                assert_eq!(src_parent, &PathBuf::from("C:\\src"));
+            }
+            other => panic!("expected Move, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(rec.is_undoable());
+    }
+
+    #[test]
+    fn overwrite_is_not_reversible() {
+        let fs = local_fs();
+        let info = TransferUndoInfo {
+            clean: false,
+            ..clean_info()
+        };
+        let rec = build_transfer_record(pending_copy(&fs, false), Some(info));
+        assert!(matches!(rec, OperationRecord::Opaque { .. }));
+    }
+
+    #[test]
+    fn missing_undo_info_is_not_reversible() {
+        let fs = local_fs();
+        let rec = build_transfer_record(pending_copy(&fs, false), None);
+        assert!(matches!(rec, OperationRecord::Opaque { .. }));
+    }
+
+    #[test]
+    fn cross_fs_copy_is_not_reversible() {
+        // src と dest が別インスタンス（ptr_eq=false）なら同一 FS 条件を満たさない。
+        let src: Arc<dyn FileSystem> = local_fs();
+        let dest: Arc<dyn FileSystem> = local_fs();
+        let pt = PendingTransfer {
+            is_move: false,
+            src_fs: src,
+            dest_fs: dest,
+            dest_dir: PathBuf::from("C:\\dst"),
+        };
+        let rec = build_transfer_record(pt, Some(clean_info()));
+        assert!(matches!(rec, OperationRecord::Opaque { .. }));
+    }
+
+    #[test]
+    fn non_shell_actionable_fs_is_not_reversible() {
+        // ごみ箱能力の無い FS（クラウド相当）は Undo 対象にしない。
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let pt = PendingTransfer {
+            is_move: false,
+            src_fs: fs.clone(),
+            dest_fs: fs,
+            dest_dir: PathBuf::from("C:\\dst"),
+        };
+        let rec = build_transfer_record(pt, Some(clean_info()));
+        assert!(matches!(rec, OperationRecord::Opaque { .. }));
+    }
+
+    #[test]
+    fn move_with_mixed_src_parents_is_not_reversible() {
+        let fs = local_fs();
+        let info = TransferUndoInfo {
+            items: vec![
+                (
+                    PathBuf::from("C:\\x\\a.txt"),
+                    PathBuf::from("C:\\dst\\a.txt"),
+                ),
+                (
+                    PathBuf::from("C:\\y\\b.txt"),
+                    PathBuf::from("C:\\dst\\b.txt"),
+                ),
+            ],
+            clean: true,
+        };
+        let rec = build_transfer_record(pending_copy(&fs, true), Some(info));
+        assert!(matches!(rec, OperationRecord::Opaque { .. }));
+    }
+
+    #[test]
+    fn forward_transfer_clean_pushes_copy_record() {
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque());
+        let fs = local_fs();
+        let id = JobId::from_raw(10);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
+        );
+
+        s.apply_completion(id, true, Some(clean_info()));
+
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(matches!(s.undo_stack[0], OperationRecord::Copy { .. }));
+        assert!(s.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn forward_transfer_unclean_pushes_opaque() {
+        let mut s = UndoState::default();
+        let fs = local_fs();
+        let id = JobId::from_raw(11);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
+        );
+        let info = TransferUndoInfo {
+            clean: false,
+            ..clean_info()
+        };
+
+        s.apply_completion(id, true, Some(info));
+
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(matches!(s.undo_stack[0], OperationRecord::Opaque { .. }));
+    }
+
+    #[test]
+    fn forward_transfer_failure_records_nothing() {
+        let mut s = UndoState::default();
+        let fs = local_fs();
+        let id = JobId::from_raw(12);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
+        );
+
+        s.apply_completion(id, false, Some(clean_info()));
+
+        assert!(s.undo_stack.is_empty());
     }
 }

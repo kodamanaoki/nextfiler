@@ -78,6 +78,7 @@ fn test_handle_file_op_complete_success() {
         job_id: JobId::from_raw(1),
         op_type: file_op::DELETE_ITEMS,
         result: Ok(()),
+        transfer_undo: None,
     });
     FileOperationController::handle_file_op_complete(
         &mut state,
@@ -101,6 +102,7 @@ fn test_handle_file_op_complete_error() {
         job_id: JobId::from_raw(1),
         op_type: file_op::DELETE_ITEMS,
         result: Err(error),
+        transfer_undo: None,
     });
 
     FileOperationController::handle_file_op_complete(

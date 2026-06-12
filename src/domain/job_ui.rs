@@ -50,6 +50,9 @@ pub struct ConflictResolver<'a> {
     multiple: bool,
     overwrite_all: bool,
     skip_all: bool,
+    /// 1 度でも上書き（`Overwrite`）を解決したか。Undo 基盤（#560）が可逆性判定に使う
+    /// （上書きが起きたコピー/移動は逆操作で既存を失うため Undo 対象にしない）。
+    overwrote: bool,
 }
 
 impl<'a> ConflictResolver<'a> {
@@ -60,13 +63,27 @@ impl<'a> ConflictResolver<'a> {
             multiple,
             overwrite_all: false,
             skip_all: false,
+            overwrote: false,
         }
+    }
+
+    /// このリゾルバ経由で 1 度でも上書きが解決されたか（#560）。
+    pub fn overwrote(&self) -> bool {
+        self.overwrote
     }
 
     /// 1 ファイル分の競合を解決する。
     ///
     /// 「すべて〜」が選択済みなら delegate には尋ねず、保持した状態から即座に解決する。
     pub fn resolve(&mut self, file_name: &str) -> ConflictResolution {
+        let resolution = self.resolve_inner(file_name);
+        if resolution == ConflictResolution::Overwrite {
+            self.overwrote = true;
+        }
+        resolution
+    }
+
+    fn resolve_inner(&mut self, file_name: &str) -> ConflictResolution {
         if self.skip_all {
             return ConflictResolution::Skip;
         }
@@ -158,6 +175,25 @@ mod tests {
         let d = delegate(OverwriteChoice::Cancel);
         let mut r = ConflictResolver::new(&d, false);
         assert_eq!(r.resolve("a"), ConflictResolution::Cancel);
+    }
+
+    #[test]
+    fn overwrote_tracks_any_overwrite() {
+        // 上書きを 1 度でも解決したら overwrote() は true（#560）。
+        let d = delegate(OverwriteChoice::Overwrite);
+        let mut r = ConflictResolver::new(&d, false);
+        assert!(!r.overwrote());
+        r.resolve("a");
+        assert!(r.overwrote());
+    }
+
+    #[test]
+    fn overwrote_false_when_only_skip() {
+        let d = delegate(OverwriteChoice::SkipAll);
+        let mut r = ConflictResolver::new(&d, true);
+        r.resolve("a");
+        r.resolve("b");
+        assert!(!r.overwrote(), "Skip のみなら上書きは発生していない");
     }
 
     #[test]

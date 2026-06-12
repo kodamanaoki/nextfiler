@@ -52,6 +52,45 @@ impl FileOperationController {
         }
     }
 
+    /// copy/move を投入し、Undo 基盤（#560）へ `ForwardTransfer` 文脈を登録する。
+    /// 完了通知の実宛先（`TransferUndoInfo`）と突き合わせて可逆なら Copy/Move を記録する。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_transfer(
+        state: &mut WindowState,
+        is_move: bool,
+        paths: Vec<PathBuf>,
+        names: Vec<String>,
+        src_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        target_dir: PathBuf,
+        dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        window: HWND,
+    ) {
+        let label = state.ui.current_op_label.take();
+        let pending =
+            crate::presentation::windows::window_state::undo_controller::PendingTransfer {
+                is_move,
+                src_fs: src_fs.clone(),
+                dest_fs: dest_fs.clone(),
+                dest_dir: target_dir.clone(),
+            };
+        let job_id = state.services.job_manager.as_ref().and_then(|jm| {
+            if is_move {
+                jm.request_move_items(paths, names, src_fs, target_dir, dest_fs, Some(window))
+            } else {
+                jm.request_copy_items(paths, names, src_fs, target_dir, dest_fs, Some(window))
+            }
+        });
+        if let Some(id) = job_id {
+            state.ui.processing_tasks_count += 1;
+            if let Some(label) = label {
+                state.ui.pending_op_labels.insert(id, label);
+            }
+            UndoController::register_forward_transfer(state, id, pending);
+            PaneController::update_status_bar(state);
+            Self::refresh_active_dialog_label(state);
+        }
+    }
+
     pub(super) fn get_selected_paths(state: &WindowState) -> Vec<PathBuf> {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => {
@@ -348,27 +387,9 @@ impl FileOperationController {
             } else {
                 crate::fl!("progress-operation-copy")
             });
-            Self::with_job_manager(state, |fs| {
-                if is_move {
-                    fs.request_move_items(
-                        paths,
-                        names,
-                        active_fs,
-                        target_dir,
-                        dest_fs,
-                        Some(window),
-                    )
-                } else {
-                    fs.request_copy_items(
-                        paths,
-                        names,
-                        active_fs,
-                        target_dir,
-                        dest_fs,
-                        Some(window),
-                    )
-                }
-            });
+            Self::submit_transfer(
+                state, is_move, paths, names, active_fs, target_dir, dest_fs, window,
+            );
         }
         LayoutController::restore_focus(state);
     }
@@ -454,27 +475,9 @@ impl FileOperationController {
                 } else {
                     crate::fl!("progress-operation-copy")
                 });
-                Self::with_job_manager(state, |fs| {
-                    if is_move {
-                        fs.request_move_items(
-                            paths,
-                            names,
-                            active_fs,
-                            target_dir,
-                            dest_fs,
-                            Some(window),
-                        )
-                    } else {
-                        fs.request_copy_items(
-                            paths,
-                            names,
-                            active_fs,
-                            target_dir,
-                            dest_fs,
-                            Some(window),
-                        )
-                    }
-                });
+                Self::submit_transfer(
+                    state, is_move, paths, names, active_fs, target_dir, dest_fs, window,
+                );
             }
             Err(e) => {
                 log::error!("Failed to resolve destination filesystem: {}", e);

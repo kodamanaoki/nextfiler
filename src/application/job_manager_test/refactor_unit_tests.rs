@@ -61,6 +61,7 @@ fn run_job(job: &dyn FileJob) -> Result<(), AppError> {
         progress,
         cancellation_token: &token,
         ui: &ui,
+        transfer_undo: std::cell::RefCell::new(None),
     };
     job.execute(&ctx)
 }

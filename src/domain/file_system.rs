@@ -188,11 +188,61 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// ネイティブ転送（OS レベルの copy/move）で「実際に作られた宛先」と上書き有無を
+    /// 捕捉できる FS を返す。Undo 基盤（#560）が逆操作対象の宛先を正確に知るために使う。
+    /// 既定 `None`（捕捉不可＝そのコピー/移動は Undo 対象外）。ローカル FS のみ Some を返す。
+    fn as_native_tracked_transfer(&self) -> Option<&dyn NativeTrackedTransfer> {
+        None
+    }
+
     /// VirtualPath を補完して返す。デフォルトはそのまま返す。
     /// Google Drive など、パスに親情報が必要な FS がオーバーライドする。
     fn resolve_virtual_path(&self, path: VirtualPath) -> VirtualPath {
         path
     }
+}
+
+/// ネイティブ copy/move で実際に作られたトップレベル宛先 1 件の捕捉結果（#560）。
+///
+/// `src` は出所のトップレベルパス、`dest` は OS が実際に作成した宛先パス
+/// （競合で自動リネームされた場合はリネーム後の実パス）。`overwrote` は既存ファイルを
+/// 上書きしたか（上書きが起きた操作は Undo 対象にしない）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransferDest {
+    pub src: PathBuf,
+    pub dest: PathBuf,
+    pub overwrote: bool,
+}
+
+/// ネイティブ転送の実宛先を捕捉できる FS の能力（#560）。
+///
+/// `copy_items` / `move_items` と同じ操作を行いつつ、トップレベル項目ごとに実際の宛先と
+/// 上書き有無（[`TransferDest`]）を返す。Undo 基盤がこの結果から逆操作（宛先の削除/戻し）を
+/// 構築する。引数の意味は [`WritableFileSystem::copy_items`] と同じ。
+pub trait NativeTrackedTransfer: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    fn copy_items_tracked(
+        &self,
+        srcs: &[PathBuf],
+        names: Option<&[String]>,
+        dest: &Path,
+        owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn move_items_tracked(
+        &self,
+        srcs: &[PathBuf],
+        names: Option<&[String]>,
+        dest: &Path,
+        owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<TransferDest>, AppError>;
 }
 
 /// OS シェルのアクション（実行、プロパティ表示など）を実行するための能力

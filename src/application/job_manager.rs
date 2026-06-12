@@ -69,9 +69,27 @@ pub const WM_APP_TREE_EXPAND_COMPLETE: u32 =
 /// ペイロードは `Box::into_raw(Box<RoleResolvedPayload>)` のポインタを `LPARAM` に載せる。
 pub const WM_APP_ROLE_RESOLVED: u32 =
     WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_ROLE_RESOLVED;
+/// copy/move 完了時に UI（Undo 基盤 #560）へ運ぶ「実際に作られた宛先」情報。
+///
+/// `items` はトップレベル項目の `(src, dest)` 対。`clean` は全項目が完全コピーされ、かつ
+/// 上書きが 1 件も無かったか（＝逆操作で既存を失わず安全に Undo できる状態か）。
+/// `clean == false` のときは記録のみ（Undo 対象外）とする。
+#[derive(Debug, Clone)]
+pub struct TransferUndoInfo {
+    pub items: Vec<(PathBuf, PathBuf)>,
+    pub clean: bool,
+}
+
 pub trait FileOperationNotifier: Send + Sync {
     fn notify_progress(&self, job_id: JobId, info: crate::domain::file_system::ProgressInfo);
-    fn notify_complete(&self, job_id: JobId, op_type: usize, result: Result<(), AppError>);
+    /// `transfer_undo` は copy/move ジョブのみ `Some`。それ以外の操作は `None`。
+    fn notify_complete(
+        &self,
+        job_id: JobId,
+        op_type: usize,
+        result: Result<(), AppError>,
+        transfer_undo: Option<TransferUndoInfo>,
+    );
 }
 
 /// list view のディレクトリ列挙完了をワーカースレッドから UI スレッドへ通知する。
@@ -708,7 +726,7 @@ impl JobManager {
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             Self::set_status(registry, id, JobStatus::Cancelled);
-            notifier.notify_complete(id, op_type, Err(AppError::OperationCancelled));
+            notifier.notify_complete(id, op_type, Err(AppError::OperationCancelled), None);
             return;
         }
 
@@ -724,11 +742,15 @@ impl JobManager {
             progress: &progress_callback,
             cancellation_token: cancellation_guard.token(),
             ui: ui_delegate.as_ref(),
+            transfer_undo: std::cell::RefCell::new(None),
         };
         let result = job.execute(&ctx);
 
+        // copy/move ジョブが捕捉した「実際に作られた宛先」を取り出し、完了通知へ載せる（#560）。
+        let transfer_undo = ctx.transfer_undo.borrow_mut().take();
+
         Self::set_status(registry, id, Self::status_from_result(&result));
-        notifier.notify_complete(id, op_type, result);
+        notifier.notify_complete(id, op_type, result, transfer_undo);
         // cancellation_guard の Drop でトークンを自動クリア
     }
 
