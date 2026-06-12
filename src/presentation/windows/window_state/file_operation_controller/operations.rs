@@ -66,12 +66,20 @@ impl FileOperationController {
         window: HWND,
     ) {
         let label = state.ui.current_op_label.take();
+        // move の Undo の戻し先となる「コピー元ディレクトリ」を捕捉する（#542）。選択項目は
+        // アクティブペイン（＝コピー元 `src_fs`）の現在ディレクトリから選ばれるため、その現在パスを
+        // FS 境界形（GD は実フォルダ ID）で保持する。`src.parent()` は ID ベース FS で壊れる。
+        let active_index = state.ui.pane_manager.active_pane_index;
+        let src_dir = state.ui.pane_manager.panes[active_index]
+            .get_current_path()
+            .to_path_buf();
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingTransfer {
                 is_move,
                 src_fs: src_fs.clone(),
                 dest_fs: dest_fs.clone(),
                 dest_dir: target_dir.clone(),
+                src_dir,
             };
         let job_id = state.services.job_manager.as_ref().and_then(|jm| {
             if is_move {
