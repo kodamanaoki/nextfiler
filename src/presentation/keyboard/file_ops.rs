@@ -3,7 +3,7 @@ use super::constants::*;
 use crate::presentation::windows::window_state::{
     WindowState, file_execute_controller::FileExecuteController,
     file_operation_controller::FileOperationController,
-    file_ops_properties::FilePropertiesController,
+    file_ops_properties::FilePropertiesController, undo_controller::UndoController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE;
@@ -48,6 +48,8 @@ impl KeyboardHandler {
             KEY_R => FileOperationController::handle_rename_path(state, window),
             KEY_A => FilePropertiesController::handle_show_properties(state, active_idx, window),
             KEY_Q => FileOperationController::handle_toggle_registered_folder(state, window),
+            KEY_Z => UndoController::perform_undo(state, window),
+            KEY_Y => UndoController::perform_redo(state, window),
             _ => return None,
         }
         Some(LRESULT(0))

@@ -130,6 +130,10 @@ impl FileJob for CreateDirJob {
 
 pub struct CreateFileJob {
     pub parent_path: PathBuf,
+    /// 作成するファイル名。一意名の解決は呼び出し側（presentation）で行い、ここでは
+    /// 受け取った名前をそのまま作成する。これにより生成パスが決定的になり、Undo
+    /// （生成物の削除）が確実に対象を特定できる（#541）。
+    pub name: String,
     pub fs: Arc<dyn FileSystem>,
 }
 
@@ -139,19 +143,8 @@ impl FileJob for CreateFileJob {
     }
 
     fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
-        // 一意なファイル名を生成
-        let mut base_name = "New File".to_string();
-        let mut counter = 2;
-        let mut target_path = self.parent_path.join(&base_name);
-
-        while self.fs.exists(&target_path) {
-            base_name = format!("New File ({})", counter);
-            target_path = self.parent_path.join(&base_name);
-            counter += 1;
-        }
-
         if let Some(w) = self.fs.as_writable() {
-            w.create_file(&self.parent_path, &base_name).map(|_| ())
+            w.create_file(&self.parent_path, &self.name).map(|_| ())
         } else {
             Err(unsupported_write_err())
         }
@@ -222,6 +215,29 @@ impl FileJob for DeleteJob {
                     Some(ctx.cancellation_token),
                 )
             })
+            .unwrap_or_else(|| Err(unsupported_write_err()))
+    }
+}
+
+/// ごみ箱に送られた項目を元のパスへ復元するジョブ（Delete の Undo 逆操作。#541）。
+///
+/// 復元は `ShellActionFileSystem::restore_items`（IContextMenu 経由）で行うため、
+/// ごみ箱を持つローカル FS でのみ機能する。能力が無い FS では未対応エラーを返す。
+pub struct RestoreItemsJob {
+    pub paths: Vec<PathBuf>,
+    pub fs: Arc<dyn FileSystem>,
+    pub hwnd: Option<isize>,
+}
+
+impl FileJob for RestoreItemsJob {
+    fn op_type(&self) -> usize {
+        file_op::RESTORE_ITEMS
+    }
+
+    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
+        self.fs
+            .as_shell_actionable()
+            .map(|s| s.restore_items(&self.paths, self.hwnd))
             .unwrap_or_else(|| Err(unsupported_write_err()))
     }
 }

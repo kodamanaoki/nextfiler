@@ -16,8 +16,26 @@ impl FileOperationLogic {
             op::DUPLICATE_ITEM => crate::fl!("op-duplicate-title"),
             op::COMPRESS_ITEMS => crate::fl!("op-compress-title"),
             op::EXTRACT_ITEMS => crate::fl!("op-extract-title"),
+            op::RESTORE_ITEMS => crate::fl!("op-restore-title"),
             _ => crate::fl!("op-unknown", op_type = (op_type as i32)),
         }
+    }
+
+    /// 新規ファイルの一意名を `New File` / `New File (2)` … の規則で解決する（#541）。
+    ///
+    /// 旧 `CreateFileJob` 内のループを presentation 側へ移したもの。生成名を投入前に確定させ、
+    /// Undo（生成物の削除）が対象を特定できるようにする。`exists` は `parent.join(name)` の存在を返す。
+    pub fn resolve_new_file_name<F>(exists: F) -> String
+    where
+        F: Fn(&str) -> bool,
+    {
+        let mut name = "New File".to_string();
+        let mut counter = 2;
+        while exists(&name) {
+            name = format!("New File ({})", counter);
+            counter += 1;
+        }
+        name
     }
 
     pub fn generate_unique_name<F>(path: &Path, exists_check: F) -> String
@@ -99,6 +117,22 @@ mod tests {
         // If it's the unknown fallback, it usually contains the op_type number
         // or the message key itself depending on how fl! is mocked or configured.
         assert!(name.contains("999") || name.contains("op-unknown"));
+    }
+
+    #[test]
+    fn test_resolve_new_file_name_no_conflict() {
+        // 既存なし → "New File"
+        let name = FileOperationLogic::resolve_new_file_name(|_n| false);
+        assert_eq!(name, "New File");
+    }
+
+    #[test]
+    fn test_resolve_new_file_name_with_conflicts() {
+        // "New File" と "New File (2)" が既存 → "New File (3)"
+        let existing: std::collections::HashSet<&str> =
+            ["New File", "New File (2)"].into_iter().collect();
+        let name = FileOperationLogic::resolve_new_file_name(|n| existing.contains(n));
+        assert_eq!(name, "New File (3)");
     }
 
     #[test]

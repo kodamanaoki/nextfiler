@@ -1613,6 +1613,7 @@ mod tests {
                 panels: Vec::new(),
                 dir_watchers: Vec::new(),
                 tree_watch: Default::default(),
+                undo: Default::default(),
             },
             services: WindowServices {
                 job_manager: None,
@@ -1697,6 +1698,7 @@ mod tests {
                 panels: Vec::new(),
                 dir_watchers: Vec::new(),
                 tree_watch: Default::default(),
+                undo: Default::default(),
             },
             services: WindowServices {
                 job_manager: None,

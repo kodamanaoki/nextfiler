@@ -124,6 +124,8 @@ pub mod file_op {
     pub const TREE_EXPAND: usize = 14;
     // 可視範囲ロール解決ジョブ（Concurrent レーン）
     pub const ROLE_RESOLVE: usize = 15;
+    // ごみ箱からの復元ジョブ（Undo の delete 逆操作。#541）
+    pub const RESTORE_ITEMS: usize = 16;
 }
 
 pub mod time {

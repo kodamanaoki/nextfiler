@@ -68,16 +68,14 @@ fn test_request_create_file() {
     let service = JobManager::new(notifier.clone());
 
     let parent_path = PathBuf::from("C:\\test");
-    service.request_create_file(parent_path.clone(), fs.clone());
+    // 一意名の解決は呼び出し側の責務になったため、ジョブには明示名を渡す（#541）。
+    service.request_create_file(parent_path.clone(), "New File".to_string(), fs.clone());
 
     thread::sleep(Duration::from_millis(100));
 
     let calls = fs.get_calls();
-    // CreateDir check exists loop, then create_file
-    // MockFileSystem::exists always returns false or based on init.
-    // Init empty -> exists return false.
 
-    // We expect at least one create_file call.
+    // ジョブは受け取った名前をそのまま作成する。
     let create_call = calls
         .iter()
         .find(|c| matches!(c, CallLog::CreateFile(_, _)));
@@ -378,22 +376,19 @@ fn test_request_extract_items() {
 }
 
 #[test]
-fn test_request_create_file_with_existing_name() {
-    // Already has "New File", so it should create "New File (2)"
+fn test_request_create_file_uses_explicit_name() {
+    // 一意名の解決は presentation 側（FileOperationLogic::resolve_new_file_name）へ移った。
+    // ジョブは渡された名前をそのまま作成することだけを保証する（#541）。
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\New File"]));
     let notifier = Arc::new(CapturingFileOperationNotifier::new());
     let service = JobManager::new(notifier.clone());
 
     let parent_path = PathBuf::from("C:\\test");
-    service.request_create_file(parent_path.clone(), fs.clone());
+    service.request_create_file(parent_path.clone(), "New File (2)".to_string(), fs.clone());
 
     thread::sleep(Duration::from_millis(100));
 
     let calls = fs.get_calls();
-    // Logic calls fs.exists("C:\\test\\New File") -> returns true
-    // Then calls fs.exists("C:\\test\\New File (2)") -> returns false
-    // Then calls fs.create_file("C:\\test", "New File (2)")
-
     let create_call = calls
         .iter()
         .find(|c| matches!(c, CallLog::CreateFile(_, _)));

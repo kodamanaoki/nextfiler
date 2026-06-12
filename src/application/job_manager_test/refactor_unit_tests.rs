@@ -90,12 +90,13 @@ fn test_create_dir_job_calls_fs() {
 }
 
 #[test]
-fn test_create_file_job_generates_unique_name() {
-    // 既存ファイル "New File" があるときは "New File (2)" が選ばれるべき
+fn test_create_file_job_uses_explicit_name() {
+    // 一意名の解決は presentation 側へ移ったため、ジョブは渡された名前をそのまま作成する（#541）。
     let fs = Arc::new(MockFileSystem::new(vec!["C:\\test\\New File"]));
 
     let job = CreateFileJob {
         parent_path: PathBuf::from("C:\\test"),
+        name: "New File (2)".to_string(),
         fs: fs.clone(),
     };
 
@@ -109,7 +110,7 @@ fn test_create_file_job_generates_unique_name() {
         calls
             .iter()
             .any(|c| matches!(c, CallLog::CreateFile(_, name) if name == "New File (2)")),
-        "衝突時は (2) サフィックスが付くべき: {:?}",
+        "渡した名前でファイルが作成されるべき: {:?}",
         calls
     );
 }

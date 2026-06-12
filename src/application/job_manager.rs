@@ -18,7 +18,7 @@ mod jobs;
 pub use jobs::{
     ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob, DeleteJob,
     DuplicateJob, ExtractJob, FileJob, JobContext, JobLane, ListDirectoryJob, MoveJob, RenameJob,
-    RoleResolveJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
+    RestoreItemsJob, RoleResolveJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
 };
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
@@ -404,12 +404,19 @@ impl JobManager {
         })))
     }
 
+    /// 指定名でファイルを作成するジョブを投入する。一意名の解決は呼び出し側（presentation）の
+    /// 責務（#541: 生成パスを決定的にして Undo 対象を特定するため）。
     pub fn request_create_file(
         &self,
         parent_path: PathBuf,
+        name: String,
         fs: Arc<dyn FileSystem>,
     ) -> Option<JobId> {
-        Some(self.submit(Box::new(CreateFileJob { parent_path, fs })))
+        Some(self.submit(Box::new(CreateFileJob {
+            parent_path,
+            name,
+            fs,
+        })))
     }
 
     pub fn request_rename(
@@ -453,6 +460,23 @@ impl JobManager {
         Some(self.submit(Box::new(DeleteJob {
             paths,
             names,
+            fs,
+            hwnd: hwnd.map(|h| h.0 as isize),
+        })))
+    }
+
+    /// ごみ箱に送られた項目を元のパスへ復元するジョブを投入する（Delete の Undo。#541）。
+    pub fn request_restore_items(
+        &self,
+        paths: Vec<PathBuf>,
+        fs: Arc<dyn FileSystem>,
+        hwnd: Option<HWND>,
+    ) -> Option<JobId> {
+        if paths.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(RestoreItemsJob {
+            paths,
             fs,
             hwnd: hwnd.map(|h| h.0 as isize),
         })))

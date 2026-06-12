@@ -3,6 +3,7 @@ mod folder_registration;
 mod operations;
 
 use super::file_operation_logic::FileOperationLogic;
+use super::undo_controller::UndoController;
 use super::{WindowState, layout_controller::LayoutController, pane_controller::PaneController};
 use crate::domain::error::AppError;
 use crate::presentation::windows::file_operation_notifier::{CompletePayload, ProgressPayload};
@@ -40,6 +41,10 @@ impl FileOperationController {
         {
             return;
         }
+
+        // Undo 履歴の解決（#541）。前向き/Undo/Redo のスタック移動に加え、非可逆な変更系
+        // 操作（copy/move 等）を Opaque として記録し、全操作の厳密逆順を保つ。
+        UndoController::handle_completion(state, job_id, op_type, result.is_ok());
 
         state.ui.processing_tasks_count = state.ui.processing_tasks_count.saturating_sub(1);
         state.ui.pending_op_labels.remove(&job_id);
@@ -286,6 +291,7 @@ mod tests {
             panels: Vec::new(),
             dir_watchers: Vec::new(),
             tree_watch: Default::default(),
+            undo: Default::default(),
         };
 
         (WindowState { ui, services }, dialog_service, file_system)

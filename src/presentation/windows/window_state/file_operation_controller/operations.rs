@@ -7,12 +7,30 @@ use crate::presentation::windows::window_state::layout_controller::LayoutControl
 use crate::presentation::windows::window_state::pane_controller::PaneController;
 use crate::presentation::windows::window_state::state::WindowState;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
+use crate::presentation::windows::window_state::undo_controller::{
+    CreateKind, OperationRecord, UndoController,
+};
 use std::path::PathBuf;
 use windows::Win32::Foundation::HWND;
 
 impl FileOperationController {
     pub(super) fn with_job_manager<F>(state: &mut WindowState, f: F)
     where
+        F: FnOnce(
+            &crate::application::job_manager::JobManager,
+        ) -> Option<crate::application::job_manager::JobId>,
+    {
+        Self::with_job_manager_recorded(state, None, f);
+    }
+
+    /// `with_job_manager` に加えて、可逆操作の場合は Undo 履歴へ前向きレコードを登録する版（#541）。
+    /// `record` が `Some` のとき、採番された `JobId` に `Forward` 文脈で紐付け、完了成功で
+    /// `undo_stack` へ昇格させる。
+    pub(super) fn with_job_manager_recorded<F>(
+        state: &mut WindowState,
+        record: Option<OperationRecord>,
+        f: F,
+    ) where
         F: FnOnce(
             &crate::application::job_manager::JobManager,
         ) -> Option<crate::application::job_manager::JobId>,
@@ -24,6 +42,9 @@ impl FileOperationController {
             state.ui.processing_tasks_count += 1;
             if let Some(label) = label {
                 state.ui.pending_op_labels.insert(id, label);
+            }
+            if let Some(record) = record {
+                UndoController::register_forward(state, id, record);
             }
             PaneController::update_status_bar(state);
             // 表示中ダイアログがあれば、増えた残り件数を反映する。
@@ -88,8 +109,14 @@ impl FileOperationController {
                 None
             })
         {
-            Self::with_job_manager(state, |fs| {
-                let new_path = current_path.join(&new_name);
+            let new_path = current_path.join(&new_name);
+            let record = OperationRecord::Create {
+                fs: ctx.active_fs.clone(),
+                created: new_path.clone(),
+                name: new_name.clone(),
+                kind: CreateKind::Dir,
+            };
+            Self::with_job_manager_recorded(state, Some(record), |fs| {
                 fs.request_create_dir(new_path, ctx.active_fs, Some(window))
             });
         }
@@ -100,7 +127,24 @@ impl FileOperationController {
         let pane = &state.ui.pane_manager.panes[active_idx];
         let current_path = pane.get_current_path().to_path_buf();
         let active_fs = pane.get_current_fs();
-        Self::with_job_manager(state, |fs| fs.request_create_file(current_path, active_fs));
+        // 一意名を投入前に解決し、生成パスを確定させる（Undo が生成物を特定できるようにする。#541）。
+        let name = {
+            let fs = active_fs.clone();
+            let parent = current_path.clone();
+            FileOperationLogic::resolve_new_file_name(move |n| fs.exists(&parent.join(n)))
+        };
+        let created = current_path.join(&name);
+        let record = OperationRecord::Create {
+            fs: active_fs.clone(),
+            created,
+            name: name.clone(),
+            kind: CreateKind::File {
+                parent: current_path.clone(),
+            },
+        };
+        Self::with_job_manager_recorded(state, Some(record), |fs| {
+            fs.request_create_file(current_path, name, active_fs)
+        });
     }
 
     pub fn handle_delete_path(state: &mut WindowState, path: PathBuf, window: HWND) {
@@ -140,7 +184,12 @@ impl FileOperationController {
 
         let paths: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
         state.ui.current_op_label = Some(crate::fl!("progress-operation-delete"));
-        Self::with_job_manager(state, |fs| {
+        let record = OperationRecord::Delete {
+            fs: active_fs.clone(),
+            paths: paths.clone(),
+            names: names.clone(),
+        };
+        Self::with_job_manager_recorded(state, Some(record), |fs| {
             fs.request_delete_items(paths, names, active_fs, Some(window))
         });
         LayoutController::restore_focus(state);
@@ -176,13 +225,22 @@ impl FileOperationController {
                 LayoutController::restore_focus(state);
                 return;
             }
-            Self::with_job_manager(state, |fs| {
-                fs.request_rename(
-                    path,
-                    new_name_trimmed.to_string(),
-                    ctx.active_fs,
-                    Some(window),
-                )
+            let new_name = new_name_trimmed.to_string();
+            // 逆操作の宛先（リネーム後パス）。階層パス FS は親配下の new_name、それ以外（GD の
+            // ように id を保つ FS）は元パスのまま。Undo は new_path を old_name へ戻す。
+            let new_path = match path.parent() {
+                Some(parent) => parent.join(&new_name),
+                None => path.clone(),
+            };
+            let record = OperationRecord::Rename {
+                fs: ctx.active_fs.clone(),
+                old_path: path.clone(),
+                old_name: current_name.clone(),
+                new_path,
+                new_name: new_name.clone(),
+            };
+            Self::with_job_manager_recorded(state, Some(record), |fs| {
+                fs.request_rename(path, new_name, ctx.active_fs, Some(window))
             });
         }
         LayoutController::restore_focus(state);
@@ -488,7 +546,17 @@ impl FileOperationController {
             .filter(|name| name != &display_name && !name.is_empty())
         {
             state.ui.current_op_label = Some(crate::fl!("progress-operation-copy"));
-            Self::with_job_manager(state, |fs| {
+            let created = dest_dir.join(&new_name);
+            let record = OperationRecord::Create {
+                fs: ctx.active_fs.clone(),
+                created,
+                name: new_name.clone(),
+                kind: CreateKind::Duplicate {
+                    source: path.clone(),
+                    dest_dir: dest_dir.clone(),
+                },
+            };
+            Self::with_job_manager_recorded(state, Some(record), |fs| {
                 fs.request_duplicate_item(path, dest_dir, new_name, ctx.active_fs, Some(window))
             });
         }

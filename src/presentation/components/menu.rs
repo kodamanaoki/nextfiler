@@ -13,6 +13,8 @@ pub const IDM_EDIT_MOVE: usize = 122;
 pub const IDM_EDIT_DELETE: usize = 123;
 pub const IDM_EDIT_RENAME: usize = 124;
 pub const IDM_EDIT_SELECT_ALL: usize = 125;
+pub const IDM_EDIT_UNDO: usize = 129;
+pub const IDM_EDIT_REDO: usize = 130;
 pub const IDM_VIEW_REFRESH: usize = 131;
 pub const IDM_VIEW_TREE: usize = 132;
 pub const IDM_SETTINGS_OPEN: usize = 161;
@@ -80,6 +82,9 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
         // 4. Edit (編集)
         let mut edit_menu = MenuBuilder::new_popup()?;
         edit_menu = edit_menu
+            .add_item(IDM_EDIT_UNDO, &crate::fl!("menu-edit-undo"))
+            .add_item(IDM_EDIT_REDO, &crate::fl!("menu-edit-redo"))
+            .add_separator()
             .add_item(IDM_EDIT_COPY, &crate::fl!("menu-edit-copy"))
             .add_item(IDM_EDIT_MOVE, &crate::fl!("menu-edit-move"))
             .add_item(IDM_EDIT_DELETE, &crate::fl!("menu-edit-delete"))
