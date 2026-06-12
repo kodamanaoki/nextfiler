@@ -4,16 +4,62 @@ use crate::infrastructure::local_filesystem::progress_sink::{ProgressSink, Trans
 use crate::infrastructure::local_filesystem::validation;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Storage::FileSystem::GetLongPathNameW;
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::Win32::UI::Shell::{
     FOF_ALLOWUNDO, FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
     SHCreateItemFromParsingName,
 };
 use windows::core::PCWSTR;
+
+/// パスを照合用キー（長形・小文字）へ正規化する。
+///
+/// シェルの `SIGDN_FILESYSPATH` は常に長形パスを返すが、`tempfile` 等は 8.3 短縮名
+/// （例 `RUNNER~1`）を含むパスを返すことがある。照合前に `GetLongPathNameW` で長形へ
+/// 揃え、Windows の大文字小文字非依存に合わせて小文字化する。存在しない/失敗時は
+/// 入力の小文字化にフォールバックする（捕捉済みパスは既に長形のため一致する）。
+fn match_key(path: &Path) -> String {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: wide は null 終端済み。1 回目で必要長を得て確保し、2 回目で書き込む。
+    let key = unsafe {
+        let len = GetLongPathNameW(PCWSTR(wide.as_ptr()), None);
+        if len == 0 {
+            None
+        } else {
+            let mut buf = vec![0u16; len as usize];
+            let written = GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf));
+            if written == 0 || written as usize >= buf.len() {
+                None
+            } else {
+                Some(String::from_utf16_lossy(&buf[..written as usize]))
+            }
+        }
+    };
+    key.unwrap_or_else(|| path.to_string_lossy().to_string())
+        .to_lowercase()
+}
+
+/// 実行前にスナップショットするトップレベル項目 1 件の情報（#560）。
+struct IntendedItem {
+    /// 元の src パス（`TransferDest.src` にそのまま使う）。
+    src: PathBuf,
+    /// 捕捉した src と突き合わせる照合キー（実行前に算出＝move で消える前に長形化）。
+    src_key: String,
+    /// 捕捉漏れ時のフォールバック宛先（`dest_dir/src名`）。
+    intended_dest: PathBuf,
+    /// 想定宛先の照合キー（上書き判定用）。事前存在ありなら長形が得られる。
+    dest_key: String,
+    /// 想定宛先が実行前に既存だったか（上書き判定の前提）。
+    pre_existed: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TransferMode {
@@ -114,9 +160,9 @@ fn transfer_items(
         .collect();
     let dest = crate::domain::virtual_path::normalize_path_buf(dest);
 
-    // capture 時のみ: トップレベル項目の想定宛先と事前存在を実行前にスナップショットする。
-    // 上書き判定（実宛先 == 想定宛先 かつ 事前存在）に使う。
-    let intended: Vec<(PathBuf, PathBuf, bool)> = if capture {
+    // capture 時のみ: トップレベル項目の照合キー・想定宛先・事前存在を実行前にスナップショットする。
+    // src_key は move で出所が消える前に長形化しておく（捕捉側の src も長形のため一致する）。
+    let intended: Vec<IntendedItem> = if capture {
         srcs.iter()
             .map(|src| {
                 let intended_dest = match src.file_name() {
@@ -124,7 +170,13 @@ fn transfer_items(
                     None => dest.clone(),
                 };
                 let pre_existed = intended_dest.exists();
-                (src.clone(), intended_dest, pre_existed)
+                IntendedItem {
+                    src_key: match_key(src),
+                    dest_key: match_key(&intended_dest),
+                    src: src.clone(),
+                    intended_dest,
+                    pre_existed,
+                }
             })
             .collect()
     } else {
@@ -132,18 +184,9 @@ fn transfer_items(
     };
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
-    let transfer_capture = if capture {
-        let top_level: HashSet<String> = srcs
-            .iter()
-            .map(|p| p.to_string_lossy().to_lowercase())
-            .collect();
-        Some(TransferCapture {
-            top_level,
-            captured: captured.clone(),
-        })
-    } else {
-        None
-    };
+    let transfer_capture = capture.then(|| TransferCapture {
+        captured: captured.clone(),
+    });
 
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
@@ -228,33 +271,35 @@ fn transfer_items(
     Ok(build_outcomes(intended, &captured))
 }
 
-/// `intended`（src・想定宛先・事前存在）と `captured`（src・実宛先）から `TransferDest` を組む。
+/// `intended`（実行前スナップショット）と `captured`（全 Post イベントの src・実宛先）から
+/// トップレベル項目ごとの `TransferDest` を組む。
 ///
-/// 上書き判定 = 事前存在あり かつ 実宛先が想定宛先と一致（競合で自動リネームされた場合は
-/// 別パスになるため上書きではない）。捕捉漏れは安全側で上書き扱いにして可逆判定から外す。
-/// Win32 を介さない純粋ロジック（パス照合は Windows に倣い大文字小文字を無視）。
+/// 照合は `match_key`（長形・小文字）で行い、短縮名↔長形やケース差を吸収する。配下項目は
+/// どの intended の `src_key` とも一致しないため自然に除外される。上書き判定 = 事前存在あり
+/// かつ 実宛先が想定宛先と一致（自動リネーム時は別パスのため上書きではない）。捕捉漏れは
+/// 安全側で上書き扱いにして可逆判定から外す。`captured` のキー化以外は純粋ロジック。
 fn build_outcomes(
-    intended: Vec<(PathBuf, PathBuf, bool)>,
+    intended: Vec<IntendedItem>,
     captured: &[(PathBuf, PathBuf)],
 ) -> Vec<TransferDest> {
-    let eq_ignore_case = |a: &Path, b: &Path| {
-        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
-    };
     intended
         .into_iter()
-        .map(|(src, intended_dest, pre_existed)| {
-            match captured.iter().find(|(csrc, _)| eq_ignore_case(csrc, &src)) {
+        .map(|item| {
+            match captured
+                .iter()
+                .find(|(csrc, _)| match_key(csrc) == item.src_key)
+            {
                 Some((_, actual_dest)) => {
-                    let overwrote = pre_existed && eq_ignore_case(actual_dest, &intended_dest);
+                    let overwrote = item.pre_existed && match_key(actual_dest) == item.dest_key;
                     TransferDest {
-                        src,
+                        src: item.src,
                         dest: actual_dest.clone(),
                         overwrote,
                     }
                 }
                 None => TransferDest {
-                    src,
-                    dest: intended_dest,
+                    src: item.src,
+                    dest: item.intended_dest,
                     overwrote: true,
                 },
             }
@@ -322,16 +367,26 @@ pub fn duplicate_item(src: &Path, new_name: &str, owner: Option<isize>) -> Resul
 mod tests {
     use super::*;
 
+    // 合成パス（非存在）の照合キーは `match_key` のフォールバック（小文字化）になる。
+    // 捕捉側も同じ `match_key` を通すため一致する。
+    fn intended(src: &str, dest: &str, pre_existed: bool) -> IntendedItem {
+        let src = PathBuf::from(src);
+        let intended_dest = PathBuf::from(dest);
+        IntendedItem {
+            src_key: match_key(&src),
+            dest_key: match_key(&intended_dest),
+            src,
+            intended_dest,
+            pre_existed,
+        }
+    }
+
     #[test]
     fn build_outcomes_no_conflict_is_not_overwrite() {
         // 事前存在なし＆実宛先が想定どおり → overwrote=false。
-        let intended = vec![(
-            PathBuf::from("C:\\s\\a.txt"),
-            PathBuf::from("C:\\d\\a.txt"),
-            false,
-        )];
+        let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
         let captured = vec![(PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
-        let out = build_outcomes(intended, &captured);
+        let out = build_outcomes(items, &captured);
         assert_eq!(out.len(), 1);
         assert!(!out[0].overwrote);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\a.txt"));
@@ -339,33 +394,22 @@ mod tests {
 
     #[test]
     fn build_outcomes_existing_dest_is_overwrite() {
-        // 事前存在あり＆実宛先＝想定宛先 → overwrote=true（OS が置換した）。
-        let intended = vec![(
-            PathBuf::from("C:\\s\\a.txt"),
-            PathBuf::from("C:\\d\\a.txt"),
-            true,
-        )];
-        let captured = vec![(
-            PathBuf::from("c:\\s\\a.txt"), // 大文字小文字差を無視して照合
-            PathBuf::from("C:\\d\\a.txt"),
-        )];
-        let out = build_outcomes(intended, &captured);
+        // 事前存在あり＆実宛先＝想定宛先 → overwrote=true（OS が置換した）。大文字小文字差は無視。
+        let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
+        let captured = vec![(PathBuf::from("c:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
+        let out = build_outcomes(items, &captured);
         assert!(out[0].overwrote);
     }
 
     #[test]
     fn build_outcomes_auto_renamed_is_not_overwrite() {
         // 事前存在ありでも、OS が自動リネーム（別パス）したなら既存は失われていない → overwrote=false。
-        let intended = vec![(
-            PathBuf::from("C:\\s\\a.txt"),
-            PathBuf::from("C:\\d\\a.txt"),
-            true,
-        )];
+        let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
         let captured = vec![(
             PathBuf::from("C:\\s\\a.txt"),
             PathBuf::from("C:\\d\\a (2).txt"),
         )];
-        let out = build_outcomes(intended, &captured);
+        let out = build_outcomes(items, &captured);
         assert!(!out[0].overwrote);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\a (2).txt"));
     }
@@ -373,12 +417,24 @@ mod tests {
     #[test]
     fn build_outcomes_missing_capture_is_unclean() {
         // 捕捉漏れ（成功したが Post コールバック未到達）は安全側で overwrote=true。
-        let intended = vec![(
-            PathBuf::from("C:\\s\\a.txt"),
-            PathBuf::from("C:\\d\\a.txt"),
-            false,
-        )];
-        let out = build_outcomes(intended, &[]);
+        let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
+        let out = build_outcomes(items, &[]);
         assert!(out[0].overwrote);
+    }
+
+    #[test]
+    fn build_outcomes_descendant_events_are_ignored() {
+        // 配下項目の Post イベントはトップレベル src と一致しないため除外される。
+        let items = vec![intended("C:\\s\\dir", "C:\\d\\dir", false)];
+        let captured = vec![
+            (PathBuf::from("C:\\s\\dir"), PathBuf::from("C:\\d\\dir")),
+            (
+                PathBuf::from("C:\\s\\dir\\child.txt"),
+                PathBuf::from("C:\\d\\dir\\child.txt"),
+            ),
+        ];
+        let out = build_outcomes(items, &captured);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].dest, PathBuf::from("C:\\d\\dir"));
     }
 }

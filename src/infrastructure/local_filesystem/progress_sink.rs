@@ -1,7 +1,6 @@
 use crate::domain::file_system::ProgressInfo;
 use crate::infrastructure::local_filesystem::win32_error_codes;
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,13 +21,11 @@ struct SinkState {
     current_item_name: String,
 }
 
-/// ネイティブ copy/move でトップレベル項目の実宛先を捕捉する設定（#560）。
+/// ネイティブ copy/move で実宛先を捕捉する設定（#560）。
 ///
-/// `top_level` は監視対象トップレベル src パスの小文字化文字列集合（Windows パスは
-/// 大文字小文字を区別しないため小文字化して照合する）。`captured` は捕捉した
-/// `(src, 実宛先)` を貯める共有バッファで、操作完了後に transfer 側が読み出す。
+/// `captured` は成功した PostCopy/PostMove ごとに `(src, 実宛先)` を貯める共有バッファ。
+/// トップレベルの絞り込みと src 照合（短縮名↔長形のロングパス正規化を含む）は transfer 側が行う。
 pub struct TransferCapture {
-    pub top_level: HashSet<String>,
     pub captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>>,
 }
 
@@ -65,8 +62,9 @@ impl ProgressSink {
         }
     }
 
-    /// PostCopyItem/PostMoveItem 共通: source がトップレベル監視対象なら実宛先を捕捉する。
-    fn capture_top_level(
+    /// PostCopyItem/PostMoveItem 共通: 成功イベントの `(src, 実宛先)` を捕捉する。
+    /// トップレベル絞り込みは transfer 側が src 照合で行う（ここでは全件貯める）。
+    fn capture_event(
         &self,
         src_item: windows::core::Result<&IShellItem>,
         new_item: windows::core::Result<&IShellItem>,
@@ -77,11 +75,8 @@ impl ProgressSink {
             return;
         }
         let src_path = Self::get_item_name(src_item);
-        if src_path.is_empty() || !cap.top_level.contains(&src_path.to_lowercase()) {
-            return;
-        }
         let dest_path = Self::get_item_name(new_item);
-        if dest_path.is_empty() {
+        if src_path.is_empty() || dest_path.is_empty() {
             return;
         }
         cap.captured
@@ -201,7 +196,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         hrmove: HRESULT,
         psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
-        self.capture_top_level(psiitem.ok(), psinewlycreated.ok(), hrmove);
+        self.capture_event(psiitem.ok(), psinewlycreated.ok(), hrmove);
         self.check_cancel()
     }
 
@@ -233,7 +228,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         hrcopy: HRESULT,
         psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
-        self.capture_top_level(psiitem.ok(), psinewlycreated.ok(), hrcopy);
+        self.capture_event(psiitem.ok(), psinewlycreated.ok(), hrcopy);
         self.check_cancel()
     }
 
