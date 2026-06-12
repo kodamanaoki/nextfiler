@@ -16,7 +16,9 @@ use super::pane_controller::PaneController;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::domain::FileSystem;
 use crate::domain::file_system::is_same_filesystem;
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::file_op;
+use crate::presentation::windows::window_state::FocusedPane;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,8 +72,10 @@ pub enum OperationRecord {
         dest_dir: PathBuf,
         items: Vec<(PathBuf, PathBuf)>,
     },
-    /// 同一 FS・上書きなしの移動（#560）。`src_parent` は出所の共通親（Undo の戻し先）。
+    /// 上書きなしの移動。`src_parent` は出所ディレクトリ（投入時に捕捉した Undo の戻し先）。
     /// Undo = `dest` 群を `src_parent` へ move（元の場所へ戻す）。Redo = `src` 群を `dest_dir` へ。
+    /// 同一 FS（ローカル, #560）と FS 跨ぎ（ローカル⇔クラウド双方向／別アカウント間, #542）の双方を
+    /// 表す。`request_move_items` が `is_same_filesystem` でネイティブ／戻し転送を自動選択する。
     Move {
         src_fs: Arc<dyn FileSystem>,
         dest_fs: Arc<dyn FileSystem>,
@@ -112,6 +116,10 @@ pub struct PendingTransfer {
     pub src_fs: Arc<dyn FileSystem>,
     pub dest_fs: Arc<dyn FileSystem>,
     pub dest_dir: PathBuf,
+    /// コピー元ディレクトリ（FS 境界形）。move の Undo の戻し先に使う（#542）。投入時の
+    /// アクティブペインの現在パスを捕捉したもの。`src.parent()` 由来だと ID ベース FS（GD,
+    /// `gdrive://{id}`）で親フォルダを導けず cloud→local の復元が壊れるため、実ディレクトリを保持する。
+    pub src_dir: PathBuf,
 }
 
 /// `paths` の各要素の表示名（`file_name`）を返す。Copy/Move の Undo は常にローカル FS が
@@ -127,10 +135,35 @@ fn file_names(paths: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
+/// move の Undo の戻し先となる「コピー元ディレクトリ」を FS 境界形で決める（#542）。
+///
+/// 選択経路でコピー元の親が異なる:
+/// - **ListView**: 選択項目は現在ディレクトリの子なので、戻し先は現在ディレクトリ自身。
+/// - **TreeView**: 選択ノード自体が move 対象なので、戻し先はその親。ツリー選択時はリストが
+///   ノード自身へナビゲートしており `current_path` がノードと一致しうるため、ノードの
+///   `VirtualPath::parent()` から親を導く（GD の segments も正しく辿れる）。親が取れない
+///   （ルート選択等）場合は現在ディレクトリにフォールバックする。
+///
+/// `to_path_buf()` が FS 境界形（GD は実フォルダ ID、SharePoint は正規 URL、ローカルは実パス）を返す。
+pub(crate) fn source_parent_dir(
+    focused: FocusedPane,
+    current_path: &VirtualPath,
+    tree_selected: Option<&VirtualPath>,
+) -> PathBuf {
+    match focused {
+        FocusedPane::TreeView => tree_selected
+            .and_then(|vp| vp.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| current_path.to_path_buf()),
+        FocusedPane::ListView => current_path.to_path_buf(),
+    }
+}
+
 /// `PendingTransfer` と完了時の `TransferUndoInfo` から Copy/Move レコードを確定する（#560）。
 ///
-/// 可逆条件（clean / 同一 FS インスタンス / ごみ箱能力あり / move は共通親あり）を満たさない
-/// 場合は記録のみの `Opaque` を返す。WindowState を介さない純粋ロジック。
+/// 可逆条件を満たさない場合は記録のみの `Opaque` を返す。move は同一 FS（ごみ箱能力あり,
+/// #560）と FS 跨ぎ（戻し転送で取り消し, #542）の双方が可逆で、戻し先には投入時に捕捉した
+/// `src_dir` を使う。copy は同一 FS かつごみ箱能力ありのみ可逆。WindowState を介さない純粋ロジック。
 fn build_transfer_record(
     pt: PendingTransfer,
     undo_info: Option<TransferUndoInfo>,
@@ -150,44 +183,38 @@ fn build_transfer_record(
     if !info.clean || info.items.is_empty() {
         return opaque;
     }
-    // 同一 FS インスタンス内で完結し、かつごみ箱能力を持つ（＝ローカル）こと。
-    if !is_same_filesystem(pt.src_fs.as_ref(), pt.dest_fs.as_ref())
-        || pt.dest_fs.as_shell_actionable().is_none()
-    {
-        return opaque;
-    }
 
     let items = info.items;
+    let same_fs = is_same_filesystem(pt.src_fs.as_ref(), pt.dest_fs.as_ref());
     if pt.is_move {
-        // move の Undo は dest を出所の親へ戻すため、全 src が共通の親を持つ必要がある。
-        let Some(src_parent) = common_parent(&items) else {
+        // 同一 FS（#560）はごみ箱能力（ローカル）を要件とする。FS跨ぎ（#542）は逆 move が
+        // 「戻し転送 → 戻せた項目のみ削除」の cross_fs 経路（`request_move_items` が自動選択）を
+        // 通り、ごみ箱能力に依存せず双方向（local⇔cloud）で安全に取り消せるため許可する。
+        // 別アカウント間も `is_same_filesystem == false` で同経路を通る。
+        if same_fs && pt.dest_fs.as_shell_actionable().is_none() {
             return opaque;
-        };
+        }
         OperationRecord::Move {
             src_fs: pt.src_fs,
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
-            src_parent,
+            // 戻し先は投入時に捕捉した実ディレクトリ。ID ベース FS（GD）でも親フォルダを
+            // 正しく指すため、cloud→local 方向の Undo でも元の場所へ復元できる（#542）。
+            src_parent: pt.src_dir,
         }
     } else {
+        // copy の Undo は生成した dest をごみ箱送りするため、同一 FS かつごみ箱能力
+        // （ローカル）が必須。FS跨ぎ copy の Undo（クラウドからの恒久削除）はスコープ外。
+        if !same_fs || pt.dest_fs.as_shell_actionable().is_none() {
+            return opaque;
+        }
         OperationRecord::Copy {
             src_fs: pt.src_fs,
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
         }
-    }
-}
-
-/// 全 `(src, _)` が同一の親ディレクトリを持つならそれを返す。異なる/親無しなら `None`。
-fn common_parent(items: &[(PathBuf, PathBuf)]) -> Option<PathBuf> {
-    let mut parents = items.iter().map(|(src, _)| src.parent());
-    let first = parents.next().flatten()?;
-    if parents.all(|p| p == Some(first)) {
-        Some(first.to_path_buf())
-    } else {
-        None
     }
 }
 
@@ -654,7 +681,63 @@ mod tests {
             src_fs: fs.clone(),
             dest_fs: fs.clone(),
             dest_dir: PathBuf::from("C:\\dst"),
+            src_dir: PathBuf::from("C:\\src"),
         }
+    }
+
+    // ─── #542 戻し先ディレクトリの決定（ListView / TreeView） ────────────────
+
+    fn gd(segments: &[(&str, &str)]) -> VirtualPath {
+        VirtualPath::GoogleDrive {
+            segments: segments
+                .iter()
+                .map(|(id, name)| (id.to_string(), name.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn source_parent_dir_listview_uses_current_path() {
+        // ListView 選択は現在ディレクトリの子。戻し先は現在ディレクトリ自身。
+        let current = VirtualPath::Physical(PathBuf::from("C:\\src"));
+        let dir = source_parent_dir(FocusedPane::ListView, &current, None);
+        assert_eq!(dir, PathBuf::from("C:\\src"));
+    }
+
+    #[test]
+    fn source_parent_dir_treeview_uses_selected_node_parent() {
+        // TreeView 選択はノード自身が対象。current はノードと一致しうるため、ノードの親が戻し先。
+        let node = VirtualPath::Physical(PathBuf::from("C:\\src\\dir"));
+        let current = node.clone();
+        let dir = source_parent_dir(FocusedPane::TreeView, &current, Some(&node));
+        assert_eq!(
+            dir,
+            PathBuf::from("C:\\src"),
+            "ノードの親（C:\\src）が戻し先になるべき"
+        );
+    }
+
+    #[test]
+    fn source_parent_dir_treeview_gd_uses_real_parent_folder_id() {
+        // GD ツリーノードの親は VirtualPath::parent で segments を pop して実フォルダ ID を得る。
+        let node = gd(&[
+            ("root", "Drive"),
+            ("folder_id", "Folder"),
+            ("dir_id", "Dir"),
+        ]);
+        let current = node.clone();
+        let dir = source_parent_dir(FocusedPane::TreeView, &current, Some(&node));
+        // 親 = 末尾 segment を除いた GD パスの to_path_buf = 直近 segment の実 ID。
+        assert_eq!(dir, PathBuf::from("folder_id"));
+    }
+
+    #[test]
+    fn source_parent_dir_treeview_root_falls_back_to_current() {
+        // ルートノード（親なし）は現在ディレクトリにフォールバックする。
+        let node = gd(&[("root", "Drive")]);
+        let current = VirtualPath::Physical(PathBuf::from("C:\\fallback"));
+        let dir = source_parent_dir(FocusedPane::TreeView, &current, Some(&node));
+        assert_eq!(dir, PathBuf::from("C:\\fallback"));
     }
 
     #[test]
@@ -706,6 +789,7 @@ mod tests {
             src_fs: src,
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
+            src_dir: PathBuf::from("C:\\src"),
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
@@ -713,36 +797,93 @@ mod tests {
 
     #[test]
     fn non_shell_actionable_fs_is_not_reversible() {
-        // ごみ箱能力の無い FS（クラウド相当）は Undo 対象にしない。
+        // ごみ箱能力の無い FS（クラウド相当）の同一 FS copy は Undo 対象にしない。
         let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
         let pt = PendingTransfer {
             is_move: false,
             src_fs: fs.clone(),
             dest_fs: fs,
             dest_dir: PathBuf::from("C:\\dst"),
+            src_dir: PathBuf::from("C:\\src"),
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
     }
 
+    // ─── #542 FS 跨ぎ move Undo ──────────────────────────────────────────────
+
     #[test]
-    fn move_with_mixed_src_parents_is_not_reversible() {
-        let fs = local_fs();
+    fn cross_fs_clean_move_builds_move_record() {
+        // src と dest が別インスタンス（ptr_eq=false）= FS 跨ぎ。clean move は逆転送で
+        // 取り消せるため Move レコードを構築する（copy と異なり同一 FS 条件は不要）。
+        let src: Arc<dyn FileSystem> = local_fs();
+        let dest: Arc<dyn FileSystem> = local_fs();
+        let pt = PendingTransfer {
+            is_move: true,
+            src_fs: src,
+            dest_fs: dest,
+            dest_dir: PathBuf::from("C:\\dst"),
+            src_dir: PathBuf::from("C:\\src"),
+        };
+        let rec = build_transfer_record(pt, Some(clean_info()));
+        match &rec {
+            // 戻し先は捕捉した src_dir（出所ディレクトリ）。
+            OperationRecord::Move { src_parent, .. } => {
+                assert_eq!(src_parent, &PathBuf::from("C:\\src"));
+            }
+            other => panic!("expected Move, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(rec.is_undoable());
+    }
+
+    #[test]
+    fn cross_fs_move_to_cloud_dest_builds_move_record() {
+        // ローカル → クラウド（ごみ箱能力なし）の clean move。逆 move は戻し転送→移動先削除の
+        // cross_fs 経路を通るため、宛先がごみ箱非対応でも Undo 可能（#542 中核ケース）。
+        let src: Arc<dyn FileSystem> = local_fs();
+        let cloud_dest: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let pt = PendingTransfer {
+            is_move: true,
+            src_fs: src,
+            dest_fs: cloud_dest,
+            dest_dir: PathBuf::from("gdrive://folder"),
+            src_dir: PathBuf::from("C:\\src"),
+        };
+        let rec = build_transfer_record(pt, Some(clean_info()));
+        assert!(matches!(rec, OperationRecord::Move { .. }));
+        assert!(rec.is_undoable());
+    }
+
+    #[test]
+    fn cross_fs_move_from_cloud_uses_captured_src_dir() {
+        // クラウド → ローカルの move。src が ID ベース（gdrive://{id}）で `src.parent()` が
+        // 親フォルダを導けなくても、捕捉した src_dir（実フォルダ ID）を戻し先に使うため
+        // Undo で元の場所へ復元できる（#542 cloud→local 方向のバグ修正）。
+        let cloud_src: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let local_dest: Arc<dyn FileSystem> = local_fs();
         let info = TransferUndoInfo {
-            items: vec![
-                (
-                    PathBuf::from("C:\\x\\a.txt"),
-                    PathBuf::from("C:\\dst\\a.txt"),
-                ),
-                (
-                    PathBuf::from("C:\\y\\b.txt"),
-                    PathBuf::from("C:\\dst\\b.txt"),
-                ),
-            ],
+            items: vec![(
+                PathBuf::from("gdrive://file_a"),
+                PathBuf::from("C:\\dst\\a.txt"),
+            )],
             clean: true,
         };
-        let rec = build_transfer_record(pending_copy(&fs, true), Some(info));
-        assert!(matches!(rec, OperationRecord::Opaque { .. }));
+        let pt = PendingTransfer {
+            is_move: true,
+            src_fs: cloud_src,
+            dest_fs: local_dest,
+            dest_dir: PathBuf::from("C:\\dst"),
+            // 投入時に捕捉した出所フォルダの実 ID。
+            src_dir: PathBuf::from("parent_folder_id"),
+        };
+        let rec = build_transfer_record(pt, Some(info));
+        match &rec {
+            OperationRecord::Move { src_parent, .. } => {
+                assert_eq!(src_parent, &PathBuf::from("parent_folder_id"));
+            }
+            other => panic!("expected Move, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(rec.is_undoable());
     }
 
     #[test]
