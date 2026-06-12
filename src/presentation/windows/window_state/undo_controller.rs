@@ -783,14 +783,8 @@ mod tests {
         let dest: Arc<dyn FileSystem> = local_fs();
         let info = TransferUndoInfo {
             items: vec![
-                (
-                    PathBuf::from("C:\\x\\a.txt"),
-                    PathBuf::from("gdrive://da"),
-                ),
-                (
-                    PathBuf::from("C:\\y\\b.txt"),
-                    PathBuf::from("gdrive://db"),
-                ),
+                (PathBuf::from("C:\\x\\a.txt"), PathBuf::from("gdrive://da")),
+                (PathBuf::from("C:\\y\\b.txt"), PathBuf::from("gdrive://db")),
             ],
             clean: true,
         };
