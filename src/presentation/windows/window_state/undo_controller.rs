@@ -16,7 +16,9 @@ use super::pane_controller::PaneController;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::domain::FileSystem;
 use crate::domain::file_system::is_same_filesystem;
+use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::file_op;
+use crate::presentation::windows::window_state::FocusedPane;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -131,6 +133,30 @@ fn file_names(paths: &[PathBuf]) -> Vec<String> {
                 .unwrap_or_default()
         })
         .collect()
+}
+
+/// move の Undo の戻し先となる「コピー元ディレクトリ」を FS 境界形で決める（#542）。
+///
+/// 選択経路でコピー元の親が異なる:
+/// - **ListView**: 選択項目は現在ディレクトリの子なので、戻し先は現在ディレクトリ自身。
+/// - **TreeView**: 選択ノード自体が move 対象なので、戻し先はその親。ツリー選択時はリストが
+///   ノード自身へナビゲートしており `current_path` がノードと一致しうるため、ノードの
+///   `VirtualPath::parent()` から親を導く（GD の segments も正しく辿れる）。親が取れない
+///   （ルート選択等）場合は現在ディレクトリにフォールバックする。
+///
+/// `to_path_buf()` が FS 境界形（GD は実フォルダ ID、SharePoint は正規 URL、ローカルは実パス）を返す。
+pub(crate) fn source_parent_dir(
+    focused: FocusedPane,
+    current_path: &VirtualPath,
+    tree_selected: Option<&VirtualPath>,
+) -> PathBuf {
+    match focused {
+        FocusedPane::TreeView => tree_selected
+            .and_then(|vp| vp.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| current_path.to_path_buf()),
+        FocusedPane::ListView => current_path.to_path_buf(),
+    }
 }
 
 /// `PendingTransfer` と完了時の `TransferUndoInfo` から Copy/Move レコードを確定する（#560）。
@@ -657,6 +683,61 @@ mod tests {
             dest_dir: PathBuf::from("C:\\dst"),
             src_dir: PathBuf::from("C:\\src"),
         }
+    }
+
+    // ─── #542 戻し先ディレクトリの決定（ListView / TreeView） ────────────────
+
+    fn gd(segments: &[(&str, &str)]) -> VirtualPath {
+        VirtualPath::GoogleDrive {
+            segments: segments
+                .iter()
+                .map(|(id, name)| (id.to_string(), name.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn source_parent_dir_listview_uses_current_path() {
+        // ListView 選択は現在ディレクトリの子。戻し先は現在ディレクトリ自身。
+        let current = VirtualPath::Physical(PathBuf::from("C:\\src"));
+        let dir = source_parent_dir(FocusedPane::ListView, &current, None);
+        assert_eq!(dir, PathBuf::from("C:\\src"));
+    }
+
+    #[test]
+    fn source_parent_dir_treeview_uses_selected_node_parent() {
+        // TreeView 選択はノード自身が対象。current はノードと一致しうるため、ノードの親が戻し先。
+        let node = VirtualPath::Physical(PathBuf::from("C:\\src\\dir"));
+        let current = node.clone();
+        let dir = source_parent_dir(FocusedPane::TreeView, &current, Some(&node));
+        assert_eq!(
+            dir,
+            PathBuf::from("C:\\src"),
+            "ノードの親（C:\\src）が戻し先になるべき"
+        );
+    }
+
+    #[test]
+    fn source_parent_dir_treeview_gd_uses_real_parent_folder_id() {
+        // GD ツリーノードの親は VirtualPath::parent で segments を pop して実フォルダ ID を得る。
+        let node = gd(&[
+            ("root", "Drive"),
+            ("folder_id", "Folder"),
+            ("dir_id", "Dir"),
+        ]);
+        let current = node.clone();
+        let dir = source_parent_dir(FocusedPane::TreeView, &current, Some(&node));
+        // 親 = 末尾 segment を除いた GD パスの to_path_buf = 直近 segment の実 ID。
+        assert_eq!(dir, PathBuf::from("folder_id"));
+    }
+
+    #[test]
+    fn source_parent_dir_treeview_root_falls_back_to_current() {
+        // ルートノード（親なし）は現在ディレクトリにフォールバックする。
+        let node = gd(&[("root", "Drive")]);
+        let current = VirtualPath::Physical(PathBuf::from("C:\\fallback"));
+        let dir = source_parent_dir(FocusedPane::TreeView, &current, Some(&node));
+        assert_eq!(dir, PathBuf::from("C:\\fallback"));
     }
 
     #[test]

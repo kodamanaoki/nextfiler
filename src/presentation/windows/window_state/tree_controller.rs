@@ -1669,4 +1669,13 @@ impl TreeController {
             .map(|vp| vp.to_path_buf())?;
         Some((path, tv.node_text(node).unwrap_or_default()))
     }
+
+    /// ツリーで選択中のノードのフル `VirtualPath` を返す（#542）。move の Undo の戻し先を
+    /// ノードの親から導くために使う。`item_map` は GD の segments を含むフルパスを保持するため、
+    /// `VirtualPath::parent()` で正しい親フォルダ（実 ID）を辿れる。
+    pub fn get_tree_selected_vpath(state: &WindowState) -> Option<VirtualPath> {
+        let tv = state.ui.tree_view_state.view.as_ref()?;
+        let node = tv.selected_node()?;
+        state.ui.tree_view_state.item_map.get(&node).cloned()
+    }
 }

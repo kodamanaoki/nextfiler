@@ -66,13 +66,20 @@ impl FileOperationController {
         window: HWND,
     ) {
         let label = state.ui.current_op_label.take();
-        // move の Undo の戻し先となる「コピー元ディレクトリ」を捕捉する（#542）。選択項目は
-        // アクティブペイン（＝コピー元 `src_fs`）の現在ディレクトリから選ばれるため、その現在パスを
-        // FS 境界形（GD は実フォルダ ID）で保持する。`src.parent()` は ID ベース FS で壊れる。
+        // move の Undo の戻し先となる「コピー元ディレクトリ」を捕捉する（#542）。ListView 選択は
+        // 現在ディレクトリの子、TreeView 選択はノード自身が対象でその親が戻し先になるため、
+        // 選択経路を見て決める（`source_parent_dir`）。FS 境界形（GD は実フォルダ ID）で保持する。
         let active_index = state.ui.pane_manager.active_pane_index;
-        let src_dir = state.ui.pane_manager.panes[active_index]
+        let current_path = state.ui.pane_manager.panes[active_index]
             .get_current_path()
-            .to_path_buf();
+            .clone();
+        let tree_selected = TreeController::get_tree_selected_vpath(state);
+        let src_dir =
+            crate::presentation::windows::window_state::undo_controller::source_parent_dir(
+                state.ui.layout_state.last_focused_pane,
+                &current_path,
+                tree_selected.as_ref(),
+            );
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingTransfer {
                 is_move,
