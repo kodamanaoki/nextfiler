@@ -356,13 +356,13 @@ fn test_copy_items_tracked_reports_dest_without_overwrite() {
     .expect("tracked copy");
 
     assert_eq!(dests.len(), 1);
+    // 捕捉した実宛先はシェルの長形パス、期待値は tempfile の短縮名パスになり得るため、
+    // フルパス文字列ではなく file_name と実体の存在で検証する（CI ランナーの 8.3 名対策）。
     assert_eq!(
-        dests[0].dest.to_string_lossy().to_lowercase(),
-        dest_dir
-            .join("tracked.txt")
-            .to_string_lossy()
-            .to_lowercase()
+        dests[0].dest.file_name().and_then(|n| n.to_str()),
+        Some("tracked.txt")
     );
+    assert!(dests[0].dest.exists());
     assert!(!dests[0].overwrote);
     assert!(dest_dir.join("tracked.txt").exists());
 }
