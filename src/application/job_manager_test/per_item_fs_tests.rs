@@ -367,3 +367,119 @@ fn cross_fs_move_emits_clean_transfer_undo() {
         "実宛先 (src, dest) が記録されるべき"
     );
 }
+
+// -------------------------------------------------------------------------
+// #542 Phase 2: FS 跨ぎ move の Undo（逆転送）の安全性
+//
+// Undo は逆 move（移動先 → 元の場所への戻し転送）として既存の cross_fs MoveJob を
+// 再利用する。順序は「全件戻し転送 → 戻せた（Copied）項目のみ移動先を削除」かつ fail-fast。
+// ここでは reverse-source =「移動先」（クラウド相当）、reverse-dest =「元の場所」（ローカル
+// 相当）としてモデル化し、戻し転送の成否で移動先が安全に扱われることを検証する。
+// -------------------------------------------------------------------------
+
+/// 戻し転送が全件成功すれば、移動先（reverse-source）から削除され元の場所へ復帰する。
+#[test]
+fn undo_of_cross_fs_move_restores_and_removes_destination() {
+    // reverse-dest = 元の場所（ローカル相当）。
+    let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+
+    // reverse-source = 移動先（クラウド相当）。戻すデータを保持する。
+    let cloud_inner = MockFileSystem::new(vec![]);
+    let moved = PathBuf::from("gdrive://file_a");
+    cloud_inner.set_read_data(moved.clone(), b"restore me".to_vec());
+    let cloud_calls = cloud_inner.calls.clone();
+    let cloud_fs: Arc<dyn FileSystem> = Arc::new(cloud_inner);
+
+    // 逆 move: items は移動先(cloud)、戻し先 dest は元の親(local)。
+    let job = MoveJob {
+        items: vec![(moved.clone(), "a.txt".to_string(), cloud_fs.clone())],
+        dest: PathBuf::from("C:\\src"),
+        dest_fs: local_fs.clone(),
+        hwnd: None,
+    };
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let res = run_job(job, &ui);
+    assert!(res.is_ok(), "戻し転送成功で Undo は ok: {:?}", res);
+
+    // 戻せたので移動先(cloud)から削除されている（順序: 戻し転送成功 → 移動先削除）。
+    let deletes = delete_call_paths(&cloud_calls.lock().unwrap());
+    assert_eq!(
+        deletes,
+        vec![vec![moved.clone()]],
+        "戻せた項目のみ移動先から削除されるべき: {:?}",
+        deletes
+    );
+}
+
+/// 戻し転送が失敗したら、移動先（reverse-source）は削除されない（データ保全）。
+#[test]
+fn undo_of_cross_fs_move_failure_preserves_destination() {
+    let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+
+    // 移動先(cloud)に read_data 無し → 戻し転送（open_read）が失敗する。
+    let cloud_inner = MockFileSystem::new(vec![]);
+    let moved = PathBuf::from("gdrive://file_a");
+    let cloud_calls = cloud_inner.calls.clone();
+    let cloud_fs: Arc<dyn FileSystem> = Arc::new(cloud_inner);
+
+    let job = MoveJob {
+        items: vec![(moved.clone(), "a.txt".to_string(), cloud_fs.clone())],
+        dest: PathBuf::from("C:\\src"),
+        dest_fs: local_fs.clone(),
+        hwnd: None,
+    };
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let res = run_job(job, &ui);
+    assert!(res.is_err(), "戻し転送失敗で Undo は Err になるべき");
+
+    // 戻せていないので移動先は削除されず保持される（移動先を消す前に戻し成功を確認）。
+    let deletes = delete_call_paths(&cloud_calls.lock().unwrap());
+    assert!(
+        deletes.is_empty(),
+        "戻せなかった移動先は削除されてはならない（データ保全）: {:?}",
+        deletes
+    );
+}
+
+/// 部分成功: 戻せた項目のみ移動先から削除し、戻せなかった項目は移動先に保持する。
+#[test]
+fn undo_of_cross_fs_move_partial_restore_is_safe() {
+    let local_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+
+    let cloud_inner = MockFileSystem::new(vec![]);
+    let ok = PathBuf::from("gdrive://file_ok");
+    let bad = PathBuf::from("gdrive://file_bad");
+    // ok は read_data あり → 戻し成功。bad は無し → 戻し失敗。
+    cloud_inner.set_read_data(ok.clone(), b"ok".to_vec());
+    let cloud_calls = cloud_inner.calls.clone();
+    let cloud_fs: Arc<dyn FileSystem> = Arc::new(cloud_inner);
+
+    let job = MoveJob {
+        items: vec![
+            (ok.clone(), "ok.txt".to_string(), cloud_fs.clone()),
+            (bad.clone(), "bad.txt".to_string(), cloud_fs.clone()),
+        ],
+        dest: PathBuf::from("C:\\src"),
+        dest_fs: local_fs.clone(),
+        hwnd: None,
+    };
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let res = run_job(job, &ui);
+    assert!(res.is_err(), "一部失敗で Undo 全体は Err");
+
+    let deletes = delete_call_paths(&cloud_calls.lock().unwrap());
+    assert_eq!(
+        deletes,
+        vec![vec![ok.clone()]],
+        "戻せた ok のみ移動先から削除されるべき: {:?}",
+        deletes
+    );
+    assert!(
+        !deletes.iter().any(|d| d.contains(&bad)),
+        "戻せなかった bad は移動先に保持されるべき: {:?}",
+        deletes
+    );
+}
