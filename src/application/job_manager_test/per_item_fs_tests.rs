@@ -319,3 +319,51 @@ fn cross_fs_records_per_item_outcomes() {
         "項目単位の結果（Skipped / Copied）が順に記録されるべき"
     );
 }
+
+// -------------------------------------------------------------------------
+// #542 FS 跨ぎ move の Undo 基盤: 完全成功時に transfer_undo へ clean=true と
+// 実宛先 (src, dest) が出力され、Undo レコード（Move）を構築できること。
+// -------------------------------------------------------------------------
+#[test]
+fn cross_fs_move_emits_clean_transfer_undo() {
+    // dest を別インスタンスにして cross_fs（ストリーミング）経路を通す。
+    let dest_inner = MockFileSystem::new(vec![]);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(dest_inner);
+
+    let src_inner = MockFileSystem::new(vec![]);
+    let file = PathBuf::from("C:\\src\\doc.txt");
+    src_inner.set_read_data(file.clone(), b"payload".to_vec());
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+
+    let job = MoveJob {
+        items: vec![(file.clone(), String::new(), src_fs.clone())],
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs: dest_fs.clone(),
+        hwnd: None,
+    };
+
+    let progress = |_: ProgressInfo| {};
+    let cancel = AtomicBool::new(false);
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui: &ui,
+        transfer_undo: std::cell::RefCell::new(None),
+    };
+    let res = job.execute(&ctx);
+    assert!(res.is_ok(), "cross-fs move failed: {:?}", res);
+
+    let undo = ctx
+        .transfer_undo
+        .borrow()
+        .clone()
+        .expect("move ジョブは transfer_undo を出力すべき");
+    assert!(undo.clean, "完全成功した cross-fs move は clean=true");
+    assert_eq!(
+        undo.items,
+        vec![(file.clone(), PathBuf::from("C:\\dest\\doc.txt"))],
+        "実宛先 (src, dest) が記録されるべき"
+    );
+}
