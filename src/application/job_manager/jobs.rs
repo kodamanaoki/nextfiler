@@ -8,7 +8,72 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
 
-use super::{ItemOutcomeKind, cross_fs_copy_items};
+use super::{ItemOutcome, ItemOutcomeKind, TransferUndoInfo, cross_fs_copy_items};
+use crate::domain::file_system::TransferDest;
+
+/// copy/move 実行中に「実際に作られたトップレベル宛先」を集約し、Undo 可能か（`clean`）を
+/// 判定する補助（#560）。ネイティブ捕捉・ストリーミング双方の結果を受け取り、最後に
+/// [`JobContext::transfer_undo`] へ書き出す。
+struct TransferUndoAccumulator {
+    items: Vec<(PathBuf, PathBuf)>,
+    clean: bool,
+}
+
+impl TransferUndoAccumulator {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            clean: true,
+        }
+    }
+
+    /// 複数の src_fs グループにまたがる操作は「同一 FS で完結」していないため非可逆扱い。
+    fn note_group_count(&mut self, count: usize) {
+        if count != 1 {
+            self.clean = false;
+        }
+    }
+
+    fn mark_unclean(&mut self) {
+        self.clean = false;
+    }
+
+    /// ネイティブ捕捉の結果（実宛先・上書き有無）を取り込む。
+    fn add_native(&mut self, paths: &[PathBuf], dests: Vec<TransferDest>) {
+        if dests.len() != paths.len() {
+            self.clean = false;
+        }
+        for d in dests {
+            if d.overwrote {
+                self.clean = false;
+            }
+            self.items.push((d.src, d.dest));
+        }
+    }
+
+    /// ストリーミングコピーの結果（`ItemOutcome`）を取り込む。完全コピー以外は非可逆。
+    fn add_streaming(&mut self, outcomes: &[ItemOutcome]) {
+        for o in outcomes {
+            match &o.kind {
+                ItemOutcomeKind::Copied { dest } => self.items.push((o.src.clone(), dest.clone())),
+                ItemOutcomeKind::CopiedPartial { .. }
+                | ItemOutcomeKind::Skipped
+                | ItemOutcomeKind::Failed => self.clean = false,
+            }
+        }
+    }
+
+    /// 上書き発生（ストリーミング側の競合上書き）を反映し、結果を `ctx` へ書き出す。
+    fn finish(mut self, conflict: &ConflictResolver, ctx: &JobContext) {
+        if conflict.overwrote() {
+            self.clean = false;
+        }
+        *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            items: self.items,
+            clean: self.clean,
+        });
+    }
+}
 
 /// コピー/移動の 1 項目: `(パス, 表示名, 出所 FS)`。表示名は進捗ダイアログ用（#467）。
 type TransferItem = (PathBuf, String, Arc<dyn FileSystem>);
@@ -56,6 +121,9 @@ pub struct JobContext<'a> {
     pub cancellation_token: &'a AtomicBool,
     /// 上書き競合などの UI 確認を委譲する先。
     pub ui: &'a dyn JobUiDelegate,
+    /// copy/move ジョブが「実際に作られた宛先」を記録して返す出力枠（#560）。
+    /// `run_job` が実行後に取り出し、完了通知へ載せる。それ以外のジョブは触らない。
+    pub transfer_undo: std::cell::RefCell<Option<super::TransferUndoInfo>>,
 }
 
 /// ジョブを実行するレーン。`JobManager` が振り分けに使用する。
@@ -259,29 +327,49 @@ impl FileJob for CopyJob {
         // ジョブ全体で 1 つの ConflictResolver を共有し、「すべて上書き/スキップ」を全グループへ及ぼす。
         let mut conflict = ConflictResolver::new(ctx.ui, self.items.len() > 1);
 
-        for (src_fs, pairs) in group_by_src_fs(&self.items) {
+        // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する。複数 src_fs グループに
+        // またがる場合は同一 FS で完結していないため非可逆扱いにする。
+        let mut undo = TransferUndoAccumulator::new();
+        let groups = group_by_src_fs(&self.items);
+        undo.note_group_count(groups.len());
+
+        for (src_fs, pairs) in groups {
             let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
             if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
-                // 同一インスタンスかつネイティブ転送対応のグループはネイティブの copy_items を使用
-                src_fs
-                    .as_writable()
-                    .map(|w| {
-                        w.copy_items(
-                            &paths,
-                            Some(&names),
-                            &self.dest,
-                            self.hwnd,
-                            &mut conflict,
-                            Some(ctx.progress),
-                            Some(ctx.cancellation_token),
-                        )
-                    })
-                    .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                if let Some(tracked) = src_fs.as_native_tracked_transfer() {
+                    // 同一インスタンスのローカル FS: 実宛先と上書き有無を捕捉して Undo 可能にする。
+                    let dests = tracked.copy_items_tracked(
+                        &paths,
+                        Some(&names),
+                        &self.dest,
+                        self.hwnd,
+                        &mut conflict,
+                        Some(ctx.progress),
+                        Some(ctx.cancellation_token),
+                    )?;
+                    undo.add_native(&paths, dests);
+                } else {
+                    // ネイティブ転送対応だが捕捉非対応（クラウド同一インスタンス）。Undo 対象外。
+                    src_fs
+                        .as_writable()
+                        .map(|w| {
+                            w.copy_items(
+                                &paths,
+                                Some(&names),
+                                &self.dest,
+                                self.hwnd,
+                                &mut conflict,
+                                Some(ctx.progress),
+                                Some(ctx.cancellation_token),
+                            )
+                        })
+                        .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                    undo.mark_unclean();
+                }
             } else {
                 // 異なる FS 間、またはネイティブ転送非対応の同一 FS はストリーミングでコピー。
                 // 名前は cross_fs 側が FileItem から取得するため不要。
-                // 項目単位の結果（outcomes）は記録基盤。Copy では消費者が無いため破棄する。
-                let (_outcomes, res) = cross_fs_copy_items(
+                let (outcomes, res) = cross_fs_copy_items(
                     paths,
                     src_fs,
                     self.dest.clone(),
@@ -290,9 +378,12 @@ impl FileJob for CopyJob {
                     Some(ctx.cancellation_token),
                     &mut conflict,
                 );
+                undo.add_streaming(&outcomes);
                 res?;
             }
         }
+
+        undo.finish(&conflict, ctx);
         Ok(())
     }
 }
@@ -314,25 +405,44 @@ impl FileJob for MoveJob {
         // ジョブ全体で 1 つの ConflictResolver を共有する（Copy と同様）。
         let mut conflict = ConflictResolver::new(ctx.ui, self.items.len() > 1);
 
-        for (src_fs, pairs) in group_by_src_fs(&self.items) {
+        // Undo 基盤（#560）向けに「実際に作られた宛先」を集約する（Copy と同様）。
+        let mut undo = TransferUndoAccumulator::new();
+        let groups = group_by_src_fs(&self.items);
+        undo.note_group_count(groups.len());
+
+        for (src_fs, pairs) in groups {
             if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
                 let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
-                // 同一インスタンスかつネイティブ転送対応のグループはネイティブ move_items（アトミック移動）。
-                // コピー＋削除のエミュレートは不要。
-                src_fs
-                    .as_writable()
-                    .map(|w| {
-                        w.move_items(
-                            &paths,
-                            Some(&names),
-                            &self.dest,
-                            self.hwnd,
-                            &mut conflict,
-                            Some(ctx.progress),
-                            Some(ctx.cancellation_token),
-                        )
-                    })
-                    .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                if let Some(tracked) = src_fs.as_native_tracked_transfer() {
+                    // 同一インスタンスのローカル FS: 実宛先と上書き有無を捕捉して Undo 可能にする。
+                    let dests = tracked.move_items_tracked(
+                        &paths,
+                        Some(&names),
+                        &self.dest,
+                        self.hwnd,
+                        &mut conflict,
+                        Some(ctx.progress),
+                        Some(ctx.cancellation_token),
+                    )?;
+                    undo.add_native(&paths, dests);
+                } else {
+                    // ネイティブ転送対応だが捕捉非対応（クラウド同一インスタンス）。Undo 対象外。
+                    src_fs
+                        .as_writable()
+                        .map(|w| {
+                            w.move_items(
+                                &paths,
+                                Some(&names),
+                                &self.dest,
+                                self.hwnd,
+                                &mut conflict,
+                                Some(ctx.progress),
+                                Some(ctx.cancellation_token),
+                            )
+                        })
+                        .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                    undo.mark_unclean();
+                }
             } else {
                 // 異なる FS 間、またはネイティブ転送非対応の同一 FS は、コピーしてから
                 // 「コピー成功項目のみ」を出所 FS から削除する（部分失敗時に未コピー項目を消さない）。
@@ -349,6 +459,8 @@ impl FileJob for MoveJob {
                     Some(ctx.cancellation_token),
                     &mut conflict,
                 );
+
+                undo.add_streaming(&outcomes);
 
                 // 完全コピー（Copied）した項目のみ出所を削除する。CopiedPartial（配下に
                 // スキップが残るディレクトリ）は削除すると未コピー項目を失うため除外する。
@@ -393,6 +505,8 @@ impl FileJob for MoveJob {
                 copy_res.and(del_res)?;
             }
         }
+
+        undo.finish(&conflict, ctx);
         Ok(())
     }
 }

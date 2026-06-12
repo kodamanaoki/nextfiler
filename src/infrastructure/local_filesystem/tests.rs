@@ -334,6 +334,95 @@ fn test_move_items() {
 }
 
 #[test]
+fn test_copy_items_tracked_reports_dest_without_overwrite() {
+    // 衝突なしのコピーでは実宛先を捕捉し overwrote=false を返す（#560）。
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let temp_path = temp_dir.path();
+    let source_dir = temp_path.join("source");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    let file_path = source_dir.join("tracked.txt");
+    File::create(&file_path).expect("file");
+    let dest_dir = temp_path.join("dest");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+
+    let dests = transfer::copy_items_tracked(
+        std::slice::from_ref(&file_path),
+        &dest_dir,
+        None,
+        None,
+        None,
+    )
+    .expect("tracked copy");
+
+    assert_eq!(dests.len(), 1);
+    assert_eq!(
+        dests[0].dest.to_string_lossy().to_lowercase(),
+        dest_dir
+            .join("tracked.txt")
+            .to_string_lossy()
+            .to_lowercase()
+    );
+    assert!(!dests[0].overwrote);
+    assert!(dest_dir.join("tracked.txt").exists());
+}
+
+#[test]
+fn test_copy_items_tracked_detects_overwrite() {
+    // コピー先に同名が既存だと上書き扱い（overwrote=true）になる（#560）。
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let temp_path = temp_dir.path();
+    let source_dir = temp_path.join("source");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    let file_path = source_dir.join("dup.txt");
+    std::fs::write(&file_path, b"new").expect("file");
+    let dest_dir = temp_path.join("dest");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+    // 既存の宛先を用意する（NoopJobUiDelegate は常に上書きを選ぶ）。
+    std::fs::write(dest_dir.join("dup.txt"), b"old").expect("existing");
+
+    let dests = transfer::copy_items_tracked(
+        std::slice::from_ref(&file_path),
+        &dest_dir,
+        None,
+        None,
+        None,
+    )
+    .expect("tracked copy");
+
+    assert_eq!(dests.len(), 1);
+    assert!(dests[0].overwrote, "既存宛先への上書きは overwrote=true");
+}
+
+#[test]
+fn test_move_items_tracked_reports_dest() {
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("temp dir");
+    let temp_path = temp_dir.path();
+    let source_dir = temp_path.join("source");
+    std::fs::create_dir(&source_dir).expect("source dir");
+    let file_path = source_dir.join("mv.txt");
+    File::create(&file_path).expect("file");
+    let dest_dir = temp_path.join("dest");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+
+    let dests = transfer::move_items_tracked(
+        std::slice::from_ref(&file_path),
+        &dest_dir,
+        None,
+        None,
+        None,
+    )
+    .expect("tracked move");
+
+    assert_eq!(dests.len(), 1);
+    assert!(!dests[0].overwrote);
+    assert!(!file_path.exists());
+    assert!(dest_dir.join("mv.txt").exists());
+}
+
+#[test]
 fn test_delete_items() {
     let _com = ComGuard::new();
     let temp_dir = TempDir::new().expect("Failed to create temp dir");

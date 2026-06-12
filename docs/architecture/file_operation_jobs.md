@@ -90,6 +90,20 @@ pub struct JobContext<'a> {
   - 制約: 進捗の件数（`total_items`）はストリーミンググループ単位（全体集計は対象外）。ネイティブ
     `copy_items` は実 ID を返さないため、ネイティブグループの `Copied.dest` は合成パス止まり。
 
+### copy/move の Undo 配線（#560）
+
+- copy/move の逆操作（Undo）は「実際に作られたトップレベル宛先」を知る必要がある。`CopyJob` /
+  `MoveJob` は実行中に `TransferUndoAccumulator` で宛先と上書き有無を集約し、`JobContext.transfer_undo`
+  → `notify_complete` → `CompletePayload.transfer_undo`（`TransferUndoInfo { items, clean }`）として
+  UI まで運ぶ。UI（`UndoController`）が同一 FS・ごみ箱能力ありなら `OperationRecord::Copy/Move` を、
+  そうでなければ `Opaque` を履歴へ積む。
+- ストリーミング経路は `cross_fs_copy_items` の `ItemOutcome` から、ネイティブのローカル経路は
+  `NativeTrackedTransfer`（`as_native_tracked_transfer`）の `copy_items_tracked` / `move_items_tracked`
+  から宛先を得る。後者は `ProgressSink` が `PostCopyItem` / `PostMoveItem` の `psinewlycreated`
+  （実宛先）を捕捉し、事前存在スナップショットと突き合わせて上書きを判定する。
+- 上書き発生は `ConflictResolver::overwrote()`（ストリーミング）と `TransferDest.overwrote`（ネイティブ）で
+  検出し、いずれかが立つと `clean=false`（Undo 対象外）になる。FS 跨ぎ・クラウド・部分コピーも `clean=false`。
+
 > **クラウド FS インスタンスの共有**: `is_same_filesystem` がインスタンス同一性のみで判定できるのは、
 > クラウド FS（SharePoint / OneDrive / Google Drive / Dropbox）をアカウント単位で 1 つだけ生成し、
 > アプリ全体で共有しているため。`CloudFileSystems`（`application/navigator/cloud_file_systems.rs`）が

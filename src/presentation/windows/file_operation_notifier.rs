@@ -1,7 +1,7 @@
 use crate::application::job_manager::{
     FileOperationNotifier, JobId, ListDirCompletion, ListDirPartial, ListDirectoryNotifier,
-    RoleResolvedNotifier, RoleResolvedPayload, TreeExpansionCompletion, TreeExpansionNotifier,
-    WM_APP_LIST_DIR_COMPLETE, WM_APP_LIST_DIR_PARTIAL, WM_APP_ROLE_RESOLVED,
+    RoleResolvedNotifier, RoleResolvedPayload, TransferUndoInfo, TreeExpansionCompletion,
+    TreeExpansionNotifier, WM_APP_LIST_DIR_COMPLETE, WM_APP_LIST_DIR_PARTIAL, WM_APP_ROLE_RESOLVED,
     WM_APP_TREE_EXPAND_COMPLETE,
 };
 use crate::domain::error::AppError;
@@ -31,6 +31,8 @@ pub struct CompletePayload {
     pub job_id: JobId,
     pub op_type: usize,
     pub result: Result<(), AppError>,
+    /// copy/move ジョブが捕捉した「実際に作られた宛先」（Undo 基盤 #560）。他操作は `None`。
+    pub transfer_undo: Option<TransferUndoInfo>,
 }
 
 pub struct FileOperationWindowsNotifier {
@@ -103,7 +105,13 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
         }
     }
 
-    fn notify_complete(&self, job_id: JobId, op_type: usize, result: Result<(), AppError>) {
+    fn notify_complete(
+        &self,
+        job_id: JobId,
+        op_type: usize,
+        result: Result<(), AppError>,
+        transfer_undo: Option<TransferUndoInfo>,
+    ) {
         // エラー・キャンセルで最終進捗（is_complete）が届かないままここへ来ても
         // スロットリング状態が残らないよう、当該ジョブのエントリを必ず解放する。
         if let Ok(mut last_map) = self.last_update_time.lock() {
@@ -121,6 +129,7 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
             job_id,
             op_type,
             result,
+            transfer_undo,
         }));
         // SAFETY: hwnd_val は非ゼロであることが保証されており、ptr は直前の
         // Box::into_raw で生成した有効な非ヌルポインタである。

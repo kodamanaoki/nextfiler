@@ -144,6 +144,7 @@ fn run_copy(
         progress: &progress,
         cancellation_token: &cancel,
         ui: &ui,
+        transfer_undo: std::cell::RefCell::new(None),
     };
     let job = CopyJob {
         items: vec![(src, String::new(), src_fs)],
