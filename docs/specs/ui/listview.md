@@ -2,11 +2,11 @@
 
 ## 1. 概要
 
-`ListView` は Win32 `WC_LISTVIEW` コントロールを Report ビューで使用し、現在ディレクトリのファイル・フォルダを一覧表示します。チェックボックスによる複数選択と、名前・サイズ・種類・更新日時の 4 列表示をサポートします。
+ファイル一覧（リスト表示）は、Win32 ネイティブの `WC_LISTVIEW` ではなく、**オーナードローで統一実装したビュー** [`ItemListView`](../../../src/presentation/itemviews/item_list_view.rs) が担います。同一のビュー実装がリストモードとツリーモードの両方をカバーし、駆動側（`pane_controller` / `command_handler` / `keyboard` 等）は `ListViewOperation` トレイト越しに操作します。
 
-- **ウィンドウクラス:** `WC_LISTVIEW`（`WS_CHILD | WS_VISIBLE | LVS_REPORT`）
-- **実装ファイル:** `src/presentation/components/listview.rs`
-- **公開インターフェース:** `ListViewOperation` トレイト（`src/presentation/components/specs.rs`）
+- **実装ファイル:** [`src/presentation/itemviews/item_list_view.rs`](../../../src/presentation/itemviews/item_list_view.rs)（`controller.rs` / `layouter.rs` / `selection_manager.rs` に分割）
+- **公開インターフェース:** `ListViewOperation` トレイト（[`src/presentation/components/specs.rs`](../../../src/presentation/components/specs.rs)）
+- 名前・サイズ・種類・更新日時の 4 列表示と、チェックによる複数選択をサポートします。
 
 ---
 
@@ -14,40 +14,43 @@
 
 | ファイル | 役割 |
 | --- | --- |
-| `listview.rs` | 構造体定義・コンストラクタ |
-| `listview/event_handler.rs` | フォーカス・リサイズ・選択変更イベント |
-| `listview/renderer.rs` | カラム初期化・アイテム追加・スタイル適用 |
-| `listview/selection.rs` | 複数選択・全選択・選択トグル |
+| `itemviews/item_list_view.rs` | `ItemListView` 本体。オーナードロー描画・ウィンドウプロシージャ |
+| `itemviews/controller.rs` | 入力イベント・状態制御 |
+| `itemviews/layouter.rs` | 行・列のレイアウト計算 |
+| `itemviews/selection_manager.rs` | 複数選択・選択状態の管理 |
 
 ---
 
-## 3. 構造体
+## 3. データモデル（`ItemModel`）
 
-```rust
-pub struct ListView {
-    handle: HWND,
-}
-```
+行データは行単位の `add_item` ではなく、[`ItemModel`](../../../src/application/item_model.rs) を `set_model()` で渡してビューに所有させます（#480）。ビューはモデルから表示行を生成し、各行は **安定 ID（`source_id`）** を持ちます。差分更新や非同期アイコン解決で表示インデックスがずれても、安定 ID で正しい行へ反映できます（#548）。
 
-| フィールド | 型 | 説明 |
-| --- | --- | --- |
-| `handle` | `HWND` | Win32 List-View コントロールハンドル |
+### ストリーミング列挙（#533）
 
----
+巨大ディレクトリのスキャン途中で到着したバッチを `append_streaming_batch()` で到着順のまま末尾へ追記し、スクロール・選択を保持したまま件数だけ増やします（フラットモデル以外では no-op）。
 
-## 4. 拡張スタイル
+### 差分更新（#548）
 
-| スタイル | 効果 |
+ファイル監視イベントを正規化した [`FileItem`] 単位の変更を `apply_diff(ListDiff)` で反映します。`ListDiff` の操作種別:
+
+| 種別 | 内容 |
 | --- | --- |
-| `LVS_EX_CHECKBOXES` | チェックボックスによる複数選択 |
-| `LVS_EX_DOUBLEBUFFER` | ダブルバッファリングでフリッカー防止 |
-| `LVS_EX_FULLROWSELECT` | 行全体を選択領域とする |
+| `Insert(FileItem)` | ソート順を保って挿入 |
+| `Remove(String)` | 名前で特定して削除 |
+| `Update { name, item }` | 名前は不変、サイズ/更新日時のみ更新 |
+| `Rename { old_name, item }` | `old_name` を新名/パスへ |
+
+戻り値 `ListDiffApplied`（`old_pos` / `new_pos` / `source_id`）は、受信側が `roles_updater` を増分更新するために使います。
+
+### 非同期アイコン解決
+
+実アイコンは可視範囲に対する **ロール解決ジョブ**（`roles_updater`）で非同期に解決され、`WM_APP_ROLE_RESOLVED` 受信時に `apply_resolved_icon(source_id, icon)` で 1 行へ反映されます。可視範囲は `viewport_range()` で取得します。
 
 ---
 
-## 5. 列定義
+## 4. 列定義
 
-`set_columns(theme)` で初期化される 4 列の構成です。
+`set_columns(theme)` で初期化される 4 列の構成です（ヘッダーは `update_column_headers(theme)` で更新）。
 
 | インデックス | 列名 | 説明 |
 | --- | --- | --- |
@@ -55,6 +58,17 @@ pub struct ListView {
 | 1 | サイズ | ファイルサイズ |
 | 2 | 種類 | ファイルの種類 |
 | 3 | 更新日時 | 最終更新日時 |
+
+---
+
+## 5. 選択の二系統
+
+`ListViewOperation` は 2 種類の「選択」を区別します。
+
+| 系統 | 意味 | 主なメソッド |
+| --- | --- | --- |
+| ハイライト選択／フォーカス | カーソル位置・反転表示 | `set_selected_item` / `get_selected_item_index(es)` / `get_focused_item_index` / `remove_selection_and_focus` / `clear_all_selection_and_focus` |
+| チェック集合 | ファイル操作の対象 | `is_selected`（チェック判定）/ `toggle_selection` / `select_all` / `has_any_checked` |
 
 ---
 
@@ -67,57 +81,33 @@ pub struct ListView {
 | `invalidate()` | 再描画をスケジュールする |
 | `resize(x, y, w, h)` | 位置・サイズを変更する |
 | `set_visible(visible)` | 表示・非表示を切り替える |
-| `set_columns(theme)` | 4 列を初期化する |
-| `add_item(index, name, size, type_, modified, icon)` | アイテムを追加する |
-| `set_item_state_image(index, image_index)` | チェックボックス状態を設定する |
-| `delete_all_items()` | 全アイテムを削除する |
-| `get_selected_item_index()` | 単一選択のインデックスを返す（`None` = 未選択） |
-| `get_selected_item_indices()` | 複数選択のインデックス一覧を返す |
-| `get_focused_item_index()` | フォーカス中アイテムのインデックスを返す |
-| `ensure_visible(index)` | アイテムをビュー内にスクロールする |
-| `set_selected_item(index)` | アイテムを選択状態にする |
-| `get_item_count()` | アイテム総数を返す |
+| `set_columns(theme)` / `update_column_headers(theme)` | 列の初期化／ヘッダー更新 |
+| `set_model(model)` | 表示するモデルを差し替える（ビューが所有） |
+| `append_streaming_batch(items)` | ストリーミングバッチを末尾追記（#533、既定 no-op） |
+| `apply_resolved_icon(source_id, icon)` | 解決済み実アイコンを 1 行へ反映 |
+| `apply_diff(diff)` | 1 件の差分を反映し `Option<ListDiffApplied>` を返す（#548、既定 no-op） |
+| `viewport_range()` | 現在の可視範囲を返す |
+| `get_selected_item_index()` / `get_selected_item_indices()` | ハイライト選択のインデックス（単一／複数） |
+| `get_focused_item_index()` | フォーカス中アイテムのインデックス |
+| `ensure_visible(index)` | アイテムをビュー内へスクロール |
+| `set_selected_item(index)` | アイテムをハイライト選択 |
+| `get_item_count()` | アイテム総数 |
 | `is_selected(index)` | チェック状態を返す |
-| `toggle_selection(index)` | 選択状態を切り替える |
-| `select_all(select)` | 全選択・全解除する |
-| `remove_selection_and_focus(index)` | 特定アイテムの選択状態をクリアする |
-| `has_any_checked()` | チェック済みアイテムの有無を返す |
-| `clear_all_selection_and_focus()` | 全アイテムの選択状態をクリアする |
-| `apply_theme(theme, font)` | テーマとフォントを適用する |
+| `toggle_selection(index)` | チェックを切り替える |
+| `select_all(select)` | 全チェック・全解除 |
+| `remove_selection_and_focus(index)` | 特定アイテムのハイライト/フォーカスを解除 |
+| `has_any_checked()` | チェック済みアイテムの有無 |
+| `clear_all_selection_and_focus()` | 全アイテムのハイライト/フォーカスを解除 |
+| `apply_theme(theme, font)` | テーマとフォントを適用 |
 
 ---
 
-## 7. Win32 メッセージ
-
-| メッセージ | 用途 |
-| --- | --- |
-| `LVM_INSERTITEMW` | アイテム追加 |
-| `LVM_DELETEALLITEMS` | 全削除 |
-| `LVM_GETITEMCOUNT` | アイテム数取得 |
-| `LVM_GETITEMW` | アイテム情報取得 |
-| `LVM_SETITEMSTATE` | 選択・フォーカス状態設定 |
-| `LVM_GETNEXTITEM` | 選択・フォーカスアイテム検索 |
-| `LVM_SETEXTENDEDLISTVIEWSTYLE` | 拡張スタイル設定 |
-| `LVM_SETBKCOLOR` | 背景色設定 |
-| `LVM_SETTEXTCOLOR` | テキスト色設定 |
-| `LVM_SETIMAGELIST` | アイコンリスト設定 |
-| `WM_SETFONT` | フォント適用 |
-
----
-
-## 8. 親ウィンドウへの通知
-
-| 通知コード | タイミング | 処理 |
-| --- | --- | --- |
-| `NM_DBLCLK` | アイテムダブルクリック | フォルダ遷移またはファイルオープン |
-| `LVN_ITEMCHANGED` | 選択状態変更 | ステータスバー更新 |
-
----
-
-## 9. 依存関係
+## 7. 依存関係
 
 | 依存先 | 用途 |
 | --- | --- |
+| `application/item_model.rs` | 表示データモデル（`ItemModel`） |
+| `application/roles_updater.rs` | 可視範囲の非同期ロール（アイコン等）解決 |
 | `window_state/tab.rs` | `Tab` 内で `Option<Box<dyn ListViewOperation>>` として保持 |
 | `components/pane.rs` | `Pane` 経由で active tab にアクセス |
 | `presentation/icon_helper` | シェルアイコン取得 |
@@ -125,7 +115,7 @@ pub struct ListView {
 
 ---
 
-## 10. リソース管理
+## 8. リソース管理
 
-- `handle` は親ウィンドウ（`MainWindow`）の破棄に伴い自動破棄されます。`DestroyWindow` の明示的な呼び出しは不要です。
-- アイコンリスト（`HIMAGELIST`）は `icon_helper` が所有し、`ListView` は参照のみです。
+- ビューの `HWND` は親ウィンドウ（`MainWindow`）の破棄に伴い自動破棄されます。`DestroyWindow` の明示的呼び出しは不要です。
+- 描画に使うアイコンは `icon_helper` / イメージリスト経由で扱います。

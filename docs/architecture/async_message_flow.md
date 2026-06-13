@@ -58,7 +58,24 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `WM_APP_OFFSET_TAB_SELECTED` | 19 | タブ選択イベント |
 | `WM_APP_OFFSET_APPLY_THEME` | 20 | テーマ適用処理 |
 | `WM_APP_OFFSET_AUTH_DIALOG_CLOSED` | 21 | 認証ダイアログクローズ通知 |
-| `WM_APP_OFFSET_TREE_CHILDREN_LOADED` | 22 | ツリー子要素の非同期読み込み完了 |
+| `WM_APP_OFFSET_SETTINGS_CHANGED` | 23 | 設定変更の反映通知 |
+| `WM_APP_OFFSET_GD_LOGIN_SUCCESS` | 24 | Google Drive ログイン成功 |
+| `WM_APP_OFFSET_GD_LOGIN_ERROR` | 25 | Google Drive ログイン失敗 |
+| `WM_APP_OFFSET_GD_TOKEN_REFRESHED` | 26 | Google Drive トークンリフレッシュ成功 |
+| `WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED` | 27 | Google Drive トークンリフレッシュ失敗 |
+| `WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS` | 28 | Dropbox ログイン成功 |
+| `WM_APP_OFFSET_DROPBOX_LOGIN_ERROR` | 29 | Dropbox ログイン失敗 |
+| `WM_APP_OFFSET_DROPBOX_TOKEN_REFRESHED` | 30 | Dropbox トークンリフレッシュ成功 |
+| `WM_APP_OFFSET_DROPBOX_TOKEN_REFRESH_FAILED` | 31 | Dropbox トークンリフレッシュ失敗 |
+| `WM_APP_OFFSET_LIST_DIR_COMPLETE` | 32 | ディレクトリ列挙ジョブ完了 |
+| `WM_APP_OFFSET_TREE_EXPAND_COMPLETE` | 33 | ツリー子要素の非同期読み込み完了 |
+| `WM_APP_OFFSET_ROLE_RESOLVED` | 34 | 可視範囲ロール（アイコン等）解決ジョブ完了 |
+| `WM_APP_OFFSET_TV_VIEWPORT_CHANGED` | 35 | TreeView 可視範囲変化（ロール再解決トリガ） |
+| `WM_APP_OFFSET_FS_CHANGED` | 36 | ローカルフォルダーの外部変更検知（リストビュー、#536） |
+| `WM_APP_OFFSET_TREE_FS_CHANGED` | 37 | ツリー再帰監視の外部変更検知（#537） |
+| `WM_APP_OFFSET_LIST_DIR_PARTIAL` | 38 | ディレクトリ列挙の部分バッチ（逐次表示、#533） |
+
+> オフセット 22 は欠番（過去に使用していた `TREE_CHILDREN_LOADED` を廃止済み）。
 
 ---
 
@@ -105,8 +122,8 @@ sequenceDiagram
     UI->>UI: TVN_ITEMEXPANDING 通知受信
     UI->>T: std::thread::spawn()<br/>fs.list_directory() を実行
     T->>T: ディレクトリスキャン
-    T-->>UI: PostMessageW(WM_APP_TREE_CHILDREN_LOADED)<br/>WPARAM = HTREEITEM, LPARAM = Box::into_raw(Vec<FileItem>)
-    UI->>UI: TreeController::handle_tree_children_loaded()<br/>→ TreeView::insert_item() で子要素を挿入<br/>→ sync_tree_with_current_path() でリトライ（必要時）
+    T-->>UI: PostMessageW(WM_APP_TREE_EXPAND_COMPLETE)<br/>LPARAM = Box::into_raw(展開結果ペイロード)
+    UI->>UI: TreeController が子要素を挿入<br/>→ sync_tree_with_current_path() でリトライ（必要時）
 ```
 
 - **関連ファイル:**

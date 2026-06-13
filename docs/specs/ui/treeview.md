@@ -2,99 +2,91 @@
 
 ## 1. 概要
 
-`TreeView` はフォルダツリーを左ペインに表示します。ノードの展開・選択によりパネルのナビゲーションと連動します。ダークモードに対応しています。
+フォルダツリーは、Win32 ネイティブの `WC_TREEVIEWW` ではなく、リストビューと同じオーナードロー統一ビュー [`ItemListView`](../../../src/presentation/itemviews/item_list_view.rs) の **tree モード** が担います。ノードの展開・選択によりペインのナビゲーションと連動し、ダークモードに対応します。
 
-- **ウィンドウクラス:** `WC_TREEVIEWW`（`WS_CHILD | WS_VISIBLE | TVS_HASLINES | TVS_LINESATROOT | TVS_HASBUTTONS | TVS_SHOWSELALWAYS`）
-- **実装ファイル:** `src/presentation/components/treeview.rs`
-
----
-
-## 2. 構造体
-
-```rust
-pub struct TreeView {
-    handle: HWND,
-}
-```
-
-| フィールド | 型 | 説明 |
-| --- | --- | --- |
-| `handle` | `HWND` | `WC_TREEVIEWW` コントロールハンドル |
+- **実装ファイル:** [`src/presentation/itemviews/item_list_view.rs`](../../../src/presentation/itemviews/item_list_view.rs)（tree モード）
+- **公開インターフェース:** `TreeViewOperation` トレイト（[`src/presentation/components/specs.rs`](../../../src/presentation/components/specs.rs)）
+- **駆動側:** [`tree_controller.rs`](../../../src/presentation/windows/window_state/tree_controller.rs) / [`treeview_notify_handler.rs`](../../../src/presentation/windows/treeview_notify_handler.rs) / keyboard ハンドラ
 
 ---
 
-## 3. 公開メソッド
+## 2. ノードの識別 — 安定ハンドル
+
+ネイティブ TreeView の `HTREEITEM` に代わり、**安定なノードハンドル**（`usize` ＝ [`TreeItemModel`](../../../src/application/tree_item_model.rs) のアリーナ index）でノードを識別します。展開／折りたたみ／ソートで表示順が変わってもハンドルは不変のため、駆動側（`tree_controller`）が node→`VirtualPath` 対応と非同期ロール解決の bookkeeping を安全に保持できます（リスト側の安定 ID と同じ責務配置）。
+
+---
+
+## 3. `TreeViewOperation` トレイト（公開 API）
+
+### モデルとルート
 
 | メソッド | 説明 |
 | --- | --- |
-| `get_handle()` | `HWND` を返す |
-| `set_focus()` | フォーカスを移す |
-| `invalidate()` | 再描画をスケジュールする |
-| `resize(x, y, w, h)` | 位置・サイズを変更する |
-| `set_visible(visible)` | 表示・非表示を切り替える |
-| `insert_item(text, parent, param, icon_index)` | ノードを挿入し `HTREEITEM` を返す |
-| `delete_all_items()` | 全ノードを削除する |
-| `delete_item(h_item)` | 特定ノードを削除する |
-| `delete_children(h_item)` | 子ノードをすべて削除する |
-| `expand(h_item)` | ノードを展開する |
-| `get_selected_item()` | 選択中ノードの `HTREEITEM` を返す |
-| `get_child(h_item)` | 最初の子ノードの `HTREEITEM` を返す |
-| `get_item_text(h_item)` | ノードのテキストを返す |
-| `select_item(h_item)` | ノードを選択する |
-| `apply_theme(theme, font)` | テーマとフォントを適用する（ダークモード対応） |
+| `set_model(model)` | ルート群を含むツリーモデルを差し替える（ビューが所有） |
+| `root_nodes()` | ルートノードのハンドル列（表示順）。`set_model` 直後に root→`VirtualPath` を登録する |
 
----
+### 子の遅延取得・差分更新
 
-## 4. Win32 メッセージ
-
-| メッセージ | 用途 |
+| メソッド | 説明 |
 | --- | --- |
-| `TVM_INSERTITEMW` | ノード挿入 |
-| `TVM_DELETEITEM` | ノード削除 |
-| `TVM_EXPAND` | ノード展開 |
-| `TVM_GETNEXTITEM` | ノード走査（子・次ノード等） |
-| `TVM_SELECTITEM` | ノード選択 |
-| `TVM_SETIMAGELIST` | アイコンリスト設定 |
-| `TVM_SETEXTENDEDSTYLE` | 拡張スタイル（ダブルバッファ） |
-| `TVM_SETBKCOLOR` | 背景色設定（ダークモード） |
-| `TVM_SETTEXTCOLOR` | テキスト色設定（ダークモード） |
-| `WM_SETFONT` | フォント適用 |
-| `SetWindowTheme` | `"DarkMode_Explorer"` テーマ適用 |
+| `set_children(node, children)` | `node` へ遅延取得した子を取り付け、子ハンドル列を返す |
+| `append_child(parent, item)` | 展開済み `parent` へ子を 1 件追加しハンドルを返す（既存子は保持） |
+| `remove_child(parent, child)` | 子を取り除く（ツリー差分 REMOVED 用、#549） |
+| `update_child(parent, child, item)` | 子の表示元データを差し替え再ソート（RENAMED 用、#549。展開状態・子は保持） |
+| `node_children(node)` | `node` 直下の子ハンドル列（表示順） |
+| `node_text(node)` | `node` の表示テキスト（`gdrive://{id}` 等パスと乖離する表示名も保持） |
+| `is_node_loaded(node)` | 子取得済みか（未ロードのコンテナ展開時に遅延ロードが要る判定） |
+| `reset_node_children(node)` | 「未展開・未ロード・子なし」へ戻す（クラウドルート refresh 用） |
+
+### 展開・選択・可視
+
+| メソッド | 説明 |
+| --- | --- |
+| `expand_node(node)` / `collapse_node(node)` | プログラム的な展開／折りたたみ |
+| `is_node_expanded(node)` | 現在展開されているか（ツリー監視の対象収集、#537） |
+| `is_node_visible(node)` | 可視ツリー上に存在するか（＝全祖先が展開済み） |
+| `select_node(node)` | 単独選択・フォーカスし可視へスクロール（選択変化通知は送らない） |
+| `selected_node()` | 現在ユーザー選択されているノードハンドル |
+| `take_pending_expand()` | 展開され子取得待ちのノードを取り出す（`ILVN_EXPAND_NEEDED` 受信時） |
+| `visible_nodes()` | 現在可視なノードハンドル列（ロール解決の対象収集） |
+
+### アイコン・テーマ
+
+| メソッド | 説明 |
+| --- | --- |
+| `apply_resolved_icon_for_node(node, icon)` | 解決済み実アイコンを反映（ロール解決完了時） |
+| `add_custom_icon(icon)` | カスタムアイコン（クラウドルートの SVG 等）をイメージリストへ追加し iIcon を返す（失敗時 -1） |
+| `apply_theme(theme, font)` | テーマとフォントを適用（ダークモード対応） |
+
+`get_handle()` / `set_focus()` / `invalidate()` / `resize()` / `set_visible()` も提供します。
 
 ---
 
-## 5. 親ウィンドウへの通知
+## 4. 非同期展開フロー
 
-| 通知コード | タイミング | 処理 |
-| --- | --- | --- |
-| `TVN_SELCHANGED` | ノード選択変更 | パネルのナビゲーション連動 |
-| `TVN_ITEMEXPANDING` | ノード展開前 | 子ノードの非同期ロード要求 |
+1. ユーザーがコンテナノードを展開 → ビューが展開待ちノードを保持し、`ILVN_EXPAND_NEEDED` を通知。
+2. `treeview_notify_handler` → `tree_controller` が `take_pending_expand()` で対象ノードを取得し、`VirtualPath` を解決して子をバックグラウンドで取得。
+3. 取得完了後、`WM_APP_TREE_EXPAND_COMPLETE` を `PostMessageW` で親ウィンドウへ通知。
+4. 受信側が `set_children()` で子を取り付ける。
 
-非同期ロード完了後は `WM_APP_TREE_CHILDREN_LOADED` を `PostMessageW` で親ウィンドウに通知します。
+ノード選択時は `selected_node()`／選択変化通知から `VirtualPath` を解決し、`PaneController::set_path()` でペインのナビゲーションと連動します。
 
----
-
-## 6. ダークモード対応
-
-`apply_theme` 内で以下を実行します。
-
-1. `SetWindowTheme(handle, "DarkMode_Explorer", None)` でシステムテーマを切り替える
-2. `dark_mode::AllowDarkModeForWindow(handle, enabled)` を呼び出す
-3. `TVM_SETBKCOLOR` / `TVM_SETTEXTCOLOR` で色を明示設定する
+ローカルツリーの再帰監視（#537）は「可視ツリー上かつ展開中」のノードを対象に外部変更を検知し、`WM_APP_TREE_FS_CHANGED` で該当ノードを再取得します。
 
 ---
 
-## 7. 依存関係
+## 5. 依存関係
 
 | 依存先 | 用途 |
 | --- | --- |
-| `presentation/theme` | カラー・DPI 情報 |
-| `presentation/dark_mode` | `AllowDarkModeForWindow()` 呼び出し |
-| `presentation/icon_helper` | シェルアイコンリスト取得 |
+| `application/tree_item_model.rs` | ツリーの表示データモデル（アリーナ） |
+| `application/roles_updater.rs` | 可視ノードの非同期ロール（アイコン等）解決 |
+| `presentation/theme` / `presentation/dark_mode` | カラー・DPI・ダークモード |
+| `presentation/icon_helper` | シェルアイコン取得 |
 
 ---
 
-## 8. リソース管理
+## 6. リソース管理
 
-- `handle` は親ウィンドウの破棄に伴い自動破棄されます。
-- ノードの `lParam`（ユーザーデータポインタ）の解放は呼び出し側の責任です。`TreeView` は `lParam` の所有権を持ちません。
+- ビューの `HWND` は親ウィンドウの破棄に伴い自動破棄されます。
+- node→`VirtualPath` 対応などの bookkeeping は駆動側（`tree_controller`）が安定ハンドルをキーに保持します。

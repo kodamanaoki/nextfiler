@@ -9,10 +9,10 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 | 種別                     | 内容                                                      |
 | ------------------------ | --------------------------------------------------------- |
 | **ローカル**             | Windows ファイルシステム                                  |
-| **シェルネームスペース** | シェルネームスペースのブラウズ                            |
-| **圧縮ファイル**         | 圧縮ファイルのブラウズ（ZIP 等）                          |
-| **クラウド**             | Google Drive, OneDrive, iCloud, SharePoint 等（将来対応） |
-| **ネットワーク**         | FTP, SMB, HTTP 等（将来対応）                             |
+| **シェルネームスペース** | PC・ごみ箱などのシェルネームスペースのブラウズ            |
+| **圧縮ファイル**         | 圧縮ファイルのブラウズ（読み取り専用。ZIP / RAR / 7z / tar 系 / gz / xz / zst / lz4 / CAB / ISO / LZH） |
+| **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox（iCloud 等は未対応） |
+| **ネットワーク**         | SMB（FTP / HTTP 等は未対応）                              |
 
 ---
 
@@ -42,7 +42,7 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 
 - ファイル操作の進捗はプログレスダイアログで表示
 - キャンセルボタンで操作を中断可能
-- 詳細仕様: [progress_dialog.md](ui/dialogs/progress.md)
+- 詳細仕様: [progress.md](ui/dialogs/progress.md)
 
 ---
 

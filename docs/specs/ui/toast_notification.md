@@ -46,7 +46,7 @@ pub enum ToastKind { Info, Success, Warning, Error }
 | `TOAST_MARGIN` | 16px | 左端からの余白 |
 | `TOAST_SPACING` | 8px | トースト間の間隔 |
 | `TOAST_ACCENT_WIDTH` | 6px | 左端アクセントバー幅 |
-| `TOAST_TEXT_LEFT_PADDING` | 16px | アクセントバー右端〜テキスト左端 |
+| `TOAST_TEXT_LEFT_PADDING` | 16px | 左端〜テキスト左端（= `TOAST_ACCENT_WIDTH` 6px + 余白 10px） |
 | `TOAST_TEXT_RIGHT_PADDING` | 10px | テキスト右端の余白 |
 | `TOAST_DEFAULT_DURATION_MS` | 3000ms | デフォルト表示時間 |
 

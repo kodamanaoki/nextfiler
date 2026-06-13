@@ -11,10 +11,12 @@ Nextfiler におけるパス文字列の表現・正規化・操作ルールの�
 ```rust
 pub enum VirtualPath {
     Physical(PathBuf),                              // ローカル/UNC パス
-    Archive { archive_path, internal_path },        // ZIP等の圧縮ファイル内パス
+    Archive { archive_path, internal_path },        // ZIP等の圧縮ファイル内パス（archive_path は Box<VirtualPath>。ネスト対応）
     Shell(String),                                  // Windowsシェルネームスペース
     SharePoint { url: String },                     // SharePoint Online URL
     OneDrive { url: String },                       // OneDrive (Consumer/Business) URL
+    GoogleDrive { segments: Vec<(String, String)> },// Google Drive（(folder_id, 表示名) のチェーン）
+    Dropbox { url: String },                        // Dropbox URL
 }
 ```
 
@@ -193,7 +195,7 @@ SharePoint / OneDrive の共有リンクは通常の URL と構造が異なる�
 - クエリ文字列（`?e=xxx`）を保持する。
 
 > [!NOTE]
-> 共有リンク経由のアクセス（Drive not found エラー）は未解決。詳細は [SharePoint 仕様](sharepoint.md) の § 6.2 を参照。
+> 共有リンク経由のアクセス（Drive not found エラー）は未解決。詳細は [SharePoint 仕様](sharepoint.md) の § 2.2「共有リンクへのアクセス」および § 3.6「共有リンクの正規パス解決」を参照。
 
 ---
 
