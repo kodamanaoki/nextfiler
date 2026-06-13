@@ -277,11 +277,25 @@ fn transfer_items(
 /// 照合は `match_key`（長形・小文字）で行い、短縮名↔長形やケース差を吸収する。配下項目は
 /// どの intended の `src_key` とも一致しないため自然に除外される。上書き判定 = 事前存在あり
 /// かつ 実宛先が想定宛先と一致（自動リネーム時は別パスのため上書きではない）。捕捉漏れは
-/// 安全側で上書き扱いにして可逆判定から外す。`captured` のキー化以外は純粋ロジック。
+/// 安全側で上書き扱いにして可逆判定から外す。
+///
+/// 上書きが起きた項目は、`FOF_ALLOWUNDO` 付き転送で旧宛先がごみ箱へ送られ
+/// `PostDeleteItem`（`capture_delete`）として `captured` に `(旧宛先パス, ごみ箱内パス)` で
+/// 混在する。転送ペアの第 1 要素は出所 src、削除ペアの第 1 要素は宛先 dest なので、削除ペアは
+/// `dest_key` で識別できる。上書き項目はこの削除ペアからごみ箱パスを引き当て `trash` に詰める
+/// （#543 上書きリカバリ）。引けない上書きは `trash = None`（その上書きは Undo 不可）。
+/// `captured` のキー化以外は純粋ロジック。
 fn build_outcomes(
     intended: Vec<IntendedItem>,
     captured: &[(PathBuf, PathBuf)],
 ) -> Vec<TransferDest> {
+    // 上書きで消えた旧宛先のごみ箱パスを `dest_key` で引く。削除ペアは第 1 要素が宛先パス。
+    let find_trash = |dest_key: &str| -> Option<PathBuf> {
+        captured
+            .iter()
+            .find(|(csrc, _)| match_key(csrc) == dest_key)
+            .map(|(_, trash)| trash.clone())
+    };
     intended
         .into_iter()
         .map(|item| {
@@ -291,16 +305,24 @@ fn build_outcomes(
             {
                 Some((_, actual_dest)) => {
                     let overwrote = item.pre_existed && match_key(actual_dest) == item.dest_key;
+                    let trash = if overwrote {
+                        find_trash(&item.dest_key)
+                    } else {
+                        None
+                    };
                     TransferDest {
                         src: item.src,
                         dest: actual_dest.clone(),
                         overwrote,
+                        trash,
                     }
                 }
                 None => TransferDest {
                     src: item.src,
                     dest: item.intended_dest,
                     overwrote: true,
+                    // 捕捉漏れ時は実宛先すら不確定のため退避先も特定できない。
+                    trash: None,
                 },
             }
         })

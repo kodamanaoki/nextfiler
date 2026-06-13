@@ -78,6 +78,12 @@ pub const WM_APP_ROLE_RESOLVED: u32 =
 pub struct TransferUndoInfo {
     pub items: Vec<(PathBuf, PathBuf)>,
     pub clean: bool,
+    /// 上書きで消えた旧宛先のごみ箱内パス `(dest, trash)`（#543）。Undo の上書きリカバリが
+    /// コピー/移動物の除去後に `restore_items` で `dest` へ復元する。上書きなし／捕捉漏れなら空。
+    pub overwrite_backups: Vec<(PathBuf, PathBuf)>,
+    /// `clean == false` の唯一の原因が捕捉済みの上書きで `overwrite_backups` により完全復元
+    /// 可能か（#543）。他要因があると false。true のときだけ非 clean な copy/move を可逆扱いにする。
+    pub overwrite_recoverable: bool,
 }
 
 pub trait FileOperationNotifier: Send + Sync {

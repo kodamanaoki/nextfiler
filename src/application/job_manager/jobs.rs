@@ -17,6 +17,12 @@ use crate::domain::file_system::TransferDest;
 struct TransferUndoAccumulator {
     items: Vec<(PathBuf, PathBuf)>,
     clean: bool,
+    /// 上書きで消えた旧宛先のごみ箱内パス `(dest, trash)`（#543）。捕捉できた上書きのみ積む。
+    overwrite_backups: Vec<(PathBuf, PathBuf)>,
+    /// 退避先を捕捉できなかった上書きがあったか（ストリーミング上書き含む）。true なら可逆化不可。
+    overwrite_unrecoverable: bool,
+    /// 上書き以外の理由（複数 FS グループ・部分コピー失敗・捕捉漏れ等）で非 clean になったか。
+    non_overwrite_unclean: bool,
 }
 
 impl TransferUndoAccumulator {
@@ -24,6 +30,9 @@ impl TransferUndoAccumulator {
         Self {
             items: Vec::new(),
             clean: true,
+            overwrite_backups: Vec::new(),
+            overwrite_unrecoverable: false,
+            non_overwrite_unclean: false,
         }
     }
 
@@ -31,21 +40,30 @@ impl TransferUndoAccumulator {
     fn note_group_count(&mut self, count: usize) {
         if count != 1 {
             self.clean = false;
+            self.non_overwrite_unclean = true;
         }
     }
 
     fn mark_unclean(&mut self) {
         self.clean = false;
+        self.non_overwrite_unclean = true;
     }
 
     /// ネイティブ捕捉の結果（実宛先・上書き有無）を取り込む。
     fn add_native(&mut self, paths: &[PathBuf], dests: Vec<TransferDest>) {
         if dests.len() != paths.len() {
             self.clean = false;
+            self.non_overwrite_unclean = true;
         }
         for d in dests {
             if d.overwrote {
                 self.clean = false;
+                // 退避先を捕捉できた上書きは backups に積み Undo で復元可能にする（#543）。
+                // 捕捉漏れの上書きは復元手段が無いため可逆化不可とマークする。
+                match d.trash {
+                    Some(trash) => self.overwrite_backups.push((d.dest.clone(), trash)),
+                    None => self.overwrite_unrecoverable = true,
+                }
             }
             self.items.push((d.src, d.dest));
         }
@@ -58,7 +76,10 @@ impl TransferUndoAccumulator {
                 ItemOutcomeKind::Copied { dest } => self.items.push((o.src.clone(), dest.clone())),
                 ItemOutcomeKind::CopiedPartial { .. }
                 | ItemOutcomeKind::Skipped
-                | ItemOutcomeKind::Failed => self.clean = false,
+                | ItemOutcomeKind::Failed => {
+                    self.clean = false;
+                    self.non_overwrite_unclean = true;
+                }
             }
         }
     }
@@ -66,11 +87,20 @@ impl TransferUndoAccumulator {
     /// 上書き発生（ストリーミング側の競合上書き）を反映し、結果を `ctx` へ書き出す。
     fn finish(mut self, conflict: &ConflictResolver, ctx: &JobContext) {
         if conflict.overwrote() {
+            // ストリーミング経路の上書きは旧ファイルがごみ箱へ行かず退避できない（#543）。
             self.clean = false;
+            self.overwrite_unrecoverable = true;
         }
+        // clean==false の唯一の原因が「捕捉済みの上書き」のときだけ可逆化する（#543）。
+        let overwrite_recoverable = !self.clean
+            && !self.non_overwrite_unclean
+            && !self.overwrite_unrecoverable
+            && !self.overwrite_backups.is_empty();
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             items: self.items,
             clean: self.clean,
+            overwrite_backups: self.overwrite_backups,
+            overwrite_recoverable,
         });
     }
 }
@@ -284,7 +314,13 @@ impl FileJob for DeleteJob {
             )?;
             let clean = trashed.len() == self.paths.len();
             let items = trashed.into_iter().map(|t| (t.src, t.trash)).collect();
-            *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo { items, clean });
+            *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+                items,
+                clean,
+                // delete ジョブに上書き退避は無い（#543）。
+                overwrite_backups: Vec::new(),
+                overwrite_recoverable: false,
+            });
             return Ok(());
         }
         // 捕捉非対応の FS（クラウド等）は従来削除（Undo 対象外）。
