@@ -424,6 +424,46 @@ mod tests {
     }
 
     #[test]
+    fn build_outcomes_overwrite_captures_trash_path() {
+        // 上書き時、PostDeleteItem 由来の削除ペア (旧 dest → ごみ箱パス) が captured に混在する。
+        // 削除ペアは第 1 要素が dest なので dest_key で識別し trash に引き当てる（#543）。
+        let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
+        let captured = vec![
+            (PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt")),
+            (
+                PathBuf::from("C:\\d\\a.txt"),
+                PathBuf::from("C:\\$Recycle.Bin\\S-1\\$R0.txt"),
+            ),
+        ];
+        let out = build_outcomes(items, &captured);
+        assert!(out[0].overwrote);
+        assert_eq!(
+            out[0].trash,
+            Some(PathBuf::from("C:\\$Recycle.Bin\\S-1\\$R0.txt"))
+        );
+    }
+
+    #[test]
+    fn build_outcomes_overwrite_without_delete_pair_has_no_trash() {
+        // 上書きだが削除ペア未捕捉（ごみ箱非経由・捕捉漏れ）なら trash=None で可逆化不可（#543）。
+        let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
+        let captured = vec![(PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
+        let out = build_outcomes(items, &captured);
+        assert!(out[0].overwrote);
+        assert!(out[0].trash.is_none());
+    }
+
+    #[test]
+    fn build_outcomes_no_overwrite_has_no_trash() {
+        // 上書きなしは trash を引かない（#543）。
+        let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
+        let captured = vec![(PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
+        let out = build_outcomes(items, &captured);
+        assert!(!out[0].overwrote);
+        assert!(out[0].trash.is_none());
+    }
+
+    #[test]
     fn build_outcomes_auto_renamed_is_not_overwrite() {
         // 事前存在ありでも、OS が自動リネーム（別パス）したなら既存は失われていない → overwrote=false。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];

@@ -176,8 +176,52 @@ fn rebuild_redo_record(
         OperationRecord::Delete {
             fs, paths, names, ..
         } => build_delete_record(PendingDelete { fs, paths, names }, undo_info),
+        // 上書きを伴った Copy/Move の Redo（再コピー/再移動）は旧宛先を新しいごみ箱位置へ退避し
+        // 直すため、元の `overwrite_backups` のままだと次の Undo が存在しないパスを復元しようとして
+        // 失敗する。再実行で捕捉した `undo_info.overwrite_backups` に作り直す（#543, #563 と同型）。
+        OperationRecord::Copy {
+            src_fs,
+            dest_fs,
+            dest_dir,
+            items,
+            overwrite_backups,
+        } => OperationRecord::Copy {
+            src_fs,
+            dest_fs,
+            dest_dir,
+            items,
+            overwrite_backups: refreshed_backups(overwrite_backups, undo_info),
+        },
+        OperationRecord::Move {
+            src_fs,
+            dest_fs,
+            dest_dir,
+            items,
+            src_parent,
+            overwrite_backups,
+        } => OperationRecord::Move {
+            src_fs,
+            dest_fs,
+            dest_dir,
+            items,
+            src_parent,
+            overwrite_backups: refreshed_backups(overwrite_backups, undo_info),
+        },
         other => other,
     }
+}
+
+/// Redo（再コピー/再移動）後に `overwrite_backups` を更新する（#543）。元々上書きなし（空）の
+/// レコードはそのまま空を保つ（Redo も上書きしない想定）。上書きありなら再実行で捕捉した
+/// `undo_info.overwrite_backups`（新しいごみ箱位置）へ作り直す。
+fn refreshed_backups(
+    old: Vec<(PathBuf, PathBuf)>,
+    undo_info: Option<TransferUndoInfo>,
+) -> Vec<(PathBuf, PathBuf)> {
+    if old.is_empty() {
+        return old;
+    }
+    undo_info.map(|i| i.overwrite_backups).unwrap_or_default()
 }
 
 /// `paths` の各要素の表示名（`file_name`）を返す。Copy/Move の Undo は常にローカル FS が
@@ -1060,6 +1104,116 @@ mod tests {
         };
         let rec = build_transfer_record(pending_copy(&fs, false), Some(info));
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
+    }
+
+    // ─── #543 上書きリカバリ ──────────────────────────────────────────────────
+
+    /// `clean == false` だが上書きが全件退避済み（overwrite_recoverable）の copy/move 用 info。
+    fn recoverable_overwrite_info() -> TransferUndoInfo {
+        TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("C:\\src\\a.txt"),
+                PathBuf::from("C:\\dst\\a.txt"),
+            )],
+            clean: false,
+            overwrite_backups: vec![(
+                PathBuf::from("C:\\dst\\a.txt"),
+                PathBuf::from("C:\\$Recycle.Bin\\S-1\\$R9.txt"),
+            )],
+            overwrite_recoverable: true,
+        }
+    }
+
+    #[test]
+    fn recoverable_overwrite_copy_builds_copy_with_backups() {
+        // clean==false でも overwrite_recoverable なら Copy を構築し backups を保持する（#543）。
+        let fs = local_fs();
+        let rec =
+            build_transfer_record(pending_copy(&fs, false), Some(recoverable_overwrite_info()));
+        match &rec {
+            OperationRecord::Copy {
+                overwrite_backups, ..
+            } => assert_eq!(overwrite_backups.len(), 1),
+            other => panic!("expected Copy, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(rec.is_undoable());
+    }
+
+    #[test]
+    fn recoverable_overwrite_move_builds_move_with_backups() {
+        let fs = local_fs();
+        let rec =
+            build_transfer_record(pending_copy(&fs, true), Some(recoverable_overwrite_info()));
+        match &rec {
+            OperationRecord::Move {
+                overwrite_backups, ..
+            } => assert_eq!(overwrite_backups.len(), 1),
+            other => panic!("expected Move, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(rec.is_undoable());
+    }
+
+    #[test]
+    fn unrecoverable_overwrite_is_opaque_even_with_backups() {
+        // overwrite_recoverable == false なら backups があっても可逆化しない（捕捉漏れ等, #543）。
+        let fs = local_fs();
+        let info = TransferUndoInfo {
+            overwrite_recoverable: false,
+            ..recoverable_overwrite_info()
+        };
+        let rec = build_transfer_record(pending_copy(&fs, false), Some(info));
+        assert!(matches!(rec, OperationRecord::Opaque { .. }));
+    }
+
+    #[test]
+    fn redo_overwrite_copy_refreshes_backups() {
+        // 上書き Copy の Redo（再コピー）は旧宛先を新しいごみ箱位置へ退避し直す。次の Undo が
+        // 使えるよう overwrite_backups が再実行で捕捉した新パスへ更新されること（#543）。
+        let mut s = UndoState::default();
+        let fs = local_fs();
+        let stale = OperationRecord::Copy {
+            src_fs: fs.clone(),
+            dest_fs: fs.clone(),
+            dest_dir: PathBuf::from("C:\\dst"),
+            items: vec![(
+                PathBuf::from("C:\\src\\a.txt"),
+                PathBuf::from("C:\\dst\\a.txt"),
+            )],
+            overwrite_backups: vec![(
+                PathBuf::from("C:\\dst\\a.txt"),
+                PathBuf::from("C:\\$Recycle.Bin\\S-1\\$ROLD.txt"),
+            )],
+        };
+        let id = JobId::from_raw(40);
+        s.pending.insert(id, JobHistoryContext::Redo(stale));
+        let fresh = TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("C:\\src\\a.txt"),
+                PathBuf::from("C:\\dst\\a.txt"),
+            )],
+            clean: false,
+            overwrite_backups: vec![(
+                PathBuf::from("C:\\dst\\a.txt"),
+                PathBuf::from("C:\\$Recycle.Bin\\S-1\\$RNEW.txt"),
+            )],
+            overwrite_recoverable: true,
+        };
+
+        s.apply_completion(id, true, Some(fresh));
+
+        match &s.undo_stack[0] {
+            OperationRecord::Copy {
+                overwrite_backups, ..
+            } => assert_eq!(
+                overwrite_backups,
+                &vec![(
+                    PathBuf::from("C:\\dst\\a.txt"),
+                    PathBuf::from("C:\\$Recycle.Bin\\S-1\\$RNEW.txt"),
+                )],
+                "再コピーで捕捉した新しいごみ箱パスへ更新されるべき"
+            ),
+            other => panic!("expected Copy, got {:?}", std::mem::discriminant(other)),
+        }
     }
 
     #[test]

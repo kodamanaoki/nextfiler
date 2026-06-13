@@ -388,7 +388,10 @@ impl FileJob for UndoOverwriteTransferJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        let w = self.dest_fs.as_writable().ok_or_else(unsupported_write_err)?;
+        let w = self
+            .dest_fs
+            .as_writable()
+            .ok_or_else(unsupported_write_err)?;
         // 1. コピー/移動物を除去する（move は src_parent へ戻し、copy は dest をごみ箱送り）。
         if self.is_move {
             let mut conflict = ConflictResolver::new(ctx.ui, self.dests.len() > 1);
