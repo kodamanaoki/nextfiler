@@ -213,12 +213,18 @@ pub trait FileSystem: Send + Sync {
 ///
 /// `src` は出所のトップレベルパス、`dest` は OS が実際に作成した宛先パス
 /// （競合で自動リネームされた場合はリネーム後の実パス）。`overwrote` は既存ファイルを
-/// 上書きしたか（上書きが起きた操作は Undo 対象にしない）。
+/// 上書きしたか。
+///
+/// `trash` は上書きで消えた旧宛先ファイルのごみ箱内パス（#543）。`FOF_ALLOWUNDO` 付き
+/// 転送では上書き時に旧ファイルがごみ箱へ送られ `PostDeleteItem` で捕捉できる。捕捉できた
+/// 場合のみ `Some` で、Undo（上書きリカバリ）が `restore_items` で元の場所へ復元する。
+/// 上書きなし、または捕捉漏れ時は `None`（その項目の上書きは Undo 不可）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferDest {
     pub src: PathBuf,
     pub dest: PathBuf,
     pub overwrote: bool,
+    pub trash: Option<PathBuf>,
 }
 
 /// ネイティブ転送の実宛先を捕捉できる FS の能力（#560）。

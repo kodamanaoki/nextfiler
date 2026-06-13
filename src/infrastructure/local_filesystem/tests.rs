@@ -346,12 +346,15 @@ fn test_copy_items_tracked_reports_dest_without_overwrite() {
     let dest_dir = temp_path.join("dest");
     std::fs::create_dir(&dest_dir).expect("dest dir");
 
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
     let dests = transfer::copy_items_tracked(
         std::slice::from_ref(&file_path),
         &dest_dir,
         None,
         None,
         None,
+        &mut conflict,
     )
     .expect("tracked copy");
 
@@ -383,12 +386,15 @@ fn test_move_items_tracked_reports_dest() {
     let dest_dir = temp_path.join("dest");
     std::fs::create_dir(&dest_dir).expect("dest dir");
 
+    let noop = NoopJobUiDelegate;
+    let mut conflict = ConflictResolver::new(&noop, false);
     let dests = transfer::move_items_tracked(
         std::slice::from_ref(&file_path),
         &dest_dir,
         None,
         None,
         None,
+        &mut conflict,
     )
     .expect("tracked move");
 
@@ -396,6 +402,95 @@ fn test_move_items_tracked_reports_dest() {
     assert!(!dests[0].overwrote);
     assert!(!file_path.exists());
     assert!(dest_dir.join("mv.txt").exists());
+}
+
+/// 上書き確認で常に Skip を返すデリゲート（#543 のスキップ経路テスト用）。
+struct SkipDelegate;
+impl crate::domain::job_ui::JobUiDelegate for SkipDelegate {
+    fn ask_overwrite(
+        &self,
+        _file_name: &str,
+        _multiple: bool,
+    ) -> crate::domain::job_ui::OverwriteChoice {
+        crate::domain::job_ui::OverwriteChoice::Skip
+    }
+}
+
+/// 上書き確認で常に Cancel を返すデリゲート（#543 のキャンセル経路テスト用）。
+struct CancelDelegate;
+impl crate::domain::job_ui::JobUiDelegate for CancelDelegate {
+    fn ask_overwrite(
+        &self,
+        _file_name: &str,
+        _multiple: bool,
+    ) -> crate::domain::job_ui::OverwriteChoice {
+        crate::domain::job_ui::OverwriteChoice::Cancel
+    }
+}
+
+#[test]
+fn copy_tracked_skip_leaves_existing_dest_unchanged() {
+    // 既存宛先に対し上書き確認で Skip を選ぶと、宛先は変更されず転送結果にも含まれない（#543）。
+    // 退避（ごみ箱削除）も発生しないため、従来の上書き確認挙動を保てる。
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("temp");
+    let temp_path = temp_dir.path();
+    let source_dir = temp_path.join("src");
+    std::fs::create_dir(&source_dir).expect("src dir");
+    let dest_dir = temp_path.join("dest");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+    let src = source_dir.join("c.txt");
+    std::fs::write(&src, b"NEW").expect("write src");
+    let dst = dest_dir.join("c.txt");
+    std::fs::write(&dst, b"OLD").expect("write dst");
+
+    let del = SkipDelegate;
+    let mut conflict = ConflictResolver::new(&del, false);
+    let dests = transfer::copy_items_tracked(
+        std::slice::from_ref(&src),
+        &dest_dir,
+        None,
+        None,
+        None,
+        &mut conflict,
+    )
+    .expect("tracked copy");
+
+    // Skip したので宛先は OLD のまま、TransferDest も生成されない。
+    assert_eq!(std::fs::read(&dst).expect("read dst"), b"OLD");
+    assert!(dests.is_empty());
+}
+
+#[test]
+fn copy_tracked_cancel_aborts_operation() {
+    // 上書き確認で Cancel を選ぶと操作全体が中断され OperationCancelled を返す（#543, P1）。
+    // 事前削除・コピーは未実行のため宛先は変更されない（クラウド経路と同じ契約）。
+    let _com = ComGuard::new();
+    let temp_dir = TempDir::new().expect("temp");
+    let temp_path = temp_dir.path();
+    let source_dir = temp_path.join("src");
+    std::fs::create_dir(&source_dir).expect("src dir");
+    let dest_dir = temp_path.join("dest");
+    std::fs::create_dir(&dest_dir).expect("dest dir");
+    let src = source_dir.join("c.txt");
+    std::fs::write(&src, b"NEW").expect("write src");
+    let dst = dest_dir.join("c.txt");
+    std::fs::write(&dst, b"OLD").expect("write dst");
+
+    let del = CancelDelegate;
+    let mut conflict = ConflictResolver::new(&del, false);
+    let result = transfer::copy_items_tracked(
+        std::slice::from_ref(&src),
+        &dest_dir,
+        None,
+        None,
+        None,
+        &mut conflict,
+    );
+
+    // Cancel は操作全体を中断する。宛先は OLD のまま。
+    assert!(matches!(result, Err(AppError::OperationCancelled)));
+    assert_eq!(std::fs::read(&dst).expect("read dst"), b"OLD");
 }
 
 #[test]

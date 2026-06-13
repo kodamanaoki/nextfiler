@@ -129,12 +129,20 @@ impl NativeTrackedTransfer for LocalFileSystem {
         _names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
-        // ローカル FS は Win32 IFileOperation が自前で競合 UI を表示するため delegate は使わない
-        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        // 上書き対象を事前にごみ箱退避する際の上書き確認に使う（#543）。退避で OS 確認が出なく
+        // なるため、ConflictResolver 経由でアプリ側の上書き確認ダイアログを表示する。
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        transfer::copy_items_tracked(srcs, dest, owner, progress_callback, cancellation_token)
+        transfer::copy_items_tracked(
+            srcs,
+            dest,
+            owner,
+            progress_callback,
+            cancellation_token,
+            conflict,
+        )
     }
 
     fn move_items_tracked(
@@ -143,11 +151,18 @@ impl NativeTrackedTransfer for LocalFileSystem {
         _names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
-        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        transfer::move_items_tracked(srcs, dest, owner, progress_callback, cancellation_token)
+        transfer::move_items_tracked(
+            srcs,
+            dest,
+            owner,
+            progress_callback,
+            cancellation_token,
+            conflict,
+        )
     }
 }
 
