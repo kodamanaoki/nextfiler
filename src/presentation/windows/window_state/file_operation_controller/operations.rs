@@ -106,6 +106,37 @@ impl FileOperationController {
         }
     }
 
+    /// delete を投入し、Undo 基盤（#563）へ `ForwardDelete` 文脈を登録する。完了通知の
+    /// ごみ箱内パス（`TransferUndoInfo`）と突き合わせて、捕捉できた削除のみ可逆 Delete を記録する。
+    pub(super) fn submit_delete(
+        state: &mut WindowState,
+        paths: Vec<PathBuf>,
+        names: Vec<String>,
+        active_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        window: HWND,
+    ) {
+        let label = state.ui.current_op_label.take();
+        let pending = crate::presentation::windows::window_state::undo_controller::PendingDelete {
+            fs: active_fs.clone(),
+            paths: paths.clone(),
+            names: names.clone(),
+        };
+        let job_id = state
+            .services
+            .job_manager
+            .as_ref()
+            .and_then(|jm| jm.request_delete_items(paths, names, active_fs, Some(window)));
+        if let Some(id) = job_id {
+            state.ui.processing_tasks_count += 1;
+            if let Some(label) = label {
+                state.ui.pending_op_labels.insert(id, label);
+            }
+            UndoController::register_forward_delete(state, id, pending);
+            PaneController::update_status_bar(state);
+            Self::refresh_active_dialog_label(state);
+        }
+    }
+
     pub(super) fn get_selected_paths(state: &WindowState) -> Vec<PathBuf> {
         match state.ui.layout_state.last_focused_pane {
             FocusedPane::TreeView => {
@@ -238,14 +269,9 @@ impl FileOperationController {
 
         let paths: Vec<PathBuf> = items.into_iter().map(|(path, _)| path).collect();
         state.ui.current_op_label = Some(crate::fl!("progress-operation-delete"));
-        let record = OperationRecord::Delete {
-            fs: active_fs.clone(),
-            paths: paths.clone(),
-            names: names.clone(),
-        };
-        Self::with_job_manager_recorded(state, Some(record), |fs| {
-            fs.request_delete_items(paths, names, active_fs, Some(window))
-        });
+        // Delete の Undo（#563）。完了時にごみ箱内パスの捕捉結果と突き合わせて Delete レコードを
+        // 確定するため、投入時は元 paths/names を `ForwardDelete` 文脈として登録する。
+        Self::submit_delete(state, paths, names, active_fs, window);
         LayoutController::restore_focus(state);
     }
 

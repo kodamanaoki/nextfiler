@@ -1,7 +1,8 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CompressibleFileSystem, FileItem, FileSystem, ListingSink, NativeTrackedTransfer, ProgressInfo,
-    ShellActionFileSystem, TransferDest, WritableFileSystem,
+    CompressibleFileSystem, FileItem, FileSystem, ListingSink, NativeTrackedDelete,
+    NativeTrackedTransfer, ProgressInfo, ShellActionFileSystem, TransferDest, TrashedItem,
+    WritableFileSystem,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -96,6 +97,10 @@ impl FileSystem for LocalFileSystem {
     fn as_native_tracked_transfer(&self) -> Option<&dyn NativeTrackedTransfer> {
         Some(self)
     }
+
+    fn as_native_tracked_delete(&self) -> Option<&dyn NativeTrackedDelete> {
+        Some(self)
+    }
 }
 
 impl ShellActionFileSystem for LocalFileSystem {
@@ -111,8 +116,8 @@ impl ShellActionFileSystem for LocalFileSystem {
         shell_action::show_properties(path, window)
     }
 
-    fn restore_items(&self, _paths: &[PathBuf], _window: Option<isize>) -> Result<(), AppError> {
-        Err(AppError::Unsupported)
+    fn restore_items(&self, paths: &[PathBuf], window: Option<isize>) -> Result<(), AppError> {
+        shell_action::restore_items(paths, window)
     }
 }
 
@@ -143,6 +148,20 @@ impl NativeTrackedTransfer for LocalFileSystem {
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
         transfer::move_items_tracked(srcs, dest, owner, progress_callback, cancellation_token)
+    }
+}
+
+impl NativeTrackedDelete for LocalFileSystem {
+    fn delete_items_tracked(
+        &self,
+        paths: &[PathBuf],
+        // ローカル FS は paths から file_name() で実名を導けるため names は使わない（#467）
+        _names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        crud::delete_items_tracked(paths, owner, progress_callback, cancellation_token)
     }
 }
 

@@ -9,7 +9,7 @@ use windows::{
         System::Com::CoTaskMemFree,
         UI::Shell::{
             IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
-            SIGDN_FILESYSPATH,
+            SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH,
         },
     },
     core::{HRESULT, PCWSTR, Ref, Result, implement},
@@ -84,6 +84,30 @@ impl ProgressSink {
             .push((PathBuf::from(src_path), PathBuf::from(dest_path)));
     }
 
+    /// PostDeleteItem 用: 成功削除の `(元パス, ごみ箱内パス)` を捕捉する（#563）。
+    /// 元パスは `SIGDN_FILESYSPATH`、ごみ箱内アイテムは `restore_items` が再パースして
+    /// undelete verb を実行できる `SIGDN_DESKTOPABSOLUTEPARSING`（ごみ箱内の正規パース名）で取得する。
+    /// トップレベル絞り込みは crud 側が元パスの照合で行う（ここでは全件貯める）。
+    fn capture_delete(
+        &self,
+        src_item: windows::core::Result<&IShellItem>,
+        trash_item: windows::core::Result<&IShellItem>,
+        hr: HRESULT,
+    ) {
+        let Some(cap) = &self.capture else { return };
+        if hr.is_err() {
+            return;
+        }
+        let src_path = Self::get_item_name(src_item);
+        let trash_path = Self::get_display_name_of(trash_item, SIGDN_DESKTOPABSOLUTEPARSING);
+        if src_path.is_empty() || trash_path.is_empty() {
+            return;
+        }
+        cap.captured
+            .borrow_mut()
+            .push((PathBuf::from(src_path), PathBuf::from(trash_path)));
+    }
+
     fn check_cancel(&self) -> Result<()> {
         if let Some(token_ptr) = self.cancellation_token {
             let token = unsafe { &*token_ptr };
@@ -127,10 +151,19 @@ impl ProgressSink {
         }
     }
 
-    // アイテム名を取得するヘルパー
+    // ファイルシステムパス（`SIGDN_FILESYSPATH`）を取得するヘルパー
     fn get_item_name(item: windows::core::Result<&IShellItem>) -> String {
+        Self::get_display_name_of(item, SIGDN_FILESYSPATH)
+    }
+
+    /// 指定した `SIGDN` 形式でアイテムの表示名を取得する。ごみ箱内アイテムは
+    /// `SIGDN_FILESYSPATH` が空を返すことがあるため、復元用には parsing 名を使う（#563）。
+    fn get_display_name_of(
+        item: windows::core::Result<&IShellItem>,
+        kind: windows::Win32::UI::Shell::SIGDN,
+    ) -> String {
         if let Ok(item) = item
-            && let Ok(name_pwstr) = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }
+            && let Ok(name_pwstr) = unsafe { item.GetDisplayName(kind) }
         {
             let name = unsafe { name_pwstr.to_string().unwrap_or_default() };
             unsafe { CoTaskMemFree(Some(name_pwstr.as_ptr() as *const _)) };
@@ -247,10 +280,12 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
     fn PostDeleteItem(
         &self,
         _dwflags: u32,
-        _psiitem: Ref<'_, IShellItem>,
-        _hrdelete: HRESULT,
-        _psinewlycreated: Ref<'_, IShellItem>,
+        psiitem: Ref<'_, IShellItem>,
+        hrdelete: HRESULT,
+        psinewlycreated: Ref<'_, IShellItem>,
     ) -> Result<()> {
+        // ごみ箱送りで作られた新パス（`psinewlycreated`）を捕捉する（Delete の Undo, #563）。
+        self.capture_delete(psiitem.ok(), psinewlycreated.ok(), hrdelete);
         self.check_cancel()
     }
 

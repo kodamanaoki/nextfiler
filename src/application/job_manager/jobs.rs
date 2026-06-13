@@ -272,6 +272,22 @@ impl FileJob for DeleteJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // ごみ箱内の新パスを捕捉できる FS（ローカル）は tracked 経由で削除し、Undo 基盤（#563）
+        // 向けに `(元パス, ごみ箱内パス)` を `transfer_undo` へ載せる。全件捕捉できたときのみ可逆。
+        if let Some(tracked) = self.fs.as_native_tracked_delete() {
+            let trashed = tracked.delete_items_tracked(
+                &self.paths,
+                Some(&self.names),
+                self.hwnd,
+                Some(ctx.progress),
+                Some(ctx.cancellation_token),
+            )?;
+            let clean = trashed.len() == self.paths.len();
+            let items = trashed.into_iter().map(|t| (t.src, t.trash)).collect();
+            *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo { items, clean });
+            return Ok(());
+        }
+        // 捕捉非対応の FS（クラウド等）は従来削除（Undo 対象外）。
         self.fs
             .as_writable()
             .map(|w| {

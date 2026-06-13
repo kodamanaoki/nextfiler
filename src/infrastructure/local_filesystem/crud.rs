@@ -157,10 +157,53 @@ pub fn delete_items(
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), AppError> {
+    delete_items_inner(paths, owner, progress_callback, cancellation_token, false).map(|_| ())
+}
+
+/// Delete の Undo 基盤（#563）向け: ごみ箱送りしつつ、トップレベル項目ごとの
+/// `(元パス, ごみ箱内パス)` を捕捉して返す。ごみ箱内パスは復元（undelete verb）の鍵になる。
+pub fn delete_items_tracked(
+    paths: &[PathBuf],
+    owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<crate::domain::file_system::TrashedItem>, AppError> {
+    delete_items_inner(paths, owner, progress_callback, cancellation_token, true)
+}
+
+/// `delete_items` / `delete_items_tracked` の共通実装。`capture` が true のとき、
+/// ProgressSink でごみ箱内の新パスを捕捉し、トップレベル項目の元パスと突き合わせて
+/// `Vec<TrashedItem>` を返す（配下項目の Post イベントは元パス照合で除外される）。
+fn delete_items_inner(
+    paths: &[PathBuf],
+    owner: Option<isize>,
+    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
+    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    capture: bool,
+) -> Result<Vec<crate::domain::file_system::TrashedItem>, AppError> {
+    use crate::infrastructure::local_filesystem::progress_sink::TransferCapture;
+    use crate::infrastructure::local_filesystem::transfer::match_key;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     let paths: Vec<PathBuf> = paths
         .iter()
         .map(|p| crate::domain::virtual_path::normalize_path_buf(p))
         .collect();
+
+    // capture 時のみ: トップレベル項目の照合キーを削除前にスナップショットする
+    // （削除で出所が消える前に長形化しておくと、捕捉側の元パスと一致する）。
+    let src_keys: Vec<(PathBuf, String)> = if capture {
+        paths.iter().map(|p| (p.clone(), match_key(p))).collect()
+    } else {
+        Vec::new()
+    };
+
+    let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
+    let delete_capture = capture.then(|| TransferCapture {
+        captured: captured.clone(),
+    });
+
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
         .unwrap_or(HWND(std::ptr::null_mut()));
@@ -181,11 +224,12 @@ pub fn delete_items(
             let p: *const (dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync) = cb;
             std::mem::transmute(p)
         });
-        let sink: IFileOperationProgressSink = ProgressSink::new(cancel_ptr, cb_ptr).into();
+        let sink: IFileOperationProgressSink =
+            ProgressSink::with_capture(cancel_ptr, cb_ptr, delete_capture).into();
         file_op.Advise(&sink).unwrap_or(0)
     };
 
-    for path in paths {
+    for path in &paths {
         let path_str = path.to_string_lossy();
         let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
         unsafe {
@@ -212,7 +256,38 @@ pub fn delete_items(
             return Err(AppError::Io(e.into()));
         }
     }
-    Ok(())
+
+    if !capture {
+        return Ok(Vec::new());
+    }
+
+    let captured = captured.borrow();
+    Ok(build_trashed_items(src_keys, &captured))
+}
+
+/// `src_keys`（削除前スナップショット）と `captured`（全 PostDeleteItem の元パス・ごみ箱内パス）
+/// から、トップレベル項目ごとの `TrashedItem` を組む。照合は `match_key`（長形・小文字）で行い、
+/// 配下項目はどのトップレベル `src_key` とも一致しないため除外される。ごみ箱内パスを捕捉
+/// できなかった項目（恒久削除等）は結果から落とす（呼び出し側が件数で可逆性を判定する）。
+fn build_trashed_items(
+    src_keys: Vec<(PathBuf, String)>,
+    captured: &[(PathBuf, PathBuf)],
+) -> Vec<crate::domain::file_system::TrashedItem> {
+    use crate::domain::file_system::TrashedItem;
+    use crate::infrastructure::local_filesystem::transfer::match_key;
+
+    src_keys
+        .into_iter()
+        .filter_map(|(src, key)| {
+            captured
+                .iter()
+                .find(|(csrc, _)| match_key(csrc) == key)
+                .map(|(_, trash)| TrashedItem {
+                    src,
+                    trash: trash.clone(),
+                })
+        })
+        .collect()
 }
 
 pub fn update_timestamps(
@@ -264,4 +339,61 @@ pub fn update_timestamps(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 合成パス（非存在）の照合キーは match_key のフォールバック（小文字化）になる。
+    // 捕捉側も同じ match_key を通すため一致する（transfer::build_outcomes のテストと同方針）。
+    #[test]
+    fn build_trashed_items_pairs_top_level_with_trash() {
+        let src_keys = vec![(
+            PathBuf::from("C:\\a.txt"),
+            crate::infrastructure::local_filesystem::transfer::match_key(&PathBuf::from(
+                "C:\\a.txt",
+            )),
+        )];
+        let captured = vec![(
+            PathBuf::from("C:\\a.txt"),
+            PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
+        )];
+        let out = build_trashed_items(src_keys, &captured);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].src, PathBuf::from("C:\\a.txt"));
+        assert_eq!(out[0].trash, PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"));
+    }
+
+    #[test]
+    fn build_trashed_items_drops_uncaptured() {
+        // ごみ箱内パスを捕捉できなかった（恒久削除等）トップレベル項目は結果から落ちる。
+        let key = crate::infrastructure::local_filesystem::transfer::match_key(&PathBuf::from(
+            "C:\\a.txt",
+        ));
+        let src_keys = vec![(PathBuf::from("C:\\a.txt"), key)];
+        let out = build_trashed_items(src_keys, &[]);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn build_trashed_items_ignores_descendants() {
+        // 配下項目の Post イベントはトップレベル src と一致しないため除外される。
+        let key =
+            crate::infrastructure::local_filesystem::transfer::match_key(&PathBuf::from("C:\\dir"));
+        let src_keys = vec![(PathBuf::from("C:\\dir"), key)];
+        let captured = vec![
+            (
+                PathBuf::from("C:\\dir"),
+                PathBuf::from("C:\\$Recycle.Bin\\x\\$R1"),
+            ),
+            (
+                PathBuf::from("C:\\dir\\child.txt"),
+                PathBuf::from("C:\\$Recycle.Bin\\x\\$R1\\child.txt"),
+            ),
+        ];
+        let out = build_trashed_items(src_keys, &captured);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].trash, PathBuf::from("C:\\$Recycle.Bin\\x\\$R1"));
+    }
 }
