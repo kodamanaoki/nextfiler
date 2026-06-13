@@ -82,6 +82,7 @@ pub fn copy_items(
         cancellation_token,
         TransferMode::Copy,
         false,
+        None,
     )
     .map(|_| ())
 }
@@ -101,17 +102,20 @@ pub fn move_items(
         cancellation_token,
         TransferMode::Move,
         false,
+        None,
     )
     .map(|_| ())
 }
 
 /// Undo 基盤（#560）向け: copy しつつトップレベル項目の実宛先と上書き有無を返す。
+#[allow(clippy::too_many_arguments)]
 pub fn copy_items_tracked(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    conflict: &mut crate::domain::job_ui::ConflictResolver,
 ) -> Result<Vec<TransferDest>, AppError> {
     transfer_items(
         srcs,
@@ -121,16 +125,19 @@ pub fn copy_items_tracked(
         cancellation_token,
         TransferMode::Copy,
         true,
+        Some(conflict),
     )
 }
 
 /// Undo 基盤（#560）向け: move しつつトップレベル項目の実宛先と上書き有無を返す。
+#[allow(clippy::too_many_arguments)]
 pub fn move_items_tracked(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    conflict: &mut crate::domain::job_ui::ConflictResolver,
 ) -> Result<Vec<TransferDest>, AppError> {
     transfer_items(
         srcs,
@@ -140,11 +147,13 @@ pub fn move_items_tracked(
         cancellation_token,
         TransferMode::Move,
         true,
+        Some(conflict),
     )
 }
 
 /// copy/move の共通実装。`capture` が true のとき、ProgressSink でトップレベル項目の
 /// 実宛先を捕捉し、事前存在スナップショットと突き合わせて `Vec<TransferDest>` を返す。
+#[allow(clippy::too_many_arguments)]
 fn transfer_items(
     srcs: &[PathBuf],
     dest: &Path,
@@ -153,6 +162,7 @@ fn transfer_items(
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     mode: TransferMode,
     capture: bool,
+    mut conflict: Option<&mut crate::domain::job_ui::ConflictResolver>,
 ) -> Result<Vec<TransferDest>, AppError> {
     let srcs: Vec<PathBuf> = srcs
         .iter()
@@ -187,6 +197,59 @@ fn transfer_items(
     let transfer_capture = capture.then(|| TransferCapture {
         captured: captured.clone(),
     });
+
+    // #543: capture 時、上書きが起きる既存宛先について事前にアプリ側で上書き確認を出す
+    // （ネイティブ経路でも従来の OS 確認に相当するダイアログを ConflictResolver 経由で表示し、
+    // 機能後退を防ぐ）。「上書き」を選んだ宛先のみ copy 前にごみ箱へ明示削除してトラッシュを
+    // 捕捉し（Win32 の上書きでは PostDeleteItem が発火せず旧ファイルがごみ箱に行かないため、
+    // 明示削除で確実に退避する）、「スキップ」は転送対象から除外する。削除後は宛先が消えるので
+    // 衝突なくコピーでき、捕捉トラッシュを Undo の復元元に使う。
+    let mut copy_srcs: Vec<PathBuf> = Vec::new();
+    let mut to_backup: Vec<PathBuf> = Vec::new();
+    let mut skipped_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if capture {
+        for item in &intended {
+            if item.pre_existed {
+                let name = item
+                    .intended_dest
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                // 確認先（ConflictResolver）があれば上書き確認を出す。無ければ従来どおり上書き。
+                let overwrite = conflict.as_deref_mut().is_none_or(|c| {
+                    c.resolve(&name) == crate::domain::job_ui::ConflictResolution::Overwrite
+                });
+                if overwrite {
+                    to_backup.push(item.intended_dest.clone());
+                    copy_srcs.push(item.src.clone());
+                } else {
+                    skipped_keys.insert(item.src_key.clone());
+                }
+            } else {
+                copy_srcs.push(item.src.clone());
+            }
+        }
+    } else {
+        copy_srcs = srcs.clone();
+    }
+    let overwrite_backups: Vec<crate::domain::file_system::TrashedItem> = if to_backup.is_empty() {
+        Vec::new()
+    } else {
+        // 退避（ごみ箱削除）に失敗しても転送自体は続行する。捕捉できなかった上書きは
+        // backups が空のままになり、Undo 基盤側で非可逆（Opaque）にフォールバックする（#543）。
+        super::crud::delete_items_tracked(&to_backup, owner, progress_callback, cancellation_token)
+            .unwrap_or_default()
+    };
+
+    // 転送対象が無い（全項目スキップ等）場合は IFileOperation を実行しない。操作ゼロで
+    // PerformOperations を呼ぶと E_UNEXPECTED で失敗するため、ここで空の結果を返す（#543）。
+    if copy_srcs.is_empty() {
+        let kept: Vec<IntendedItem> = intended
+            .into_iter()
+            .filter(|i| !skipped_keys.contains(&i.src_key))
+            .collect();
+        return Ok(build_outcomes(kept, &[], &overwrite_backups));
+    }
 
     let owner_hwnd = owner
         .map(|h| HWND(h as *mut _))
@@ -229,7 +292,7 @@ fn transfer_items(
         let dst_item: IShellItem = SHCreateItemFromParsingName(PCWSTR(dst_wide.as_ptr()), None)
             .map_err(|e| AppError::Io(e.into()))?;
 
-        for src in &srcs {
+        for src in &copy_srcs {
             let src_str = src.to_string_lossy();
             let src_wide: Vec<u16> = src_str.encode_utf16().chain(std::iter::once(0)).collect();
             if let Ok(src_item) = SHCreateItemFromParsingName::<
@@ -267,8 +330,13 @@ fn transfer_items(
     }
 
     // 捕捉した実宛先と事前存在スナップショットを突き合わせて TransferDest を組み立てる。
+    // スキップを選んだ項目は転送していないため intended から除外する（#543）。
     let captured = captured.borrow();
-    Ok(build_outcomes(intended, &captured))
+    let kept: Vec<IntendedItem> = intended
+        .into_iter()
+        .filter(|i| !skipped_keys.contains(&i.src_key))
+        .collect();
+    Ok(build_outcomes(kept, &captured, &overwrite_backups))
 }
 
 /// `intended`（実行前スナップショット）と `captured`（全 Post イベントの src・実宛先）から
@@ -288,13 +356,15 @@ fn transfer_items(
 fn build_outcomes(
     intended: Vec<IntendedItem>,
     captured: &[(PathBuf, PathBuf)],
+    backups: &[crate::domain::file_system::TrashedItem],
 ) -> Vec<TransferDest> {
-    // 上書きで消えた旧宛先のごみ箱パスを `dest_key` で引く。削除ペアは第 1 要素が宛先パス。
+    // 上書きの前にごみ箱へ明示退避した旧宛先のトラッシュパスを dest_key で引く（#543）。
+    // 退避は `delete_items_tracked` で行い、`TrashedItem.src` が旧宛先パス、`trash` がごみ箱内パス。
     let find_trash = |dest_key: &str| -> Option<PathBuf> {
-        captured
+        backups
             .iter()
-            .find(|(csrc, _)| match_key(csrc) == dest_key)
-            .map(|(_, trash)| trash.clone())
+            .find(|t| match_key(&t.src) == dest_key)
+            .map(|t| t.trash.clone())
     };
     intended
         .into_iter()
@@ -408,7 +478,7 @@ mod tests {
         // 事前存在なし＆実宛先が想定どおり → overwrote=false。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
         let captured = vec![(PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
-        let out = build_outcomes(items, &captured);
+        let out = build_outcomes(items, &captured, &[]);
         assert_eq!(out.len(), 1);
         assert!(!out[0].overwrote);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\a.txt"));
@@ -419,23 +489,20 @@ mod tests {
         // 事前存在あり＆実宛先＝想定宛先 → overwrote=true（OS が置換した）。大文字小文字差は無視。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
         let captured = vec![(PathBuf::from("c:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
-        let out = build_outcomes(items, &captured);
+        let out = build_outcomes(items, &captured, &[]);
         assert!(out[0].overwrote);
     }
 
     #[test]
     fn build_outcomes_overwrite_captures_trash_path() {
-        // 上書き時、PostDeleteItem 由来の削除ペア (旧 dest → ごみ箱パス) が captured に混在する。
-        // 削除ペアは第 1 要素が dest なので dest_key で識別し trash に引き当てる（#543）。
+        // 上書き前に明示削除した旧宛先のごみ箱パスを backups から dest_key で引き当てる（#543）。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
-        let captured = vec![
-            (PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt")),
-            (
-                PathBuf::from("C:\\d\\a.txt"),
-                PathBuf::from("C:\\$Recycle.Bin\\S-1\\$R0.txt"),
-            ),
-        ];
-        let out = build_outcomes(items, &captured);
+        let captured = vec![(PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
+        let backups = vec![crate::domain::file_system::TrashedItem {
+            src: PathBuf::from("C:\\d\\a.txt"),
+            trash: PathBuf::from("C:\\$Recycle.Bin\\S-1\\$R0.txt"),
+        }];
+        let out = build_outcomes(items, &captured, &backups);
         assert!(out[0].overwrote);
         assert_eq!(
             out[0].trash,
@@ -448,7 +515,7 @@ mod tests {
         // 上書きだが削除ペア未捕捉（ごみ箱非経由・捕捉漏れ）なら trash=None で可逆化不可（#543）。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", true)];
         let captured = vec![(PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
-        let out = build_outcomes(items, &captured);
+        let out = build_outcomes(items, &captured, &[]);
         assert!(out[0].overwrote);
         assert!(out[0].trash.is_none());
     }
@@ -458,7 +525,7 @@ mod tests {
         // 上書きなしは trash を引かない（#543）。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
         let captured = vec![(PathBuf::from("C:\\s\\a.txt"), PathBuf::from("C:\\d\\a.txt"))];
-        let out = build_outcomes(items, &captured);
+        let out = build_outcomes(items, &captured, &[]);
         assert!(!out[0].overwrote);
         assert!(out[0].trash.is_none());
     }
@@ -471,7 +538,7 @@ mod tests {
             PathBuf::from("C:\\s\\a.txt"),
             PathBuf::from("C:\\d\\a (2).txt"),
         )];
-        let out = build_outcomes(items, &captured);
+        let out = build_outcomes(items, &captured, &[]);
         assert!(!out[0].overwrote);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\a (2).txt"));
     }
@@ -480,7 +547,7 @@ mod tests {
     fn build_outcomes_missing_capture_is_unclean() {
         // 捕捉漏れ（成功したが Post コールバック未到達）は安全側で overwrote=true。
         let items = vec![intended("C:\\s\\a.txt", "C:\\d\\a.txt", false)];
-        let out = build_outcomes(items, &[]);
+        let out = build_outcomes(items, &[], &[]);
         assert!(out[0].overwrote);
     }
 
@@ -495,7 +562,7 @@ mod tests {
                 PathBuf::from("C:\\d\\dir\\child.txt"),
             ),
         ];
-        let out = build_outcomes(items, &captured);
+        let out = build_outcomes(items, &captured, &[]);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].dest, PathBuf::from("C:\\d\\dir"));
     }

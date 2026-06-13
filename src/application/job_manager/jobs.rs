@@ -84,14 +84,16 @@ impl TransferUndoAccumulator {
         }
     }
 
-    /// 上書き発生（ストリーミング側の競合上書き）を反映し、結果を `ctx` へ書き出す。
+    /// 上書き発生を反映し、結果を `ctx` へ書き出す。
     fn finish(mut self, conflict: &ConflictResolver, ctx: &JobContext) {
         if conflict.overwrote() {
-            // ストリーミング経路の上書きは旧ファイルがごみ箱へ行かず退避できない（#543）。
+            // 上書きが起きた操作は完全コピーではない（clean=false）。ただし可逆化可否は
+            // overwrite_backups の有無で判断する（ネイティブ経路は事前退避済みなので可逆、
+            // ストリーミング経路は backups が空のため後段の条件で自然に非可逆になる, #543）。
             self.clean = false;
-            self.overwrite_unrecoverable = true;
         }
-        // clean==false の唯一の原因が「捕捉済みの上書き」のときだけ可逆化する（#543）。
+        // clean==false の原因が「退避済みの上書きのみ」（他の非可逆要因なし、かつ捕捉漏れ上書き
+        // なし、かつ backups あり）のときだけ可逆化する（#543）。
         let overwrite_recoverable = !self.clean
             && !self.non_overwrite_unclean
             && !self.overwrite_unrecoverable
