@@ -18,7 +18,8 @@ mod jobs;
 pub use jobs::{
     ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob, DeleteJob,
     DuplicateJob, ExtractJob, FileJob, JobContext, JobLane, ListDirectoryJob, MoveJob, RenameJob,
-    RestoreItemsJob, RoleResolveJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
+    RestoreItemsJob, RoleResolveJob, TreeExpansionJob, TreeExpansionProducer,
+    UndoOverwriteTransferJob, UpdateTimestampsJob,
 };
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
@@ -502,6 +503,34 @@ impl JobManager {
         Some(self.submit(Box::new(RestoreItemsJob {
             paths,
             fs,
+            hwnd: hwnd.map(|h| h.0 as isize),
+        })))
+    }
+
+    /// 上書きを伴った copy/move の Undo を投入する（#543）。コピー/移動物の除去（`is_move` なら
+    /// `dests` を `src_parent` へ戻し、それ以外は `dests` をごみ箱送り）後に、退避した旧宛先
+    /// （`trashes`）をごみ箱から元の場所へ復元する 2 段階を 1 ジョブで順序保証して実行する。
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_undo_overwrite_transfer(
+        &self,
+        is_move: bool,
+        dests: Vec<PathBuf>,
+        names: Vec<String>,
+        src_parent: PathBuf,
+        dest_fs: Arc<dyn FileSystem>,
+        trashes: Vec<PathBuf>,
+        hwnd: Option<HWND>,
+    ) -> Option<JobId> {
+        if dests.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(UndoOverwriteTransferJob {
+            is_move,
+            dests,
+            names,
+            src_parent,
+            dest_fs,
+            trashes,
             hwnd: hwnd.map(|h| h.0 as isize),
         })))
     }

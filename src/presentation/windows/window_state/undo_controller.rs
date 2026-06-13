@@ -74,6 +74,9 @@ pub enum OperationRecord {
         dest_fs: Arc<dyn FileSystem>,
         dest_dir: PathBuf,
         items: Vec<(PathBuf, PathBuf)>,
+        /// 上書きで退避した旧宛先の `(dest, ごみ箱内パス)`（#543）。Undo で dest 除去後に復元する。
+        /// 空なら上書きなし（従来の #560 経路）。
+        overwrite_backups: Vec<(PathBuf, PathBuf)>,
     },
     /// 上書きなしの移動。`src_parent` は出所ディレクトリ（投入時に捕捉した Undo の戻し先）。
     /// Undo = `dest` 群を `src_parent` へ move（元の場所へ戻す）。Redo = `src` 群を `dest_dir` へ。
@@ -85,6 +88,9 @@ pub enum OperationRecord {
         dest_dir: PathBuf,
         items: Vec<(PathBuf, PathBuf)>,
         src_parent: PathBuf,
+        /// 上書きで退避した旧宛先の `(dest, ごみ箱内パス)`（#543）。Undo で dest を src_parent へ
+        /// 戻した後に復元する。空なら上書きなし（従来の #560/#542 経路）。
+        overwrite_backups: Vec<(PathBuf, PathBuf)>,
     },
     /// 記録のみ（現状 Undo 不可）。種別は `op_type` で保持し将来の reverse 実装で拡張する。
     Opaque { op_type: usize },
@@ -187,6 +193,11 @@ fn file_names(paths: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
+/// 上書き退避 `(dest, ごみ箱内パス)` 群から、復元に渡すごみ箱内パスだけを取り出す（#543）。
+fn backup_trashes(backups: &[(PathBuf, PathBuf)]) -> Vec<PathBuf> {
+    backups.iter().map(|(_, trash)| trash.clone()).collect()
+}
+
 /// move の Undo の戻し先となる「コピー元ディレクトリ」を FS 境界形で決める（#542）。
 ///
 /// 選択経路でコピー元の親が異なる:
@@ -231,12 +242,14 @@ fn build_transfer_record(
     let Some(info) = undo_info else {
         return opaque;
     };
-    // 完全コピー＆上書きゼロ、かつ宛先が判明していること。
-    if !info.clean || info.items.is_empty() {
+    // 完全コピー＆上書きゼロ（clean）か、上書きが全件退避済みで可逆（overwrite_recoverable,
+    // #543）のいずれかで、かつ宛先が判明していること。部分失敗・捕捉漏れ等は記録のみ。
+    if (!info.clean && !info.overwrite_recoverable) || info.items.is_empty() {
         return opaque;
     }
 
     let items = info.items;
+    let overwrite_backups = info.overwrite_backups;
     let same_fs = is_same_filesystem(pt.src_fs.as_ref(), pt.dest_fs.as_ref());
     if pt.is_move {
         // 同一 FS（#560）はごみ箱能力（ローカル）を要件とする。FS跨ぎ（#542）は逆 move が
@@ -254,6 +267,7 @@ fn build_transfer_record(
             // 戻し先は投入時に捕捉した実ディレクトリ。ID ベース FS（GD）でも親フォルダを
             // 正しく指すため、cloud→local 方向の Undo でも元の場所へ復元できる（#542）。
             src_parent: pt.src_dir,
+            overwrite_backups,
         }
     } else {
         // copy の Undo は生成した dest をごみ箱送りするため、同一 FS かつごみ箱能力
@@ -266,6 +280,7 @@ fn build_transfer_record(
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
+            overwrite_backups,
         }
     }
 }
@@ -478,30 +493,64 @@ impl UndoController {
             OperationRecord::Delete {
                 fs, trash_paths, ..
             } => jm.request_restore_items(trash_paths.clone(), fs.clone(), hwnd),
-            // Copy の Undo: 生成した dest 群をごみ箱送り。
-            OperationRecord::Copy { dest_fs, items, .. } => {
+            // Copy の Undo: 生成した dest 群をごみ箱送り。上書きを伴った場合（overwrite_backups
+            // あり）は、ごみ箱送り後に退避した旧宛先を復元する複合ジョブを使う（#543）。
+            OperationRecord::Copy {
+                dest_fs,
+                items,
+                overwrite_backups,
+                ..
+            } => {
                 let dests: Vec<PathBuf> = items.iter().map(|(_, dest)| dest.clone()).collect();
                 let names = file_names(&dests);
-                jm.request_delete_items(dests, names, dest_fs.clone(), hwnd)
+                if overwrite_backups.is_empty() {
+                    jm.request_delete_items(dests, names, dest_fs.clone(), hwnd)
+                } else {
+                    let trashes = backup_trashes(overwrite_backups);
+                    jm.request_undo_overwrite_transfer(
+                        false,
+                        dests,
+                        names,
+                        PathBuf::new(),
+                        dest_fs.clone(),
+                        trashes,
+                        hwnd,
+                    )
+                }
             }
-            // Move の Undo: dest 群を出所の親（src_parent）へ戻す。
+            // Move の Undo: dest 群を出所の親（src_parent）へ戻す。上書きを伴った場合は
+            // 戻した後に退避した旧宛先を復元する複合ジョブを使う（#543）。
             OperationRecord::Move {
                 src_fs,
                 dest_fs,
                 items,
                 src_parent,
+                overwrite_backups,
                 ..
             } => {
                 let dests: Vec<PathBuf> = items.iter().map(|(_, dest)| dest.clone()).collect();
                 let names = file_names(&dests);
-                jm.request_move_items(
-                    dests,
-                    names,
-                    dest_fs.clone(),
-                    src_parent.clone(),
-                    src_fs.clone(),
-                    hwnd,
-                )
+                if overwrite_backups.is_empty() {
+                    jm.request_move_items(
+                        dests,
+                        names,
+                        dest_fs.clone(),
+                        src_parent.clone(),
+                        src_fs.clone(),
+                        hwnd,
+                    )
+                } else {
+                    let trashes = backup_trashes(overwrite_backups);
+                    jm.request_undo_overwrite_transfer(
+                        true,
+                        dests,
+                        names,
+                        src_parent.clone(),
+                        dest_fs.clone(),
+                        trashes,
+                        hwnd,
+                    )
+                }
             }
             OperationRecord::Opaque { .. } => None,
         });
@@ -551,6 +600,7 @@ impl UndoController {
                 dest_fs,
                 dest_dir,
                 items,
+                ..
             } => {
                 let srcs: Vec<PathBuf> = items.iter().map(|(src, _)| src.clone()).collect();
                 let names = file_names(&srcs);
@@ -762,6 +812,8 @@ mod tests {
                 PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
             )],
             clean: true,
+            overwrite_backups: Vec::new(),
+            overwrite_recoverable: false,
         };
         let rec = build_delete_record(pd, Some(info));
         match &rec {
@@ -791,6 +843,8 @@ mod tests {
                 PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
             )],
             clean: false,
+            overwrite_backups: Vec::new(),
+            overwrite_recoverable: false,
         };
         let rec = build_delete_record(pd, Some(info));
         assert!(matches!(rec, OperationRecord::Delete { .. }));
@@ -830,6 +884,8 @@ mod tests {
                 PathBuf::from("C:\\$Recycle.Bin\\x\\$RNEW.txt"),
             )],
             clean: true,
+            overwrite_backups: Vec::new(),
+            overwrite_recoverable: false,
         };
 
         s.apply_completion(id, true, Some(fresh));
@@ -868,6 +924,8 @@ mod tests {
                 PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
             )],
             clean: true,
+            overwrite_backups: Vec::new(),
+            overwrite_recoverable: false,
         };
 
         s.apply_completion(id, true, Some(info));
@@ -902,6 +960,8 @@ mod tests {
                 PathBuf::from("C:\\dst\\a.txt"),
             )],
             clean: true,
+            overwrite_backups: Vec::new(),
+            overwrite_recoverable: false,
         }
     }
 
@@ -1097,6 +1157,8 @@ mod tests {
                 PathBuf::from("C:\\dst\\a.txt"),
             )],
             clean: true,
+            overwrite_backups: Vec::new(),
+            overwrite_recoverable: false,
         };
         let pt = PendingTransfer {
             is_move: true,
