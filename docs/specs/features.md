@@ -14,6 +14,8 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 | **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox（iCloud 等は未対応） |
 | **ネットワーク**         | SMB（FTP / HTTP 等は未対応）                              |
 
+各ストレージの詳細仕様: [SharePoint](filesystem/sharepoint.md) / [OneDrive](filesystem/onedrive.md) / [Google Drive](filesystem/google_drive.md) / [Dropbox](filesystem/dropbox.md) / [SMB](filesystem/smb.md) / [パスの扱い](filesystem/path_handling.md)
+
 ---
 
 ## 2. 非同期ファイル操作の実行モデル
