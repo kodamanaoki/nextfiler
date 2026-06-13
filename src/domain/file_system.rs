@@ -195,6 +195,13 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// 削除時に「ごみ箱内に作られた新パス」を捕捉できる FS を返す。Delete の Undo
+    /// （ごみ箱からの復元, #563）が復元対象のシェルパスを知るために使う。既定 `None`
+    /// （捕捉不可＝その削除は Undo 対象外）。ごみ箱を持つローカル FS のみ Some を返す。
+    fn as_native_tracked_delete(&self) -> Option<&dyn NativeTrackedDelete> {
+        None
+    }
+
     /// VirtualPath を補完して返す。デフォルトはそのまま返す。
     /// Google Drive など、パスに親情報が必要な FS がオーバーライドする。
     fn resolve_virtual_path(&self, path: VirtualPath) -> VirtualPath {
@@ -243,6 +250,33 @@ pub trait NativeTrackedTransfer: Send + Sync {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError>;
+}
+
+/// 削除時にごみ箱内の新パスを捕捉できる FS の能力（#563）。
+///
+/// `delete_items` と同じ削除を行いつつ、トップレベル項目ごとに `(元パス, ごみ箱内パス)` を
+/// 返す。Delete の Undo 基盤がこの結果からごみ箱内シェルパスへ `restore_items`（undelete
+/// verb）を実行する。元パスでは復元できない（消えているため）ので、捕捉したごみ箱内パスが
+/// 復元の鍵になる。引数の意味は [`WritableFileSystem::delete_items`] と同じ。
+pub trait NativeTrackedDelete: Send + Sync {
+    fn delete_items_tracked(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Vec<TrashedItem>, AppError>;
+}
+
+/// 削除でごみ箱に送られたトップレベル項目 1 件の捕捉結果（#563）。
+///
+/// `src` は削除した元パス（Redo の再削除・進捗表示に使う）、`trash` は OS がごみ箱内に
+/// 作成したシェルパス（Undo の復元に使う。`restore_items` が再パースできる形式）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashedItem {
+    pub src: PathBuf,
+    pub trash: PathBuf,
 }
 
 /// OS シェルのアクション（実行、プロパティ表示など）を実行するための能力

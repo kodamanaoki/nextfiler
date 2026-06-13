@@ -58,11 +58,14 @@ pub enum OperationRecord {
         name: String,
         kind: CreateKind,
     },
-    /// 削除（ごみ箱送り）。Undo = `restore_items` で復元。Redo = 再度ごみ箱送り。
+    /// 削除（ごみ箱送り）。Undo = `trash_paths`（ごみ箱内パス）へ `restore_items` で復元。
+    /// Redo = 元 `paths` を再度ごみ箱送り。`trash_paths` は削除時に捕捉したごみ箱内シェルパスで、
+    /// 空（捕捉漏れ／恒久削除／クラウド）のときは Undo 不可（記録のみ。#563）。
     Delete {
         fs: Arc<dyn FileSystem>,
         paths: Vec<PathBuf>,
         names: Vec<String>,
+        trash_paths: Vec<PathBuf>,
     },
     /// 同一 FS・上書きなしのコピー（#560）。`items` はトップレベルの `(src, dest)` 対。
     /// Undo = 生成した `dest` 群をごみ箱送り。Redo = `src` 群を `dest_dir` へ再コピー。
@@ -98,10 +101,13 @@ impl OperationRecord {
             OperationRecord::Rename { fs, .. } | OperationRecord::Create { fs, .. } => {
                 fs.as_shell_actionable().is_some()
             }
-            // Delete の Undo（ごみ箱からの復元）は、削除時にごみ箱内の新パスを捕捉する基盤が
-            // 未実装のため Phase 1 では不可（元パスでは `ShellFileSystem::restore_items` が復元
-            // できない）。記録は残し厳密逆順は保つ。真の delete-undo は #563 で対応する。
-            OperationRecord::Delete { .. } => false,
+            // Delete の Undo（ごみ箱からの復元）は、削除時に捕捉したごみ箱内パス（`trash_paths`）
+            // へ `restore_items`（undelete verb）を実行する（#563）。捕捉できた（＝ごみ箱送りに
+            // 成功した）かつ復元能力を持つローカル FS のときのみ可逆。捕捉漏れ／恒久削除／クラウドは
+            // `trash_paths` が空になり Undo 不可（記録のみ・厳密逆順は維持）。
+            OperationRecord::Delete {
+                fs, trash_paths, ..
+            } => !trash_paths.is_empty() && fs.as_shell_actionable().is_some(),
             // Copy/Move は可逆条件を満たしたときのみ構築されるため常に Undo 可能（#560）。
             OperationRecord::Copy { .. } | OperationRecord::Move { .. } => true,
             OperationRecord::Opaque { .. } => false,
@@ -120,6 +126,52 @@ pub struct PendingTransfer {
     /// アクティブペインの現在パスを捕捉したもの。`src.parent()` 由来だと ID ベース FS（GD,
     /// `gdrive://{id}`）で親フォルダを導けず cloud→local の復元が壊れるため、実ディレクトリを保持する。
     pub src_dir: PathBuf,
+}
+
+/// delete 投入時に保持し、完了通知の `TransferUndoInfo`（捕捉したごみ箱内パス）と突き合わせて
+/// Delete レコードを確定するための文脈（#563）。元 `paths`/`names` は Redo の再削除・進捗表示に使う。
+pub struct PendingDelete {
+    pub fs: Arc<dyn FileSystem>,
+    pub paths: Vec<PathBuf>,
+    pub names: Vec<String>,
+}
+
+/// `PendingDelete` と完了時の `TransferUndoInfo` から Delete レコードを確定する（#563）。
+///
+/// 削除時に全トップレベル項目のごみ箱内パスを捕捉でき（`clean`）、復元能力を持つローカル FS の
+/// ときのみ可逆な `trash_paths` を載せる。捕捉漏れ／恒久削除／クラウドは `trash_paths` を空にし、
+/// 記録のみ・Undo 不可とする（厳密逆順は維持）。WindowState を介さない純粋ロジック。
+fn build_delete_record(pd: PendingDelete, undo_info: Option<TransferUndoInfo>) -> OperationRecord {
+    let trash_paths = match undo_info {
+        Some(info) if info.clean && pd.fs.as_shell_actionable().is_some() => {
+            info.items.into_iter().map(|(_, trash)| trash).collect()
+        }
+        _ => Vec::new(),
+    };
+    OperationRecord::Delete {
+        fs: pd.fs,
+        paths: pd.paths,
+        names: pd.names,
+        trash_paths,
+    }
+}
+
+/// Redo（再適用）成功後にスタックへ戻すレコードを、再実行で捕捉した `undo_info` で更新する（#563）。
+///
+/// Delete の Redo（再削除）はごみ箱内に**新しい `$R` パス**を作るため、元レコードの古い
+/// `trash_paths` のままだと次の Undo が存在しないパスを復元しようとして失敗する。再削除で捕捉した
+/// ごみ箱内パスから `trash_paths` を作り直す。Delete 以外は宛先が変わらない（または Redo が
+/// ロッシーな既存制約のまま）ため、そのまま返す。WindowState を介さない純粋ロジック。
+fn rebuild_redo_record(
+    record: OperationRecord,
+    undo_info: Option<TransferUndoInfo>,
+) -> OperationRecord {
+    match record {
+        OperationRecord::Delete {
+            fs, paths, names, ..
+        } => build_delete_record(PendingDelete { fs, paths, names }, undo_info),
+        other => other,
+    }
 }
 
 /// `paths` の各要素の表示名（`file_name`）を返す。Copy/Move の Undo は常にローカル FS が
@@ -226,6 +278,9 @@ pub enum JobHistoryContext {
     /// copy/move の前向き操作（#560）。成功時に完了通知の実宛先（`TransferUndoInfo`）と
     /// 突き合わせて Copy/Move か Opaque を確定し `undo_stack` へ push、`redo_stack` をクリアする。
     ForwardTransfer(PendingTransfer),
+    /// delete の前向き操作（#563）。成功時に完了通知のごみ箱内パス（`TransferUndoInfo`）と
+    /// 突き合わせて可逆/非可逆の Delete を確定し `undo_stack` へ push、`redo_stack` をクリアする。
+    ForwardDelete(PendingDelete),
     /// Undo の逆操作。成功で `redo_stack` へ、失敗で `undo_stack` へ戻す。
     Undo(OperationRecord),
     /// Redo の再適用。成功で `undo_stack` へ、失敗で `redo_stack` へ戻す。
@@ -269,6 +324,14 @@ impl UndoState {
                     self.redo_stack.clear();
                 }
             }
+            JobHistoryContext::ForwardDelete(pd) => {
+                if success {
+                    // ごみ箱内パスを全件捕捉できたなら可逆な Delete、できなければ非可逆な Delete
+                    // （`trash_paths` 空）を積む（厳密逆順を維持）。
+                    self.undo_stack.push(build_delete_record(pd, undo_info));
+                    self.redo_stack.clear();
+                }
+            }
             JobHistoryContext::Undo(record) => {
                 if success {
                     self.redo_stack.push(record);
@@ -279,7 +342,10 @@ impl UndoState {
             }
             JobHistoryContext::Redo(record) => {
                 if success {
-                    self.undo_stack.push(record);
+                    // Delete の Redo（再削除）は新しいごみ箱位置（$R パス）を生むため、元レコードの
+                    // 古い `trash_paths` をそのまま戻すと次の Undo が存在しないパスを復元しようとして
+                    // 失敗する。再削除で捕捉した `undo_info` から `trash_paths` を更新する（#563）。
+                    self.undo_stack.push(rebuild_redo_record(record, undo_info));
                 } else {
                     self.redo_stack.push(record);
                 }
@@ -344,6 +410,16 @@ impl UndoController {
             .insert(job_id, JobHistoryContext::ForwardTransfer(pending));
     }
 
+    /// delete 投入時に `ForwardDelete` 文脈を pending 登録する（#563）。完了成功で捕捉した
+    /// ごみ箱内パス（`TransferUndoInfo`）と突き合わせ、可逆/非可逆の Delete を `undo_stack` へ積む。
+    pub fn register_forward_delete(state: &mut WindowState, job_id: JobId, pending: PendingDelete) {
+        state
+            .ui
+            .undo
+            .pending
+            .insert(job_id, JobHistoryContext::ForwardDelete(pending));
+    }
+
     /// 履歴に記録すべき非可逆な変更系操作か（可逆系 create/rename/delete/duplicate は
     /// pending 経由で記録されるためここには含めない）。
     fn is_recordable_mutation(op_type: usize) -> bool {
@@ -397,9 +473,11 @@ impl UndoController {
             } => {
                 jm.request_delete_items(vec![created.clone()], vec![name.clone()], fs.clone(), hwnd)
             }
-            OperationRecord::Delete { fs, paths, .. } => {
-                jm.request_restore_items(paths.clone(), fs.clone(), hwnd)
-            }
+            // Delete の Undo: 捕捉したごみ箱内パス（trash_paths）へ restore_items（undelete verb）。
+            // 元 paths では復元できない（消えている）ため、ごみ箱内シェルパスを使う（#563）。
+            OperationRecord::Delete {
+                fs, trash_paths, ..
+            } => jm.request_restore_items(trash_paths.clone(), fs.clone(), hwnd),
             // Copy の Undo: 生成した dest 群をごみ箱送り。
             OperationRecord::Copy { dest_fs, items, .. } => {
                 let dests: Vec<PathBuf> = items.iter().map(|(_, dest)| dest.clone()).collect();
@@ -463,9 +541,10 @@ impl UndoController {
                     hwnd,
                 ),
             },
-            OperationRecord::Delete { fs, paths, names } => {
-                jm.request_delete_items(paths.clone(), names.clone(), fs.clone(), hwnd)
-            }
+            // Delete の Redo: 元 paths を再度ごみ箱送り（Undo で復元済みのため元の場所にある）。
+            OperationRecord::Delete {
+                fs, paths, names, ..
+            } => jm.request_delete_items(paths.clone(), names.clone(), fs.clone(), hwnd),
             // Copy の Redo: src 群を dest_dir へ再コピー。
             OperationRecord::Copy {
                 src_fs,
@@ -547,11 +626,14 @@ mod tests {
         OperationRecord::Opaque { op_type: 999 }
     }
 
-    fn delete_record() -> OperationRecord {
+    /// ごみ箱内パスを `trash_paths` に持つ Delete レコード（捕捉済み）。`fs` は
+    /// 渡されたものを使い、ごみ箱能力の有無で可逆性を切り替えてテストする。
+    fn delete_record(fs: Arc<dyn FileSystem>, trash_paths: Vec<PathBuf>) -> OperationRecord {
         OperationRecord::Delete {
-            fs: Arc::new(MockFileSystem::new(vec![])),
+            fs,
             paths: vec![PathBuf::from("C:\\a.txt")],
             names: vec!["a.txt".to_string()],
+            trash_paths,
         }
     }
 
@@ -641,10 +723,158 @@ mod tests {
     }
 
     #[test]
-    fn delete_is_not_undoable_in_phase1() {
-        // Delete はごみ箱内の新パス捕捉が未実装のため Phase 1 では Undo 不可（#563）。
-        // FS のごみ箱能力に関わらず false を返す。
-        assert!(!delete_record().is_undoable());
+    fn delete_with_trash_paths_is_undoable() {
+        // ごみ箱内パスを捕捉済み＋ごみ箱能力ありのローカル FS → 復元可能（#563）。
+        let rec = delete_record(
+            local_fs(),
+            vec![PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt")],
+        );
+        assert!(rec.is_undoable());
+    }
+
+    #[test]
+    fn delete_without_trash_paths_is_not_undoable() {
+        // 捕捉漏れ／恒久削除で trash_paths が空なら、ごみ箱能力があっても Undo 不可（#563）。
+        let rec = delete_record(local_fs(), vec![]);
+        assert!(!rec.is_undoable());
+    }
+
+    #[test]
+    fn delete_on_non_shell_actionable_fs_is_not_undoable() {
+        // ごみ箱能力の無い FS（クラウド相当）は trash_paths があっても復元不可。
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = delete_record(fs, vec![PathBuf::from("trash")]);
+        assert!(!rec.is_undoable());
+    }
+
+    #[test]
+    fn build_delete_record_clean_capture_is_undoable() {
+        // 全件捕捉（clean）＋ローカル FS → trash_paths を載せた可逆 Delete。
+        let fs = local_fs();
+        let pd = PendingDelete {
+            fs: fs.clone(),
+            paths: vec![PathBuf::from("C:\\a.txt")],
+            names: vec!["a.txt".to_string()],
+        };
+        let info = TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("C:\\a.txt"),
+                PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
+            )],
+            clean: true,
+        };
+        let rec = build_delete_record(pd, Some(info));
+        match &rec {
+            OperationRecord::Delete { trash_paths, .. } => {
+                assert_eq!(
+                    trash_paths,
+                    &vec![PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt")]
+                );
+            }
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(rec.is_undoable());
+    }
+
+    #[test]
+    fn build_delete_record_unclean_capture_is_not_undoable() {
+        // 一部恒久削除（clean=false）→ trash_paths 空・非可逆（厳密逆順は Delete 記録で維持）。
+        let fs = local_fs();
+        let pd = PendingDelete {
+            fs: fs.clone(),
+            paths: vec![PathBuf::from("C:\\a.txt")],
+            names: vec!["a.txt".to_string()],
+        };
+        let info = TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("C:\\a.txt"),
+                PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
+            )],
+            clean: false,
+        };
+        let rec = build_delete_record(pd, Some(info));
+        assert!(matches!(rec, OperationRecord::Delete { .. }));
+        assert!(!rec.is_undoable());
+    }
+
+    #[test]
+    fn build_delete_record_missing_info_is_not_undoable() {
+        // 捕捉情報なし（クラウド等）→ 非可逆 Delete。
+        let fs = local_fs();
+        let pd = PendingDelete {
+            fs,
+            paths: vec![PathBuf::from("C:\\a.txt")],
+            names: vec!["a.txt".to_string()],
+        };
+        let rec = build_delete_record(pd, None);
+        assert!(!rec.is_undoable());
+    }
+
+    #[test]
+    fn redo_delete_refreshes_trash_paths() {
+        // Delete の Redo（再削除）は新しい $R パスを捕捉する。次の Undo が使えるよう、戻すレコードの
+        // trash_paths は古いものではなく再削除で捕捉した新しいパスに更新されること（#563）。
+        let mut s = UndoState::default();
+        let fs = local_fs();
+        let stale = OperationRecord::Delete {
+            fs: fs.clone(),
+            paths: vec![PathBuf::from("C:\\a.txt")],
+            names: vec!["a.txt".to_string()],
+            trash_paths: vec![PathBuf::from("C:\\$Recycle.Bin\\x\\$ROLD.txt")],
+        };
+        let id = JobId::from_raw(30);
+        s.pending.insert(id, JobHistoryContext::Redo(stale));
+        let fresh = TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("C:\\a.txt"),
+                PathBuf::from("C:\\$Recycle.Bin\\x\\$RNEW.txt"),
+            )],
+            clean: true,
+        };
+
+        s.apply_completion(id, true, Some(fresh));
+
+        assert_eq!(s.undo_stack.len(), 1);
+        match &s.undo_stack[0] {
+            OperationRecord::Delete { trash_paths, .. } => {
+                assert_eq!(
+                    trash_paths,
+                    &vec![PathBuf::from("C:\\$Recycle.Bin\\x\\$RNEW.txt")],
+                    "再削除で捕捉した新しい $R パスに更新されるべき"
+                );
+            }
+            other => panic!("expected Delete, got {:?}", std::mem::discriminant(other)),
+        }
+        assert!(s.undo_stack[0].is_undoable());
+    }
+
+    #[test]
+    fn forward_delete_clean_pushes_undoable_delete() {
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque());
+        let fs = local_fs();
+        let id = JobId::from_raw(20);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardDelete(PendingDelete {
+                fs: fs.clone(),
+                paths: vec![PathBuf::from("C:\\a.txt")],
+                names: vec!["a.txt".to_string()],
+            }),
+        );
+        let info = TransferUndoInfo {
+            items: vec![(
+                PathBuf::from("C:\\a.txt"),
+                PathBuf::from("C:\\$Recycle.Bin\\x\\$R1.txt"),
+            )],
+            clean: true,
+        };
+
+        s.apply_completion(id, true, Some(info));
+
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(s.undo_stack[0].is_undoable());
+        assert!(s.redo_stack.is_empty());
     }
 
     #[test]

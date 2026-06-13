@@ -22,7 +22,7 @@ use windows::core::PCWSTR;
 /// （例 `RUNNER~1`）を含むパスを返すことがある。照合前に `GetLongPathNameW` で長形へ
 /// 揃え、Windows の大文字小文字非依存に合わせて小文字化する。存在しない/失敗時は
 /// 入力の小文字化にフォールバックする（捕捉済みパスは既に長形のため一致する）。
-fn match_key(path: &Path) -> String {
+pub(crate) fn match_key(path: &Path) -> String {
     let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()

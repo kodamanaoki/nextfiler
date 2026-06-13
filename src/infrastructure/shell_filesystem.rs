@@ -299,55 +299,7 @@ impl ShellActionFileSystem for ShellFileSystem {
     }
 
     fn restore_items(&self, paths: &[PathBuf], window: Option<isize>) -> Result<(), AppError> {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::Shell::{BHID_SFUIObject, CMINVOKECOMMANDINFO, IContextMenu};
-        use windows::core::PCSTR;
-
-        let hwnd = window
-            .map(|w| HWND(w as *mut _))
-            .unwrap_or(HWND(std::ptr::null_mut()));
-
-        for path in paths {
-            let path_str = path.to_string_lossy();
-            let wide_path: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
-
-            // SAFETY: `wide_path` は null 終端 UTF-16 文字列。
-            //         SHCreateItemFromParsingName, BindToHandler, InvokeCommand は
-            //         COM 初期化済みスレッドで呼ぶ必要があり、本アプリのメインスレッドは
-            //         起動時に CoInitializeEx で初期化している。
-            //         `verb` は静的な null 終端バイト列（b"undelete\0"）なので有効。
-            unsafe {
-                let item: IShellItem =
-                    SHCreateItemFromParsingName(PCWSTR(wide_path.as_ptr()), None).map_err(|e| {
-                        AppError::PathNotFound(format!("Failed to parse shell path: {}", e))
-                    })?;
-
-                let ctx_menu: IContextMenu =
-                    item.BindToHandler(None, &BHID_SFUIObject).map_err(|e| {
-                        AppError::Io(std::io::Error::other(format!(
-                            "Failed to get IContextMenu: {}",
-                            e
-                        )))
-                    })?;
-
-                let verb = b"undelete\0";
-                let invoke_info = CMINVOKECOMMANDINFO {
-                    cbSize: std::mem::size_of::<CMINVOKECOMMANDINFO>() as u32,
-                    hwnd,
-                    lpVerb: PCSTR(verb.as_ptr()),
-                    nShow: 1, // SW_SHOWNORMAL
-                    ..Default::default()
-                };
-
-                ctx_menu.InvokeCommand(&invoke_info).map_err(|e| {
-                    AppError::Io(std::io::Error::other(format!(
-                        "Failed to restore item: {}",
-                        e
-                    )))
-                })?;
-            }
-        }
-
-        Ok(())
+        // 実体はローカル FS と共有する純粋なパスベース処理（IContextMenu の undelete verb, #563）。
+        crate::infrastructure::local_filesystem::shell_action::restore_items(paths, window)
     }
 }
