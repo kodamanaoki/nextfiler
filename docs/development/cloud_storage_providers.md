@@ -2,8 +2,9 @@
 
 ## アーキテクチャ概要
 
-Nextfiler は SharePoint・OneDrive・Google Drive などのクラウドストレージを、ローカルファイルシステムと同じ操作体系でナビゲートできる。
+Nextfiler は SharePoint・OneDrive・Google Drive・Dropbox などのクラウドストレージを、ローカルファイルシステムと同じ操作体系でナビゲートできる。
 各サービスは `FileSystem` トレイトを実装した独立したモジュールとして実装されており、`FileSystemRouter` がパスの種別に応じて適切な実装を選択する。
+（同じ仕組みで `shell_filesystem.rs` がシェルネームスペース（PC / ごみ箱等）も扱う。）
 
 ### レイヤー構成
 
@@ -19,7 +20,10 @@ Infrastructure
   SharePointFileSystem                src/infrastructure/sharepoint_filesystem.rs
   OneDriveFileSystem                  src/infrastructure/onedrive_filesystem.rs
   GoogleDriveFileSystem               src/infrastructure/google_drive_filesystem.rs
+  DropboxFileSystem                   src/infrastructure/dropbox_filesystem.rs
     └── 各サービスに api / models / reader / writer サブモジュール
+  ShellFileSystem                     src/infrastructure/shell_filesystem.rs
+    └── シェルネームスペース（PC / ごみ箱等）
 
 Application
   FileSystemRouter                    src/application/navigator/filesystem_router.rs
@@ -63,7 +67,7 @@ Presentation
 | 3 | `src/domain/virtual_path.rs` | `VirtualPath` バリアントと `is_*()` メソッドを追加 |
 | 3 | `src/domain/virtual_path/display.rs` | `to_canonical_url()` と `address_bar_path()` に case を追加 |
 | 4 | `src/infrastructure/<name>_filesystem.rs` | `FileSystem` / `WritableFileSystem` 実装を作成 |
-| 4 | `src/infrastructure/mod.rs` | `pub mod <name>_filesystem;` を追加 |
+| 4 | `src/infrastructure.rs` | `pub mod <name>_filesystem;` を追加 |
 | 5 | `src/application/navigator/filesystem_router.rs` | フィールドと `resolve()` 分岐を追加 |
 | 6 | `src/presentation/windows/main_window_initializer.rs` | ツリービュー親ノードを追加 |
 | 7 | `src/presentation/windows/window_state/tree_controller.rs` | サブノード展開処理を追加 |
@@ -268,7 +272,7 @@ impl FileSystem for MyServiceFileSystem {
 **非同期-同期ラッパーパターン**: `FileSystem` トレイトは同期 API だが、HTTP 呼び出しは非同期で実装する。
 `block_on_async()` ユーティリティ（既存のコードで使用済み）で async ブロックを同期的に実行する。
 
-**`src/infrastructure/mod.rs`** に追加:
+**`src/infrastructure.rs`** に追加（本プロジェクトは `mod.rs` を使わない方針）:
 
 ```rust
 pub mod my_service_filesystem;
@@ -391,7 +395,7 @@ fn populate_my_service_root_children(state: &mut WindowState, window: HWND, h_it
     };
 
     // バックグラウンドスレッドでサブフォルダーを取得する
-    // 取得完了後、WM_APP_TREE_CHILDREN_LOADED メッセージで UI スレッドに通知する
+    // 取得完了後、WM_APP_TREE_EXPAND_COMPLETE メッセージで UI スレッドに通知する
     // ... 非同期取得パターン（既存の populate_onedrive_root_children 等を参照）
 
     // 子ノードを item_map に登録して追加する
@@ -460,7 +464,7 @@ pub fn update_state(&mut self, services: &WindowServices) {
 }
 ```
 
-**`WindowServices`** にも新サービスの `auth_service` フィールドを追加する（`src/presentation/windows/window_state/mod.rs` 等）。
+**`WindowServices`** にも新サービスの `auth_service` フィールドを追加する（`src/presentation/windows/window_state/` 配下の状態定義）。
 
 ログイン/ログアウト後に `update_state()` を呼ぶ既存フロー（`pane_controller.rs`）は変更不要。
 

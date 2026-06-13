@@ -56,7 +56,7 @@ cargo test          # テスト実行
 
 | ファイル                                       | 内容                                      |
 | ---------------------------------------------- | ----------------------------------------- |
-| `src/test_mocks.rs`                            | テスト用モック定義（`MockFileSystem` 等） |
+| `src/tests/mocks.rs` (`src/tests/mocks/`)      | テスト用モック定義（`MockFileSystem`・`MockArchiveProvider` 等） |
 | `src/application/job_manager_test.rs`          | `JobManager` のユニットテスト             |
 | `src/presentation/components/pane_test.rs`     | `Pane` のユニットテスト                   |
 | `src/presentation/command_handler/tests.rs`    | コマンドハンドラのテスト                  |

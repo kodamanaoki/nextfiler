@@ -2,7 +2,7 @@
 
 ## 概要
 
-`src/presentation/components/` 以下に実装された Win32 UI コンポーネントの一覧です。各コンポーネントの詳細は個別の仕様書を参照してください。
+UI コンポーネントの一覧です。多くは `src/presentation/components/` 以下にありますが、ファイル一覧・フォルダツリーはオーナードロー統一ビュー `src/presentation/itemviews/`（`ItemListView`）が担います。各コンポーネントの詳細は個別の仕様書を参照してください。
 
 ---
 
@@ -10,13 +10,13 @@
 
 | コンポーネント | 仕様書 | Win32 コントロール | トレイト |
 | --- | --- | --- | --- |
-| ListView | [listview.md](listview.md) | `WC_LISTVIEW`（Report ビュー） | `ListViewOperation` |
+| ListView | [listview.md](listview.md) | オーナードロー統一ビュー `ItemListView`（リストモード） | `ListViewOperation` |
+| TreeView | [treeview.md](treeview.md) | オーナードロー統一ビュー `ItemListView`（ツリーモード） | `TreeViewOperation` |
 | TabControl | [tab_control.md](tab_control.md) | カスタム `NextfilerTabBar` | `TabControlOperation` |
-| AddressBar | [address_bar.md](address_bar.md) | `WC_COMBOBOX`（`CBS_DROPDOWN`） | なし |
-| DriveBar | [drive_bar.md](drive_bar.md) | `WC_COMBOBOX`（`CBS_DROPDOWNLIST`） | なし |
-| StatusBar | [status_bar.md](status_bar.md) | `STATUSCLASSNAMEW` | なし |
-| Toolbar | [toolbar.md](toolbar.md) | `BS_PUSHBUTTON` × 6 | なし |
-| TreeView | [treeview.md](treeview.md) | `WC_TREEVIEWW` | なし |
+| AddressBar | [address_bar.md](address_bar.md) | `WC_COMBOBOX`（`CBS_DROPDOWN`） | `AddressBarOperation` |
+| DriveBar | [drive_bar.md](drive_bar.md) | `WC_COMBOBOX`（`CBS_DROPDOWNLIST`） | `DriveBarOperation` |
+| StatusBar | [status_bar.md](status_bar.md) | `STATUSCLASSNAMEW` | `StatusBarOperation` |
+| Toolbar | [toolbar.md](toolbar.md) | `BS_PUSHBUTTON` × 6 | `ToolbarOperation` |
 | ToastNotification | [toast_notification.md](toast_notification.md) | カスタム `NextFilerToast` | なし |
 
 ---
@@ -33,8 +33,8 @@ MainWindow
 ├─ Pane (left / right)
 │   ├─ TabControl       (NextfilerTabBar)
 │   └─ Tab[]
-│       └─ ListView     (WC_LISTVIEW)
-├─ TreeView             (WC_TREEVIEWW)
+│       └─ ListView     (ItemListView / リストモード)
+├─ TreeView             (ItemListView / ツリーモード)
 └─ UIState
     └─ ToastManager     (NextFilerToast ×N)
 ```
@@ -62,15 +62,15 @@ Pane::active_tab_index 更新 → ListView 表示更新
 ```
 User double-clicks file
   ↓
-MainWindow WM_NOTIFY (NM_DBLCLK from ListView)
+ItemListView がダブルクリックを通知
   ↓
 PaneController::open_item()
   ↓
-Navigator::navigate_into() → FileSystem::list_files()
+Navigator::navigate_into() → FileSystem::list_directory()
   ↓
 Pane::current_items 更新
   ↓
-ListView::delete_all_items() + add_item() × N
+ListViewOperation::set_model() で ItemModel を差し替え
 ```
 
 ---
@@ -119,7 +119,8 @@ DPI 変更は `WM_DPICHANGED` で検出し、各コンポーネントの `set_dp
 | `src/presentation/theme.rs` | テーマ・カラー・フォント管理 |
 | `src/presentation/icon_helper.rs` | シェルアイコン取得ユーティリティ |
 | `src/presentation/dark_mode.rs` | ダークモード API ラッパー |
-| `src/presentation/app_messages.rs` | カスタムウィンドウメッセージ定数 |
-| `src/presentation/window_state/ui_components.rs` | UIComponents 構造体 |
-| `src/presentation/window_state/tab.rs` | Tab 構造体（ListView を保持） |
+| `src/presentation/constants.rs` | カスタムウィンドウメッセージのオフセット定数 |
+| `src/presentation/windows/main_window/app_messages.rs` | WM_APP_* メッセージの処理 |
+| `src/presentation/windows/window_state/ui_components.rs` | UIComponents 構造体 |
+| `src/presentation/windows/window_state/tab.rs` | Tab 構造体（ListView を保持） |
 | `src/presentation/components/pane.rs` | Pane 構造体（TabControl・ListView を保持） |

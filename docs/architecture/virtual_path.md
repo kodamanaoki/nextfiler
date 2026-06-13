@@ -1,6 +1,6 @@
 # VirtualPath 設計書
 
-ローカルパス・アーカイブ内パス・シェル仮想フォルダ・SharePoint URL・OneDrive URL を  
+ローカルパス・アーカイブ内パス・シェル仮想フォルダ・SharePoint / OneDrive / Google Drive / Dropbox URL を  
 単一の型で統一表現するドメインモデル。
 
 実装: [`src/domain/virtual_path.rs`](../../src/domain/virtual_path.rs) および  
@@ -32,12 +32,17 @@
 ```rust
 pub enum VirtualPath {
     Physical(PathBuf),
-    Archive { archive_path: PathBuf, internal_path: PathBuf },
+    Archive { archive_path: Box<VirtualPath>, internal_path: PathBuf },
     Shell(String),
     SharePoint { url: String },
     OneDrive { url: String },
+    GoogleDrive { segments: Vec<(String, String)> },
+    Dropbox { url: String },
 }
 ```
+
+> `Archive.archive_path` は `Box<VirtualPath>` であり、物理アーカイブだけでなく
+> アーカイブ内アーカイブ（ネスト）も表現できる。
 
 ### `Physical(PathBuf)`
 
@@ -48,7 +53,8 @@ UNC パスは `//server/share` 入力を `\\server\share` に正規化して保�
 
 ZIP などのアーカイブ内パスを表す。
 
-- `archive_path` — アーカイブファイル自体の物理パス（例: `C:\archive.zip`）
+- `archive_path` — アーカイブファイル自体を指す `VirtualPath`（例: `Physical("C:\archive.zip")`）。  
+  ネストしたアーカイブの場合は内側アーカイブを指す `Archive { ... }` になる。
 - `internal_path` — アーカイブ内の相対パス（例: `folder/file.txt`）。  
   アーカイブルートの場合は空文字列 `""`。
 
@@ -97,6 +103,18 @@ https://contoso-my.sharepoint.com/personal/{username}/Documents
 
 このパスより上への `parent()` は `None`。  
 OneDrive Consumer のナビゲーション可能ルートは 1 セグメント（例: `Documents`）まで。
+
+### `GoogleDrive { segments }`
+
+Google Drive のフォルダ階層を `(id, name)` のセグメント列で表す。  
+Google Drive はパスではなくフォルダ ID でアイテムを特定するため、ID と表示名のペアを順に保持する。
+
+- `segments` — ルートからの `(folder_id, display_name)` の並び（例: `[("root", "Google Drive"), ("abc123", "Folder1")]`）
+- 正規 URL 表現は `gdrive://` スキームを用いる（後述）。
+
+### `Dropbox { url }`
+
+Dropbox のフォルダ/ファイル URL（`https://www.dropbox.com/home/...`）を格納する。
 
 ---
 

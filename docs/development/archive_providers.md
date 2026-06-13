@@ -21,7 +21,12 @@ Infrastructure
   SevenZArchiveProvider            src/infrastructure/sevenz_provider.rs
   TarArchiveProvider               src/infrastructure/tar_provider.rs
   GzArchiveProvider                src/infrastructure/gz_provider.rs
+  XzArchiveProvider                src/infrastructure/xz_provider.rs
   ZstArchiveProvider               src/infrastructure/zst_provider.rs
+  Lz4ArchiveProvider               src/infrastructure/lz4_provider.rs
+  CabArchiveProvider               src/infrastructure/cab_provider.rs
+  IsoArchiveProvider               src/infrastructure/iso_provider.rs
+  LzhArchiveProvider               src/infrastructure/lzh_provider.rs
 
 Application
   FileSystemRouter                 src/application/navigator/filesystem_router.rs
@@ -77,6 +82,12 @@ Application
 - **特記事項**: 単体の `.gz` / `.bz2` ファイルは内部に 1 エントリのみ持つ「シングルエントリアーカイブ」として扱う。
   `.tar.gz` は `TarArchiveProvider` が担当するため除外される。
 
+### XzArchiveProvider
+
+- **対応拡張子**: `.xz`（ただし `.tar.xz` は除外）
+- **依存クレート**: `xz2`
+- **特記事項**: 単体の `.xz` ファイルをシングルエントリアーカイブとして扱う。`.tar.xz` は `TarArchiveProvider` が担当。
+
 ### ZstArchiveProvider
 
 - **対応拡張子**: `.zst`（ただし `.tar.zst` は除外）
@@ -91,6 +102,21 @@ Application
 - **特記事項**: 単体の `.lz4` ファイルは内部に 1 エントリのみ持つ「シングルエントリアーカイブ」として扱う。
   `.tar.lz4` は `TarArchiveProvider` が担当するため除外される。`ZstArchiveProvider` と同仕様。
   展開後サイズは LZ4 フレームヘッダーを直接解析して取得する（Magic 4 バイト確認 → FLG バイトの C.Size フラグ（bit3）確認 → 立っていれば続く 8 バイトを LE 整数として読む）。lz4 CLI はデフォルトで content_size をヘッダーに書き込まないため、書き込まれていない場合は `0` を返す。
+
+### CabArchiveProvider
+
+- **対応拡張子**: `.cab`
+- **特記事項**: Microsoft Cabinet 形式。複数エントリを内包できる。
+
+### IsoArchiveProvider
+
+- **対応拡張子**: `.iso`
+- **特記事項**: ISO 9660 イメージをディレクトリツリーとして列挙する。
+
+### LzhArchiveProvider
+
+- **対応拡張子**: `.lzh`, `.lha`
+- **特記事項**: LZH / LHA 形式。複数エントリを内包できる。
 
 ---
 
@@ -133,9 +159,8 @@ impl ArchiveProvider for XarArchiveProvider {
         todo!()
     }
 
-    #[cfg(feature = "file-viewer")]
     fn read_entry(&self, archive_path: &Path, entry_path: &Path) -> Result<Vec<u8>, AppError> {
-        // TODO: エントリ内容の読み取り
+        // TODO: エントリ内容の読み取り（ビューア表示・ネストアーカイブ展開に使用）
         todo!()
     }
 }
@@ -183,10 +208,10 @@ let providers: Vec<Arc<dyn ArchiveProvider>> = vec![
 
 **この手順を省略すると、Enter キーを押してもアーカイブとして認識されず、OS の関連付けダイアログが開く。**
 
-`src/infrastructure/local_filesystem/query.rs` の `is_archive_extension()` 関数に拡張子を追加する:
+`src/domain/archive_provider.rs` の `is_archive_extension()` 関数に拡張子を追加する（物理ファイルシステムとアーカイブ内エントリの双方がこの関数を共有して `FileType::Archive` 判定を行う）:
 
 ```rust
-fn is_archive_extension(name: &str) -> bool {
+pub fn is_archive_extension(name: &str) -> bool {
     let lower = name.to_lowercase();
     lower.ends_with(".zip")
         // ... 既存の拡張子 ...
