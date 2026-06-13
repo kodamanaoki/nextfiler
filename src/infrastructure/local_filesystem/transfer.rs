@@ -216,14 +216,23 @@ fn transfer_items(
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_default();
                 // 確認先（ConflictResolver）があれば上書き確認を出す。無ければ従来どおり上書き。
-                let overwrite = conflict.as_deref_mut().is_none_or(|c| {
-                    c.resolve(&name) == crate::domain::job_ui::ConflictResolution::Overwrite
-                });
-                if overwrite {
-                    to_backup.push(item.intended_dest.clone());
-                    copy_srcs.push(item.src.clone());
-                } else {
-                    skipped_keys.insert(item.src_key.clone());
+                // Overwrite=退避してコピー / Skip=この項目のみ除外 / Cancel=操作全体を中断
+                // （クラウド経路と同じく OperationCancelled を返す。事前削除・コピーはまだ未実行
+                // なので途中の副作用は無い）。
+                use crate::domain::job_ui::ConflictResolution;
+                let resolution = match conflict.as_deref_mut() {
+                    Some(c) => c.resolve(&name),
+                    None => ConflictResolution::Overwrite,
+                };
+                match resolution {
+                    ConflictResolution::Overwrite => {
+                        to_backup.push(item.intended_dest.clone());
+                        copy_srcs.push(item.src.clone());
+                    }
+                    ConflictResolution::Skip => {
+                        skipped_keys.insert(item.src_key.clone());
+                    }
+                    ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
                 }
             } else {
                 copy_srcs.push(item.src.clone());
