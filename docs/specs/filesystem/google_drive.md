@@ -1,0 +1,269 @@
+# Google Drive アクセス機能 詳細仕様
+
+NextFiler における Google Drive ファイルシステムへのアクセス機能の詳細仕様。
+
+> [!IMPORTANT]
+> Google Drive は OneDrive / SharePoint（いずれも Microsoft Graph の **URL パスベース**）と異なり、
+> ファイル/フォルダーを **ID で一意に識別する ID ベース** のストレージである。本仕様の各所でこの差異が現れる。
+
+---
+
+## 1. ファイルシステムの構成要素
+
+### 1.1 ドメインモデル
+
+`src/infrastructure/google_drive_filesystem.rs` および `google_drive_filesystem/` 配下に定義される主要型:
+
+| 型 | 用途 |
+| --- | --- |
+| `GoogleDriveFileSystem` | `FileSystem` / `WritableFileSystem` トレイトの実装本体。`auth_service` / `reqwest::Client` / `base_url` を保持 |
+| `GoogleDriveWriter` | アップロードの `Write` 実装（Simple media / 再開可能セッションを内包） |
+| `DriveStreamingReader` | ダウンロードのストリーミング `Read` 実装 |
+
+REST API レスポンスのデシリアライズに使用する内部 serde 型（`google_drive_filesystem/models.rs`）:
+
+| 型 | 用途 |
+| --- | --- |
+| `DriveFile` | ファイル/フォルダーのメタデータ（`id`, `name`, `mime_type`, `size`, `modified_time`, `parents`） |
+| `FileListResponse` | `{ "files": [...], "nextPageToken": "..." }` の一覧レスポンス |
+
+`DriveFile::to_file_item()` が `DriveFile` を内部 `FileItem` に変換する。フォルダー判定は
+`mime_type == "application/vnd.google-apps.folder"` で行う。
+
+### 1.2 ベース URL
+
+既定値は `https://www.googleapis.com/drive/v3`。テスト時は `with_base_url()` で差し替え可能。
+
+---
+
+## 2. VirtualPath::GoogleDrive
+
+### 2.1 パス表現
+
+`src/domain/virtual_path.rs` に定義される Google Drive パス表現:
+
+```rust
+VirtualPath::GoogleDrive {
+    segments: Vec<(String, String)>,  // (file_id, display_name) のチェーン
+}
+```
+
+各セグメントは `(file_id, 表示名)` のタプルで、ルートから現在地までの経路を保持する。
+
+```text
+ルート:        [("root", "Google Drive")]
+ネストパス:    [("root", "Google Drive"), ("folder_id_1", "フォルダ1"), ("file_id_2", "メモ.txt")]
+```
+
+> [!NOTE]
+> `segments` は「どの親をたどって現在地に来たか」を記録する**包み紙**に過ぎない。FileSystem 操作で
+> 実際に意味を持つのは**末尾セグメントの `file_id`** のみ。`to_fs_path()` / `to_path_buf()` は末尾の ID
+> （未指定時は `"root"`）を返す。マイドライブのルートは特殊な物理パスではなく ID 文字列 `"root"` で表す。
+
+### 2.2 正規 URL 形式（`gdrive://`）
+
+`to_canonical_url()` は次の形式の文字列を返す（`display.rs`）:
+
+```text
+gdrive://{id}:{name}/{id}:{name}/...
+例（ルート）:   gdrive://root:Google%20Drive
+例（ネスト）:   gdrive://root:Google%20Drive/folder_id_1:フォルダ1/file_id_2:メモ%2Etxt
+```
+
+- `id` と `name` は `:` で区切り、`name` は URL エンコードする
+- 後方互換として `:` を含まない `gdrive://{id}` 形式（ID のみ）も受け付ける
+
+### 2.3 URL 判定・パース
+
+`parser.rs` は `gdrive://` プレフィックスを検出して `VirtualPath::GoogleDrive` にパースする。
+`/` でセグメントに分割し、各セグメントを `id:name`（`name` はデコード）または `id` のみとして解釈する。
+
+### 2.4 パス操作
+
+| 操作 | 動作 |
+| --- | --- |
+| `to_canonical_url()` | 上記 `gdrive://...` 形式を返す |
+| `parent()` | `segments.len() <= 1` なら `None`、それ以外は末尾セグメントを除去 |
+| `join(child)` | `segments` に `(child, "")` を追加（表示名は後続の一覧取得で確定） |
+| `file_name()` | 末尾セグメントの表示名（未設定時は ID または `"Google Drive"`） |
+| `normalize()` | `.` / `..` の概念がないため no-op（自身を複製して返す） |
+
+---
+
+## 3. アクセス方法
+
+### 3.1 アドレスバー入力
+
+```text
+gdrive://
+gdrive://root:Google%20Drive
+gdrive://folder_id_1:フォルダ1
+```
+
+### 3.2 認証済みセッション
+
+- メニュー「ネットワーク → Google Drive ログイン」で OAuth 2.0 認証を実行
+- 認証成功後、`AuthService` がアクセストークンを保持
+- `Navigator`（`filesystem_router`）は `VirtualPath::GoogleDrive` への遷移時に `GoogleDriveFileSystem` を構築
+- 各 API 呼び出し直前に `get_token()` でトークンを取得し、`Authorization: Bearer {token}` を付与する
+
+> [!NOTE]
+> マイドライブ / 共有ドライブ（Shared Drives）の区別は現状の実装では行っていない。`parents` 配列を辿る
+> だけで、ドライブ種別による分岐はない。
+
+---
+
+## 4. ファイルシステムのブラウズ
+
+### 4.1 一覧の取得
+
+```text
+GET /files?q={query}&fields=...&pageSize=1000&orderBy=folder,name
+```
+
+- クエリ: `'{parent_id}' in parents and trashed = false`
+- `fields`: `id,name,mimeType,size,modifiedTime`
+- `pageSize=1000`（Drive API の上限）
+
+### 4.2 レスポンスのマッピング
+
+| Drive API フィールド | `FileItem` フィールド | 備考 |
+| --- | --- | --- |
+| `name` | `name` | ファイル/フォルダー名 |
+| `size` | `size` | バイト数（Google Docs などネイティブ形式は `0`） |
+| `mimeType` | `file_type` | `application/vnd.google-apps.folder` → `Directory`、その他 → `File` |
+| `modifiedTime` | `last_modified` | RFC 3339 → `SystemTime` 変換 |
+| `id` | `path` (PathBuf) | `gdrive://{id}` 形式で格納し、後続操作にそのまま渡せるようにする |
+
+> [!NOTE]
+> 一覧から返す各アイテムの `path` は `gdrive://{id}` 形式（ID のみ）。コピー/削除/リネーム時はこの形式の
+> まま渡ってくるため、API 呼び出し前に `extract_file_id` でスキームを剥がして ID を取り出す。
+
+### 4.3 ページネーション
+
+`nextPageToken` が返る間はループで追加リクエストを行い、全アイテムを収集してから返す。
+
+---
+
+## 5. ファイル操作
+
+`GoogleDriveFileSystem` は `FileSystem` / `WritableFileSystem` トレイトを実装する。
+
+### 5.1 実装状況
+
+| 操作 | メソッド | 状態 | Drive REST API |
+| --- | --- | --- | --- |
+| 一覧取得 | `list_directory` | ✅ 実装済 | `GET /files?q=...` |
+| 存在確認 | `exists` | ✅ 実装済 | `GET /files/{id}?fields=id` |
+| アイテム取得 | `get_item` | ✅ 実装済 | `GET /files/{id}?fields=id,name,...` |
+| ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}?alt=media` |
+| アップロード | `open_write` | ✅ 実装済 | `PATCH /upload/.../files/{id}` (media / resumable) |
+| リネーム | `rename` | ✅ 実装済 | `PATCH /files/{id}` `{ "name": ... }` |
+| 削除 | `delete_items` | ✅ 実装済 | `DELETE /files/{id}` |
+| コピー | `copy_items` | ✅ 実装済 | `POST /files/{id}/copy` |
+| 移動 | `move_items` | ✅ 実装済 | `PATCH /files/{id}?addParents=...&removeParents=...` |
+| 複製 | `duplicate_item` | ✅ 実装済 | `POST /files/{id}/copy`（ラッパー） |
+| フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /files`（folder mimeType） |
+| ファイル作成 | `create_file` | ✅ 実装済 | `POST /files`（メタデータのみ） |
+| タイムスタンプ変更 | `update_timestamps` | ⚠️ 部分対応 | `PATCH /files/{id}` `{ "modifiedTime": ... }`（更新日時のみ。作成/アクセス日時は非対応） |
+| 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
+
+### 5.2 create-before-write
+
+`requires_create_before_write()` が `true` を返す。Google Drive ではファイル本体のアップロード前に
+`create_file()` でメタデータのみのファイルを作成して**実 ID を取得**してから、その ID に対してコンテンツを
+アップロードする。
+
+### 5.3 ダウンロード（`open_read`）
+
+1. `GET /files/{id}?alt=media` をバックグラウンドスレッドの専用 Tokio ランタイムで実行
+2. `response.chunk()` で逐次受信し、`sync_channel`（バッファ 4）経由で `DriveStreamingReader` に送信
+3. 呼び出し元は `Read::read()` で消費し、実ネットワーク速度に律速される
+
+### 5.4 アップロード（`open_write`）
+
+`GoogleDriveWriter` はサイズに応じて戦略を切り替える（定数は `upload_config.rs`）:
+
+| サイズ | 戦略 | API |
+| --- | --- | --- |
+| ≤ 4 MiB（`SIMPLE_UPLOAD_LIMIT`） | **Simple media** | `PATCH /upload/.../files/{id}?uploadType=media` |
+| > 4 MiB / 不明 | **Resumable（再開可能）** | `uploadType=resumable` → `PUT {session_url}` |
+
+- Resumable はセッション URL（`Location` ヘッダ）取得後、`Content-Range` 付きでチャンク（`SESSION_CHUNK_SIZE = 1.25 MiB`）を順次 PUT
+- 中間チャンクは `308 Resume Incomplete`、最終チャンクで `200/201`
+- チャンク失敗時は最大 `MAX_CHUNK_RETRIES = 3` 回リトライ。チャンク送信は `ChunkUploader` が統一的にオーケストレーションする
+- `write()` は ACK 待ちでバックプレッシャーをかけ、実アップロード速度に律速
+
+### 5.5 コピー（`copy_items`）
+
+```text
+POST /files/{id}/copy
+{ "parents": ["{dest_parent_id}"], "name": "{new_name}" }
+```
+
+サーバーサイドで処理され、単一リクエストで完了する。
+
+### 5.6 移動（`move_items`）
+
+Google Drive は親を `parents` 配列で管理するため、移動は親の付け替えで表現する:
+
+```text
+1. GET /files/{id}?fields=parents       # 現在の親を取得
+2. PATCH /files/{id}?addParents={new_parent}&removeParents={current_parents}
+```
+
+### 5.7 進捗監視
+
+コピー/移動はサーバーサイド処理のため、進捗は**アイテム単位**（`processed_items / total_items`）のみ
+報告し、バイト単位の進捗は報告しない。`gdrive://{id}` パスからは実名を復元できないため、進捗 UI には
+呼び出し元が渡した表示名（`names`）を優先して用いる。
+
+### 5.8 ローカル ↔ Google Drive 間の操作
+
+`open_read` / `open_write` を通じてクロス FS コピーが可能。`job_manager::cross_fs_copy_items` が
+ソース側 `open_read`・デスティネーション側 `open_write` を組み合わせてストリーミング転送する。
+
+---
+
+## 6. 非同期とスレッドの設計
+
+`FileSystem` / `WritableFileSystem` の同期シグネチャから内部の async 実装を呼ぶため、
+`infrastructure/async_utils.rs` の `block_on_async` を用いる:
+
+- Tokio コンテキストが存在する場合: `std::thread::scope` で別スレッドを建てて `rt.block_on()`（デッドロック回避）
+- 存在しない場合: `new_current_thread` で新規ランタイムを生成して実行
+
+---
+
+## 7. エラーハンドリング
+
+### 7.1 エラー型
+
+`AppError::GoogleDriveError(String)` — Google Drive 関連の全エラーを包括。
+
+| エラー場面 | 返却型 |
+| --- | --- |
+| トークン無効（HTTP 401） | `AppError::Unauthorized` |
+| HTTP / ネットワーク / JSON パース失敗 | `AppError::GoogleDriveError` |
+| 属性変更 | `AppError::Unsupported` |
+| キャンセル | `AppError::OperationCancelled` |
+
+---
+
+## Appendix: REST API エンドポイント一覧
+
+ベース URL: `https://www.googleapis.com/drive/v3`
+
+| 操作 | メソッド | エンドポイント | 主なパラメータ |
+| --- | --- | --- | --- |
+| 一覧取得 | GET | `/files` | `q`, `fields`, `pageSize`, `pageToken`, `orderBy` |
+| メタデータ取得 | GET | `/files/{id}` | `fields` |
+| ダウンロード | GET | `/files/{id}` | `alt=media` |
+| 作成（ファイル/フォルダー） | POST | `/files` | body: `{name, mimeType?, parents}` |
+| メタデータ更新（リネーム/日時） | PATCH | `/files/{id}` | body: `{name, modifiedTime, ...}` |
+| アップロード（小） | PATCH | `/upload/drive/v3/files/{id}` | `uploadType=media` |
+| アップロードセッション開始 | PATCH | `/upload/drive/v3/files/{id}` | `uploadType=resumable` |
+| チャンクアップロード | PUT | `{session_url}` | `Content-Range` |
+| コピー | POST | `/files/{id}/copy` | body: `{parents, name?}` |
+| 移動 | PATCH | `/files/{id}` | `addParents`, `removeParents` |
+| 削除 | DELETE | `/files/{id}` | — |

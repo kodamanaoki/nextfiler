@@ -232,7 +232,7 @@ src/
 | `auth_service.rs`              | OAuth 認証フロー・トークン取得/更新のユースケース                                                                                    |
 | `item_model.rs` / `tree_item_model.rs` | リスト/ツリービュー用のアイテムモデル（UI ビューに供給するデータモデル）                                                     |
 | `roles_updater.rs`             | 可視範囲のロール（アイコン等）解決を更新する                                                                                          |
-| `registered_folder_manager.rs` | 登録フォルダー（ブックマーク）の管理                                                                                                  |
+| `registered_folder_manager.rs` | 登録フォルダー（ブックマーク）の管理。詳細: [`specs/operations/registered_folders.md`](specs/operations/registered_folders.md) |
 | `smb_connection_service.rs`    | SMB 接続のユースケース                                                                                                                |
 
 ### 非同期ファイル操作アーキテクチャ
@@ -256,12 +256,12 @@ src/
 | `local_filesystem.rs`                       | `FileSystem` トレイトの Windows ローカルファイルシステム実装 |
 | `archive_filesystem.rs`                     | `FileSystem` トレイトのアーカイブファイルシステム実装（読み取り専用） |
 | `zip_provider.rs` 他 `*_provider.rs`        | `ArchiveProvider` 実装。ZIP / RAR / 7z / tar 系 / gz / xz / zst / lz4 / CAB / ISO / LZH に対応。詳細: [`development/archive_providers.md`](development/archive_providers.md) |
-| `sharepoint_filesystem.rs` / `onedrive_filesystem.rs` / `google_drive_filesystem.rs` / `dropbox_filesystem.rs` | クラウドストレージの `FileSystem` 実装。詳細: [`development/cloud_storage_providers.md`](development/cloud_storage_providers.md) |
+| `sharepoint_filesystem.rs` / `onedrive_filesystem.rs` / `google_drive_filesystem.rs` / `dropbox_filesystem.rs` | クラウドストレージの `FileSystem` 実装。実装ガイド: [`development/cloud_storage_providers.md`](development/cloud_storage_providers.md)／個別仕様: [SharePoint](specs/filesystem/sharepoint.md) / [OneDrive](specs/filesystem/onedrive.md) / [Google Drive](specs/filesystem/google_drive.md) / [Dropbox](specs/filesystem/dropbox.md) |
 | `smb_filesystem.rs`                         | SMB（ネットワーク共有）の `FileSystem` 実装                   |
 | `shell_filesystem.rs`                       | シェルネームスペース（PC / ごみ箱等）の `FileSystem` 実装     |
 | `auth.rs` (`auth/`)                         | DPAPI トークン保存（`dpapi_token_storage`）と OAuth トークン提供（`oauth_token_provider`） |
 | `chunk_uploader.rs` / `upload_config.rs`    | クラウド向け分割アップロード。詳細: [`specs/operations/chunk_upload.md`](specs/operations/chunk_upload.md) |
-| `directory_watcher.rs`                      | ローカルフォルダーの外部変更監視                             |
+| `directory_watcher.rs`                      | ローカルフォルダーの外部変更監視。詳細: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
 | `http_client.rs` / `graph_api_utils.rs`     | HTTP クライアントと Microsoft Graph API ユーティリティ       |
 | `config_repository.rs` / `smb_connection_repository.rs` | 設定・SMB 接続情報の永続化                       |
 | `filetime_utils.rs`                         | ファイル日時のフォーマット・変換ユーティリティ               |
@@ -367,8 +367,8 @@ src/
 | `file_operation_dialog.rs`                            | コピー/移動/削除時のパス入力ダイアログ             |
 | `file_progress_dialog.rs`                             | ファイル操作の進捗ダイアログ                       |
 | `delete_confirm_dialog.rs` / `overwrite_confirm_dialog.rs` | 削除/上書きの確認ダイアログ                   |
-| `property_dialog.rs`                                  | ファイルプロパティ表示ダイアログ                   |
-| `timestamp_dialog.rs`                                 | タイムスタンプ変更ダイアログ                       |
+| `property_dialog.rs`                                  | ファイルプロパティ表示ダイアログ。詳細: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
+| `timestamp_dialog.rs`                                 | タイムスタンプ変更ダイアログ。詳細: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md) |
 | `settings_dialog.rs` (`settings_dialog/`)             | 設定ダイアログ（外観/表示/フォント/言語/テーマ/ブックマークの各パネル） |
 | `auth_dialog.rs`                                      | OAuth 認証ダイアログ                               |
 | `cloud_connections_dialog.rs` / `cloud_connection_edit_dialog.rs` | クラウド接続の一覧・編集                |
@@ -407,8 +407,8 @@ src/
 | `command_handler.rs`    | コマンドハンドラ本体         |
 | `key_event_filter.rs`   | キーイベントのフィルタリング |
 | `keyboard_handler.rs`   | キーボードハンドラ統合       |
-| `theme.rs`              | テーマ管理（配色）           |
-| `dark_mode.rs`          | ダークモードの判定・適用     |
+| `theme.rs`              | テーマ管理（配色）。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |
+| `dark_mode.rs`          | ダークモードの判定・適用。詳細: [`specs/ui/theme.md`](specs/ui/theme.md) |
 | `icon_helper.rs`        | ファイルアイコン取得         |
 | `image_loader.rs`       | SVG/画像のロードと描画       |
 | `error_notification.rs` | エラー通知の表示             |
@@ -505,5 +505,5 @@ sequenceDiagram
 
 ## 7. 現状 (Current Status)
 
-*   **TODO/FIXME**: コードベース内に残存する `TODO`, `FIXME` コメントはありません（0件）。
+*   **TODO/FIXME**: 残存する `TODO` コメントは 3 件（いずれもプロパティ/タイムスタンプ周辺の未配線処理。`file_ops_properties.rs` の属性適用・`handle_show_path_attributes`、`keyboard/tree_ops.rs` のタイムスタンプ呼び出し）。詳細: [`specs/ui/dialogs/properties.md`](specs/ui/dialogs/properties.md)。`FIXME` は 0 件。
 *   **モジュール構成**: 全てのモジュールは `mod.rs` を使用しない新しいスタイルに移行済みです。

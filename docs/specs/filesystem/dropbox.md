@@ -1,0 +1,250 @@
+# Dropbox アクセス機能 詳細仕様
+
+NextFiler における Dropbox ファイルシステムへのアクセス機能の詳細仕様。
+
+> [!NOTE]
+> Dropbox API v2 は RPC エンドポイント（`api.dropboxapi.com`）とコンテンツエンドポイント
+> （`content.dropboxapi.com`）を分離し、ファイルは `/folder/file` 形式の**パスベース**で識別する。
+> Microsoft Graph（OneDrive / SharePoint）のような非同期コピー監視ジョブは存在せず、コピー/移動は
+> サーバーサイドで即時完了する。
+
+---
+
+## 1. ファイルシステムの構成要素
+
+### 1.1 ドメインモデル
+
+`src/infrastructure/dropbox_filesystem.rs` および `dropbox_filesystem/` 配下に定義される主要型:
+
+| 型 | 用途 |
+| --- | --- |
+| `DropboxFileSystem` | `FileSystem` / `WritableFileSystem` の実装本体。`auth_service` / `reqwest::Client` / `api_base_url` / `content_base_url` を保持 |
+| `DropboxWriter` | Upload Session を用いた段階的アップロードの `Write` 実装（4 MB チャンク） |
+| `DropboxStreamingReader` | ダウンロードのストリーミング `Read` 実装 |
+
+レスポンスのデシリアライズに使う内部 serde 型（`dropbox_filesystem/models.rs`）:
+
+| 型 | 用途 |
+| --- | --- |
+| `DropboxEntry` | エントリのメタデータ（`.tag`, `name`, `path_display`, `size`, `server_modified`） |
+| `ListFolderResponse` / `ListFolderContinueResponse` | `entries` / `cursor` / `has_more` を含む一覧レスポンス |
+
+`DropboxEntry::to_file_item()` が `FileItem` に変換する。フォルダー判定は `.tag == "folder"`。
+
+### 1.2 ベース URL
+
+| 定数 | 値 | 用途 |
+| --- | --- | --- |
+| `API_BASE_URL` | `https://api.dropboxapi.com/2` | RPC 系（一覧・メタデータ・コピー・移動・削除・作成） |
+| `CONTENT_BASE_URL` | `https://content.dropboxapi.com/2` | コンテンツ系（ダウンロード・アップロード） |
+
+---
+
+## 2. VirtualPath::Dropbox
+
+### 2.1 パス表現
+
+`src/domain/virtual_path.rs` に定義される Dropbox パス表現:
+
+```rust
+VirtualPath::Dropbox {
+    url: String,  // Dropbox Web URL（https://www.dropbox.com/home 以下）
+}
+```
+
+```text
+ルート:      https://www.dropbox.com/home
+フォルダー:  https://www.dropbox.com/home/Work/Projects
+エンコード:  https://www.dropbox.com/home/My%20Folder
+```
+
+### 2.2 URL 判定（`is_dropbox_url`）
+
+`parser.rs` で `https://www.dropbox.com/` で始まる文字列を `VirtualPath::Dropbox` として扱う。
+
+### 2.3 パス操作
+
+| 操作 | 動作 |
+| --- | --- |
+| `to_canonical_url()` | `url` フィールドをそのまま返す（既に正規形） |
+| `address_bar_path()` | `url` をそのまま表示 |
+| `parent()` | ルート（`.../home`）なら `None`、それ以外は末尾セグメントを除去 |
+| `join(child)` | `child` をパーセントエンコードして URL 末尾に追加 |
+| `file_name()` | 末尾セグメント（デコード済み）。ルートは `"Dropbox"` |
+| `normalize()` | no-op（自身を複製して返す） |
+
+### 2.4 Web URL ↔ API パスの変換
+
+Dropbox API は `/folder/file` 形式のパスを要求するため、Web URL との相互変換を行う
+（`dropbox_filesystem/models.rs`）:
+
+| 関数 | 変換 |
+| --- | --- |
+| `url_to_api_path(url)` | `https://www.dropbox.com/home/Work/Projects` → `/Work/Projects`（ルートは空文字列 `""`） |
+| `path_display_to_url(path)` | API の `path_display`（`/Work/file.txt`）→ Web URL（URL エンコード済み） |
+
+`VirtualPath::dropbox_api_path()` は `Dropbox` バリアントのときのみ API パスを返す。
+
+---
+
+## 3. アクセス方法
+
+### 3.1 アドレスバー入力
+
+```text
+https://www.dropbox.com/home
+https://www.dropbox.com/home/Work/Projects
+```
+
+エンコード済み・未エンコードのいずれも受け付け、`urlencoding::decode` で統一する。
+
+### 3.2 認証済みセッション
+
+- メニュー「ネットワーク → Dropbox ログイン」で OAuth 2.0 認証を実行
+- `get_token()` が `AuthService::get_access_token()` を呼び、全リクエストに `Authorization: Bearer {token}` を付与
+- ルート `https://www.dropbox.com/home` は API パス `""`（空文字列）に対応する
+
+---
+
+## 4. ファイルシステムのブラウズ
+
+### 4.1 一覧の取得
+
+```text
+POST /files/list_folder
+{ "path": "/Work", "recursive": false, "include_deleted": false, "limit": 2000 }
+```
+
+ルートは `"path": ""` を指定する。
+
+### 4.2 レスポンスのマッピング
+
+| Dropbox フィールド | `FileItem` フィールド | 備考 |
+| --- | --- | --- |
+| `name` | `name` | エントリ名 |
+| `.tag` | `file_type` | `"folder"` → `Directory`、`"file"` → `File` |
+| `size` | `size` | バイト数 |
+| `server_modified` | `last_modified` | RFC 3339 → `SystemTime` 変換 |
+| `path_display` | `path` (PathBuf) | `path_display_to_url` で Web URL に変換して格納 |
+
+並び順はフォルダー優先 → 名前昇順でソートする。`..` アイテムは生成しない（親への移動は `parent()` で処理）。
+
+### 4.3 ページネーション
+
+`has_more` が `true` の間、`cursor` を `POST /files/list_folder/continue` に渡してループ取得する。
+
+---
+
+## 5. ファイル操作
+
+`DropboxFileSystem` は `FileSystem` / `WritableFileSystem` を実装する。
+
+### 5.1 実装状況
+
+| 操作 | メソッド | 状態 | Dropbox API |
+| --- | --- | --- | --- |
+| 一覧取得 | `list_directory` | ✅ 実装済 | `POST /files/list_folder` |
+| 存在確認 | `exists` | ✅ 実装済 | `POST /files/get_metadata` |
+| アイテム取得 | `get_item` | ✅ 実装済 | `POST /files/get_metadata` |
+| ダウンロード | `open_read` | ✅ 実装済 | `POST /files/download` |
+| アップロード | `open_write` | ✅ 実装済 | `POST /files/upload`（< 4 MB）/ `upload_session/*`（≥ 4 MB） |
+| リネーム | `rename` | ✅ 実装済 | `POST /files/move_v2` |
+| 削除 | `delete_items` | ✅ 実装済 | `POST /files/delete_v2` |
+| コピー | `copy_items` | ✅ 実装済 | `POST /files/copy_v2` |
+| 移動 | `move_items` | ✅ 実装済 | `POST /files/move_v2` |
+| 複製 | `duplicate_item` | ✅ 実装済 | `POST /files/copy_v2`（ラッパー） |
+| フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /files/create_folder_v2` |
+| ファイル作成 | `create_file` | ✅ 実装済 | `POST /files/upload`（空コンテンツ） |
+| タイムスタンプ変更 | `update_timestamps` | ❌ 非サポート | Dropbox API v2 は更新日時の直接設定に未対応のため `Ok(())` を返すのみ（実変更なし） |
+| 属性変更 | `set_attributes` | ❌ 非サポート | `Ok(())` を返すのみ（実変更なし） |
+
+### 5.2 ダウンロード（`open_read`）
+
+1. バックグラウンドスレッドで Tokio ランタイムを生成し `POST /files/download` を実行
+2. `response.chunk()` で逐次受信し、`sync_channel`（バッファ 4）経由で `DropboxStreamingReader` に送信
+3. 呼び出し元は `Read::read()` で消費し、実ネットワーク速度に律速
+
+### 5.3 アップロード（`open_write`）
+
+`DropboxWriter` は 4 MB（`CHUNK_SIZE`）を境にアップロード戦略を切り替える:
+
+| サイズ | 戦略 |
+| --- | --- |
+| < 4 MB | **Simple upload** — `flush()` 時に `POST /files/upload` で一括送信 |
+| ≥ 4 MB | **Upload Session** — `start` → `append_v2`（複数回）→ `finish` |
+
+Upload Session のフロー:
+
+```text
+1. POST /files/upload_session/start       (Dropbox-API-Arg: {"close": false}, body: 先頭 4 MB)
+   → session_id を取得
+2. POST /files/upload_session/append_v2    (cursor {session_id, offset}, body: 次の 4 MB) を繰り返し
+3. POST /files/upload_session/finish       (cursor + commit {path, mode:"overwrite", autorename:false, mute:true})
+```
+
+`write()` は 4 MB に達するとブロッキングでチャンクを送信する。コンテンツ系の API パラメータは
+`Dropbox-API-Arg` ヘッダに JSON として載せる（ボディはファイルデータが占有するため）。日本語などの
+非 ASCII を含むパスは `header_safe_json()` で `\uXXXX` エスケープしてヘッダに格納する。
+
+### 5.4 コピー / 移動
+
+```text
+POST /files/copy_v2   { "from_path": "...", "to_path": "...", "autorename": false }
+POST /files/move_v2   { "from_path": "...", "to_path": "...", "autorename": false }
+```
+
+いずれもサーバーサイドで即時完了する。複数アイテムはループで逐次処理し、各完了時に `ProgressInfo`
+（アイテム単位）をコールバックする。`AtomicBool` のキャンセルトークンを各反復前に確認する。
+
+> [!NOTE]
+> Graph API のような非同期コピージョブのポーリングは存在しない。1 リクエストの完了 = その操作の完了。
+> 大きなファイルでもバイト単位の進捗は報告されない。
+
+### 5.5 ローカル ↔ Dropbox 間の操作
+
+`open_read` / `open_write` を通じてクロス FS コピーが可能（`job_manager::cross_fs_copy_items`）。
+
+---
+
+## 6. 非同期とスレッドの設計
+
+同期トレイトから async 実装を呼ぶため `infrastructure/async_utils.rs` の `block_on_async` を用いる:
+
+- Tokio コンテキストありの場合: `std::thread::scope` で別スレッドを建てて `block_on`
+- なしの場合: `new_current_thread` ランタイムを生成して実行
+
+Reader / Writer はそれぞれ専用スレッド・ランタイムでブロッキング I/O を行う。
+
+---
+
+## 7. エラーハンドリング
+
+### 7.1 エラー型
+
+`AppError::DropboxError(String)` — Dropbox 関連の全エラーを包括。
+
+| エラー場面 | 返却型 |
+| --- | --- |
+| HTTP 401（トークン無効） | `AppError::Unauthorized`（上位で強制リフレッシュ） |
+| HTTP 409（パス不在、`get_metadata` 時） | `AppError::PathNotFound` |
+| その他 HTTP / ネットワークエラー | `AppError::DropboxError`（`HTTP {status} — {body}`） |
+| キャンセル | `AppError::OperationCancelled` |
+
+---
+
+## Appendix: REST API エンドポイント一覧
+
+| 操作 | メソッド | エンドポイント | ベース |
+| --- | --- | --- | --- |
+| 一覧取得 | POST | `/files/list_folder` | API |
+| ページ続行 | POST | `/files/list_folder/continue` | API |
+| メタデータ取得 | POST | `/files/get_metadata` | API |
+| フォルダー作成 | POST | `/files/create_folder_v2` | API |
+| リネーム / 移動 | POST | `/files/move_v2` | API |
+| コピー | POST | `/files/copy_v2` | API |
+| 削除 | POST | `/files/delete_v2` | API |
+| ダウンロード | POST | `/files/download` | CONTENT |
+| アップロード（小） | POST | `/files/upload` | CONTENT |
+| セッション開始 | POST | `/files/upload_session/start` | CONTENT |
+| セッション追記 | POST | `/files/upload_session/append_v2` | CONTENT |
+| セッション終了 | POST | `/files/upload_session/finish` | CONTENT |
