@@ -264,6 +264,16 @@ fn transfer_items(
             }
             return Err(AppError::Io(e.into()));
         }
+        // PerformOperations はユーザーが OS のネイティブ競合ダイアログでキャンセル/中断しても
+        // 成功コード（S_OK）を返し得る。GetAnyOperationsAborted で中断を検出し、成功扱いで
+        // 履歴へ Opaque を積んで古い Undo を塞がないよう OperationCancelled を返す（#578）。
+        if file_op
+            .GetAnyOperationsAborted()
+            .map(|b| b.as_bool())
+            .unwrap_or(false)
+        {
+            return Err(AppError::OperationCancelled);
+        }
     }
 
     if !capture {
