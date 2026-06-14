@@ -129,20 +129,10 @@ impl NativeTrackedTransfer for LocalFileSystem {
         _names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
-        // 上書き対象を事前にごみ箱退避する際の上書き確認に使う（#543）。退避で OS 確認が出なく
-        // なるため、ConflictResolver 経由でアプリ側の上書き確認ダイアログを表示する。
-        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        transfer::copy_items_tracked(
-            srcs,
-            dest,
-            owner,
-            progress_callback,
-            cancellation_token,
-            conflict,
-        )
+        transfer::copy_items_tracked(srcs, dest, owner, progress_callback, cancellation_token)
     }
 
     fn move_items_tracked(
@@ -151,18 +141,10 @@ impl NativeTrackedTransfer for LocalFileSystem {
         _names: Option<&[String]>,
         dest: &Path,
         owner: Option<isize>,
-        conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<Vec<TransferDest>, AppError> {
-        transfer::move_items_tracked(
-            srcs,
-            dest,
-            owner,
-            progress_callback,
-            cancellation_token,
-            conflict,
-        )
+        transfer::move_items_tracked(srcs, dest, owner, progress_callback, cancellation_token)
     }
 }
 
