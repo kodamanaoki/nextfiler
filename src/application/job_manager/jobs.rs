@@ -17,12 +17,10 @@ use crate::domain::file_system::TransferDest;
 struct TransferUndoAccumulator {
     items: Vec<(PathBuf, PathBuf)>,
     clean: bool,
-    /// 上書きで消えた旧宛先のごみ箱内パス `(dest, trash)`（#543）。捕捉できた上書きのみ積む。
-    overwrite_backups: Vec<(PathBuf, PathBuf)>,
-    /// 退避先を捕捉できなかった上書きがあったか（ストリーミング上書き含む）。true なら可逆化不可。
-    overwrite_unrecoverable: bool,
-    /// 上書き以外の理由（複数 FS グループ・部分コピー失敗・捕捉漏れ等）で非 clean になったか。
-    non_overwrite_unclean: bool,
+    /// この操作で 1 件でも上書きが起きたか（ネイティブ捕捉・ストリーミング双方）。上書きは
+    /// Explorer 同様 OS が処理し旧内容は失われるため Undo 対象外で、#544 の部分失敗時の
+    /// 部分 Undo 記録の抑止にも使う（#576）。
+    overwrote: bool,
     /// move の出所削除が失敗し「コピー済みだが出所も残る」中間状態が生じたか（#544 Phase 2）。
     /// true のとき完了済み項目は完全な move ではない（出所が残存）ため、失敗時の部分 Undo
     /// （dest を出所へ戻す）が現存する出所と衝突する。可逆 Move 記録を抑止するのに使う。
@@ -34,9 +32,7 @@ impl TransferUndoAccumulator {
         Self {
             items: Vec::new(),
             clean: true,
-            overwrite_backups: Vec::new(),
-            overwrite_unrecoverable: false,
-            non_overwrite_unclean: false,
+            overwrote: false,
             move_source_retained: false,
         }
     }
@@ -51,30 +47,23 @@ impl TransferUndoAccumulator {
     fn note_group_count(&mut self, count: usize) {
         if count != 1 {
             self.clean = false;
-            self.non_overwrite_unclean = true;
         }
     }
 
     fn mark_unclean(&mut self) {
         self.clean = false;
-        self.non_overwrite_unclean = true;
     }
 
-    /// ネイティブ捕捉の結果（実宛先・上書き有無）を取り込む。
+    /// ネイティブ捕捉の結果（実宛先・上書き有無）を取り込む。上書きが起きた項目は逆操作で
+    /// 旧内容を失うため非可逆扱い（clean=false）にする（#576）。
     fn add_native(&mut self, paths: &[PathBuf], dests: Vec<TransferDest>) {
         if dests.len() != paths.len() {
             self.clean = false;
-            self.non_overwrite_unclean = true;
         }
         for d in dests {
             if d.overwrote {
                 self.clean = false;
-                // 退避先を捕捉できた上書きは backups に積み Undo で復元可能にする（#543）。
-                // 捕捉漏れの上書きは復元手段が無いため可逆化不可とマークする。
-                match d.trash {
-                    Some(trash) => self.overwrite_backups.push((d.dest.clone(), trash)),
-                    None => self.overwrite_unrecoverable = true,
-                }
+                self.overwrote = true;
             }
             self.items.push((d.src, d.dest));
         }
@@ -89,7 +78,6 @@ impl TransferUndoAccumulator {
                 | ItemOutcomeKind::Skipped
                 | ItemOutcomeKind::Failed => {
                     self.clean = false;
-                    self.non_overwrite_unclean = true;
                 }
             }
         }
@@ -97,30 +85,16 @@ impl TransferUndoAccumulator {
 
     /// 上書き発生を反映し、結果を `ctx` へ書き出す。
     fn finish(mut self, conflict: &ConflictResolver, ctx: &JobContext) {
+        // ストリーミング経路（クラウド等）の上書きは ConflictResolver が記録する。上書きが
+        // 起きた操作は完全コピーではない（clean=false）かつ Undo 対象外（overwrote=true, #576）。
         if conflict.overwrote() {
-            // 上書きが起きた操作は完全コピーではない（clean=false）。ただし可逆化可否は
-            // overwrite_backups の有無で判断する（ネイティブ経路は事前退避済みなので可逆、
-            // ストリーミング経路は backups が空のため後段の条件で自然に非可逆になる, #543）。
             self.clean = false;
+            self.overwrote = true;
         }
-        // clean==false の原因が「退避済みの上書きのみ」（他の非可逆要因なし、かつ捕捉漏れ上書き
-        // なし、かつ backups あり）のときだけ可逆化する（#543）。
-        let overwrite_recoverable = !self.clean
-            && !self.non_overwrite_unclean
-            && !self.overwrite_unrecoverable
-            && !self.overwrite_backups.is_empty();
-        // 部分失敗ロールバック（#544）の安全判定用。上書きが 1 件でも起きた操作は、完了済み
-        // 項目を失敗時に Undo（削除/戻し）すると上書きで消えた旧ファイルを失い得るため、
-        // Phase 1 では上書きありを失敗時の部分 Undo 記録の抑止に使う。
-        let overwrote = conflict.overwrote()
-            || !self.overwrite_backups.is_empty()
-            || self.overwrite_unrecoverable;
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             items: self.items,
             clean: self.clean,
-            overwrite_backups: self.overwrite_backups,
-            overwrite_recoverable,
-            overwrote,
+            overwrote: self.overwrote,
             move_source_retained: self.move_source_retained,
         });
     }
@@ -338,9 +312,6 @@ impl FileJob for DeleteJob {
             *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
                 items,
                 clean,
-                // delete ジョブに上書き退避は無い（#543）。
-                overwrite_backups: Vec::new(),
-                overwrite_recoverable: false,
                 // delete は上書き・move 出所残存いずれも無い（#544）。
                 overwrote: false,
                 move_source_retained: false,
@@ -386,68 +357,6 @@ impl FileJob for RestoreItemsJob {
     }
 }
 
-/// 上書きを伴った copy/move の Undo（#543）。コピー/移動物を除去してから、上書きで退避した
-/// 旧宛先をごみ箱から元の場所へ復元する 2 段階を 1 ジョブで原子的（順序保証）に行う。
-/// Phase 1 はローカル同一 FS（`dest_fs` がごみ箱能力 `as_shell_actionable` を持つ）専用。
-pub struct UndoOverwriteTransferJob {
-    /// true なら除去は move（`dests` を `src_parent` へ戻す）、false なら delete（ごみ箱送り）。
-    pub is_move: bool,
-    pub dests: Vec<PathBuf>,
-    pub names: Vec<String>,
-    /// move の戻し先ディレクトリ（`is_move` のときのみ使用）。
-    pub src_parent: PathBuf,
-    pub dest_fs: Arc<dyn FileSystem>,
-    /// 退避した旧宛先のごみ箱内パス。除去後に元の場所（dest）へ復元する。
-    pub trashes: Vec<PathBuf>,
-    pub hwnd: Option<isize>,
-}
-
-impl FileJob for UndoOverwriteTransferJob {
-    fn op_type(&self) -> usize {
-        if self.is_move {
-            file_op::MOVE_ITEMS
-        } else {
-            file_op::COPY_ITEMS
-        }
-    }
-
-    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        let w = self
-            .dest_fs
-            .as_writable()
-            .ok_or_else(unsupported_write_err)?;
-        // 1. コピー/移動物を除去する（move は src_parent へ戻し、copy は dest をごみ箱送り）。
-        if self.is_move {
-            let mut conflict = ConflictResolver::new(ctx.ui, self.dests.len() > 1);
-            w.move_items(
-                &self.dests,
-                Some(&self.names),
-                &self.src_parent,
-                self.hwnd,
-                &mut conflict,
-                Some(ctx.progress),
-                Some(ctx.cancellation_token),
-            )?;
-        } else {
-            w.delete_items(
-                &self.dests,
-                Some(&self.names),
-                self.hwnd,
-                Some(ctx.progress),
-                Some(ctx.cancellation_token),
-            )?;
-        }
-        // 2. 上書きで退避した旧宛先をごみ箱から元の場所（dest）へ復元する（順序: 除去後）。
-        if !self.trashes.is_empty() {
-            self.dest_fs
-                .as_shell_actionable()
-                .ok_or_else(unsupported_write_err)?
-                .restore_items(&self.trashes, self.hwnd)?;
-        }
-        Ok(())
-    }
-}
-
 pub struct CopyJob {
     /// コピー対象。項目ごとに `(パス, 表示名, 出所 FS)` を持ち、複数 FS 跨ぎの選択にも対応する。
     pub items: Vec<TransferItem>,
@@ -485,7 +394,6 @@ impl FileJob for CopyJob {
                             Some(&names),
                             &self.dest,
                             self.hwnd,
-                            &mut conflict,
                             Some(ctx.progress),
                             Some(ctx.cancellation_token),
                         )?;
@@ -567,7 +475,6 @@ impl FileJob for MoveJob {
                             Some(&names),
                             &self.dest,
                             self.hwnd,
-                            &mut conflict,
                             Some(ctx.progress),
                             Some(ctx.cancellation_token),
                         )?;
