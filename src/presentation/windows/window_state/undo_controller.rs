@@ -436,12 +436,24 @@ impl UndoState {
                     // 実宛先から可逆なら Copy/Move、不可逆なら Opaque を積む（厳密逆順を維持）。
                     self.undo_stack.push(build_transfer_record(pt, undo_info));
                     self.redo_stack.clear();
-                } else if let Some(record) = build_partial_transfer_record(pt, undo_info) {
-                    // 途中失敗でも完了済みの可逆な部分集合は手動 Undo（Ctrl+Z）で取り消せるよう
-                    // 記録する（#544, Explorer 準拠: 部分結果は保持し取り消しはユーザー起動）。
-                    // 可逆なレコードが得られたときのみ積み、Opaque は積まない（古い Undo を塞がない）。
-                    self.undo_stack.push(record);
-                    self.redo_stack.clear();
+                } else {
+                    // 失敗でも実ファイルが部分的に変更されたか（完了済み項目／上書き／move 出所残存）。
+                    // 可逆レコードを作れない失敗（cross-FS copy・上書きあり・move_source_retained）でも、
+                    // 実変更が残るなら新たな前向き変更として redo 系列を無効化する。これを怠ると直前の
+                    // Undo 後にこの失敗を挟んだとき古い Redo が不整合な状態に対して実行可能なまま残る。
+                    let mutated = undo_info.as_ref().is_some_and(|i| {
+                        !i.items.is_empty() || i.overwrote || i.move_source_retained
+                    });
+                    if let Some(record) = build_partial_transfer_record(pt, undo_info) {
+                        // 完了済みの可逆な部分集合は手動 Undo（Ctrl+Z）で取り消せるよう記録する
+                        // （#544, Explorer 準拠: 部分結果は保持し取り消しはユーザー起動）。可逆なレコードが
+                        // 得られたときのみ積み、Opaque は積まない（古い Undo を塞がない）。
+                        self.undo_stack.push(record);
+                        self.redo_stack.clear();
+                    } else if mutated {
+                        // 可逆レコードは作らないが実変更は残った。履歴の分岐破壊を防ぐため redo のみ無効化。
+                        self.redo_stack.clear();
+                    }
                 }
             }
             JobHistoryContext::ForwardDelete(pd) => {
@@ -1566,5 +1578,59 @@ mod tests {
         let fs = local_fs();
         let rec = build_partial_transfer_record(pending_copy(&fs, true), Some(clean_info()));
         assert!(matches!(rec, Some(OperationRecord::Move { .. })));
+    }
+
+    #[test]
+    fn forward_transfer_failure_with_partial_changes_clears_redo() {
+        // 可逆レコードを作れない失敗（cross-FS copy = dest をごみ箱送りできない）でも、完了済み
+        // 項目が残るなら新たな前向き変更として redo を無効化する（履歴の分岐破壊を防ぐ）。
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque());
+        let src: Arc<dyn FileSystem> = local_fs();
+        let dest: Arc<dyn FileSystem> = local_fs(); // 別インスタンス → cross-FS copy
+        let id = JobId::from_raw(15);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardTransfer(PendingTransfer {
+                is_move: false,
+                src_fs: src,
+                dest_fs: dest,
+                dest_dir: PathBuf::from("C:\\dst"),
+                src_dir: PathBuf::from("C:\\src"),
+            }),
+        );
+
+        s.apply_completion(id, false, Some(clean_info()));
+
+        assert!(
+            s.undo_stack.is_empty(),
+            "cross-FS copy は可逆レコードを積まない"
+        );
+        assert!(
+            s.redo_stack.is_empty(),
+            "実変更が残るので redo は無効化される"
+        );
+    }
+
+    #[test]
+    fn forward_transfer_failure_without_changes_keeps_redo() {
+        // 実変更が無い失敗（items 空・上書きなし・出所残存なし）は redo を保持する。
+        let mut s = UndoState::default();
+        s.redo_stack.push(opaque());
+        let fs = local_fs();
+        let id = JobId::from_raw(16);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
+        );
+        let empty = TransferUndoInfo {
+            items: Vec::new(),
+            ..clean_info()
+        };
+
+        s.apply_completion(id, false, Some(empty));
+
+        assert!(s.undo_stack.is_empty());
+        assert_eq!(s.redo_stack.len(), 1, "実変更が無い失敗は redo を保持する");
     }
 }
