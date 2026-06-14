@@ -580,3 +580,38 @@ fn move_partial_failure_carries_completed_items() {
     assert_eq!(undo.items[0].0, good, "完了済み src は good");
     assert!(!undo.overwrote, "上書きは発生していない");
 }
+
+#[test]
+fn move_partial_failure_source_delete_fails_marks_retained() {
+    // copy は全成功だが出所削除が失敗 → 「コピー済みだが出所も残る」中間状態（#544 Phase 2）。
+    // move_source_retained が立ち、後段で可逆 Move 記録が抑止される（中間状態を放置しない）。
+    let src_inner = MockFileSystem::new(vec![]);
+    let a = PathBuf::from("C:\\src\\a.txt");
+    let b = PathBuf::from("C:\\src\\b.txt");
+    src_inner.set_read_data(a.clone(), b"a".to_vec());
+    src_inner.set_read_data(b.clone(), b"b".to_vec());
+    // 出所削除を失敗させる（a にエラーを仕込むと delete_items が Err を返す）。
+    src_inner.set_error(a.clone(), "delete denied".to_string());
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+
+    let job = MoveJob {
+        items: vec![
+            (a.clone(), String::new(), src_fs.clone()),
+            (b.clone(), String::new(), src_fs.clone()),
+        ],
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs,
+        hwnd: None,
+    };
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+
+    assert!(res.is_err(), "出所削除失敗でジョブは Err");
+    let undo = undo.expect("失敗でも transfer_undo は載る");
+    assert!(
+        undo.move_source_retained,
+        "出所削除失敗で move_source_retained が立つべき (#544 Phase 2)"
+    );
+}

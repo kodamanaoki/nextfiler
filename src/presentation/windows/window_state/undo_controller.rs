@@ -351,6 +351,11 @@ fn build_partial_transfer_record(
     let items = info.items;
     let same_fs = is_same_filesystem(pt.src_fs.as_ref(), pt.dest_fs.as_ref());
     if pt.is_move {
+        // 出所削除に失敗した move は「コピー済みだが出所も残る」中間状態。dest を出所へ戻す
+        // Undo が現存する出所と衝突するため記録しない（#544 Phase 2, 中間状態を放置せず安全停止）。
+        if info.move_source_retained {
+            return None;
+        }
         // 同一 FS の戻し move はごみ箱能力を要さないが、`build_transfer_record` と整合させ
         // 同一 FS かつごみ箱能力なし（クラウド同士）は対象外にする。FS 跨ぎは #542 経路で可。
         if same_fs && pt.dest_fs.as_shell_actionable().is_none() {
@@ -915,6 +920,7 @@ mod tests {
             overwrite_backups: Vec::new(),
             overwrite_recoverable: false,
             overwrote: false,
+            move_source_retained: false,
         };
         let rec = build_delete_record(pd, Some(info));
         match &rec {
@@ -947,6 +953,7 @@ mod tests {
             overwrite_backups: Vec::new(),
             overwrite_recoverable: false,
             overwrote: false,
+            move_source_retained: false,
         };
         let rec = build_delete_record(pd, Some(info));
         assert!(matches!(rec, OperationRecord::Delete { .. }));
@@ -989,6 +996,7 @@ mod tests {
             overwrite_backups: Vec::new(),
             overwrite_recoverable: false,
             overwrote: false,
+            move_source_retained: false,
         };
 
         s.apply_completion(id, true, Some(fresh));
@@ -1030,6 +1038,7 @@ mod tests {
             overwrite_backups: Vec::new(),
             overwrite_recoverable: false,
             overwrote: false,
+            move_source_retained: false,
         };
 
         s.apply_completion(id, true, Some(info));
@@ -1067,6 +1076,7 @@ mod tests {
             overwrite_backups: Vec::new(),
             overwrite_recoverable: false,
             overwrote: false,
+            move_source_retained: false,
         }
     }
 
@@ -1183,6 +1193,7 @@ mod tests {
             )],
             overwrite_recoverable: true,
             overwrote: true,
+            move_source_retained: false,
         }
     }
 
@@ -1260,6 +1271,7 @@ mod tests {
             )],
             overwrite_recoverable: true,
             overwrote: true,
+            move_source_retained: false,
         };
 
         s.apply_completion(id, true, Some(fresh));
@@ -1377,6 +1389,7 @@ mod tests {
             overwrite_backups: Vec::new(),
             overwrite_recoverable: false,
             overwrote: false,
+            move_source_retained: false,
         };
         let pt = PendingTransfer {
             is_move: true,
@@ -1533,5 +1546,25 @@ mod tests {
         // 完了情報が無い（None）失敗は記録対象なし。
         let fs = local_fs();
         assert!(build_partial_transfer_record(pending_copy(&fs, false), None).is_none());
+    }
+
+    #[test]
+    fn partial_record_move_with_source_retained_is_none() {
+        // 出所削除失敗で出所が残った move は、Undo（dest を出所へ戻す）が現存出所と衝突するため
+        // 記録しない（#544 Phase 2, 中間状態を放置せず安全停止）。
+        let fs = local_fs();
+        let info = TransferUndoInfo {
+            move_source_retained: true,
+            ..clean_info()
+        };
+        assert!(build_partial_transfer_record(pending_copy(&fs, true), Some(info)).is_none());
+    }
+
+    #[test]
+    fn partial_record_move_source_deleted_builds_move() {
+        // 出所削除に成功した move（move_source_retained=false）は可逆 Move を構築する。
+        let fs = local_fs();
+        let rec = build_partial_transfer_record(pending_copy(&fs, true), Some(clean_info()));
+        assert!(matches!(rec, Some(OperationRecord::Move { .. })));
     }
 }

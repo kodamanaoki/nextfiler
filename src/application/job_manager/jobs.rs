@@ -23,6 +23,10 @@ struct TransferUndoAccumulator {
     overwrite_unrecoverable: bool,
     /// 上書き以外の理由（複数 FS グループ・部分コピー失敗・捕捉漏れ等）で非 clean になったか。
     non_overwrite_unclean: bool,
+    /// move の出所削除が失敗し「コピー済みだが出所も残る」中間状態が生じたか（#544 Phase 2）。
+    /// true のとき完了済み項目は完全な move ではない（出所が残存）ため、失敗時の部分 Undo
+    /// （dest を出所へ戻す）が現存する出所と衝突する。可逆 Move 記録を抑止するのに使う。
+    move_source_retained: bool,
 }
 
 impl TransferUndoAccumulator {
@@ -33,7 +37,14 @@ impl TransferUndoAccumulator {
             overwrite_backups: Vec::new(),
             overwrite_unrecoverable: false,
             non_overwrite_unclean: false,
+            move_source_retained: false,
         }
+    }
+
+    /// move の出所削除失敗を記録する（#544 Phase 2）。完了済み項目の出所が残るため、失敗時の
+    /// 部分 Undo を可逆 Move として記録しない（中間状態を放置せず安全停止）。
+    fn mark_move_source_retained(&mut self) {
+        self.move_source_retained = true;
     }
 
     /// 複数の src_fs グループにまたがる操作は「同一 FS で完結」していないため非可逆扱い。
@@ -110,6 +121,7 @@ impl TransferUndoAccumulator {
             overwrite_backups: self.overwrite_backups,
             overwrite_recoverable,
             overwrote,
+            move_source_retained: self.move_source_retained,
         });
     }
 }
@@ -329,8 +341,9 @@ impl FileJob for DeleteJob {
                 // delete ジョブに上書き退避は無い（#543）。
                 overwrite_backups: Vec::new(),
                 overwrite_recoverable: false,
-                // delete は上書きを伴わない（#544）。
+                // delete は上書き・move 出所残存いずれも無い（#544）。
                 overwrote: false,
+                move_source_retained: false,
             });
             return Ok(());
         }
@@ -634,6 +647,12 @@ impl FileJob for MoveJob {
                             })
                             .unwrap_or_else(|| Err(unsupported_write_err()))
                     };
+
+                    // 出所削除に失敗したら「コピー済みだが出所も残る」中間状態。完了済み項目を
+                    // 可逆 Move として記録しないよう印を付ける（#544 Phase 2）。
+                    if del_res.is_err() {
+                        undo.mark_move_source_retained();
+                    }
 
                     // コピーのエラーを優先して伝播し、コピーが成功なら削除のエラーを伝播する。
                     copy_res.and(del_res)?;
