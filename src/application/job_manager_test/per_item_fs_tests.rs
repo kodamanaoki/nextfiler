@@ -5,7 +5,8 @@
 //! ジョブ単位で 1 つの `ConflictResolver` を共有し、項目単位の結果（`ItemOutcome`）を記録する。
 
 use super::super::{
-    CopyJob, FileJob, ItemOutcome, ItemOutcomeKind, JobContext, MoveJob, cross_fs_copy_items,
+    CopyJob, FileJob, ItemOutcome, ItemOutcomeKind, JobContext, MoveJob, TransferUndoInfo,
+    cross_fs_copy_items,
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem, FileType, ProgressInfo};
@@ -52,6 +53,25 @@ fn run_job(job: impl FileJob, ui: &dyn JobUiDelegate) -> Result<(), AppError> {
         transfer_undo: std::cell::RefCell::new(None),
     };
     job.execute(&ctx)
+}
+
+/// ジョブを実行し、結果と捕捉した `transfer_undo` の両方を返す（#544 の部分失敗検証用）。
+fn run_job_capture(
+    job: impl FileJob,
+    ui: &dyn JobUiDelegate,
+) -> (Result<(), AppError>, Option<TransferUndoInfo>) {
+    let progress = |_: ProgressInfo| {};
+    let cancel = AtomicBool::new(false);
+    let ctx = JobContext {
+        job_id: crate::application::job_manager::JobId::from_raw(0),
+        progress: &progress,
+        cancellation_token: &cancel,
+        ui,
+        transfer_undo: std::cell::RefCell::new(None),
+    };
+    let res = job.execute(&ctx);
+    let undo = ctx.transfer_undo.borrow_mut().take();
+    (res, undo)
 }
 
 fn delete_call_paths(calls: &[CallLog]) -> Vec<Vec<PathBuf>> {
@@ -482,4 +502,81 @@ fn undo_of_cross_fs_move_partial_restore_is_safe() {
         "戻せなかった bad は移動先に保持されるべき: {:?}",
         deletes
     );
+}
+
+// -------------------------------------------------------------------------
+// #544: バッチ途中失敗でも完了済み項目を transfer_undo へ運ぶ（部分失敗の手動 Undo 基盤）
+// -------------------------------------------------------------------------
+
+#[test]
+fn copy_partial_failure_carries_completed_items() {
+    // 2 件のストリーミング copy で 2 件目を失敗させる（read_data 未設定 → open_read NotFound）。
+    // 1 件目は完了済みとして transfer_undo に載り、失敗しても部分成果が Undo 基盤へ運ばれる。
+    let src_inner = MockFileSystem::new(vec![]);
+    let good = PathBuf::from("C:\\src\\good.txt");
+    let bad = PathBuf::from("C:\\src\\bad.txt");
+    src_inner.set_read_data(good.clone(), b"ok".to_vec());
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+    // dest は別インスタンス → ストリーミング経路に振り分けられる。
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+
+    let job = CopyJob {
+        items: vec![
+            (good.clone(), String::new(), src_fs.clone()),
+            (bad.clone(), String::new(), src_fs.clone()),
+        ],
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs,
+        hwnd: None,
+    };
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+
+    assert!(res.is_err(), "2 件目失敗でジョブ全体は Err");
+    let undo = undo.expect("失敗でも transfer_undo が載るべき (#544)");
+    assert_eq!(
+        undo.items.len(),
+        1,
+        "完了済みは good の 1 件のみ: {:?}",
+        undo.items
+    );
+    assert_eq!(undo.items[0].0, good, "完了済み src は good");
+    assert!(!undo.overwrote, "上書きは発生していない");
+    assert!(!undo.clean, "部分失敗のため clean ではない");
+}
+
+#[test]
+fn move_partial_failure_carries_completed_items() {
+    // move も同様に、完了済み（コピー成功＋出所削除）項目を transfer_undo へ運ぶ。
+    let src_inner = MockFileSystem::new(vec![]);
+    let good = PathBuf::from("C:\\src\\good.txt");
+    let bad = PathBuf::from("C:\\src\\bad.txt");
+    src_inner.set_read_data(good.clone(), b"ok".to_vec());
+    let src_fs: Arc<dyn FileSystem> = Arc::new(src_inner);
+    let dest_fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+
+    let job = MoveJob {
+        items: vec![
+            (good.clone(), String::new(), src_fs.clone()),
+            (bad.clone(), String::new(), src_fs.clone()),
+        ],
+        dest: PathBuf::from("C:\\dest"),
+        dest_fs,
+        hwnd: None,
+    };
+
+    let ui = FixedChoiceDelegate(OverwriteChoice::Overwrite);
+    let (res, undo) = run_job_capture(job, &ui);
+
+    assert!(res.is_err(), "2 件目失敗でジョブ全体は Err");
+    let undo = undo.expect("失敗でも transfer_undo が載るべき (#544)");
+    assert_eq!(
+        undo.items.len(),
+        1,
+        "完了済みは good の 1 件のみ: {:?}",
+        undo.items
+    );
+    assert_eq!(undo.items[0].0, good, "完了済み src は good");
+    assert!(!undo.overwrote, "上書きは発生していない");
 }

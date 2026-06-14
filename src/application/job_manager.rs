@@ -85,6 +85,9 @@ pub struct TransferUndoInfo {
     /// `clean == false` の唯一の原因が捕捉済みの上書きで `overwrite_backups` により完全復元
     /// 可能か（#543）。他要因があると false。true のときだけ非 clean な copy/move を可逆扱いにする。
     pub overwrite_recoverable: bool,
+    /// この操作で 1 件でも上書きが起きたか（#544）。途中失敗時の部分 Undo 記録は、完了済み
+    /// 項目を取り消すと上書きで消えた旧ファイルを失い得るため、`overwrote == true` のとき抑止する。
+    pub overwrote: bool,
 }
 
 pub trait FileOperationNotifier: Send + Sync {

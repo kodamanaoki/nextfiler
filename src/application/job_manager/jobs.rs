@@ -98,11 +98,18 @@ impl TransferUndoAccumulator {
             && !self.non_overwrite_unclean
             && !self.overwrite_unrecoverable
             && !self.overwrite_backups.is_empty();
+        // 部分失敗ロールバック（#544）の安全判定用。上書きが 1 件でも起きた操作は、完了済み
+        // 項目を失敗時に Undo（削除/戻し）すると上書きで消えた旧ファイルを失い得るため、
+        // Phase 1 では上書きありを失敗時の部分 Undo 記録の抑止に使う。
+        let overwrote = conflict.overwrote()
+            || !self.overwrite_backups.is_empty()
+            || self.overwrite_unrecoverable;
         *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
             items: self.items,
             clean: self.clean,
             overwrite_backups: self.overwrite_backups,
             overwrite_recoverable,
+            overwrote,
         });
     }
 }
@@ -322,6 +329,8 @@ impl FileJob for DeleteJob {
                 // delete ジョブに上書き退避は無い（#543）。
                 overwrite_backups: Vec::new(),
                 overwrite_recoverable: false,
+                // delete は上書きを伴わない（#544）。
+                overwrote: false,
             });
             return Ok(());
         }
@@ -449,58 +458,64 @@ impl FileJob for CopyJob {
         let groups = group_by_src_fs(&self.items);
         undo.note_group_count(groups.len());
 
-        for (src_fs, pairs) in groups {
-            let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
-            if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
-                if let Some(tracked) = src_fs.as_native_tracked_transfer() {
-                    // 同一インスタンスのローカル FS: 実宛先と上書き有無を捕捉して Undo 可能にする。
-                    let dests = tracked.copy_items_tracked(
-                        &paths,
-                        Some(&names),
-                        &self.dest,
-                        self.hwnd,
-                        &mut conflict,
-                        Some(ctx.progress),
-                        Some(ctx.cancellation_token),
-                    )?;
-                    undo.add_native(&paths, dests);
+        // 途中失敗しても完了済みの宛先を Undo 基盤へ運べるよう、結果に関わらず最後に
+        // `undo.finish()` を通す（#544）。`?` で早期 return すると finish を飛ばして部分成果を
+        // 失うため、可変借用を閉じたクロージャでループを実行し、結果を捕捉してから finish する。
+        let result = (|| -> Result<(), AppError> {
+            for (src_fs, pairs) in groups {
+                let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
+                if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
+                    if let Some(tracked) = src_fs.as_native_tracked_transfer() {
+                        // 同一インスタンスのローカル FS: 実宛先と上書き有無を捕捉して Undo 可能にする。
+                        let dests = tracked.copy_items_tracked(
+                            &paths,
+                            Some(&names),
+                            &self.dest,
+                            self.hwnd,
+                            &mut conflict,
+                            Some(ctx.progress),
+                            Some(ctx.cancellation_token),
+                        )?;
+                        undo.add_native(&paths, dests);
+                    } else {
+                        // ネイティブ転送対応だが捕捉非対応（クラウド同一インスタンス）。Undo 対象外。
+                        src_fs
+                            .as_writable()
+                            .map(|w| {
+                                w.copy_items(
+                                    &paths,
+                                    Some(&names),
+                                    &self.dest,
+                                    self.hwnd,
+                                    &mut conflict,
+                                    Some(ctx.progress),
+                                    Some(ctx.cancellation_token),
+                                )
+                            })
+                            .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                        undo.mark_unclean();
+                    }
                 } else {
-                    // ネイティブ転送対応だが捕捉非対応（クラウド同一インスタンス）。Undo 対象外。
-                    src_fs
-                        .as_writable()
-                        .map(|w| {
-                            w.copy_items(
-                                &paths,
-                                Some(&names),
-                                &self.dest,
-                                self.hwnd,
-                                &mut conflict,
-                                Some(ctx.progress),
-                                Some(ctx.cancellation_token),
-                            )
-                        })
-                        .unwrap_or_else(|| Err(unsupported_write_err()))?;
-                    undo.mark_unclean();
+                    // 異なる FS 間、またはネイティブ転送非対応の同一 FS はストリーミングでコピー。
+                    // 名前は cross_fs 側が FileItem から取得するため不要。
+                    let (outcomes, res) = cross_fs_copy_items(
+                        paths,
+                        src_fs,
+                        self.dest.clone(),
+                        self.dest_fs.clone(),
+                        ctx.progress,
+                        Some(ctx.cancellation_token),
+                        &mut conflict,
+                    );
+                    undo.add_streaming(&outcomes);
+                    res?;
                 }
-            } else {
-                // 異なる FS 間、またはネイティブ転送非対応の同一 FS はストリーミングでコピー。
-                // 名前は cross_fs 側が FileItem から取得するため不要。
-                let (outcomes, res) = cross_fs_copy_items(
-                    paths,
-                    src_fs,
-                    self.dest.clone(),
-                    self.dest_fs.clone(),
-                    ctx.progress,
-                    Some(ctx.cancellation_token),
-                    &mut conflict,
-                );
-                undo.add_streaming(&outcomes);
-                res?;
             }
-        }
+            Ok(())
+        })();
 
         undo.finish(&conflict, ctx);
-        Ok(())
+        result
     }
 }
 
@@ -526,104 +541,109 @@ impl FileJob for MoveJob {
         let groups = group_by_src_fs(&self.items);
         undo.note_group_count(groups.len());
 
-        for (src_fs, pairs) in groups {
-            if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
-                let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
-                if let Some(tracked) = src_fs.as_native_tracked_transfer() {
-                    // 同一インスタンスのローカル FS: 実宛先と上書き有無を捕捉して Undo 可能にする。
-                    let dests = tracked.move_items_tracked(
-                        &paths,
-                        Some(&names),
-                        &self.dest,
-                        self.hwnd,
-                        &mut conflict,
-                        Some(ctx.progress),
+        // Copy と同様、途中失敗しても完了済みの宛先を Undo 基盤へ運べるよう、結果に関わらず
+        // 最後に `undo.finish()` を通す（#544）。可変借用を閉じたクロージャでループを実行する。
+        let result = (|| -> Result<(), AppError> {
+            for (src_fs, pairs) in groups {
+                if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
+                    let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
+                    if let Some(tracked) = src_fs.as_native_tracked_transfer() {
+                        // 同一インスタンスのローカル FS: 実宛先と上書き有無を捕捉して Undo 可能にする。
+                        let dests = tracked.move_items_tracked(
+                            &paths,
+                            Some(&names),
+                            &self.dest,
+                            self.hwnd,
+                            &mut conflict,
+                            Some(ctx.progress),
+                            Some(ctx.cancellation_token),
+                        )?;
+                        undo.add_native(&paths, dests);
+                    } else {
+                        // ネイティブ転送対応だが捕捉非対応（クラウド同一インスタンス）。Undo 対象外。
+                        src_fs
+                            .as_writable()
+                            .map(|w| {
+                                w.move_items(
+                                    &paths,
+                                    Some(&names),
+                                    &self.dest,
+                                    self.hwnd,
+                                    &mut conflict,
+                                    Some(ctx.progress),
+                                    Some(ctx.cancellation_token),
+                                )
+                            })
+                            .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                        undo.mark_unclean();
+                    }
+                } else {
+                    // 異なる FS 間、またはネイティブ転送非対応の同一 FS は、コピーしてから
+                    // 「コピー成功項目のみ」を出所 FS から削除する（部分失敗時に未コピー項目を消さない）。
+                    // 後段削除で実名を表示するため、パス→表示名の対応を保持しておく（#467）。
+                    let name_by_path: std::collections::HashMap<PathBuf, String> =
+                        pairs.iter().cloned().collect();
+                    let paths: Vec<PathBuf> = pairs.into_iter().map(|(p, _)| p).collect();
+                    let (outcomes, copy_res) = cross_fs_copy_items(
+                        paths,
+                        src_fs.clone(),
+                        self.dest.clone(),
+                        self.dest_fs.clone(),
+                        ctx.progress,
                         Some(ctx.cancellation_token),
-                    )?;
-                    undo.add_native(&paths, dests);
-                } else {
-                    // ネイティブ転送対応だが捕捉非対応（クラウド同一インスタンス）。Undo 対象外。
-                    src_fs
-                        .as_writable()
-                        .map(|w| {
-                            w.move_items(
-                                &paths,
-                                Some(&names),
-                                &self.dest,
-                                self.hwnd,
-                                &mut conflict,
-                                Some(ctx.progress),
-                                Some(ctx.cancellation_token),
-                            )
-                        })
-                        .unwrap_or_else(|| Err(unsupported_write_err()))?;
-                    undo.mark_unclean();
-                }
-            } else {
-                // 異なる FS 間、またはネイティブ転送非対応の同一 FS は、コピーしてから
-                // 「コピー成功項目のみ」を出所 FS から削除する（部分失敗時に未コピー項目を消さない）。
-                // 後段削除で実名を表示するため、パス→表示名の対応を保持しておく（#467）。
-                let name_by_path: std::collections::HashMap<PathBuf, String> =
-                    pairs.iter().cloned().collect();
-                let paths: Vec<PathBuf> = pairs.into_iter().map(|(p, _)| p).collect();
-                let (outcomes, copy_res) = cross_fs_copy_items(
-                    paths,
-                    src_fs.clone(),
-                    self.dest.clone(),
-                    self.dest_fs.clone(),
-                    ctx.progress,
-                    Some(ctx.cancellation_token),
-                    &mut conflict,
-                );
+                        &mut conflict,
+                    );
 
-                undo.add_streaming(&outcomes);
+                    undo.add_streaming(&outcomes);
 
-                // 完全コピー（Copied）した項目のみ出所を削除する。CopiedPartial（配下に
-                // スキップが残るディレクトリ）は削除すると未コピー項目を失うため除外する。
-                let copied: Vec<PathBuf> = outcomes
-                    .into_iter()
-                    .filter_map(|o| match o.kind {
-                        ItemOutcomeKind::Copied { .. } => Some(o.src),
-                        ItemOutcomeKind::CopiedPartial { .. }
-                        | ItemOutcomeKind::Skipped
-                        | ItemOutcomeKind::Failed => None,
-                    })
-                    .collect();
-
-                let del_res = if copied.is_empty() {
-                    Ok(())
-                } else {
-                    // 削除する項目に対応する表示名を引く（出所が GD のとき file_id でなく実名を出す）。
-                    let copied_names: Vec<String> = copied
-                        .iter()
-                        .map(|p| {
-                            name_by_path
-                                .get(p)
-                                .cloned()
-                                .unwrap_or_else(|| p.to_string_lossy().to_string())
+                    // 完全コピー（Copied）した項目のみ出所を削除する。CopiedPartial（配下に
+                    // スキップが残るディレクトリ）は削除すると未コピー項目を失うため除外する。
+                    let copied: Vec<PathBuf> = outcomes
+                        .into_iter()
+                        .filter_map(|o| match o.kind {
+                            ItemOutcomeKind::Copied { .. } => Some(o.src),
+                            ItemOutcomeKind::CopiedPartial { .. }
+                            | ItemOutcomeKind::Skipped
+                            | ItemOutcomeKind::Failed => None,
                         })
                         .collect();
-                    src_fs
-                        .as_writable()
-                        .map(|w| {
-                            w.delete_items(
-                                &copied,
-                                Some(&copied_names),
-                                self.hwnd,
-                                Some(ctx.progress),
-                                Some(ctx.cancellation_token),
-                            )
-                        })
-                        .unwrap_or_else(|| Err(unsupported_write_err()))
-                };
 
-                // コピーのエラーを優先して伝播し、コピーが成功なら削除のエラーを伝播する。
-                copy_res.and(del_res)?;
+                    let del_res = if copied.is_empty() {
+                        Ok(())
+                    } else {
+                        // 削除する項目に対応する表示名を引く（出所が GD のとき file_id でなく実名を出す）。
+                        let copied_names: Vec<String> = copied
+                            .iter()
+                            .map(|p| {
+                                name_by_path
+                                    .get(p)
+                                    .cloned()
+                                    .unwrap_or_else(|| p.to_string_lossy().to_string())
+                            })
+                            .collect();
+                        src_fs
+                            .as_writable()
+                            .map(|w| {
+                                w.delete_items(
+                                    &copied,
+                                    Some(&copied_names),
+                                    self.hwnd,
+                                    Some(ctx.progress),
+                                    Some(ctx.cancellation_token),
+                                )
+                            })
+                            .unwrap_or_else(|| Err(unsupported_write_err()))
+                    };
+
+                    // コピーのエラーを優先して伝播し、コピーが成功なら削除のエラーを伝播する。
+                    copy_res.and(del_res)?;
+                }
             }
-        }
+            Ok(())
+        })();
 
         undo.finish(&conflict, ctx);
-        Ok(())
+        result
     }
 }
 

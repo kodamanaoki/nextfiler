@@ -329,6 +329,56 @@ fn build_transfer_record(
     }
 }
 
+/// 途中失敗した copy/move（#544）の「完了済みの可逆な部分集合」から手動 Undo 用の
+/// Copy/Move レコードを組む。`build_transfer_record` と異なり `clean` を要求しない（失敗時は
+/// 常に非 clean だが、`info.items` は完全コピー済みのトップレベル項目のみを含むため）。
+///
+/// Explorer 準拠で部分結果は保持し、取り消したいユーザーが Ctrl+Z で消せるようにするのが目的。
+/// 安全のため上書きを伴った操作（`overwrote`）は対象外とする（上書きで消えた旧ファイルの復元は
+/// Phase 2）。可逆条件（copy=同一 FS＋ごみ箱能力／move=同一 FS はごみ箱能力／FS 跨ぎは戻し転送で
+/// 可）を満たさない、または完了済み項目が無いときは `None`（記録せず古い Undo を塞がない）。
+/// WindowState を介さない純粋ロジック。
+fn build_partial_transfer_record(
+    pt: PendingTransfer,
+    undo_info: Option<TransferUndoInfo>,
+) -> Option<OperationRecord> {
+    let info = undo_info?;
+    if info.items.is_empty() || info.overwrote {
+        return None;
+    }
+    // overwrote == false のため backups は空。形を揃えて引き継ぐ。
+    let overwrite_backups = info.overwrite_backups;
+    let items = info.items;
+    let same_fs = is_same_filesystem(pt.src_fs.as_ref(), pt.dest_fs.as_ref());
+    if pt.is_move {
+        // 同一 FS の戻し move はごみ箱能力を要さないが、`build_transfer_record` と整合させ
+        // 同一 FS かつごみ箱能力なし（クラウド同士）は対象外にする。FS 跨ぎは #542 経路で可。
+        if same_fs && pt.dest_fs.as_shell_actionable().is_none() {
+            return None;
+        }
+        Some(OperationRecord::Move {
+            src_fs: pt.src_fs,
+            dest_fs: pt.dest_fs,
+            dest_dir: pt.dest_dir,
+            items,
+            src_parent: pt.src_dir,
+            overwrite_backups,
+        })
+    } else {
+        // copy の Undo は生成 dest をごみ箱送りするため同一 FS かつごみ箱能力が必須。
+        if !same_fs || pt.dest_fs.as_shell_actionable().is_none() {
+            return None;
+        }
+        Some(OperationRecord::Copy {
+            src_fs: pt.src_fs,
+            dest_fs: pt.dest_fs,
+            dest_dir: pt.dest_dir,
+            items,
+            overwrite_backups,
+        })
+    }
+}
+
 /// 投入済みジョブ（`JobId`）が Undo/Redo 履歴のどの遷移に属するかを示す。
 /// 完了通知受信時にこの文脈を見てスタック間でレコードを移動する。
 pub enum JobHistoryContext {
@@ -380,6 +430,12 @@ impl UndoState {
                 if success {
                     // 実宛先から可逆なら Copy/Move、不可逆なら Opaque を積む（厳密逆順を維持）。
                     self.undo_stack.push(build_transfer_record(pt, undo_info));
+                    self.redo_stack.clear();
+                } else if let Some(record) = build_partial_transfer_record(pt, undo_info) {
+                    // 途中失敗でも完了済みの可逆な部分集合は手動 Undo（Ctrl+Z）で取り消せるよう
+                    // 記録する（#544, Explorer 準拠: 部分結果は保持し取り消しはユーザー起動）。
+                    // 可逆なレコードが得られたときのみ積み、Opaque は積まない（古い Undo を塞がない）。
+                    self.undo_stack.push(record);
                     self.redo_stack.clear();
                 }
             }
@@ -858,6 +914,7 @@ mod tests {
             clean: true,
             overwrite_backups: Vec::new(),
             overwrite_recoverable: false,
+            overwrote: false,
         };
         let rec = build_delete_record(pd, Some(info));
         match &rec {
@@ -889,6 +946,7 @@ mod tests {
             clean: false,
             overwrite_backups: Vec::new(),
             overwrite_recoverable: false,
+            overwrote: false,
         };
         let rec = build_delete_record(pd, Some(info));
         assert!(matches!(rec, OperationRecord::Delete { .. }));
@@ -930,6 +988,7 @@ mod tests {
             clean: true,
             overwrite_backups: Vec::new(),
             overwrite_recoverable: false,
+            overwrote: false,
         };
 
         s.apply_completion(id, true, Some(fresh));
@@ -970,6 +1029,7 @@ mod tests {
             clean: true,
             overwrite_backups: Vec::new(),
             overwrite_recoverable: false,
+            overwrote: false,
         };
 
         s.apply_completion(id, true, Some(info));
@@ -1006,6 +1066,7 @@ mod tests {
             clean: true,
             overwrite_backups: Vec::new(),
             overwrite_recoverable: false,
+            overwrote: false,
         }
     }
 
@@ -1121,6 +1182,7 @@ mod tests {
                 PathBuf::from("C:\\$Recycle.Bin\\S-1\\$R9.txt"),
             )],
             overwrite_recoverable: true,
+            overwrote: true,
         }
     }
 
@@ -1197,6 +1259,7 @@ mod tests {
                 PathBuf::from("C:\\$Recycle.Bin\\S-1\\$RNEW.txt"),
             )],
             overwrite_recoverable: true,
+            overwrote: true,
         };
 
         s.apply_completion(id, true, Some(fresh));
@@ -1313,6 +1376,7 @@ mod tests {
             clean: true,
             overwrite_backups: Vec::new(),
             overwrite_recoverable: false,
+            overwrote: false,
         };
         let pt = PendingTransfer {
             is_move: true,
@@ -1370,8 +1434,12 @@ mod tests {
         assert!(matches!(s.undo_stack[0], OperationRecord::Opaque { .. }));
     }
 
+    // ─── #544 部分失敗ロールバック（Explorer 準拠の手動 Undo 記録） ─────────────
+
     #[test]
-    fn forward_transfer_failure_records_nothing() {
+    fn forward_transfer_failure_with_completed_items_records_undoable_copy() {
+        // 途中失敗でも完了済みの可逆な部分集合（clean_info の items）は手動 Undo 用に Copy として
+        // 記録し、Ctrl+Z で取り消せるようにする（#544, Explorer 準拠）。
         let mut s = UndoState::default();
         let fs = local_fs();
         let id = JobId::from_raw(12);
@@ -1382,6 +1450,88 @@ mod tests {
 
         s.apply_completion(id, false, Some(clean_info()));
 
+        assert_eq!(s.undo_stack.len(), 1);
+        assert!(matches!(s.undo_stack[0], OperationRecord::Copy { .. }));
+        assert!(s.undo_stack[0].is_undoable());
+    }
+
+    #[test]
+    fn forward_transfer_failure_with_no_completed_items_records_nothing() {
+        // 完了済み項目が無い失敗（items 空）は記録せず、古い Undo を塞がない（#544）。
+        let mut s = UndoState::default();
+        let fs = local_fs();
+        let id = JobId::from_raw(13);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
+        );
+        let empty = TransferUndoInfo {
+            items: Vec::new(),
+            ..clean_info()
+        };
+
+        s.apply_completion(id, false, Some(empty));
+
         assert!(s.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn forward_transfer_failure_with_overwrite_records_nothing() {
+        // 上書きを伴った失敗は、完了済み項目を取り消すと上書きで消えた旧ファイルを失い得るため
+        // Phase 1 では記録しない（#544）。
+        let mut s = UndoState::default();
+        let fs = local_fs();
+        let id = JobId::from_raw(14);
+        s.pending.insert(
+            id,
+            JobHistoryContext::ForwardTransfer(pending_copy(&fs, false)),
+        );
+
+        s.apply_completion(id, false, Some(recoverable_overwrite_info()));
+
+        assert!(s.undo_stack.is_empty());
+    }
+
+    #[test]
+    fn partial_record_cross_fs_copy_is_none() {
+        // FS 跨ぎ copy の完了済み項目は dest をごみ箱送りできない（クラウド永続削除）ため対象外。
+        let src: Arc<dyn FileSystem> = local_fs();
+        let dest: Arc<dyn FileSystem> = local_fs();
+        let pt = PendingTransfer {
+            is_move: false,
+            src_fs: src,
+            dest_fs: dest,
+            dest_dir: PathBuf::from("C:\\dst"),
+            src_dir: PathBuf::from("C:\\src"),
+        };
+        assert!(build_partial_transfer_record(pt, Some(clean_info())).is_none());
+    }
+
+    #[test]
+    fn partial_record_cross_fs_move_builds_move() {
+        // FS 跨ぎ move の完了済み項目は戻し転送で取り消せる（#542 経路）ため Move を構築する。
+        let src: Arc<dyn FileSystem> = local_fs();
+        let dest: Arc<dyn FileSystem> = local_fs();
+        let pt = PendingTransfer {
+            is_move: true,
+            src_fs: src,
+            dest_fs: dest,
+            dest_dir: PathBuf::from("C:\\dst"),
+            src_dir: PathBuf::from("C:\\src"),
+        };
+        let rec = build_partial_transfer_record(pt, Some(clean_info()));
+        match rec {
+            Some(OperationRecord::Move { src_parent, .. }) => {
+                assert_eq!(src_parent, PathBuf::from("C:\\src"));
+            }
+            other => panic!("expected Some(Move), got undoable={:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn partial_record_missing_info_is_none() {
+        // 完了情報が無い（None）失敗は記録対象なし。
+        let fs = local_fs();
+        assert!(build_partial_transfer_record(pending_copy(&fs, false), None).is_none());
     }
 }
