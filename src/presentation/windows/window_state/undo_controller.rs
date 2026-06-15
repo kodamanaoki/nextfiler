@@ -187,6 +187,87 @@ fn file_names(paths: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
+/// Undo（逆操作）か Redo（再適用）かの向き。投入前の対象存在チェックで参照する側が変わる（#561）。
+#[derive(Clone, Copy)]
+enum HistoryDirection {
+    Undo,
+    Redo,
+}
+
+/// スタック先頭レコードの投入前判定結果（#561）。
+enum StepDecision {
+    /// スタックが空（履歴端）。
+    Empty,
+    /// 先頭が非可逆（`is_undoable() == false`、現状 `Opaque`）。古い操作を飛び越えない。
+    NotReversible,
+    /// 逆操作/再適用の対象がローカル上に不在。当該レコードを破棄して安全失敗する。
+    TargetMissing,
+    /// 実行可。投入する。
+    Ready,
+}
+
+/// 投入前の存在チェックで「成功に必要なローカル対象」とその FS を返す（#561）。
+///
+/// Undo は逆操作が触る先（Rename=new_path、Create=created、Delete=ごみ箱内 trash_paths、
+/// Copy/Move=生成 dest 群）、Redo は前向き再適用が触る元（Rename=old_path、Create=親/複製元、
+/// Delete=復元済み paths、Copy/Move=src 群）を返す。`Opaque` はチェック対象外（`None`）。
+fn target_paths(
+    record: &OperationRecord,
+    dir: HistoryDirection,
+) -> Option<(&Arc<dyn FileSystem>, Vec<PathBuf>)> {
+    use HistoryDirection::{Redo, Undo};
+    let dests = |items: &[(PathBuf, PathBuf)]| items.iter().map(|(_, d)| d.clone()).collect();
+    let srcs = |items: &[(PathBuf, PathBuf)]| items.iter().map(|(s, _)| s.clone()).collect();
+    match (record, dir) {
+        (OperationRecord::Rename { fs, new_path, .. }, Undo) => Some((fs, vec![new_path.clone()])),
+        (OperationRecord::Rename { fs, old_path, .. }, Redo) => Some((fs, vec![old_path.clone()])),
+        (OperationRecord::Create { fs, created, .. }, Undo) => Some((fs, vec![created.clone()])),
+        (
+            OperationRecord::Create {
+                fs, created, kind, ..
+            },
+            Redo,
+        ) => {
+            // 再生成は「容れ物」が要る: Dir/File は親ディレクトリ、Duplicate は複製元。
+            let needed = match kind {
+                CreateKind::Dir => created.parent().map(|p| p.to_path_buf()),
+                CreateKind::File { parent } => Some(parent.clone()),
+                CreateKind::Duplicate { source, .. } => Some(source.clone()),
+            };
+            Some((fs, needed.into_iter().collect()))
+        }
+        (
+            OperationRecord::Delete {
+                fs, trash_paths, ..
+            },
+            Undo,
+        ) => Some((fs, trash_paths.clone())),
+        (OperationRecord::Delete { fs, paths, .. }, Redo) => Some((fs, paths.clone())),
+        (OperationRecord::Copy { dest_fs, items, .. }, Undo) => Some((dest_fs, dests(items))),
+        (OperationRecord::Copy { src_fs, items, .. }, Redo) => Some((src_fs, srcs(items))),
+        (OperationRecord::Move { dest_fs, items, .. }, Undo) => Some((dest_fs, dests(items))),
+        (OperationRecord::Move { src_fs, items, .. }, Redo) => Some((src_fs, srcs(items))),
+        (OperationRecord::Opaque { .. }, _) => None,
+    }
+}
+
+/// 逆操作/再適用の投入前に、対象がローカル FS 上に存在するか確認する（#561 堅牢化の中核）。
+///
+/// 外部要因で対象が消えている場合、ジョブを投入してもハード失敗し、`apply_completion` の押し戻しで
+/// 同じレコードを無限リトライしてスタックが詰まる。投入前に検出して当該レコードを破棄するための判定。
+/// クラウド FS（ごみ箱能力なし）は `exists()` がネットワーク I/O で UI を塞ぐため確認をスキップし
+/// （`true` を返し）、従来どおりジョブ失敗経路に委ねる。存在確認のみで厳密な同一性確認はしない。
+fn targets_present(record: &OperationRecord, dir: HistoryDirection) -> bool {
+    let Some((fs, paths)) = target_paths(record, dir) else {
+        return true;
+    };
+    // ローカル（ごみ箱能力あり）のみ事前確認。クラウドはスキップ。
+    if fs.as_shell_actionable().is_none() {
+        return true;
+    }
+    paths.iter().all(|p| fs.exists(p))
+}
+
 /// move の Undo の戻し先となる「コピー元ディレクトリ」を FS 境界形で決める（#542）。
 ///
 /// 選択経路でコピー元の親が異なる:
@@ -424,6 +505,17 @@ impl UndoState {
         true
     }
 
+    /// Undo/Redo の逆操作・再適用ジョブが現在 in-flight か（#561）。
+    ///
+    /// in-flight 中の連続 Ctrl+Z/Y を抑止して履歴ナビゲーションを 1 件ずつ逐次適用させ、
+    /// 並行投入による厳密逆順の乱れ・失敗時の押し戻し競合（スタック破綻）を防ぐ。前向き操作
+    /// （Forward*）は履歴ナビゲーションではないため対象外。
+    pub fn has_inflight_history_job(&self) -> bool {
+        self.pending
+            .values()
+            .any(|c| matches!(c, JobHistoryContext::Undo(_) | JobHistoryContext::Redo(_)))
+    }
+
     /// 非可逆な前向き操作（copy/move/compress/extract/属性/timestamp）を記録のみの
     /// `Opaque` として `undo_stack` に積む。これにより全操作が履歴に乗り、非可逆操作が
     /// 先頭にあるときの Undo は「何もしない」（厳密逆順を維持し、古い操作を飛び越えない）。
@@ -507,25 +599,75 @@ impl UndoController {
 
     /// 直近の可逆操作を取り消す（Ctrl 相当の単一キー `Z`）。
     ///
-    /// スタック先頭が非可逆（`is_undoable() == false`）または空の場合は何もしない
-    /// （標準的な厳密逆順の undo を保ち、古い操作を飛び越えて取り消さない）。
+    /// 複数段化と堅牢化（#561）:
+    /// - in-flight の Undo/Redo がある間は逐次化のため何もしない（厳密逆順・スタック整合の保証）。
+    /// - 先頭が空 / 非可逆（`is_undoable() == false`）なら toast で通知し、古い操作を飛び越えない。
+    /// - 逆操作の対象がローカル上に不在なら、投入せず当該レコードを破棄して toast で通知（安全失敗）。
     pub fn perform_undo(state: &mut WindowState, window: HWND) {
-        match state.ui.undo.undo_stack.last() {
-            Some(record) if record.is_undoable() => {}
-            _ => return,
+        if state.ui.undo.has_inflight_history_job() {
+            return;
         }
-        let record = state.ui.undo.undo_stack.pop().unwrap();
-        Self::submit_reverse(state, window, record);
+        match Self::classify(state.ui.undo.undo_stack.last(), HistoryDirection::Undo) {
+            StepDecision::Empty => Self::toast_info(state, crate::fl!("toast-undo-nothing")),
+            StepDecision::NotReversible => {
+                Self::toast_warning(state, crate::fl!("toast-undo-not-reversible"))
+            }
+            StepDecision::TargetMissing => {
+                state.ui.undo.undo_stack.pop();
+                Self::toast_warning(state, crate::fl!("toast-undo-target-missing"));
+            }
+            StepDecision::Ready => {
+                let record = state.ui.undo.undo_stack.pop().unwrap();
+                Self::submit_reverse(state, window, record);
+            }
+        }
     }
 
-    /// 直近に取り消した操作を再適用する（単一キー `Y`）。
+    /// 直近に取り消した操作を再適用する（単一キー `Y`）。挙動は [`Self::perform_undo`] と対称（#561）。
     pub fn perform_redo(state: &mut WindowState, window: HWND) {
-        match state.ui.undo.redo_stack.last() {
-            Some(record) if record.is_undoable() => {}
-            _ => return,
+        if state.ui.undo.has_inflight_history_job() {
+            return;
         }
-        let record = state.ui.undo.redo_stack.pop().unwrap();
-        Self::submit_forward(state, window, record);
+        match Self::classify(state.ui.undo.redo_stack.last(), HistoryDirection::Redo) {
+            StepDecision::Empty => Self::toast_info(state, crate::fl!("toast-redo-nothing")),
+            StepDecision::NotReversible => {
+                Self::toast_warning(state, crate::fl!("toast-redo-not-reversible"))
+            }
+            StepDecision::TargetMissing => {
+                state.ui.undo.redo_stack.pop();
+                Self::toast_warning(state, crate::fl!("toast-redo-target-missing"));
+            }
+            StepDecision::Ready => {
+                let record = state.ui.undo.redo_stack.pop().unwrap();
+                Self::submit_forward(state, window, record);
+            }
+        }
+    }
+
+    /// スタック先頭レコードを投入前判定する（#561）。空・非可逆・対象不在・実行可を区別する。
+    fn classify(top: Option<&OperationRecord>, dir: HistoryDirection) -> StepDecision {
+        match top {
+            None => StepDecision::Empty,
+            Some(record) if !record.is_undoable() => StepDecision::NotReversible,
+            Some(record) if !targets_present(record, dir) => StepDecision::TargetMissing,
+            Some(_) => StepDecision::Ready,
+        }
+    }
+
+    /// 情報 toast（履歴端に達した等）を表示する。`toast_manager` 未設定なら何もしない。
+    fn toast_info(state: &mut WindowState, message: String) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::info(message));
+        }
+    }
+
+    /// 警告 toast（非可逆・対象不在等）を表示する。`toast_manager` 未設定なら何もしない。
+    fn toast_warning(state: &mut WindowState, message: String) {
+        use crate::presentation::components::toast_notification::ToastOptions;
+        if let Some(toast) = &mut state.ui.toast_manager {
+            toast.show(ToastOptions::warning(message));
+        }
     }
 
     /// レコードの逆操作を JobManager へ投入し、`Undo` 文脈で pending 登録する。
@@ -1433,5 +1575,191 @@ mod tests {
 
         assert!(s.undo_stack.is_empty());
         assert_eq!(s.redo_stack.len(), 1, "実変更が無い失敗は redo を保持する");
+    }
+
+    // ─── #561 複数段化と堅牢化 ───────────────────────────────────────────────
+
+    /// `op_type` を識別子に使う Opaque を作り、スタック内の順序を検証できるようにする。
+    fn tagged(n: usize) -> OperationRecord {
+        OperationRecord::Opaque { op_type: n }
+    }
+
+    fn op_type_of(r: &OperationRecord) -> usize {
+        match r {
+            OperationRecord::Opaque { op_type } => *op_type,
+            _ => panic!("expected Opaque"),
+        }
+    }
+
+    /// 指定パスのみを「存在する」とみなすローカル（ごみ箱能力あり）FS。
+    fn local_with(paths: Vec<&str>) -> Arc<dyn FileSystem> {
+        Arc::new(MockFileSystem::new(paths).shell_actionable())
+    }
+
+    #[test]
+    fn multi_step_undo_then_redo_round_trips_in_strict_order() {
+        // 3 つの前向き操作（最新が 3）を積み、連続 Undo→連続 Redo で元の順序へ厳密復帰すること。
+        let mut s = UndoState::default();
+        for n in [1, 2, 3] {
+            s.undo_stack.push(tagged(n));
+        }
+        // 連続 Undo: 先頭を pop して Undo 成功を適用。
+        for _ in 0..3 {
+            let rec = s.undo_stack.pop().unwrap();
+            let id = JobId::from_raw(100);
+            s.pending.insert(id, JobHistoryContext::Undo(rec));
+            s.apply_completion(id, true, None);
+        }
+        // redo_stack は Undo した順（3,2,1）。
+        assert_eq!(
+            s.redo_stack.iter().map(op_type_of).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+        assert!(s.undo_stack.is_empty());
+        // 連続 Redo: 先頭を pop して Redo 成功を適用。
+        for _ in 0..3 {
+            let rec = s.redo_stack.pop().unwrap();
+            let id = JobId::from_raw(101);
+            s.pending.insert(id, JobHistoryContext::Redo(rec));
+            s.apply_completion(id, true, None);
+        }
+        // undo_stack は元の順序（1,2,3）に復帰。
+        assert_eq!(
+            s.undo_stack.iter().map(op_type_of).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        assert!(s.redo_stack.is_empty());
+    }
+
+    #[test]
+    fn has_inflight_history_job_detects_only_undo_redo() {
+        let mut s = UndoState::default();
+        assert!(!s.has_inflight_history_job());
+        // 前向き操作は履歴ナビゲーションではないので in-flight 扱いしない。
+        s.pending
+            .insert(JobId::from_raw(1), JobHistoryContext::Forward(opaque()));
+        assert!(!s.has_inflight_history_job());
+        // Undo/Redo は in-flight として検出される。
+        s.pending
+            .insert(JobId::from_raw(2), JobHistoryContext::Undo(opaque()));
+        assert!(s.has_inflight_history_job());
+    }
+
+    #[test]
+    fn opaque_record_has_no_target_to_check() {
+        // Opaque は投入対象にならないため存在チェックは常に present。
+        assert!(targets_present(&opaque(), HistoryDirection::Undo));
+        assert!(targets_present(&opaque(), HistoryDirection::Redo));
+    }
+
+    fn rename_rec(fs: Arc<dyn FileSystem>) -> OperationRecord {
+        OperationRecord::Rename {
+            fs,
+            old_path: PathBuf::from("C:\\old.txt"),
+            old_name: "old.txt".to_string(),
+            new_path: PathBuf::from("C:\\new.txt"),
+            new_name: "new.txt".to_string(),
+        }
+    }
+
+    #[test]
+    fn undo_rename_present_when_new_path_exists() {
+        // Undo は new_path を old_name へ戻すため new_path の存在が必要。
+        let rec = rename_rec(local_with(vec!["C:\\new.txt"]));
+        assert!(targets_present(&rec, HistoryDirection::Undo));
+    }
+
+    #[test]
+    fn undo_rename_missing_when_new_path_absent() {
+        // new_path が外部削除されていれば Undo 対象不在。
+        let rec = rename_rec(local_with(vec![]));
+        assert!(!targets_present(&rec, HistoryDirection::Undo));
+    }
+
+    #[test]
+    fn redo_rename_checks_old_path() {
+        // Redo は old_path を new_name へリネームするため old_path の存在が必要。
+        let present = rename_rec(local_with(vec!["C:\\old.txt"]));
+        assert!(targets_present(&present, HistoryDirection::Redo));
+        let absent = rename_rec(local_with(vec![]));
+        assert!(!targets_present(&absent, HistoryDirection::Redo));
+    }
+
+    #[test]
+    fn undo_create_checks_created_path() {
+        // Undo（created を削除）は created の存在が必要。
+        let fs = local_with(vec!["C:\\dir"]);
+        let rec = OperationRecord::Create {
+            fs,
+            created: PathBuf::from("C:\\dir"),
+            name: "dir".to_string(),
+            kind: CreateKind::Dir,
+        };
+        assert!(targets_present(&rec, HistoryDirection::Undo));
+        let absent = OperationRecord::Create {
+            fs: local_with(vec![]),
+            created: PathBuf::from("C:\\dir"),
+            name: "dir".to_string(),
+            kind: CreateKind::Dir,
+        };
+        assert!(!targets_present(&absent, HistoryDirection::Undo));
+    }
+
+    #[test]
+    fn undo_delete_checks_trash_paths() {
+        // Undo（ごみ箱から復元）は捕捉した trash_paths の存在が必要。
+        let trash = "C:\\$Recycle.Bin\\x\\$R1.txt";
+        let present = delete_record(local_with(vec![trash]), vec![PathBuf::from(trash)]);
+        assert!(targets_present(&present, HistoryDirection::Undo));
+        // ごみ箱内のシェル項目が外部削除（ごみ箱を空にした等）されていれば不在。
+        let absent = delete_record(local_with(vec![]), vec![PathBuf::from(trash)]);
+        assert!(!targets_present(&absent, HistoryDirection::Undo));
+    }
+
+    #[test]
+    fn undo_copy_checks_dest_redo_checks_src() {
+        let src = "C:\\src\\a.txt";
+        let dst = "C:\\dst\\a.txt";
+        let items = vec![(PathBuf::from(src), PathBuf::from(dst))];
+        // Undo は生成 dest をごみ箱送りするため dest の存在が必要。
+        let undo_present = OperationRecord::Copy {
+            src_fs: local_with(vec![dst]),
+            dest_fs: local_with(vec![dst]),
+            dest_dir: PathBuf::from("C:\\dst"),
+            items: items.clone(),
+        };
+        assert!(targets_present(&undo_present, HistoryDirection::Undo));
+        let undo_missing = OperationRecord::Copy {
+            src_fs: local_with(vec![]),
+            dest_fs: local_with(vec![]),
+            dest_dir: PathBuf::from("C:\\dst"),
+            items: items.clone(),
+        };
+        assert!(!targets_present(&undo_missing, HistoryDirection::Undo));
+        // Redo は src を再コピーするため src の存在が必要。
+        let redo_present = OperationRecord::Copy {
+            src_fs: local_with(vec![src]),
+            dest_fs: local_with(vec![src]),
+            dest_dir: PathBuf::from("C:\\dst"),
+            items,
+        };
+        assert!(targets_present(&redo_present, HistoryDirection::Redo));
+    }
+
+    #[test]
+    fn cloud_target_skips_existence_check() {
+        // ごみ箱能力なし（クラウド相当）の dest_fs は exists を見ず present 扱い（UI ブロック回避）。
+        let cloud: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let rec = OperationRecord::Move {
+            src_fs: local_fs(),
+            dest_fs: cloud,
+            dest_dir: PathBuf::from("gdrive://folder"),
+            items: vec![(
+                PathBuf::from("C:\\src\\a.txt"),
+                PathBuf::from("gdrive://file_a"),
+            )],
+            src_parent: PathBuf::from("C:\\src"),
+        };
+        assert!(targets_present(&rec, HistoryDirection::Undo));
     }
 }
