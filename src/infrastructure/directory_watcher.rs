@@ -248,7 +248,17 @@ fn watch_loop(
         if wait == WAIT_OBJECT_0 {
             // 変更通知。ここでは通知せず保留にし、デバウンス窓が満了したらまとめて 1 回通知する。
             let mut bytes = 0u32;
-            let _ = unsafe { GetOverlappedResult(dir, &overlapped, &mut bytes, false) };
+            let io_ok = unsafe { GetOverlappedResult(dir, &overlapped, &mut bytes, false) };
+            // 監視対象ディレクトリ自身が削除/リネームされ I/O が異常終了した場合、
+            // `GetOverlappedResult` はエラーを返す。ここで再発行すると、削除済みハンドルへの
+            // `ReadDirectoryChangesW` が即時エラー完了 → io_event が常時シグナル → 最小 index の
+            // io_event を `WaitForMultipleObjects` が毎回返し stop_event が飢餓 → `FsEvent::Overflow`
+            // を無限に蓄積するタイトループに陥る（Drop の `join()` も永久ブロック、Issue #572）。
+            // 自身の削除/リネームは親ディレクトリ監視 (#552) と存在確認タイマーが検知するため、
+            // この監視はここで終了してよい。
+            if io_ok.is_err() {
+                break;
+            }
             // 差分更新（events=Some）: 変更を FsEvent へ正規化（rename ペアリング込み）して
             // 列へ蓄積する。bytes==0 は溢れなので Overflow を入れ、受信側にフル再列挙を促す。
             // リスト監視（None）は解析せず通知に集約する。
@@ -487,5 +497,60 @@ mod tests {
             vec![FsEvent::Removed("x".into()), FsEvent::Added("y".into())]
         );
         assert!(pending.is_none());
+    }
+
+    /// Issue #572 関連スモークテスト: 監視中ディレクトリ自身が削除されても、`watch_loop` が
+    /// 暴走（`FsEvent::Overflow` 無限蓄積）せず `Drop`（= 停止イベント発火 + ワーカースレッド
+    /// `join`）が短時間で完了することを確認する。
+    ///
+    /// 注意: #572 の本質的な暴走は、削除済みハンドルへの `ReadDirectoryChangesW` が即時
+    /// **エラー**完了し続けることで起きる（`GetOverlappedResult` がエラーを返す経路）。この
+    /// エラー完了は実環境のごみ箱送り（DELETE_PENDING）で発生するが、`remove_dir_all` による
+    /// ハード削除では再現しない場合があり、本テストだけでは退行を必ずしも捕捉できない。OS 依存の
+    /// 暴走そのものの検証は実機再現で担保する。ここでは「監視対象削除後にテアダウンが破綻しない」
+    /// という基本不変条件のみを守る。
+    #[test]
+    fn drop_completes_promptly_when_watched_dir_deleted() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+        use windows::Win32::Foundation::HWND;
+
+        let dir = tempfile::tempdir().unwrap();
+        let watched = dir.path().join("watched");
+        std::fs::create_dir(&watched).unwrap();
+        std::fs::write(watched.join("a.txt"), b"x").unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let watcher = DirectoryWatcher::new(
+            &watched,
+            HWND(std::ptr::null_mut()),
+            0,
+            0,
+            Some(events.clone()),
+        )
+        .expect("watcher creation");
+
+        // ワーカーが ReadDirectoryChangesW を発行するまで待つ。
+        std::thread::sleep(Duration::from_millis(200));
+
+        // 監視対象自身をハード削除する（FILE_SHARE_DELETE 付きハンドルがあるため DELETE_PENDING
+        // となり、保留中の I/O がエラー完了する）。
+        std::fs::remove_dir_all(&watched).unwrap();
+
+        // 別スレッドで Drop（= join）を実行し、タイムアウト内に完了することを確認する。
+        // 暴走していると join が返らず、recv_timeout が失敗してテストが落ちる。
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(watcher);
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "DirectoryWatcher::drop hung: watch_loop spun on the deleted directory"
+        );
+
+        // 暴走していれば Overflow が無限に積まれる。健全なら高々数件。
+        let count = events.lock().unwrap().len();
+        assert!(count < 1000, "watch_loop accumulated {count} events (spin)");
     }
 }
