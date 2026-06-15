@@ -82,14 +82,20 @@ Application   JobManager (job_manager.rs)
 ## `clean` フラグの意味
 
 `TransferUndoInfo.clean` は copy/move ジョブが「全項目を完全コピーし、かつ上書きが 1 件も
-起きなかったか」を表す。**`clean == true` のときだけ可逆 `Copy`/`Move` を記録できる。**
-次のいずれかが起きると `clean = false` になり、記録のみの `Opaque` に倒れる。
+起きなかったか」を表す。**`clean == true` は可逆 `Copy`/`Move` を記録するための必要条件**で、
+これが `false` のジョブは `build_transfer_record` が無条件に `Opaque` へ倒す。`clean` は
+`TransferUndoAccumulator`（ワーカー側）が集約し、次のいずれかで `false` になる。
 
 - **上書きが発生した**（`overwrote`）。上書きは Explorer 同様 OS が処理し旧内容が失われるため、
   Undo で復元できない（#576 で「事前退避してアプリで復元」を撤回し OS 任せへ回帰）。
-- **FS 跨ぎ copy**（戻し操作がクラウドからの永続削除になりスコープ外）。
 - **部分失敗・スキップ・部分コピー**（`cross_fs_copy_items` の `ItemOutcome` が `Copied` 以外）。
 - 複数の src_fs グループに跨る、宛先件数が一致しない、などの捕捉不整合。
+
+`clean == true` でも可逆になるとは限らない。`clean` の判定は FS 同一性やごみ箱能力を見ない
+ため、**FS 跨ぎ copy は `clean` が true のまま**ワーカーから返り、その先の `build_transfer_record`
+が `!same_fs`（または dest にごみ箱能力なし）の copy を `Opaque` に倒す（戻し操作がクラウドからの
+永続削除になりスコープ外のため）。つまり「FS 跨ぎ copy が非可逆」なのは `clean` の責務ではなく
+`build_transfer_record` の可逆性判定による（ワーカー側で `clean` を落とすわけではない）。
 
 Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のごみ箱内パスを捕捉できたか）で
 可逆性を切り替える。一部でも恒久削除されると `clean = false` となり `trash_paths` を空にする
