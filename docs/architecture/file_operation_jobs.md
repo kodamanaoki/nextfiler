@@ -92,6 +92,9 @@ pub struct JobContext<'a> {
 
 ### copy/move の Undo 配線（#560）
 
+Undo/Redo サブシステム全体の設計は [Undo / Redo サブシステム](undo_redo.md) を参照。本節はその
+ジョブ側（`TransferUndoInfo` の生成経路）に絞って述べる。
+
 - copy/move の逆操作（Undo）は「実際に作られたトップレベル宛先」を知る必要がある。`CopyJob` /
   `MoveJob` は実行中に `TransferUndoAccumulator` で宛先と上書き有無を集約し、`JobContext.transfer_undo`
   → `notify_complete` → `CompletePayload.transfer_undo`（`TransferUndoInfo { items, clean }`）として

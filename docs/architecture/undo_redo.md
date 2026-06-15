@@ -1,0 +1,214 @@
+# Undo / Redo サブシステム
+
+ファイル操作の取り消し（Undo）・やり直し（Redo）は、**すべての操作を 1 本の統一履歴
+（`undo_stack`）に時系列で記録し、そのうち逆操作が定義済みのエントリだけを実際に
+取り消し可能にする**という方針で実装されている。これにより、今後 reverse 実装を増やすだけで
+Undo 可能範囲を広げられ、スタック構造そのものを作り直す必要がない。
+
+中核は `src/presentation/windows/window_state/undo_controller.rs`。copy/move/delete のように
+「実際に作られた宛先」や「ごみ箱内パス」を完了後に知る必要がある操作は、`JobManager` 側の
+`TransferUndoInfo` を完了通知で UI まで運んで履歴を確定する。
+
+関連 Issue: #541（基盤）/ #542（FS 跨ぎ move）/ #543→#576（上書きは Explorer 準拠で非可逆へ回帰）/
+#544（部分失敗の手動 Undo）/ #560（copy/move）/ #561（複数段化・堅牢化）/ #563（delete のごみ箱復元）
+
+関連ドキュメント: [ファイル操作ジョブと JobManager](file_operation_jobs.md)（「copy/move の Undo 配線」節）
+
+## レイヤー構成
+
+```text
+Presentation  UndoController (undo_controller.rs)
+                ├── perform_undo / perform_redo … キー Z / Y・Edit メニューから起動
+                ├── register_forward / _forward_transfer / _forward_delete … 前向き操作を pending 登録
+                ├── handle_completion … 完了通知を受けてスタック間でレコード移動
+                ├── submit_reverse / submit_forward … 逆操作・再適用を JobManager へ投入
+                └── UndoState（UIState が 1 つ保持）
+                      ├── undo_stack: Vec<OperationRecord>
+                      ├── redo_stack: Vec<OperationRecord>
+                      └── pending: HashMap<JobId, JobHistoryContext>
+                              │ 完了通知（CompletePayload.transfer_undo）で解決
+Application   JobManager (job_manager.rs)
+                ├── TransferUndoInfo { items, clean, overwrote, move_source_retained }
+                ├── JobContext.transfer_undo: RefCell<Option<TransferUndoInfo>>
+                └── CopyJob / MoveJob / DeleteJob（jobs.rs）
+                      └── TransferUndoAccumulator … 実宛先・上書き有無を集約して transfer_undo へ書き出す
+```
+
+前向き操作は「投入時に文脈を `pending` 登録 → 完了通知で `undo_stack` へ昇格」という 2 段階で
+履歴に乗る。投入時点では実宛先やごみ箱内パスが未確定のため、確定は必ず完了通知側で行う。
+
+## OperationRecord の種別と逆操作
+
+統一履歴の 1 要素は `OperationRecord`。種別ごとに Undo（逆操作）と Redo（再適用）が定義される。
+
+| 種別 | 記録内容 | Undo（逆操作） | Redo（再適用） |
+| --- | --- | --- | --- |
+| `Rename` | `fs` / `old_path` / `old_name` / `new_path` / `new_name` | `new_path` を `old_name` へ戻す | `old_path` を `new_name` へ |
+| `Create` | `fs` / `created` / `name` / `kind`（`CreateKind`） | `created` を削除（ごみ箱送り） | `kind` に応じて元の生成操作を再実行 |
+| `Delete` | `fs` / `paths` / `names` / `trash_paths` | `trash_paths`（ごみ箱内パス）へ `restore_items`（undelete）で復元 | 元 `paths` を再度ごみ箱送り |
+| `Copy` | `src_fs` / `dest_fs` / `dest_dir` / `items`（`(src, dest)` 対） | 生成した `dest` 群をごみ箱送り | `src` 群を `dest_dir` へ再コピー |
+| `Move` | 上記に加え `src_parent`（戻し先） | `dest` 群を `src_parent` へ move | `src` 群を `dest_dir` へ再 move |
+| `Opaque` | `op_type` のみ | なし（記録のみ・Undo 不可） | なし |
+
+- **`CreateKind`** は `Create` レコードが「どの前向き操作で生成されたか」を保持し、Redo の再生成に使う。
+  Undo はいずれも `created` の削除で共通だが、Redo は分岐する。
+  - `Dir` → `create_dir(created)`
+  - `File { parent }` → `create_file(parent, name)`
+  - `Duplicate { source, dest_dir }` → `duplicate_item(source, dest_dir, name)`
+- **`Opaque`** は「記録はするが現状 Undo できない」操作（圧縮・展開・属性変更・タイムスタンプ更新、および
+  可逆条件を満たさなかった copy/move）の置き場。これがあることで全操作が履歴に乗り、`Opaque` が
+  先頭にあるときの Undo は「何もしない」＝厳密な逆順を保ち、古い可逆操作を飛び越えない。
+- `Move` は同一 FS（ローカル, #560）と FS 跨ぎ（ローカル⇔クラウド双方向・別アカウント間, #542）の
+  双方を 1 種別で表す。逆操作の `request_move_items` が `is_same_filesystem` でネイティブ move と
+  戻し転送を自動選択する。
+
+## 可逆性の判定（`is_undoable`）
+
+レコードが現在 Undo 可能かは `OperationRecord::is_undoable()` が決める。安全側に倒し、
+**逆操作が「削除」になる種別は、操作対象 FS がごみ箱能力（`fs.as_shell_actionable()`）を持つ
+＝ローカル FS のときのみ可逆**とする。これにより Undo 由来の削除が常にごみ箱送りになり、
+クラウド FS の永続削除を Undo 経由で引き起こさない。
+
+| 種別 | 可逆条件 |
+| --- | --- |
+| `Rename` / `Create` | `fs` がごみ箱能力を持つ（ローカル） |
+| `Delete` | `trash_paths` が非空（捕捉成功）かつ `fs` がごみ箱能力を持つ |
+| `Copy` / `Move` | 常に `true`（可逆条件を満たしたときだけ構築されるため） |
+| `Opaque` | 常に `false` |
+
+`Copy`/`Move`/`Delete` は「レコードを作る時点」で可逆条件を判定し、満たさなければ別物
+（`Opaque` または `trash_paths` 空の `Delete`）に倒す。`is_undoable` 側はその結果を読むだけ。
+
+## `clean` フラグの意味
+
+`TransferUndoInfo.clean` は copy/move ジョブが「全項目を完全コピーし、かつ上書きが 1 件も
+起きなかったか」を表す。**`clean == true` は可逆 `Copy`/`Move` を記録するための必要条件**で、
+これが `false` のジョブは `build_transfer_record` が無条件に `Opaque` へ倒す。`clean` は
+`TransferUndoAccumulator`（ワーカー側）が集約し、次のいずれかで `false` になる。
+
+- **上書きが発生した**（`overwrote`）。上書きは Explorer 同様 OS が処理し旧内容が失われるため、
+  Undo で復元できない（#576 で「事前退避してアプリで復元」を撤回し OS 任せへ回帰）。
+- **部分失敗・スキップ・部分コピー**（`cross_fs_copy_items` の `ItemOutcome` が `Copied` 以外）。
+- 複数の src_fs グループに跨る、宛先件数が一致しない、などの捕捉不整合。
+
+`clean == true` でも可逆になるとは限らない。`clean` の判定は FS 同一性やごみ箱能力を見ない
+ため、**FS 跨ぎ copy は `clean` が true のまま**ワーカーから返り、その先の `build_transfer_record`
+が `!same_fs`（または dest にごみ箱能力なし）の copy を `Opaque` に倒す（戻し操作がクラウドからの
+永続削除になりスコープ外のため）。つまり「FS 跨ぎ copy が非可逆」なのは `clean` の責務ではなく
+`build_transfer_record` の可逆性判定による（ワーカー側で `clean` を落とすわけではない）。
+
+Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のごみ箱内パスを捕捉できたか）で
+可逆性を切り替える。一部でも恒久削除されると `clean = false` となり `trash_paths` を空にする
+（記録のみ・Undo 不可だが、厳密逆順を保つため `Delete` レコード自体は積む）。
+
+## 前向き操作の配線（履歴への記録）
+
+投入時に文脈を `pending` 登録し、完了通知で確定する。3 つの経路がある。
+
+| 経路 | 投入側 | pending 文脈 | 完了時の確定 |
+| --- | --- | --- | --- |
+| 可逆な単純操作 | `with_job_manager_recorded(record)` | `Forward(record)` | 成功で `record` をそのまま push |
+| copy / move | `submit_transfer` → `register_forward_transfer` | `ForwardTransfer(PendingTransfer)` | `build_transfer_record` で `Copy`/`Move`/`Opaque` を確定 |
+| delete | `submit_delete` → `register_forward_delete` | `ForwardDelete(PendingDelete)` | `build_delete_record` で可逆/非可逆 `Delete` を確定 |
+
+完了通知は `FileOperationController::handle_*`（`file_operation_controller.rs`）が受け、
+`UndoController::handle_completion` → `UndoState::apply_completion` がスタックを更新する。
+
+- どの pending にも該当せず（`apply_completion` が `false`）成功し、かつ変更系の非可逆操作
+  （copy/move/compress/extract/属性/timestamp）なら `record_opaque` で `Opaque` を積む。
+  可逆系（create/rename/delete/duplicate）は pending 経由で記録されるためここには含めない。
+- 新規前向き操作が `undo_stack` に積まれると `redo_stack` をクリアする（標準的な undo セマンティクス）。
+- **失敗でも実ファイルが変わったとき**（完了済み項目あり／上書き／move 出所残存）は履歴の分岐
+  破壊を防ぐために対応する。完了済みの可逆な部分集合があれば `build_partial_transfer_record` で
+  `Copy`/`Move` を積んで手動 Undo を可能にし（#544・Explorer 準拠で部分結果は保持）、可逆レコードを
+  作れない場合でも実変更が残るなら `redo_stack` だけクリアする。
+
+### TransferUndoInfo の生成（ワーカー側）
+
+copy/move ジョブは実行中に `TransferUndoAccumulator`（`jobs.rs`）で実宛先と上書き有無を集約する。
+
+- ネイティブ転送（OS / サーバーサイドの `copy_items`/`move_items`）は `NativeTrackedTransfer` が
+  `PostCopyItem`/`PostMoveItem` の `psinewlycreated`（実宛先）を捕捉し、事前存在スナップショットと
+  突き合わせて上書きを判定する（`add_native`）。
+- ストリーミング経路（クラウド等）は `cross_fs_copy_items` の `ItemOutcome` から宛先を得る
+  （`add_streaming`）。`Copied` 以外は `clean = false`。
+- 上書きは `TransferDest.overwrote`（ネイティブ）と `ConflictResolver::overwrote()`（ストリーミング）で
+  検出する。集約結果を `finish` が `JobContext.transfer_undo` へ書き出し、`notify_complete` →
+  `CompletePayload.transfer_undo` として UI へ運ばれる。
+
+delete ジョブも同様に、全トップレベル項目の `(元パス, ごみ箱内パス)` を `transfer_undo` へ載せる
+（全件捕捉できたときのみ可逆）。
+
+## FS 跨ぎ move の戻し先（#542）
+
+`Move` の Undo は `dest` 群を **元の場所**（`src_parent`）へ戻す。`src_parent` は投入時の
+`source_parent_dir` がアクティブペインの状況から FS 境界形で捕捉する。
+
+- **ListView 選択**: 選択項目は現在ディレクトリの子なので、戻し先は現在ディレクトリ自身。
+- **TreeView 選択**: 選択ノード自体が move 対象なので、戻し先はその親
+  （`VirtualPath::parent()`）。親が取れない（ルート選択等）場合は現在ディレクトリにフォールバック。
+
+`to_path_buf()` が FS 境界形を返すため、ID ベースの FS（Google Drive の `gdrive://{folder_id}`）でも
+親フォルダを正しく指し、cloud→local 方向の Undo で元の場所へ復元できる。`src.parent()` 由来だと
+GD で親を導けず壊れるため、**実ディレクトリを保持する**のがポイント。
+
+FS 跨ぎ move の逆操作は「戻し転送 → 戻せた項目のみ削除」の cross_fs 経路を通り、ごみ箱能力に
+依存せず双方向（local⇔cloud）で安全に取り消せる。別アカウント間も `is_same_filesystem == false` で
+同じ経路を通る。一方 FS 跨ぎ **copy** の Undo はクラウドからの永続削除になるためスコープ外で、
+`Opaque` に倒す。
+
+## Undo / Redo の実行と堅牢化（#561）
+
+`perform_undo` / `perform_redo` は対称に動く。
+
+1. **逐次化ガード**: `has_inflight_history_job()` が `true`（Undo/Redo ジョブが in-flight）の間は
+   何もしない。連続 Z/Y による並行投入で厳密逆順が乱れたり、失敗時の押し戻しが競合して
+   スタックが破綻するのを防ぐ。前向き操作（`Forward*`）は履歴ナビゲーションではないため対象外。
+2. **投入前判定 `classify`**: スタック先頭を見て次の 4 つに分類する。
+
+   | 判定 | 条件 | 挙動 |
+   | --- | --- | --- |
+   | `Empty` | スタックが空 | 情報 toast（履歴端） |
+   | `NotReversible` | 先頭が `is_undoable() == false`（`Opaque` 等） | 警告 toast・古い操作を飛び越えない |
+   | `TargetMissing` | 逆操作/再適用の対象がローカル上に不在 | レコードを破棄し警告 toast（安全失敗） |
+   | `Ready` | 実行可 | pop して JobManager へ投入 |
+
+3. **投入前存在チェック `targets_present`**: 逆操作/再適用が触る対象がローカル FS 上に実在するかを
+   `target_paths` で求めて確認する。外部要因で対象が消えていると、ジョブ投入 → ハード失敗 →
+   押し戻しで同じレコードを無限リトライしてスタックが詰まるため、投入前に検出して破棄する。
+   クラウド FS（ごみ箱能力なし）は `exists()` がネットワーク I/O で UI を塞ぐためスキップし、
+   従来どおりジョブ失敗経路に委ねる。
+
+`target_paths` が返す「成功に必要な対象」は向きで変わる。
+
+| 種別 | Undo が触る先 | Redo が触る元 |
+| --- | --- | --- |
+| `Rename` | `new_path` | `old_path` |
+| `Create` | `created` | 親ディレクトリ／複製元（`CreateKind` 別） |
+| `Delete` | `trash_paths`（ごみ箱内） | 復元済み `paths` |
+| `Copy` / `Move` | 生成 `dest` 群 | `src` 群 |
+
+### スタック間の移動（`apply_completion`）
+
+完了通知の `JobHistoryContext` ごとに成否でレコードを動かす。
+
+- `Undo`: 成功 → `redo_stack` へ。失敗 → `undo_stack` へ戻す（状態整合を保つ）。
+- `Redo`: 成功 → `undo_stack` へ。失敗 → `redo_stack` へ戻す。
+  - **Delete の Redo（再削除）** はごみ箱内に新しい `$R` パスを作るため、`rebuild_redo_record` が
+    再削除で捕捉した `undo_info` から `trash_paths` を作り直す。古いパスのままだと次の Undo が
+    存在しないパスを復元しようとして失敗する。
+
+## キーバインドと UI 連携
+
+- **キー**: コマンドキー方式で `Z` = Undo、`Y` = Redo（`keyboard/file_ops.rs`、`KEY_Z`/`KEY_Y`）。
+  ツリーフォーカス時はリストへ流さないコマンドキー扱い。
+- **メニュー**: Edit メニューの「取り消し(Z)」/「やり直し(Y)」（`IDM_EDIT_UNDO` = 129 /
+  `IDM_EDIT_REDO` = 130）。`command_handler/file_ops.rs` が同じ `perform_undo`/`perform_redo` を呼ぶ。
+- **進捗ラベル**: 逆操作・再適用ジョブには `progress-operation-undo`（「取り消し中...」）/
+  `progress-operation-redo`（「やり直し中...」）を表示する。
+- **toast 通知**: 履歴端・非可逆・対象不在をユーザーへ知らせる。
+  - `toast-undo-nothing` / `toast-redo-nothing`（これ以上取り消す/やり直す操作がない）
+  - `toast-undo-not-reversible` / `toast-redo-not-reversible`（直前の操作は取り消せない）
+  - `toast-undo-target-missing` / `toast-redo-target-missing`（対象が見つからず履歴から削除）
+
+すべての user-visible 文字列は Fluent i18n（`assets/i18n/{en,ja}/nextfiler.ftl`）を通す。
