@@ -1,5 +1,15 @@
 use serde::{Deserialize, Serialize};
 
+/// 設定スキーマの現行バージョン番号。
+///
+/// スキーマを破壊的に変更する（キー名変更・型変更・フィールド廃止など）たびに
+/// この値をインクリメントし、対応する migration を
+/// `infrastructure::config_migration::MIGRATIONS` に追加する。
+///
+/// version フィールドが存在しない設定ファイルは v0 とみなされる
+/// （version 番号導入前のスキーマ）。
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
+
 pub trait ConfigStore: Send + Sync {
     fn load(&self) -> AppConfig;
     fn save(&self, config: &AppConfig) -> Result<(), Box<dyn std::error::Error>>;
@@ -45,6 +55,13 @@ impl RegisteredFolder {
 
 #[derive(Default, Serialize, Deserialize, Debug, Clone)]
 pub struct AppConfig {
+    /// 設定スキーマのバージョン番号。
+    ///
+    /// ファイルからの読み込み時、欠如している場合は 0（version 導入前のスキーマ）
+    /// とみなされ、`CURRENT_CONFIG_VERSION` まで migration が順次適用される。
+    /// 保存時は常に `CURRENT_CONFIG_VERSION` が書き込まれる。
+    #[serde(default)]
+    pub version: u32,
     pub window: WindowConfig,
     pub language: Option<String>,
     pub theme: Option<ThemeConfig>,

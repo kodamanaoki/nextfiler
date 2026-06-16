@@ -1,0 +1,180 @@
+# Config Migration — 設定スキーマのバージョニングと移行ガイド
+
+## 背景
+
+設定ファイル（TOML）は従来、`AppConfig` 構造体へそのままデシリアライズしていた。
+このやり方ではフィールド追加（`Option<T>` / `#[serde(default)]`）はしのげるが、
+**キー名変更・型変更・フィールド廃止**といった破壊的変更を行うと、
+ユーザーが既に持っている古い設定ファイルがパース不能になり、設定が失われる。
+
+これを防ぐため、設定ファイルにスキーマバージョン番号を持たせ、読み込み時に
+古いバージョンの生の TOML 値を現行スキーマの形へ段階的に変換してから
+`AppConfig` へデシリアライズする仕組みを導入した（Dolphin の `.kcfg` + `.upd` に相当）。
+
+## アーキテクチャ概要
+
+```text
+config(v0) ──[migrate v0→v1]──[migrate v1→v2]──► AppConfig(現行)
+```
+
+### レイヤー構成
+
+```text
+Domain
+  CURRENT_CONFIG_VERSION (const)   src/domain/config.rs
+  AppConfig.version: u32           （#[serde(default)] で欠如時 0）
+
+Infrastructure
+  Migration (struct)               src/infrastructure/config_migration.rs
+  MIGRATIONS (&[Migration])
+  migrate() / read_version()
+  ConfigRepository                 src/infrastructure/config_repository.rs
+    └── load: 生 TOML → version 先読み → migrate → AppConfig
+    └── save: 常に CURRENT_CONFIG_VERSION を書き込む
+```
+
+### データフロー（読み込み）
+
+`ConfigRepository::load` の手順:
+
+1. ファイルをまず `toml::Value`（動的ツリー）として読み込む。
+2. `read_version` でトップレベルの `version` を取得する（欠如・非整数なら `0` = v0）。
+3. `migrate(&mut value, from)` で `from` から `CURRENT_CONFIG_VERSION` まで、
+   該当する `Migration` を順に適用する。最後に `version` を現行値へ更新する。
+4. 変換後の `toml::Value` を `AppConfig` へデシリアライズする。
+
+いずれかの段階で失敗した場合は、起動を妨げないようデフォルト値で続行し warn ログを残す
+（`ConfigRepository::load` のエラーハンドリング方針）。
+
+### バージョンの扱い
+
+| ケース | 挙動 |
+|--------|------|
+| `version` フィールドなし | v0 とみなし、v0→現行の migration を適用 |
+| `version` = 現行 | migration なし。`version` のみ確定 |
+| `version` < 現行 | 該当する migration を順に適用して現行へ |
+| `version` > 現行（未来） | 変換せずそのまま。新フィールドは `Option`/`default` で吸収される前提でデシリアライズを試みる |
+
+### なぜ `toml::Value` を変換対象にするか
+
+各 `Migration` は型付き構造体ではなく生の `toml::Value` を直接書き換える。
+これにより、キー名変更や廃止フィールドの統合といった、型付き構造体では
+表現しづらい変換も柔軟に記述できる。バージョンごとに構造体全体を複製し続ける
+必要がなく、ボイラープレートを抑えられる。
+
+---
+
+## 新しい migration を追加する手順
+
+例として「`theme.font_size` を整数（`i32`）から浮動小数（`f64`）へ型変更する」
+破壊的変更を v1→v2 の migration で吸収する場合を示す。
+
+### 1. 現行スキーマを変更する
+
+`src/domain/config.rs` の `AppConfig`（および関連構造体）を新しい形に変更する。
+
+```rust
+pub struct ThemeConfig {
+    pub mode: String,
+    pub font_family: Option<String>,
+    pub font_size: Option<f64>,  // i32 → f64 へ変更
+}
+```
+
+### 2. `CURRENT_CONFIG_VERSION` をインクリメントする
+
+`src/domain/config.rs`:
+
+```rust
+pub const CURRENT_CONFIG_VERSION: u32 = 2;  // 1 → 2
+```
+
+### 3. `MIGRATIONS` に変換ステップを追加する
+
+`src/infrastructure/config_migration.rs` の `MIGRATIONS` へ、`from`/`to` が
+連続するように `Migration` を追加する。`apply` は生の `toml::Value` を
+旧スキーマ（v1）から新スキーマ（v2）の形へ書き換える。
+
+```rust
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        from: 1,
+        to: 2,
+        apply: |value| {
+            // theme.font_size が整数なら浮動小数へ変換する
+            if let Some(font_size) = value
+                .get_mut("theme")
+                .and_then(|t| t.as_table_mut())
+                .and_then(|t| t.get_mut("font_size"))
+            {
+                if let Some(n) = font_size.as_integer() {
+                    *font_size = toml::Value::Float(n as f64);
+                }
+            }
+        },
+    },
+];
+```
+
+> **注意**: `MIGRATIONS` はバージョン連続（`from` が直前の `to` と一致）を前提とする。
+> v0→v1 は version フィールドの付与のみで実質的な変換が不要（ノーオペ）なため
+> エントリを持たず、`migrate` がバージョン番号だけを引き上げている。
+
+### 4. 旧バージョン固定 TOML の回帰テストを追加する
+
+破壊的変更のたびに、その旧バージョンの**固定文字列**を読み込んで設定値が
+保持されることを検証するテストを追加する。このテストのサンプル文字列は
+将来も変更しないこと（旧ファイルが読めなくなる退行を検出する役目を持つ）。
+
+`src/infrastructure/config_repository.rs` の `#[cfg(test)]` ブロックを参照
+（`test_load_v0_config_without_version_field` が v0 の回帰テストの雛形）。
+
+```rust
+#[test]
+fn test_load_v1_config_with_integer_font_size() {
+    let (_temp_file, repo) = setup_temp_config();
+    // v1 形式（font_size が整数）の固定設定ファイル。
+    let v1_toml = "\
+version = 1
+
+[theme]
+mode = \"dark\"
+font_size = 14
+";
+    fs::write(_temp_file.path(), v1_toml).expect("書き込み失敗");
+
+    let config = repo.load();
+    let theme = config.theme.expect("theme should be present");
+    assert_eq!(theme.font_size, Some(14.0));  // f64 へ変換されている
+    assert_eq!(config.version, crate::domain::config::CURRENT_CONFIG_VERSION);
+}
+```
+
+### 5. 動作確認
+
+```bash
+cargo check
+cargo test config        # config 関連テストのみ実行
+cargo clippy -- -D warnings
+```
+
+---
+
+## TOML レイアウト上の注意
+
+- トップレベルのスカラー値（`version`、`language` など）は、テーブル（`[window]` 等）
+  より**前**に置かなければならない。TOML ではテーブル見出し以降の key-value は
+  そのテーブルに属するため、テーブルの後ろに書いたスカラーは意図しない位置に入る。
+- `version` は `AppConfig` の先頭フィールドかつスカラーであり、`save` 時は
+  `toml::to_string` の出力でファイル冒頭に `version = N` として書き込まれる。
+
+## テスト戦略
+
+- **migration 基盤の単体テスト**: `src/infrastructure/config_migration.rs` の
+  `#[cfg(test)]` ブロック。`migrate` のバージョン引き上げ・未来バージョン据え置き・
+  `read_version` の欠如/存在を検証する。
+- **回帰テスト（必須）**: `src/infrastructure/config_repository.rs` に、各旧バージョンの
+  固定 TOML が現行コードで読めることを検証するテストを置く。破壊的変更のたびに追加する。
+
+CI は `windows-latest` で動作するが、これらのテストは Win32 API に依存しないため
+すべてのプラットフォームで実行可能である。
