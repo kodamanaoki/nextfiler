@@ -263,7 +263,7 @@ src/
 | `chunk_uploader.rs` / `upload_config.rs`    | クラウド向け分割アップロード。詳細: [`specs/operations/chunk_upload.md`](specs/operations/chunk_upload.md) |
 | `directory_watcher.rs`                      | ローカルフォルダーの外部変更監視。詳細: [`architecture/directory_watcher.md`](architecture/directory_watcher.md) |
 | `http_client.rs` / `graph_api_utils.rs`     | HTTP クライアントと Microsoft Graph API ユーティリティ       |
-| `config_repository.rs` / `smb_connection_repository.rs` | 設定・SMB 接続情報の永続化                       |
+| `config_repository.rs` / `config_migration.rs` / `smb_connection_repository.rs` | 設定・SMB 接続情報の永続化。設定スキーマのバージョニングと移行: [`development/config_migration.md`](development/config_migration.md) |
 | `filetime_utils.rs`                         | ファイル日時のフォーマット・変換ユーティリティ               |
 | `i18n.rs`                                   | 国際化（多言語対応）の初期化と管理                           |
 
