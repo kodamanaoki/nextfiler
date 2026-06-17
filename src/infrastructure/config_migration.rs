@@ -28,20 +28,30 @@ pub struct Migration {
 
 /// バージョン昇順に並んだ migration のチェーン。
 ///
+/// `from`/`to` は 0 から `CURRENT_CONFIG_VERSION` まで 1 ずつ連続していなければ
+/// ならない（`test_migrations_chain_is_contiguous` で保証）。`migrate` はこの
+/// チェーンを順にたどって現在のバージョンを 1 段ずつ進めるため、途中の段を
+/// 省略するとそれ以降の migration がスキップされてしまう。
+///
 /// 新しい破壊的スキーマ変更を入れるときは、`CURRENT_CONFIG_VERSION` を
-/// インクリメントした上で、ここへ `from`/`to` が連続する `Migration` を追加する。
+/// インクリメントした上で、ここへ連続する `Migration` を追加する。
 ///
 /// 現行スキーマ（v1）は version 導入前のスキーマ（v0）と構造的に互換なため、
-/// v0→v1 は version フィールドの付与のみで実質的な変換は不要（ノーオペ）。
-/// このノーオペ migration は省略しており、`migrate` がバージョン番号だけを
-/// `CURRENT_CONFIG_VERSION` へ引き上げる。
-pub const MIGRATIONS: &[Migration] = &[];
+/// v0→v1 は実質的な変換が不要だが、チェーンを途切れさせないよう no-op の
+/// エントリとして明示しておく（省略すると将来 v2 を追加したとき、versionless な
+/// 既存 v0 設定が v1→v2 をスキップしてしまう）。
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    from: 0,
+    to: 1,
+    apply: |_value| {},
+}];
 
 /// `from` バージョンの生の TOML 値を現行スキーマへ変換する。
 ///
-/// `MIGRATIONS` のうち `from` 以降に該当するステップを順に適用し、
-/// 最後にトップレベルの `version` フィールドを `CURRENT_CONFIG_VERSION` へ更新する。
-/// 戻り値は到達したバージョン（常に `CURRENT_CONFIG_VERSION`）。
+/// `MIGRATIONS` を順にたどり、現在のバージョンと `from` が一致するステップを
+/// 適用してバージョンを 1 段ずつ進める。最後にトップレベルの `version`
+/// フィールドを実際に到達したバージョンへ更新する。戻り値は到達したバージョン
+/// （チェーンが連続している限り `CURRENT_CONFIG_VERSION`）。
 ///
 /// `from` が `CURRENT_CONFIG_VERSION` より大きい（未来のバージョンで保存された）
 /// 場合は何も変換せず、`version` も書き換えない。新しいフィールドは
@@ -52,8 +62,8 @@ pub fn migrate(value: &mut toml::Value, from: u32) -> u32 {
     }
 
     let mut current = from;
-    // チェーンを from から順にたどる。各ステップの from が現在のバージョンと
-    // 一致するものだけを適用する（MIGRATIONS はバージョン連続を前提とする）。
+    // チェーンを順にたどり、現在のバージョンと from が一致するステップを適用して
+    // 1 段ずつ進める。MIGRATIONS は 0..CURRENT_CONFIG_VERSION まで連続している前提。
     for migration in MIGRATIONS {
         if migration.from == current {
             (migration.apply)(value);
@@ -61,15 +71,12 @@ pub fn migrate(value: &mut toml::Value, from: u32) -> u32 {
         }
     }
 
-    // version フィールドを現行へ更新する（v0→v1 のノーオペ分を含む）。
+    // version フィールドを実際に到達したバージョンへ更新する。
     if let Some(table) = value.as_table_mut() {
-        table.insert(
-            "version".to_string(),
-            toml::Value::Integer(CURRENT_CONFIG_VERSION as i64),
-        );
+        table.insert("version".to_string(), toml::Value::Integer(current as i64));
     }
 
-    CURRENT_CONFIG_VERSION
+    current
 }
 
 /// 生の TOML 値からトップレベルの `version` を読み取る。欠如・非整数の場合は 0。
@@ -112,6 +119,27 @@ mod tests {
         let reached = migrate(&mut value, CURRENT_CONFIG_VERSION);
         assert_eq!(reached, CURRENT_CONFIG_VERSION);
         assert_eq!(read_version(&value), CURRENT_CONFIG_VERSION);
+    }
+
+    #[test]
+    fn test_migrations_chain_is_contiguous() {
+        // MIGRATIONS は 0 から CURRENT_CONFIG_VERSION まで from/to が 1 ずつ連続して
+        // いなければならない。CURRENT_CONFIG_VERSION を上げたのに対応する migration を
+        // 追加し忘れると、versionless な既存設定が以降の migration をスキップしてしまう。
+        let mut expected = 0;
+        for m in MIGRATIONS {
+            assert_eq!(m.from, expected, "migration の from が連続していない");
+            assert_eq!(
+                m.to,
+                expected + 1,
+                "migration は 1 バージョンずつ進めること"
+            );
+            expected = m.to;
+        }
+        assert_eq!(
+            expected, CURRENT_CONFIG_VERSION,
+            "MIGRATIONS は CURRENT_CONFIG_VERSION まで到達すること"
+        );
     }
 
     #[test]

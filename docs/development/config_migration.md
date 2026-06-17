@@ -91,17 +91,28 @@ pub const CURRENT_CONFIG_VERSION: u32 = 2;  // 1 → 2
 
 ### 3. `MIGRATIONS` に変換ステップを追加する
 
-`src/infrastructure/config_migration.rs` の `MIGRATIONS` へ、`from`/`to` が
-連続するように `Migration` を追加する。`apply` は生の `toml::Value` を
-旧スキーマ（v1）から新スキーマ（v2）の形へ書き換える。
+`src/infrastructure/config_migration.rs` の `MIGRATIONS` へ、既存エントリの
+**末尾に続けて** `from`/`to` が連続するように `Migration` を追加する。`apply` は
+生の `toml::Value` を旧スキーマ（v1）から新スキーマ（v2）の形へ書き換える。
+
+> **重要**: `MIGRATIONS` は 0 から `CURRENT_CONFIG_VERSION` まで `from`/`to` が
+> 1 ずつ連続していなければならない（`migrate` が 1 段ずつ進めるため。途中を
+> 省略すると以降の migration がスキップされる）。連続性は
+> `test_migrations_chain_is_contiguous` が保証する。
 
 ```rust
 pub const MIGRATIONS: &[Migration] = &[
+    // v0→v1: version 導入前と互換のため no-op（チェーンを途切れさせない）
+    Migration {
+        from: 0,
+        to: 1,
+        apply: |_value| {},
+    },
+    // v1→v2: theme.font_size を整数から浮動小数へ
     Migration {
         from: 1,
         to: 2,
         apply: |value| {
-            // theme.font_size が整数なら浮動小数へ変換する
             if let Some(font_size) = value
                 .get_mut("theme")
                 .and_then(|t| t.as_table_mut())
@@ -117,8 +128,8 @@ pub const MIGRATIONS: &[Migration] = &[
 ```
 
 > **注意**: `MIGRATIONS` はバージョン連続（`from` が直前の `to` と一致）を前提とする。
-> v0→v1 は version フィールドの付与のみで実質的な変換が不要（ノーオペ）なため
-> エントリを持たず、`migrate` がバージョン番号だけを引き上げている。
+> v0→v1 は実質的な変換が不要（ノーオペ）だが、チェーンを途切れさせないため
+> `apply: |_value| {}` の no-op エントリとして明示している。
 
 ### 4. 旧バージョン固定 TOML の回帰テストを追加する
 
