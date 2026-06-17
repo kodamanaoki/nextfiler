@@ -58,14 +58,12 @@ impl MainWindow {
         dropbox_fs: Option<Arc<dyn FileSystem>>,
     ) -> Result<Self, windows::core::Error> {
         unsafe {
-            // UIスレッドでCOMを初期化する。これにより WM_CREATE 内での
-            // SHCreateItemFromParsingName 等のシェルAPI呼び出しが正常に動作する。
-            let hr = windows::Win32::System::Com::CoInitializeEx(
-                None,
-                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-            );
+            // UIスレッドで OLE を初期化する。OleInitialize は STA COM（CoInitializeEx）の
+            // 上位互換であり、WM_CREATE 内の SHCreateItemFromParsingName 等のシェルAPIに加え、
+            // 後続 Phase で必要となる RegisterDragDrop（OleInitialize が前提）も成立させる。
+            let hr = windows::Win32::System::Ole::OleInitialize(None);
             if hr.is_err() {
-                log::warn!("CoInitializeEx failed on UI thread: {:?}", hr);
+                log::warn!("OleInitialize failed on UI thread: {:?}", hr);
             }
 
             let instance = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
@@ -255,6 +253,8 @@ impl MainWindow {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
+            // 初期化と同一の UI スレッドで OLE を解放する（new() の OleInitialize と対称）。
+            windows::Win32::System::Ole::OleUninitialize();
         }
         Ok(())
     }
