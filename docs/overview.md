@@ -63,6 +63,7 @@ cargo build --release
 | [機能仕様](specs/features.md)                      | ファイルシステム対応・実行モデル等 |
 | [UI仕様](specs/ui/components.md)                   | ウィンドウ構成・コンポーネント仕様 |
 | [コマンド仕様](specs/operations/commands.md)       | 各コマンドの意味・動作仕様         |
+| [設定・構成](specs/operations/configuration.md)    | Config構造・永続化・設定ダイアログ |
 | [キーバインド](specs/operations/keyboard.md)       | キーボードショートカット一覧       |
 | [開発者ガイド](development/guide.md)               | コーディング規約・テスト戦略       |
 | [TODO](development/todo.md)                         | 未実装機能一覧                     |
