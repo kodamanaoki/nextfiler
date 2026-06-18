@@ -10,8 +10,8 @@
 
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::itemviews::item_list_view::{
-    ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_TREE_EXPANSION_CHANGED, ILVN_TREE_SELECTION_CHANGED,
-    ILVN_VIEWPORT_CHANGED,
+    ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_TREE_EXPANSION_CHANGED,
+    ILVN_TREE_SELECTION_CHANGED, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::windows::window_state::tree_controller::{
     ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
@@ -55,9 +55,29 @@ pub unsafe fn handle(
         // ロール解決ジョブで投入し、範囲外の in-flight はキャンセルする (#477)。
         TreeController::submit_role_resolves_for_visible_tree_nodes(state);
         Some(LRESULT(0))
+    } else if code == ILVN_DROP {
+        handle_drop(state, window);
+        Some(LRESULT(0))
     } else {
         None
     }
+}
+
+/// 内部 D&D（#587）のドロップ確定（`ILVN_DROP`、ツリーがソース）。ツリービューから確定情報を
+/// 引き取り、転送を投入する。
+fn handle_drop(state: &mut WindowState, window: windows::Win32::Foundation::HWND) {
+    let Some(drop) = state
+        .ui
+        .tree_view_state
+        .view
+        .as_ref()
+        .and_then(|tv| tv.take_pending_drop())
+    else {
+        return;
+    };
+    crate::presentation::windows::window_state::FileOperationController::handle_internal_drop(
+        state, window, drop,
+    );
 }
 
 /// 選択ノードへナビゲートする。コンテナ/クラウドルートはナビせずログイン確認等を行う。

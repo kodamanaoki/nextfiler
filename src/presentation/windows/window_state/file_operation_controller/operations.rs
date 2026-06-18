@@ -1,7 +1,9 @@
 use super::FileOperationController;
 use super::context::OperationContext;
-use crate::domain::drop_target::is_redundant_transfer;
+use crate::domain::drop_target::{DropEligibility, evaluate_drop, is_redundant_transfer};
 use crate::domain::file_system::is_same_filesystem;
+use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::components::specs::{DropEffectKind, PendingDrop};
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
@@ -438,6 +440,160 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
+    /// 内部 D&D（#587）のドロップを処理する。ソース選択（アクティブペイン/ツリー）を解決し、
+    /// 宛先ビュー上の座標からターゲットディレクトリを求め、修飾キーで copy/move を確定して
+    /// `submit_transfer` へ合流する。可否は [`evaluate_drop`] で門番する。
+    pub fn handle_internal_drop(state: &mut WindowState, window: HWND, drop: PendingDrop) {
+        // ソースは「いまフォーカス中の選択」（メニュー copy/move と同じ get_selected_items）。
+        let items = Self::get_selected_items(state);
+        if items.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+        let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
+        let active_index = state.ui.pane_manager.active_pane_index;
+        let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+
+        let Some((target_dir, dest_fs)) =
+            Self::resolve_drop_target(state, drop.target, drop.x, drop.y)
+        else {
+            return;
+        };
+
+        let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
+        let is_move = match drop.effect {
+            DropEffectKind::Copy => false,
+            DropEffectKind::Move => true,
+            // 既定: 同一ボリューム（ドライブ）なら移動・別ボリュームならコピー（Explorer 準拠）。
+            DropEffectKind::Default => default_is_move(same_fs, paths.first(), &target_dir),
+        };
+
+        // Eligible のみ投入。Redundant / DestReadOnly / IntoSelfOrChild は黙って無視
+        // （ハイライトで既に可否を提示している）。
+        if evaluate_drop(
+            is_move,
+            &paths,
+            &target_dir,
+            src_fs.as_ref(),
+            dest_fs.as_ref(),
+        ) == DropEligibility::Eligible
+        {
+            state.ui.current_op_label = Some(if is_move {
+                crate::fl!("progress-operation-move")
+            } else {
+                crate::fl!("progress-operation-copy")
+            });
+            Self::submit_transfer(
+                state, is_move, paths, names, src_fs, target_dir, dest_fs, window,
+            );
+        }
+        LayoutController::restore_focus(state);
+    }
+
+    /// 内部 D&D（#587）のカーソル可否連動用。対象ビュー上の座標とソース選択から、実際に投入される
+    /// ドロップ効果を判定する（投入はしない）。`evaluate_drop` が許可するなら `Some(Copy/Move)`、
+    /// 不可（対象解決不可・読取専用宛先・自己/子への move・冗長 no-op）なら `None` を返す。
+    pub fn drop_effect_at(
+        state: &mut WindowState,
+        target: HWND,
+        x: i32,
+        y: i32,
+        ctrl: bool,
+        shift: bool,
+    ) -> Option<DropEffectKind> {
+        let items = Self::get_selected_items(state);
+        if items.is_empty() {
+            return None;
+        }
+        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+        let active_index = state.ui.pane_manager.active_pane_index;
+        let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+
+        let (target_dir, dest_fs) = Self::resolve_drop_target(state, target, x, y)?;
+
+        let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
+        let is_move = if ctrl {
+            false
+        } else if shift {
+            true
+        } else {
+            default_is_move(same_fs, paths.first(), &target_dir)
+        };
+
+        match evaluate_drop(
+            is_move,
+            &paths,
+            &target_dir,
+            src_fs.as_ref(),
+            dest_fs.as_ref(),
+        ) {
+            DropEligibility::Eligible => Some(if is_move {
+                DropEffectKind::Move
+            } else {
+                DropEffectKind::Copy
+            }),
+            _ => None,
+        }
+    }
+
+    /// ドロップ先ビュー（HWND）とクライアント座標から、ターゲットディレクトリと宛先 FS を解決する。
+    /// ツリー: カーソル下のノード。リスト: フォルダ行ならそのフォルダ、ファイル/余白なら現在ディレクトリ。
+    fn resolve_drop_target(
+        state: &mut WindowState,
+        target: HWND,
+        x: i32,
+        y: i32,
+    ) -> Option<(PathBuf, std::sync::Arc<dyn crate::domain::FileSystem>)> {
+        // ツリーが対象か。
+        if let Some(tv) = state.ui.tree_view_state.view.as_ref()
+            && tv.get_handle() == target
+        {
+            let node = tv.node_at(x, y)?;
+            let vpath = state.ui.tree_view_state.item_map.get(&node)?.clone();
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            let dest_fs = state.ui.pane_manager.panes[active_idx]
+                .active_tab_mut()
+                .navigator
+                .resolve_fs(&vpath)
+                .ok()?;
+            return Some((vpath_to_dir(&vpath), dest_fs));
+        }
+
+        // リストペインが対象か。
+        let pane_count = state.ui.pane_manager.panes.len();
+        for idx in 0..pane_count {
+            let handle = state.ui.pane_manager.panes[idx]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .map(|lv| lv.get_handle());
+            if handle != Some(target) {
+                continue;
+            }
+            let folder_idx = state.ui.pane_manager.panes[idx]
+                .active_tab()
+                .list_view
+                .as_ref()
+                .and_then(|lv| lv.folder_index_at(x, y));
+            let dest_fs = state.ui.pane_manager.panes[idx].get_current_fs();
+            let pane = &state.ui.pane_manager.panes[idx];
+            let target_dir = match folder_idx {
+                Some(i) => {
+                    let item = pane.active_tab().current_items.get(i)?;
+                    // フォルダの宛先パス。ローカルは絶対パス、シェルパスはそのまま、相対は現在パスへ結合。
+                    if item.path.is_absolute() || item.path.to_string_lossy().starts_with("::{") {
+                        item.path.clone()
+                    } else {
+                        pane.get_current_path().join(&item.name).to_path_buf()
+                    }
+                }
+                None => vpath_to_dir(pane.get_current_path()),
+            };
+            return Some((target_dir, dest_fs));
+        }
+        None
+    }
+
     pub fn handle_transfer_to_registered_folder(
         state: &mut WindowState,
         window: HWND,
@@ -758,5 +914,107 @@ impl FileOperationController {
         }
 
         Self::refresh_ui_after_op(state, window);
+    }
+}
+
+/// `VirtualPath` を FS 境界形のディレクトリパスへ変換する（`submit_transfer` の `target_dir` 規約）。
+/// Google Drive は不透明 file_id（末尾セグメント）を渡す必要があるため `to_path_buf` を使う。
+fn vpath_to_dir(vp: &VirtualPath) -> PathBuf {
+    match vp {
+        VirtualPath::Physical(p) => p.clone(),
+        VirtualPath::SharePoint { url } => PathBuf::from(url),
+        VirtualPath::Archive { internal_path, .. } => internal_path.clone(),
+        gd @ VirtualPath::GoogleDrive { .. } => gd.to_path_buf(),
+        other => other.to_path_buf(),
+    }
+}
+
+/// 修飾なしドロップの既定 copy/move 判定。同一 FS かつ同一ボリューム（ドライブ）なら移動、
+/// それ以外はコピー。ボリュームが判定できない（非ローカル等）場合は同一 FS なら移動とする。
+fn default_is_move(same_fs: bool, src: Option<&PathBuf>, dst: &std::path::Path) -> bool {
+    if !same_fs {
+        return false;
+    }
+    match (src.and_then(|p| volume_of(p)), volume_of(dst)) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+        _ => true,
+    }
+}
+
+/// パス先頭のボリューム（ドライブ）プレフィックス文字列。ローカル絶対パス以外は `None`。
+fn volume_of(p: &std::path::Path) -> Option<String> {
+    use std::path::Component;
+    match p.components().next() {
+        Some(Component::Prefix(pre)) => Some(pre.as_os_str().to_string_lossy().to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volume_of_extracts_drive() {
+        assert_eq!(
+            volume_of(std::path::Path::new("C:\\foo\\bar")),
+            Some("C:".to_string())
+        );
+        assert_eq!(
+            volume_of(std::path::Path::new("D:\\baz")),
+            Some("D:".to_string())
+        );
+        // 相対パスや UNC でないものはボリューム不明。
+        assert_eq!(volume_of(std::path::Path::new("foo\\bar")), None);
+    }
+
+    #[test]
+    fn default_is_move_same_volume_moves() {
+        let src = PathBuf::from("C:\\a\\file.txt");
+        // 同一 FS・同一ドライブ → 移動。
+        assert!(default_is_move(
+            true,
+            Some(&src),
+            std::path::Path::new("C:\\b")
+        ));
+    }
+
+    #[test]
+    fn default_is_move_other_volume_copies() {
+        let src = PathBuf::from("C:\\a\\file.txt");
+        // 同一 FS でも別ドライブ → コピー。
+        assert!(!default_is_move(
+            true,
+            Some(&src),
+            std::path::Path::new("D:\\b")
+        ));
+        // 大文字小文字は無視する。
+        let src_lower = PathBuf::from("c:\\a\\file.txt");
+        assert!(default_is_move(
+            true,
+            Some(&src_lower),
+            std::path::Path::new("C:\\b")
+        ));
+    }
+
+    #[test]
+    fn default_is_move_cross_fs_copies() {
+        let src = PathBuf::from("C:\\a\\file.txt");
+        // 別 FS は常にコピー。
+        assert!(!default_is_move(
+            false,
+            Some(&src),
+            std::path::Path::new("C:\\b")
+        ));
+    }
+
+    #[test]
+    fn default_is_move_unknown_volume_moves_on_same_fs() {
+        // ボリューム不明（非ローカル等）は同一 FS なら移動。
+        assert!(default_is_move(
+            true,
+            None,
+            std::path::Path::new("gdrive://xyz")
+        ));
     }
 }
