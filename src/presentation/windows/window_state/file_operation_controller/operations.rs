@@ -580,12 +580,10 @@ impl FileOperationController {
             let target_dir = match folder_idx {
                 Some(i) => {
                     let item = pane.active_tab().current_items.get(i)?;
-                    // フォルダの宛先パス。ローカルは絶対パス、シェルパスはそのまま、相対は現在パスへ結合。
-                    if item.path.is_absolute() || item.path.to_string_lossy().starts_with("::{") {
-                        item.path.clone()
-                    } else {
-                        pane.get_current_path().join(&item.name).to_path_buf()
-                    }
+                    // フォルダ行の宛先は item.path（その FS ネイティブの識別子）を、現在パスと同じ
+                    // VirtualPath→FS 境界変換で落とす。表示名から再構築すると、GD の `gdrive://{id}`
+                    // のようにパスと表示名が乖離する FS で誤った親（名前を id 扱い）になるため。
+                    vpath_to_dir(&VirtualPath::from_string(&item.path.to_string_lossy()))
                 }
                 None => vpath_to_dir(pane.get_current_path()),
             };
@@ -953,6 +951,18 @@ fn volume_of(p: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_folder_target_resolves_fs_native_id() {
+        // フォルダ行の宛先解決（resolve_drop_target の Some(i) 分岐）と同じ変換。
+        // ローカルは絶対パスがそのまま FS 境界パスになる。
+        let local = vpath_to_dir(&VirtualPath::from_string("C:\\foo\\bar"));
+        assert_eq!(local, PathBuf::from("C:\\foo\\bar"));
+
+        // Google Drive は item.path = gdrive://{id}。宛先は表示名ではなく実 file_id になる。
+        let gd = vpath_to_dir(&VirtualPath::from_string("gdrive://folder123"));
+        assert_eq!(gd, PathBuf::from("folder123"));
+    }
 
     #[test]
     fn volume_of_extracts_drive() {
