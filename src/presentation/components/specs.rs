@@ -37,6 +37,30 @@ pub struct ListDiffApplied {
     pub source_id: usize,
 }
 
+/// 内部 D&D（#587）のドロップで採用する操作種別。ソースビューが修飾キーから決め、
+/// `Default` は宛先解決後に親が「同一ボリュームなら move・別ボリュームなら copy」へ確定する。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DropEffectKind {
+    /// `Ctrl` 押下 ＝ コピー。
+    Copy,
+    /// `Shift` 押下 ＝ 移動。
+    Move,
+    /// 修飾なし ＝ 同一ボリューム移動 / 別ボリュームコピー（親が確定）。
+    Default,
+}
+
+/// 内部 D&D（#587）のドロップ確定情報。ソースビューが `WM_LBUTTONUP` で確定して保持し、
+/// 親は `ILVN_DROP` 受信時に `take_pending_drop()` で引き取って転送を投入する。
+pub struct PendingDrop {
+    /// ドロップ先のビュー HWND（リストペイン or ツリー）。
+    pub target: HWND,
+    /// 対象ビューのクライアント座標（`target` 基準）。
+    pub x: i32,
+    pub y: i32,
+    /// 修飾キーによる操作種別。
+    pub effect: DropEffectKind,
+}
+
 pub trait ListViewOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);
@@ -75,6 +99,16 @@ pub trait ListViewOperation {
     fn has_any_checked(&self) -> bool;
     fn clear_all_selection_and_focus(&self);
     fn apply_theme(&self, theme: &Theme, font: HFONT);
+    /// 内部 D&D（#587）。クライアント座標 `(x, y)` の行がドロップ可能なフォルダ行なら表示
+    /// インデックスを返す（`..` は除外）。ファイル行・余白は `None`（＝現在ディレクトリへのドロップ）。
+    /// 既定 `None`。
+    fn folder_index_at(&self, _x: i32, _y: i32) -> Option<usize> {
+        None
+    }
+    /// 内部 D&D（#587）。ドロップ確定情報を取り出す（取り出すとクリアする）。既定 `None`。
+    fn take_pending_drop(&self) -> Option<PendingDrop> {
+        None
+    }
 }
 
 /// TabControl操作の抽象インターフェース
@@ -163,6 +197,15 @@ pub trait TreeViewOperation {
         ViewportRange::default()
     }
     fn apply_theme(&self, theme: &Theme, font: HFONT);
+    /// 内部 D&D（#587）。クライアント座標 `(x, y)` のツリーノードハンドルを返す。ノードが無ければ
+    /// `None`。既定 `None`。
+    fn node_at(&self, _x: i32, _y: i32) -> Option<usize> {
+        None
+    }
+    /// 内部 D&D（#587）。ドロップ確定情報を取り出す（取り出すとクリアする）。既定 `None`。
+    fn take_pending_drop(&self) -> Option<PendingDrop> {
+        None
+    }
 }
 
 /// AddressBar操作の抽象インターフェース

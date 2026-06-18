@@ -10,8 +10,8 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::id;
 use crate::presentation::itemviews::item_list_view::{
-    ILVN_BACKSPACE, ILVN_GOT_FOCUS, ILVN_ITEM_ACTIVATED, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END,
-    ILVN_VIEWPORT_CHANGED,
+    ILVN_BACKSPACE, ILVN_DROP, ILVN_GOT_FOCUS, ILVN_ITEM_ACTIVATED, ILVN_SCROLL_BEGIN,
+    ILVN_SCROLL_END, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
@@ -72,8 +72,28 @@ pub unsafe fn handle(
             handle_backspace(state, window, pane_index);
             Some(LRESULT(0))
         }
+        ILVN_DROP => {
+            handle_drop(state, window, pane_index);
+            Some(LRESULT(0))
+        }
         _ => None,
     }
+}
+
+/// 内部 D&D（#587）のドロップ確定（`ILVN_DROP`）。通知元ペインのビューから確定情報を引き取り、
+/// 転送を投入する。
+fn handle_drop(state: &mut WindowState, window: HWND, pane_index: usize) {
+    let Some(drop) = state.ui.pane_manager.panes[pane_index]
+        .active_tab()
+        .list_view
+        .as_ref()
+        .and_then(|lv| lv.take_pending_drop())
+    else {
+        return;
+    };
+    crate::presentation::windows::window_state::FileOperationController::handle_internal_drop(
+        state, window, drop,
+    );
 }
 
 /// フォーカス獲得（`ILVN_GOT_FOCUS`）: アクティブペインを切り替え、フォーカス追跡を更新する。

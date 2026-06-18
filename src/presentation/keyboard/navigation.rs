@@ -568,6 +568,15 @@ impl KeyboardHandler {
     }
 
     fn handle_escape_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
+        // 内部 D&D（#587）進行中の Esc はドラッグ中止のみ（終了確認を出さない）。キャプチャを
+        // 解放すると `WM_CAPTURECHANGED`→`cancel_drag` がソースビューで走る。
+        if crate::presentation::itemviews::item_list_view::is_drag_in_progress() {
+            unsafe {
+                let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            }
+            return Some(LRESULT(0));
+        }
+
         // アドレスバーにフォーカスがあるか確認
         let is_ab_focus = if let Some(ab) = &state.ui.ui_components.address_bar {
             let focus_hwnd = unsafe { GetFocus() };
