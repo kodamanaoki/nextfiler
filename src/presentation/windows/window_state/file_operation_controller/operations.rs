@@ -1,5 +1,6 @@
 use super::FileOperationController;
 use super::context::OperationContext;
+use crate::domain::drop_target::is_redundant_transfer;
 use crate::domain::file_system::is_same_filesystem;
 use crate::presentation::windows::window_state::FocusedPane;
 use crate::presentation::windows::window_state::file_operation_logic::FileOperationLogic;
@@ -416,9 +417,11 @@ impl FileOperationController {
 
         if let Some((target_dir, dest_fs)) = target_info {
             // 全ての選択ファイルの親ディレクトリが宛先ディレクトリと一致し、ファイルシステムも同じ場合、早期終了
-            if is_same_filesystem(active_fs.as_ref(), dest_fs.as_ref())
-                && paths.iter().all(|p| p.parent() == Some(&target_dir))
-            {
+            if is_redundant_transfer(
+                is_same_filesystem(active_fs.as_ref(), dest_fs.as_ref()),
+                &paths,
+                &target_dir,
+            ) {
                 LayoutController::restore_focus(state);
                 return;
             }
@@ -504,9 +507,11 @@ impl FileOperationController {
                     _ => PathBuf::from(dest_path_str),
                 };
 
-                if is_same_filesystem(active_fs.as_ref(), dest_fs.as_ref())
-                    && paths.iter().all(|p| p.parent() == Some(&target_dir))
-                {
+                if is_redundant_transfer(
+                    is_same_filesystem(active_fs.as_ref(), dest_fs.as_ref()),
+                    &paths,
+                    &target_dir,
+                ) {
                     LayoutController::restore_focus(state);
                     return;
                 }

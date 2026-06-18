@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod config;
+pub mod drop_target;
 pub mod error;
 
 pub mod file_system;
