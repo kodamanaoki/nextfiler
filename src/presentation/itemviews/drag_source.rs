@@ -226,8 +226,14 @@ impl IDropSource_Impl for FileDropSource_Impl {
 }
 
 /// 選択ローカルパス群で `DoDragDrop` を起動する（モーダル）。戻り値は「move 完了につき元ファイルを
-/// 削除すべきか」。外部ターゲットへ move でドロップされ、かつ最適化 move（ターゲットが元削除済み）
-/// でない場合のみ `true`。内部（Nextfiler）へのドロップは `IDropTarget` が `COPY` を返すため `false`。
+/// 削除すべきか」。
+///
+/// 実効果の判定は `CFSTR_PERFORMEDDROPEFFECT`（ターゲットが `SetData` で実結果を source に伝える
+/// 権威ある経路）を最優先する。`DoDragDrop` の返却 `effect` は実結果として信頼できない（ターゲットが
+/// 実際は COPY を行っても MOVE が返り得る）ため、通知があればそれを採用し、無いときだけ返却 `effect`
+/// にフォールバックする。`MOVE`（通常 move＝ターゲットがコピー済みで source 削除が必要）のときだけ
+/// `true`。`NONE`（最適化 move＝ターゲットが元削除済み）/ `COPY` は削除しない（誤削除＝データ損失を防ぐ）。
+/// 内部（Nextfiler）へのドロップは `IDropTarget` が `COPY` を返すため `false`。
 pub fn run_file_drag(paths: &[impl AsRef<Path>]) -> bool {
     if paths.is_empty() {
         return false;
@@ -246,8 +252,8 @@ pub fn run_file_drag(paths: &[impl AsRef<Path>]) -> bool {
         )
     };
 
-    let optimized_move = *performed.borrow() == Some(DROPEFFECT_NONE);
-    hr == DRAGDROP_S_DROP && effect == DROPEFFECT_MOVE && !optimized_move
+    let effective = (*performed.borrow()).unwrap_or(effect);
+    hr == DRAGDROP_S_DROP && effective == DROPEFFECT_MOVE
 }
 
 #[cfg(test)]
