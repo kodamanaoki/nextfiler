@@ -683,6 +683,38 @@ impl FileOperationController {
         true
     }
 
+    /// Nextfiler → 外部ドラッグ（#589）のソース。現在の選択が **全てローカル物理パス**のときだけ
+    /// パス群を返す。`CF_HDROP` は物理パス前提のため、クラウド／アーカイブ等の非ローカル FS や
+    /// URL 形パス（`gdrive://…`）は `None`（呼び出し側は手動内部 D&D へフォールバックする）。
+    pub fn drag_source_local_paths(state: &WindowState) -> Option<Vec<PathBuf>> {
+        let active_index = state.ui.pane_manager.active_pane_index;
+        let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+        if !is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref()) {
+            return None;
+        }
+        let items = Self::get_selected_items(state);
+        if items.is_empty() || !items.iter().all(|(p, _)| p.is_absolute()) {
+            return None;
+        }
+        Some(items.into_iter().map(|(p, _)| p).collect())
+    }
+
+    /// 外部 move 完了後の元ファイル除去（#589）。ユーザー設定どおり **完全削除**（ごみ箱を介さない）
+    /// で、move されてソースに残った原本を消す。ソースはローカル限定（`drag_source_local_paths`
+    /// で保証）のため `std::fs` で直接削除する。失敗はログのみ（表示は監視による自動 refresh に委ねる）。
+    pub fn remove_moved_out_sources(paths: &[PathBuf]) {
+        for path in paths {
+            let result = if path.is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            if let Err(e) = result {
+                log::warn!("外部 move 後の元削除に失敗: {} ({e})", path.display());
+            }
+        }
+    }
+
     /// ドロップ先ビュー（HWND）とクライアント座標から、ターゲットディレクトリと宛先 FS を解決する。
     /// ツリー: カーソル下のノード。リスト: フォルダ行ならそのフォルダ、ファイル/余白なら現在ディレクトリ。
     fn resolve_drop_target(
