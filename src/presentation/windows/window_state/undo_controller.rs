@@ -125,7 +125,9 @@ pub struct PendingTransfer {
     /// コピー元ディレクトリ（FS 境界形）。move の Undo の戻し先に使う（#542）。投入時の
     /// アクティブペインの現在パスを捕捉したもの。`src.parent()` 由来だと ID ベース FS（GD,
     /// `gdrive://{id}`）で親フォルダを導けず cloud→local の復元が壊れるため、実ディレクトリを保持する。
-    pub src_dir: PathBuf,
+    /// `None` は戻し先を一意に定められない（外部ドロップ #588 で CF_HDROP が複数の親を含む）こと
+    /// を表し、その move は非可逆（`Opaque`）として記録される。
+    pub src_dir: Option<PathBuf>,
 }
 
 /// delete 投入時に保持し、完了通知の `TransferUndoInfo`（捕捉したごみ箱内パス）と突き合わせて
@@ -328,6 +330,10 @@ fn build_transfer_record(
         if same_fs && pt.dest_fs.as_shell_actionable().is_none() {
             return opaque;
         }
+        // 戻し先が一意に定まらない（複数親の外部 move, #588）ときは非可逆。
+        let Some(src_parent) = pt.src_dir else {
+            return opaque;
+        };
         OperationRecord::Move {
             src_fs: pt.src_fs,
             dest_fs: pt.dest_fs,
@@ -335,7 +341,7 @@ fn build_transfer_record(
             items,
             // 戻し先は投入時に捕捉した実ディレクトリ。ID ベース FS（GD）でも親フォルダを
             // 正しく指すため、cloud→local 方向の Undo でも元の場所へ復元できる（#542）。
-            src_parent: pt.src_dir,
+            src_parent,
         }
     } else {
         // copy の Undo は生成した dest をごみ箱送りするため、同一 FS かつごみ箱能力
@@ -382,12 +388,14 @@ fn build_partial_transfer_record(
         if same_fs && pt.dest_fs.as_shell_actionable().is_none() {
             return None;
         }
+        // 戻し先が一意に定まらない（複数親の外部 move, #588）ときは記録しない。
+        let src_parent = pt.src_dir?;
         Some(OperationRecord::Move {
             src_fs: pt.src_fs,
             dest_fs: pt.dest_fs,
             dest_dir: pt.dest_dir,
             items,
-            src_parent: pt.src_dir,
+            src_parent,
         })
     } else {
         // copy の Undo は生成 dest をごみ箱送りするため同一 FS かつごみ箱能力が必須。
@@ -1133,7 +1141,7 @@ mod tests {
             src_fs: fs.clone(),
             dest_fs: fs.clone(),
             dest_dir: PathBuf::from("C:\\dst"),
-            src_dir: PathBuf::from("C:\\src"),
+            src_dir: Some(PathBuf::from("C:\\src")),
         }
     }
 
@@ -1265,7 +1273,7 @@ mod tests {
             src_fs: src,
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
-            src_dir: PathBuf::from("C:\\src"),
+            src_dir: Some(PathBuf::from("C:\\src")),
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
@@ -1280,7 +1288,7 @@ mod tests {
             src_fs: fs.clone(),
             dest_fs: fs,
             dest_dir: PathBuf::from("C:\\dst"),
-            src_dir: PathBuf::from("C:\\src"),
+            src_dir: Some(PathBuf::from("C:\\src")),
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Opaque { .. }));
@@ -1299,7 +1307,7 @@ mod tests {
             src_fs: src,
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
-            src_dir: PathBuf::from("C:\\src"),
+            src_dir: Some(PathBuf::from("C:\\src")),
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         match &rec {
@@ -1323,7 +1331,7 @@ mod tests {
             src_fs: src,
             dest_fs: cloud_dest,
             dest_dir: PathBuf::from("gdrive://folder"),
-            src_dir: PathBuf::from("C:\\src"),
+            src_dir: Some(PathBuf::from("C:\\src")),
         };
         let rec = build_transfer_record(pt, Some(clean_info()));
         assert!(matches!(rec, OperationRecord::Move { .. }));
@@ -1352,7 +1360,7 @@ mod tests {
             dest_fs: local_dest,
             dest_dir: PathBuf::from("C:\\dst"),
             // 投入時に捕捉した出所フォルダの実 ID。
-            src_dir: PathBuf::from("parent_folder_id"),
+            src_dir: Some(PathBuf::from("parent_folder_id")),
         };
         let rec = build_transfer_record(pt, Some(info));
         match &rec {
@@ -1470,7 +1478,7 @@ mod tests {
             src_fs: src,
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
-            src_dir: PathBuf::from("C:\\src"),
+            src_dir: Some(PathBuf::from("C:\\src")),
         };
         assert!(build_partial_transfer_record(pt, Some(clean_info())).is_none());
     }
@@ -1485,7 +1493,7 @@ mod tests {
             src_fs: src,
             dest_fs: dest,
             dest_dir: PathBuf::from("C:\\dst"),
-            src_dir: PathBuf::from("C:\\src"),
+            src_dir: Some(PathBuf::from("C:\\src")),
         };
         let rec = build_partial_transfer_record(pt, Some(clean_info()));
         match rec {
@@ -1539,7 +1547,7 @@ mod tests {
                 src_fs: src,
                 dest_fs: dest,
                 dest_dir: PathBuf::from("C:\\dst"),
-                src_dir: PathBuf::from("C:\\src"),
+                src_dir: Some(PathBuf::from("C:\\src")),
             }),
         );
 

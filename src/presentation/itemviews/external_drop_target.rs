@@ -1,0 +1,231 @@
+//! 外部（Explorer 等）→ Nextfiler ドロップ（#588）。
+//!
+//! 各アイテムビュー（リストペイン／ツリー）の HWND に `RegisterDragDrop` で登録する
+//! `IDropTarget` 実装。`CF_HDROP` で渡されるローカルパス群を、宛先ビュー上の座標から解決した
+//! ディレクトリへコピー／移動する。可否判定・転送投入は
+//! [`FileOperationController`](crate::presentation::windows::window_state::FileOperationController)
+//! に委譲し、内部 D&D（#587）と同じ門番（`evaluate_drop`）・合流（`submit_transfer`）に乗せる。
+//!
+//! ハイライト表示は内部 D&D と同じ私的メッセージ（`ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE`）を
+//! 対象ビューへ送って駆動する。ドラッグ中のカーソルは OLE 既定（返した `DROPEFFECT` に追従して
+//! コピー／移動／禁止が自動表示される）に委ねるため、自前のカーソル制御は行わない。
+
+use crate::presentation::components::specs::DropEffectKind;
+use crate::presentation::itemviews::item_list_view::{
+    send_external_drag_leave, send_external_drag_over,
+};
+use crate::presentation::windows::window_state::{FileOperationController, WindowState};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use windows::Win32::Foundation::{HWND, POINT, POINTL};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
+use windows::Win32::System::Ole::{
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
+    IDropTarget_Impl, ReleaseStgMedium,
+};
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetParent, GetWindowLongPtrW};
+use windows::core::{Ref, implement};
+
+/// アイテムビュー 1 つに対応する `IDropTarget`。`RegisterDragDrop` が AddRef で保持し、
+/// `RevokeDragDrop` で解放される。`paths` は `DragEnter` で抽出した `CF_HDROP` のキャッシュ
+/// （`DragOver` 毎の再抽出を避ける）。
+#[implement(IDropTarget)]
+pub struct ExternalDropTarget {
+    /// 登録先（ドロップを受ける）ビューの HWND。
+    view: HWND,
+    /// ドラッグ中のソースパス群（`CF_HDROP` 由来。非ファイルドラッグ時は空）。
+    paths: RefCell<Vec<PathBuf>>,
+}
+
+impl ExternalDropTarget {
+    pub fn new(view: HWND) -> Self {
+        Self {
+            view,
+            paths: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// 親（メインウィンドウ）の `WindowState` を `GWLP_USERDATA` 経由で取り出し、親 HWND と
+    /// 共にクロージャへ渡す。内部 D&D の `drop_effect_for` と同じアクセス経路。親 HWND は
+    /// 転送完了メッセージの送信先（`submit_transfer` の `window`）として使う。
+    fn with_state<R>(&self, f: impl FnOnce(HWND, &mut WindowState) -> R) -> Option<R> {
+        unsafe {
+            let parent = GetParent(self.view).ok()?;
+            let state = (GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState).as_mut()?;
+            Some(f(parent, state))
+        }
+    }
+
+    /// `*pdweffect` へ効果を書き込む。`IDropTarget` のトレイトメソッドは `unsafe` にできない
+    /// ため、raw ポインタの参照外しはこの private ヘルパーに閉じ込める。
+    fn write_effect(&self, pdweffect: *mut DROPEFFECT, effect: DROPEFFECT) {
+        unsafe {
+            *pdweffect = effect;
+        }
+    }
+
+    /// スクリーン座標の `POINTL` を、登録先ビューのクライアント座標へ変換する。
+    fn to_client(&self, pt: &POINTL) -> POINT {
+        let mut p = POINT { x: pt.x, y: pt.y };
+        unsafe {
+            let _ = ScreenToClient(self.view, &mut p);
+        }
+        p
+    }
+
+    /// 現在のキャッシュ済みパスと座標・修飾キーから実ドロップ効果を求め、`*pdweffect` と
+    /// ハイライトを更新する。`DragEnter` / `DragOver` 共通。
+    fn update_effect(
+        &self,
+        key_state: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) {
+        let ctrl = key_state.0 & MK_CONTROL.0 != 0;
+        let shift = key_state.0 & MK_SHIFT.0 != 0;
+        let client = self.to_client(pt);
+        let paths = self.paths.borrow();
+
+        let effect = self.with_state(|_parent, state| {
+            FileOperationController::external_drop_effect_at(
+                state, self.view, client.x, client.y, ctrl, shift, &paths,
+            )
+        });
+
+        match effect.flatten() {
+            Some(kind) => {
+                self.write_effect(pdweffect, effect_to_dropeffect(kind));
+                send_external_drag_over(self.view, client.x, client.y);
+            }
+            None => {
+                self.write_effect(pdweffect, DROPEFFECT_NONE);
+                send_external_drag_leave(self.view);
+            }
+        }
+    }
+}
+
+/// `IDataObject` から `CF_HDROP` のローカルパス群を取り出す。非ファイルドラッグや取得失敗は空。
+fn extract_hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
+    let fmt = FORMATETC {
+        cfFormat: CF_HDROP.0,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        let Ok(mut medium) = data.GetData(&fmt) else {
+            return Vec::new();
+        };
+        let hdrop = HDROP(medium.u.hGlobal.0);
+        let count = DragQueryFileW(hdrop, u32::MAX, None);
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let len = DragQueryFileW(hdrop, i, None);
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+            paths.push(PathBuf::from(String::from_utf16_lossy(
+                &buf[..written as usize],
+            )));
+        }
+        ReleaseStgMedium(&mut medium);
+        paths
+    }
+}
+
+/// `DropEffectKind` を OLE の `DROPEFFECT` ビットへ変換する。`Default` は呼び出し側で具体化済み
+/// （ここには来ない）だが、保守的に Copy を返す。
+fn effect_to_dropeffect(kind: DropEffectKind) -> DROPEFFECT {
+    match kind {
+        DropEffectKind::Move => DROPEFFECT_MOVE,
+        DropEffectKind::Copy | DropEffectKind::Default => DROPEFFECT_COPY,
+    }
+}
+
+impl IDropTarget_Impl for ExternalDropTarget_Impl {
+    fn DragEnter(
+        &self,
+        pdataobj: Ref<'_, IDataObject>,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        let paths = pdataobj.ok().map(extract_hdrop_paths).unwrap_or_default();
+        *self.paths.borrow_mut() = paths;
+        self.update_effect(grfkeystate, pt, pdweffect);
+        Ok(())
+    }
+
+    fn DragOver(
+        &self,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        self.update_effect(grfkeystate, pt, pdweffect);
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> windows::core::Result<()> {
+        self.paths.borrow_mut().clear();
+        send_external_drag_leave(self.view);
+        Ok(())
+    }
+
+    fn Drop(
+        &self,
+        _pdataobj: Ref<'_, IDataObject>,
+        grfkeystate: MODIFIERKEYS_FLAGS,
+        pt: &POINTL,
+        pdweffect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        let ctrl = grfkeystate.0 & MK_CONTROL.0 != 0;
+        let shift = grfkeystate.0 & MK_SHIFT.0 != 0;
+        let client = self.to_client(pt);
+        let paths = std::mem::take(&mut *self.paths.borrow_mut());
+
+        // move でも本ジョブが copy+delete を行うため、ソースへは COPY を返してソースアプリ側の
+        // 削除を抑止する（非同期転送と source 削除の競合・二重削除を防ぐ）。
+        let submitted = self
+            .with_state(|parent, state| {
+                FileOperationController::handle_external_drop(
+                    state, parent, paths, self.view, client.x, client.y, ctrl, shift,
+                )
+            })
+            .unwrap_or(false);
+
+        self.write_effect(
+            pdweffect,
+            if submitted {
+                DROPEFFECT_COPY
+            } else {
+                DROPEFFECT_NONE
+            },
+        );
+        send_external_drag_leave(self.view);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effect_kind_maps_to_dropeffect_bits() {
+        assert_eq!(effect_to_dropeffect(DropEffectKind::Move), DROPEFFECT_MOVE);
+        assert_eq!(effect_to_dropeffect(DropEffectKind::Copy), DROPEFFECT_COPY);
+        // Default は呼び出し側で具体化済みだが保守的に Copy。
+        assert_eq!(
+            effect_to_dropeffect(DropEffectKind::Default),
+            DROPEFFECT_COPY
+        );
+    }
+}
