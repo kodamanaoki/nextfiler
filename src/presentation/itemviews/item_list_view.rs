@@ -155,6 +155,23 @@ enum DropHighlight {
     View,
 }
 
+/// 外部 D&D（#588）のドロップ先ハイライトを更新する。外部 `IDropTarget`
+/// （[`external_drop_target`](crate::presentation::itemviews::external_drop_target)）が
+/// `DragOver` で呼ぶ。内部 D&D と同じ私的メッセージで対象ビューの `drop_highlight` を駆動する。
+/// `(x, y)` は対象ビューのクライアント座標。
+pub fn send_external_drag_over(view: HWND, x: i32, y: i32) {
+    unsafe {
+        SendMessageW(view, ILVM_DRAG_OVER, None, Some(LPARAM(pack_point(x, y))));
+    }
+}
+
+/// 外部 D&D（#588）のドロップ先ハイライトを消去する。`DragLeave` / `Drop` 完了時に呼ぶ。
+pub fn send_external_drag_leave(view: HWND) {
+    unsafe {
+        SendMessageW(view, ILVM_DRAG_LEAVE, None, None);
+    }
+}
+
 /// 内部 D&D（#587）が進行中か（プロセスグローバル）。キーフィルタの Esc ハンドラが「ドラッグ中の
 /// Esc はドラッグ中止のみ・終了確認を出さない」を判定するために参照する。UI スレッド単一前提だが
 /// 経路をまたぐため `AtomicBool` で持つ。
@@ -535,6 +552,18 @@ impl ItemListView {
 
         // 非クライアントの標準スクロールバーをテーマに追随させる。
         apply_window_dark_mode(handle, is_dark);
+
+        // 外部（Explorer 等）→ Nextfiler ドロップ（#588）を受けるため IDropTarget を登録する。
+        // RegisterDragDrop が AddRef で COM オブジェクトを保持するため、ローカルの `target` を
+        // drop してよい（WM_DESTROY の RevokeDragDrop で解放される）。OleInitialize 済みの UI
+        // スレッドで生成される前提。
+        unsafe {
+            let target: windows::Win32::System::Ole::IDropTarget =
+                super::external_drop_target::ExternalDropTarget::new(handle).into();
+            if let Err(e) = windows::Win32::System::Ole::RegisterDragDrop(handle, &target) {
+                log::warn!("RegisterDragDrop failed: {:?}", e);
+            }
+        }
 
         Ok(Self { handle })
     }
@@ -1879,6 +1908,8 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_DESTROY => {
                 let _ = KillTimer(Some(hwnd), SCROLL_END_TIMER_ID);
+                // 外部ドロップ（#588）の IDropTarget 登録を解除する（new_with_mode と対称）。
+                let _ = windows::Win32::System::Ole::RevokeDragDrop(hwnd);
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ViewState;
                 if !ptr.is_null() {
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

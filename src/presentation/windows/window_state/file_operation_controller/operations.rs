@@ -67,22 +67,26 @@ impl FileOperationController {
         target_dir: PathBuf,
         dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
         window: HWND,
+        undo_src_dir: Option<PathBuf>,
     ) {
         let label = state.ui.current_op_label.take();
         // move の Undo の戻し先となる「コピー元ディレクトリ」を捕捉する（#542）。ListView 選択は
         // 現在ディレクトリの子、TreeView 選択はノード自身が対象でその親が戻し先になるため、
         // 選択経路を見て決める（`source_parent_dir`）。FS 境界形（GD は実フォルダ ID）で保持する。
+        // 外部ドロップ（#588）はソースが Nextfiler の選択ではなく外部パスのため、呼び出し側が
+        // `undo_src_dir` でドロップ元の親ディレクトリを明示する。
         let active_index = state.ui.pane_manager.active_pane_index;
         let current_path = state.ui.pane_manager.panes[active_index]
             .get_current_path()
             .clone();
         let tree_selected = TreeController::get_tree_selected_vpath(state);
-        let src_dir =
+        let src_dir = undo_src_dir.unwrap_or_else(|| {
             crate::presentation::windows::window_state::undo_controller::source_parent_dir(
                 state.ui.layout_state.last_focused_pane,
                 &current_path,
                 tree_selected.as_ref(),
-            );
+            )
+        });
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingTransfer {
                 is_move,
@@ -434,7 +438,7 @@ impl FileOperationController {
                 crate::fl!("progress-operation-copy")
             });
             Self::submit_transfer(
-                state, is_move, paths, names, active_fs, target_dir, dest_fs, window,
+                state, is_move, paths, names, active_fs, target_dir, dest_fs, window, None,
             );
         }
         LayoutController::restore_focus(state);
@@ -484,7 +488,7 @@ impl FileOperationController {
                 crate::fl!("progress-operation-copy")
             });
             Self::submit_transfer(
-                state, is_move, paths, names, src_fs, target_dir, dest_fs, window,
+                state, is_move, paths, names, src_fs, target_dir, dest_fs, window, None,
             );
         }
         LayoutController::restore_focus(state);
@@ -534,6 +538,125 @@ impl FileOperationController {
             }),
             _ => None,
         }
+    }
+
+    /// 外部（Explorer 等）→ Nextfiler ドロップ（#588）のカーソル可否連動用。`paths` は
+    /// `CF_HDROP` から得たローカルパス群。投入される効果を判定する（投入はしない）。
+    /// ソース FS は共有ローカル FS（`state.services.file_system`）。宛先がローカルなら同一 FS
+    /// となりボリューム比較、宛先がクラウド等なら別 FS のクロスコピーになる。
+    pub fn external_drop_effect_at(
+        state: &mut WindowState,
+        target: HWND,
+        x: i32,
+        y: i32,
+        ctrl: bool,
+        shift: bool,
+        paths: &[PathBuf],
+    ) -> Option<DropEffectKind> {
+        if paths.is_empty() {
+            return None;
+        }
+        let (target_dir, dest_fs) = Self::resolve_drop_target(state, target, x, y)?;
+        let src_fs = state.services.file_system.clone();
+        let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
+        let is_move = if ctrl {
+            false
+        } else if shift {
+            true
+        } else {
+            default_is_move(same_fs, paths.first(), &target_dir)
+        };
+
+        match evaluate_drop(
+            is_move,
+            paths,
+            &target_dir,
+            src_fs.as_ref(),
+            dest_fs.as_ref(),
+        ) {
+            DropEligibility::Eligible => Some(if is_move {
+                DropEffectKind::Move
+            } else {
+                DropEffectKind::Copy
+            }),
+            _ => None,
+        }
+    }
+
+    /// 外部（Explorer 等）→ Nextfiler ドロップ（#588）を処理する。`paths` は `CF_HDROP` の
+    /// ローカルパス群。宛先ビュー上の座標からターゲットディレクトリを解決し、修飾キーで
+    /// copy/move を確定して `submit_transfer` へ合流する。投入したら `true` を返す。
+    ///
+    /// move でも Nextfiler 側のジョブが copy+delete を非同期に行うため、ドロップ元の削除は
+    /// こちらが受け持つ。呼び出し側（IDropTarget::Drop）はソースに `DROPEFFECT_COPY` を返して
+    /// 二重削除（ソースアプリ側の削除と本ジョブの削除の競合）を防ぐ。
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_external_drop(
+        state: &mut WindowState,
+        window: HWND,
+        paths: Vec<PathBuf>,
+        target: HWND,
+        x: i32,
+        y: i32,
+        ctrl: bool,
+        shift: bool,
+    ) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let Some((target_dir, dest_fs)) = Self::resolve_drop_target(state, target, x, y) else {
+            return false;
+        };
+        let src_fs = state.services.file_system.clone();
+        let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
+        let is_move = if ctrl {
+            false
+        } else if shift {
+            true
+        } else {
+            default_is_move(same_fs, paths.first(), &target_dir)
+        };
+
+        if evaluate_drop(
+            is_move,
+            &paths,
+            &target_dir,
+            src_fs.as_ref(),
+            dest_fs.as_ref(),
+        ) != DropEligibility::Eligible
+        {
+            return false;
+        }
+
+        let names: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        // move の Undo 戻し先は外部ソースの親（Explorer は通常単一フォルダ由来）。
+        let undo_src_dir = paths.first().and_then(|p| p.parent().map(PathBuf::from));
+
+        state.ui.current_op_label = Some(if is_move {
+            crate::fl!("progress-operation-move")
+        } else {
+            crate::fl!("progress-operation-copy")
+        });
+        Self::submit_transfer(
+            state,
+            is_move,
+            paths,
+            names,
+            src_fs,
+            target_dir,
+            dest_fs,
+            window,
+            undo_src_dir,
+        );
+        LayoutController::restore_focus(state);
+        true
     }
 
     /// ドロップ先ビュー（HWND）とクライアント座標から、ターゲットディレクトリと宛先 FS を解決する。
@@ -676,7 +799,7 @@ impl FileOperationController {
                     crate::fl!("progress-operation-copy")
                 });
                 Self::submit_transfer(
-                    state, is_move, paths, names, active_fs, target_dir, dest_fs, window,
+                    state, is_move, paths, names, active_fs, target_dir, dest_fs, window, None,
                 );
             }
             Err(e) => {
