@@ -17,26 +17,42 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::rc::Rc;
 use windows::Win32::Foundation::{
-    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
-    OLE_E_ADVISENOTSUPPORTED, POINT, S_OK,
+    COLORREF, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
+    OLE_E_ADVISENOTSUPPORTED, POINT, S_OK, SIZE,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, GetDC, HBITMAP, ReleaseDC, SelectObject,
 };
 use windows::Win32::System::Com::{
-    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IDataObject, IDataObject_Impl, IEnumFORMATETC,
-    IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IDataObject,
+    IDataObject_Impl, IEnumFORMATETC, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
-use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{
     CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop,
     IDropSource, IDropSource_Impl, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::MK_LBUTTON;
-use windows::Win32::UI::Shell::{DROPFILES, SHCreateStdEnumFmtEtc};
-use windows::core::{BOOL, HRESULT, Ref, implement, w};
+use windows::Win32::UI::Shell::{
+    CLSID_DragDropHelper, DROPFILES, IDragSourceHelper, SHCreateStdEnumFmtEtc, SHDRAGIMAGE,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DI_NORMAL, DestroyIcon, DrawIconEx, GetSystemMetrics, SM_CXICON, SM_CYICON,
+};
+use windows::core::{BOOL, HRESULT, PCWSTR, Ref, implement, w};
 
-/// `CF_HDROP` のみを提供する最小 `IDataObject`。`DROPFILES` blob を一度だけ構築して保持し、
+/// `CF_HDROP` を提供し、加えて `SetData` で書き込まれた任意形式（`IDragSourceHelper` の
+/// ドラッグ画像ビット等）を保持する `IDataObject`。`DROPFILES` blob を一度だけ構築して保持し、
 /// `GetData` の都度それを新しい `HGLOBAL` へ複製して返す（OLE 規約：呼び出し側が解放する）。
-/// `SetData` はドロップ先が書き込む `CFSTR_PERFORMEDDROPEFFECT`（最適化 move 通知）だけを捕捉する。
+///
+/// OS 標準ドラッグ画像（#590）はソース側 `IDragSourceHelper` がこのデータオブジェクトへ私的形式
+/// （`DragImageBits` 等、いずれも `HGLOBAL`）を `SetData` で格納し、ドロップ先の
+/// `IDropTargetHelper` が `GetData` で取り出して描画する。そのため任意 `HGLOBAL` 形式の
+/// 格納・複製返却に対応する（保持形式は `HGLOBAL` のみ。ヘルパーはすべて `HGLOBAL` を使う）。
+/// `CFSTR_PERFORMEDDROPEFFECT`（最適化 move 通知）は実効果値を `performed` へ捕捉する。
 #[implement(IDataObject)]
 struct FileDataObject {
     /// `DROPFILES` ヘッダ + 二重 NUL 終端のワイド文字列群（CF_HDROP の HGLOBAL 内容）。
@@ -45,6 +61,8 @@ struct FileDataObject {
     performed: Rc<RefCell<Option<DROPEFFECT>>>,
     /// `CFSTR_PERFORMEDDROPEFFECT` の登録クリップボード形式 ID。
     cf_performed: u16,
+    /// `SetData` で受け取って保持する任意形式（形式 ID → 所有 `HGLOBAL`）。`Drop` で解放する。
+    stored: RefCell<Vec<(u16, isize)>>,
 }
 
 impl FileDataObject {
@@ -54,7 +72,41 @@ impl FileDataObject {
             blob: build_dropfiles_blob(paths),
             performed,
             cf_performed,
+            stored: RefCell::new(Vec::new()),
         }
+    }
+}
+
+impl Drop for FileDataObject {
+    fn drop(&mut self) {
+        for (_, h) in self.stored.borrow_mut().drain(..) {
+            unsafe {
+                let _ = windows::Win32::Foundation::GlobalFree(Some(
+                    windows::Win32::Foundation::HGLOBAL(h as *mut _),
+                ));
+            }
+        }
+    }
+}
+
+/// `HGLOBAL` の内容を新しい `GHND` ハンドルへ複製する（`GetData` 返却・`SetData` の非移譲コピー用）。
+fn dup_hglobal(src: isize) -> Option<isize> {
+    unsafe {
+        let src_h = windows::Win32::Foundation::HGLOBAL(src as *mut _);
+        let size = GlobalSize(src_h);
+        if size == 0 {
+            return None;
+        }
+        let dst = GlobalAlloc(GHND, size).ok()?;
+        let sp = GlobalLock(src_h) as *const u8;
+        let dp = GlobalLock(dst) as *mut u8;
+        if sp.is_null() || dp.is_null() {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(sp, dp, size);
+        let _ = GlobalUnlock(src_h);
+        let _ = GlobalUnlock(dst);
+        Some(dst.0 as isize)
     }
 }
 
@@ -99,23 +151,38 @@ fn build_dropfiles_blob(paths: &[impl AsRef<Path>]) -> Vec<u8> {
 impl IDataObject_Impl for FileDataObject_Impl {
     fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
         let fmt = unsafe { &*pformatetcin };
-        if fmt.cfFormat != CF_HDROP.0 || fmt.tymed & TYMED_HGLOBAL.0 as u32 == 0 {
+        if fmt.tymed & TYMED_HGLOBAL.0 as u32 == 0 {
             return Err(DV_E_FORMATETC.into());
         }
-        unsafe {
-            let hglobal = GlobalAlloc(GHND, self.blob.len())?;
-            let ptr = GlobalLock(hglobal) as *mut u8;
-            if ptr.is_null() {
-                return Err(windows::Win32::Foundation::E_OUTOFMEMORY.into());
+        if fmt.cfFormat == CF_HDROP.0 {
+            unsafe {
+                let hglobal = GlobalAlloc(GHND, self.blob.len())?;
+                let ptr = GlobalLock(hglobal) as *mut u8;
+                if ptr.is_null() {
+                    return Err(windows::Win32::Foundation::E_OUTOFMEMORY.into());
+                }
+                std::ptr::copy_nonoverlapping(self.blob.as_ptr(), ptr, self.blob.len());
+                let _ = GlobalUnlock(hglobal);
+                return Ok(STGMEDIUM {
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                    u: STGMEDIUM_0 { hGlobal: hglobal },
+                    pUnkForRelease: ManuallyDrop::new(None),
+                });
             }
-            std::ptr::copy_nonoverlapping(self.blob.as_ptr(), ptr, self.blob.len());
-            let _ = GlobalUnlock(hglobal);
-            Ok(STGMEDIUM {
-                tymed: TYMED_HGLOBAL.0 as u32,
-                u: STGMEDIUM_0 { hGlobal: hglobal },
-                pUnkForRelease: ManuallyDrop::new(None),
-            })
         }
+        // 保持した任意形式（ドラッグ画像ビット等）を複製して返す。
+        let stored = self.stored.borrow();
+        let Some((_, h)) = stored.iter().find(|(cf, _)| *cf == fmt.cfFormat) else {
+            return Err(DV_E_FORMATETC.into());
+        };
+        let dup = dup_hglobal(*h).ok_or(windows::core::Error::from(DV_E_FORMATETC))?;
+        Ok(STGMEDIUM {
+            tymed: TYMED_HGLOBAL.0 as u32,
+            u: STGMEDIUM_0 {
+                hGlobal: windows::Win32::Foundation::HGLOBAL(dup as *mut _),
+            },
+            pUnkForRelease: ManuallyDrop::new(None),
+        })
     }
 
     fn GetDataHere(
@@ -128,7 +195,16 @@ impl IDataObject_Impl for FileDataObject_Impl {
 
     fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
         let fmt = unsafe { &*pformatetc };
-        if fmt.cfFormat == CF_HDROP.0 && fmt.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
+        if fmt.tymed & TYMED_HGLOBAL.0 as u32 == 0 {
+            return DV_E_FORMATETC;
+        }
+        if fmt.cfFormat == CF_HDROP.0
+            || self
+                .stored
+                .borrow()
+                .iter()
+                .any(|(cf, _)| *cf == fmt.cfFormat)
+        {
             S_OK
         } else {
             DV_E_FORMATETC
@@ -154,16 +230,39 @@ impl IDataObject_Impl for FileDataObject_Impl {
         frelease: BOOL,
     ) -> windows::core::Result<()> {
         let fmt = unsafe { &*pformatetc };
+        let medium = unsafe { &*pmedium };
         // ドロップ先が通知する実効果（最適化 move のとき DROPEFFECT_NONE）を捕捉する。
         if fmt.cfFormat == self.cf_performed && fmt.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
             unsafe {
-                let medium = &*pmedium;
                 let p = GlobalLock(medium.u.hGlobal) as *const u32;
                 if !p.is_null() {
                     *self.performed.borrow_mut() = Some(DROPEFFECT(*p));
                     let _ = GlobalUnlock(medium.u.hGlobal);
                 }
             }
+        }
+        // ドラッグ画像ビット等の任意 HGLOBAL 形式を保持する（IDropTargetHelper が GetData で取得）。
+        // frelease=TRUE は所有権移譲なのでハンドルをそのまま預かり、FALSE は独立コピーを保持する。
+        if fmt.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
+            let owned = if frelease.as_bool() {
+                Some(unsafe { medium.u.hGlobal }.0 as isize)
+            } else {
+                dup_hglobal(unsafe { medium.u.hGlobal }.0 as isize)
+            };
+            if let Some(h) = owned {
+                let mut stored = self.stored.borrow_mut();
+                if let Some(pos) = stored.iter().position(|(cf, _)| *cf == fmt.cfFormat) {
+                    let (_, old) = stored.swap_remove(pos);
+                    unsafe {
+                        let _ = windows::Win32::Foundation::GlobalFree(Some(
+                            windows::Win32::Foundation::HGLOBAL(old as *mut _),
+                        ));
+                    }
+                }
+                stored.push((fmt.cfFormat, h));
+            }
+            // frelease のハンドルは預かったので解放しない（Drop で GlobalFree する）。
+            return Ok(());
         }
         if frelease.as_bool() {
             unsafe {
@@ -175,7 +274,17 @@ impl IDataObject_Impl for FileDataObject_Impl {
 
     fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
         if dwdirection as i32 == DATADIR_GET.0 {
-            unsafe { SHCreateStdEnumFmtEtc(&[hdrop_format()]) }
+            let mut formats = vec![hdrop_format()];
+            for (cf, _) in self.stored.borrow().iter() {
+                formats.push(FORMATETC {
+                    cfFormat: *cf,
+                    ptd: std::ptr::null_mut(),
+                    dwAspect: DVASPECT_CONTENT.0,
+                    lindex: -1,
+                    tymed: TYMED_HGLOBAL.0 as u32,
+                });
+            }
+            unsafe { SHCreateStdEnumFmtEtc(&formats) }
         } else {
             Err(windows::Win32::Foundation::E_NOTIMPL.into())
         }
@@ -225,6 +334,94 @@ impl IDropSource_Impl for FileDropSource_Impl {
     }
 }
 
+/// 先頭アイテムのアイコンから OS 標準ドラッグ画像を作り、`IDragSourceHelper` で `data` へ仕込む
+/// （#590）。ヘルパー生成・画像生成に失敗しても D&D 自体は機能するため、すべて best-effort。
+fn attach_drag_image(path: &Path, data: &IDataObject) {
+    let helper: IDragSourceHelper =
+        match unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) } {
+            Ok(h) => h,
+            Err(_) => return,
+        };
+    let Some(hbmp) = build_drag_image_bitmap(path) else {
+        return;
+    };
+    let size = unsafe { GetSystemMetrics(SM_CXICON) };
+    let shdi = SHDRAGIMAGE {
+        sizeDragImage: SIZE { cx: size, cy: size },
+        // カーソルは画像中央に置く。
+        ptOffset: POINT {
+            x: size / 2,
+            y: size / 2,
+        },
+        hbmpDragImage: hbmp,
+        // 32bpp の per-pixel alpha を使う（カラーキー無効）。
+        crColorKey: COLORREF(0xFFFF_FFFF),
+    };
+    // 成功時はヘルパーがビットマップを所有する。失敗時のみこちらで破棄してリークを防ぐ。
+    if unsafe { helper.InitializeFromBitmap(&shdi, data) }.is_err() {
+        unsafe {
+            let _ = DeleteObject(hbmp.into());
+        }
+    }
+}
+
+/// `path` の関連アイコンを 32bpp トップダウン DIB（per-pixel alpha）へ描いて返す。失敗時 `None`。
+/// 返した `HBITMAP` の所有権は呼び出し側（`IDragSourceHelper` か破棄処理）へ渡る。
+fn build_drag_image_bitmap(path: &Path) -> Option<HBITMAP> {
+    let size = unsafe { GetSystemMetrics(SM_CXICON) }.max(unsafe { GetSystemMetrics(SM_CYICON) });
+    if size <= 0 {
+        return None;
+    }
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut shfi = SHFILEINFOW::default();
+    let ret = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut shfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    if ret == 0 || shfi.hIcon.is_invalid() {
+        return None;
+    }
+    let hicon = shfi.hIcon;
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size,
+            biHeight: -size, // トップダウン。
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let screen = GetDC(None);
+        let memdc = CreateCompatibleDC(Some(screen));
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(Some(memdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let result = match hbmp {
+            Ok(hbmp) if !hbmp.is_invalid() => {
+                let old = SelectObject(memdc, hbmp.into());
+                let _ = DrawIconEx(memdc, 0, 0, hicon, size, size, 0, None, DI_NORMAL);
+                SelectObject(memdc, old);
+                Some(hbmp)
+            }
+            _ => None,
+        };
+        let _ = DeleteDC(memdc);
+        let _ = ReleaseDC(None, screen);
+        let _ = DestroyIcon(hicon);
+        result
+    }
+}
+
 /// 選択ローカルパス群で `DoDragDrop` を起動する（モーダル）。戻り値は「move 完了につき元ファイルを
 /// 削除すべきか」。
 ///
@@ -241,6 +438,10 @@ pub fn run_file_drag(paths: &[impl AsRef<Path>]) -> bool {
     let performed = Rc::new(RefCell::new(None));
     let data: IDataObject = FileDataObject::new(paths, performed.clone()).into();
     let source: IDropSource = FileDropSource.into();
+
+    // OS 標準ドラッグ画像（#590）: 先頭アイテムのアイコンから画像を作り IDragSourceHelper へ渡す。
+    // 画像ビットは data（FileDataObject）へ格納され、ドロップ先の IDropTargetHelper が描画する。
+    attach_drag_image(paths[0].as_ref(), &data);
 
     let mut effect = DROPEFFECT_NONE;
     let hr = unsafe {
