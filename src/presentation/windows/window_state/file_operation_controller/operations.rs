@@ -55,8 +55,28 @@ impl FileOperationController {
         }
     }
 
+    /// move の Undo の戻し先となる「コピー元ディレクトリ」を、現在の選択経路から決める（#542）。
+    /// ListView 選択は現在ディレクトリ、TreeView 選択はノード自身が対象でその親が戻し先になる。
+    /// FS 境界形（GD は実フォルダ ID）で返す。メニュー操作・内部 D&D（#587）で使う。
+    pub(super) fn selection_src_parent(state: &WindowState) -> PathBuf {
+        let active_index = state.ui.pane_manager.active_pane_index;
+        let current_path = state.ui.pane_manager.panes[active_index]
+            .get_current_path()
+            .clone();
+        let tree_selected = TreeController::get_tree_selected_vpath(state);
+        crate::presentation::windows::window_state::undo_controller::source_parent_dir(
+            state.ui.layout_state.last_focused_pane,
+            &current_path,
+            tree_selected.as_ref(),
+        )
+    }
+
     /// copy/move を投入し、Undo 基盤（#560）へ `ForwardTransfer` 文脈を登録する。
     /// 完了通知の実宛先（`TransferUndoInfo`）と突き合わせて可逆なら Copy/Move を記録する。
+    ///
+    /// `undo_src_dir` は move の Undo 戻し先（FS 境界形）。`None` は戻し先を一意に定められない
+    /// ことを表し、その move は非可逆（`Opaque`）として記録される。外部ドロップ（#588）で
+    /// CF_HDROP が複数の親を含む場合に `None` を渡す。copy では使われない。
     #[allow(clippy::too_many_arguments)]
     pub(super) fn submit_transfer(
         state: &mut WindowState,
@@ -70,23 +90,7 @@ impl FileOperationController {
         undo_src_dir: Option<PathBuf>,
     ) {
         let label = state.ui.current_op_label.take();
-        // move の Undo の戻し先となる「コピー元ディレクトリ」を捕捉する（#542）。ListView 選択は
-        // 現在ディレクトリの子、TreeView 選択はノード自身が対象でその親が戻し先になるため、
-        // 選択経路を見て決める（`source_parent_dir`）。FS 境界形（GD は実フォルダ ID）で保持する。
-        // 外部ドロップ（#588）はソースが Nextfiler の選択ではなく外部パスのため、呼び出し側が
-        // `undo_src_dir` でドロップ元の親ディレクトリを明示する。
-        let active_index = state.ui.pane_manager.active_pane_index;
-        let current_path = state.ui.pane_manager.panes[active_index]
-            .get_current_path()
-            .clone();
-        let tree_selected = TreeController::get_tree_selected_vpath(state);
-        let src_dir = undo_src_dir.unwrap_or_else(|| {
-            crate::presentation::windows::window_state::undo_controller::source_parent_dir(
-                state.ui.layout_state.last_focused_pane,
-                &current_path,
-                tree_selected.as_ref(),
-            )
-        });
+        let src_dir = undo_src_dir;
         let pending =
             crate::presentation::windows::window_state::undo_controller::PendingTransfer {
                 is_move,
@@ -437,8 +441,17 @@ impl FileOperationController {
             } else {
                 crate::fl!("progress-operation-copy")
             });
+            let undo_src_dir = Some(Self::selection_src_parent(state));
             Self::submit_transfer(
-                state, is_move, paths, names, active_fs, target_dir, dest_fs, window, None,
+                state,
+                is_move,
+                paths,
+                names,
+                active_fs,
+                target_dir,
+                dest_fs,
+                window,
+                undo_src_dir,
             );
         }
         LayoutController::restore_focus(state);
@@ -487,8 +500,17 @@ impl FileOperationController {
             } else {
                 crate::fl!("progress-operation-copy")
             });
+            let undo_src_dir = Some(Self::selection_src_parent(state));
             Self::submit_transfer(
-                state, is_move, paths, names, src_fs, target_dir, dest_fs, window, None,
+                state,
+                is_move,
+                paths,
+                names,
+                src_fs,
+                target_dir,
+                dest_fs,
+                window,
+                undo_src_dir,
             );
         }
         LayoutController::restore_focus(state);
@@ -636,8 +658,10 @@ impl FileOperationController {
                     .unwrap_or_default()
             })
             .collect();
-        // move の Undo 戻し先は外部ソースの親（Explorer は通常単一フォルダ由来）。
-        let undo_src_dir = paths.first().and_then(|p| p.parent().map(PathBuf::from));
+        // move の Undo 戻し先は外部ソースの親（Explorer は通常単一フォルダ由来）。全 source の親が
+        // 同一のときだけ確定し、複数親（例: C:\a\x と C:\b\y を同時 move）のときは None。None の move は
+        // 単一 src_parent へ戻す Move Undo が一部を誤った親へ復元するため、非可逆として記録される。
+        let undo_src_dir = common_parent(&paths);
 
         state.ui.current_op_label = Some(if is_move {
             crate::fl!("progress-operation-move")
@@ -798,8 +822,17 @@ impl FileOperationController {
                 } else {
                     crate::fl!("progress-operation-copy")
                 });
+                let undo_src_dir = Some(Self::selection_src_parent(state));
                 Self::submit_transfer(
-                    state, is_move, paths, names, active_fs, target_dir, dest_fs, window, None,
+                    state,
+                    is_move,
+                    paths,
+                    names,
+                    active_fs,
+                    target_dir,
+                    dest_fs,
+                    window,
+                    undo_src_dir,
                 );
             }
             Err(e) => {
@@ -1050,6 +1083,18 @@ fn vpath_to_dir(vp: &VirtualPath) -> PathBuf {
     }
 }
 
+/// `paths` の全要素が同一の親ディレクトリを持つときその親を返す。空・親なし・親が割れている
+/// ときは `None`。外部ドロップ（#588）の move Undo 戻し先の確定に使う（単一親のときのみ可逆）。
+fn common_parent(paths: &[PathBuf]) -> Option<PathBuf> {
+    let mut iter = paths.iter().map(|p| p.parent());
+    let first = iter.next().flatten()?;
+    if iter.all(|p| p == Some(first)) {
+        Some(first.to_path_buf())
+    } else {
+        None
+    }
+}
+
 /// 修飾なしドロップの既定 copy/move 判定。同一 FS かつ同一ボリューム（ドライブ）なら移動、
 /// それ以外はコピー。ボリュームが判定できない（非ローカル等）場合は同一 FS なら移動とする。
 fn default_is_move(same_fs: bool, src: Option<&PathBuf>, dst: &std::path::Path) -> bool {
@@ -1074,6 +1119,24 @@ fn volume_of(p: &std::path::Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_parent_single_when_all_share_parent() {
+        let paths = vec![PathBuf::from("C:\\a\\x.txt"), PathBuf::from("C:\\a\\y.txt")];
+        assert_eq!(common_parent(&paths), Some(PathBuf::from("C:\\a")));
+    }
+
+    #[test]
+    fn common_parent_none_when_parents_differ() {
+        // 複数親（外部 move の非可逆ケース, #588）。
+        let paths = vec![PathBuf::from("C:\\a\\x.txt"), PathBuf::from("C:\\b\\y.txt")];
+        assert_eq!(common_parent(&paths), None);
+    }
+
+    #[test]
+    fn common_parent_none_when_empty() {
+        assert_eq!(common_parent(&[]), None);
+    }
 
     #[test]
     fn drop_folder_target_resolves_fs_native_id() {
