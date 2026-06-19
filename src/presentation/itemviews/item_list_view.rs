@@ -1812,7 +1812,17 @@ unsafe extern "system" fn wnd_proc(
                     let mut pt = POINT { x, y };
                     let _ = ClientToScreen(hwnd, &mut pt);
                     if DragDetect(hwnd, pt).as_bool() {
-                        begin_drag(hwnd, grabbed);
+                        // ペイロードを確定（未チェックなら掴んだ行を単独選択）してから分岐する。
+                        if let Some(state) = state_mut(hwnd)
+                            && !state.selection.has_any_checked()
+                        {
+                            state.selection.select_single(grabbed);
+                        }
+                        // ソースが全てローカルなら OLE ドラッグ（外部/内部とも OS が振り分け）。
+                        // 非ローカル（クラウド/アーカイブ）は CF_HDROP を作れないため手動内部 D&D。
+                        if !try_begin_external_drag(hwnd) {
+                            begin_drag(hwnd, grabbed);
+                        }
                         return LRESULT(0);
                     }
                 }
@@ -2502,6 +2512,33 @@ fn drag_candidate_index(state: &ViewState, x: i32, y: i32) -> Option<usize> {
         .and_then(|m| m.data(index))
         .is_some_and(|r| r.name == "..");
     if is_parent { None } else { Some(index) }
+}
+
+/// 親（メインウィンドウ）の `WindowState` を `GWLP_USERDATA` 経由で取り出し、親 HWND と共に
+/// クロージャへ渡す。`drop_effect_for` と同じアクセス経路。
+fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R) -> Option<R> {
+    unsafe {
+        let parent = GetParent(view).ok()?;
+        let state = (GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState).as_mut()?;
+        Some(f(parent, state))
+    }
+}
+
+/// Nextfiler → 外部ドラッグ（#589）を試みる。ソースが全てローカルなら `DoDragDrop`（モーダル）を
+/// 起動し、外部・内部いずれへのドロップも OS／登録済み `IDropTarget` に振り分けさせる。move 確定
+/// （外部ターゲットが受領・最適化 move でない）なら元ファイルを完全削除する。OLE ドラッグを行った
+/// なら `true`、非ローカルで何もしなかったら `false`（呼び出し側は手動内部 D&D へフォールバック）。
+fn try_begin_external_drag(hwnd: HWND) -> bool {
+    let Some(Some(paths)) = with_window_state(hwnd, |_p, state| {
+        FileOperationController::drag_source_local_paths(state)
+    }) else {
+        return false;
+    };
+    let needs_delete = crate::presentation::itemviews::drag_source::run_file_drag(&paths);
+    if needs_delete {
+        FileOperationController::remove_moved_out_sources(&paths);
+    }
+    true
 }
 
 /// 内部 D&D を開始する。チェック集合が空なら掴んだ行 `grabbed` を単独選択してペイロードを固定

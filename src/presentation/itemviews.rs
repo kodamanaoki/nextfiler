@@ -4,6 +4,7 @@
 //! 本モジュールはピクセル幾何や Win32 描画に関わる presentation 層の部品を集約する。
 
 pub mod controller;
+pub mod drag_source;
 pub mod external_drop_target;
 pub mod item_list_view;
 pub mod layouter;
