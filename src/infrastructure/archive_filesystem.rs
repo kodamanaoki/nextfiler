@@ -284,7 +284,9 @@ mod tests {
         let fs = ArchiveFileSystem::new(zip_path, Arc::new(ZipArchiveProvider::default()));
 
         // list_directory はディレクトリのパスを末尾スラッシュ無しで返すため、その形でも Directory 判定。
-        let item_dir = fs.get_item(Path::new("folder")).expect("Failed to get item");
+        let item_dir = fs
+            .get_item(Path::new("folder"))
+            .expect("Failed to get item");
         assert_eq!(item_dir.file_type, FileType::Directory);
         assert_eq!(item_dir.name, "folder");
 
