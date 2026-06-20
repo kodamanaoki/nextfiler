@@ -2931,9 +2931,10 @@ fn autoexpand_candidate(state: &ViewState, x: i32, y: i32) -> Option<usize> {
     }
 }
 
-/// 自動スクロールタイマー発火。方向に応じて 1 行スクロールし、カーソル直下へハイライトを追従させる。
+/// 自動スクロールタイマー発火。方向に応じて 1 行スクロールし、カーソル直下へハイライトと自動展開
+/// 対象を追従させる。
 fn on_autoscroll_tick(hwnd: HWND) {
-    {
+    let (expand_changed, has_candidate) = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
@@ -2946,15 +2947,34 @@ fn on_autoscroll_tick(hwnd: HWND) {
             SB_LINEDOWN.0 as u32
         };
         handle_vscroll(hwnd, state, cmd);
-        // 内容が動いたので、固定のカーソル位置直下の行へハイライトを更新する（ドロップ可能なときだけ。
-        // 不可の余白でスクロール中にハイライトが点くのを防ぐ）。
-        if state.drag_over_droppable {
-            let pt = state.drag_over_pt;
+        // 内容が動いたので、固定のカーソル位置直下の行へハイライトと自動展開対象を更新する（ドロップ
+        // 可能なときだけ。不可の余白でスクロール中にハイライト・展開が起きるのを防ぐ）。スクロール中は
+        // カーソル直下の行が毎ティック変わるため、対象が変わったら自動展開タイマーを張り直して、
+        // カーソルから外れた古い行を展開してしまうのを防ぐ。
+        let pt = state.drag_over_pt;
+        let candidate = if state.drag_over_droppable {
             state.drop_highlight = compute_drop_highlight(state, pt.x, pt.y);
+            autoexpand_candidate(state, pt.x, pt.y)
+        } else {
+            None
+        };
+        let changed = candidate != state.autoexpand_node;
+        state.autoexpand_node = candidate;
+        (changed, candidate.is_some())
+    };
+    unsafe {
+        if has_candidate {
+            if expand_changed {
+                SetTimer(Some(hwnd), AUTOEXPAND_TIMER_ID, AUTOEXPAND_DELAY_MS, None);
+            }
+        } else {
+            let _ = KillTimer(Some(hwnd), AUTOEXPAND_TIMER_ID);
         }
     }
-    // 新たに可視化された行のロール解決のため、可視範囲変更を親へ通知する（借用解放後）。
-    notify_viewport_changed(hwnd);
+    // 自動スクロールも通常スクロールと同じ scroll activity として扱い、ロール解決の pause/resume
+    // （`ILVN_SCROLL_BEGIN`/`END`）に乗せる。80ms ごとに投入/キャンセルが走るのを防ぎ、停止後に
+    // `SCROLL_END_TIMER` 経由で再開させる（借用解放後）。
+    on_scroll_activity(hwnd);
 }
 
 /// 自動展開タイマー発火（一度きり）。対象がまだ折り畳みフォルダなら展開し、子の遅延ロード要求と
