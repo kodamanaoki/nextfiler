@@ -19,13 +19,15 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, POINT, POINTL};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
-use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL,
+};
 use windows::Win32::System::Ole::{
     CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
     IDropTarget_Impl, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::{CLSID_DragDropHelper, DragQueryFileW, HDROP, IDropTargetHelper};
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetParent, GetWindowLongPtrW};
 use windows::core::{Ref, implement};
 
@@ -38,13 +40,22 @@ pub struct ExternalDropTarget {
     view: HWND,
     /// ドラッグ中のソースパス群（`CF_HDROP` 由来。非ファイルドラッグ時は空）。
     paths: RefCell<Vec<PathBuf>>,
+    /// OS 標準ドラッグ画像（半透明サムネイル）の描画を担うシェルヘルパー（#590）。生成失敗時は
+    /// `None`（画像なしで動作する）。ソース側（Explorer や Nextfiler の `IDragSourceHelper`）が
+    /// `IDataObject` に仕込んだ画像ビットを、`DragEnter`/`Over`/`Leave`/`Drop` の委譲で OS に
+    /// 描かせる。
+    helper: Option<IDropTargetHelper>,
 }
 
 impl ExternalDropTarget {
     pub fn new(view: HWND) -> Self {
+        // OleInitialize 済みの UI スレッドで生成する。失敗しても D&D 自体は機能する。
+        let helper =
+            unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok() };
         Self {
             view,
             paths: RefCell::new(Vec::new()),
+            helper,
         }
     }
 
@@ -77,13 +88,14 @@ impl ExternalDropTarget {
     }
 
     /// 現在のキャッシュ済みパスと座標・修飾キーから実ドロップ効果を求め、`*pdweffect` と
-    /// ハイライトを更新する。`DragEnter` / `DragOver` 共通。
+    /// ハイライトを更新する。`DragEnter` / `DragOver` 共通。書き込んだ効果を返す
+    /// （`IDropTargetHelper` へ渡す）。
     fn update_effect(
         &self,
         key_state: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
-    ) {
+    ) -> DROPEFFECT {
         let ctrl = key_state.0 & MK_CONTROL.0 != 0;
         let shift = key_state.0 & MK_SHIFT.0 != 0;
         let client = self.to_client(pt);
@@ -95,16 +107,16 @@ impl ExternalDropTarget {
             )
         });
 
-        match effect.flatten() {
-            Some(kind) => {
-                self.write_effect(pdweffect, effect_to_dropeffect(kind));
-                send_external_drag_over(self.view, client.x, client.y);
-            }
-            None => {
-                self.write_effect(pdweffect, DROPEFFECT_NONE);
-                send_external_drag_leave(self.view);
-            }
-        }
+        // 可否に依らず毎回ドラッグ位置を対象へ通知する（不可でも端の自動スクロールを継続させるため,
+        // #590）。ハイライトは可否フラグで出し分け。離脱・ドロップ時のハイライト消去は OLE の
+        // `DragLeave`/`Drop` が `send_external_drag_leave` で行う。
+        let (dweffect, droppable) = match effect.flatten() {
+            Some(kind) => (effect_to_dropeffect(kind), true),
+            None => (DROPEFFECT_NONE, false),
+        };
+        send_external_drag_over(self.view, client.x, client.y, droppable);
+        self.write_effect(pdweffect, dweffect);
+        dweffect
     }
 }
 
@@ -157,9 +169,16 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let paths = pdataobj.ok().map(extract_hdrop_paths).unwrap_or_default();
+        let data: Option<&IDataObject> = pdataobj.ok().ok();
+        let paths = data.map(extract_hdrop_paths).unwrap_or_default();
         *self.paths.borrow_mut() = paths;
-        self.update_effect(grfkeystate, pt, pdweffect);
+        let effect = self.update_effect(grfkeystate, pt, pdweffect);
+        if let (Some(helper), Some(data)) = (&self.helper, data) {
+            let p = POINT { x: pt.x, y: pt.y };
+            unsafe {
+                let _ = helper.DragEnter(self.view, data, &p, effect);
+            }
+        }
         Ok(())
     }
 
@@ -169,19 +188,30 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        self.update_effect(grfkeystate, pt, pdweffect);
+        let effect = self.update_effect(grfkeystate, pt, pdweffect);
+        if let Some(helper) = &self.helper {
+            let p = POINT { x: pt.x, y: pt.y };
+            unsafe {
+                let _ = helper.DragOver(&p, effect);
+            }
+        }
         Ok(())
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
         self.paths.borrow_mut().clear();
         send_external_drag_leave(self.view);
+        if let Some(helper) = &self.helper {
+            unsafe {
+                let _ = helper.DragLeave();
+            }
+        }
         Ok(())
     }
 
     fn Drop(
         &self,
-        _pdataobj: Ref<'_, IDataObject>,
+        pdataobj: Ref<'_, IDataObject>,
         grfkeystate: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
@@ -201,14 +231,19 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
             })
             .unwrap_or(false);
 
-        self.write_effect(
-            pdweffect,
-            if submitted {
-                DROPEFFECT_COPY
-            } else {
-                DROPEFFECT_NONE
-            },
-        );
+        let effect = if submitted {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        };
+        self.write_effect(pdweffect, effect);
+        // ドラッグ画像の描画を終了させる（DragLeave とは別に必ず Drop を呼ぶ）。
+        if let (Some(helper), Some(data)) = (&self.helper, pdataobj.ok().ok()) {
+            let p = POINT { x: pt.x, y: pt.y };
+            unsafe {
+                let _ = helper.Drop(data, &p, effect);
+            }
+        }
         send_external_drag_leave(self.view);
         Ok(())
     }
