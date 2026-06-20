@@ -107,16 +107,14 @@ impl ExternalDropTarget {
             )
         });
 
-        let dweffect = match effect.flatten() {
-            Some(kind) => {
-                send_external_drag_over(self.view, client.x, client.y);
-                effect_to_dropeffect(kind)
-            }
-            None => {
-                send_external_drag_leave(self.view);
-                DROPEFFECT_NONE
-            }
+        // 可否に依らず毎回ドラッグ位置を対象へ通知する（不可でも端の自動スクロールを継続させるため,
+        // #590）。ハイライトは可否フラグで出し分け。離脱・ドロップ時のハイライト消去は OLE の
+        // `DragLeave`/`Drop` が `send_external_drag_leave` で行う。
+        let (dweffect, droppable) = match effect.flatten() {
+            Some(kind) => (effect_to_dropeffect(kind), true),
+            None => (DROPEFFECT_NONE, false),
         };
+        send_external_drag_over(self.view, client.x, client.y, droppable);
         self.write_effect(pdweffect, dweffect);
         dweffect
     }

@@ -155,13 +155,19 @@ enum DropHighlight {
     View,
 }
 
-/// 外部 D&D（#588）のドロップ先ハイライトを更新する。外部 `IDropTarget`
+/// 外部 D&D（#588）のドロップ先ハイライト／自動スクロールを更新する。外部 `IDropTarget`
 /// （[`external_drop_target`](crate::presentation::itemviews::external_drop_target)）が
-/// `DragOver` で呼ぶ。内部 D&D と同じ私的メッセージで対象ビューの `drop_highlight` を駆動する。
-/// `(x, y)` は対象ビューのクライアント座標。
-pub fn send_external_drag_over(view: HWND, x: i32, y: i32) {
+/// `DragOver` で呼ぶ。内部 D&D と同じ私的メッセージで対象ビューを駆動する。`(x, y)` は対象ビューの
+/// クライアント座標。`droppable` はその位置がドロップ可能か（不可でも端の自動スクロールは動かすため、
+/// `DragOver` 中は可否に依らず毎回呼ぶ, #590）。
+pub fn send_external_drag_over(view: HWND, x: i32, y: i32, droppable: bool) {
     unsafe {
-        SendMessageW(view, ILVM_DRAG_OVER, None, Some(LPARAM(pack_point(x, y))));
+        SendMessageW(
+            view,
+            ILVM_DRAG_OVER,
+            Some(WPARAM(droppable as usize)),
+            Some(LPARAM(pack_point(x, y))),
+        );
     }
 }
 
@@ -368,6 +374,9 @@ struct ViewState {
     /// 自動展開タイマーが対象としている折り畳みフォルダの表示インデックス（#590, ツリーのみ）。
     /// `ILVM_DRAG_OVER` で対象が変わるたびタイマーを張り直す。`AUTOEXPAND_TIMER_ID` 発火で展開。
     autoexpand_node: Option<usize>,
+    /// 直近のドラッグオーバー位置がドロップ可能だったか（#590）。自動スクロールはドロップ可否に
+    /// 依らず動くが、ハイライトは可能なときだけ出すため、スクロール中のハイライト再計算で参照する。
+    drag_over_droppable: bool,
 }
 
 impl ViewState {
@@ -548,6 +557,7 @@ impl ItemListView {
             autoscroll_dir: 0,
             drag_over_pt: POINT { x: 0, y: 0 },
             autoexpand_node: None,
+            drag_over_droppable: false,
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -1809,7 +1819,8 @@ unsafe extern "system" fn wnd_proc(
             m if m == ILVM_DRAG_OVER => {
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                on_drag_over_target(hwnd, x, y);
+                // wparam ＝ ドロップ可否（1 で可）。可否に依らず自動スクロールは動かす。
+                on_drag_over_target(hwnd, x, y, wparam.0 != 0);
                 LRESULT(0)
             }
             m if m == ILVM_DRAG_LEAVE => {
@@ -2563,7 +2574,7 @@ fn try_begin_external_drag(hwnd: HWND) -> bool {
     }) else {
         return false;
     };
-    let needs_delete = crate::presentation::itemviews::drag_source::run_file_drag(&paths);
+    let needs_delete = crate::presentation::itemviews::drag_source::run_file_drag(hwnd, &paths);
     if needs_delete {
         FileOperationController::remove_moved_out_sources(&paths);
     }
@@ -2605,38 +2616,44 @@ fn on_drag_move(hwnd: HWND, mk: usize) {
     unsafe {
         let _ = GetCursorPos(&mut screen);
     }
-    // カーソル直下のビューと、そこでの実ドロップ効果（可否連動）を求める。効果が無効（None）の
-    // ときはハイライトを出さず禁止カーソルにする。
-    let (effect, over): (Option<DropEffectKind>, Option<(HWND, POINT)>) = match drop_view_at(screen)
-    {
+    // カーソル直下のビュー（ドロップ可否に依らない）と、そこでの実ドロップ効果（可否連動）を求める。
+    // 効果が無効（None）のときはハイライトを出さず禁止カーソルにする。
+    let target = drop_view_at(screen);
+    let (effect, client): (Option<DropEffectKind>, Option<POINT>) = match target {
         Some(t) => {
             let mut c = screen;
             unsafe {
                 let _ = ScreenToClient(t, &mut c);
             }
-            let e = drop_effect_for(hwnd, t, c.x, c.y, ctrl, shift);
-            let over = e.map(|_| (t, c));
-            (e, over)
+            (drop_effect_for(hwnd, t, c.x, c.y, ctrl, shift), Some(c))
         }
         None => (None, None),
     };
 
-    // ハイライトは「ドロップ可能な対象」上のときだけ出す。対象が変わったら旧対象を消す。
-    let new_over = over.map(|(t, _)| t);
+    // 対象ビュー（可否に依らずカーソル直下のビュー）が変わったら、旧対象のハイライト・自動スクロール／
+    // 展開タイマーを消す。
     let prev = unsafe { state_mut(hwnd) }.and_then(|s| s.last_over_view);
-    if prev != new_over {
+    if prev != target {
         if let Some(p) = prev {
             unsafe {
                 SendMessageW(p, ILVM_DRAG_LEAVE, None, None);
             }
         }
         if let Some(state) = unsafe { state_mut(hwnd) } {
-            state.last_over_view = new_over;
+            state.last_over_view = target;
         }
     }
-    if let Some((t, c)) = over {
+    // カーソルがビュー上にある限り、可否フラグ付き（wparam）で毎回ドラッグ位置を通知する。端の自動
+    // スクロールを可否に依らず継続させ、ハイライト・自動展開だけ可否で出し分ける（#590）。
+    if let (Some(t), Some(c)) = (target, client) {
+        let droppable = effect.is_some();
         unsafe {
-            SendMessageW(t, ILVM_DRAG_OVER, None, Some(LPARAM(pack_point(c.x, c.y))));
+            SendMessageW(
+                t,
+                ILVM_DRAG_OVER,
+                Some(WPARAM(droppable as usize)),
+                Some(LPARAM(pack_point(c.x, c.y))),
+            );
         }
     }
 
@@ -2818,15 +2835,20 @@ fn tree_node_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
 // ドラッグ中の自動スクロール・自動展開（#590）
 // ============================================================
 
-/// 対象ビューが `ILVM_DRAG_OVER` を受けたときの処理。ハイライト更新に加え、ビュー端ホバーでの
-/// 自動スクロールと、ツリーでのフォルダ自動展開のタイマーを駆動する。タイマー API は `ViewState`
+/// 対象ビューが `ILVM_DRAG_OVER` を受けたときの処理。ビュー端ホバーでの自動スクロールはドロップ
+/// 可否に依らず駆動し（`droppable=false` の余白でも端で止まらずスクロールできるようにする, #590）、
+/// ハイライトとツリーのフォルダ自動展開は `droppable` のときだけ行う。タイマー API は `ViewState`
 /// の借用を手放してから呼ぶ。
-fn on_drag_over_target(hwnd: HWND, x: i32, y: i32) {
+fn on_drag_over_target(hwnd: HWND, x: i32, y: i32, droppable: bool) {
     let (start_scroll, stop_scroll, expand_changed, has_candidate) = {
         let Some(state) = (unsafe { state_mut(hwnd) }) else {
             return;
         };
-        let hl = compute_drop_highlight(state, x, y);
+        let hl = if droppable {
+            compute_drop_highlight(state, x, y)
+        } else {
+            DropHighlight::None
+        };
         if state.drop_highlight != hl {
             state.drop_highlight = hl;
             unsafe {
@@ -2834,17 +2856,22 @@ fn on_drag_over_target(hwnd: HWND, x: i32, y: i32) {
             }
         }
         state.drag_over_pt = POINT { x, y };
+        state.drag_over_droppable = droppable;
 
         // 端ホバーの自動スクロール方向。向きが変わった瞬間だけタイマーを張り直す（滞留中は
-        // 張り直さず連続発火させる）。
+        // 張り直さず連続発火させる）。可否に依らず評価する。
         let prev_dir = state.autoscroll_dir;
         let dir = edge_scroll_dir(state, y);
         state.autoscroll_dir = dir;
         let start_scroll = dir != 0 && dir != prev_dir;
         let stop_scroll = dir == 0 && prev_dir != 0;
 
-        // ツリーのフォルダ自動展開候補。候補が変わったら滞留タイマーをリセットする。
-        let candidate = autoexpand_candidate(state, x, y);
+        // ツリーのフォルダ自動展開候補（ドロップ可能なときだけ）。候補が変わったらタイマーをリセット。
+        let candidate = if droppable {
+            autoexpand_candidate(state, x, y)
+        } else {
+            None
+        };
         let changed = candidate != state.autoexpand_node;
         state.autoexpand_node = candidate;
         (start_scroll, stop_scroll, changed, candidate.is_some())
@@ -2919,9 +2946,12 @@ fn on_autoscroll_tick(hwnd: HWND) {
             SB_LINEDOWN.0 as u32
         };
         handle_vscroll(hwnd, state, cmd);
-        // 内容が動いたので、固定のカーソル位置直下の行へハイライトを更新する。
-        let pt = state.drag_over_pt;
-        state.drop_highlight = compute_drop_highlight(state, pt.x, pt.y);
+        // 内容が動いたので、固定のカーソル位置直下の行へハイライトを更新する（ドロップ可能なときだけ。
+        // 不可の余白でスクロール中にハイライトが点くのを防ぐ）。
+        if state.drag_over_droppable {
+            let pt = state.drag_over_pt;
+            state.drop_highlight = compute_drop_highlight(state, pt.x, pt.y);
+        }
     }
     // 新たに可視化された行のロール解決のため、可視範囲変更を親へ通知する（借用解放後）。
     notify_viewport_changed(hwnd);
