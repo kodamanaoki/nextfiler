@@ -2860,11 +2860,17 @@ fn is_item_list_view(hwnd: HWND) -> bool {
     String::from_utf16_lossy(&buf[..len as usize]) == "NextFilerItemListView"
 }
 
-/// 修飾キービット（`MK_CONTROL`/`MK_SHIFT`）から D&D の操作種別を決める。
+/// 修飾キービット（`MK_CONTROL`/`MK_SHIFT`）から D&D の操作種別を決める。`drop_effect_at` の
+/// カーソル可否判定と同じ優先順位（Ctrl+Shift＝ショートカット作成を最優先）にして、確定時と
+/// ドラッグ中表示の食い違いを防ぐ（#590）。
 fn drag_effect_from_modifiers(mk: usize) -> DropEffectKind {
-    if mk & MK_CONTROL_BIT != 0 {
+    let ctrl = mk & MK_CONTROL_BIT != 0;
+    let shift = mk & MK_SHIFT_BIT != 0;
+    if ctrl && shift {
+        DropEffectKind::Link
+    } else if ctrl {
         DropEffectKind::Copy
-    } else if mk & MK_SHIFT_BIT != 0 {
+    } else if shift {
         DropEffectKind::Move
     } else {
         DropEffectKind::Default
