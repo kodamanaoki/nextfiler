@@ -25,25 +25,29 @@ use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYME
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, IDropSource, IDropSource_Impl, ReleaseStgMedium,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource, IDropSource_Impl,
+    ReleaseStgMedium,
 };
-use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     ILCreateFromPathW, ILFree, IShellFolder, SHDoDragDrop, SHGetDesktopFolder,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, implement, w};
 
-/// 継続判定とフィードバックを OS 既定へ委譲する `IDropSource`。
+/// 継続判定とフィードバックを OS 既定へ委譲する `IDropSource`。`release_mask` は「離されたらドロップ
+/// 確定」とするボタン（左ドラッグ＝`MK_LBUTTON` / 右ドラッグ＝`MK_RBUTTON`, #590）。
 #[implement(IDropSource)]
-struct FileDropSource;
+struct FileDropSource {
+    release_mask: u32,
+}
 
 impl IDropSource_Impl for FileDropSource_Impl {
     fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
         if fescapepressed.as_bool() {
             DRAGDROP_S_CANCEL
-        } else if grfkeystate.0 & MK_LBUTTON.0 == 0 {
-            // 左ボタンが離されたらドロップ確定。
+        } else if grfkeystate.0 & self.release_mask == 0 {
+            // 起動ボタン（左 or 右）が離されたらドロップ確定。
             DRAGDROP_S_DROP
         } else {
             S_OK
@@ -155,7 +159,7 @@ fn read_performed_effect(data: &IDataObject) -> Option<DROPEFFECT> {
 /// `MOVE`（通常 move＝ターゲットがコピー済みで source 削除が必要）のときだけ `true`。`NONE`（最適化
 /// move＝ターゲットが元削除済み・またはキャンセル）／ `COPY` は削除しない（誤削除＝データ損失を防ぐ）。
 /// 内部（Nextfiler）へのドロップは `IDropTarget` が `COPY` を返すため `false`。
-pub fn run_file_drag(hwnd: HWND, paths: &[impl AsRef<Path>]) -> bool {
+pub fn run_file_drag(hwnd: HWND, paths: &[impl AsRef<Path>], right: bool) -> bool {
     if paths.is_empty() {
         return false;
     }
@@ -163,14 +167,17 @@ pub fn run_file_drag(hwnd: HWND, paths: &[impl AsRef<Path>]) -> bool {
     let Some(data) = create_shell_data_object(&pathbufs) else {
         return false;
     };
-    let source: IDropSource = FileDropSource.into();
+    // 右ボタンドラッグなら右ボタン解放でドロップ確定。ドロップ先がメニュー（コピー/移動/ショートカット）
+    // を出す（外部は Explorer、Nextfiler は ExternalDropTarget が表示, #590）。
+    let release_mask = if right { MK_RBUTTON.0 } else { MK_LBUTTON.0 };
+    let source: IDropSource = FileDropSource { release_mask }.into();
 
     let Ok(effect) = (unsafe {
         SHDoDragDrop(
             Some(hwnd),
             &data,
             &source,
-            DROPEFFECT_COPY | DROPEFFECT_MOVE,
+            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
         )
     }) else {
         return false;

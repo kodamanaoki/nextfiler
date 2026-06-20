@@ -244,6 +244,25 @@ impl FileJob for CreateFileJob {
     }
 }
 
+/// ショートカット（`.lnk`）を生成するジョブ（#590）。`items` は `(リンク先, 生成する .lnk のフルパス)`。
+/// ローカル物理パス専用。COM はワーカースレッドの `ComGuard` で初期化済み。
+pub struct CreateShortcutsJob {
+    pub items: Vec<(PathBuf, PathBuf)>,
+}
+
+impl FileJob for CreateShortcutsJob {
+    fn op_type(&self) -> usize {
+        file_op::CREATE_SHORTCUTS
+    }
+
+    fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
+        for (target, lnk) in &self.items {
+            crate::infrastructure::shortcut::create_shortcut(target, lnk)?;
+        }
+        Ok(())
+    }
+}
+
 pub struct RenameJob {
     pub target: PathBuf,
     pub new_name: String,

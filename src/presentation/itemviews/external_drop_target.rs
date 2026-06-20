@@ -23,10 +23,12 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL,
 };
 use windows::Win32::System::Ole::{
-    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
-    IDropTarget_Impl, ReleaseStgMedium,
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    IDropTarget, IDropTarget_Impl, ReleaseStgMedium,
 };
-use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::SystemServices::{
+    MK_CONTROL, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
+};
 use windows::Win32::UI::Shell::{CLSID_DragDropHelper, DragQueryFileW, HDROP, IDropTargetHelper};
 use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetParent, GetWindowLongPtrW};
 use windows::core::{Ref, implement};
@@ -45,6 +47,10 @@ pub struct ExternalDropTarget {
     /// `IDataObject` に仕込んだ画像ビットを、`DragEnter`/`Over`/`Leave`/`Drop` の委譲で OS に
     /// 描かせる。
     helper: Option<IDropTargetHelper>,
+    /// このドラッグが右ボタンドラッグか（#590）。`DragEnter`/`DragOver` の `grfKeyState` に
+    /// `MK_RBUTTON` を見たら立てる。`Drop` でこれが立っていればコピー/移動/ショートカットのメニューを
+    /// 出す。`DragLeave`/`Drop` 完了で false へ戻す。
+    right_drag: std::cell::Cell<bool>,
 }
 
 impl ExternalDropTarget {
@@ -56,6 +62,7 @@ impl ExternalDropTarget {
             view,
             paths: RefCell::new(Vec::new()),
             helper,
+            right_drag: std::cell::Cell::new(false),
         }
     }
 
@@ -98,6 +105,10 @@ impl ExternalDropTarget {
     ) -> DROPEFFECT {
         let ctrl = key_state.0 & MK_CONTROL.0 != 0;
         let shift = key_state.0 & MK_SHIFT.0 != 0;
+        // 右ボタンドラッグはドラッグ中ずっと MK_RBUTTON が立つ。一度見たら Drop まで保持する。
+        if key_state.0 & MK_RBUTTON.0 != 0 {
+            self.right_drag.set(true);
+        }
         let client = self.to_client(pt);
         let paths = self.paths.borrow();
 
@@ -157,6 +168,7 @@ fn extract_hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
 fn effect_to_dropeffect(kind: DropEffectKind) -> DROPEFFECT {
     match kind {
         DropEffectKind::Move => DROPEFFECT_MOVE,
+        DropEffectKind::Link => DROPEFFECT_LINK,
         DropEffectKind::Copy | DropEffectKind::Default => DROPEFFECT_COPY,
     }
 }
@@ -200,6 +212,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
 
     fn DragLeave(&self) -> windows::core::Result<()> {
         self.paths.borrow_mut().clear();
+        self.right_drag.set(false);
         send_external_drag_leave(self.view);
         if let Some(helper) = &self.helper {
             unsafe {
@@ -216,20 +229,53 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let ctrl = grfkeystate.0 & MK_CONTROL.0 != 0;
-        let shift = grfkeystate.0 & MK_SHIFT.0 != 0;
         let client = self.to_client(pt);
-        let paths = std::mem::take(&mut *self.paths.borrow_mut());
+        let right = self.right_drag.replace(false);
+
+        // ドラッグ画像の描画を先に終了させる（右ドラッグのメニュー表示前にゴーストを消す）。
+        if let (Some(helper), Some(data)) = (&self.helper, pdataobj.ok().ok()) {
+            let p = POINT { x: pt.x, y: pt.y };
+            unsafe {
+                let _ = helper.Drop(data, &p, DROPEFFECT_COPY);
+            }
+        }
+
+        // 効果の決定: 右ドラッグはドロップ時メニュー、左ドラッグは修飾キー。メニューが返した効果を
+        // handle_external_drop へ修飾キー相当（ctrl/shift）に翻訳して渡す。
+        let modifiers: Option<(bool, bool)> = if right {
+            let allow_link = self
+                .with_state(|_p, state| {
+                    let paths = self.paths.borrow();
+                    FileOperationController::external_drop_effect_at(
+                        state, self.view, client.x, client.y, true, true, &paths,
+                    )
+                    .is_some()
+                })
+                .unwrap_or(false);
+            unsafe { GetParent(self.view) }
+                .ok()
+                .and_then(|p| FileOperationController::show_drop_menu(p, pt.x, pt.y, allow_link))
+                .map(modifiers_for)
+        } else {
+            Some((
+                grfkeystate.0 & MK_CONTROL.0 != 0,
+                grfkeystate.0 & MK_SHIFT.0 != 0,
+            ))
+        };
 
         // move でも本ジョブが copy+delete を行うため、ソースへは COPY を返してソースアプリ側の
         // 削除を抑止する（非同期転送と source 削除の競合・二重削除を防ぐ）。
-        let submitted = self
-            .with_state(|parent, state| {
-                FileOperationController::handle_external_drop(
-                    state, parent, paths, self.view, client.x, client.y, ctrl, shift,
-                )
-            })
-            .unwrap_or(false);
+        let paths = std::mem::take(&mut *self.paths.borrow_mut());
+        let submitted = match modifiers {
+            Some((ctrl, shift)) if !paths.is_empty() => self
+                .with_state(|parent, state| {
+                    FileOperationController::handle_external_drop(
+                        state, parent, paths, self.view, client.x, client.y, ctrl, shift,
+                    )
+                })
+                .unwrap_or(false),
+            _ => false,
+        };
 
         let effect = if submitted {
             DROPEFFECT_COPY
@@ -237,15 +283,19 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
             DROPEFFECT_NONE
         };
         self.write_effect(pdweffect, effect);
-        // ドラッグ画像の描画を終了させる（DragLeave とは別に必ず Drop を呼ぶ）。
-        if let (Some(helper), Some(data)) = (&self.helper, pdataobj.ok().ok()) {
-            let p = POINT { x: pt.x, y: pt.y };
-            unsafe {
-                let _ = helper.Drop(data, &p, effect);
-            }
-        }
         send_external_drag_leave(self.view);
         Ok(())
+    }
+}
+
+/// 右ドラッグメニューで選んだ効果を、`handle_external_drop` が解釈する修飾キー相当 `(ctrl, shift)`
+/// へ翻訳する（コピー=Ctrl / 移動=Shift / ショートカット=Ctrl+Shift）。
+fn modifiers_for(kind: DropEffectKind) -> (bool, bool) {
+    match kind {
+        DropEffectKind::Copy => (true, false),
+        DropEffectKind::Move => (false, true),
+        DropEffectKind::Link => (true, true),
+        DropEffectKind::Default => (false, false),
     }
 }
 

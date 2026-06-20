@@ -477,10 +477,20 @@ impl FileOperationController {
             return;
         };
 
+        // Ctrl+Shift ＝ ショートカット作成（#590）。copy/move とは別経路。
+        if drop.effect == DropEffectKind::Link {
+            if Self::link_eligible(state, src_fs.as_ref(), dest_fs.as_ref()) {
+                Self::handle_shortcut_drop(state, paths, names, target_dir, dest_fs);
+            }
+            LayoutController::restore_focus(state);
+            return;
+        }
+
         let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
         let is_move = match drop.effect {
             DropEffectKind::Copy => false,
             DropEffectKind::Move => true,
+            DropEffectKind::Link => return, // 上で分岐済み。
             // 既定: 同一ボリューム（ドライブ）なら移動・別ボリュームならコピー（Explorer 準拠）。
             DropEffectKind::Default => default_is_move(same_fs, paths.first(), &target_dir),
         };
@@ -516,6 +526,98 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
+    /// ショートカット（`.lnk`）作成ドロップ（#590）。各リンク先に対し宛先ディレクトリ内の一意な
+    /// `.lnk` パスを決め、`request_create_shortcuts` を投入して Undo（生成物削除）も記録する。
+    fn handle_shortcut_drop(
+        state: &mut WindowState,
+        paths: Vec<PathBuf>,
+        names: Vec<String>,
+        target_dir: PathBuf,
+        dest_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+    ) {
+        // 生成パスを投入前に一意化して確定させる（Undo が生成物を特定できるようにする, #541 と同方針）。
+        let mut items: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(paths.len());
+        let mut taken: Vec<PathBuf> = Vec::new();
+        for (src, name) in paths.iter().zip(names.iter()) {
+            let lnk = Self::unique_shortcut_path(dest_fs.as_ref(), &target_dir, name, &taken);
+            taken.push(lnk.clone());
+            items.push((src.clone(), lnk));
+        }
+        if items.is_empty() {
+            return;
+        }
+        state.ui.current_op_label = Some(crate::fl!("progress-operation-shortcut"));
+        let record = OperationRecord::Shortcut {
+            fs: dest_fs,
+            items: items.clone(),
+        };
+        Self::with_job_manager_recorded(state, Some(record), |jm| {
+            jm.request_create_shortcuts(items)
+        });
+    }
+
+    /// 宛先ディレクトリ内で衝突しないショートカット `.lnk` のフルパスを決める。基底は Explorer 準拠で
+    /// 「`<元名> - ショートカット.lnk`」（元の拡張子を名前に残す）。既存または同一ドロップ内で衝突
+    /// する場合は「 (2)」「 (3)」… を付す。`taken` は同一ドロップで既に確定した分。
+    fn unique_shortcut_path(
+        fs: &dyn crate::domain::FileSystem,
+        dir: &std::path::Path,
+        name: &str,
+        taken: &[PathBuf],
+    ) -> PathBuf {
+        let suffix = crate::fl!("shortcut-name-suffix");
+        let base = format!("{name}{suffix}");
+        let mut candidate = dir.join(format!("{base}.lnk"));
+        let mut n = 2;
+        while taken.contains(&candidate) || fs.exists(&candidate) {
+            candidate = dir.join(format!("{base} ({n}).lnk"));
+            n += 1;
+        }
+        candidate
+    }
+
+    /// 右ボタンドラッグのドロップ時メニュー（#590）。コピー/移動/ショートカット作成/キャンセルを
+    /// `(screen_x, screen_y)` に表示し、選択された効果を返す（キャンセル／閉じたら `None`）。
+    /// `allow_link` が false ならショートカット項目を無効表示する。
+    pub fn show_drop_menu(
+        window: HWND,
+        screen_x: i32,
+        screen_y: i32,
+        allow_link: bool,
+    ) -> Option<DropEffectKind> {
+        use crate::presentation::components::menu_builder::MenuBuilder;
+        const ID_COPY: usize = 1;
+        const ID_MOVE: usize = 2;
+        const ID_LINK: usize = 3;
+        const ID_CANCEL: usize = 4;
+
+        let mut builder = MenuBuilder::new_popup()
+            .ok()?
+            .add_item(ID_COPY, &crate::fl!("drag-menu-copy"))
+            .add_item(ID_MOVE, &crate::fl!("drag-menu-move"));
+        builder = if allow_link {
+            builder.add_item(ID_LINK, &crate::fl!("drag-menu-shortcut"))
+        } else {
+            builder.add_disabled_item(ID_LINK, &crate::fl!("drag-menu-shortcut"))
+        };
+        let builder = builder
+            .add_separator()
+            .add_item(ID_CANCEL, &crate::fl!("drag-menu-cancel"));
+
+        let menu = builder.h_menu;
+        let cmd = builder.show_popup(window, screen_x, screen_y).ok();
+        // CreatePopupMenu で作ったメニューは破棄する。
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(menu);
+        }
+        match cmd {
+            Some(ID_COPY) => Some(DropEffectKind::Copy),
+            Some(ID_MOVE) => Some(DropEffectKind::Move),
+            Some(ID_LINK) => Some(DropEffectKind::Link),
+            _ => None,
+        }
+    }
+
     /// 内部 D&D（#587）のカーソル可否連動用。対象ビュー上の座標とソース選択から、実際に投入される
     /// ドロップ効果を判定する（投入はしない）。`evaluate_drop` が許可するなら `Some(Copy/Move)`、
     /// 不可（対象解決不可・読取専用宛先・自己/子への move・冗長 no-op）なら `None` を返す。
@@ -536,6 +638,13 @@ impl FileOperationController {
         let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
 
         let (target_dir, dest_fs) = Self::resolve_drop_target(state, target, x, y)?;
+
+        // Ctrl+Shift ＝ ショートカット作成（#590）。リンク先・宛先がともにローカルで宛先が書き込み可の
+        // ときだけ Link、不可なら None（コピー/移動へはフォールバックしない）。
+        if ctrl && shift {
+            return Self::link_eligible(state, src_fs.as_ref(), dest_fs.as_ref())
+                .then_some(DropEffectKind::Link);
+        }
 
         let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
         let is_move = if ctrl {
@@ -562,6 +671,19 @@ impl FileOperationController {
         }
     }
 
+    /// ショートカット作成（Link, #590）が可能か。リンク先（`src_fs`）と宛先（`dest_fs`）がともに
+    /// ローカル（共有ローカル FS）で、宛先が書き込み可能なときだけ。`.lnk` は物理パス専用のため。
+    fn link_eligible(
+        state: &WindowState,
+        src_fs: &dyn crate::domain::FileSystem,
+        dest_fs: &dyn crate::domain::FileSystem,
+    ) -> bool {
+        let local = state.services.file_system.as_ref();
+        is_same_filesystem(src_fs, local)
+            && is_same_filesystem(dest_fs, local)
+            && dest_fs.as_writable().is_some()
+    }
+
     /// 外部（Explorer 等）→ Nextfiler ドロップ（#588）のカーソル可否連動用。`paths` は
     /// `CF_HDROP` から得たローカルパス群。投入される効果を判定する（投入はしない）。
     /// ソース FS は共有ローカル FS（`state.services.file_system`）。宛先がローカルなら同一 FS
@@ -580,6 +702,14 @@ impl FileOperationController {
         }
         let (target_dir, dest_fs) = Self::resolve_drop_target(state, target, x, y)?;
         let src_fs = state.services.file_system.clone();
+
+        // Ctrl+Shift ＝ ショートカット作成（#590）。外部ソースは常にローカル（CF_HDROP）なので、
+        // 宛先がローカル書き込み可なら Link。
+        if ctrl && shift {
+            return Self::link_eligible(state, src_fs.as_ref(), dest_fs.as_ref())
+                .then_some(DropEffectKind::Link);
+        }
+
         let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
         let is_move = if ctrl {
             false
@@ -630,6 +760,25 @@ impl FileOperationController {
             return false;
         };
         let src_fs = state.services.file_system.clone();
+
+        // Ctrl+Shift ＝ ショートカット作成（#590）。外部ソースは CF_HDROP（ローカル）。
+        if ctrl && shift {
+            if !Self::link_eligible(state, src_fs.as_ref(), dest_fs.as_ref()) {
+                return false;
+            }
+            let names: Vec<String> = paths
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect();
+            Self::handle_shortcut_drop(state, paths, names, target_dir, dest_fs);
+            LayoutController::restore_focus(state);
+            return true;
+        }
+
         let same_fs = is_same_filesystem(src_fs.as_ref(), dest_fs.as_ref());
         let is_move = if ctrl {
             false

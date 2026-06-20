@@ -56,11 +56,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     KillTimer, LoadCursorW, MoveWindow, RegisterClassW, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
     SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_ALL,
     SIF_PAGE, SIF_POS, SIF_RANGE, SW_HIDE, SW_SHOW, SendMessageW, SetCursor, SetTimer,
-    SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR,
-    WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_USER, WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_VISIBLE, WS_VSCROLL, WindowFromPoint,
+    SetWindowLongPtrW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CAPTURECHANGED,
+    WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NOTIFY, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_TIMER, WM_USER,
+    WM_VSCROLL, WS_BORDER, WS_CHILD, WS_CLIPSIBLINGS, WS_VISIBLE, WS_VSCROLL, WindowFromPoint,
 };
 use windows::core::{PCWSTR, w};
 
@@ -377,6 +377,10 @@ struct ViewState {
     /// 直近のドラッグオーバー位置がドロップ可能だったか（#590）。自動スクロールはドロップ可否に
     /// 依らず動くが、ハイライトは可能なときだけ出すため、スクロール中のハイライト再計算で参照する。
     drag_over_droppable: bool,
+    /// 右ボタンドラッグの保留状態（#590）。`WM_RBUTTONDOWN` で `(開始スクリーン座標, 掴んだ行)` を
+    /// 立て `SetCapture`、`WM_MOUSEMOVE` で閾値超えなら右ドラッグ開始、`WM_RBUTTONUP` で未移動なら
+    /// 通常の右クリック（コンテキストメニュー）へ。`DragDetect` は左ボタン専用のため自前で検出する。
+    rdrag: Option<(POINT, usize)>,
 }
 
 impl ViewState {
@@ -558,6 +562,7 @@ impl ItemListView {
             drag_over_pt: POINT { x: 0, y: 0 },
             autoexpand_node: None,
             drag_over_droppable: false,
+            rdrag: None,
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -1787,6 +1792,10 @@ unsafe extern "system" fn wnd_proc(
                 if state_mut(hwnd).is_some_and(|s| s.dragging) {
                     on_drag_move(hwnd, wparam.0);
                     LRESULT(0)
+                } else if state_mut(hwnd).is_some_and(|s| s.rdrag.is_some()) {
+                    // 右ボタンドラッグ（#590）: 閾値超えの移動で右ドラッグを開始する。
+                    maybe_begin_right_drag(hwnd);
+                    LRESULT(0)
                 } else {
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
@@ -1813,6 +1822,10 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_CAPTURECHANGED => {
                 // キャプチャを失ったらドラッグを安全に中断する（ハイライト消去・カーソル復帰）。
+                // 右ボタンドラッグの保留中なら破棄する（#590）。
+                if let Some(state) = state_mut(hwnd) {
+                    state.rdrag = None;
+                }
                 cancel_drag(hwnd);
                 LRESULT(0)
             }
@@ -1858,7 +1871,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                         // ソースが全てローカルなら OLE ドラッグ（外部/内部とも OS が振り分け）。
                         // 非ローカル（クラウド/アーカイブ）は CF_HDROP を作れないため手動内部 D&D。
-                        if !try_begin_external_drag(hwnd) {
+                        if !try_begin_external_drag(hwnd, false) {
                             begin_drag(hwnd, grabbed);
                         }
                         return LRESULT(0);
@@ -1892,17 +1905,54 @@ unsafe extern "system" fn wnd_proc(
                 LRESULT(0)
             }
             WM_RBUTTONDOWN => {
-                // 右クリックでカーソル下の行を単独選択しフォーカスを得る（ネイティブ LV と同じ）。
-                // その後 DefWindowProc に委ねて WM_CONTEXTMENU を親へ発生させる。
                 let _ = SetFocus(Some(hwnd));
-                if let Some(state) = state_mut(hwnd) {
-                    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
-                    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                    if let Some(index) = state.layouter.hit_test(x, y) {
-                        state.selection.select_single(index);
+                let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                // 右ボタンドラッグ（#590）: ドラッグ候補行で押されたら保留状態にして移動を待つ
+                // （DragDetect は左ボタン専用のため自前で閾値検出する）。閾値未満のまま離されたら
+                // 通常の右クリック（コンテキストメニュー）へ落とす（WM_RBUTTONUP で処理）。
+                let grabbed = state_mut(hwnd).and_then(|s| drag_candidate_index(s, x, y));
+                if let Some(grabbed) = grabbed {
+                    let mut start = POINT { x, y };
+                    let _ = ClientToScreen(hwnd, &mut start);
+                    if let Some(state) = state_mut(hwnd) {
+                        state.rdrag = Some((start, grabbed));
+                    }
+                    SetCapture(hwnd);
+                    return LRESULT(0);
+                }
+                // ドラッグ候補でない（余白/チェックボックス/展開glyph/..）: 従来どおり選択＋
+                // DefWindowProc で WM_CONTEXTMENU を親へ発生させる。
+                if let Some(state) = state_mut(hwnd)
+                    && let Some(index) = state.layouter.hit_test(x, y)
+                {
+                    state.selection.select_single(index);
+                    let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_RBUTTONUP => {
+                // 右ボタンドラッグの保留が閾値未満のまま離された＝通常の右クリック。キャプチャを解放し、
+                // カーソル下を単独選択してコンテキストメニュー（WM_CONTEXTMENU）を手動発火する
+                // （保留中はキャプチャで WM_RBUTTONUP を受けており、DefWindowProc では出ないため）。
+                let pending = state_mut(hwnd).and_then(|s| s.rdrag.take());
+                if let Some((_start, grabbed)) = pending {
+                    let _ = ReleaseCapture();
+                    if let Some(state) = state_mut(hwnd) {
+                        state.selection.select_single(grabbed);
                         let _ =
                             windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                     }
+                    notify_tree_select_if_changed(hwnd);
+                    let mut screen = POINT::default();
+                    let _ = GetCursorPos(&mut screen);
+                    SendMessageW(
+                        hwnd,
+                        WM_CONTEXTMENU,
+                        Some(WPARAM(hwnd.0 as usize)),
+                        Some(LPARAM(pack_point(screen.x, screen.y))),
+                    );
+                    return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
@@ -2568,17 +2618,54 @@ fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R)
 /// 起動し、外部・内部いずれへのドロップも OS／登録済み `IDropTarget` に振り分けさせる。move 確定
 /// （外部ターゲットが受領・最適化 move でない）なら元ファイルを完全削除する。OLE ドラッグを行った
 /// なら `true`、非ローカルで何もしなかったら `false`（呼び出し側は手動内部 D&D へフォールバック）。
-fn try_begin_external_drag(hwnd: HWND) -> bool {
+fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
     let Some(Some(paths)) = with_window_state(hwnd, |_p, state| {
         FileOperationController::drag_source_local_paths(state)
     }) else {
         return false;
     };
-    let needs_delete = crate::presentation::itemviews::drag_source::run_file_drag(hwnd, &paths);
+    let needs_delete =
+        crate::presentation::itemviews::drag_source::run_file_drag(hwnd, &paths, right);
     if needs_delete {
         FileOperationController::remove_moved_out_sources(&paths);
     }
     true
+}
+
+/// 右ボタンドラッグの保留中（`WM_RBUTTONDOWN` で立てた状態）に呼ばれ、閾値を超えていれば右ドラッグを
+/// 開始する（#590）。`SHDoDragDrop` は右ボタン解放で確定し、ドロップ先がコピー/移動/ショートカットの
+/// メニューを出す。非ローカルソースは右ドラッグ非対応のため何もしない（ドラッグ操作として無視）。
+fn maybe_begin_right_drag(hwnd: HWND) {
+    let Some((start, grabbed)) = (unsafe { state_mut(hwnd) }).and_then(|s| s.rdrag) else {
+        return;
+    };
+    let mut cur = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut cur);
+    }
+    if !exceeds_drag_threshold(start, cur) {
+        return;
+    }
+    // 閾値超え: 保留解除・ペイロード確定・キャプチャ解放してから右ドラッグ開始（モーダル）。
+    if let Some(state) = unsafe { state_mut(hwnd) } {
+        state.rdrag = None;
+        if !state.selection.has_any_checked() {
+            state.selection.select_single(grabbed);
+        }
+    }
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+    let _ = try_begin_external_drag(hwnd, true);
+}
+
+/// スクリーン座標 `start`→`cur` の移動がシステムのドラッグ開始閾値（`SM_CXDRAG`/`SM_CYDRAG`）を
+/// 超えたか。
+fn exceeds_drag_threshold(start: POINT, cur: POINT) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
+    let cx = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(1);
+    let cy = unsafe { GetSystemMetrics(SM_CYDRAG) }.max(1);
+    (cur.x - start.x).abs() >= cx || (cur.y - start.y).abs() >= cy
 }
 
 /// 内部 D&D を開始する。チェック集合が空なら掴んだ行 `grabbed` を単独選択してペイロードを固定
@@ -2773,11 +2860,17 @@ fn is_item_list_view(hwnd: HWND) -> bool {
     String::from_utf16_lossy(&buf[..len as usize]) == "NextFilerItemListView"
 }
 
-/// 修飾キービット（`MK_CONTROL`/`MK_SHIFT`）から D&D の操作種別を決める。
+/// 修飾キービット（`MK_CONTROL`/`MK_SHIFT`）から D&D の操作種別を決める。`drop_effect_at` の
+/// カーソル可否判定と同じ優先順位（Ctrl+Shift＝ショートカット作成を最優先）にして、確定時と
+/// ドラッグ中表示の食い違いを防ぐ（#590）。
 fn drag_effect_from_modifiers(mk: usize) -> DropEffectKind {
-    if mk & MK_CONTROL_BIT != 0 {
+    let ctrl = mk & MK_CONTROL_BIT != 0;
+    let shift = mk & MK_SHIFT_BIT != 0;
+    if ctrl && shift {
+        DropEffectKind::Link
+    } else if ctrl {
         DropEffectKind::Copy
-    } else if mk & MK_SHIFT_BIT != 0 {
+    } else if shift {
         DropEffectKind::Move
     } else {
         DropEffectKind::Default
