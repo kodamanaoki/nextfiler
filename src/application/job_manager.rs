@@ -16,9 +16,10 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUn
 
 mod jobs;
 pub use jobs::{
-    ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob, DeleteJob,
-    DuplicateJob, ExtractJob, FileJob, JobContext, JobLane, ListDirectoryJob, MoveJob, RenameJob,
-    RestoreItemsJob, RoleResolveJob, TreeExpansionJob, TreeExpansionProducer, UpdateTimestampsJob,
+    ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob, CreateShortcutsJob,
+    DeleteJob, DuplicateJob, ExtractJob, FileJob, JobContext, JobLane, ListDirectoryJob, MoveJob,
+    RenameJob, RestoreItemsJob, RoleResolveJob, TreeExpansionJob, TreeExpansionProducer,
+    UpdateTimestampsJob,
 };
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
@@ -443,6 +444,15 @@ impl JobManager {
             name,
             fs,
         })))
+    }
+
+    /// ショートカット（`.lnk`）作成ジョブを投入する（#590）。`items` は `(リンク先, .lnk フルパス)`。
+    /// 生成パスは呼び出し側で一意化済み（Undo 対象を決定的に特定するため）。
+    pub fn request_create_shortcuts(&self, items: Vec<(PathBuf, PathBuf)>) -> Option<JobId> {
+        if items.is_empty() {
+            return None;
+        }
+        Some(self.submit(Box::new(CreateShortcutsJob { items })))
     }
 
     pub fn request_rename(

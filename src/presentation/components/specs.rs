@@ -45,6 +45,8 @@ pub enum DropEffectKind {
     Copy,
     /// `Shift` 押下 ＝ 移動。
     Move,
+    /// `Ctrl+Shift` 押下 ＝ ショートカット作成（#590）。ローカル宛先限定。
+    Link,
     /// 修飾なし ＝ 同一ボリューム移動 / 別ボリュームコピー（親が確定）。
     Default,
 }

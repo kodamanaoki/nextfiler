@@ -25,7 +25,8 @@ use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, IDataObject, TYME
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, IDropSource, IDropSource_Impl, ReleaseStgMedium,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource, IDropSource_Impl,
+    ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -170,7 +171,7 @@ pub fn run_file_drag(hwnd: HWND, paths: &[impl AsRef<Path>]) -> bool {
             Some(hwnd),
             &data,
             &source,
-            DROPEFFECT_COPY | DROPEFFECT_MOVE,
+            DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK,
         )
     }) else {
         return false;

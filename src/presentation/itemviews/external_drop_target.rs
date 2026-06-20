@@ -23,8 +23,8 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, TYMED_HGLOBAL,
 };
 use windows::Win32::System::Ole::{
-    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
-    IDropTarget_Impl, ReleaseStgMedium,
+    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    IDropTarget, IDropTarget_Impl, ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::{CLSID_DragDropHelper, DragQueryFileW, HDROP, IDropTargetHelper};
@@ -157,6 +157,7 @@ fn extract_hdrop_paths(data: &IDataObject) -> Vec<PathBuf> {
 fn effect_to_dropeffect(kind: DropEffectKind) -> DROPEFFECT {
     match kind {
         DropEffectKind::Move => DROPEFFECT_MOVE,
+        DropEffectKind::Link => DROPEFFECT_LINK,
         DropEffectKind::Copy | DropEffectKind::Default => DROPEFFECT_COPY,
     }
 }

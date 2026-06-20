@@ -86,6 +86,12 @@ pub enum OperationRecord {
         items: Vec<(PathBuf, PathBuf)>,
         src_parent: PathBuf,
     },
+    /// ショートカット（`.lnk`）作成（#590）。`items` は `(リンク先, 生成した .lnk)` の対。
+    /// Undo = 生成した `.lnk` 群をごみ箱送り。Redo = `items` から再生成。ローカル宛先限定。
+    Shortcut {
+        fs: Arc<dyn FileSystem>,
+        items: Vec<(PathBuf, PathBuf)>,
+    },
     /// 記録のみ（現状 Undo 不可）。種別は `op_type` で保持し将来の reverse 実装で拡張する。
     Opaque { op_type: usize },
 }
@@ -98,9 +104,9 @@ impl OperationRecord {
     /// 逆操作）が常にごみ箱送りになり、クラウド FS の永続削除を Undo 経由で引き起こさない。
     pub fn is_undoable(&self) -> bool {
         match self {
-            OperationRecord::Rename { fs, .. } | OperationRecord::Create { fs, .. } => {
-                fs.as_shell_actionable().is_some()
-            }
+            OperationRecord::Rename { fs, .. }
+            | OperationRecord::Create { fs, .. }
+            | OperationRecord::Shortcut { fs, .. } => fs.as_shell_actionable().is_some(),
             // Delete の Undo（ごみ箱からの復元）は、削除時に捕捉したごみ箱内パス（`trash_paths`）
             // へ `restore_items`（undelete verb）を実行する（#563）。捕捉できた（＝ごみ箱送りに
             // 成功した）かつ復元能力を持つローカル FS のときのみ可逆。捕捉漏れ／恒久削除／クラウドは
@@ -249,6 +255,9 @@ fn target_paths(
         (OperationRecord::Copy { src_fs, items, .. }, Redo) => Some((src_fs, srcs(items))),
         (OperationRecord::Move { dest_fs, items, .. }, Undo) => Some((dest_fs, dests(items))),
         (OperationRecord::Move { src_fs, items, .. }, Redo) => Some((src_fs, srcs(items))),
+        // Shortcut: Undo は生成した .lnk（dest）を削除、Redo はリンク先（src）が要る。
+        (OperationRecord::Shortcut { fs, items }, Undo) => Some((fs, dests(items))),
+        (OperationRecord::Shortcut { fs, items }, Redo) => Some((fs, srcs(items))),
         (OperationRecord::Opaque { .. }, _) => None,
     }
 }
@@ -723,6 +732,12 @@ impl UndoController {
                     hwnd,
                 )
             }
+            // Shortcut の Undo: 生成した .lnk 群をごみ箱送り（#590）。
+            OperationRecord::Shortcut { fs, items } => {
+                let lnks: Vec<PathBuf> = items.iter().map(|(_, lnk)| lnk.clone()).collect();
+                let names = file_names(&lnks);
+                jm.request_delete_items(lnks, names, fs.clone(), hwnd)
+            }
             OperationRecord::Opaque { .. } => None,
         });
         Self::finish_submit(
@@ -802,6 +817,8 @@ impl UndoController {
                     hwnd,
                 )
             }
+            // Shortcut の Redo: items（リンク先, .lnk）から再生成（#590）。
+            OperationRecord::Shortcut { items, .. } => jm.request_create_shortcuts(items.clone()),
             OperationRecord::Opaque { .. } => None,
         });
         Self::finish_submit(

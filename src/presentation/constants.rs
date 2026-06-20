@@ -126,6 +126,8 @@ pub mod file_op {
     pub const ROLE_RESOLVE: usize = 15;
     // ごみ箱からの復元ジョブ（Undo の delete 逆操作。#541）
     pub const RESTORE_ITEMS: usize = 16;
+    // ショートカット（.lnk）作成ジョブ（右ドラッグ／Ctrl+Shift D&D。#590）
+    pub const CREATE_SHORTCUTS: usize = 17;
 }
 
 pub mod time {
