@@ -849,20 +849,17 @@ impl FileOperationController {
     }
 
     /// 非ローカル（クラウド／アーカイブ）→ 外部ドラッグ（#597）のソース。選択が非ローカル FS の
-    /// ときだけ、遅延レンダリング用エントリ群（FS と各ファイルのパス・表示名・サイズ）を返す。
-    /// ローカルは `CF_HDROP` 経路（`drag_source_local_paths`）が担うため対象外（`None`）。
+    /// ときだけ、遅延レンダリング用エントリ群（FS と各エントリのパス・相対表示名・サイズ・種別）を
+    /// 返す。ローカルは `CF_HDROP` 経路（`drag_source_local_paths`）が担うため対象外（`None`）。
     ///
-    /// Phase 2 はファイルのみ。フォルダが選択に含まれる場合は `None` を返し、呼び出し側は手動内部
-    /// D&D（#587, フォルダの内部移動が可能）へフォールバックする（フォルダの外部ドラッグは Phase 3）。
+    /// フォルダは配下を再帰列挙し、ディレクトリ記述子＋相対パス付きファイル記述子へ平坦化する
+    /// （Phase 3）。列挙に失敗したら `None`（呼び出し側は手動内部 D&D へフォールバック）。
     pub fn drag_source_virtual_entries(
         state: &WindowState,
     ) -> Option<(
         std::sync::Arc<dyn crate::domain::FileSystem>,
         Vec<crate::presentation::itemviews::virtual_data_object::VirtualEntry>,
     )> {
-        use crate::domain::FileType;
-        use crate::presentation::itemviews::virtual_data_object::VirtualEntry;
-
         let active_index = state.ui.pane_manager.active_pane_index;
         let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
         if is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref()) {
@@ -874,19 +871,50 @@ impl FileOperationController {
         }
         let mut entries = Vec::with_capacity(items.len());
         for (path, name) in items {
-            let item = src_fs.get_item(&path).ok()?;
-            if matches!(item.file_type, FileType::Directory) {
-                // フォルダは Phase 3 まで外部ドラッグ非対応。手動内部 D&D へ委ねる。
-                return None;
-            }
-            entries.push(VirtualEntry {
-                path,
-                rel_name: name,
+            Self::collect_virtual_entries(src_fs.as_ref(), &path, &name, &mut entries).ok()?;
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        Some((src_fs, entries))
+    }
+
+    /// 1 つの選択エントリ（`path` / ドラッグ内相対名 `rel_name`）を遅延レンダリング用エントリへ
+    /// 平坦化して `out` に積む。ファイルは 1 件。フォルダは「ディレクトリ記述子 → 配下を再帰」の順で、
+    /// 子の相対名は `"<rel_name>\\<child>"`（`FILEGROUPDESCRIPTORW` の `cFileName` はバックスラッシュ
+    /// 区切りでドロップ先が階層を再現する）。
+    fn collect_virtual_entries(
+        fs: &dyn crate::domain::FileSystem,
+        path: &std::path::Path,
+        rel_name: &str,
+        out: &mut Vec<crate::presentation::itemviews::virtual_data_object::VirtualEntry>,
+    ) -> Result<(), crate::domain::error::AppError> {
+        use crate::domain::FileType;
+        use crate::domain::file_system::collect_directory;
+        use crate::presentation::itemviews::virtual_data_object::VirtualEntry;
+
+        let item = fs.get_item(path)?;
+        if !matches!(item.file_type, FileType::Directory) {
+            out.push(VirtualEntry {
+                path: path.to_path_buf(),
+                rel_name: rel_name.to_string(),
                 size: item.size,
                 is_dir: false,
             });
+            return Ok(());
         }
-        Some((src_fs, entries))
+        // ディレクトリは先に記述子を出してから配下を再帰（ドロップ先がディレクトリを先に作る）。
+        out.push(VirtualEntry {
+            path: path.to_path_buf(),
+            rel_name: rel_name.to_string(),
+            size: 0,
+            is_dir: true,
+        });
+        for child in collect_directory(fs, path)? {
+            let child_rel = format!("{rel_name}\\{}", child.name);
+            Self::collect_virtual_entries(fs, &child.path, &child_rel, out)?;
+        }
+        Ok(())
     }
 
     /// 外部 move 完了後の元ファイル除去（#589）。ユーザー設定どおり **完全削除**（ごみ箱を介さない）
