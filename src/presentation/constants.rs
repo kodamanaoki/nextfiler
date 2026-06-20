@@ -103,6 +103,10 @@ pub mod msg {
     /// ディレクトリ列挙ジョブの部分バッチ通知 (#533)。巨大ディレクトリのスキャン途中で
     /// 到着したバッチを逐次表示するために使う。ペイロードは `Box<ListDirPartial>` のポインタ。
     pub const WM_APP_OFFSET_LIST_DIR_PARTIAL: u32 = 38;
+    /// 非ローカル→外部アプリへの move 完了後の元削除要求 (#597)。`IDataObjectAsyncCapability`
+    /// の非同期転送完了（`EndOperation`）がワーカースレッドから投函し、UI スレッドで元削除を
+    /// `submit_delete`（FS-aware・Undo 連携）へ流す。ペイロードは `Box<VirtualMoveDeletePayload>`。
+    pub const WM_APP_OFFSET_VIRTUAL_MOVE_DELETE: u32 = 39;
 }
 
 pub mod file_op {

@@ -10,8 +10,9 @@
 //! の戻り `DROPEFFECT` と最適化 move 通知（`CFSTR_PERFORMEDDROPEFFECT`）から、move 完了時に元
 //! ファイルを削除すべきか（`true`）を返す。
 //!
-//! ソースはローカル FS 限定（呼び出し側 `drag_source_local_paths` で保証）。クラウド／アーカイブ等の
-//! 非ローカルは手動内部 D&D（#587）へフォールバックする。
+//! 本モジュール（シェル製 `IDataObject` / `CF_HDROP`）はローカル FS 限定（呼び出し側
+//! `drag_source_local_paths` で保証）。クラウド／アーカイブ等の非ローカルは遅延レンダリングの
+//! 独自 `IDataObject`（[`super::virtual_data_object`], #597）で外部・内部ドロップを処理する。
 //!
 //! 内部（Nextfiler 自身のビュー）へのドロップは Phase 2（#588）の登録済み `IDropTarget` が処理し、
 //! move でも `DROPEFFECT_COPY` を返すため、本モジュールの元削除（move 判定）とは二重にならない。
@@ -58,6 +59,13 @@ impl IDropSource_Impl for FileDropSource_Impl {
         // カーソル（コピー／移動／禁止）とドラッグ画像は OS／シェルヘルパーに任せる。
         DRAGDROP_S_USEDEFAULTCURSORS
     }
+}
+
+/// 起動ボタン（左 or 右）の解放でドロップ確定する [`FileDropSource`] を `IDropSource` として作る。
+/// 仮想ファイルドラッグ（#597, [`super::virtual_data_object`]）も同じ継続判定を共有する。
+pub(crate) fn make_drop_source(right: bool) -> IDropSource {
+    let release_mask = if right { MK_RBUTTON.0 } else { MK_LBUTTON.0 };
+    FileDropSource { release_mask }.into()
 }
 
 /// ワイド文字列（NUL 終端）へ変換する。
