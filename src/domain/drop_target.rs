@@ -16,6 +16,8 @@ pub enum DropEligibility {
     Redundant,
     /// 宛先 FS が書き込み不可（アーカイブ等の読み取り専用）。
     DestReadOnly,
+    /// move なのに出所 FS が書き込み不可（アーカイブ等）で、出所の削除ができない。
+    SrcReadOnly,
     /// move で、自分自身または自分の子孫フォルダを宛先にしている。
     IntoSelfOrChild,
 }
@@ -30,7 +32,7 @@ pub fn is_redundant_transfer(same_fs: bool, paths: &[PathBuf], target_dir: &Path
 
 /// ドロップ可否を判定する。`paths` は転送対象（source）、`target_dir` は宛先ディレクトリ。
 ///
-/// 判定順は「読み取り専用宛先 → 冗長（no-op）→ 自己/子孫への move → 投入可」。
+/// 判定順は「読み取り専用宛先 → 読み取り専用出所での move → 冗長（no-op）→ 自己/子孫への move → 投入可」。
 pub fn evaluate_drop(
     is_move: bool,
     paths: &[PathBuf],
@@ -41,6 +43,12 @@ pub fn evaluate_drop(
     // 宛先が書き込み不可（アーカイブ等）なら投入できない。
     if dest_fs.as_writable().is_none() {
         return DropEligibility::DestReadOnly;
+    }
+
+    // move は copy 後に出所を削除する。出所 FS が書き込み不可（アーカイブ等）だと削除できず
+    // 入出力エラーになるため、move は禁止する（copy は許可）。
+    if is_move && src_fs.as_writable().is_none() {
+        return DropEligibility::SrcReadOnly;
     }
 
     let same_fs = is_same_filesystem(src_fs, dest_fs);
@@ -99,6 +107,42 @@ mod tests {
                 dest.as_ref()
             ),
             DropEligibility::DestReadOnly
+        );
+    }
+
+    #[test]
+    fn move_from_read_only_source_is_rejected() {
+        // 出所がアーカイブ等の読み取り専用 FS のとき、move は禁止（出所を削除できないため）。
+        let src: Arc<dyn FileSystem> = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+        let dest: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let paths = vec![PathBuf::from("archive/sub/a.txt")];
+        assert_eq!(
+            evaluate_drop(
+                true,
+                &paths,
+                Path::new("C:\\bar"),
+                src.as_ref(),
+                dest.as_ref()
+            ),
+            DropEligibility::SrcReadOnly
+        );
+    }
+
+    #[test]
+    fn copy_from_read_only_source_is_eligible() {
+        // copy は出所削除を伴わないため、読み取り専用 FS からでも許可する。
+        let src: Arc<dyn FileSystem> = Arc::new(MockReadOnlyFs(MockFileSystem::new(vec![])));
+        let dest: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let paths = vec![PathBuf::from("archive/sub/a.txt")];
+        assert_eq!(
+            evaluate_drop(
+                false,
+                &paths,
+                Path::new("C:\\bar"),
+                src.as_ref(),
+                dest.as_ref()
+            ),
+            DropEligibility::Eligible
         );
     }
 
