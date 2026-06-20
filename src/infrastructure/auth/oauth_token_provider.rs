@@ -304,6 +304,27 @@ impl OAuthTokenProvider {
         refresh_token: &str,
     ) -> Result<AuthToken, AppError> {
         let token_url = Self::token_endpoint_url(config);
+        let mut token = Self::exchange_refresh_token(config, refresh_token, &token_url).await?;
+
+        // ユーザー情報を取得（失敗してもトークン自体は有効なので無視する）
+        let user_info = Self::fetch_user_info(&config.service_type, &token.access_token).await;
+        if let Ok((name, email, org)) = user_info {
+            token.user_display_name = name;
+            token.user_email = email;
+            token.organization_name = org;
+        }
+
+        Ok(token)
+    }
+
+    /// リフレッシュトークンを `token_url` で交換し、ユーザー情報を含まない AuthToken を返す。
+    /// ユーザー情報の付与は呼び出し側で行う。token_url を引数に取ることで、テスト時に
+    /// モックエンドポイントへ差し替え可能にしている。
+    async fn exchange_refresh_token(
+        config: &AuthConfig,
+        refresh_token: &str,
+        token_url: &str,
+    ) -> Result<AuthToken, AppError> {
         let client = crate::infrastructure::http_client::new_client();
         let scope = config.scopes.join(" ");
         let mut params = vec![
@@ -318,7 +339,7 @@ impl OAuthTokenProvider {
             params.push(("client_secret", secret_owned.as_str()));
         }
         let response = client
-            .post(&token_url)
+            .post(token_url)
             .form(&params)
             .send()
             .await
@@ -355,31 +376,52 @@ impl OAuthTokenProvider {
             .or_else(|| Some(refresh_token.to_string()));
         let expires_at = Some(SystemTime::now() + Duration::from_secs(expires_in));
 
-        let mut token = AuthToken {
+        Ok(AuthToken {
             access_token,
             refresh_token: new_refresh_token,
             expires_at,
             user_display_name: None,
             user_email: None,
             organization_name: None,
-        };
+        })
+    }
 
-        // ユーザー情報を取得（失敗してもトークン自体は有効なので無視する）
-        let user_info = Self::fetch_user_info(&config.service_type, &token.access_token).await;
-        if let Ok((name, email, org)) = user_info {
-            token.user_display_name = name;
-            token.user_email = email;
-            token.organization_name = org;
-        }
-
-        Ok(token)
+    /// 非同期処理を、呼び出し元のランタイム種別に依存しない形で同期的に駆動する。
+    ///
+    /// `login` / `refresh` は同期 FS 呼び出しの深部（`block_on_async` の fallback で
+    /// 生成される current-thread ランタイム上など、ambient なランタイムが multi-thread
+    /// とは限らない文脈）からも呼ばれる。`tokio::task::block_in_place` は multi-thread
+    /// ランタイム前提のため current-thread 上ではパニックする。これを避けるため、専用の
+    /// OS スレッド上に独立した current-thread ランタイムを生成して `block_on` する。
+    /// （`async_utils::block_on_async` の thread + 専用ランタイムパターンと同型）
+    fn block_on_dedicated<F, T>(future: F) -> Result<T, AppError>
+    where
+        F: std::future::Future<Output = Result<T, AppError>> + Send,
+        T: Send,
+    {
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(future)
+            })
+            .join()
+            .map_err(|e| {
+                let msg = e
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| e.downcast_ref::<String>().map(|s| s.as_str()))
+                    .unwrap_or("<unknown panic>");
+                AppError::AuthenticationError(format!("auth async thread panicked: {msg}"))
+            })?
+        })
     }
 }
 
 impl AuthTokenProvider for OAuthTokenProvider {
     fn login(&self, config: &AuthConfig, _parent: Option<isize>) -> Result<AuthToken, AppError> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
+        Self::block_on_dedicated(async {
             let verifier = Self::generate_code_verifier();
             let challenge = Self::generate_code_challenge(&verifier);
 
@@ -454,14 +496,10 @@ impl AuthTokenProvider for OAuthTokenProvider {
             // 4. トークン交換
             Self::exchange_code_for_token(config, &code, &verifier, &redirect_uri).await
         })
-        })
     }
 
     fn refresh(&self, config: &AuthConfig, refresh_token: &str) -> Result<AuthToken, AppError> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
-                .block_on(Self::refresh_token_async(config, refresh_token))
-        })
+        Self::block_on_dedicated(Self::refresh_token_async(config, refresh_token))
     }
 }
 
@@ -469,6 +507,121 @@ impl AuthTokenProvider for OAuthTokenProvider {
 mod tests {
     use super::*;
     use mockito::Server;
+
+    fn google_test_config() -> AuthConfig {
+        AuthConfig {
+            client_id: "test-client".to_string(),
+            client_secret: None,
+            tenant_id: String::new(),
+            scopes: vec!["scope-a".to_string()],
+            service_type: ServiceType::GoogleDrive,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_exchange_refresh_token_parses_token() {
+        let mut server = Server::new_async().await;
+        let _m = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"access_token":"fresh-access","refresh_token":"new-refresh","expires_in":1234}"#)
+            .create_async()
+            .await;
+
+        let token = OAuthTokenProvider::exchange_refresh_token(
+            &google_test_config(),
+            "old-refresh",
+            &format!("{}/token", server.url()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(token.access_token, "fresh-access");
+        assert_eq!(token.refresh_token.as_deref(), Some("new-refresh"));
+        // ユーザー情報の付与は呼び出し側の責務であり、ここでは行わない
+        assert!(token.user_display_name.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_exchange_refresh_token_keeps_old_refresh_when_absent() {
+        // レスポンスに refresh_token が無い場合は既存値を引き継ぐ
+        let mut server = Server::new_async().await;
+        let _m = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"access_token":"fresh-access","expires_in":3600}"#)
+            .create_async()
+            .await;
+
+        let token = OAuthTokenProvider::exchange_refresh_token(
+            &google_test_config(),
+            "old-refresh",
+            &format!("{}/token", server.url()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(token.refresh_token.as_deref(), Some("old-refresh"));
+    }
+
+    #[tokio::test]
+    async fn test_exchange_refresh_token_error_response() {
+        let mut server = Server::new_async().await;
+        let _m = server
+            .mock("POST", "/token")
+            .with_status(400)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"error":"invalid_grant","error_description":"expired"}"#)
+            .create_async()
+            .await;
+
+        let err = OAuthTokenProvider::exchange_refresh_token(
+            &google_test_config(),
+            "old-refresh",
+            &format!("{}/token", server.url()),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(matches!(err, AppError::AuthenticationError(_)));
+    }
+
+    #[test]
+    fn test_refresh_drive_from_current_thread_runtime_does_not_panic() {
+        // Issue #602 の回帰テスト。
+        // セッション復元したクラウド FS のリフレッシュは、同期 FS 呼び出しの深部で
+        // current-thread ランタイム上から駆動される。旧実装の block_in_place は
+        // multi-thread ランタイム前提のためこの文脈でパニックしていた。
+        // block_on_dedicated 化により、current-thread ランタイム内から駆動しても
+        // パニックせず結果を返すことを保証する。
+        let mut server = Server::new();
+        let _m = server
+            .mock("POST", "/token")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"access_token":"fresh-access","expires_in":3600}"#)
+            .create();
+        let token_url = format!("{}/token", server.url());
+        let config = google_test_config();
+
+        // 失敗していた呼び出し文脈を再現: current-thread ランタイムの block_on 内から駆動する
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = rt.block_on(async {
+            OAuthTokenProvider::block_on_dedicated(OAuthTokenProvider::exchange_refresh_token(
+                &config,
+                "old-refresh",
+                &token_url,
+            ))
+        });
+
+        let token = result.expect("リフレッシュはパニックせず成功するべき");
+        assert_eq!(token.access_token, "fresh-access");
+    }
 
     #[tokio::test]
     async fn test_fetch_user_info_success() {
