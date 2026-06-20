@@ -20,9 +20,9 @@ use std::ffi::c_void;
 use std::io::Read;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
 use windows::Win32::Foundation::{
     DV_E_FORMATETC, E_FAIL, E_NOTIMPL, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
     STG_E_ACCESSDENIED, STG_E_INVALIDFUNCTION,
@@ -41,8 +41,8 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
-    CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE,
-    FILEDESCRIPTORW, IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl,
+    CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI,
+    FD_UNICODE, FILEDESCRIPTORW, IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl,
     SHCreateStdEnumFmtEtc,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result as WinResult, implement, w};
@@ -381,7 +381,11 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
             let h = unsafe { alloc_hglobal(&bytes)? };
             Ok(hglobal_medium(h))
         } else if f.cfFormat == self.cf_filecontents && f.tymed & TYMED_ISTREAM.0 as u32 != 0 {
-            let idx = if f.lindex < 0 { 0usize } else { f.lindex as usize };
+            let idx = if f.lindex < 0 {
+                0usize
+            } else {
+                f.lindex as usize
+            };
             let entry = self
                 .entries
                 .get(idx)
@@ -405,7 +409,11 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
         }
     }
 
-    fn GetDataHere(&self, _pformatetc: *const FORMATETC, _pmedium: *mut STGMEDIUM) -> WinResult<()> {
+    fn GetDataHere(
+        &self,
+        _pformatetc: *const FORMATETC,
+        _pmedium: *mut STGMEDIUM,
+    ) -> WinResult<()> {
         Err(E_NOTIMPL.into())
     }
 
@@ -498,7 +506,8 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
 
 impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
     fn SetAsyncMode(&self, fdoopasync: BOOL) -> WinResult<()> {
-        self.async_mode.store(fdoopasync.as_bool(), Ordering::SeqCst);
+        self.async_mode
+            .store(fdoopasync.as_bool(), Ordering::SeqCst);
         Ok(())
     }
 
@@ -506,7 +515,10 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
         Ok(self.async_mode.load(Ordering::SeqCst).into())
     }
 
-    fn StartOperation(&self, _pbcreserved: Ref<windows::Win32::System::Com::IBindCtx>) -> WinResult<()> {
+    fn StartOperation(
+        &self,
+        _pbcreserved: Ref<windows::Win32::System::Com::IBindCtx>,
+    ) -> WinResult<()> {
         self.in_operation.store(true, Ordering::SeqCst);
         Ok(())
     }

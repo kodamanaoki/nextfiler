@@ -170,7 +170,9 @@ impl ExternalDropTarget {
         // ローカルパスをソースとする外部ドロップ判定。
         let effect = self.with_state(|_parent, state| {
             if virtual_drag {
-                FileOperationController::drop_effect_at(state, self.view, client.x, client.y, ctrl, shift)
+                FileOperationController::drop_effect_at(
+                    state, self.view, client.x, client.y, ctrl, shift,
+                )
             } else {
                 FileOperationController::external_drop_effect_at(
                     state, self.view, client.x, client.y, ctrl, shift, &paths,
