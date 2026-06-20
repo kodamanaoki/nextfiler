@@ -60,6 +60,13 @@ impl IDropSource_Impl for FileDropSource_Impl {
     }
 }
 
+/// 起動ボタン（左 or 右）の解放でドロップ確定する [`FileDropSource`] を `IDropSource` として作る。
+/// 仮想ファイルドラッグ（#597, [`super::virtual_data_object`]）も同じ継続判定を共有する。
+pub(crate) fn make_drop_source(right: bool) -> IDropSource {
+    let release_mask = if right { MK_RBUTTON.0 } else { MK_LBUTTON.0 };
+    FileDropSource { release_mask }.into()
+}
+
 /// ワイド文字列（NUL 終端）へ変換する。
 fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_wide().collect();
