@@ -119,8 +119,11 @@ impl FileSystem for ArchiveFileSystem {
 
     /// `path` に対応する `FileItem` を返す。
     ///
-    /// `".."` は `ParentDir` として即座に返す。それ以外は `ArchiveProvider::exists` で
-    /// 存在確認し、末尾が `/` または `\` の場合は `Directory`、それ以外は `File` として扱う。
+    /// `".."` は `ParentDir` として即座に返す。それ以外は**親ディレクトリを列挙して当該名の
+    /// エントリを引き**、そのエントリの `is_dir` で `Directory` / `File` を判定する。
+    /// `list_directory` は暗黙的ディレクトリも明示的ディレクトリも末尾スラッシュ無しの `path`
+    /// で返すため、末尾スラッシュの有無で判定すると暗黙的ディレクトリを File と誤判定する。
+    /// 親エントリ参照なら `list_directory` と構造的に一致し、全 provider で齟齬が出ない。
     /// サイズ・更新日時は取得コストを避けるため 0 / `None` を返す。
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         // アーカイブ内での ".." は特殊な ParentDir として扱う必要はない（親の物理パスやアーカイブ内フォルダになる）
@@ -137,25 +140,22 @@ impl FileSystem for ArchiveFileSystem {
             ));
         }
 
-        let _entries = self.provider.list_directory(&self.archive_path, path)?;
-        // list_directory はディレクトリの中身を返すが、自分自身の情報は provider から直接は取りにくい場合がある。
-        // ArchiveProvider に get_entry メソッドがないため、親ディレクトリを list して自分を探すか、
-        // 簡易的に exists チェックの上で FileItem を構成する。
-        if !self.provider.exists(&self.archive_path, path) {
-            return Err(AppError::ArchiveError(format!(
-                "Path not found in archive: {}",
-                path.display()
-            )));
-        }
-
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let is_dir =
-            path.to_string_lossy().ends_with('/') || path.to_string_lossy().ends_with('\\'); // 簡易判定
+        let parent = path.parent().unwrap_or(Path::new(""));
 
-        let file_type = if is_dir {
+        // 親ディレクトリを列挙し、名前一致するエントリの is_dir を権威として用いる。
+        let entries = self.provider.list_directory(&self.archive_path, parent)?;
+        let entry = entries
+            .into_iter()
+            .find(|e| e.name == name)
+            .ok_or_else(|| {
+                AppError::ArchiveError(format!("Path not found in archive: {}", path.display()))
+            })?;
+
+        let file_type = if entry.is_dir {
             FileType::Directory
         } else if is_archive_extension(&name) {
             FileType::Archive
@@ -262,24 +262,79 @@ mod tests {
         assert!(fs.as_compressible().is_none());
     }
 
+    /// 明示的ディレクトリエントリ（`folder/`）を持つ ZIP で、`get_item` が
+    /// 末尾スラッシュ無しのパスでも Directory / File を正しく判定することを検証する。
     #[test]
     fn test_get_item_directory_distinction() {
-        let provider = Arc::new(MockArchiveProvider);
-        let fs = ArchiveFileSystem::new(PathBuf::from("test.zip"), provider);
+        use crate::infrastructure::zip_provider::ZipArchiveProvider;
+        use std::io::Write;
+        use zip::write::FileOptions;
 
-        // Directory (with trailing slash)
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("explicit.zip");
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options =
+            FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+        zip.add_directory("folder/", options).unwrap();
+        zip.start_file("folder/file.txt", options).unwrap();
+        zip.write_all(b"content").unwrap();
+        zip.finish().unwrap();
+
+        let fs = ArchiveFileSystem::new(zip_path, Arc::new(ZipArchiveProvider::default()));
+
+        // list_directory はディレクトリのパスを末尾スラッシュ無しで返すため、その形でも Directory 判定。
         let item_dir = fs
-            .get_item(Path::new("folder/"))
+            .get_item(Path::new("folder"))
             .expect("Failed to get item");
         assert_eq!(item_dir.file_type, FileType::Directory);
         assert_eq!(item_dir.name, "folder");
 
-        // File (without trailing slash)
         let item_file = fs
             .get_item(Path::new("folder/file.txt"))
             .expect("Failed to get item");
         assert_eq!(item_file.file_type, FileType::File);
         assert_eq!(item_file.name, "file.txt");
+    }
+
+    /// 暗黙的ディレクトリ（`a/b/c.txt` のみで `a/`・`a/b/` エントリ無し）の回帰テスト。
+    /// `get_item` が暗黙的ディレクトリを Directory として判定する（Issue #601）。
+    #[test]
+    fn test_get_item_implicit_directory() {
+        use crate::infrastructure::zip_provider::ZipArchiveProvider;
+        use std::io::Write;
+        use zip::write::FileOptions;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let zip_path = temp_dir.path().join("implicit.zip");
+        let file = std::fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options =
+            FileOptions::<()>::default().compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("a/b/c.txt", options).unwrap();
+        zip.write_all(b"content").unwrap();
+        zip.finish().unwrap();
+
+        let fs = ArchiveFileSystem::new(zip_path, Arc::new(ZipArchiveProvider::default()));
+
+        let item_a = fs.get_item(Path::new("a")).expect("Failed to get item 'a'");
+        assert_eq!(item_a.file_type, FileType::Directory);
+        assert_eq!(item_a.name, "a");
+
+        let item_ab = fs
+            .get_item(Path::new("a/b"))
+            .expect("Failed to get item 'a/b'");
+        assert_eq!(item_ab.file_type, FileType::Directory);
+        assert_eq!(item_ab.name, "b");
+
+        let item_file = fs
+            .get_item(Path::new("a/b/c.txt"))
+            .expect("Failed to get item 'a/b/c.txt'");
+        assert_eq!(item_file.file_type, FileType::File);
+        assert_eq!(item_file.name, "c.txt");
+
+        // 存在しないパスはエラー。
+        assert!(fs.get_item(Path::new("a/nonexistent")).is_err());
     }
 
     #[test]
