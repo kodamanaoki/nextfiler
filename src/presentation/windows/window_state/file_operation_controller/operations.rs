@@ -576,6 +576,48 @@ impl FileOperationController {
         candidate
     }
 
+    /// 右ボタンドラッグのドロップ時メニュー（#590）。コピー/移動/ショートカット作成/キャンセルを
+    /// `(screen_x, screen_y)` に表示し、選択された効果を返す（キャンセル／閉じたら `None`）。
+    /// `allow_link` が false ならショートカット項目を無効表示する。
+    pub fn show_drop_menu(
+        window: HWND,
+        screen_x: i32,
+        screen_y: i32,
+        allow_link: bool,
+    ) -> Option<DropEffectKind> {
+        use crate::presentation::components::menu_builder::MenuBuilder;
+        const ID_COPY: usize = 1;
+        const ID_MOVE: usize = 2;
+        const ID_LINK: usize = 3;
+        const ID_CANCEL: usize = 4;
+
+        let mut builder = MenuBuilder::new_popup()
+            .ok()?
+            .add_item(ID_COPY, &crate::fl!("drag-menu-copy"))
+            .add_item(ID_MOVE, &crate::fl!("drag-menu-move"));
+        builder = if allow_link {
+            builder.add_item(ID_LINK, &crate::fl!("drag-menu-shortcut"))
+        } else {
+            builder.add_disabled_item(ID_LINK, &crate::fl!("drag-menu-shortcut"))
+        };
+        let builder = builder
+            .add_separator()
+            .add_item(ID_CANCEL, &crate::fl!("drag-menu-cancel"));
+
+        let menu = builder.h_menu;
+        let cmd = builder.show_popup(window, screen_x, screen_y).ok();
+        // CreatePopupMenu で作ったメニューは破棄する。
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyMenu(menu);
+        }
+        match cmd {
+            Some(ID_COPY) => Some(DropEffectKind::Copy),
+            Some(ID_MOVE) => Some(DropEffectKind::Move),
+            Some(ID_LINK) => Some(DropEffectKind::Link),
+            _ => None,
+        }
+    }
+
     /// 内部 D&D（#587）のカーソル可否連動用。対象ビュー上の座標とソース選択から、実際に投入される
     /// ドロップ効果を判定する（投入はしない）。`evaluate_drop` が許可するなら `Some(Copy/Move)`、
     /// 不可（対象解決不可・読取専用宛先・自己/子への move・冗長 no-op）なら `None` を返す。
