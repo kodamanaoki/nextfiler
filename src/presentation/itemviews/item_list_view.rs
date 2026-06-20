@@ -1869,8 +1869,9 @@ unsafe extern "system" fn wnd_proc(
                         {
                             state.selection.select_single(grabbed);
                         }
-                        // ソースが全てローカルなら OLE ドラッグ（外部/内部とも OS が振り分け）。
-                        // 非ローカル（クラウド/アーカイブ）は CF_HDROP を作れないため手動内部 D&D。
+                        // ローカルは CF_HDROP、非ローカル（クラウド/アーカイブ）は遅延レンダリングの
+                        // 独自 IDataObject で OLE ドラッグ（外部/内部とも OS が振り分け, #597）。いずれも
+                        // 作れない場合のみ手動内部 D&D へフォールバックする。
                         if !try_begin_external_drag(hwnd, false) {
                             begin_drag(hwnd, grabbed);
                         }
@@ -2614,10 +2615,12 @@ fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R)
     }
 }
 
-/// Nextfiler → 外部ドラッグ（#589）を試みる。ソースが全てローカルなら `DoDragDrop`（モーダル）を
-/// 起動し、外部・内部いずれへのドロップも OS／登録済み `IDropTarget` に振り分けさせる。move 確定
-/// （外部ターゲットが受領・最適化 move でない）なら元ファイルを完全削除する。OLE ドラッグを行った
-/// なら `true`、非ローカルで何もしなかったら `false`（呼び出し側は手動内部 D&D へフォールバック）。
+/// Nextfiler → 外部ドラッグ（#589 / #597）を試みる。ローカルソースは `CF_HDROP` でシェル製
+/// `IDataObject`、非ローカル（クラウド/アーカイブ）は遅延レンダリングの独自 `IDataObject` で
+/// `DoDragDrop`（モーダル）を起動し、外部・内部いずれへのドロップも OS／登録済み `IDropTarget` に
+/// 振り分けさせる。外部 move 確定なら元を削除する（ローカル＝完全削除 / クラウド＝delete ジョブ）。
+/// OLE ドラッグを行ったなら `true`、何もできなければ `false`（呼び出し側は手動内部 D&D へ
+/// フォールバック）。
 fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
     // ローカルソース: `CF_HDROP`（物理パス）でシェル製 IDataObject を起動（#589）。
     if let Some(Some(paths)) = with_window_state(hwnd, |_p, state| {
