@@ -2637,9 +2637,14 @@ fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
     if let Some(Some((fs, entries))) = with_window_state(hwnd, |_p, state| {
         FileOperationController::drag_source_virtual_entries(state)
     }) {
-        crate::presentation::itemviews::virtual_data_object::run_virtual_file_drag(
+        let moved_out = crate::presentation::itemviews::virtual_data_object::run_virtual_file_drag(
             hwnd, fs, entries, right,
         );
+        if moved_out {
+            with_window_state(hwnd, |parent, state| {
+                FileOperationController::remove_moved_out_virtual_sources(state, parent);
+            });
+        }
         return true;
     }
 

@@ -37,7 +37,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop, ReleaseStgMedium,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop, ReleaseStgMedium,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
@@ -528,10 +528,15 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
 
 /// 非ローカルソース（クラウド／アーカイブ）の選択エントリで `DoDragDrop` を起動する（モーダル）。
 ///
-/// `dwOKEffects` に move を含めるのは内部ドロップ（`handle_internal_drop`）のクロス FS move を
-/// 成立させるため（OLE はターゲット効果を `dwOKEffects` でマスクするため COPY だけだと move が
-/// NONE になる）。外部アプリへの move 完了時の元削除は Phase 4 で対応する。戻り値は「外部 move
-/// 完了につき元を削除すべきか」で、現状は常に `false`。
+/// `dwOKEffects` に move を含めるのは書き込み可能なソース（クラウド）だけ。これは内部ドロップ
+/// （`handle_internal_drop`）のクロス FS move を成立させ（OLE はターゲット効果を `dwOKEffects` で
+/// マスクするため COPY だけだと move が NONE になる）、かつ外部 move 後の元削除を可能にするため。
+/// 読み取り専用ソース（アーカイブ）は COPY 固定。
+///
+/// 戻り値は「外部 move 完了につき元を削除すべきか」。ドロップ先が `CFSTR_PERFORMEDDROPEFFECT` で
+/// 通知した実効果を最優先し、`MOVE`（通常 move＝ターゲットがコピー済みで source 削除が必要）かつ
+/// 書き込み可能ソースのときだけ `true`。内部ドロップは `ExternalDropTarget` が `COPY` を返し
+/// performed を設定しない（`handle_internal_drop` が move 時に元削除済み）ため `false`。
 pub fn run_virtual_file_drag(
     hwnd: HWND,
     fs: Arc<dyn FileSystem>,
@@ -542,13 +547,29 @@ pub fn run_virtual_file_drag(
     if entries.is_empty() {
         return false;
     }
+    let allow_move = fs.as_writable().is_some();
     let obj = VirtualFileDataObject::new(fs, entries);
+    let performed = obj.performed_effect.clone();
     let data: IDataObject = obj.into();
     let source = crate::presentation::itemviews::drag_source::make_drop_source(right);
 
+    let ok_effects = if allow_move {
+        DROPEFFECT_COPY | DROPEFFECT_MOVE
+    } else {
+        DROPEFFECT_COPY
+    };
     let mut effect = DROPEFFECT_NONE;
-    let _ = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE, &mut effect) };
-    false
+    let _ = unsafe { DoDragDrop(&data, &source, ok_effects, &mut effect) };
+
+    // performed（ターゲットが SetData で通知した権威ある実効果）を最優先し、無ければ DoDragDrop の
+    // 返却効果にフォールバックする。
+    let performed = performed.load(Ordering::SeqCst);
+    let effective = if performed != DROPEFFECT_NONE.0 {
+        DROPEFFECT(performed)
+    } else {
+        effect
+    };
+    allow_move && effective == DROPEFFECT_MOVE
 }
 
 #[cfg(test)]

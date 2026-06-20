@@ -917,6 +917,25 @@ impl FileOperationController {
         Ok(())
     }
 
+    /// 非ローカル（クラウド）→ 外部アプリへの move 完了後の元削除（#597 Phase 4）。ソースは
+    /// アクティブペインの選択（top-level）。書き込み可能 FS のときだけ、標準の delete ジョブ
+    /// （FS-aware・非同期・Undo 連携）へ投入する。読み取り専用（アーカイブ）は何もしない（コピー固定）。
+    pub fn remove_moved_out_virtual_sources(state: &mut WindowState, window: HWND) {
+        let active_index = state.ui.pane_manager.active_pane_index;
+        let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+        if src_fs.as_writable().is_none() {
+            return;
+        }
+        let items = Self::get_selected_items(state);
+        if items.is_empty() {
+            return;
+        }
+        let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+        let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
+        state.ui.current_op_label = Some(crate::fl!("progress-operation-move"));
+        Self::submit_delete(state, paths, names, src_fs, window);
+    }
+
     /// 外部 move 完了後の元ファイル除去（#589）。ユーザー設定どおり **完全削除**（ごみ箱を介さない）
     /// で、move されてソースに残った原本を消す。ソースはローカル限定（`drag_source_local_paths`
     /// で保証）のため `std::fs` で直接削除する。失敗はログのみ（表示は監視による自動 refresh に委ねる）。
