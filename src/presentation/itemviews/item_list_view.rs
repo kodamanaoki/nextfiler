@@ -2637,15 +2637,29 @@ fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
     // 非ローカルソース（クラウド／アーカイブ・ファイルのみ）: 遅延レンダリングの独自 IDataObject を
     // 起動（#597）。内部ペインへのドロップは ExternalDropTarget が自インスタンス由来と認識して
     // クロス FS 転送へ合流する。
-    if let Some(Some((fs, entries))) = with_window_state(hwnd, |_p, state| {
-        FileOperationController::drag_source_virtual_entries(state)
-    }) {
+    if let Some((main_hwnd, Some((fs, entries, items)))) =
+        with_window_state(hwnd, |parent, state| {
+            (
+                parent,
+                FileOperationController::drag_source_virtual_entries(state),
+            )
+        })
+    {
+        // move_sources（top-level）は外部 move 完了時の元削除対象。非同期転送なら EndOperation が
+        // WM_APP_VIRTUAL_MOVE_DELETE を投函し、同期フォールバックなら戻り値 true でここで投入する。
+        let fallback_fs = fs.clone();
+        let fallback_items = items.clone();
         let moved_out = crate::presentation::itemviews::virtual_data_object::run_virtual_file_drag(
-            hwnd, fs, entries, right,
+            main_hwnd, fs, entries, items, right,
         );
         if moved_out {
             with_window_state(hwnd, |parent, state| {
-                FileOperationController::remove_moved_out_virtual_sources(state, parent);
+                FileOperationController::submit_virtual_move_delete(
+                    state,
+                    parent,
+                    fallback_fs,
+                    fallback_items,
+                );
             });
         }
         return true;

@@ -611,6 +611,18 @@ pub unsafe fn handle(
             }
             return Some(LRESULT(0));
         }
+        crate::presentation::itemviews::virtual_data_object::WM_APP_VIRTUAL_MOVE_DELETE => {
+            if !state_ptr.is_null() {
+                unsafe {
+                    FileOperationController::handle_virtual_move_delete(
+                        &mut *state_ptr,
+                        hwnd,
+                        lparam.0,
+                    );
+                }
+            }
+            return Some(LRESULT(0));
+        }
         _ => {}
     }
 

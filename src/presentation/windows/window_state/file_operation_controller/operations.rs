@@ -854,11 +854,13 @@ impl FileOperationController {
     ///
     /// フォルダは配下を再帰列挙し、ディレクトリ記述子＋相対パス付きファイル記述子へ平坦化する
     /// （Phase 3）。列挙に失敗したら `None`（呼び出し側は手動内部 D&D へフォールバック）。
+    #[allow(clippy::type_complexity)]
     pub fn drag_source_virtual_entries(
         state: &WindowState,
     ) -> Option<(
         std::sync::Arc<dyn crate::domain::FileSystem>,
         Vec<crate::presentation::itemviews::virtual_data_object::VirtualEntry>,
+        Vec<(PathBuf, String)>,
     )> {
         let active_index = state.ui.pane_manager.active_pane_index;
         let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
@@ -870,13 +872,14 @@ impl FileOperationController {
             return None;
         }
         let mut entries = Vec::with_capacity(items.len());
-        for (path, name) in items {
-            Self::collect_virtual_entries(src_fs.as_ref(), &path, &name, &mut entries).ok()?;
+        for (path, name) in &items {
+            Self::collect_virtual_entries(src_fs.as_ref(), path, name, &mut entries).ok()?;
         }
         if entries.is_empty() {
             return None;
         }
-        Some((src_fs, entries))
+        // items は外部 move 完了時の元削除対象（top-level）として呼び出し側へ返す。
+        Some((src_fs, entries, items))
     }
 
     /// 1 つの選択エントリ（`path` / ドラッグ内相対名 `rel_name`）を遅延レンダリング用エントリへ
@@ -917,23 +920,41 @@ impl FileOperationController {
         Ok(())
     }
 
-    /// 非ローカル（クラウド）→ 外部アプリへの move 完了後の元削除（#597 Phase 4）。ソースは
-    /// アクティブペインの選択（top-level）。書き込み可能 FS のときだけ、標準の delete ジョブ
-    /// （FS-aware・非同期・Undo 連携）へ投入する。読み取り専用（アーカイブ）は何もしない（コピー固定）。
-    pub fn remove_moved_out_virtual_sources(state: &mut WindowState, window: HWND) {
-        let active_index = state.ui.pane_manager.active_pane_index;
-        let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
-        if src_fs.as_writable().is_none() {
-            return;
-        }
-        let items = Self::get_selected_items(state);
-        if items.is_empty() {
+    /// 非ローカル（クラウド）→ 外部アプリへの move 完了後の元削除（#597 Phase 4）。書き込み可能
+    /// FS のときだけ、標準の delete ジョブ（FS-aware・非同期・Undo 連携）へ投入する。読み取り専用
+    /// （アーカイブ）は何もしない（コピー固定）。`items` はドラッグ起動時に確定した top-level。
+    ///
+    /// 同期フォールバック経路（`run_virtual_file_drag` が true）と、非同期転送完了の
+    /// `WM_APP_VIRTUAL_MOVE_DELETE` 経路の両方から呼ばれる。
+    pub fn submit_virtual_move_delete(
+        state: &mut WindowState,
+        window: HWND,
+        src_fs: std::sync::Arc<dyn crate::domain::FileSystem>,
+        items: Vec<(PathBuf, String)>,
+    ) {
+        if src_fs.as_writable().is_none() || items.is_empty() {
             return;
         }
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
         state.ui.current_op_label = Some(crate::fl!("progress-operation-move"));
         Self::submit_delete(state, paths, names, src_fs, window);
+    }
+
+    /// `WM_APP_VIRTUAL_MOVE_DELETE`（非同期転送完了からの元削除要求）のハンドラ。`lparam` は
+    /// `Box<VirtualMoveDeletePayload>` の生ポインタ（投函側が `Box::into_raw` で所有権を渡す）。
+    pub fn handle_virtual_move_delete(state: &mut WindowState, window: HWND, lparam: isize) {
+        if lparam == 0 {
+            return;
+        }
+        // SAFETY: lparam は投函側（EndOperation）の Box::into_raw による有効な非ヌルポインタ。
+        let payload = unsafe {
+            Box::from_raw(
+                lparam
+                    as *mut crate::presentation::itemviews::virtual_data_object::VirtualMoveDeletePayload,
+            )
+        };
+        Self::submit_virtual_move_delete(state, window, payload.fs, payload.items);
     }
 
     /// 外部 move 完了後の元ファイル除去（#589）。ユーザー設定どおり **完全削除**（ごみ箱を介さない）

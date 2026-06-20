@@ -264,14 +264,38 @@ impl IStream_Impl for ReadStream_Impl {
 
 // ===================== IDataObject（仮想ファイルの記述子＋本体供給） =====================
 
+/// 非ローカル→外部 move 完了後の元削除要求のペイロード（`WM_APP_VIRTUAL_MOVE_DELETE`）。
+/// `EndOperation`（非同期転送完了）がワーカースレッドから投函し、UI スレッドのハンドラが
+/// `submit_delete` で FS-aware・Undo 連携の削除を投入する。
+pub struct VirtualMoveDeletePayload {
+    pub fs: Arc<dyn FileSystem>,
+    /// 削除対象の top-level（path, 表示名）。ドラッグ起動時に確定（後続の選択変更に影響されない）。
+    pub items: Vec<(PathBuf, String)>,
+}
+
+/// 非ローカル→外部 move 完了後の元削除要求メッセージ（#597）。
+pub const WM_APP_VIRTUAL_MOVE_DELETE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
+    + crate::presentation::constants::msg::WM_APP_OFFSET_VIRTUAL_MOVE_DELETE;
+
 /// 非ローカルソースを外部へ供給する独自 `IDataObject`。`CFSTR_FILEDESCRIPTORW` と
 /// `CFSTR_FILECONTENTS` のみを生成し、ドラッグ画像等のヘルパー書き込み（`SetData`）は受理して
 /// 破棄する。`performed_effect` はドロップ先が `CFSTR_PERFORMEDDROPEFFECT` で通知した実効果
 /// （move 判定用, Phase 4）。
+///
+/// `IDataObjectAsyncCapability` で非同期転送を有効化（`async_mode` 既定 true）するため、ドロップ
+/// 完了（`DoDragDrop` 復帰）後も `GetData`/`open_read` がワーカースレッドで継続し得る。よって外部
+/// move の元削除は転送中の読み取りと衝突しないよう `EndOperation` まで遅延し、`main_hwnd` へ
+/// `WM_APP_VIRTUAL_MOVE_DELETE` を投函して UI スレッドに委ねる。
 #[implement(IDataObject, IDataObjectAsyncCapability)]
 struct VirtualFileDataObject {
     fs: Arc<dyn FileSystem>,
     entries: Arc<Vec<VirtualEntry>>,
+    /// 外部 move 完了時の削除対象 top-level（path, 表示名）。
+    move_sources: Vec<(PathBuf, String)>,
+    /// 削除要求の投函先メインウィンドウ（`WindowState` を持つ）。`HWND` は Send でないため isize で保持。
+    main_hwnd: isize,
+    /// 書き込み可能ソースか（move 元削除が可能か）。読み取り専用アーカイブは false。
+    allow_move: bool,
     cf_filedescriptor: u16,
     cf_filecontents: u16,
     cf_performed: u16,
@@ -279,21 +303,76 @@ struct VirtualFileDataObject {
     performed_effect: Arc<AtomicU32>,
     async_mode: AtomicBool,
     in_operation: AtomicBool,
+    /// `StartOperation` が呼ばれた（＝ドロップ先が非同期転送を採用した）か。`run_virtual_file_drag`
+    /// が `DoDragDrop` 復帰後に参照し、true なら元削除を `EndOperation` に委ねる。
+    async_started: Arc<AtomicBool>,
+    /// 元削除要求を二重投函しないためのガード。
+    delete_posted: AtomicBool,
 }
 
 impl VirtualFileDataObject {
-    fn new(fs: Arc<dyn FileSystem>, entries: Vec<VirtualEntry>) -> Self {
+    fn new(
+        fs: Arc<dyn FileSystem>,
+        entries: Vec<VirtualEntry>,
+        move_sources: Vec<(PathBuf, String)>,
+        main_hwnd: HWND,
+        allow_move: bool,
+    ) -> Self {
         let reg = |s: PCWSTR| unsafe { RegisterClipboardFormatW(s) } as u16;
         Self {
             fs,
             entries: Arc::new(entries),
+            move_sources,
+            main_hwnd: main_hwnd.0 as isize,
+            allow_move,
             cf_filedescriptor: reg(CFSTR_FILEDESCRIPTORW),
             cf_filecontents: reg(CFSTR_FILECONTENTS),
             cf_performed: reg(w!("Performed DropEffect")),
             cf_marker: reg(VIRTUAL_SOURCE_FORMAT),
             performed_effect: Arc::new(AtomicU32::new(DROPEFFECT_NONE.0)),
-            async_mode: AtomicBool::new(false),
+            // 非同期転送を広告し、ドロップ先（Explorer 等）にワーカースレッドで本体を引かせて
+            // `DoDragDrop` を即時復帰させる（UI スレッドを固めない, #597 主目的）。
+            async_mode: AtomicBool::new(true),
             in_operation: AtomicBool::new(false),
+            async_started: Arc::new(AtomicBool::new(false)),
+            delete_posted: AtomicBool::new(false),
+        }
+    }
+
+    /// 外部 move 完了時、転送が完了した `EndOperation` の時点で元削除要求を UI スレッドへ投函する。
+    /// 二重投函はガードし、書き込み可能ソース・move 効果・削除対象ありのときだけ送る。
+    fn post_move_delete_if_needed(&self, effective: u32) {
+        if !self.allow_move
+            || effective & DROPEFFECT_MOVE.0 == 0
+            || self.move_sources.is_empty()
+            || self.main_hwnd == 0
+        {
+            return;
+        }
+        if self
+            .delete_posted
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let payload = Box::new(VirtualMoveDeletePayload {
+            fs: self.fs.clone(),
+            items: self.move_sources.clone(),
+        });
+        let ptr = Box::into_raw(payload);
+        unsafe {
+            if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(HWND(self.main_hwnd as *mut _)),
+                WM_APP_VIRTUAL_MOVE_DELETE,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(ptr as isize),
+            )
+            .is_err()
+            {
+                // 投函失敗時はリークを防ぐため所有権を回収する。
+                drop(Box::from_raw(ptr));
+            }
         }
     }
 }
@@ -520,6 +599,9 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
         _pbcreserved: Ref<windows::Win32::System::Com::IBindCtx>,
     ) -> WinResult<()> {
         self.in_operation.store(true, Ordering::SeqCst);
+        // 非同期転送が採用された印。run_virtual_file_drag が DoDragDrop 復帰後に参照し、
+        // 元削除を EndOperation 側へ委ねる（即時削除しない）。
+        self.async_started.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -529,11 +611,22 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
 
     fn EndOperation(
         &self,
-        _hresult: HRESULT,
+        hresult: HRESULT,
         _pbcreserved: Ref<windows::Win32::System::Com::IBindCtx>,
-        _dweffects: u32,
+        dweffects: u32,
     ) -> WinResult<()> {
         self.in_operation.store(false, Ordering::SeqCst);
+        // 転送完了後（本体読み取りが終わってから）に外部 move の元削除を投函する。実効果は
+        // performed（権威ある通知）を最優先し、無ければ EndOperation の dwEffects を使う。
+        if hresult.is_ok() {
+            let performed = self.performed_effect.load(Ordering::SeqCst);
+            let effective = if performed != DROPEFFECT_NONE.0 {
+                performed
+            } else {
+                dweffects
+            };
+            self.post_move_delete_if_needed(effective);
+        }
         Ok(())
     }
 }
@@ -545,23 +638,28 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
 /// マスクするため COPY だけだと move が NONE になる）、かつ外部 move 後の元削除を可能にするため。
 /// 読み取り専用ソース（アーカイブ）は COPY 固定。
 ///
-/// 戻り値は「外部 move 完了につき元を削除すべきか」。ドロップ先が `CFSTR_PERFORMEDDROPEFFECT` で
-/// 通知した実効果を最優先し、`MOVE`（通常 move＝ターゲットがコピー済みで source 削除が必要）かつ
-/// 書き込み可能ソースのときだけ `true`。内部ドロップは `ExternalDropTarget` が `COPY` を返し
-/// performed を設定しない（`handle_internal_drop` が move 時に元削除済み）ため `false`。
+/// `main_hwnd` は `WindowState` を持つメインウィンドウ（非同期転送完了時の元削除要求の投函先）。
+/// `move_sources` は外部 move 完了時に削除する top-level（path, 表示名）。
+///
+/// 戻り値は「**同期フォールバック**で呼び出し側が即時に元削除すべきか」。非同期転送が採用された
+/// （`StartOperation` が呼ばれた）場合は元削除を `EndOperation` に委ねるため常に `false`。ドロップ先
+/// が非同期を採らず同期ドロップになった場合のみ、`DoDragDrop` 復帰時点で転送は完了済みなので、
+/// 書き込み可能ソース・MOVE のとき `true` を返す。内部ドロップは `ExternalDropTarget` が `COPY` を
+/// 返し performed を設定しない（`handle_internal_drop` が move 時に元削除済み）ため `false`。
 pub fn run_virtual_file_drag(
-    hwnd: HWND,
+    main_hwnd: HWND,
     fs: Arc<dyn FileSystem>,
     entries: Vec<VirtualEntry>,
+    move_sources: Vec<(PathBuf, String)>,
     right: bool,
 ) -> bool {
-    let _ = hwnd;
     if entries.is_empty() {
         return false;
     }
     let allow_move = fs.as_writable().is_some();
-    let obj = VirtualFileDataObject::new(fs, entries);
+    let obj = VirtualFileDataObject::new(fs, entries, move_sources, main_hwnd, allow_move);
     let performed = obj.performed_effect.clone();
+    let async_started = obj.async_started.clone();
     let data: IDataObject = obj.into();
     let source = crate::presentation::itemviews::drag_source::make_drop_source(right);
 
@@ -573,8 +671,13 @@ pub fn run_virtual_file_drag(
     let mut effect = DROPEFFECT_NONE;
     let _ = unsafe { DoDragDrop(&data, &source, ok_effects, &mut effect) };
 
-    // performed（ターゲットが SetData で通知した権威ある実効果）を最優先し、無ければ DoDragDrop の
-    // 返却効果にフォールバックする。
+    // 非同期転送が採用されたら元削除は EndOperation が遅延実行する（転送中の読み取りと衝突させない）。
+    if async_started.load(Ordering::SeqCst) {
+        return false;
+    }
+
+    // 同期フォールバック: DoDragDrop 復帰時点で転送は完了済み。performed（権威ある通知）を最優先し、
+    // 無ければ DoDragDrop の返却効果にフォールバックして move 判定する。
     let performed = performed.load(Ordering::SeqCst);
     let effective = if performed != DROPEFFECT_NONE.0 {
         DROPEFFECT(performed)
