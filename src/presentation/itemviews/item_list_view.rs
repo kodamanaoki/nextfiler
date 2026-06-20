@@ -2619,17 +2619,31 @@ fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R)
 /// （外部ターゲットが受領・最適化 move でない）なら元ファイルを完全削除する。OLE ドラッグを行った
 /// なら `true`、非ローカルで何もしなかったら `false`（呼び出し側は手動内部 D&D へフォールバック）。
 fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
-    let Some(Some(paths)) = with_window_state(hwnd, |_p, state| {
+    // ローカルソース: `CF_HDROP`（物理パス）でシェル製 IDataObject を起動（#589）。
+    if let Some(Some(paths)) = with_window_state(hwnd, |_p, state| {
         FileOperationController::drag_source_local_paths(state)
-    }) else {
-        return false;
-    };
-    let needs_delete =
-        crate::presentation::itemviews::drag_source::run_file_drag(hwnd, &paths, right);
-    if needs_delete {
-        FileOperationController::remove_moved_out_sources(&paths);
+    }) {
+        let needs_delete =
+            crate::presentation::itemviews::drag_source::run_file_drag(hwnd, &paths, right);
+        if needs_delete {
+            FileOperationController::remove_moved_out_sources(&paths);
+        }
+        return true;
     }
-    true
+
+    // 非ローカルソース（クラウド／アーカイブ・ファイルのみ）: 遅延レンダリングの独自 IDataObject を
+    // 起動（#597）。内部ペインへのドロップは ExternalDropTarget が自インスタンス由来と認識して
+    // クロス FS 転送へ合流する。
+    if let Some(Some((fs, entries))) = with_window_state(hwnd, |_p, state| {
+        FileOperationController::drag_source_virtual_entries(state)
+    }) {
+        crate::presentation::itemviews::virtual_data_object::run_virtual_file_drag(
+            hwnd, fs, entries, right,
+        );
+        return true;
+    }
+
+    false
 }
 
 /// 右ボタンドラッグの保留中（`WM_RBUTTONDOWN` で立てた状態）に呼ばれ、閾値を超えていれば右ドラッグを

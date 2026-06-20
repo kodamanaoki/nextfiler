@@ -10,7 +10,7 @@
 //! 対象ビューへ送って駆動する。ドラッグ中のカーソルは OLE 既定（返した `DROPEFFECT` に追従して
 //! コピー／移動／禁止が自動表示される）に委ねるため、自前のカーソル制御は行わない。
 
-use crate::presentation::components::specs::DropEffectKind;
+use crate::presentation::components::specs::{DropEffectKind, PendingDrop};
 use crate::presentation::itemviews::item_list_view::{
     send_external_drag_leave, send_external_drag_over,
 };
@@ -51,6 +51,10 @@ pub struct ExternalDropTarget {
     /// `MK_RBUTTON` を見たら立てる。`Drop` でこれが立っていればコピー/移動/ショートカットのメニューを
     /// 出す。`DragLeave`/`Drop` 完了で false へ戻す。
     right_drag: std::cell::Cell<bool>,
+    /// このドラッグが「Nextfiler 自身が起こした仮想ファイルドラッグ」（クラウド/アーカイブ→外部,
+    /// #597）か。`CF_HDROP` が無く実体パスを持たないため、内部ペインへのドロップ時はソースを
+    /// アクティブペインの選択として `handle_internal_drop`（クロス FS 転送）へ合流させる。
+    virtual_drag: std::cell::Cell<bool>,
 }
 
 impl ExternalDropTarget {
@@ -63,6 +67,7 @@ impl ExternalDropTarget {
             paths: RefCell::new(Vec::new()),
             helper,
             right_drag: std::cell::Cell::new(false),
+            virtual_drag: std::cell::Cell::new(false),
         }
     }
 
@@ -83,6 +88,53 @@ impl ExternalDropTarget {
         unsafe {
             *pdweffect = effect;
         }
+    }
+
+    /// 自インスタンス由来の仮想ドラッグ（#597）の内部ドロップを確定する。ソース＝アクティブペインの
+    /// 選択、宛先＝ドロップ座標のターゲット。効果は左ドラッグなら修飾キー、右ドラッグならドロップ時
+    /// メニューで決め、`handle_internal_drop`（クロス FS 転送）へ合流する。投入したら `true`。
+    fn submit_virtual_internal_drop(
+        &self,
+        client: POINT,
+        pt: &POINTL,
+        right: bool,
+        ctrl: bool,
+        shift: bool,
+    ) -> bool {
+        let effect: Option<DropEffectKind> = if right {
+            let allow_link = self
+                .with_state(|_p, state| {
+                    FileOperationController::drop_effect_at(
+                        state, self.view, client.x, client.y, true, true,
+                    )
+                    .is_some()
+                })
+                .unwrap_or(false);
+            unsafe { GetParent(self.view) }
+                .ok()
+                .and_then(|p| FileOperationController::show_drop_menu(p, pt.x, pt.y, allow_link))
+        } else {
+            // 修飾キーから内部 D&D と同じ判定（可否・既定 move/copy を含む）で効果を求める。
+            self.with_state(|_p, state| {
+                FileOperationController::drop_effect_at(
+                    state, self.view, client.x, client.y, ctrl, shift,
+                )
+            })
+            .flatten()
+        };
+        let Some(effect) = effect else {
+            return false;
+        };
+        self.with_state(|parent, state| {
+            let drop = PendingDrop {
+                target: self.view,
+                x: client.x,
+                y: client.y,
+                effect,
+            };
+            FileOperationController::handle_internal_drop(state, parent, drop);
+        })
+        .is_some()
     }
 
     /// スクリーン座標の `POINTL` を、登録先ビューのクライアント座標へ変換する。
@@ -110,12 +162,20 @@ impl ExternalDropTarget {
             self.right_drag.set(true);
         }
         let client = self.to_client(pt);
+        let virtual_drag = self.virtual_drag.get();
         let paths = self.paths.borrow();
 
+        // 自インスタンス由来の仮想ドラッグ（#597）はソースがアクティブペインの選択。物理パスが無いため
+        // `drop_effect_at`（内部 D&D と同じ active-pane ソース判定）を使う。それ以外は `CF_HDROP` の
+        // ローカルパスをソースとする外部ドロップ判定。
         let effect = self.with_state(|_parent, state| {
-            FileOperationController::external_drop_effect_at(
-                state, self.view, client.x, client.y, ctrl, shift, &paths,
-            )
+            if virtual_drag {
+                FileOperationController::drop_effect_at(state, self.view, client.x, client.y, ctrl, shift)
+            } else {
+                FileOperationController::external_drop_effect_at(
+                    state, self.view, client.x, client.y, ctrl, shift, &paths,
+                )
+            }
         });
 
         // 可否に依らず毎回ドラッグ位置を対象へ通知する（不可でも端の自動スクロールを継続させるため,
@@ -182,7 +242,16 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         let data: Option<&IDataObject> = pdataobj.ok().ok();
-        let paths = data.map(extract_hdrop_paths).unwrap_or_default();
+        // 自インスタンス由来の仮想ドラッグ（#597）はソースをアクティブペインの選択に切り替える。
+        let is_virtual = data
+            .map(crate::presentation::itemviews::virtual_data_object::is_own_virtual_drag)
+            .unwrap_or(false);
+        self.virtual_drag.set(is_virtual);
+        let paths = if is_virtual {
+            Vec::new()
+        } else {
+            data.map(extract_hdrop_paths).unwrap_or_default()
+        };
         *self.paths.borrow_mut() = paths;
         let effect = self.update_effect(grfkeystate, pt, pdweffect);
         if let (Some(helper), Some(data)) = (&self.helper, data) {
@@ -213,6 +282,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
     fn DragLeave(&self) -> windows::core::Result<()> {
         self.paths.borrow_mut().clear();
         self.right_drag.set(false);
+        self.virtual_drag.set(false);
         send_external_drag_leave(self.view);
         if let Some(helper) = &self.helper {
             unsafe {
@@ -231,6 +301,7 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
     ) -> windows::core::Result<()> {
         let client = self.to_client(pt);
         let right = self.right_drag.replace(false);
+        let virtual_drag = self.virtual_drag.replace(false);
 
         // ドラッグ画像の描画を先に終了させる（右ドラッグのメニュー表示前にゴーストを消す）。
         if let (Some(helper), Some(data)) = (&self.helper, pdataobj.ok().ok()) {
@@ -238,6 +309,23 @@ impl IDropTarget_Impl for ExternalDropTarget_Impl {
             unsafe {
                 let _ = helper.Drop(data, &p, DROPEFFECT_COPY);
             }
+        }
+
+        // 自インスタンス由来の仮想ドラッグ（#597）の内部ドロップ: 物理パスが無いため遅延レンダリング
+        // ではなく、ソース＝アクティブペインの選択として既存のクロス FS 転送（`handle_internal_drop`）
+        // へ合流させる。
+        if virtual_drag {
+            let ctrl = grfkeystate.0 & MK_CONTROL.0 != 0;
+            let shift = grfkeystate.0 & MK_SHIFT.0 != 0;
+            let submitted = self.submit_virtual_internal_drop(client, pt, right, ctrl, shift);
+            let effect = if submitted {
+                DROPEFFECT_COPY
+            } else {
+                DROPEFFECT_NONE
+            };
+            self.write_effect(pdweffect, effect);
+            send_external_drag_leave(self.view);
+            return Ok(());
         }
 
         // 効果の決定: 右ドラッグはドロップ時メニュー、左ドラッグは修飾キー。メニューが返した効果を

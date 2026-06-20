@@ -848,6 +848,47 @@ impl FileOperationController {
         Some(items.into_iter().map(|(p, _)| p).collect())
     }
 
+    /// 非ローカル（クラウド／アーカイブ）→ 外部ドラッグ（#597）のソース。選択が非ローカル FS の
+    /// ときだけ、遅延レンダリング用エントリ群（FS と各ファイルのパス・表示名・サイズ）を返す。
+    /// ローカルは `CF_HDROP` 経路（`drag_source_local_paths`）が担うため対象外（`None`）。
+    ///
+    /// Phase 2 はファイルのみ。フォルダが選択に含まれる場合は `None` を返し、呼び出し側は手動内部
+    /// D&D（#587, フォルダの内部移動が可能）へフォールバックする（フォルダの外部ドラッグは Phase 3）。
+    pub fn drag_source_virtual_entries(
+        state: &WindowState,
+    ) -> Option<(
+        std::sync::Arc<dyn crate::domain::FileSystem>,
+        Vec<crate::presentation::itemviews::virtual_data_object::VirtualEntry>,
+    )> {
+        use crate::domain::FileType;
+        use crate::presentation::itemviews::virtual_data_object::VirtualEntry;
+
+        let active_index = state.ui.pane_manager.active_pane_index;
+        let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+        if is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref()) {
+            return None;
+        }
+        let items = Self::get_selected_items(state);
+        if items.is_empty() {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(items.len());
+        for (path, name) in items {
+            let item = src_fs.get_item(&path).ok()?;
+            if matches!(item.file_type, FileType::Directory) {
+                // フォルダは Phase 3 まで外部ドラッグ非対応。手動内部 D&D へ委ねる。
+                return None;
+            }
+            entries.push(VirtualEntry {
+                path,
+                rel_name: name,
+                size: item.size,
+                is_dir: false,
+            });
+        }
+        Some((src_fs, entries))
+    }
+
     /// 外部 move 完了後の元ファイル除去（#589）。ユーザー設定どおり **完全削除**（ごみ箱を介さない）
     /// で、move されてソースに残った原本を消す。ソースはローカル限定（`drag_source_local_paths`
     /// で保証）のため `std::fs` で直接削除する。失敗はログのみ（表示は監視による自動 refresh に委ねる）。

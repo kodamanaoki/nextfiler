@@ -37,14 +37,50 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
-    DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, ReleaseStgMedium,
+    DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, DoDragDrop, ReleaseStgMedium,
 };
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
     CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE,
     FILEDESCRIPTORW, IDataObjectAsyncCapability, IDataObjectAsyncCapability_Impl,
     SHCreateStdEnumFmtEtc,
 };
-use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result as WinResult, implement};
+use windows::core::{BOOL, HRESULT, PCWSTR, Ref, Result as WinResult, implement, w};
+
+/// 「Nextfiler 自身が起こした仮想ドラッグ」を識別する私的クリップボード形式。内部ペインへ
+/// ドロップされたとき、ドロップ先（[`super::external_drop_target`]）が遅延レンダリングではなく
+/// 効率的なクロス FS 転送（`handle_internal_drop`）へ合流できるよう、データには自プロセス ID を
+/// 載せて同一インスタンス由来かを確認する。
+const VIRTUAL_SOURCE_FORMAT: PCWSTR = w!("NextfilerVirtualSource");
+
+/// 渡された `IDataObject` が「このプロセス自身の」仮想ファイルドラッグか判定する。マーカー形式の
+/// データ（自プロセス ID）が現在のプロセス ID と一致するときだけ `true`。別アプリ／別インスタンスの
+/// 仮想ファイルドラッグでは `false`（アクティブペインをソースに誤用しないため）。
+pub fn is_own_virtual_drag(data: &IDataObject) -> bool {
+    let cf = unsafe { RegisterClipboardFormatW(VIRTUAL_SOURCE_FORMAT) } as u16;
+    let fmt = FORMATETC {
+        cfFormat: cf,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    unsafe {
+        let Ok(mut medium) = data.GetData(&fmt) else {
+            return false;
+        };
+        let p = GlobalLock(medium.u.hGlobal) as *const u32;
+        let same = if p.is_null() {
+            false
+        } else {
+            let pid = *p;
+            let _ = GlobalUnlock(medium.u.hGlobal);
+            pid == GetCurrentProcessId()
+        };
+        ReleaseStgMedium(&mut medium);
+        same
+    }
+}
 
 /// ドラッグするエントリ 1 件のメタ情報。`FILEGROUPDESCRIPTORW` の 1 記述子に対応する。
 #[derive(Clone, Debug)]
@@ -239,6 +275,7 @@ struct VirtualFileDataObject {
     cf_filedescriptor: u16,
     cf_filecontents: u16,
     cf_performed: u16,
+    cf_marker: u16,
     performed_effect: Arc<AtomicU32>,
     async_mode: AtomicBool,
     in_operation: AtomicBool,
@@ -252,7 +289,8 @@ impl VirtualFileDataObject {
             entries: Arc::new(entries),
             cf_filedescriptor: reg(CFSTR_FILEDESCRIPTORW),
             cf_filecontents: reg(CFSTR_FILECONTENTS),
-            cf_performed: reg(windows::core::w!("Performed DropEffect")),
+            cf_performed: reg(w!("Performed DropEffect")),
+            cf_marker: reg(VIRTUAL_SOURCE_FORMAT),
             performed_effect: Arc::new(AtomicU32::new(DROPEFFECT_NONE.0)),
             async_mode: AtomicBool::new(false),
             in_operation: AtomicBool::new(false),
@@ -357,6 +395,11 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
                 .map_err(|_| windows::core::Error::from(E_FAIL))?;
             let stream: IStream = ReadStream::new(reader, entry.size).into();
             Ok(istream_medium(stream))
+        } else if f.cfFormat == self.cf_marker && f.tymed & TYMED_HGLOBAL.0 as u32 != 0 {
+            // 自インスタンス識別用に自プロセス ID を載せる（内部ドロップ判定用）。
+            let pid = unsafe { GetCurrentProcessId() };
+            let h = unsafe { alloc_hglobal(&pid.to_ne_bytes())? };
+            Ok(hglobal_medium(h))
         } else {
             Err(DV_E_FORMATETC.into())
         }
@@ -370,7 +413,12 @@ impl IDataObject_Impl for VirtualFileDataObject_Impl {
         let f = unsafe { &*pformatetc };
         let descr = f.cfFormat == self.cf_filedescriptor && f.tymed & TYMED_HGLOBAL.0 as u32 != 0;
         let cont = f.cfFormat == self.cf_filecontents && f.tymed & TYMED_ISTREAM.0 as u32 != 0;
-        if descr || cont { S_OK } else { S_FALSE }
+        let marker = f.cfFormat == self.cf_marker && f.tymed & TYMED_HGLOBAL.0 as u32 != 0;
+        if descr || cont || marker {
+            S_OK
+        } else {
+            S_FALSE
+        }
     }
 
     fn GetCanonicalFormatEtc(
@@ -479,8 +527,11 @@ impl IDataObjectAsyncCapability_Impl for VirtualFileDataObject_Impl {
 }
 
 /// 非ローカルソース（クラウド／アーカイブ）の選択エントリで `DoDragDrop` を起動する（モーダル）。
-/// Phase 1 はコピーのみ（`DROPEFFECT_COPY`）。戻り値は「move 完了につき元を削除すべきか」で、
-/// 現状は常に `false`（Phase 4 で move 対応）。
+///
+/// `dwOKEffects` に move を含めるのは内部ドロップ（`handle_internal_drop`）のクロス FS move を
+/// 成立させるため（OLE はターゲット効果を `dwOKEffects` でマスクするため COPY だけだと move が
+/// NONE になる）。外部アプリへの move 完了時の元削除は Phase 4 で対応する。戻り値は「外部 move
+/// 完了につき元を削除すべきか」で、現状は常に `false`。
 pub fn run_virtual_file_drag(
     hwnd: HWND,
     fs: Arc<dyn FileSystem>,
@@ -496,7 +547,7 @@ pub fn run_virtual_file_drag(
     let source = crate::presentation::itemviews::drag_source::make_drop_source(right);
 
     let mut effect = DROPEFFECT_NONE;
-    let _ = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
+    let _ = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE, &mut effect) };
     false
 }
 
