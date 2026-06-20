@@ -125,6 +125,11 @@ fn handle_selection_changed(state: &mut WindowState, window: windows::Win32::Fou
     {
         return;
     }
+    if let VirtualPath::GoogleDrive { .. } = &vpath
+        && confirm_google_drive_login_if_needed(state, window)
+    {
+        return;
+    }
 
     // item_map から VirtualPath を直接使用することで表示名（name）が保持される。
     // 描画・履歴登録は handle_list_dir_complete に集約。
@@ -287,6 +292,36 @@ fn confirm_dropbox_login_if_needed(
             "Dropbox",
             WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
             WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_ERROR,
+        );
+    }
+    true
+}
+
+/// Google Drive ルートで未ログインならログイン確認を表示し、確認時はログインフローを起動する。
+/// 未ログイン（ナビゲートすべきでない）なら `true` を返す。展開時 (`populate_tree_children`) の
+/// 挙動と揃えるため、未ログイン判定は `cloud_fs.google_drive()` の有無で行う。
+fn confirm_google_drive_login_if_needed(
+    state: &mut WindowState,
+    window: windows::Win32::Foundation::HWND,
+) -> bool {
+    if state.services.cloud_fs.google_drive().is_some() {
+        return false;
+    }
+    let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+        window,
+        "Google Drive",
+    );
+    if confirmed && let Some(auth) = state.services.google_drive_auth_service.clone() {
+        use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+        use crate::presentation::constants::msg::*;
+        use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+        AuthenticationOrchestrator::run_login(
+            window.0 as isize,
+            state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+            auth,
+            "Google Drive",
+            WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
+            WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
         );
     }
     true
