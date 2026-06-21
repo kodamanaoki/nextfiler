@@ -2232,9 +2232,14 @@ fn handle_click(hwnd: HWND, state: &mut ViewState, x: i32, y: i32, ctrl: bool, s
                 if click_in_expander(state, index, x, y) {
                     // 展開トグル glyph のクリックは選択（ナビ）を変えずに展開のみ行う。
                     on_tree_toggle(hwnd, state, index, false);
-                } else {
-                    let outcome =
-                        ItemListController::on_row_click(&mut state.selection, index, false, false);
+                } else if let Some(model) = state.model.as_deref() {
+                    let outcome = ItemListController::on_row_click(
+                        &mut state.selection,
+                        model,
+                        index,
+                        false,
+                        false,
+                    );
                     apply_outcome(hwnd, state, outcome);
                 }
             }
@@ -2248,15 +2253,13 @@ fn handle_click(hwnd: HWND, state: &mut ViewState, x: i32, y: i32, ctrl: bool, s
 
     let outcome = match state.layouter.hit_test(x, y) {
         Some(index) => {
+            let Some(model) = state.model.as_deref() else {
+                return;
+            };
             if click_in_checkbox(state, index, x, y) {
-                match state.model.as_deref() {
-                    Some(model) => {
-                        ItemListController::on_checkbox_click(&mut state.selection, model, index)
-                    }
-                    None => return,
-                }
+                ItemListController::on_checkbox_click(&mut state.selection, model, index)
             } else {
-                ItemListController::on_row_click(&mut state.selection, index, ctrl, shift)
+                ItemListController::on_row_click(&mut state.selection, model, index, ctrl, shift)
             }
         }
         None => ItemListController::on_empty_click(&mut state.selection),
@@ -2494,8 +2497,11 @@ fn tree_collapse_or_parent(hwnd: HWND, state: &mut ViewState) {
         // 当該ノードは既に選択中（current）なので select=true で維持する。
         on_tree_toggle(hwnd, state, index, true);
     } else if let Some(parent) = tree_parent_index(state, index) {
-        let outcome = ItemListController::on_row_click(&mut state.selection, parent, false, false);
-        apply_outcome(hwnd, state, outcome);
+        if let Some(model) = state.model.as_deref() {
+            let outcome =
+                ItemListController::on_row_click(&mut state.selection, model, parent, false, false);
+            apply_outcome(hwnd, state, outcome);
+        }
     }
 }
 
@@ -2523,8 +2529,11 @@ fn tree_expand_or_child(hwnd: HWND, state: &mut ViewState) {
         .and_then(|m| m.data(next))
         .is_some_and(|r| r.level > roles.level);
     if has_child {
-        let outcome = ItemListController::on_row_click(&mut state.selection, next, false, false);
-        apply_outcome(hwnd, state, outcome);
+        if let Some(model) = state.model.as_deref() {
+            let outcome =
+                ItemListController::on_row_click(&mut state.selection, model, next, false, false);
+            apply_outcome(hwnd, state, outcome);
+        }
     }
 }
 

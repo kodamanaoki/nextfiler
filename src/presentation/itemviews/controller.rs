@@ -62,16 +62,36 @@ pub struct ItemListController;
 
 impl ItemListController {
     /// 行（アイコン・ラベル領域）のクリック。修飾キーで単独 / トグル / 範囲を切り替える。
+    ///
+    /// Shift / Ctrl クリックではハイライト選択に**チェックマークも連動**させる（#600）。
+    /// 単独クリックは従来どおりチェック非連動。`..`（親フォルダー）は連動でもチェックしない。
+    ///
+    /// - **Shift**: アンカー〜`index` のハイライト範囲に合わせてチェックを置き換える
+    ///   （範囲外の既存チェックはクリアし、ハイライトとチェックを一致させる）。
+    /// - **Ctrl**: `index` のチェックをハイライト選択状態へ一致させる（選択 On→チェック On、
+    ///   選択 Off→チェック Off）。
     pub fn on_row_click(
         sel: &mut SelectionManager,
+        model: &dyn ItemModel,
         index: usize,
         ctrl: bool,
         shift: bool,
     ) -> InputOutcome {
         if shift {
             sel.select_range_to(index);
+            // ハイライト範囲に合わせてチェックを置き換える（.. は除外）。
+            sel.clear_checks();
+            for i in sel.selected_indices() {
+                if !is_protected(model, i) {
+                    sel.set_checked(i, true);
+                }
+            }
         } else if ctrl {
             sel.toggle_select(index);
+            // チェックをハイライト選択状態へ一致させる（.. はチェックしない）。
+            if !is_protected(model, index) {
+                sel.set_checked(index, sel.is_selected(index));
+            }
         } else {
             sel.select_single(index);
         }
@@ -248,15 +268,74 @@ mod tests {
 
     #[test]
     fn row_click_variants() {
-        let (mut sel, _m) = setup(10);
-        ItemListController::on_row_click(&mut sel, 2, false, false);
+        let (mut sel, m) = setup(10);
+        ItemListController::on_row_click(&mut sel, &m, 2, false, false);
         assert_eq!(sel.selected_indices(), vec![2]);
         // Ctrl で追加。
-        ItemListController::on_row_click(&mut sel, 5, true, false);
+        ItemListController::on_row_click(&mut sel, &m, 5, true, false);
         assert_eq!(sel.selected_indices(), vec![2, 5]);
         // Shift で 5..=7（アンカーは直前の 5）。
-        ItemListController::on_row_click(&mut sel, 7, false, true);
+        ItemListController::on_row_click(&mut sel, &m, 7, false, true);
         assert_eq!(sel.selected_indices(), vec![5, 6, 7]);
+    }
+
+    #[test]
+    fn single_click_does_not_touch_checks() {
+        let (mut sel, m) = setup(10);
+        sel.set_checked(3, true);
+        // 修飾なし単独クリックはチェックに連動しない（既存チェックも保持）。
+        ItemListController::on_row_click(&mut sel, &m, 5, false, false);
+        assert_eq!(sel.selected_indices(), vec![5]);
+        assert_eq!(sel.checked_indices(), vec![3]);
+    }
+
+    #[test]
+    fn ctrl_click_syncs_check_with_selection() {
+        let (mut sel, m) = setup(10);
+        // Ctrl クリックで選択 On → チェックも On。
+        ItemListController::on_row_click(&mut sel, &m, 2, true, false);
+        assert_eq!(sel.selected_indices(), vec![2]);
+        assert_eq!(sel.checked_indices(), vec![2]);
+        // さらに別行を Ctrl クリックで追加。
+        ItemListController::on_row_click(&mut sel, &m, 5, true, false);
+        assert_eq!(sel.checked_indices(), vec![2, 5]);
+        // 同じ行を再度 Ctrl クリックで選択 Off → チェックも Off。
+        ItemListController::on_row_click(&mut sel, &m, 2, true, false);
+        assert_eq!(sel.selected_indices(), vec![5]);
+        assert_eq!(sel.checked_indices(), vec![5]);
+    }
+
+    #[test]
+    fn ctrl_click_on_parent_dir_does_not_check() {
+        let (mut sel, m) = setup(5);
+        // ".." は Ctrl クリックでハイライトはされてもチェックはされない。
+        ItemListController::on_row_click(&mut sel, &m, 0, true, false);
+        assert_eq!(sel.selected_indices(), vec![0]);
+        assert!(!sel.has_any_checked());
+    }
+
+    #[test]
+    fn shift_click_replaces_checks_over_range() {
+        let (mut sel, m) = setup(10);
+        // 範囲外に既存チェックを置いておく。
+        sel.set_checked(8, true);
+        // アンカーを 3 に置いてから Shift クリックで 3..=6 を範囲選択。
+        ItemListController::on_row_click(&mut sel, &m, 3, false, false);
+        ItemListController::on_row_click(&mut sel, &m, 6, false, true);
+        assert_eq!(sel.selected_indices(), vec![3, 4, 5, 6]);
+        // チェックはハイライト範囲に置き換わり、範囲外の既存チェックは消える。
+        assert_eq!(sel.checked_indices(), vec![3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn shift_click_range_excludes_parent_dir() {
+        let (mut sel, m) = setup(5);
+        // アンカーを 0(".." ) に置き、Shift で 0..=2 を範囲選択。
+        ItemListController::on_row_click(&mut sel, &m, 0, false, false);
+        ItemListController::on_row_click(&mut sel, &m, 2, false, true);
+        // ハイライトは ".." を含むが、チェックは ".." を除外する。
+        assert_eq!(sel.selected_indices(), vec![0, 1, 2]);
+        assert_eq!(sel.checked_indices(), vec![1, 2]);
     }
 
     #[test]
