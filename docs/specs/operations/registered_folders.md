@@ -32,18 +32,18 @@ pub registered_folders: Option<Vec<RegisteredFolder>>,
 TOML 表現例:
 
 ```toml
-[[registered_folders]]
-path = "C:\\Users\\user\\Documents"
-label = "ドキュメント"
-
-[[registered_folders]]
-path = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents"
-label = "Team"
-
-[[registered_folders]]
-path = "D:\\Archive"
-# label は None のため省略される
+registered_folders = [
+    { path = "C:\\Users\\user\\Documents", label = "ドキュメント" },
+    { path = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents", label = "Team" },
+    { path = "D:\\Archive" },  # label は None のため省略される
+]
 ```
+
+エントリ数が増えても設定ファイルが冗長にならないよう、各エントリはインラインテーブルの
+配列としてまとめて書き出される。`config_repository` の保存時に `toml_edit` で整形している
+（`toml::to_string` 既定のテーブル配列 `[[registered_folders]]` ではない）。読み込み側は
+serde のデシリアライズで両書式を区別なく扱うため、旧来のテーブル配列形式の設定ファイルも
+そのまま読み込める。
 
 保存先は設定リポジトリ（`config_repository`）の実装に従う（通常 `%APPDATA%\NextFiler\` 配下）。
 

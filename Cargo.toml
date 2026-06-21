@@ -83,6 +83,7 @@ hadris-iso = "1"
 delharc = { version = "0.6.1", features = ["lhx"] }
 encoding_rs = "0.8"
 tempfile = "3.27.0"
+toml_edit = "0.25.12"
 
 [features]
 file-viewer = []
