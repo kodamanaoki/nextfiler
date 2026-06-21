@@ -2496,12 +2496,12 @@ fn tree_collapse_or_parent(hwnd: HWND, state: &mut ViewState) {
     if expanded {
         // 当該ノードは既に選択中（current）なので select=true で維持する。
         on_tree_toggle(hwnd, state, index, true);
-    } else if let Some(parent) = tree_parent_index(state, index) {
-        if let Some(model) = state.model.as_deref() {
-            let outcome =
-                ItemListController::on_row_click(&mut state.selection, model, parent, false, false);
-            apply_outcome(hwnd, state, outcome);
-        }
+    } else if let (Some(parent), Some(model)) =
+        (tree_parent_index(state, index), state.model.as_deref())
+    {
+        let outcome =
+            ItemListController::on_row_click(&mut state.selection, model, parent, false, false);
+        apply_outcome(hwnd, state, outcome);
     }
 }
 
@@ -2528,12 +2528,10 @@ fn tree_expand_or_child(hwnd: HWND, state: &mut ViewState) {
         .as_deref()
         .and_then(|m| m.data(next))
         .is_some_and(|r| r.level > roles.level);
-    if has_child {
-        if let Some(model) = state.model.as_deref() {
-            let outcome =
-                ItemListController::on_row_click(&mut state.selection, model, next, false, false);
-            apply_outcome(hwnd, state, outcome);
-        }
+    if let Some(model) = state.model.as_deref().filter(|_| has_child) {
+        let outcome =
+            ItemListController::on_row_click(&mut state.selection, model, next, false, false);
+        apply_outcome(hwnd, state, outcome);
     }
 }
 
