@@ -120,6 +120,21 @@ impl FileSystemRouter {
         current_path: &VirtualPath,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
         match path {
+            VirtualPath::Physical(p)
+                if p.to_string_lossy()
+                    == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH =>
+            {
+                // OneDrive トップノード（`onedrive-root://`）は Personal / Business を束ねる
+                // 合成ビュー。読み取り専用の疑似 FS で配下のドライブルートを列挙する（#608）。
+                // 認証状態に依存せず常にプレースホルダーを含めて列挙するため、毎回構築する。
+                Ok(Arc::new(
+                    crate::infrastructure::onedrive_root_filesystem::OneDriveRootFileSystem::new(
+                        self.onedrive_personal_auth_service.clone(),
+                        self.onedrive_business_auth_service.clone(),
+                    ),
+                ))
+            }
+
             VirtualPath::Physical(_) => Ok(self.local_fs.clone()),
 
             VirtualPath::Archive {

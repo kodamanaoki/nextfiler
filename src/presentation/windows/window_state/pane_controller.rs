@@ -865,6 +865,10 @@ impl PaneController {
                     .navigator
                     .get_current_path()
                     .as_physical_path()
+                    // 疑似 Physical パス（onedrive-root:// 等）は is_absolute=false。実ローカル
+                    // ディレクトリではなく ReadDirectoryChangesW で監視できないため非ローカル
+                    // 扱いにする（ツリー監視 reconcile_tree_watchers と同じガード）。
+                    .filter(|p| p.is_absolute())
             })
             .cloned();
 
@@ -957,6 +961,10 @@ impl PaneController {
                     .navigator
                     .get_current_path()
                     .as_physical_path()
+                    // 疑似 Physical パス（onedrive-root:// 等）は is_absolute=false。実ローカル
+                    // ディレクトリではなく ReadDirectoryChangesW で監視できないため非ローカル
+                    // 扱いにする（ツリー監視 reconcile_tree_watchers と同じガード）。
+                    .filter(|p| p.is_absolute())
             })
             .cloned();
         // 非ローカル表示は対象外（クラウド/アーカイブ/Shell）。
@@ -1057,6 +1065,10 @@ impl PaneController {
                     .navigator
                     .get_current_path()
                     .as_physical_path()
+                    // 疑似 Physical パス（onedrive-root:// 等）は is_absolute=false。実ローカル
+                    // ディレクトリではなく ReadDirectoryChangesW で監視できないため非ローカル
+                    // 扱いにする（ツリー監視 reconcile_tree_watchers と同じガード）。
+                    .filter(|p| p.is_absolute())
             })
             .cloned();
         let watch_path = state

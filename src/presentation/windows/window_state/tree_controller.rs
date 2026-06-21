@@ -14,9 +14,11 @@ use windows::Win32::Foundation::HWND;
 
 pub const SHAREPOINT_ROOT_PATH: &str = "sharepoint-root://";
 pub const SHAREPOINT_SITE_PREFIX: &str = "sharepoint-site://";
-pub const ONEDRIVE_ROOT_PATH: &str = "onedrive-root://";
-pub const ONEDRIVE_PERSONAL_PATH: &str = "onedrive-personal://";
-pub const ONEDRIVE_BUSINESS_PATH: &str = "onedrive-business://";
+// OneDrive 疑似ルート/プレースホルダーパスは疑似 FS（#608）を単一の定義元とし、
+// 列挙側（FS）と検出側（presentation）でずれないよう re-export する。
+pub use crate::infrastructure::onedrive_root_filesystem::{
+    ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH, ONEDRIVE_ROOT_PATH,
+};
 
 fn site_display_name(site_url: &str) -> &str {
     site_url.rsplit('/').next().unwrap_or(site_url)

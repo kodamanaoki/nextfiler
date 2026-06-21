@@ -1826,3 +1826,20 @@ fn test_parse_sharepoint_url_parts_decodes_site_name() {
         "site_url must be decoded"
     );
 }
+
+// #608: OneDrive 疑似ルートの正規化・表示・round-trip。
+#[test]
+fn test_onedrive_root_pseudo_path() {
+    let root = VirtualPath::Physical(PathBuf::from("onedrive-root://"));
+
+    // normalize は `//` を畳まず疑似パスを保持する。
+    assert_eq!(root.normalize(), root);
+
+    // アドレスバーはフレンドリ名を表示する。
+    assert_eq!(root.address_bar_path(), "OneDrive");
+
+    // to_canonical_url は file:// 化せず、from_string で復元できる（履歴 round-trip）。
+    let canonical = root.to_canonical_url();
+    assert_eq!(canonical, "onedrive-root://");
+    assert_eq!(VirtualPath::from_string(&canonical), root);
+}
