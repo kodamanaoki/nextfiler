@@ -135,6 +135,26 @@ impl FileSystemRouter {
                 ))
             }
 
+            VirtualPath::Physical(p)
+                if {
+                    let s = p.to_string_lossy();
+                    s == crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH
+                        || s.starts_with(
+                            crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_SITE_PREFIX,
+                        )
+                } =>
+            {
+                // SharePoint トップノード（`sharepoint-root://`）／サイトノード
+                // （`sharepoint-site://{url}`）は登録サイト/ライブラリを束ねる合成ビュー。
+                // 読み取り専用の疑似 FS で配下を列挙する（#609）。登録フォルダーは随時
+                // 変わり得るため毎回構築する。
+                Ok(Arc::new(
+                    crate::infrastructure::sharepoint_root_filesystem::SharePointRootFileSystem::new(
+                        self.cloud_fs.registered_folder_manager(),
+                    ),
+                ))
+            }
+
             VirtualPath::Physical(_) => Ok(self.local_fs.clone()),
 
             VirtualPath::Archive {

@@ -155,6 +155,35 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
                 handle_onedrive_root_child_activated(state, window, &item.path.to_string_lossy());
                 return;
             }
+            // SharePoint トップ／サイトノードの合成リスティング（#609）。current が
+            // sharepoint-root:// / sharepoint-site:// のとき、項目はサイトノード
+            // （sharepoint-site://）かライブラリルート URL（SharePoint）。どちらも
+            // 通常の join 経路では解決できないため from_string で直接ナビゲートする。
+            let is_sharepoint_synthetic = matches!(
+                state.ui.pane_manager.panes[active_idx]
+                    .active_tab()
+                    .navigator
+                    .get_current_path(),
+                VirtualPath::Physical(p)
+                    if {
+                        let s = p.to_string_lossy();
+                        s == crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH
+                            || s.starts_with(
+                                crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_SITE_PREFIX,
+                            )
+                    }
+            );
+            if is_sharepoint_synthetic {
+                let target = VirtualPath::from_string(&item.path.to_string_lossy());
+                PaneController::navigate_to_path(
+                    state,
+                    window,
+                    active_idx,
+                    target,
+                    Some(String::new()),
+                );
+                return;
+            }
             let target_path = if item.path.to_string_lossy().starts_with("::{")
                 || item.path.is_absolute()
             {

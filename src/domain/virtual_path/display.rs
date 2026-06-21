@@ -127,6 +127,13 @@ impl VirtualPathDisplay for VirtualPath {
                 if s == "onedrive-root://" {
                     return "OneDrive".to_string();
                 }
+                // SharePoint 疑似ルート／サイトノード（#609）も同様にフレンドリ名を表示する。
+                if s == "sharepoint-root://" {
+                    return "SharePoint".to_string();
+                }
+                if let Some(site_url) = s.strip_prefix("sharepoint-site://") {
+                    return site_url.rsplit('/').next().unwrap_or(site_url).to_string();
+                }
                 // ドライブルート "C:\" (len==3) は末尾 \ を保持する
                 if s.len() > 3 && s.ends_with('\\') {
                     s.trim_end_matches('\\').to_string()

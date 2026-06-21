@@ -1843,3 +1843,41 @@ fn test_onedrive_root_pseudo_path() {
     assert_eq!(canonical, "onedrive-root://");
     assert_eq!(VirtualPath::from_string(&canonical), root);
 }
+
+// #609: SharePoint 疑似ルート／サイトノードの正規化・表示・round-trip。
+#[test]
+fn test_sharepoint_root_pseudo_path() {
+    let root = VirtualPath::Physical(PathBuf::from("sharepoint-root://"));
+
+    // normalize は `//` を畳まず疑似パスを保持する。
+    assert_eq!(root.normalize(), root);
+
+    // アドレスバーはフレンドリ名を表示する。
+    assert_eq!(root.address_bar_path(), "SharePoint");
+
+    // to_canonical_url は file:// 化せず、from_string で復元できる（履歴 round-trip）。
+    let canonical = root.to_canonical_url();
+    assert_eq!(canonical, "sharepoint-root://");
+    assert_eq!(VirtualPath::from_string(&canonical), root);
+}
+
+#[test]
+fn test_sharepoint_site_pseudo_path() {
+    let site = VirtualPath::Physical(PathBuf::from(
+        "sharepoint-site://contoso.sharepoint.com/sites/Team",
+    ));
+
+    // normalize は `//` を畳まず疑似パスを保持する。
+    assert_eq!(site.normalize(), site);
+
+    // アドレスバーはサイト名（末尾セグメント）を表示する。
+    assert_eq!(site.address_bar_path(), "Team");
+
+    // to_canonical_url は素通しで from_string round-trip できる。
+    let canonical = site.to_canonical_url();
+    assert_eq!(
+        canonical,
+        "sharepoint-site://contoso.sharepoint.com/sites/Team"
+    );
+    assert_eq!(VirtualPath::from_string(&canonical), site);
+}
