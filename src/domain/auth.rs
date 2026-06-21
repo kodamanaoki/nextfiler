@@ -3,7 +3,12 @@ use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// デフォルト Client ID（Nextfiler 公式）
-pub const DEFAULT_CLIENT_ID: &str = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx";
+///
+/// パブリッククライアント（ネイティブ）＋PKCE 構成のため、`client_id` は公開識別子であり
+/// ソースへ埋め込んでも秘匿性の問題はない（`client_secret` は使用しない）。
+/// マルチテナント運用のため、対応する Azure アプリ登録は「任意の組織ディレクトリのアカウント」
+/// として登録し、`tenant_id` は `DEFAULT_TENANT_ID` = `"common"` を既定とする。
+pub const DEFAULT_CLIENT_ID: &str = "40d7f742-05cf-4c06-897a-c0f6009a1716";
 pub const DEFAULT_TENANT_ID: &str = "common";
 
 /// SharePoint 用スコープ
@@ -74,6 +79,31 @@ pub struct AuthConfig {
     pub service_type: ServiceType,
 }
 
+/// 空文字・空白のみの設定値を「未設定」(`None`) として扱うよう正規化する。
+///
+/// 過去のテナント GUID を消した跡などで `tenant_id = ""` が残ると `Some("")` となり、
+/// `Option` ベースの fallback が効かずエンドポイントが壊れる。trim 後に空であれば
+/// `None` に倒し、既定値（`tenant_id` なら `"common"`）へ確実にフォールバックさせる。
+fn normalize_optional(value: &Option<String>) -> Option<String> {
+    value
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// `client_id` を解決する（未設定・空文字・空白は `DEFAULT_CLIENT_ID`）。
+fn resolve_client_id(value: &Option<String>) -> String {
+    normalize_optional(value).unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string())
+}
+
+/// `tenant_id` を解決する（未設定・空文字・空白は `DEFAULT_TENANT_ID` = `"common"`）。
+///
+/// これにより特定テナント GUID に依存せず、配布既定の `common` で動作する。
+fn resolve_tenant_id(value: &Option<String>) -> String {
+    normalize_optional(value).unwrap_or_else(|| DEFAULT_TENANT_ID.to_string())
+}
+
 impl AuthConfig {
     /// Microsoft Identity Platform エンドポイントに使用するテナントセグメントを返す
     /// OneDrivePersonal (MSA) の場合は "consumers"、それ以外は tenant_id
@@ -89,15 +119,9 @@ impl AuthConfig {
     pub fn from_sharepoint_config(sp: &Option<super::config::SharePointConfig>) -> Self {
         match sp {
             Some(c) => Self {
-                client_id: c
-                    .client_id
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+                client_id: resolve_client_id(&c.client_id),
                 client_secret: None,
-                tenant_id: c
-                    .tenant_id
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
+                tenant_id: resolve_tenant_id(&c.tenant_id),
                 scopes: SHAREPOINT_SCOPES.iter().map(|s| s.to_string()).collect(),
                 service_type: ServiceType::SharePoint,
             },
@@ -109,15 +133,9 @@ impl AuthConfig {
     pub fn from_onedrive_business_config(od: &Option<super::config::OneDriveConfig>) -> Self {
         match od {
             Some(c) => Self {
-                client_id: c
-                    .client_id
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+                client_id: resolve_client_id(&c.client_id),
                 client_secret: None,
-                tenant_id: c
-                    .tenant_id
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
+                tenant_id: resolve_tenant_id(&c.tenant_id),
                 scopes: ONEDRIVE_BUSINESS_SCOPES
                     .iter()
                     .map(|s| s.to_string())
@@ -140,15 +158,9 @@ impl AuthConfig {
     pub fn from_microsoft_business_config(sp: &Option<super::config::SharePointConfig>) -> Self {
         match sp {
             Some(c) => Self {
-                client_id: c
-                    .client_id
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+                client_id: resolve_client_id(&c.client_id),
                 client_secret: None,
-                tenant_id: c
-                    .tenant_id
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_TENANT_ID.to_string()),
+                tenant_id: resolve_tenant_id(&c.tenant_id),
                 scopes: MICROSOFT_BUSINESS_SCOPES
                     .iter()
                     .map(|s| s.to_string())
@@ -170,10 +182,7 @@ impl AuthConfig {
     pub fn from_onedrive_personal_config(od: &Option<super::config::OneDriveConfig>) -> Self {
         match od {
             Some(c) => Self {
-                client_id: c
-                    .client_id
-                    .clone()
-                    .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
+                client_id: resolve_client_id(&c.client_id),
                 client_secret: None,
                 // MSA は OneDriveConfig の tenant_id を無視して "consumers" に固定
                 tenant_id: DEFAULT_TENANT_ID.to_string(),
@@ -471,5 +480,75 @@ mod tests {
             service_type: ServiceType::OneDrivePersonal,
         };
         assert_eq!(config.tenant_segment(), "consumers");
+    }
+
+    #[test]
+    fn test_normalize_optional_blank_is_none() {
+        assert_eq!(normalize_optional(&None), None);
+        assert_eq!(normalize_optional(&Some("".to_string())), None);
+        assert_eq!(normalize_optional(&Some("   ".to_string())), None);
+        assert_eq!(
+            normalize_optional(&Some("  contoso  ".to_string())),
+            Some("contoso".to_string())
+        );
+    }
+
+    #[test]
+    fn test_sharepoint_blank_tenant_falls_back_to_common() {
+        // 過去の GUID を消した跡で tenant_id = "" が残っても common へ倒す
+        let sp = Some(SharePointConfig {
+            client_id: Some("sp-client".to_string()),
+            tenant_id: Some("".to_string()),
+        });
+        let config = AuthConfig::from_sharepoint_config(&sp);
+        assert_eq!(config.tenant_id, DEFAULT_TENANT_ID);
+        assert_eq!(config.tenant_segment(), "common");
+    }
+
+    #[test]
+    fn test_sharepoint_whitespace_tenant_falls_back_to_common() {
+        let sp = Some(SharePointConfig {
+            client_id: None,
+            tenant_id: Some("   ".to_string()),
+        });
+        let config = AuthConfig::from_sharepoint_config(&sp);
+        assert_eq!(config.tenant_id, DEFAULT_TENANT_ID);
+        assert_eq!(config.client_id, DEFAULT_CLIENT_ID);
+    }
+
+    #[test]
+    fn test_sharepoint_specific_tenant_passes_through() {
+        // 特定テナント GUID を設定した場合はマルチテナントとしてそのまま使う
+        let sp = Some(SharePointConfig {
+            client_id: Some("sp-client".to_string()),
+            tenant_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+        });
+        let config = AuthConfig::from_sharepoint_config(&sp);
+        assert_eq!(config.tenant_id, "11111111-2222-3333-4444-555555555555");
+        assert_eq!(
+            config.tenant_segment(),
+            "11111111-2222-3333-4444-555555555555"
+        );
+    }
+
+    #[test]
+    fn test_onedrive_business_blank_tenant_falls_back_to_common() {
+        let od = Some(OneDriveConfig {
+            client_id: Some("od-client".to_string()),
+            tenant_id: Some("".to_string()),
+        });
+        let config = AuthConfig::from_onedrive_business_config(&od);
+        assert_eq!(config.tenant_id, DEFAULT_TENANT_ID);
+    }
+
+    #[test]
+    fn test_microsoft_business_blank_tenant_falls_back_to_common() {
+        let sp = Some(SharePointConfig {
+            client_id: None,
+            tenant_id: Some("".to_string()),
+        });
+        let config = AuthConfig::from_microsoft_business_config(&sp);
+        assert_eq!(config.tenant_id, DEFAULT_TENANT_ID);
+        assert_eq!(config.client_id, DEFAULT_CLIENT_ID);
     }
 }
