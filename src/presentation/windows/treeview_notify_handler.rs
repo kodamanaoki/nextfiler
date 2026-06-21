@@ -100,20 +100,16 @@ fn handle_selection_changed(state: &mut WindowState, window: windows::Win32::Fou
 
     let active_idx = state.ui.pane_manager.active_pane_index;
 
-    // コンテナノード（sharepoint-site:// 等）はナビゲートしない。クラウドルート/プレースホルダーは
-    // 未ログイン時にログイン確認を表示する。
+    // クラウドルート/プレースホルダーは未ログイン時にログイン確認を表示する。
     if let VirtualPath::Physical(p) = &vpath {
         let s = p.to_string_lossy();
-        // sharepoint-site:// はコンテナノードなのでツリー選択ではナビゲートしない
-        // （ListView から開いた場合の列挙はルーター/疑似 FS が担う #609）。
-        if s.starts_with("sharepoint-site://") {
-            return;
-        }
-        // sharepoint-root:// は疑似 FS で登録サイト/ライブラリを ListView に列挙する（#609）。
+        // sharepoint-root:// / sharepoint-site:// は疑似 FS で登録サイト/ライブラリを
+        // ListView に列挙する（#609）。トップノードは登録サイト＋デフォルトサイトの
+        // ライブラリ、サイトノードはそのサイトのドキュメントライブラリを表示する。
         // 認証済みなら return せず末尾の navigate_to_path に流す。未認証時は従来どおり
         // ログイン確認ダイアログを出して return する。
         // onedrive-root:// も同様に疑似 FS で Personal/Business を列挙する（#608）。
-        if s == "sharepoint-root://" {
+        if s == "sharepoint-root://" || s.starts_with("sharepoint-site://") {
             let is_authed = state
                 .services
                 .auth_service
