@@ -69,6 +69,9 @@ impl WindowState {
         cloud_fs.set_onedrive_personal(onedrive_personal_fs);
         cloud_fs.set_google_drive(google_drive_fs);
         cloud_fs.set_dropbox(dropbox_fs);
+        // SharePoint トップ／サイトノードの ListView 合成リスティング（#609）で配下の
+        // サイト/ライブラリを列挙するため、登録フォルダー管理を共有ホルダーへ投入する。
+        cloud_fs.set_registered_folder_manager(registered_folder_manager.clone());
 
         // ... (existing pane initialization logic)
         let start_path = config

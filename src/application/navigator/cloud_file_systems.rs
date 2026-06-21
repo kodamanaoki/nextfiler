@@ -1,3 +1,4 @@
+use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
 use std::sync::{Arc, RwLock};
 
@@ -16,6 +17,10 @@ use std::sync::{Arc, RwLock};
 #[derive(Default)]
 pub struct CloudFileSystems {
     inner: RwLock<Slots>,
+    /// SharePoint トップ／サイトノードの合成リスティング（#609）で配下のサイト/ライブラリを
+    /// 列挙するための登録フォルダー管理。起動時に 1 度だけ投入され、ルーターが
+    /// `SharePointRootFileSystem` を生成する際に参照する。
+    registered_folder_manager: RwLock<Option<Arc<RegisteredFolderManager>>>,
 }
 
 #[derive(Default)]
@@ -51,4 +56,14 @@ impl CloudFileSystems {
     cloud_slot_accessors!(onedrive_personal, onedrive_personal, set_onedrive_personal);
     cloud_slot_accessors!(google_drive, google_drive, set_google_drive);
     cloud_slot_accessors!(dropbox, dropbox, set_dropbox);
+
+    /// SharePoint 合成リスティング用の登録フォルダー管理を返す（未投入なら `None`）。
+    pub fn registered_folder_manager(&self) -> Option<Arc<RegisteredFolderManager>> {
+        self.registered_folder_manager.read().unwrap().clone()
+    }
+
+    /// SharePoint 合成リスティング用の登録フォルダー管理を投入する。
+    pub fn set_registered_folder_manager(&self, mgr: Arc<RegisteredFolderManager>) {
+        *self.registered_folder_manager.write().unwrap() = Some(mgr);
+    }
 }

@@ -104,15 +104,27 @@ fn handle_selection_changed(state: &mut WindowState, window: windows::Win32::Fou
     // 未ログイン時にログイン確認を表示する。
     if let VirtualPath::Physical(p) = &vpath {
         let s = p.to_string_lossy();
-        // sharepoint-site:// はコンテナノードなのでナビゲートしない。
-        // onedrive-root:// は疑似 FS で Personal/Business を ListView に列挙する（#608）ため、
-        // ここでは return せず末尾の navigate_to_path に流す。
+        // sharepoint-site:// はコンテナノードなのでツリー選択ではナビゲートしない
+        // （ListView から開いた場合の列挙はルーター/疑似 FS が担う #609）。
         if s.starts_with("sharepoint-site://") {
             return;
         }
+        // sharepoint-root:// は疑似 FS で登録サイト/ライブラリを ListView に列挙する（#609）。
+        // 認証済みなら return せず末尾の navigate_to_path に流す。未認証時は従来どおり
+        // ログイン確認ダイアログを出して return する。
+        // onedrive-root:// も同様に疑似 FS で Personal/Business を列挙する（#608）。
         if s == "sharepoint-root://" {
-            confirm_login_if_needed(state, window, LoginTarget::SharePointRoot);
-            return;
+            let is_authed = state
+                .services
+                .auth_service
+                .as_ref()
+                .and_then(|a| a.is_authenticated().ok())
+                .unwrap_or(false);
+            if !is_authed {
+                confirm_login_if_needed(state, window, LoginTarget::SharePointRoot);
+                return;
+            }
+            // 認証済み: fall through して navigate_to_path で ListView へ列挙する。
         }
         if s == ONEDRIVE_PERSONAL_PATH {
             confirm_login_if_needed(state, window, LoginTarget::OneDrivePersonal);

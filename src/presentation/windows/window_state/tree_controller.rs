@@ -12,12 +12,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use windows::Win32::Foundation::HWND;
 
-pub const SHAREPOINT_ROOT_PATH: &str = "sharepoint-root://";
-pub const SHAREPOINT_SITE_PREFIX: &str = "sharepoint-site://";
-// OneDrive 疑似ルート/プレースホルダーパスは疑似 FS（#608）を単一の定義元とし、
-// 列挙側（FS）と検出側（presentation）でずれないよう re-export する。
+// SharePoint / OneDrive の疑似ルート・サイト・プレースホルダーパスは疑似 FS
+// （#608/#609）を単一の定義元とし、列挙側（FS）と検出側（presentation）で
+// ずれないよう re-export する。
 pub use crate::infrastructure::onedrive_root_filesystem::{
     ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH, ONEDRIVE_ROOT_PATH,
+};
+pub use crate::infrastructure::sharepoint_root_filesystem::{
+    SHAREPOINT_ROOT_PATH, SHAREPOINT_SITE_PREFIX,
 };
 
 fn site_display_name(site_url: &str) -> &str {
