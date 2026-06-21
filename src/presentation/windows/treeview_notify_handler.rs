@@ -104,7 +104,10 @@ fn handle_selection_changed(state: &mut WindowState, window: windows::Win32::Fou
     // 未ログイン時にログイン確認を表示する。
     if let VirtualPath::Physical(p) = &vpath {
         let s = p.to_string_lossy();
-        if s.starts_with("sharepoint-site://") || s == "onedrive-root://" {
+        // sharepoint-site:// はコンテナノードなのでナビゲートしない。
+        // onedrive-root:// は疑似 FS で Personal/Business を ListView に列挙する（#608）ため、
+        // ここでは return せず末尾の navigate_to_path に流す。
+        if s.starts_with("sharepoint-site://") {
             return;
         }
         if s == "sharepoint-root://" {
@@ -158,7 +161,7 @@ fn handle_expand_needed(state: &mut WindowState, window: windows::Win32::Foundat
 }
 
 /// ログイン確認の対象種別。
-enum LoginTarget {
+pub(crate) enum LoginTarget {
     SharePointRoot,
     OneDrivePersonal,
     OneDriveBusiness,
@@ -166,7 +169,7 @@ enum LoginTarget {
 
 /// SharePoint / OneDrive の各ルートで未ログインならログイン確認ダイアログを表示し、確認時は
 /// ログインフローを起動する。
-fn confirm_login_if_needed(
+pub(crate) fn confirm_login_if_needed(
     state: &mut WindowState,
     window: windows::Win32::Foundation::HWND,
     target: LoginTarget,

@@ -139,6 +139,22 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
             PaneController::navigate_go_up(state, window, active_idx);
         }
         crate::domain::FileType::Directory => {
+            // OneDrive トップノードの合成リスティング（#608）。current が onedrive-root://
+            // のとき、項目は実 URL（ログイン済み）かプレースホルダー（未ログイン）。
+            // 通常の join 経路では URL を解決できないため専用処理に分岐する。
+            let is_onedrive_root = matches!(
+                state.ui.pane_manager.panes[active_idx]
+                    .active_tab()
+                    .navigator
+                    .get_current_path(),
+                VirtualPath::Physical(p)
+                    if p.to_string_lossy()
+                        == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH
+            );
+            if is_onedrive_root {
+                handle_onedrive_root_child_activated(state, window, &item.path.to_string_lossy());
+                return;
+            }
             let target_path = if item.path.to_string_lossy().starts_with("::{")
                 || item.path.is_absolute()
             {
@@ -196,6 +212,30 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
             }
         }
     }
+}
+
+/// OneDrive トップノードの ListView 列挙（#608）で、Personal / Business 項目が
+/// 実行（ダブルクリック / Enter）されたときの遷移。実 URL ならその URL へナビゲート、
+/// 未ログインのプレースホルダーならログイン確認ダイアログを出す（ツリーの leaf 選択と同じ）。
+fn handle_onedrive_root_child_activated(state: &mut WindowState, window: HWND, item_path: &str) {
+    use crate::infrastructure::onedrive_root_filesystem::{
+        ONEDRIVE_BUSINESS_PATH, ONEDRIVE_PERSONAL_PATH,
+    };
+    use crate::presentation::windows::treeview_notify_handler::{
+        LoginTarget, confirm_login_if_needed,
+    };
+
+    let active_idx = state.ui.pane_manager.active_pane_index;
+    if item_path == ONEDRIVE_PERSONAL_PATH {
+        confirm_login_if_needed(state, window, LoginTarget::OneDrivePersonal);
+        return;
+    }
+    if item_path == ONEDRIVE_BUSINESS_PATH {
+        confirm_login_if_needed(state, window, LoginTarget::OneDriveBusiness);
+        return;
+    }
+    let target = VirtualPath::from_string(item_path);
+    PaneController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
 }
 
 /// Backspace（`ILVN_BACKSPACE`）。ネイティブ ListView の `LVN_KEYDOWN`(VK_BACK) 相当。

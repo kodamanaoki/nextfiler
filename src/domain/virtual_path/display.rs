@@ -81,7 +81,16 @@ fn archive_url_parts(vp: &VirtualPath) -> (String, Vec<String>) {
 impl VirtualPathDisplay for VirtualPath {
     fn to_canonical_url(&self) -> String {
         match self {
-            Self::Physical(p) => format!("file://{}", physical_to_url_body(p)),
+            Self::Physical(p) => {
+                // クラウド疑似ルート（`onedrive-root://` 等）は `file://` 化せず、
+                // そのまま保持して `from_string` で復元できるようにする（履歴の
+                // 永続化・アドレスバー履歴で round-trip させるため）。
+                let s = p.to_string_lossy();
+                if s.contains("://") {
+                    return s.to_string();
+                }
+                format!("file://{}", physical_to_url_body(p))
+            }
             Self::Archive { .. } => {
                 // ネストチェーンを最外物理パスまで辿り、各階層の internal を `!/` で連結する。
                 // 例: outer.zip 内 dir/inner.zip 内 foo
@@ -113,6 +122,11 @@ impl VirtualPathDisplay for VirtualPath {
         match self {
             Self::Physical(p) => {
                 let s = p.to_string_lossy().to_string();
+                // クラウド疑似ルートはフレンドリ名を表示する（生の `onedrive-root://`
+                // をアドレスバーに出さない）。
+                if s == "onedrive-root://" {
+                    return "OneDrive".to_string();
+                }
                 // ドライブルート "C:\" (len==3) は末尾 \ を保持する
                 if s.len() > 3 && s.ends_with('\\') {
                     s.trim_end_matches('\\').to_string()
