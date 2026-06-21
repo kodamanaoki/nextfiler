@@ -45,6 +45,23 @@ ServiceType::OneDrivePersonal  → tenant_segment() = "consumers" (固定)
 
 Personal (MSA) は設定ファイルの `tenant_id` を無視し、常に `consumers` エンドポイントを使用する。
 
+### tenant_id の解決と配布既定
+
+`tenant_id` は**環境依存値**（特定テナントの GUID）であり、ソース既定や配布する設定に
+埋め込まない。`config.toml` に `tenant_id` が無い・空文字・空白のみの場合は
+`DEFAULT_TENANT_ID = "common"`（[src/domain/auth.rs](../../../src/domain/auth.rs) の
+`resolve_tenant_id`）へフォールバックし、マルチテナントの `common` エンドポイントで動作する。
+過去のテナント GUID を消した跡で `tenant_id = ""` が残っても壊れたエンドポイントにならない。
+
+特定テナントへ固定したい場合のみ `config.toml` の `[sharepoint]` に `tenant_id` を明示する。
+SharePoint と OneDrive for Business は同一 Azure AD テナントで認証するため、`main.rs` は
+`config.sharepoint` から作った単一の AuthService を両サービスで共有する
+（[from_microsoft_business_config](../../../src/domain/auth.rs)）。したがって OneDrive for
+Business の tenant も `[sharepoint].tenant_id` で決まり、`[onedrive].tenant_id` は実経路では
+使われない。OneDrive Personal (MSA) は前述のとおり tenant を `consumers` に固定する。
+
+一方 `client_id` は公開識別子のため埋め込み可で、未設定・空時は `DEFAULT_CLIENT_ID` を使う。
+
 ### スコープの違い
 
 | サービス | 固有スコープ |
