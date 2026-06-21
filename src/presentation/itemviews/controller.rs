@@ -68,8 +68,9 @@ impl ItemListController {
     ///
     /// - **Shift**: アンカー〜`index` のハイライト範囲に合わせてチェックを置き換える
     ///   （範囲外の既存チェックはクリアし、ハイライトとチェックを一致させる）。
-    /// - **Ctrl**: `index` のチェックをハイライト選択状態へ一致させる（選択 On→チェック On、
-    ///   選択 Off→チェック Off）。
+    /// - **Ctrl**: `index` を追加選択したときは、直前まで単独ハイライトだった行も含め
+    ///   **現在ハイライト中の行をすべてチェック**する（既存の無関係なチェックは保持する加算的更新）。
+    ///   `index` を選択解除したときはその行のチェックも外す。
     pub fn on_row_click(
         sel: &mut SelectionManager,
         model: &dyn ItemModel,
@@ -88,9 +89,17 @@ impl ItemListController {
             }
         } else if ctrl {
             sel.toggle_select(index);
-            // チェックをハイライト選択状態へ一致させる（.. はチェックしない）。
-            if !is_protected(model, index) {
-                sel.set_checked(index, sel.is_selected(index));
+            if sel.is_selected(index) {
+                // 追加選択: 直前まで単独ハイライトだった行も含め、現在ハイライト中の
+                // 行をすべてチェックする（.. は除外、無関係な既存チェックは保持）。
+                for i in sel.selected_indices() {
+                    if !is_protected(model, i) {
+                        sel.set_checked(i, true);
+                    }
+                }
+            } else {
+                // 選択解除した行はチェックも外す。
+                sel.set_checked(index, false);
             }
         } else {
             sel.select_single(index);
@@ -303,6 +312,30 @@ mod tests {
         ItemListController::on_row_click(&mut sel, &m, 2, true, false);
         assert_eq!(sel.selected_indices(), vec![5]);
         assert_eq!(sel.checked_indices(), vec![5]);
+    }
+
+    #[test]
+    fn ctrl_click_also_checks_previously_highlighted() {
+        let (mut sel, m) = setup(10);
+        // 単独クリックはハイライトのみ（チェックしない）。
+        ItemListController::on_row_click(&mut sel, &m, 2, false, false);
+        assert_eq!(sel.selected_indices(), vec![2]);
+        assert!(!sel.has_any_checked());
+        // Ctrl+クリックで追加選択すると、直前のハイライト(2)も一緒にチェックされる。
+        ItemListController::on_row_click(&mut sel, &m, 5, true, false);
+        assert_eq!(sel.selected_indices(), vec![2, 5]);
+        assert_eq!(sel.checked_indices(), vec![2, 5]);
+    }
+
+    #[test]
+    fn ctrl_click_preserves_unrelated_checks() {
+        let (mut sel, m) = setup(10);
+        // チェックボックス由来などの、ハイライトと無関係な既存チェック。
+        sel.set_checked(8, true);
+        ItemListController::on_row_click(&mut sel, &m, 2, false, false);
+        ItemListController::on_row_click(&mut sel, &m, 5, true, false);
+        // 既存の 8 は保持しつつ、ハイライト 2,5 を加算的にチェックする。
+        assert_eq!(sel.checked_indices(), vec![2, 5, 8]);
     }
 
     #[test]
