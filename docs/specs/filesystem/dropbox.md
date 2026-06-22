@@ -104,6 +104,30 @@ https://www.dropbox.com/home/Work/Projects
 - `get_token()` が `AuthService::get_access_token()` を呼び、全リクエストに `Authorization: Bearer {token}` を付与
 - ルート `https://www.dropbox.com/home` は API パス `""`（空文字列）に対応する
 
+### 3.3 OAuth フロー（PKCE）
+
+Dropbox はデスクトップアプリ（パブリッククライアント）として **PKCE フロー** で認証する。
+`client_secret`（app secret）は送信せず、`config.toml` にも持たない（`client_id` = app key のみ）。
+公開バイナリ／ソースへ app secret を埋め込むとクォータ窃取・規約違反・失効のリスクがあるため、
+OAuth 2.1 が必須とする PKCE で secret 不要の認証を行う。
+
+- 認可リクエストに `code_challenge` / `code_challenge_method=S256` を付与し、`token_access_type=offline`
+  で refresh token を取得する。
+- トークン交換・リフレッシュは `client_id` + `code_verifier`（交換時）のみを送り、`client_secret` は送らない。
+- 実装は全サービス共通の `src/infrastructure/auth/oauth_token_provider.rs`。`AuthConfig.client_secret`
+  が `None` のとき secret 非送信の PKCE 経路に乗る（`AuthConfig::from_dropbox_config` は常に `None`）。
+- redirect_uri は完全一致が必要なため固定ポート `http://localhost:48484` を使用する。
+
+#### Dropbox App Console でのアプリ登録手順
+
+1. [Dropbox App Console](https://www.dropbox.com/developers/apps) で「Create app」を実行する。
+2. API は **Scoped access**、アクセス範囲はアプリ要件に応じて **Full Dropbox** または **App folder** を選ぶ。
+3. 「Settings」→ **OAuth 2** → **Redirect URIs** に `http://localhost:48484` を登録する。
+4. PKCE を使うため **App secret は使用しない**（コピー・配布しない）。表示される **App key** を
+   `config.toml` の `[dropbox] client_id` に設定する（未設定時は既定の `client_id` を使用）。
+5. 「Permissions」で次のスコープを有効化する: `files.content.read` / `files.content.write` /
+   `files.metadata.read`。
+
 ---
 
 ## 4. ファイルシステムのブラウズ

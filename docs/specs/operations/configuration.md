@@ -76,7 +76,9 @@ TOML へ直接シリアライズ／デシリアライズされる。
 
 `SharePointConfig` / `OneDriveConfig` / `GoogleDriveConfig` / `DropboxConfig` は、
 各サービスの OAuth クライアント情報を保持する。Microsoft 系（SharePoint / OneDrive）は
-`client_id` / `tenant_id`、Google Drive / Dropbox は `client_id` / `client_secret` を持つ。
+`client_id` / `tenant_id`、Google Drive は `client_id` / `client_secret` を持つ。
+Dropbox はパブリッククライアント＋PKCE フローのため `client_id`（app key）のみを持ち、
+`client_secret` は使用しない（過去に書かれた値は読み込み時に無視される）。
 
 > これらは OAuth の**アプリ登録情報**であり、取得済みのアクセストークンは設定ファイルではなく
 > DPAPI で別途保護して保存する。認証の全体像は [認証 / OAuth 仕様](../auth/oauth.md) を参照。

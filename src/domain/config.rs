@@ -115,10 +115,14 @@ pub struct GoogleDriveConfig {
     pub client_secret: Option<String>,
 }
 
+/// Dropbox の OAuth クライアント情報。
+///
+/// Dropbox はパブリッククライアント（ネイティブ）＋PKCE 構成のため、`client_id`（app key）
+/// のみを保持する。app secret はソースへ埋め込むべきでなく、PKCE フローでは不要なため
+/// フィールドを持たない（過去に `client_secret` を書いた config.toml は読み込み時に無視される）。
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct DropboxConfig {
     pub client_id: Option<String>,
-    pub client_secret: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
