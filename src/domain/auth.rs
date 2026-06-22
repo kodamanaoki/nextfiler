@@ -218,13 +218,16 @@ impl AuthConfig {
     }
 
     /// Dropbox 用 AuthConfig を生成
+    ///
+    /// Dropbox はパブリッククライアント＋PKCE フローのため `client_secret` を送らない
+    /// （`OAuthTokenProvider` は `client_secret` が `None` のとき secret 非送信の PKCE 経路に乗る）。
     pub fn from_dropbox_config(db: &Option<super::config::DropboxConfig>) -> Self {
         Self {
             client_id: db
                 .as_ref()
                 .and_then(|c| c.client_id.clone())
                 .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
-            client_secret: db.as_ref().and_then(|c| c.client_secret.clone()),
+            client_secret: None,
             tenant_id: String::new(),
             scopes: DROPBOX_SCOPES.iter().map(|s| s.to_string()).collect(),
             service_type: ServiceType::Dropbox,
@@ -444,6 +447,27 @@ mod tests {
         assert_eq!(config.service_type, ServiceType::OneDrivePersonal);
         assert_eq!(config.client_id, "msa-client");
         assert_ne!(config.tenant_id, "should-be-ignored");
+    }
+
+    #[test]
+    fn test_from_dropbox_config_none_uses_default_client_id() {
+        let config = AuthConfig::from_dropbox_config(&None);
+        assert_eq!(config.service_type, ServiceType::Dropbox);
+        assert_eq!(config.client_id, DEFAULT_CLIENT_ID);
+        // PKCE フローのため client_secret は常に送らない
+        assert_eq!(config.client_secret, None);
+    }
+
+    #[test]
+    fn test_from_dropbox_config_uses_configured_client_id_without_secret() {
+        let db = Some(crate::domain::config::DropboxConfig {
+            client_id: Some("db-app-key".to_string()),
+        });
+        let config = AuthConfig::from_dropbox_config(&db);
+        assert_eq!(config.client_id, "db-app-key");
+        // config に app key を指定しても secret は持たない（PKCE）
+        assert_eq!(config.client_secret, None);
+        assert!(config.scopes.iter().any(|s| s == "files.content.read"));
     }
 
     #[test]
