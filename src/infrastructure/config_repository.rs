@@ -58,10 +58,62 @@ impl ConfigStore for ConfigRepository {
         // 保存時は常に現行バージョンを書き込む。
         let mut config = config.clone();
         config.version = CURRENT_CONFIG_VERSION;
-        let content = toml::to_string(&config)?;
+        let content = serialize_config(&config)?;
         fs::write(&self.file_path, content)?;
         Ok(())
     }
+}
+
+/// `AppConfig` を TOML 文字列へシリアライズする。
+///
+/// `toml::to_string` は `Vec<RegisteredFolder>` をテーブル配列
+/// （`[[registered_folders]]`）として 1 エントリ 1 ブロックで書き出すため、
+/// エントリ数が増えると設定ファイルが冗長になる。そこで保存時のみ
+/// `toml_edit` で `registered_folders` をインラインテーブルの配列へ整形し、
+/// まとめて記載する。他のセクション（`[window]` など）の書式は変更しない。
+///
+/// 読み込み側は serde のデシリアライズで両書式を区別なく扱えるため、
+/// 既存のテーブル配列形式の設定ファイルもそのまま読み込める。
+fn serialize_config(config: &AppConfig) -> Result<String, Box<dyn std::error::Error>> {
+    let base = toml::to_string(config)?;
+    let mut doc: toml_edit::DocumentMut = base.parse()?;
+
+    let inline = doc
+        .get("registered_folders")
+        .and_then(|item| item.as_array_of_tables())
+        .map(|aot| {
+            let mut arr = toml_edit::Array::new();
+            for table in aot {
+                let mut it = toml_edit::InlineTable::new();
+                for (key, value) in table.iter() {
+                    if let Ok(v) = value.clone().into_value() {
+                        it.insert(key, v);
+                    }
+                }
+                // 閉じ波括弧の前に空白を入れて `{ ... }` に整形する。
+                it.set_trailing(" ");
+                arr.push(it);
+            }
+            // エントリごとに改行＋インデントして複数行で整形する。
+            for elem in arr.iter_mut() {
+                elem.decor_mut().set_prefix("\n    ");
+            }
+            if !arr.is_empty() {
+                arr.set_trailing_comma(true);
+                arr.set_trailing("\n");
+            }
+            arr
+        });
+
+    if let Some(arr) = inline {
+        doc["registered_folders"] = toml_edit::value(arr);
+        // キー名と `=` の間に空白を入れる（`registered_folders = [`）。
+        if let Some(mut key) = doc.key_mut("registered_folders") {
+            key.leaf_decor_mut().set_suffix(" ");
+        }
+    }
+
+    Ok(doc.to_string())
 }
 
 impl ConfigRepository {
@@ -180,6 +232,104 @@ font_size = 14
             config.version,
             crate::domain::config::CURRENT_CONFIG_VERSION
         );
+    }
+
+    /// registered_folders がインラインテーブルの配列としてまとめて書き出され、
+    /// テーブル配列（`[[registered_folders]]`）にならないことを確認する。
+    #[test]
+    fn test_registered_folders_serialized_as_inline_array() {
+        use crate::domain::config::RegisteredFolder;
+
+        let mut config = AppConfig::default();
+        let mut labeled = RegisteredFolder::new("C:\\Users\\user\\Documents".to_string());
+        labeled.label = Some("ドキュメント".to_string());
+        config.registered_folders = Some(vec![
+            labeled,
+            RegisteredFolder::new("D:\\Archive".to_string()),
+        ]);
+
+        let content = serialize_config(&config).expect("シリアライズに失敗しました");
+
+        // テーブル配列形式にはならないこと。
+        assert!(
+            !content.contains("[[registered_folders]]"),
+            "テーブル配列形式で出力されている: {content}"
+        );
+        // インライン配列としてまとめて記載されること。
+        assert!(
+            content.contains("registered_folders = ["),
+            "インライン配列として出力されていない: {content}"
+        );
+        assert!(
+            content.contains("{ path = 'C:\\Users\\user\\Documents', label = \"ドキュメント\" }")
+        );
+        assert!(content.contains("{ path = 'D:\\Archive' }"));
+    }
+
+    /// 新形式（インライン配列）で保存したファイルを再 load し、内容が往復することを確認する。
+    #[test]
+    fn test_registered_folders_inline_roundtrip() {
+        use crate::domain::config::RegisteredFolder;
+
+        let (_temp_file, repo) = setup_temp_config();
+        let mut config = AppConfig::default();
+        let mut labeled = RegisteredFolder::new("C:\\Projects".to_string());
+        labeled.label = Some("Proj".to_string());
+        config.registered_folders = Some(vec![
+            labeled,
+            RegisteredFolder::new("https://contoso.sharepoint.com/Shared%20Documents".to_string()),
+        ]);
+        repo.save(&config).expect("保存に失敗しました");
+
+        let loaded = repo.load();
+        let folders = loaded
+            .registered_folders
+            .expect("registered_folders should be present");
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].path, "C:\\Projects");
+        assert_eq!(folders[0].label, Some("Proj".to_string()));
+        assert_eq!(
+            folders[1].path,
+            "https://contoso.sharepoint.com/Shared%20Documents"
+        );
+        assert_eq!(folders[1].label, None);
+    }
+
+    /// 旧形式（`[[registered_folders]]` テーブル配列）の設定ファイルも
+    /// 後方互換で読み込めることを確認する。
+    #[test]
+    fn test_load_legacy_table_array_format() {
+        let (_temp_file, repo) = setup_temp_config();
+        let legacy_toml = "\
+version = 1
+
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+
+[[registered_folders]]
+path = 'C:\\Old\\Path'
+label = \"旧\"
+
+[[registered_folders]]
+path = 'D:\\Another'
+";
+        fs::write(_temp_file.path(), legacy_toml).expect("テスト用 TOML 書き込みに失敗しました");
+
+        let config = repo.load();
+        let folders = config
+            .registered_folders
+            .expect("registered_folders should be present");
+        assert_eq!(folders.len(), 2);
+        assert_eq!(folders[0].path, "C:\\Old\\Path");
+        assert_eq!(folders[0].label, Some("旧".to_string()));
+        assert_eq!(folders[1].path, "D:\\Another");
+        assert_eq!(folders[1].label, None);
     }
 
     /// save 時に常に現行バージョンが書き込まれ、再 load で往復できることを確認する。
