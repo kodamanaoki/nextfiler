@@ -31,6 +31,7 @@ pub mod panel_appearance;
 pub mod panel_bookmark;
 pub mod panel_display;
 pub mod panel_font;
+pub mod panel_google_drive;
 pub mod panel_language;
 pub mod panel_theme;
 
@@ -59,6 +60,8 @@ struct DialogState {
     hwnd_font_size_spin: HWND,
     registered_folder_manager: Arc<RegisteredFolderManager>,
     hwnd_bookmarks_listbox: HWND,
+    hwnd_gd_client_id: HWND,
+    hwnd_gd_client_secret: HWND,
 }
 
 impl DialogState {
@@ -102,6 +105,8 @@ impl DialogState {
     ) -> anyhow::Result<(
         HWND,
         [HWND; PANEL_COUNT],
+        HWND,
+        HWND,
         HWND,
         HWND,
         HWND,
@@ -209,6 +214,12 @@ impl DialogState {
             TVI_ROOT,
             6,
         );
+        Self::insert_tree_node(
+            hwnd_tree,
+            &crate::fl!("dialog-settings-category-google-drive"),
+            TVI_ROOT,
+            7,
+        );
 
         unsafe {
             SendMessageW(
@@ -247,6 +258,9 @@ impl DialogState {
         let hwnd_bookmarks_listbox =
             panel_bookmark::create(hwnd_panels[6], h_font, dpi, registered_folder_manager)?;
 
+        let (hwnd_gd_client_id, hwnd_gd_client_secret) =
+            panel_google_drive::create(hwnd_panels[7], h_font, dpi, &config)?;
+
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         DialogHelper::create_ok_cancel_buttons(
             window,
@@ -271,6 +285,8 @@ impl DialogState {
             hwnd_font_size_edit,
             hwnd_font_size_spin,
             hwnd_bookmarks_listbox,
+            hwnd_gd_client_id,
+            hwnd_gd_client_secret,
         ))
     }
 
@@ -337,6 +353,8 @@ impl DialogHandler for DialogState {
                 hwnd_font_size_edit,
                 hwnd_font_size_spin,
                 hwnd_bookmarks_listbox,
+                hwnd_gd_client_id,
+                hwnd_gd_client_secret,
             )) => {
                 self.hwnd_tree = hwnd_tree;
                 self.hwnd_panels = hwnd_panels;
@@ -350,6 +368,8 @@ impl DialogHandler for DialogState {
                 self.hwnd_font_size_edit = hwnd_font_size_edit;
                 self.hwnd_font_size_spin = hwnd_font_size_spin;
                 self.hwnd_bookmarks_listbox = hwnd_bookmarks_listbox;
+                self.hwnd_gd_client_id = hwnd_gd_client_id;
+                self.hwnd_gd_client_secret = hwnd_gd_client_secret;
 
                 let bm_panel = self.hwnd_panels[6];
                 let old_proc = unsafe {
@@ -425,6 +445,30 @@ impl DialogHandler for DialogState {
             config.theme = Some(theme);
 
             config.registered_folders = Some(self.registered_folder_manager.to_vec());
+
+            // Google Drive 認証情報（BYO）。
+            // client_id は config.toml、client_secret は DPAPI ストアへ保存する（toml には書かない）。
+            let (gd_client_id, gd_client_secret) = panel_google_drive::read_credentials(
+                self.hwnd_gd_client_id,
+                self.hwnd_gd_client_secret,
+            );
+            let mut gd = config.google_drive.clone().unwrap_or_default();
+            gd.client_id = gd_client_id;
+            gd.client_secret = None; // toml には secret を残さない
+            config.google_drive = Some(gd);
+            {
+                use crate::infrastructure::auth::dpapi_secret_store::{
+                    DpapiSecretStore, SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET,
+                };
+                let store = DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET);
+                let result = match &gd_client_secret {
+                    Some(secret) => store.save(secret),
+                    None => store.clear(),
+                };
+                if let Err(e) = result {
+                    log::error!("Failed to persist Google Drive client_secret: {e}");
+                }
+            }
 
             if let Err(e) = self.config_store.save(&config) {
                 log::error!("Failed to save config: {}", e);
@@ -526,6 +570,17 @@ impl DialogHandler for DialogState {
                 ],
                 new_font,
             );
+            DialogHelper::apply_font_to_controls(
+                self.hwnd_panels[7],
+                &[
+                    panel_google_drive::ID_GD_DESC_LABEL,
+                    panel_google_drive::ID_GD_CLIENT_ID_LABEL,
+                    panel_google_drive::ID_GD_CLIENT_ID_EDIT,
+                    panel_google_drive::ID_GD_CLIENT_SECRET_LABEL,
+                    panel_google_drive::ID_GD_CLIENT_SECRET_EDIT,
+                ],
+                new_font,
+            );
             if let Some(old) = self.owned_font.replace(new_font) {
                 unsafe {
                     let _ = DeleteObject(old.into());
@@ -586,6 +641,12 @@ impl DialogHandler for DialogState {
             dpi,
         );
         panel_bookmark::reposition(self.hwnd_panels[6], self.hwnd_bookmarks_listbox, dpi);
+        panel_google_drive::reposition(
+            self.hwnd_panels[7],
+            self.hwnd_gd_client_id,
+            self.hwnd_gd_client_secret,
+            dpi,
+        );
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         unsafe {
@@ -667,6 +728,8 @@ impl SettingsDialog {
             hwnd_font_size_spin: HWND(null_mut()),
             registered_folder_manager: self.registered_folder_manager.clone(),
             hwnd_bookmarks_listbox: HWND(null_mut()),
+            hwnd_gd_client_id: HWND(null_mut()),
+            hwnd_gd_client_secret: HWND(null_mut()),
         }));
 
         let state_ptr = Rc::into_raw(state.clone());

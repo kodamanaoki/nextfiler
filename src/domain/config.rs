@@ -109,9 +109,23 @@ pub struct OneDriveConfig {
     pub tenant_id: Option<String>,
 }
 
+/// Google Drive の OAuth クライアント情報（Bring-your-own credentials）。
+///
+/// Google の「デスクトップアプリ」型 OAuth は PKCE を用いても token 交換に
+/// `client_secret` が必須なため secret をドロップできない。Nextfiler は公式 secret を
+/// 同梱せず、ユーザーが自分の GCP プロジェクトで発行した `client_id` / `client_secret` を
+/// 登録する方式を採る。
+///
+/// `client_id` は公開識別子のため config.toml に平文で保存するが、`client_secret` は
+/// DPAPI で暗号化して別ファイルに保存し、**config.toml には書き出さない**
+/// (`skip_serializing`)。旧 config.toml に平文の `client_secret` が残っている場合は
+/// 読み取り時のみ受け取り、起動時に DPAPI ストアへ移行する。
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct GoogleDriveConfig {
     pub client_id: Option<String>,
+    /// 旧 config.toml 互換の読み取り専用フィールド（移行用）。
+    /// DPAPI 保護のため toml へは書き出さない。
+    #[serde(skip_serializing, default)]
     pub client_secret: Option<String>,
 }
 

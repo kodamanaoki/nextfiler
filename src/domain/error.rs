@@ -19,6 +19,10 @@ pub enum AppError {
     AuthenticationError(String),
     #[error("Authentication cancelled")]
     AuthenticationCancelled,
+    /// 認証に必要な資格情報（client_id / client_secret 等）が未登録。
+    /// `0` は対象サービス名（例: "Google Drive"）。
+    #[error("Credentials not configured: {0}")]
+    CredentialsNotConfigured(String),
     #[error("Unauthorized: token is invalid or expired")]
     Unauthorized,
 
@@ -77,6 +81,7 @@ impl AppError {
             AppError::AlreadyExists(_) => "error-already-exists",
             AppError::AuthenticationError(_) => "error-authentication",
             AppError::AuthenticationCancelled => "error-authentication-cancelled",
+            AppError::CredentialsNotConfigured(_) => "error-credentials-not-configured",
             AppError::Unauthorized => "error-authentication",
             AppError::InvalidPath(_) => "error-invalid-path",
             AppError::InvalidFileName(_) => "error-invalid-file-name",

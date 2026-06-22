@@ -92,6 +92,48 @@ gdrive://{id}:{name}/{id}:{name}/...
 
 ## 3. アクセス方法
 
+### 3.0 認証情報の登録（Bring-your-own credentials）
+
+Google Drive 連携は **Bring-your-own credentials 方式**である。ユーザーが自分の Google Cloud
+プロジェクトで発行した OAuth クライアントの `client_id` / `client_secret` を Nextfiler に登録して利用する。
+
+> [!IMPORTANT]
+> Google の「デスクトップアプリ」型 OAuth は PKCE を用いても token 交換に `client_secret` が必須で、
+> 仕様上 secret をドロップできない（Dropbox の PKCE 移行とは異なる）。そのため Nextfiler は公式 secret を
+> **同梱せず**、各ユーザーが自分の credentials を登録する方式を採る。配布バイナリ・公開ソースに Google の
+> `client_secret` は含まれない。
+
+#### セットアップ手順
+
+1. [Google Cloud Console](https://console.cloud.google.com/) でプロジェクトを作成（または既存を選択）する。
+2. 「API とサービス → ライブラリ」で **Google Drive API** を有効化する。
+3. 「API とサービス → OAuth 同意画面」を構成する。
+   - User Type: 個人利用なら **External**。
+   - スコープに `.../auth/drive` / `.../auth/userinfo.email` / `.../auth/userinfo.profile` を追加。
+   - 公開ステータスが「テスト中」の場合は、自分の Google アカウントを**テストユーザー**に追加する
+     （追加しないと認可時に拒否される）。
+4. 「API とサービス → 認証情報 → 認証情報を作成 → OAuth クライアント ID」で、**アプリケーションの種類＝
+   デスクトップアプリ**を選択して作成し、`client_id` と `client_secret` を取得する。
+5. Nextfiler の **設定ダイアログ → 「Google Drive」** カテゴリで `client_id` / `client_secret` を入力して
+   OK する。設定は再起動なしで即時反映される。
+
+#### 保存形式
+
+| 項目 | 保存先 |
+| --- | --- |
+| `client_id` | `config.toml` の `[google_drive]`（公開識別子のため平文） |
+| `client_secret` | DPAPI 暗号化ファイル `<data_dir>/nextfiler/google_drive_client_secret.dat`（**config.toml には書かない**） |
+| アクセストークン / リフレッシュトークン | DPAPI 暗号化ファイル（`google_drive_token.dat`） |
+
+> [!NOTE]
+> 旧バージョンで `config.toml` の `[google_drive]` に平文の `client_secret` を記載していた場合は、
+> 起動時に自動で DPAPI ストアへ移行し、`config.toml` からは除去される
+> (`dpapi_secret_store::resolve_or_migrate_google_drive_secret`)。
+
+未登録（`client_id` または `client_secret` が欠落）の状態で Google Drive ログイン／`gdrive://` への遷移を
+行うと、`AppError::CredentialsNotConfigured` により設定ダイアログへ誘導する案内が表示され、ブラウザ認証は
+開始されない。
+
 ### 3.1 アドレスバー入力
 
 ```text

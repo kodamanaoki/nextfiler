@@ -867,6 +867,24 @@ pub unsafe fn handle(
             }
         }
 
+        // Google Drive 認証情報（BYO）の即時反映。
+        // client_id は config.toml、client_secret は DPAPI ストアから読み直し、
+        // 実行中の AuthService の設定を差し替える（再起動不要）。
+        if let Some(gd_auth) = &state.services.google_drive_auth_service {
+            let client_id = config
+                .google_drive
+                .as_ref()
+                .and_then(|c| c.client_id.clone());
+            let secret = crate::infrastructure::auth::dpapi_secret_store::DpapiSecretStore::with_key(
+                crate::infrastructure::auth::dpapi_secret_store::SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET,
+            )
+            .load()
+            .unwrap_or(None);
+            gd_auth.update_config(crate::domain::auth::AuthConfig::for_google_drive(
+                client_id, secret,
+            ));
+        }
+
         // 設定変更を全 Panel へ通知する（Dolphin の Panel::readSettings 相当の足場）。
         PanelHost::refresh_settings(state, hwnd);
 
