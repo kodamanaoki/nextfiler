@@ -870,7 +870,7 @@ pub unsafe fn handle(
         // Google Drive 認証情報（BYO）の即時反映。
         // client_id は config.toml、client_secret は DPAPI ストアから読み直し、
         // 実行中の AuthService の設定を差し替える（再起動不要）。
-        if let Some(gd_auth) = &state.services.google_drive_auth_service {
+        if let Some(gd_auth) = state.services.google_drive_auth_service.clone() {
             let client_id = config
                 .google_drive
                 .as_ref()
@@ -880,9 +880,36 @@ pub unsafe fn handle(
             )
             .load()
             .unwrap_or(None);
-            gd_auth.update_config(crate::domain::auth::AuthConfig::for_google_drive(
-                client_id, secret,
-            ));
+            let new_config = crate::domain::auth::AuthConfig::for_google_drive(client_id, secret);
+
+            // 資格情報が実際に変わったかを差し替え前に判定する。
+            // 保存済みトークン / refresh token は旧 OAuth client に紐づくため、別 client に
+            // 変更した場合は旧トークンのままだと Drive 操作や期限切れ後の refresh が失敗する。
+            let (old_id, old_secret) = gd_auth.current_credentials();
+            let credentials_changed =
+                old_id != new_config.client_id || old_secret != new_config.client_secret;
+
+            gd_auth.update_config(new_config);
+
+            if credentials_changed {
+                // 旧 credentials に紐づくセッション一式を破棄して再ログインを促す
+                // （handle_gd_logout と同等のクリーンアップ）。
+                if let Err(e) = gd_auth.logout() {
+                    log::error!("Google Drive logout on credentials change failed: {e}");
+                }
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                        Some(hwnd),
+                        crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
+                    )
+                };
+                if let Some(sb) = &state.ui.ui_components.status_bar {
+                    sb.set_part_text(3, "");
+                }
+                state.services.cloud_fs.set_google_drive(None);
+                PaneController::update_status_bar(state);
+                log::info!("Google Drive credentials changed; cleared session and stale token");
+            }
         }
 
         // 設定変更を全 Panel へ通知する（Dolphin の Panel::readSettings 相当の足場）。

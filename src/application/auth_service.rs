@@ -44,6 +44,15 @@ impl AuthService {
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
     }
 
+    /// 現在の資格情報 `(client_id, client_secret)` を返す。
+    ///
+    /// 設定ダイアログでの credentials 変更を検知し、変更時に旧トークン/セッションを
+    /// 破棄する判定に用いる（保存トークンは旧 OAuth client に紐づくため）。
+    pub fn current_credentials(&self) -> (String, Option<String>) {
+        let config = self.config.read().unwrap_or_else(|e| e.into_inner());
+        (config.client_id.clone(), config.client_secret.clone())
+    }
+
     /// 対話的ログインに必要な資格情報が揃っているか。
     pub fn credentials_ready(&self) -> bool {
         self.config
