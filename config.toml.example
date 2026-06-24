@@ -30,12 +30,18 @@ mode = "system"
 # --- クラウドストレージの OAuth クライアント情報 ---------------------------
 # client_id は公開識別子のため平文で保存します。
 # client_secret / tenant_id（特定テナント GUID）/ 個人 URL 履歴は配布物に含めません。
+#
+# 重要: 下の client_id 行はすべて「コメントアウトした例」です。プレースホルダ文字列
+# （YOUR_... など）をそのまま有効化すると、それが実際の client_id として OAuth に
+# 送られ初期ログインに失敗します。独自のアプリを登録したサービスだけ、対応する行の
+# 行頭 "# " を外して実値に置き換えてください。
 
 # SharePoint（Microsoft 365）
 [sharepoint]
 # Azure に独自のアプリを登録した場合のみ client_id を設定します。
-# 未設定・空のときは Nextfiler 既定のパブリッククライアントが使われます。
-client_id = "YOUR_AZURE_APP_CLIENT_ID"
+# この行をコメントのままにする（または空文字にする）と Nextfiler 既定の
+# パブリッククライアントが使われます。
+# client_id = "YOUR_AZURE_APP_CLIENT_ID"
 # tenant_id は未設定・空だと "common"（マルチテナント）で動作します。
 # 特定テナントへ固定したいときだけ GUID または ドメインを指定してください。
 # tenant_id = "common"
@@ -45,22 +51,24 @@ client_id = "YOUR_AZURE_APP_CLIENT_ID"
 # 実経路では [sharepoint].tenant_id が使われます（[onedrive].tenant_id は未使用）。
 # OneDrive Personal (個人 MSA) は tenant を常に "consumers" に固定します。
 [onedrive]
-client_id = "YOUR_AZURE_APP_CLIENT_ID"
+# client_id = "YOUR_AZURE_APP_CLIENT_ID"
 # tenant_id = "common"
 
 # Google Drive（Bring-your-own credentials）
 # GCP プロジェクトで発行した OAuth クライアントの client_id を設定します。
+# 既定値は無く、設定しない限り Google Drive は未構成（ログイン不可）のままです。
 # client_secret は config.toml には書きません。設定ダイアログから入力すると
 # DPAPI で暗号化したファイルに保存されます。
 [google_drive]
-client_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID.apps.googleusercontent.com"
+# client_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID.apps.googleusercontent.com"
 
 # Dropbox（パブリッククライアント + PKCE）
 # App Console で取得した App key を client_id に設定します。
 # PKCE フローのため App secret は不要です（config.toml にも持ちません）。
-# 未設定・空のときは Nextfiler 既定の client_id が使われます。
+# この行をコメントのまま（キー自体を書かない）にすると Nextfiler 既定の client_id が
+# 使われます。空文字 "" は既定へフォールバックしないため設定しないでください。
 [dropbox]
-client_id = "YOUR_DROPBOX_APP_KEY"
+# client_id = "YOUR_DROPBOX_APP_KEY"
 
 # --- 登録フォルダー（ブックマーク） ----------------------------------------
 # 個人データのためこのサンプルには含めていません。アプリ上の「登録フォルダー」

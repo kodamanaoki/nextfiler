@@ -285,6 +285,12 @@ OAuth クライアント情報（`client_id` など）を `config.toml` に設�
 Copy-Item config.toml.example config.toml
 ```
 
+`config.toml.example` の `client_id` 行はすべて**コメントアウト済みの例**になっている。
+そのままコピーすると、SharePoint / OneDrive / Dropbox は Nextfiler 既定の `client_id` で動作し、
+Google Drive のみ未構成（要登録）の状態になる。独自アプリを使うサービスだけ、対応する行の
+コメントを外して実値に置き換える。プレースホルダ文字列（`YOUR_...`）を有効化したままにすると、
+それが実際の `client_id` として送られてログインに失敗するため注意する。
+
 `client_id` は公開識別子のため `config.toml` に平文で保持する。一方、`client_secret`・
 特定テナントの `tenant_id`（GUID）・個人の URL 履歴は配布物に含めない（[1.1](#11-appconfig) /
 [認証 / OAuth 仕様](../auth/oauth.md) の方針）。`config.toml` 自体は `.gitignore` 済み。
@@ -327,7 +333,8 @@ GCP プロジェクトで「デスクトップアプリ」型 OAuth クライア
 PKCE フローのため **App secret は不要**。手順の詳細は
 [Dropbox 仕様 §3.3](../filesystem/dropbox.md#33-oauth-フローpkce) を参照。
 
-- App key を `config.toml` の `[dropbox].client_id` に設定する（未設定時は既定の `client_id` を使用）。
+- App key を `config.toml` の `[dropbox].client_id` に設定する（キー自体を書かない＝未設定なら既定の
+  `client_id` を使用。Microsoft 系と異なり、空文字 `""` は既定へフォールバックしないので注意）。
 - リダイレクト URI として `http://localhost:48484` を登録する（Dropbox は完全一致が必要なため固定ポート）。
 
 ---
