@@ -274,7 +274,72 @@ CI は `windows-latest` で動作するが、これらのテストは Win32 API 
 
 ---
 
-## 6. 関連ドキュメント
+## 6. 認証情報の登録（初期セットアップ）
+
+クラウドストレージ（SharePoint / OneDrive / Google Drive / Dropbox）を使うには、各サービスの
+OAuth クライアント情報（`client_id` など）を `config.toml` に設定する。リポジトリには
+プレースホルダのみの **`config.toml.example`** を同梱しており、これをコピーして使う。
+
+```powershell
+# nextfiler.exe と同じディレクトリで
+Copy-Item config.toml.example config.toml
+```
+
+`config.toml.example` の `client_id` 行はすべて**コメントアウト済みの例**になっている。
+そのままコピーすると、SharePoint / OneDrive / Dropbox は Nextfiler 既定の `client_id` で動作し、
+Google Drive のみ未構成（要登録）の状態になる。独自アプリを使うサービスだけ、対応する行の
+コメントを外して実値に置き換える。プレースホルダ文字列（`YOUR_...`）を有効化したままにすると、
+それが実際の `client_id` として送られてログインに失敗するため注意する。
+
+`client_id` は公開識別子のため `config.toml` に平文で保持する。一方、`client_secret`・
+特定テナントの `tenant_id`（GUID）・個人の URL 履歴は配布物に含めない（[1.1](#11-appconfig) /
+[認証 / OAuth 仕様](../auth/oauth.md) の方針）。`config.toml` 自体は `.gitignore` 済み。
+
+### 6.1 Microsoft（SharePoint / OneDrive for Business）
+
+Azure ポータルでアプリ（**パブリッククライアント**）を登録し、`client_id` を取得する。
+
+1. [Azure ポータル](https://portal.azure.com/) → **Microsoft Entra ID（旧 Azure AD）→ アプリの登録 →
+   新規登録**。
+2. 「サポートされているアカウントの種類」で**任意の組織ディレクトリ＋個人の Microsoft アカウント**
+   （マルチテナント）を選ぶと、`tenant_id` を `common` のまま運用できる。
+3. **リダイレクト URI** はプラットフォーム「**モバイルアプリケーションとデスクトップアプリケーション**」を
+   追加し、ループバック `http://localhost`（任意ポートのループバックを許可）を登録する。Nextfiler は
+   認証時に動的ポートで `http://localhost:{port}` を待ち受ける。
+4. 「認証」で**パブリッククライアントフロー（モバイルおよびデスクトップ）を許可**を有効にする
+   （クライアントシークレットは作らない）。
+5. 「概要」に表示される**アプリケーション (クライアント) ID** を、`config.toml` の `[sharepoint].client_id`
+   と `[onedrive].client_id` に設定する。
+6. 特定テナントへ固定したい場合のみ `[sharepoint].tenant_id` に GUID／ドメインを指定する。未設定・空なら
+   `common` で動作する。OneDrive for Business は `[sharepoint]` と同じ AuthService を共有するため、
+   tenant は `[sharepoint].tenant_id` で決まる（[OAuth 仕様](../auth/oauth.md#tenant_id-の解決と配布既定)）。
+
+> `client_id` 未設定時は Nextfiler 既定のパブリッククライアントが使われるため、まず試すだけなら
+> 設定なしでも動作する。独自アプリを使う場合のみ上記を登録する。
+
+### 6.2 Google Drive
+
+GCP プロジェクトで「デスクトップアプリ」型 OAuth クライアントを発行し、`client_id` /
+`client_secret` を登録する（Bring-your-own credentials）。手順の詳細は
+[Google Drive 仕様 §3.0](../filesystem/google_drive.md#30-認証情報の登録bring-your-own-credentials) を参照。
+
+- `client_id` は `config.toml` の `[google_drive].client_id` に設定する。
+- `client_secret` は **`config.toml` に書かない**。設定ダイアログ →「Google Drive」から入力すると
+  DPAPI で暗号化したファイルに保存される。
+
+### 6.3 Dropbox
+
+[Dropbox App Console](https://www.dropbox.com/developers/apps) でアプリを作成し、**App key** を取得する。
+PKCE フローのため **App secret は不要**。手順の詳細は
+[Dropbox 仕様 §3.3](../filesystem/dropbox.md#33-oauth-フローpkce) を参照。
+
+- App key を `config.toml` の `[dropbox].client_id` に設定する（キー自体を書かない＝未設定なら既定の
+  `client_id` を使用。Microsoft 系と異なり、空文字 `""` は既定へフォールバックしないので注意）。
+- リダイレクト URI として `http://localhost:48484` を登録する（Dropbox は完全一致が必要なため固定ポート）。
+
+---
+
+## 7. 関連ドキュメント
 
 - [Config Migration ガイド](../../development/config_migration.md) — スキーマバージョニングと移行手順
 - [登録フォルダー仕様](registered_folders.md) — ブックマークのデータモデルと UI

@@ -41,6 +41,21 @@ cargo run
 cargo build --release
 ```
 
+## 設定（config.toml）
+
+ウィンドウ位置や表示設定はアプリが自動で保存しますが、クラウドストレージ
+（SharePoint / OneDrive / Google Drive / Dropbox）を使う場合は OAuth クライアント情報の
+登録が必要です。リポジトリにはプレースホルダのみの [`config.toml.example`](config.toml.example)
+を同梱しています。これを `config.toml` にコピーし、`nextfiler.exe` と同じディレクトリに置いてください。
+
+```powershell
+Copy-Item config.toml.example config.toml
+```
+
+実際の `config.toml` は `.gitignore` 済みでコミットされません。各サービスの認証情報の
+取得・登録手順は [設定・構成 仕様の「認証情報の登録」](docs/specs/operations/configuration.md#6-認証情報の登録初期セットアップ)
+を参照してください。
+
 ## プロジェクト構成
 
 - `src/domain`: ビジネスロジックとドメインモデル

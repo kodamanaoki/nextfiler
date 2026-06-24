@@ -1,0 +1,81 @@
+# Nextfiler 設定ファイルのサンプル
+#
+# このファイルをコピーして `config.toml` にリネームし、`nextfiler.exe` と同じ
+# ディレクトリに置くと読み込まれます（`config.toml` は .gitignore 済みで、
+# リポジトリにはコミットされません）。
+#
+#     copy config.toml.example config.toml   # Windows (cmd)
+#     Copy-Item config.toml.example config.toml   # PowerShell
+#
+# ここに書かれているのは「初期セットアップで人が設定しうる項目」だけです。
+# ウィンドウ位置・タブ・履歴 ([window] / [history] など) はアプリが起動・終了時に
+# 自動で書き込むため、ここには含めていません（空のままで構いません）。
+#
+# 認証情報 (client_id など) の取得・登録手順は
+# docs/specs/operations/configuration.md の「認証情報の登録」を参照してください。
+# 各値は実値ではなくプレースホルダです。利用するサービスの分だけ設定してください。
+
+# 設定スキーマのバージョン。書かなくてもアプリが補完します。
+version = 1
+
+# UI 言語。"ja" / "en"。省略するとシステムロケールから決定します。
+language = "ja"
+
+[theme]
+# 配色モード: "system" / "light" / "dark"
+mode = "system"
+# font_family = "Consolas"   # 省略時はシステム既定フォント
+# font_size = 11             # 省略時は 11pt
+
+# --- クラウドストレージの OAuth クライアント情報 ---------------------------
+# client_id は公開識別子のため平文で保存します。
+# client_secret / tenant_id（特定テナント GUID）/ 個人 URL 履歴は配布物に含めません。
+#
+# 重要: 下の client_id 行はすべて「コメントアウトした例」です。プレースホルダ文字列
+# （YOUR_... など）をそのまま有効化すると、それが実際の client_id として OAuth に
+# 送られ初期ログインに失敗します。独自のアプリを登録したサービスだけ、対応する行の
+# 行頭 "# " を外して実値に置き換えてください。
+
+# SharePoint（Microsoft 365）
+[sharepoint]
+# Azure に独自のアプリを登録した場合のみ client_id を設定します。
+# この行をコメントのままにする（または空文字にする）と Nextfiler 既定の
+# パブリッククライアントが使われます。
+# client_id = "YOUR_AZURE_APP_CLIENT_ID"
+# tenant_id は未設定・空だと "common"（マルチテナント）で動作します。
+# 特定テナントへ固定したいときだけ GUID または ドメインを指定してください。
+# tenant_id = "common"
+
+# OneDrive
+# OneDrive for Business は [sharepoint] と同じ Azure テナントで認証するため、
+# 実経路では [sharepoint].tenant_id が使われます（[onedrive].tenant_id は未使用）。
+# OneDrive Personal (個人 MSA) は tenant を常に "consumers" に固定します。
+[onedrive]
+# client_id = "YOUR_AZURE_APP_CLIENT_ID"
+# tenant_id = "common"
+
+# Google Drive（Bring-your-own credentials）
+# GCP プロジェクトで発行した OAuth クライアントの client_id を設定します。
+# 既定値は無く、設定しない限り Google Drive は未構成（ログイン不可）のままです。
+# client_secret は config.toml には書きません。設定ダイアログから入力すると
+# DPAPI で暗号化したファイルに保存されます。
+[google_drive]
+# client_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID.apps.googleusercontent.com"
+
+# Dropbox（パブリッククライアント + PKCE）
+# App Console で取得した App key を client_id に設定します。
+# PKCE フローのため App secret は不要です（config.toml にも持ちません）。
+# この行をコメントのまま（キー自体を書かない）にすると Nextfiler 既定の client_id が
+# 使われます。空文字 "" は既定へフォールバックしないため設定しないでください。
+[dropbox]
+# client_id = "YOUR_DROPBOX_APP_KEY"
+
+# --- 登録フォルダー（ブックマーク） ----------------------------------------
+# 個人データのためこのサンプルには含めていません。アプリ上の「登録フォルダー」
+# から追加すると、以下の形式（インラインテーブルの配列）で保存されます。
+#
+# registered_folders = [
+#     { path = "C:\\Users\\user\\Documents", label = "ドキュメント" },
+#     { path = "https://contoso.sharepoint.com/sites/Team/Shared%20Documents", label = "Team" },
+#     { path = "D:\\Archive" },   # label は省略可
+# ]
