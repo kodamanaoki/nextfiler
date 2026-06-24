@@ -59,7 +59,8 @@ fn create_gd_fs(base_url: &str) -> GoogleDriveFileSystem {
         Arc::new(DummyStorage),
         AuthConfig {
             client_id: "dummy".to_string(),
-            client_secret: None,
+            // BYO 方式では Google Drive のログインに client_secret が必須（is_ready() の前提）
+            client_secret: Some("dummy_secret".to_string()),
             tenant_id: "dummy".to_string(),
             scopes: vec![],
             service_type: ServiceType::GoogleDrive,

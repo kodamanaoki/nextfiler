@@ -203,17 +203,34 @@ impl AuthConfig {
         }
     }
 
-    /// Google Drive 用 AuthConfig を生成
-    pub fn from_google_drive_config(gd: &Option<super::config::GoogleDriveConfig>) -> Self {
+    /// Google Drive 用 AuthConfig を生成する（Bring-your-own credentials）。
+    ///
+    /// Google の「デスクトップアプリ」型 OAuth は PKCE を用いても token 交換に
+    /// `client_secret` が必須で、仕様上 secret をドロップできない。そのため Nextfiler は
+    /// 公式 secret を同梱せず、ユーザーが自分の GCP プロジェクトで発行した
+    /// `client_id` / `client_secret` を登録する方式を採る。
+    ///
+    /// 未設定でも他サービスのような `DEFAULT_CLIENT_ID`（Microsoft の GUID）へは
+    /// フォールバックしない（Google では無意味なため）。未設定時は空の `client_id` と
+    /// `None` の secret を持つ「未構成」状態となり、[`AuthConfig::is_ready`] が `false` を返す。
+    pub fn for_google_drive(client_id: Option<String>, client_secret: Option<String>) -> Self {
         Self {
-            client_id: gd
-                .as_ref()
-                .and_then(|c| c.client_id.clone())
-                .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
-            client_secret: gd.as_ref().and_then(|c| c.client_secret.clone()),
+            client_id: normalize_optional(&client_id).unwrap_or_default(),
+            client_secret: normalize_optional(&client_secret),
             tenant_id: String::new(),
             scopes: GOOGLE_DRIVE_SCOPES.iter().map(|s| s.to_string()).collect(),
             service_type: ServiceType::GoogleDrive,
+        }
+    }
+
+    /// 対話的ログインに必要な資格情報が揃っているか。
+    ///
+    /// Google Drive は BYO 方式のため `client_id` と `client_secret` の両方が必須。
+    /// その他のサービスは `DEFAULT_CLIENT_ID` ＋ PKCE で動作するため常に `true`。
+    pub fn is_ready(&self) -> bool {
+        match self.service_type {
+            ServiceType::GoogleDrive => !self.client_id.is_empty() && self.client_secret.is_some(),
+            _ => true,
         }
     }
 
@@ -468,6 +485,57 @@ mod tests {
         // config に app key を指定しても secret は持たない（PKCE）
         assert_eq!(config.client_secret, None);
         assert!(config.scopes.iter().any(|s| s == "files.content.read"));
+    }
+
+    #[test]
+    fn test_for_google_drive_with_credentials_is_ready() {
+        let config = AuthConfig::for_google_drive(
+            Some("gd-client".to_string()),
+            Some("gd-secret".to_string()),
+        );
+        assert_eq!(config.service_type, ServiceType::GoogleDrive);
+        assert_eq!(config.client_id, "gd-client");
+        assert_eq!(config.client_secret, Some("gd-secret".to_string()));
+        assert!(config.is_ready());
+        // Google は token 交換に secret が必須のため scopes に drive を含む
+        assert!(
+            config
+                .scopes
+                .iter()
+                .any(|s| s == "https://www.googleapis.com/auth/drive")
+        );
+    }
+
+    #[test]
+    fn test_for_google_drive_missing_secret_is_not_ready() {
+        let config = AuthConfig::for_google_drive(Some("gd-client".to_string()), None);
+        assert_eq!(config.client_id, "gd-client");
+        assert_eq!(config.client_secret, None);
+        assert!(!config.is_ready());
+    }
+
+    #[test]
+    fn test_for_google_drive_missing_client_id_is_not_ready() {
+        let config = AuthConfig::for_google_drive(None, Some("gd-secret".to_string()));
+        // MS の DEFAULT_CLIENT_ID へはフォールバックしない
+        assert!(config.client_id.is_empty());
+        assert_ne!(config.client_id, DEFAULT_CLIENT_ID);
+        assert!(!config.is_ready());
+    }
+
+    #[test]
+    fn test_for_google_drive_blank_values_are_unconfigured() {
+        let config = AuthConfig::for_google_drive(Some("   ".to_string()), Some("".to_string()));
+        assert!(config.client_id.is_empty());
+        assert_eq!(config.client_secret, None);
+        assert!(!config.is_ready());
+    }
+
+    #[test]
+    fn test_non_google_service_is_always_ready() {
+        // SharePoint 等は DEFAULT_CLIENT_ID + PKCE で動くため常に ready
+        let config = AuthConfig::from_sharepoint_config(&None);
+        assert!(config.is_ready());
     }
 
     #[test]

@@ -34,6 +34,12 @@ impl ErrorPresenter {
                 crate::fl!("error-authentication", message = m.clone())
             }
             AppError::AuthenticationCancelled => crate::fl!("error-authentication-cancelled"),
+            AppError::CredentialsNotConfigured(service) => {
+                crate::fl!(
+                    "error-credentials-not-configured",
+                    service = service.clone()
+                )
+            }
             AppError::Unauthorized => {
                 crate::fl!("error-authentication", message = "Unauthorized".to_string())
             }

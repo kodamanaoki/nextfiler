@@ -30,7 +30,7 @@ impl DpapiTokenStorage {
         Self { file_path: path }
     }
 
-    fn encrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
+    pub(crate) fn encrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
         use windows::Win32::Security::Cryptography::{
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
         };
@@ -59,7 +59,7 @@ impl DpapiTokenStorage {
         }
     }
 
-    fn decrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
+    pub(crate) fn decrypt(data: &[u8]) -> Result<Vec<u8>, AppError> {
         use windows::Win32::Security::Cryptography::{
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
         };

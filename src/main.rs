@@ -131,9 +131,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         odp_auth_config,
     ));
 
-    // Initialize Google Drive Authentication
+    // Initialize Google Drive Authentication (Bring-your-own credentials)
+    // client_id は config.toml、client_secret は DPAPI ストアから解決する。
+    // 旧 config.toml に平文 secret が残っていれば DPAPI へ移行し、toml から除去する。
+    let gd_client_id = config
+        .google_drive
+        .as_ref()
+        .and_then(|c| c.client_id.clone());
+    let gd_legacy_secret = config
+        .google_drive
+        .as_ref()
+        .and_then(|c| c.client_secret.clone());
+    let (gd_client_secret, gd_secret_migrated) =
+        nextfiler::infrastructure::auth::dpapi_secret_store::resolve_or_migrate_google_drive_secret(
+            gd_legacy_secret.as_deref(),
+        );
+    if gd_secret_migrated {
+        // skip_serializing により再保存で平文 secret が toml から取り除かれる
+        if let Some(gd) = config.google_drive.as_mut() {
+            gd.client_secret = None;
+        }
+        if let Err(e) = config_store.save(&config) {
+            log::warn!("Failed to persist Google Drive client_secret migration: {e:?}");
+        } else {
+            log::info!("Migrated Google Drive client_secret from config.toml to DPAPI store");
+        }
+    }
     let gd_auth_config =
-        nextfiler::domain::auth::AuthConfig::from_google_drive_config(&config.google_drive);
+        nextfiler::domain::auth::AuthConfig::for_google_drive(gd_client_id, gd_client_secret);
     let gd_auth_service = Arc::new(AuthService::new(
         Arc::new(OAuthTokenProvider::new()),
         Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_GOOGLE_DRIVE)),

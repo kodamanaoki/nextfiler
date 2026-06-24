@@ -1,11 +1,13 @@
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
 use crate::domain::error::AppError;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 pub struct AuthService {
     provider: Arc<dyn AuthTokenProvider>,
     storage: Arc<dyn TokenStorage>,
-    config: AuthConfig,
+    /// 認証設定。Bring-your-own credentials（Google Drive）の登録を再起動なしで反映するため、
+    /// 内部可変にして実行中に差し替え可能とする。
+    config: RwLock<AuthConfig>,
     current_token: Mutex<Option<AuthToken>>,
 }
 
@@ -18,7 +20,7 @@ impl AuthService {
         Self {
             provider,
             storage,
-            config,
+            config: RwLock::new(config),
             current_token: Mutex::new(None),
         }
     }
@@ -29,9 +31,50 @@ impl AuthService {
             .map_err(|_| AppError::InternalError("Mutex poisoned".into()))
     }
 
+    /// 現在の認証設定のスナップショットを返す（プロバイダー呼び出し用）。
+    fn config_snapshot(&self) -> AuthConfig {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// 認証設定を差し替える（資格情報の再登録を実行中に反映する）。
+    pub fn update_config(&self, config: AuthConfig) {
+        *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
+    }
+
+    /// 現在の資格情報 `(client_id, client_secret)` を返す。
+    ///
+    /// 設定ダイアログでの credentials 変更を検知し、変更時に旧トークン/セッションを
+    /// 破棄する判定に用いる（保存トークンは旧 OAuth client に紐づくため）。
+    pub fn current_credentials(&self) -> (String, Option<String>) {
+        let config = self.config.read().unwrap_or_else(|e| e.into_inner());
+        (config.client_id.clone(), config.client_secret.clone())
+    }
+
+    /// 対話的ログインに必要な資格情報が揃っているか。
+    pub fn credentials_ready(&self) -> bool {
+        self.config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_ready()
+    }
+
     /// 対話的ログイン
     pub fn start_login(&self, parent: Option<isize>) -> Result<AuthToken, AppError> {
-        let token = self.provider.login(&self.config, parent)?;
+        let config = self.config_snapshot();
+        if !config.is_ready() {
+            let service = match config.service_type {
+                crate::domain::auth::ServiceType::GoogleDrive => "Google Drive",
+                crate::domain::auth::ServiceType::Dropbox => "Dropbox",
+                crate::domain::auth::ServiceType::OneDriveBusiness
+                | crate::domain::auth::ServiceType::OneDrivePersonal => "OneDrive",
+                crate::domain::auth::ServiceType::SharePoint => "SharePoint",
+            };
+            return Err(AppError::CredentialsNotConfigured(service.to_string()));
+        }
+        let token = self.provider.login(&config, parent)?;
         self.storage.save(&token)?;
         let cloned = token.clone();
         *self.lock_token()? = Some(token);
@@ -58,7 +101,7 @@ impl AuthService {
             }
             // リフレッシュ試行
             if let Some(ref rt) = token.refresh_token {
-                match self.provider.refresh(&self.config, rt) {
+                match self.provider.refresh(&self.config_snapshot(), rt) {
                     Ok(new_token) => {
                         let _ = self.storage.save(&new_token);
                         let at = new_token.access_token.clone();
@@ -89,7 +132,10 @@ impl AuthService {
             }
         };
         if let Some(refresh_token) = rt {
-            match self.provider.refresh(&self.config, &refresh_token) {
+            match self
+                .provider
+                .refresh(&self.config_snapshot(), &refresh_token)
+            {
                 Ok(new_token) => {
                     let _ = self.storage.save(&new_token);
                     let at = new_token.access_token.clone();
@@ -130,7 +176,10 @@ impl AuthService {
 
         // リフレッシュ実行フェーズ (ロック非保持)
         if let Some(refresh_token) = rt {
-            match self.provider.refresh(&self.config, &refresh_token) {
+            match self
+                .provider
+                .refresh(&self.config_snapshot(), &refresh_token)
+            {
                 Ok(new_token) => {
                     let _ = self.storage.save(&new_token);
                     // 新しいトークンの書き込み
@@ -161,7 +210,7 @@ impl AuthService {
             }
             // 期限切れの場合はリフレッシュを試みる
             if let Some(ref rt) = token.refresh_token {
-                match self.provider.refresh(&self.config, rt) {
+                match self.provider.refresh(&self.config_snapshot(), rt) {
                     Ok(new_token) => {
                         let _ = self.storage.save(&new_token);
                         *self.lock_token()? = Some(new_token);

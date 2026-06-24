@@ -265,6 +265,16 @@ impl NetworkHandler {
                 return;
             }
 
+            // Bring-your-own credentials: client_id / client_secret 未登録ならログインを始めず案内する
+            if !auth.credentials_ready() {
+                DialogHelper::show_error_message(
+                    window,
+                    &crate::fl!("cloud-google-drive-credentials-title"),
+                    &crate::fl!("error-credentials-not-configured", service = "Google Drive"),
+                );
+                return;
+            }
+
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
             use crate::presentation::constants::msg::{
                 WM_APP_OFFSET_GD_LOGIN_ERROR, WM_APP_OFFSET_GD_LOGIN_SUCCESS,
