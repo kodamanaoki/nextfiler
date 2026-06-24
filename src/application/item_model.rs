@@ -13,6 +13,8 @@
 
 use crate::domain::file_system::{FileItem, FileType};
 use std::collections::HashSet;
+use std::ffi::OsString;
+use std::time::SystemTime;
 
 /// ソート / グループの基準となるロール。
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -144,42 +146,81 @@ pub trait ItemModel {
     }
 }
 
-/// 2 つの `FileItem` を `sort` ロールで比較する。`order` のソートと、差分挿入時の
-/// 二分探索による挿入点決定で共用する。`..`（`ParentDir`）を常に先頭、ディレクトリを
-/// ファイルより前に置き、同値は名前（小文字）で安定化する。
-fn item_cmp(a: &FileItem, b: &FileItem, sort: SortRole) -> std::cmp::Ordering {
-    // `ParentDir` は常に先頭。
-    let pa = a.file_type == FileType::ParentDir;
-    let pb = b.file_type == FileType::ParentDir;
-    if pa != pb {
-        return pb.cmp(&pa);
-    }
-    // ディレクトリをファイルより前に。
-    if a.is_dir() != b.is_dir() {
-        return b.is_dir().cmp(&a.is_dir());
-    }
-    match sort {
-        SortRole::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-        SortRole::Size => a.size.cmp(&b.size),
-        SortRole::ModifiedTime => a.last_modified.cmp(&b.last_modified),
-        SortRole::Type => {
-            let ea = a.path.extension().map(|e| e.to_ascii_lowercase());
-            let eb = b.path.extension().map(|e| e.to_ascii_lowercase());
-            ea.cmp(&eb)
+/// 1 アイテムの事前計算済みソートキー。比較ごとに `name.to_lowercase()` や
+/// `extension().to_ascii_lowercase()` を再アロケートするのを避けるため、モデル構築・差分挿入時に
+/// アイテムにつき 1 回だけ生成してキャッシュする（#540）。`order` の再ソート・差分挿入の二分探索は
+/// 全てこのキー同士の比較 ([`key_cmp`]) で行う。
+#[derive(Clone, Debug)]
+struct SortKey {
+    /// `..`（`ParentDir`）か。常に先頭へ置くための最優先キー。
+    is_parent: bool,
+    /// ディレクトリ（`Directory` / `ParentDir`）か。ファイルより前に置く。
+    is_dir: bool,
+    /// 小文字化した表示名。`Name` ロールと、全ロール共通の同値タイブレークに使う。
+    name_lower: String,
+    /// 小文字化した拡張子（無ければ `None`）。`Type` ロールに使う。
+    ext_lower: Option<OsString>,
+    /// サイズ。`Size` ロールに使う。
+    size: u64,
+    /// 更新日時。`ModifiedTime` ロールに使う。
+    mtime: Option<SystemTime>,
+}
+
+impl SortKey {
+    /// `FileItem` からソートキーを 1 回だけ生成する。
+    fn from_item(item: &FileItem) -> Self {
+        Self {
+            is_parent: item.file_type == FileType::ParentDir,
+            is_dir: item.is_dir(),
+            name_lower: item.name.to_lowercase(),
+            ext_lower: item.path.extension().map(|e| e.to_ascii_lowercase()),
+            size: item.size,
+            mtime: item.last_modified,
         }
     }
+}
+
+/// 2 つの事前計算済みキーを `sort` ロールで比較する。`order` のソートと、差分挿入時の
+/// 二分探索による挿入点決定で共用する。`..`（`ParentDir`）を常に先頭、ディレクトリを
+/// ファイルより前に置き、同値は名前（小文字）で安定化する。旧 `item_cmp` と結果は完全一致。
+fn key_cmp(a: &SortKey, b: &SortKey, sort: SortRole) -> std::cmp::Ordering {
+    // `ParentDir` は常に先頭。
+    if a.is_parent != b.is_parent {
+        return b.is_parent.cmp(&a.is_parent);
+    }
+    // ディレクトリをファイルより前に。
+    if a.is_dir != b.is_dir {
+        return b.is_dir.cmp(&a.is_dir);
+    }
+    match sort {
+        SortRole::Name => a.name_lower.cmp(&b.name_lower),
+        SortRole::Size => a.size.cmp(&b.size),
+        SortRole::ModifiedTime => a.mtime.cmp(&b.mtime),
+        SortRole::Type => a.ext_lower.cmp(&b.ext_lower),
+    }
     // 同値時は名前で安定化。
-    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    .then_with(|| a.name_lower.cmp(&b.name_lower))
 }
 
 /// 一覧を表示順（既定ロール `Name`: `..` 先頭・ディレクトリ優先・名前 case-insensitive）へ
 /// 整列する。list view の `current_items` と [`FileItemModel`] を**同一順序**に保ち、差分挿入
-/// [`FileItemModel::insert_item`] の二分探索前提（`order` が [`item_cmp`] 順にソート済み）を
+/// [`FileItemModel::insert_item`] の二分探索前提（`order` が [`key_cmp`] 順にソート済み）を
 /// 満たすため、列挙直後（`current_items` へ格納する直前）に呼ぶ。ローカル FS の `list_directory`
 /// は `FindFirstFileW` の列挙順（ディレクトリ・ファイル混在）をそのまま返すため、ここで正規化
 /// する。アーカイブ / クラウドは自前で整列済みだが、ここで再整列しても結果は同値。
+///
+/// 既定ロール（`Name`）の整列は `(!is_parent, !is_dir, name_lower)` の辞書順と一致するため、
+/// 比較ごとに `to_lowercase()` を再アロケートせず、アイテムにつき 1 回だけキーを生成する
+/// `sort_by_cached_key` で整列する（#540）。
 pub fn sort_in_display_order(items: &mut [FileItem]) {
-    items.sort_by(|a, b| item_cmp(a, b, SortRole::default()));
+    items.sort_by_cached_key(|item| {
+        // 先頭ほど小さいキー: `..` → ディレクトリ → 名前順。`!` で「先頭=false=0」に揃える。
+        (
+            item.file_type != FileType::ParentDir,
+            !item.is_dir(),
+            item.name.to_lowercase(),
+        )
+    });
 }
 
 /// `FileItem` 列を `ItemModel` として具象化する。
@@ -203,6 +244,9 @@ pub fn sort_in_display_order(items: &mut [FileItem]) {
 pub struct FileItemModel {
     /// 追加専用アリーナ。削除されたエントリは tombstone として残る（`order` から外すだけ）。
     items: Vec<FileItem>,
+    /// `items` と並列の事前計算済みソートキー（source index で添字）。比較ごとの
+    /// `to_lowercase()` 再アロケートを避けるため、アイテム追加・置換時に同期更新する（#540）。
+    keys: Vec<SortKey>,
     /// 表示順 → `items` の source index（生存中のもののみ）。
     order: Vec<usize>,
     sort: SortRole,
@@ -216,19 +260,21 @@ impl FileItemModel {
     /// （列挙チョークポイントが保証する）。`set_sort_role` のみ使う場合は任意順でよい。
     pub fn new(items: Vec<FileItem>) -> Self {
         let len = items.len();
+        let keys = items.iter().map(SortKey::from_item).collect();
         Self {
             items,
+            keys,
             order: (0..len).collect(),
             sort: SortRole::default(),
             expanded: HashSet::new(),
         }
     }
 
-    /// `order` が現在の `self.sort` で [`item_cmp`] 昇順に整列しているか（不変条件の検証用）。
+    /// `order` が現在の `self.sort` で [`key_cmp`] 昇順に整列しているか（不変条件の検証用）。
     fn order_is_sorted(&self) -> bool {
         self.order
             .windows(2)
-            .all(|w| item_cmp(&self.items[w[0]], &self.items[w[1]], self.sort).is_le())
+            .all(|w| key_cmp(&self.keys[w[0]], &self.keys[w[1]], self.sort).is_le())
     }
 
     /// 元データのスライス。
@@ -241,13 +287,14 @@ impl FileItemModel {
         self.order.get(index).copied()
     }
 
-    /// 現在の `sort` に従って `order` を並べ替える。
+    /// 現在の `sort` に従って `order` を並べ替える。比較は事前計算済みキー同士で行い、
+    /// 比較ごとの文字列アロケートを生じない（#540）。
     fn rebuild_order(&mut self) {
-        // `order`（可変借用）と `items`（不変借用）はフィールドが異なるため同時借用できる。
-        let items = &self.items;
+        // `order`（可変借用）と `keys`（不変借用）はフィールドが異なるため同時借用できる。
+        let keys = &self.keys;
         let sort = self.sort;
         self.order
-            .sort_by(|&a, &b| item_cmp(&items[a], &items[b], sort));
+            .sort_by(|&a, &b| key_cmp(&keys[a], &keys[b], sort));
     }
 
     /// `order` 内で source index `arena_id` の項目を `self.sort` 順に挿入すべき位置を返す。
@@ -260,10 +307,10 @@ impl FileItemModel {
             "insert/diff requires order sorted by current sort role; \
              call sort_in_display_order on the listing before using diff APIs"
         );
-        let items = &self.items;
+        let keys = &self.keys;
         let sort = self.sort;
         self.order
-            .partition_point(|&aid| item_cmp(&items[aid], &items[arena_id], sort).is_lt())
+            .partition_point(|&aid| key_cmp(&keys[aid], &keys[arena_id], sort).is_lt())
     }
 
     /// 表示順 `name` のアイテムを `order` 内で線形探索し、その表示インデックスを返す。
@@ -290,6 +337,7 @@ impl FileItemModel {
     pub fn append_items(&mut self, items: impl IntoIterator<Item = FileItem>) {
         for item in items {
             let arena_id = self.items.len();
+            self.keys.push(SortKey::from_item(&item));
             self.items.push(item);
             self.order.push(arena_id);
         }
@@ -298,6 +346,7 @@ impl FileItemModel {
     /// 1 件をソート順を保って挿入する。挿入後の表示インデックスを返す（#538）。
     pub fn insert_item(&mut self, item: FileItem) -> usize {
         let arena_id = self.items.len();
+        self.keys.push(SortKey::from_item(&item));
         self.items.push(item);
         let pos = self.insertion_point(arena_id);
         self.order.insert(pos, arena_id);
@@ -321,6 +370,7 @@ impl FileItemModel {
     ) -> Option<(usize, usize)> {
         let old_pos = self.position_by_name(lookup_name)?;
         let arena_id = self.order[old_pos];
+        self.keys[arena_id] = SortKey::from_item(&new_item);
         self.items[arena_id] = new_item;
         self.order.remove(old_pos);
         let new_pos = self.insertion_point(arena_id);
@@ -732,5 +782,120 @@ mod tests {
         // 新規は arena id 1（len() ベース）で、表示は正しい。
         assert_eq!(model.source_index(0), Some(1));
         assert_eq!(names(&model), vec!["b"]);
+    }
+
+    #[test]
+    fn sort_by_type_orders_by_extension_then_name() {
+        let items = vec![
+            item("b.txt", FileType::File, 0, 0),
+            item("a.zip", FileType::File, 0, 0),
+            item("c.txt", FileType::File, 0, 0),
+            item("noext", FileType::File, 0, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        model.set_sort_role(SortRole::Type);
+        // 拡張子なし(None)が先頭、その後 .txt → .zip。同拡張子内は名前順。
+        assert_eq!(names(&model), vec!["noext", "b.txt", "c.txt", "a.zip"]);
+    }
+
+    #[test]
+    fn sort_by_modified_time_orders_ascending() {
+        let items = vec![
+            item("new", FileType::File, 0, 300),
+            item("old", FileType::File, 0, 100),
+            item("mid", FileType::File, 0, 200),
+        ];
+        let mut model = FileItemModel::new(items);
+        model.set_sort_role(SortRole::ModifiedTime);
+        assert_eq!(names(&model), vec!["old", "mid", "new"]);
+    }
+
+    /// 事前計算キーによる比較 ([`key_cmp`]) が、`FileItem` を直接比較する素朴な参照実装と
+    /// **全ロールで同一順序**を返すことを検証する（#540: アロケーション排除のリグレッション防止）。
+    #[test]
+    fn key_cmp_matches_reference_item_cmp_for_all_roles() {
+        use std::cmp::Ordering;
+        // 参照実装: 旧 item_cmp と同等のロジック（毎回 to_lowercase）。
+        fn ref_cmp(a: &FileItem, b: &FileItem, sort: SortRole) -> Ordering {
+            let pa = a.file_type == FileType::ParentDir;
+            let pb = b.file_type == FileType::ParentDir;
+            if pa != pb {
+                return pb.cmp(&pa);
+            }
+            if a.is_dir() != b.is_dir() {
+                return b.is_dir().cmp(&a.is_dir());
+            }
+            match sort {
+                SortRole::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                SortRole::Size => a.size.cmp(&b.size),
+                SortRole::ModifiedTime => a.last_modified.cmp(&b.last_modified),
+                SortRole::Type => a
+                    .path
+                    .extension()
+                    .map(|e| e.to_ascii_lowercase())
+                    .cmp(&b.path.extension().map(|e| e.to_ascii_lowercase())),
+            }
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        }
+
+        let items = vec![
+            item("..", FileType::ParentDir, 0, 0),
+            item("Zebra.TXT", FileType::File, 30, 100),
+            item("apple.txt", FileType::File, 10, 300),
+            item("Banana.zip", FileType::File, 10, 300),
+            item("dir_b", FileType::Directory, 0, 50),
+            item("Dir_A", FileType::Directory, 0, 50),
+            item("noext", FileType::File, 10, 200),
+            item("apple.txt", FileType::File, 10, 300), // 完全同名（安定タイブレーク確認）
+        ];
+        let keys: Vec<SortKey> = items.iter().map(SortKey::from_item).collect();
+        for role in [
+            SortRole::Name,
+            SortRole::Size,
+            SortRole::ModifiedTime,
+            SortRole::Type,
+        ] {
+            for (i, ai) in items.iter().enumerate() {
+                for (j, bj) in items.iter().enumerate() {
+                    assert_eq!(
+                        key_cmp(&keys[i], &keys[j], role),
+                        ref_cmp(ai, bj, role),
+                        "mismatch role={role:?} i={i} j={j}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 大規模件数のソート性能を測る簡易ベンチ（既定では `--ignored` 指定時のみ実行）。
+    /// `cargo test --release -- --ignored sort_large_directory_benchmark --nocapture` で計測。
+    #[test]
+    #[ignore = "性能計測用。通常CIでは実行しない"]
+    fn sort_large_directory_benchmark() {
+        use std::time::Instant;
+        const N: usize = 1_000_000;
+        // 決定的な疑似乱数名（Math.random 不使用）。
+        let mut items: Vec<FileItem> = (0..N)
+            .map(|i| {
+                let mixed = (i.wrapping_mul(2_654_435_761)) & 0xFFFFFF;
+                item(
+                    &format!("file_{mixed:06x}_{i}.dat"),
+                    FileType::File,
+                    (i % 1000) as u64,
+                    (i % 500) as u64,
+                )
+            })
+            .collect();
+
+        let t0 = Instant::now();
+        sort_in_display_order(&mut items);
+        let listing = t0.elapsed();
+
+        let mut model = FileItemModel::new(items);
+        let t1 = Instant::now();
+        model.set_sort_role(SortRole::Size);
+        let resort = t1.elapsed();
+
+        println!("N={N}: sort_in_display_order={listing:?}, set_sort_role(Size)={resort:?}");
     }
 }
