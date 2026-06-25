@@ -1,4 +1,4 @@
-use crate::application::item_model::ItemModel;
+use crate::application::item_model::{ItemModel, SortRole};
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
 use crate::presentation::theme::Theme;
@@ -111,6 +111,14 @@ pub trait ListViewOperation {
     fn take_pending_drop(&self) -> Option<PendingDrop> {
         None
     }
+    /// 列ヘッダークリックで確定したソート要求 `(SortRole, descending)` を取り出す（#540 Phase 2）。
+    /// 取り出すとクリアする。既定 `None`。
+    fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
+        None
+    }
+    /// ソートロールと昇順/降順を適用し、表示順を再構築する（#540 Phase 2）。選択・スクロールを
+    /// 保持する。フラットモデル以外では no-op。既定 no-op。
+    fn set_sort(&self, _role: SortRole, _descending: bool) {}
 }
 
 /// TabControl操作の抽象インターフェース

@@ -34,6 +34,30 @@ pub enum Column {
     Modified,
 }
 
+impl Column {
+    /// この列のクリックで適用するソートロール（#540 Phase 2）。
+    pub fn sort_role(self) -> crate::application::item_model::SortRole {
+        use crate::application::item_model::SortRole;
+        match self {
+            Column::Name => SortRole::Name,
+            Column::Size => SortRole::Size,
+            Column::Type => SortRole::Type,
+            Column::Modified => SortRole::ModifiedTime,
+        }
+    }
+
+    /// ソートロールに対応する列（ソートインジケータの描画位置決定に使う, #540 Phase 2）。
+    pub fn from_sort_role(role: crate::application::item_model::SortRole) -> Self {
+        use crate::application::item_model::SortRole;
+        match role {
+            SortRole::Name => Column::Name,
+            SortRole::Size => Column::Size,
+            SortRole::Type => Column::Type,
+            SortRole::ModifiedTime => Column::Modified,
+        }
+    }
+}
+
 /// 1 列の定義。幅はスケール後のピクセル値。
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct ColumnSpec {

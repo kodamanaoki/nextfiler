@@ -73,6 +73,18 @@ pub trait ItemModel {
     /// ソートロールを設定し、表示順を再構築する。
     fn set_sort_role(&mut self, role: SortRole);
 
+    /// 現在のソートが降順か。昇順の既定（ツリー・テストスタブ）は常に `false`。
+    fn descending(&self) -> bool {
+        false
+    }
+
+    /// ソートロールと昇順/降順を設定し、表示順を再構築する。降順をサポートしない実装
+    /// （ツリー・テストスタブ）は `descending` を無視してロールのみ適用する。
+    fn set_sort(&mut self, role: SortRole, descending: bool) {
+        let _ = descending;
+        self.set_sort_role(role);
+    }
+
     /// グループ化に使うロール。未グループ化なら `None`。
     fn group_role(&self) -> Option<SortRole> {
         None
@@ -182,24 +194,27 @@ impl SortKey {
 
 /// 2 つの事前計算済みキーを `sort` ロールで比較する。`order` のソートと、差分挿入時の
 /// 二分探索による挿入点決定で共用する。`..`（`ParentDir`）を常に先頭、ディレクトリを
-/// ファイルより前に置き、同値は名前（小文字）で安定化する。旧 `item_cmp` と結果は完全一致。
-fn key_cmp(a: &SortKey, b: &SortKey, sort: SortRole) -> std::cmp::Ordering {
-    // `ParentDir` は常に先頭。
+/// ファイルより前に置き、同値は名前（小文字）で安定化する。`descending` が真のときは
+/// ロール比較＋名前タイブレークの並びだけを反転する（`..` 先頭・ディレクトリ優先の
+/// グルーピングは Explorer 同様に維持する）。`descending == false` の結果は旧 `item_cmp` と完全一致。
+fn key_cmp(a: &SortKey, b: &SortKey, sort: SortRole, descending: bool) -> std::cmp::Ordering {
+    // `ParentDir` は常に先頭（昇順/降順に依らない）。
     if a.is_parent != b.is_parent {
         return b.is_parent.cmp(&a.is_parent);
     }
-    // ディレクトリをファイルより前に。
+    // ディレクトリをファイルより前に（昇順/降順に依らない）。
     if a.is_dir != b.is_dir {
         return b.is_dir.cmp(&a.is_dir);
     }
-    match sort {
+    let ord = match sort {
         SortRole::Name => a.name_lower.cmp(&b.name_lower),
         SortRole::Size => a.size.cmp(&b.size),
         SortRole::ModifiedTime => a.mtime.cmp(&b.mtime),
         SortRole::Type => a.ext_lower.cmp(&b.ext_lower),
     }
     // 同値時は名前で安定化。
-    .then_with(|| a.name_lower.cmp(&b.name_lower))
+    .then_with(|| a.name_lower.cmp(&b.name_lower));
+    if descending { ord.reverse() } else { ord }
 }
 
 /// 一覧を表示順（既定ロール `Name`: `..` 先頭・ディレクトリ優先・名前 case-insensitive）へ
@@ -221,6 +236,19 @@ pub fn sort_in_display_order(items: &mut [FileItem]) {
             item.name.to_lowercase(),
         )
     });
+}
+
+/// `items` を任意のロール・昇順/降順で表示順へ並べ替える（#540 Phase 2: 列ヘッダー再ソート）。
+/// [`FileItemModel`] の `order` 再構築と**同一の全順序**（[`key_cmp`]）で並べるため、ビューの
+/// `current_items` をモデルの表示順と一致させ続けられる（名前はフォルダー内で一意のため全順序）。
+/// 比較ごとの再アロケートを避けるためキーを 1 アイテム 1 回だけ生成する。
+pub fn sort_items_by(items: &mut [FileItem], role: SortRole, descending: bool) {
+    let keys: Vec<SortKey> = items.iter().map(SortKey::from_item).collect();
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| key_cmp(&keys[a], &keys[b], role, descending));
+    // 並べ替え後の順序を items へ反映する（インデックス置換を 1 度のクローンで適用）。
+    let sorted: Vec<FileItem> = order.into_iter().map(|i| items[i].clone()).collect();
+    items.clone_from_slice(&sorted);
 }
 
 /// `FileItem` 列を `ItemModel` として具象化する。
@@ -250,6 +278,8 @@ pub struct FileItemModel {
     /// 表示順 → `items` の source index（生存中のもののみ）。
     order: Vec<usize>,
     sort: SortRole,
+    /// 現在のソートが降順か（#540 Phase 2: 列ヘッダー再クリックでトグル）。
+    descending: bool,
     /// 展開済みアイテムの source index 集合（ツリー表示時に使用）。
     expanded: HashSet<usize>,
 }
@@ -266,15 +296,22 @@ impl FileItemModel {
             keys,
             order: (0..len).collect(),
             sort: SortRole::default(),
+            descending: false,
             expanded: HashSet::new(),
         }
     }
 
     /// `order` が現在の `self.sort` で [`key_cmp`] 昇順に整列しているか（不変条件の検証用）。
     fn order_is_sorted(&self) -> bool {
-        self.order
-            .windows(2)
-            .all(|w| key_cmp(&self.keys[w[0]], &self.keys[w[1]], self.sort).is_le())
+        self.order.windows(2).all(|w| {
+            key_cmp(
+                &self.keys[w[0]],
+                &self.keys[w[1]],
+                self.sort,
+                self.descending,
+            )
+            .is_le()
+        })
     }
 
     /// 元データのスライス。
@@ -293,8 +330,9 @@ impl FileItemModel {
         // `order`（可変借用）と `keys`（不変借用）はフィールドが異なるため同時借用できる。
         let keys = &self.keys;
         let sort = self.sort;
+        let descending = self.descending;
         self.order
-            .sort_by(|&a, &b| key_cmp(&keys[a], &keys[b], sort));
+            .sort_by(|&a, &b| key_cmp(&keys[a], &keys[b], sort, descending));
     }
 
     /// `order` 内で source index `arena_id` の項目を `self.sort` 順に挿入すべき位置を返す。
@@ -309,8 +347,9 @@ impl FileItemModel {
         );
         let keys = &self.keys;
         let sort = self.sort;
+        let descending = self.descending;
         self.order
-            .partition_point(|&aid| key_cmp(&keys[aid], &keys[arena_id], sort).is_lt())
+            .partition_point(|&aid| key_cmp(&keys[aid], &keys[arena_id], sort, descending).is_lt())
     }
 
     /// 表示順 `name` のアイテムを `order` 内で線形探索し、その表示インデックスを返す。
@@ -478,6 +517,17 @@ impl ItemModel for FileItemModel {
 
     fn set_sort_role(&mut self, role: SortRole) {
         self.sort = role;
+        self.descending = false;
+        self.rebuild_order();
+    }
+
+    fn descending(&self) -> bool {
+        self.descending
+    }
+
+    fn set_sort(&mut self, role: SortRole, descending: bool) {
+        self.sort = role;
+        self.descending = descending;
         self.rebuild_order();
     }
 
@@ -858,13 +908,83 @@ mod tests {
             for (i, ai) in items.iter().enumerate() {
                 for (j, bj) in items.iter().enumerate() {
                     assert_eq!(
-                        key_cmp(&keys[i], &keys[j], role),
+                        key_cmp(&keys[i], &keys[j], role, false),
                         ref_cmp(ai, bj, role),
                         "mismatch role={role:?} i={i} j={j}"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn descending_reverses_within_group_but_keeps_dirs_and_parentdir_first() {
+        let items = vec![
+            item("file.txt", FileType::File, 0, 0),
+            item("zdir", FileType::Directory, 0, 0),
+            item("..", FileType::ParentDir, 0, 0),
+            item("adir", FileType::Directory, 0, 0),
+            item("Apple.txt", FileType::File, 0, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        // 降順 Name: `..` 先頭・ディレクトリ優先は不変、各グループ内だけ名前降順。
+        model.set_sort(SortRole::Name, true);
+        assert!(model.descending());
+        assert_eq!(
+            names(&model),
+            vec!["..", "zdir", "adir", "file.txt", "Apple.txt"]
+        );
+        // set_sort_role は昇順へ戻す。
+        model.set_sort_role(SortRole::Name);
+        assert!(!model.descending());
+        assert_eq!(
+            names(&model),
+            vec!["..", "adir", "zdir", "Apple.txt", "file.txt"]
+        );
+    }
+
+    #[test]
+    fn sort_items_by_matches_model_order_for_all_roles_and_directions() {
+        // sort_items_by（current_items 用）が FileItemModel の order と同一順序になることを保証する。
+        // ビューの current_items は表示 index でアクセスされるため、両者の順序一致が不変条件。
+        let base = vec![
+            item("file.txt", FileType::File, 30, 100),
+            item("zdir", FileType::Directory, 0, 50),
+            item("..", FileType::ParentDir, 0, 0),
+            item("adir", FileType::Directory, 0, 70),
+            item("Apple.zip", FileType::File, 10, 300),
+            item("banana.txt", FileType::File, 20, 200),
+        ];
+        for role in [
+            SortRole::Name,
+            SortRole::Size,
+            SortRole::ModifiedTime,
+            SortRole::Type,
+        ] {
+            for descending in [false, true] {
+                let mut items = base.clone();
+                sort_items_by(&mut items, role, descending);
+                let by_fn: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
+
+                let mut model = FileItemModel::new(base.clone());
+                model.set_sort(role, descending);
+                let by_model = names(&model);
+
+                assert_eq!(by_fn, by_model, "role={role:?} descending={descending}");
+            }
+        }
+    }
+
+    #[test]
+    fn descending_size_orders_files_largest_first() {
+        let items = vec![
+            item("big", FileType::File, 300, 0),
+            item("small", FileType::File, 100, 0),
+            item("mid", FileType::File, 200, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        model.set_sort(SortRole::Size, true);
+        assert_eq!(names(&model), vec!["big", "mid", "small"]);
     }
 
     /// 大規模件数のソート性能を測る簡易ベンチ（既定では `--ignored` 指定時のみ実行）。

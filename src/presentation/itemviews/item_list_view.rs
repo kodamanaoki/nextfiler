@@ -14,7 +14,7 @@
 //! - DPI は `GetDpiForWindow` で取得し、レイアウト・フォントをスケールする。
 //! - ダーク/ライトはテーマモードに応じた配色 [`Palette`] を使う。
 
-use crate::application::item_model::ItemModel;
+use crate::application::item_model::{ItemModel, SortRole};
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
 use crate::presentation::components::specs::{
@@ -72,6 +72,9 @@ const INDENT_PER_LEVEL: i32 = 16;
 const ICON_SIZE: i32 = 16;
 /// セル内テキストの左右パディング。
 const CELL_PADDING: i32 = 4;
+/// ソートインジケータ（▲/▼）が列右端で占める予約幅（96 DPI 基準）。三角の底辺幅（8）＋
+/// テキストとの余白（4）。アクティブ列はこの分だけテキスト右端を内側へ詰める（#540 Phase 2）。
+const SORT_INDICATOR_WIDTH: i32 = 12;
 /// チェックボックス glyph の一辺（96 DPI 基準）。
 const CHECKBOX_SIZE: i32 = 13;
 /// ホイール 1 ノッチあたりにスクロールする行数。
@@ -133,6 +136,11 @@ pub const ILVN_TREE_EXPANSION_CHANGED: u32 = 0x1B08;
 /// [`ItemListView::take_pending_drop`] で確定情報（宛先ビュー/座標/操作種別）を引き取り、
 /// 選択アイテム群を解決して転送（`submit_transfer`）へ合流する。
 pub const ILVN_DROP: u32 = 0x1B09;
+
+/// 列ヘッダーのクリックでソート要求が発生したことを親へ通知する（#540 Phase 2）。
+/// 親は [`ItemListView::take_pending_sort`] で確定した `(SortRole, descending)` を引き取り、
+/// ソート（PR-1 は同期、PR-2 は背景ジョブ）を駆動する。
+pub const ILVN_HEADER_CLICK: u32 = 0x1B0A;
 
 // ---- 内部 D&D のビュー間 private メッセージ（#587）----
 //
@@ -381,6 +389,10 @@ struct ViewState {
     /// 立て `SetCapture`、`WM_MOUSEMOVE` で閾値超えなら右ドラッグ開始、`WM_RBUTTONUP` で未移動なら
     /// 通常の右クリック（コンテキストメニュー）へ。`DragDetect` は左ボタン専用のため自前で検出する。
     rdrag: Option<(POINT, usize)>,
+    /// 列ヘッダークリックで確定したソート要求（#540 Phase 2）。`(SortRole, descending)`。
+    /// `WM_LBUTTONDOWN` がヘッダー上のクリックを検出してトグルを計算し立て、`ILVN_HEADER_CLICK`
+    /// 通知後に親が [`ItemListView::take_pending_sort`] で引き取る。
+    pending_sort: Option<(SortRole, bool)>,
 }
 
 impl ViewState {
@@ -563,6 +575,7 @@ impl ItemListView {
             autoexpand_node: None,
             drag_over_droppable: false,
             rdrag: None,
+            pending_sort: None,
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -1408,6 +1421,72 @@ impl ItemListView {
         let state = unsafe { state_mut(self.handle) }?;
         state.pending_drop.take()
     }
+
+    /// 列ヘッダークリックで確定したソート要求 `(SortRole, descending)` を取り出す（#540 Phase 2）。
+    /// 取り出すとクリアする。親（`listview_notify_handler`）が `ILVN_HEADER_CLICK` 受信時に呼ぶ。
+    pub fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.pending_sort.take()
+    }
+
+    /// ソートロールと昇順/降順を適用して表示順を再構築する（#540 Phase 2）。スクロール offset を
+    /// 保ち、選択・チェック・フォーカス・アンカーを **安定 ID** で再マップして「同じアイテム」へ
+    /// 追従させる（[`apply_diff`](Self::apply_diff) と同じ作法）。フラットモデル以外では何もしない。
+    pub fn set_sort(&self, role: SortRole, descending: bool) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        // 変更前の選択状態を安定 ID で退避（並べ替えで全 index がずれるため）。
+        let model_ref = state.model.as_deref();
+        let to_sids = |idxs: Vec<usize>, m: Option<&dyn ItemModel>| -> Vec<usize> {
+            idxs.into_iter()
+                .filter_map(|i| m.and_then(|m| m.stable_id(i)))
+                .collect()
+        };
+        let sel_sids = to_sids(state.selection.selected_indices(), model_ref);
+        let chk_sids = to_sids(state.selection.checked_indices(), model_ref);
+        let cur_sid = state
+            .selection
+            .current()
+            .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+        let anc_sid = state
+            .selection
+            .anchor()
+            .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
+
+        // 並べ替えを適用。フラットモデル以外（ツリー）は対象外。
+        {
+            let Some(model) = state.model.as_deref_mut() else {
+                return;
+            };
+            if model.as_flat_mut().is_none() {
+                return;
+            }
+            model.set_sort(role, descending);
+        }
+
+        // 退避した安定 ID を新しい表示 index へ再マップする。
+        let count = state.model.as_deref().map_or(0, |m| m.count());
+        let m2 = state.model.as_deref();
+        let to_idx = |sids: &[usize]| -> Vec<usize> {
+            sids.iter()
+                .filter_map(|&s| m2.and_then(|m| m.visible_index_of(s)))
+                .collect()
+        };
+        let selected = to_idx(&sel_sids);
+        let checked = to_idx(&chk_sids);
+        let current = cur_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        let anchor = anc_sid.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+
+        state
+            .selection
+            .remap(count, selected, checked, current, anchor);
+
+        // 件数は不変だが offset を保ったままスクロールバー・描画を更新する。
+        state.layouter.set_item_count(count);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
 }
 
 /// アプリ層が依存するプレゼンテーション層ポート [`ListViewOperation`] の本番実装。
@@ -1510,6 +1589,12 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
     fn take_pending_drop(&self) -> Option<PendingDrop> {
         self.take_pending_drop()
+    }
+    fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
+        self.take_pending_sort()
+    }
+    fn set_sort(&self, role: SortRole, descending: bool) {
+        self.set_sort(role, descending);
     }
 }
 
@@ -1856,6 +1941,12 @@ unsafe extern "system" fn wnd_proc(
                 let _ = SetFocus(Some(hwnd));
                 let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                // 列ヘッダー上のクリックはソート要求（#540 Phase 2）。トグルを計算して保留に立て、
+                // 借用を手放してから親へ通知する。行のクリック処理（選択変更・D&D）には進めない。
+                if header_click_to_pending_sort(hwnd, x, y) {
+                    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_HEADER_CLICK);
+                    return LRESULT(0);
+                }
                 // 内部 D&D（#587）: 行上で押されたら DragDetect で閾値超えの移動を待つ。閾値を
                 // 超えたら通常クリック（選択変更）を行わずにドラッグを開始し、複数選択を保持する。
                 let grabbed = state_mut(hwnd).and_then(|s| drag_candidate_index(s, x, y));
@@ -2137,6 +2228,36 @@ fn sync_scroll_pos(hwnd: HWND, state: &ViewState) {
 // 二重 `&mut` にならないようにするため。
 
 /// 親ウィンドウへ `WM_NOTIFY` でカスタム通知コードを送る。`ViewState` は触らない。
+/// クライアント座標 `(x, y)` が列ヘッダー上なら、クリック列からソート要求を計算して
+/// `state.pending_sort` に立て `true` を返す（#540 Phase 2）。同一列の再クリックは昇順/降順を
+/// トグルし、別列は昇順から始める。List モード（ヘッダー有り）以外・ヘッダー外なら `false`。
+fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
+    let Some(state) = (unsafe { state_mut(hwnd) }) else {
+        return false;
+    };
+    let header_h = state.metrics.header_height;
+    // ヘッダーが無い（ツリーモード）か、ヘッダー帯の外なら対象外。
+    if header_h <= 0 || y < 0 || y >= header_h {
+        return false;
+    }
+    let Some(col_index) = state.layouter.hit_test_column(x) else {
+        return false;
+    };
+    let Some(spec) = state.metrics.columns.get(col_index) else {
+        return false;
+    };
+    let role = spec.column.sort_role();
+    // 現在のソートと同一ロールなら方向をトグル、別ロールなら昇順から。
+    let (cur_role, cur_desc) = state
+        .model
+        .as_deref()
+        .map(|m| (m.sort_role(), m.descending()))
+        .unwrap_or((SortRole::default(), false));
+    let descending = role == cur_role && !cur_desc;
+    state.pending_sort = Some((role, descending));
+    true
+}
+
 fn notify_parent(hwnd: HWND, ctrl_id: i32, code: u32) {
     let parent = match unsafe { GetParent(hwnd) } {
         Ok(p) => p,
@@ -3506,16 +3627,36 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
         SetTextColor(hdc, state.palette.header_text);
         let grid = CreateSolidBrush(state.palette.grid);
 
+        // ソート中の列と方向（#540 Phase 2）。一致する列ヘッダーに ▲/▼ を描く。
+        let active_sort = state
+            .model
+            .as_deref()
+            .map(|m| (Column::from_sort_role(m.sort_role()), m.descending()));
+        // インジケータが占める右端の予約幅（三角幅 + 余白）。アクティブ列はテキストをこの分だけ
+        // 詰めて描き、右揃え（サイズ列）でも文字と三角が重ならないようにする。
+        let indicator_reserve = SORT_INDICATOR_WIDTH * state.dpi as i32 / 96;
+
         let mut x = 0;
         for (i, spec) in state.metrics.columns.iter().enumerate() {
             let label = state.headers.get(i).map(String::as_str).unwrap_or("");
+            let is_active = active_sort.is_some_and(|(c, _)| c == spec.column);
+            // アクティブ列はインジケータ分だけテキスト右端を内側へ詰める。
+            let text_right = if is_active {
+                x + spec.width - CELL_PADDING - indicator_reserve
+            } else {
+                x + spec.width - CELL_PADDING
+            };
             let cell = RECT {
                 left: x + CELL_PADDING,
                 top: 0,
-                right: x + spec.width - CELL_PADDING,
+                right: text_right,
                 bottom: header_h,
             };
             draw_text(hdc, label, cell, spec.right_aligned);
+            // ソート中の列にはラベル右側へ昇順/降順インジケータを描く。
+            if let Some((_, descending)) = active_sort.filter(|_| is_active) {
+                draw_sort_indicator(hdc, x + spec.width, header_h, descending, state);
+            }
             // 列右端の縦区切り線。
             let sep = RECT {
                 left: x + spec.width - 1,
@@ -3536,6 +3677,62 @@ fn draw_header(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, width
         };
         FillRect(hdc, &bottom, grid);
         let _ = DeleteObject(grid.into());
+    }
+}
+
+/// ソート中の列ヘッダーへ昇順（▲）/ 降順（▼）の三角インジケータを描く（#540 Phase 2）。
+/// `col_right` は当該列の右端 x（区切り線位置）。三角は区切り線の手前に縦中央で配置する。
+fn draw_sort_indicator(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    col_right: i32,
+    header_h: i32,
+    descending: bool,
+    state: &ViewState,
+) {
+    unsafe {
+        let scale = |v: i32| v * state.dpi as i32 / 96;
+        let half_w = scale(4); // 三角の半幅
+        let h = scale(4); // 三角の高さ
+        // 右端の区切り線手前に収める。中心 x と上下端 y。
+        let cx = col_right - CELL_PADDING - half_w;
+        let cy = header_h / 2;
+        let (top, bottom) = (cy - h / 2, cy + h / 2);
+        // 昇順 ▲: 頂点が上。降順 ▼: 頂点が下。
+        let pts = if descending {
+            [
+                POINT {
+                    x: cx - half_w,
+                    y: top,
+                },
+                POINT {
+                    x: cx + half_w,
+                    y: top,
+                },
+                POINT { x: cx, y: bottom },
+            ]
+        } else {
+            [
+                POINT { x: cx, y: top },
+                POINT {
+                    x: cx - half_w,
+                    y: bottom,
+                },
+                POINT {
+                    x: cx + half_w,
+                    y: bottom,
+                },
+            ]
+        };
+        let brush = CreateSolidBrush(state.palette.header_text);
+        let old_brush = SelectObject(hdc, brush.into());
+        // 枠線も塗りと同色にして 1px の縁取りが目立たないようにする。
+        let pen = CreatePen(PS_SOLID, 1, state.palette.header_text);
+        let old_pen = SelectObject(hdc, pen.into());
+        let _ = Polygon(hdc, &pts);
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        let _ = DeleteObject(brush.into());
+        let _ = DeleteObject(pen.into());
     }
 }
 
