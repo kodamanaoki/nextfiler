@@ -10,8 +10,8 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::id;
 use crate::presentation::itemviews::item_list_view::{
-    ILVN_BACKSPACE, ILVN_DROP, ILVN_GOT_FOCUS, ILVN_ITEM_ACTIVATED, ILVN_SCROLL_BEGIN,
-    ILVN_SCROLL_END, ILVN_VIEWPORT_CHANGED,
+    ILVN_BACKSPACE, ILVN_DROP, ILVN_GOT_FOCUS, ILVN_HEADER_CLICK, ILVN_ITEM_ACTIVATED,
+    ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
@@ -76,8 +76,36 @@ pub unsafe fn handle(
             handle_drop(state, window, pane_index);
             Some(LRESULT(0))
         }
+        ILVN_HEADER_CLICK => {
+            handle_header_click(state, pane_index);
+            Some(LRESULT(0))
+        }
         _ => None,
     }
+}
+
+/// 列ヘッダークリック（`ILVN_HEADER_CLICK`、#540 Phase 2）。通知元ペインのビューから確定した
+/// ソート要求 `(SortRole, descending)` を引き取り、同期でソートを適用する（PR-2 で背景ジョブ化）。
+/// 並べ替えで可視範囲が変わるため、ロール解決（アイコン）の viewport を再投入する。
+fn handle_header_click(state: &mut WindowState, pane_index: usize) {
+    let Some((role, descending)) = state.ui.pane_manager.panes[pane_index]
+        .active_tab()
+        .list_view
+        .as_ref()
+        .and_then(|lv| lv.take_pending_sort())
+    else {
+        return;
+    };
+    // ビューのモデルと `current_items`（表示 index でアクセスされる）を同一順序へ保つ。
+    let tab = state.ui.pane_manager.panes[pane_index].active_tab_mut();
+    crate::application::item_model::sort_items_by(&mut tab.current_items, role, descending);
+    if let Some(lv) = tab.list_view.as_ref() {
+        lv.set_sort(role, descending);
+    }
+    // 表示順が変わったので `roles_updater` を新しい表示順で再登録する。`update_viewport` だけでは
+    // 旧表示順の `entry.items[i]` に対して解決ジョブを投げ、ソートで上位が入れ替わった可視行の
+    // アイコンが解決されない（欠ける）。安定 ID は維持されるため解決済みアイコンは保持される。
+    PaneController::seed_roles_updater_for_pane(state, pane_index);
 }
 
 /// 内部 D&D（#587）のドロップ確定（`ILVN_DROP`）。通知元ペインのビューから確定情報を引き取り、
