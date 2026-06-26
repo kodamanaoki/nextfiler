@@ -1429,6 +1429,14 @@ impl ItemListView {
         state.pending_sort.take()
     }
 
+    /// 表示順 `index` の安定 ID（フラットモデルは source index）を返す（#540 Phase 2）。
+    /// ソート後に `roles_updater` を新しい表示順で再登録する際、各 `RoleItem.index` を
+    /// 解決済みアイコン（`icon_overrides`）と同じ安定キーへ揃えるために使う。
+    pub fn stable_id(&self, index: usize) -> Option<usize> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.model.as_deref().and_then(|m| m.stable_id(index))
+    }
+
     /// ソートロールと昇順/降順を適用して表示順を再構築する（#540 Phase 2）。スクロール offset を
     /// 保ち、選択・チェック・フォーカス・アンカーを **安定 ID** で再マップして「同じアイテム」へ
     /// 追従させる（[`apply_diff`](Self::apply_diff) と同じ作法）。フラットモデル以外では何もしない。
@@ -1595,6 +1603,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
     fn set_sort(&self, role: SortRole, descending: bool) {
         self.set_sort(role, descending);
+    }
+    fn stable_id(&self, index: usize) -> Option<usize> {
+        self.stable_id(index)
     }
 }
 
@@ -2049,10 +2060,16 @@ unsafe extern "system" fn wnd_proc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONDBLCLK => {
+                let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                // 列ヘッダー上のダブルクリック（同一列の素早い再クリック）は活性化（ファイルを開く）
+                // ではなくソートトグルとして扱う。これで高速/低速の再クリックが同じ挙動になる（#540 P2）。
+                if header_click_to_pending_sort(hwnd, x, y) {
+                    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_HEADER_CLICK);
+                    return LRESULT(0);
+                }
                 let is_list = state_mut(hwnd).is_some_and(|s| s.mode == ViewMode::List);
                 if let Some(state) = state_mut(hwnd) {
-                    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
-                    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
                     handle_dblclick(hwnd, state, x, y);
                 }
                 notify_expand_if_pending(hwnd);

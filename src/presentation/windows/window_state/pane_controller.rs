@@ -156,10 +156,12 @@ impl PaneController {
         };
         let tab = pane.active_tab();
         let view_id = tab.view_id;
-        // seed は新規列挙時のみ呼ばれ、このときモデルの order は恒等（表示 index == source index）。
-        // したがって `RoleItem.index = i` はそのまま安定 ID（source index）として機能し、解決結果の
-        // `apply_resolved_icon` / icon_overrides も同じ安定 ID で引ける (#548)。差分発生後の
-        // roles_updater の更新は再 seed ではなく増分適用で行う（CP-C）。
+        // `entry.items` は表示順で保持し、各 `RoleItem.index` は安定 ID（source index）にする。
+        // 解決結果の `apply_resolved_icon` / icon_overrides も同じ安定 ID で引く (#548)。新規列挙時は
+        // モデルの order が恒等（表示 index == source index）なので `index == i`。列ヘッダー再ソート
+        // （#540 Phase 2）後は `current_items` がモデルと同一の新表示順で、安定 ID は `lv.stable_id(i)`
+        // が返す source index（表示順とは別物）になるため、表示順は i、安定キーは stable_id を使う。
+        let lv = tab.list_view.as_ref();
         let role_items: Vec<crate::application::roles_updater::RoleItem> = tab
             .current_items
             .iter()
@@ -170,7 +172,7 @@ impl PaneController {
                     || path_str.starts_with("gdrive://")
                     || (item.path.is_relative() && !VirtualPath::is_shell_parsing_name(&path_str));
                 crate::application::roles_updater::RoleItem {
-                    index: i,
+                    index: lv.and_then(|lv| lv.stable_id(i)).unwrap_or(i),
                     path: item.path.clone(),
                     file_type: item.file_type,
                     name: item.name.clone(),

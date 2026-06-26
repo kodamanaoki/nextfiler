@@ -119,6 +119,11 @@ pub trait ListViewOperation {
     /// ソートロールと昇順/降順を適用し、表示順を再構築する（#540 Phase 2）。選択・スクロールを
     /// 保持する。フラットモデル以外では no-op。既定 no-op。
     fn set_sort(&self, _role: SortRole, _descending: bool) {}
+    /// 表示順 `index` の安定 ID（フラットモデルは source index）。ソート後の `roles_updater`
+    /// 再登録で安定キーを揃えるのに使う（#540 Phase 2）。既定 `None`。
+    fn stable_id(&self, _index: usize) -> Option<usize> {
+        None
+    }
 }
 
 /// TabControl操作の抽象インターフェース

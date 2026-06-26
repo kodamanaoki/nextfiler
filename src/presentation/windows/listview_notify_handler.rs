@@ -102,7 +102,10 @@ fn handle_header_click(state: &mut WindowState, pane_index: usize) {
     if let Some(lv) = tab.list_view.as_ref() {
         lv.set_sort(role, descending);
     }
-    PaneController::update_roles_viewport_for_active_tab(state, pane_index);
+    // 表示順が変わったので `roles_updater` を新しい表示順で再登録する。`update_viewport` だけでは
+    // 旧表示順の `entry.items[i]` に対して解決ジョブを投げ、ソートで上位が入れ替わった可視行の
+    // アイコンが解決されない（欠ける）。安定 ID は維持されるため解決済みアイコンは保持される。
+    PaneController::seed_roles_updater_for_pane(state, pane_index);
 }
 
 /// 内部 D&D（#587）のドロップ確定（`ILVN_DROP`）。通知元ペインのビューから確定情報を引き取り、
