@@ -78,20 +78,29 @@ impl PaneController {
             state.ui.pane_manager.active_pane_index,
             items,
             target_name,
+            false,
         )
     }
 
     /// 指定ペインに取得済みの items を描画する（再取得なし）。
+    ///
+    /// `presorted` が真なら items は既に [`sort_in_display_order`] 済みとして再整列を省く
+    /// （#540 Phase 2b: 非同期列挙はワーカースレッドで整列済み）。偽なら従来どおりここで整列する
+    /// （同期初期表示など、未整列の入力経路）。
     pub fn apply_items_to_pane(
         state: &mut WindowState,
         pane_index: usize,
         mut items: Vec<crate::domain::FileItem>,
         target_name: Option<&str>,
+        presorted: bool,
     ) -> Result<(), windows::core::Error> {
         // current_items と FileItemModel を同一の表示順に正規化する（全モデル構築の
-        // チョークポイント）。ローカル列挙は FindFirstFileW 順（混在）のため、ここで
-        // `..` 先頭・ディレクトリ優先・名前順へ整列し、差分挿入の二分探索前提も満たす (#538)。
-        crate::application::item_model::sort_in_display_order(&mut items);
+        // チョークポイント）。ローカル列挙は FindFirstFileW 順（混在）のため、`..` 先頭・
+        // ディレクトリ優先・名前順へ整列し、差分挿入の二分探索前提も満たす (#538)。非同期列挙は
+        // ワーカー側で整列済み（`presorted`）なので、ここでは省いて UI スレッドのブロックを避ける。
+        if !presorted {
+            crate::application::item_model::sort_in_display_order(&mut items);
+        }
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             let tab = pane.active_tab_mut();
             if let Some(lv) = &tab.list_view {
@@ -585,16 +594,14 @@ impl PaneController {
 
         if !is_active_tab_in_pane {
             // 非アクティブタブ: current_items だけ更新 (次回 active 時に表示される)。
-            // アクティブ経路（apply_items_to_pane）と同じ表示順に正規化し、index アクセスの
-            // 整合と差分挿入前提を保つ (#538)。
-            let mut items = items;
-            crate::application::item_model::sort_in_display_order(&mut items);
+            // items はワーカー側（list_for_request）で整列済みのため再整列は不要（#540 Phase 2b）。
+            // index アクセスの整合と差分挿入前提（表示順ソート済み）はそのまま保たれる (#538)。
             state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].current_items = items;
             return;
         }
 
-        // 描画 + UI 状態更新
-        let _ = Self::apply_items_to_pane(state, pane_idx, items, target_name.as_deref());
+        // 描画 + UI 状態更新。items は list_for_request がワーカー側で整列済み（presorted=true）。
+        let _ = Self::apply_items_to_pane(state, pane_idx, items, target_name.as_deref(), true);
 
         use crate::application::navigator::NavKind;
         use crate::presentation::windows::window_state::tree_controller::TreeController;
