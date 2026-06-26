@@ -363,7 +363,8 @@ impl MainWindowInitializer {
                 .navigator
                 .list_current()
                 .unwrap_or_default();
-            let _ = PaneController::apply_items_to_pane(state, pane_index, items, None);
+            // 初期同期表示は list_current（collect_directory）で未整列のため presorted=false。
+            let _ = PaneController::apply_items_to_pane(state, pane_index, items, None, false);
         }
 
         // 初期選択のために同期をリクエスト

@@ -312,7 +312,13 @@ impl Navigator {
         };
         req.fs
             .list_directory(&req.path.to_fs_path(), &mut sink, cancel)?;
-        let items = sink.items;
+        let mut items = sink.items;
+        // 表示順への整列を **ワーカースレッド側で** 済ませる（#540 Phase 2b / Design A）。従来は
+        // UI スレッドの `apply_items_to_pane` で `sort_in_display_order` していたため、巨大ディレクトリ
+        // （100万件規模）で確定ソートが UI を数百ミリ秒ブロックしていた。ここで整列して
+        // `PreparedListing.items` をソート済みで返し、UI 側は再整列を省く（`presorted`）。
+        // ストリーミング表示は到着順のライブ表示のままで、完了時にこのソート済み全件へ差し替わる。
+        crate::application::item_model::sort_in_display_order(&mut items);
 
         Ok(PreparedListing {
             path,
@@ -691,6 +697,51 @@ mod tests {
         );
         assert!(!nav.can_go_back());
         assert!(nav.can_go_forward());
+    }
+
+    /// `list_for_request` がワーカー側で `sort_in_display_order` 済みの items を返すこと（#540
+    /// Phase 2b / Design A）。UI スレッドでの再整列を省くため、ここで整列が保証される必要がある。
+    #[test]
+    fn test_list_for_request_returns_sorted_items() {
+        use crate::domain::file_system::FileType;
+        let fs = Arc::new(MockFileSystem::new(vec!["C:\\dir"]));
+        // FindFirstFileW 風の未整列（ディレクトリ・ファイル混在）な列挙結果を仕込む。
+        let unsorted = vec![
+            FileItem::new(
+                "zebra.txt".into(),
+                PathBuf::from("C:\\dir\\zebra.txt"),
+                FileType::File,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "Apple.txt".into(),
+                PathBuf::from("C:\\dir\\Apple.txt"),
+                FileType::File,
+                0,
+                None,
+                0,
+            ),
+            FileItem::new(
+                "sub".into(),
+                PathBuf::from("C:\\dir\\sub"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+        ];
+        fs.set_directory_listing(PathBuf::from("C:\\dir"), unsorted);
+
+        let mut nav = make_navigator(fs, "C:\\dir", vec![]);
+        let req = nav
+            .prepare_set_path(VirtualPath::from_physical(PathBuf::from("C:\\dir")))
+            .unwrap();
+        let prepared = Navigator::list_for_request(&req, None, None).unwrap();
+        let names: Vec<_> = prepared.items.iter().map(|i| i.name.clone()).collect();
+        // ディレクトリ優先 → ファイル名 case-insensitive 昇順。
+        assert_eq!(names, vec!["sub", "Apple.txt", "zebra.txt"]);
     }
 
     // --- 追加のエッジケーステスト ---
