@@ -412,9 +412,15 @@ async fn test_move_items_async_file() {
         .await;
 
     let fs = create_test_fs(&server.url());
-    fs.move_items_async(&[PathBuf::from("box://20")], None, Path::new("0"), None, None)
-        .await
-        .expect("move_items_async should succeed");
+    fs.move_items_async(
+        &[PathBuf::from("box://20")],
+        None,
+        Path::new("0"),
+        None,
+        None,
+    )
+    .await
+    .expect("move_items_async should succeed");
 }
 
 /// `open_write`（simple モード）は flush 時に新バージョンを `POST /files/{id}/content` する。
@@ -428,7 +434,9 @@ async fn test_open_write_simple_new_version() {
     let m = server
         .mock("POST", "/files/F2/content")
         .with_status(200)
-        .with_body(r#"{"total_count":1,"entries":[{"type":"file","id":"F2","name":"a.txt","size":5}]}"#)
+        .with_body(
+            r#"{"total_count":1,"entries":[{"type":"file","id":"F2","name":"a.txt","size":5}]}"#,
+        )
         .create_async()
         .await;
 
@@ -488,12 +496,7 @@ async fn test_open_write_chunked_session_commit() {
         let fs = create_test_fs(&url);
         // size_hint を閾値超に設定して chunked 経路を選ばせる（実バイトは少なくてよい）。
         let mut writer = fs
-            .open_write(
-                Path::new("box://F1"),
-                Some(21 * 1024 * 1024),
-                None,
-                None,
-            )
+            .open_write(Path::new("box://F1"), Some(21 * 1024 * 1024), None, None)
             .expect("open_write should start a session");
         writer.write_all(&[b'x'; 20]).expect("write should succeed");
         writer.flush().expect("flush should commit the session");

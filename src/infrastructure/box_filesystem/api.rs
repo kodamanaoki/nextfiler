@@ -257,11 +257,10 @@ impl BoxFileSystem {
         let result = self
             .multipart_upload_async(&url, Some(attributes), Vec::new())
             .await?;
-        let entry = result
-            .entries
-            .into_iter()
-            .next()
-            .ok_or_else(|| AppError::BoxError("create_file: empty upload response".to_string()))?;
+        let entry =
+            result.entries.into_iter().next().ok_or_else(|| {
+                AppError::BoxError("create_file: empty upload response".to_string())
+            })?;
         Ok(PathBuf::from(entry.id))
     }
 

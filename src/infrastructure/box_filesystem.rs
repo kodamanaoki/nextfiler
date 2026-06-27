@@ -162,7 +162,12 @@ impl WritableFileSystem for BoxFileSystem {
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
-        block_on_async(self.delete_items_async(paths, names, progress_callback, cancellation_token))?
+        block_on_async(self.delete_items_async(
+            paths,
+            names,
+            progress_callback,
+            cancellation_token,
+        ))?
     }
 
     fn copy_items(
