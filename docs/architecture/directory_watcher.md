@@ -93,7 +93,7 @@ UI スレッド（main_window/app_messages.rs）
 ### 3.2 差分適用
 
 `apply_fs_events()`（`pane_controller.rs`）は溜まった `FsEvent` をドレインし、種別ごとに `ListDiff` へ変換
-してリストモデルと `current_items` に適用する:
+してリストモデル（一覧の唯一の保持先, #625）と `roles_updater` に適用する:
 
 | FsEvent | 処理 |
 | --- | --- |

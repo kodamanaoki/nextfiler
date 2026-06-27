@@ -94,10 +94,10 @@ impl PaneController {
         target_name: Option<&str>,
         presorted: bool,
     ) -> Result<(), windows::core::Error> {
-        // current_items と FileItemModel を同一の表示順に正規化する（全モデル構築の
-        // チョークポイント）。ローカル列挙は FindFirstFileW 順（混在）のため、`..` 先頭・
-        // ディレクトリ優先・名前順へ整列し、差分挿入の二分探索前提も満たす (#538)。非同期列挙は
-        // ワーカー側で整列済み（`presorted`）なので、ここでは省いて UI スレッドのブロックを避ける。
+        // FileItemModel を表示順に正規化する（全モデル構築のチョークポイント）。ローカル列挙は
+        // FindFirstFileW 順（混在）のため、`..` 先頭・ディレクトリ優先・名前順へ整列し、差分挿入の
+        // 二分探索前提も満たす (#538)。非同期列挙はワーカー側で整列済み（`presorted`）なので、
+        // ここでは省いて UI スレッドのブロックを避ける。
         if !presorted {
             crate::application::item_model::sort_in_display_order(&mut items);
         }
@@ -117,20 +117,19 @@ impl PaneController {
                     SelectionStrategy::Restore(lv.get_selected_item_index())
                 };
 
-                tab.current_items = items;
+                // 単一ソース化 (#625): 一覧の唯一の保持先はビューの FileItemModel。選択位置は
+                // モデルへ移す前の items から決め、複製せずそのまま渡す（旧 current_items への
+                // 二重保持・全件クローンを廃止）。
+                let index_to_select = strategy.determine_index(&items);
+                let is_empty = items.is_empty();
 
                 // 表示ロール（名前/サイズ/種別/日時/仮アイコン）の整形は ItemModel 層へ集約する
                 // (#480)。列挙直後は仮アイコンで先に描画し、可視範囲のロール解決ジョブ
                 // (`RoleResolveJob`) が完了したら `WM_APP_ROLE_RESOLVED` 経由で実アイコンへ
-                // 差し替える（#477）。current_items は直前に sort_in_display_order で整列済みで、
-                // FileItemModel は既定でその並びを保つため両者は同一順序。ビューがモデルを所有する
-                // ため `current_items` を複製して渡す。
-                let model = FileItemModel::new(tab.current_items.clone());
-                lv.set_model(Box::new(model));
+                // 差し替える（#477）。
+                lv.set_model(Box::new(FileItemModel::new(items)));
 
-                let index_to_select = strategy.determine_index(&tab.current_items);
-
-                if !tab.current_items.is_empty() {
+                if !is_empty {
                     lv.set_selected_item(index_to_select);
                     lv.ensure_visible(index_to_select);
                 }
@@ -167,9 +166,9 @@ impl PaneController {
         let view_id = tab.view_id;
         // `entry.items` は表示順で保持し、各 `RoleItem.index` は安定 ID（source index）にする。
         // 解決結果の `apply_resolved_icon` / icon_overrides も同じ安定 ID で引く (#548)。新規列挙時は
-        // モデルの order が恒等（表示 index == source index）なので `index == i`。列ヘッダー再ソート
-        // （#540 Phase 2）後は `current_items` がモデルと同一の新表示順で、安定 ID は `lv.stable_id(i)`
-        // が返す source index（表示順とは別物）になるため、表示順は i、安定キーは stable_id を使う。
+        // モデルの order が恒等（表示 index == source index）。列ヘッダー再ソート（#540 Phase 2）後は
+        // 安定 ID が表示順とは別物（source index）になるため、表示順は走査順 i、安定キーは
+        // `for_each_item` が渡す stable_id を使う。
         // 単一ソース化 (#625): items はモデルから表示順に走査する。`for_each_item` は安定 ID を
         // 引数で渡すため、クロージャ内で `lv.stable_id` を呼ばずに済む（二重借用回避）。
         let mut role_items: Vec<crate::application::roles_updater::RoleItem> = Vec::new();
@@ -592,10 +591,13 @@ impl PaneController {
         let is_active_pane = state.ui.pane_manager.active_pane_index == pane_idx;
 
         if !is_active_tab_in_pane {
-            // 非アクティブタブ: current_items だけ更新 (次回 active 時に表示される)。
+            // 非アクティブタブ: 隠れた ListView のモデルだけ更新する（単一ソース化 #625）。
             // items はワーカー側（list_for_request）で整列済みのため再整列は不要（#540 Phase 2b）。
             // index アクセスの整合と差分挿入前提（表示順ソート済み）はそのまま保たれる (#538)。
-            state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].current_items = items;
+            let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
+            if let Some(lv) = &tab.list_view {
+                lv.set_model(Box::new(FileItemModel::new(items)));
+            }
             return;
         }
 
@@ -717,7 +719,7 @@ impl PaneController {
             return;
         };
 
-        // アクティブ可視タブのみ逐次描画する（背景タブは完了時に current_items 経由で反映）。
+        // アクティブ可視タブのみ逐次描画する（背景タブは完了時にモデルへ一括反映）。
         if tab_idx != state.ui.pane_manager.panes[pane_idx].active_tab_index {
             return;
         }
@@ -732,8 +734,8 @@ impl PaneController {
         };
 
         if is_first {
-            // 初回バッチ: 旧フォルダー表示をクリアし、到着順の新規モデルで描画を開始する。
-            tab.current_items = items.clone();
+            // 初回バッチ: 旧フォルダー表示をクリアし、到着順の新規モデルで描画を開始する
+            // （単一ソース化 #625: 一覧の保持先はモデルのみ）。
             lv.set_model(Box::new(FileItemModel::new(items)));
             tab.streaming_listing = Some(job_id);
             // 初回バッチ到着 = 列挙成功確定とみなし、navigator 状態（current_path / FS /
@@ -744,8 +746,7 @@ impl PaneController {
                 tab.navigator.begin_navigation(commit);
             }
         } else {
-            // 後続バッチ: 末尾へ追記する。
-            tab.current_items.extend(items.iter().cloned());
+            // 後続バッチ: 末尾へ追記する（モデルのみ, #625）。
             lv.append_streaming_batch(items);
         }
 
@@ -1116,7 +1117,7 @@ impl PaneController {
         let fs = state.services.file_system.clone();
 
         for ev in events {
-            // FsEvent を ListDiff + current_items 用 FileItem へ変換する。追加/更新/リネームは
+            // FsEvent を ListDiff + roles_updater 用 FileItem へ変換する。追加/更新/リネームは
             // 1 件だけ stat してメタデータを得る（全件再 stat を避ける）。stat 失敗（リネーム直後
             // の削除/移動などで対象が既に消えた等）は差分適用不能なので、このバッチを中断して
             // フル再列挙へフォールバックする（古いエントリが残らないよう #536 経路に委ねる）。
@@ -1178,7 +1179,7 @@ impl PaneController {
         }
     }
 
-    /// 1 件の [`ListDiff`] を View（モデル）・`current_items`・`roles_updater` へ整合的に適用する。
+    /// 1 件の [`ListDiff`] を View（モデル）と `roles_updater` へ整合的に適用する。
     fn apply_one_list_diff(
         state: &mut WindowState,
         pane_index: usize,
@@ -1200,19 +1201,8 @@ impl PaneController {
             return;
         };
 
-        // current_items をモデルと同じ表示位置・順序で更新する（remove(old) → insert(new)）。
-        {
-            let tab = state.ui.pane_manager.panes[pane_index].active_tab_mut();
-            if let Some(old) = applied.old_pos
-                && old < tab.current_items.len()
-            {
-                tab.current_items.remove(old);
-            }
-            if let (Some(new), Some(it)) = (applied.new_pos, item.as_ref()) {
-                let new = new.min(tab.current_items.len());
-                tab.current_items.insert(new, it.clone());
-            }
-        }
+        // 単一ソース化 (#625): 一覧はモデルが唯一の保持先。差分は上の apply_diff でモデルへ
+        // 適用済みのため、ここで別途の更新は不要（旧 current_items への二重 remove/insert を廃止）。
 
         // roles_updater をモデルと同じ位置で増分更新する（resolved/in_flight は安定キーで不変）。
         if let Some(old) = applied.old_pos {

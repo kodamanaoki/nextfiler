@@ -169,7 +169,7 @@ pub trait TabControlOperation {
 /// [`TreeItemModel`](crate::application::tree_item_model::TreeItemModel) のアリーナ index）で
 /// ノードを識別する。展開/折り畳み/ソートで表示順が変わってもハンドルは不変のため、
 /// node→VirtualPath 対応と非同期ロール解決の bookkeeping を駆動側（`tree_controller`）が安全に
-/// 保持できる（List 側の `current_items` / roles_updater と同じ責務配置）。
+/// 保持できる（List 側の roles_updater と同じ責務配置）。
 pub trait TreeViewOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);

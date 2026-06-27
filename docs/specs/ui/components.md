@@ -68,9 +68,7 @@ PaneController::open_item()
   ↓
 Navigator::navigate_into() → FileSystem::list_directory()
   ↓
-Pane::current_items 更新
-  ↓
-ListViewOperation::set_model() で ItemModel を差し替え
+ListViewOperation::set_model() で ItemModel を差し替え（一覧の唯一の保持先, #625）
 ```
 
 ---
