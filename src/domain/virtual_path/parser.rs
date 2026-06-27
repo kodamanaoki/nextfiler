@@ -44,6 +44,36 @@ impl VirtualPath {
                 .collect();
             return Self::GoogleDrive { segments };
         }
+        if let Some(path_part) = path_str.strip_prefix("box://") {
+            debug!("[VirtualPath::from_string] → Box branch");
+            let ids: Vec<&str> = path_part.split('/').filter(|s| !s.is_empty()).collect();
+            if ids.is_empty() {
+                return Self::Box {
+                    segments: vec![("0".into(), "Box".into())],
+                };
+            }
+            let segments = ids
+                .iter()
+                .map(|seg| {
+                    if let Some(colon_pos) = seg.find(':') {
+                        let id = seg[..colon_pos].to_string();
+                        let name = urlencoding::decode(&seg[colon_pos + 1..])
+                            .map(|s| s.into_owned())
+                            .unwrap_or_default();
+                        (id, name)
+                    } else {
+                        // 後方互換: id のみ（display_name なし）
+                        let name = if *seg == "0" {
+                            "Box".to_string()
+                        } else {
+                            String::new()
+                        };
+                        (seg.to_string(), name)
+                    }
+                })
+                .collect();
+            return Self::Box { segments };
+        }
         if let Some(body) = path_str.strip_prefix("file://") {
             debug!("[VirtualPath::from_string] → file:// (Physical)");
             return Self::Physical(url_body_to_physical(body));

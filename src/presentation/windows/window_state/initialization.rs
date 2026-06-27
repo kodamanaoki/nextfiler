@@ -56,10 +56,12 @@ impl WindowState {
         onedrive_personal_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         google_drive_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         dropbox_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
+        box_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
         google_drive_fs: Option<Arc<dyn FileSystem>>,
         dropbox_fs: Option<Arc<dyn FileSystem>>,
+        box_fs: Option<Arc<dyn FileSystem>>,
     ) -> Self {
         // 起動時に復元した各クラウド FS を 1 つの共有ホルダーへ投入する。
         // 以降、全ペイン/タブのルーターとツリービュー等がこの単一インスタンスを共有し、
@@ -70,6 +72,7 @@ impl WindowState {
         cloud_fs.set_onedrive_personal(onedrive_personal_fs);
         cloud_fs.set_google_drive(google_drive_fs);
         cloud_fs.set_dropbox(dropbox_fs);
+        cloud_fs.set_box_storage(box_fs);
         // SharePoint トップ／サイトノードの ListView 合成リスティング（#609）で配下の
         // サイト/ライブラリを列挙するため、登録フォルダー管理を共有ホルダーへ投入する。
         cloud_fs.set_registered_folder_manager(registered_folder_manager.clone());
@@ -96,6 +99,7 @@ impl WindowState {
                 onedrive_personal_auth_service.clone(),
                 google_drive_auth_service.clone(),
                 dropbox_auth_service.clone(),
+                box_auth_service.clone(),
                 factory.clone_box(),
                 providers.clone(),
             );
@@ -121,6 +125,7 @@ impl WindowState {
                 onedrive_personal_auth_service.clone(),
                 google_drive_auth_service.clone(),
                 dropbox_auth_service.clone(),
+                box_auth_service.clone(),
                 factory.clone_box(),
                 providers.clone(),
             )
@@ -150,6 +155,7 @@ impl WindowState {
                     onedrive_personal_auth_service.clone(),
                     google_drive_auth_service.clone(),
                     dropbox_auth_service.clone(),
+                    box_auth_service.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 );
@@ -173,6 +179,7 @@ impl WindowState {
                     onedrive_personal_auth_service.clone(),
                     google_drive_auth_service.clone(),
                     dropbox_auth_service.clone(),
+                    box_auth_service.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 )
@@ -232,6 +239,7 @@ impl WindowState {
             onedrive_personal_auth_service,
             google_drive_auth_service,
             dropbox_auth_service,
+            box_auth_service,
             history_manager,
             registered_folder_manager,
             config_repository: Some(config_store),

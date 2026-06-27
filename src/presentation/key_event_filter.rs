@@ -336,6 +336,7 @@ mod tests {
             None, // onedrive_personal_auth_service
             None, // google_drive_auth_service
             None, // dropbox_auth_service
+            None, // box_auth_service
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -378,6 +379,7 @@ mod tests {
                 shell_fs: local_fs.clone(),
                 cloud_fs,
                 dropbox_auth_service: None,
+                box_auth_service: None,
                 file_operation_notifier: notifier,
                 list_directory_notifier: std::sync::Arc::new(
                     crate::application::job_manager::NoopListDirectoryNotifier,

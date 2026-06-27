@@ -33,6 +33,7 @@ pub struct WindowServices {
     pub onedrive_personal_auth_service: Option<Arc<AuthService>>,
     pub google_drive_auth_service: Option<Arc<AuthService>>,
     pub dropbox_auth_service: Option<Arc<AuthService>>,
+    pub box_auth_service: Option<Arc<AuthService>>,
     pub history_manager: Arc<HistoryManager>,
     pub registered_folder_manager: Arc<RegisteredFolderManager>,
     pub config_repository: Option<Arc<dyn ConfigStore>>,

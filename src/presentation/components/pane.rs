@@ -21,6 +21,7 @@ pub struct Pane {
     pub onedrive_personal_auth_service: Option<Arc<AuthService>>,
     pub google_drive_auth_service: Option<Arc<AuthService>>,
     pub dropbox_auth_service: Option<Arc<AuthService>>,
+    pub box_auth_service: Option<Arc<AuthService>>,
     pub archive_factory: Arc<dyn ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 }
@@ -37,6 +38,7 @@ impl Pane {
         onedrive_personal_auth_service: Option<Arc<AuthService>>,
         google_drive_auth_service: Option<Arc<AuthService>>,
         dropbox_auth_service: Option<Arc<AuthService>>,
+        box_auth_service: Option<Arc<AuthService>>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -50,6 +52,7 @@ impl Pane {
             onedrive_personal_auth_service.clone(),
             google_drive_auth_service.clone(),
             dropbox_auth_service.clone(),
+            box_auth_service.clone(),
             factory.clone_box(),
             providers.clone(),
         );
@@ -65,6 +68,7 @@ impl Pane {
             onedrive_personal_auth_service,
             google_drive_auth_service,
             dropbox_auth_service,
+            box_auth_service,
             archive_factory: Arc::from(factory),
             archive_providers: providers,
         }
@@ -161,6 +165,7 @@ impl Pane {
             self.onedrive_personal_auth_service.clone(),
             self.google_drive_auth_service.clone(),
             self.dropbox_auth_service.clone(),
+            self.box_auth_service.clone(),
             self.archive_factory.clone_box(),
             self.archive_providers.clone(),
         );
@@ -244,6 +249,7 @@ mod tests {
             fs,
             shell_fs,
             cloud_fs,
+            None,
             None,
             None,
             None,

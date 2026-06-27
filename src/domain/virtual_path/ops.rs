@@ -89,6 +89,17 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
+            Self::Box { segments } => {
+                if segments.len() <= 1 {
+                    None
+                } else {
+                    let mut parent_segments = segments.clone();
+                    parent_segments.pop();
+                    Some(Self::Box {
+                        segments: parent_segments,
+                    })
+                }
+            }
             Self::SharePoint { url } => {
                 let (site_url, library, item_path) = Self::parse_sharepoint_url_parts(url)?;
                 if item_path.is_empty() {
@@ -224,6 +235,13 @@ impl VirtualPathOps for VirtualPath {
                     segments: new_segments,
                 }
             }
+            Self::Box { segments } => {
+                let mut new_segments = segments.clone();
+                new_segments.push((child.to_string(), String::new()));
+                Self::Box {
+                    segments: new_segments,
+                }
+            }
         }
     }
 
@@ -253,6 +271,17 @@ impl VirtualPathOps for VirtualPath {
                 if name.is_empty() {
                     if id == "root" {
                         "Google Drive".to_string()
+                    } else {
+                        id.clone()
+                    }
+                } else {
+                    name.clone()
+                }
+            }),
+            Self::Box { segments } => segments.last().map(|(id, name)| {
+                if name.is_empty() {
+                    if id == "0" {
+                        "Box".to_string()
                     } else {
                         id.clone()
                     }
@@ -304,7 +333,7 @@ impl VirtualPathOps for VirtualPath {
                 internal_path: normalize_path_buf(internal_path),
             },
             Self::Shell(s) => Self::Shell(s.clone()),
-            Self::GoogleDrive { .. } | Self::Dropbox { .. } => self.clone(),
+            Self::GoogleDrive { .. } | Self::Dropbox { .. } | Self::Box { .. } => self.clone(),
             Self::SharePoint { url } => {
                 // 共有リンク（/:f:/s/ 等）は normalize をスキップする
                 // parse_sharepoint_url_parts が `:f:` をライブラリ名として誤解釈し、

@@ -1881,3 +1881,89 @@ fn test_sharepoint_site_pseudo_path() {
     );
     assert_eq!(VirtualPath::from_string(&canonical), site);
 }
+
+// ─── Box ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_box_canonical_url_round_trip() {
+    let bx = VirtualPath::Box {
+        segments: vec![
+            ("0".to_string(), "Box".to_string()),
+            ("12345".to_string(), "フォルダ1".to_string()),
+        ],
+    };
+    let canonical = bx.to_canonical_url();
+    assert!(canonical.starts_with("box://"));
+    // 表示名は URL エンコードされる
+    assert!(canonical.starts_with("box://0:Box/12345:"));
+    // from_string で元に戻る（PartialEq は id チェーンで比較）
+    assert_eq!(VirtualPath::from_string(&canonical), bx);
+}
+
+#[test]
+fn test_box_empty_scheme_is_root() {
+    // box:// 単独はルート（id "0", 表示名 "Box"）にパースされる
+    let root = VirtualPath::from_string("box://");
+    assert_eq!(
+        root,
+        VirtualPath::Box {
+            segments: vec![("0".to_string(), "Box".to_string())]
+        }
+    );
+}
+
+#[test]
+fn test_box_id_only_back_compat() {
+    // 後方互換: id のみ（表示名なし）。ルート id "0" は "Box" に補完される
+    let parsed = VirtualPath::from_string("box://0/12345");
+    match parsed {
+        VirtualPath::Box { segments } => {
+            assert_eq!(segments[0], ("0".to_string(), "Box".to_string()));
+            assert_eq!(segments[1].0, "12345");
+            assert!(segments[1].1.is_empty());
+        }
+        other => panic!("expected Box, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_box_address_bar_shows_display_names() {
+    let bx = VirtualPath::Box {
+        segments: vec![
+            ("0".to_string(), "Box".to_string()),
+            ("12345".to_string(), "フォルダ1".to_string()),
+        ],
+    };
+    // アドレスバーは人間可読の表示名のみ（id/URL エンコードを出さない）
+    assert_eq!(bx.address_bar_path(), "Box/フォルダ1");
+}
+
+#[test]
+fn test_box_parent_and_file_name() {
+    let bx = VirtualPath::Box {
+        segments: vec![
+            ("0".to_string(), "Box".to_string()),
+            ("12345".to_string(), "フォルダ1".to_string()),
+        ],
+    };
+    assert_eq!(bx.file_name().as_deref(), Some("フォルダ1"));
+    let parent = bx.parent().expect("parent should exist");
+    assert_eq!(
+        parent,
+        VirtualPath::Box {
+            segments: vec![("0".to_string(), "Box".to_string())]
+        }
+    );
+    // ルートからは親に行けない
+    assert!(parent.parent().is_none());
+}
+
+#[test]
+fn test_box_to_input_default_keeps_canonical_url() {
+    let bx = VirtualPath::Box {
+        segments: vec![("0".to_string(), "Box".to_string())],
+    };
+    assert_eq!(bx.to_input_default(), bx.to_canonical_url());
+    assert!(bx.to_input_default().starts_with("box://"));
+    assert_eq!(VirtualPath::from_string(&bx.to_input_default()), bx);
+}

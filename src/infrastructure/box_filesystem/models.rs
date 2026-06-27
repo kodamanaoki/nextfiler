@@ -1,0 +1,84 @@
+use crate::domain::file_system::{FileItem, FileType};
+use serde::Deserialize;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+/// Box のルートフォルダー ID。
+pub const ROOT_ID: &str = "0";
+
+/// Box のフォルダー種別を表す `type` フィールド値。
+pub const FOLDER_TYPE: &str = "folder";
+
+/// `GET /folders/{id}/items` や `GET /files|folders/{id}` で返される Box アイテムリソース。
+#[derive(Deserialize, Debug, Clone)]
+pub struct BoxEntry {
+    /// `"file"` / `"folder"` / `"web_link"`
+    #[serde(rename = "type", default)]
+    pub entry_type: String,
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    /// バイト数。フォルダーや一部の種別では省略され得るため既定 0。
+    #[serde(default)]
+    pub size: u64,
+    /// RFC 3339（タイムゾーンオフセット付き）。
+    #[serde(default)]
+    pub modified_at: Option<String>,
+    /// 親フォルダー（resolve_virtual_path で親チェーンを補完するために使う）。
+    #[serde(default)]
+    pub parent: Option<BoxParent>,
+}
+
+/// Box アイテムの親フォルダー参照。
+#[derive(Deserialize, Debug, Clone)]
+pub struct BoxParent {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// `GET /folders/{id}/items` のレスポンス（offset/limit ページネーション）。
+#[derive(Deserialize, Debug)]
+pub struct BoxFolderItems {
+    #[serde(default)]
+    pub entries: Vec<BoxEntry>,
+    #[serde(default)]
+    pub total_count: u64,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub limit: u64,
+}
+
+impl BoxEntry {
+    pub fn is_folder(&self) -> bool {
+        self.entry_type == FOLDER_TYPE
+    }
+
+    pub fn to_file_item(&self) -> FileItem {
+        let file_type = if self.is_folder() {
+            FileType::Directory
+        } else {
+            FileType::File
+        };
+        let last_modified = self
+            .modified_at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| {
+                SystemTime::UNIX_EPOCH
+                    + std::time::Duration::new(
+                        dt.timestamp().max(0) as u64,
+                        dt.timestamp_subsec_nanos(),
+                    )
+            });
+        FileItem {
+            name: self.name.clone(),
+            path: PathBuf::from(format!("box://{}", self.id)),
+            file_type,
+            size: self.size,
+            last_modified,
+            attributes: 0,
+        }
+    }
+}

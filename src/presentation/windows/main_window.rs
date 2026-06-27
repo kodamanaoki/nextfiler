@@ -55,10 +55,12 @@ impl MainWindow {
         onedrive_personal_auth_service: Arc<crate::application::auth_service::AuthService>,
         google_drive_auth_service: Arc<crate::application::auth_service::AuthService>,
         dropbox_auth_service: Arc<crate::application::auth_service::AuthService>,
+        box_auth_service: Arc<crate::application::auth_service::AuthService>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
         google_drive_fs: Option<Arc<dyn FileSystem>>,
         dropbox_fs: Option<Arc<dyn FileSystem>>,
+        box_fs: Option<Arc<dyn FileSystem>>,
     ) -> Result<Self, windows::core::Error> {
         unsafe {
             // UIスレッドで OLE を初期化する。OleInitialize は STA COM（CoInitializeEx）の
@@ -125,10 +127,12 @@ impl MainWindow {
                 Some(onedrive_personal_auth_service),
                 Some(google_drive_auth_service),
                 Some(dropbox_auth_service),
+                Some(box_auth_service),
                 onedrive_business_fs,
                 onedrive_personal_fs,
                 google_drive_fs,
                 dropbox_fs,
+                box_fs,
             ));
             state.services.config_repository = Some(config_store);
 
