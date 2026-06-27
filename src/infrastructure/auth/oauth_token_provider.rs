@@ -52,6 +52,7 @@ impl OAuthTokenProvider {
         match config.service_type {
             ServiceType::GoogleDrive => "https://oauth2.googleapis.com/token".to_string(),
             ServiceType::Dropbox => "https://api.dropboxapi.com/oauth2/token".to_string(),
+            ServiceType::Box => "https://api.box.com/oauth2/token".to_string(),
             _ => format!(
                 "https://login.microsoftonline.com/{}/oauth2/v2.0/token",
                 config.tenant_segment()
@@ -64,11 +65,21 @@ impl OAuthTokenProvider {
         match config.service_type {
             ServiceType::GoogleDrive => "https://accounts.google.com/o/oauth2/v2/auth".to_string(),
             ServiceType::Dropbox => "https://www.dropbox.com/oauth2/authorize".to_string(),
+            ServiceType::Box => "https://account.box.com/api/oauth2/authorize".to_string(),
             _ => format!(
                 "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize",
                 config.tenant_segment()
             ),
         }
+    }
+
+    /// 認可コードフローで PKCE（code_challenge / code_verifier）を使うか。
+    ///
+    /// Box は PKCE 非対応（authorize に code_challenge パラメータが定義されておらず、
+    /// confidential client として client_secret で信頼を担保する）ため `false`。
+    /// その他のサービスは PKCE を併用する。
+    fn uses_pkce(config: &AuthConfig) -> bool {
+        !matches!(config.service_type, ServiceType::Box)
     }
 
     /// authorization_code をトークンに交換
@@ -88,8 +99,12 @@ impl OAuthTokenProvider {
             ("code", code),
             ("redirect_uri", redirect_uri),
             ("grant_type", "authorization_code"),
-            ("code_verifier", code_verifier),
         ];
+        // Box は PKCE 非対応のため code_verifier を送らない（送信は無害な見込みだが
+        // 公式に検証保証がないため、ドキュメント挙動に合わせて省略する）。
+        if Self::uses_pkce(config) {
+            params.push(("code_verifier", code_verifier));
+        }
         let secret_owned;
         if let Some(secret) = &config.client_secret {
             secret_owned = secret.clone();
@@ -159,6 +174,7 @@ impl OAuthTokenProvider {
         match service_type {
             ServiceType::GoogleDrive => Self::fetch_google_user_info(access_token).await,
             ServiceType::Dropbox => Self::fetch_dropbox_user_info(access_token).await,
+            ServiceType::Box => Self::fetch_box_user_info(access_token).await,
             _ => {
                 Self::fetch_user_info_with_base("https://graph.microsoft.com/v1.0", access_token)
                     .await
@@ -195,6 +211,34 @@ impl OAuthTokenProvider {
             .and_then(|v| v.as_str())
             .map(String::from);
         let email = json.get("email").and_then(|v| v.as_str()).map(String::from);
+
+        Ok((name, email, None))
+    }
+
+    /// Box `GET /2.0/users/me` エンドポイントからユーザー情報を取得
+    async fn fetch_box_user_info(
+        access_token: &str,
+    ) -> Result<(Option<String>, Option<String>, Option<String>), AppError> {
+        let client = crate::infrastructure::http_client::new_client();
+        let response = client
+            .get("https://api.box.com/2.0/users/me?fields=name,login")
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+
+        if !response.status().is_success() {
+            return Ok((None, None, None));
+        }
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| AppError::AuthenticationError(e.to_string()))?;
+
+        let name = json.get("name").and_then(|v| v.as_str()).map(String::from);
+        // Box の login がプライマリメールアドレス
+        let email = json.get("login").and_then(|v| v.as_str()).map(String::from);
 
         Ok((name, email, None))
     }
@@ -446,15 +490,20 @@ impl AuthTokenProvider for OAuthTokenProvider {
                 ServiceType::Dropbox => "&token_access_type=offline",
                 _ => "",
             };
+            // Box は PKCE 非対応のため code_challenge を送らない。
+            let pkce_params = if Self::uses_pkce(config) {
+                format!("&code_challenge={}&code_challenge_method=S256", challenge)
+            } else {
+                String::new()
+            };
             let auth_url = format!(
                 "{}?\
-                 client_id={}&response_type=code&redirect_uri={}&scope={}\
-                 &code_challenge={}&code_challenge_method=S256{}",
+                 client_id={}&response_type=code&redirect_uri={}&scope={}{}{}",
                 Self::auth_endpoint_url(config),
                 config.client_id,
                 urlencoding::encode(&redirect_uri),
                 urlencoding::encode(&config.scopes.join(" ")),
-                challenge,
+                pkce_params,
                 extra_params
             );
             Self::open_browser(&auth_url)?;
@@ -832,5 +881,55 @@ mod tests {
             OAuthTokenProvider::auth_endpoint_url(&config),
             "https://accounts.google.com/o/oauth2/v2/auth"
         );
+    }
+
+    fn box_test_config() -> AuthConfig {
+        AuthConfig::for_box(
+            Some("box-client".to_string()),
+            Some("box-secret".to_string()),
+        )
+    }
+
+    #[test]
+    fn test_token_endpoint_url_box() {
+        assert_eq!(
+            OAuthTokenProvider::token_endpoint_url(&box_test_config()),
+            "https://api.box.com/oauth2/token"
+        );
+    }
+
+    #[test]
+    fn test_auth_endpoint_url_box() {
+        assert_eq!(
+            OAuthTokenProvider::auth_endpoint_url(&box_test_config()),
+            "https://account.box.com/api/oauth2/authorize"
+        );
+    }
+
+    #[test]
+    fn test_box_does_not_use_pkce() {
+        // Box は PKCE 非対応のため code_challenge / code_verifier を送らない
+        assert!(!OAuthTokenProvider::uses_pkce(&box_test_config()));
+    }
+
+    #[test]
+    fn test_non_box_services_use_pkce() {
+        use crate::domain::auth::ServiceType;
+        for st in [
+            ServiceType::SharePoint,
+            ServiceType::OneDriveBusiness,
+            ServiceType::OneDrivePersonal,
+            ServiceType::GoogleDrive,
+            ServiceType::Dropbox,
+        ] {
+            let config = AuthConfig {
+                client_id: "c".to_string(),
+                client_secret: None,
+                tenant_id: "t".to_string(),
+                scopes: vec![],
+                service_type: st,
+            };
+            assert!(OAuthTokenProvider::uses_pkce(&config));
+        }
     }
 }

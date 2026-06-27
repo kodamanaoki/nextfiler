@@ -70,6 +70,17 @@ mode = "system"
 [dropbox]
 # client_id = "YOUR_DROPBOX_APP_KEY"
 
+# Box（Bring-your-own credentials）
+# Box の OAuth 2.0 は confidential client（client_secret 必須）で PKCE 非対応のため、
+# Google Drive と同様に独自の client_id / client_secret を登録する方式です。
+# 既定値は無く、設定しない限り Box は未構成（ログイン不可）のままです。
+# client_secret は config.toml には書きません。設定ダイアログから入力すると
+# DPAPI で暗号化したファイルに保存されます。
+# Developer Console には redirect URI として "http://localhost" を登録してください
+# （Box は localhost のループバックに限り任意ポートの http を許可します）。
+[box]
+# client_id = "YOUR_BOX_CLIENT_ID"
+
 # --- 登録フォルダー（ブックマーク） ----------------------------------------
 # 個人データのためこのサンプルには含めていません。アプリ上の「登録フォルダー」
 # から追加すると、以下の形式（インラインテーブルの配列）で保存されます。

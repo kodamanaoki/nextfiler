@@ -68,6 +68,7 @@ impl AuthService {
             let service = match config.service_type {
                 crate::domain::auth::ServiceType::GoogleDrive => "Google Drive",
                 crate::domain::auth::ServiceType::Dropbox => "Dropbox",
+                crate::domain::auth::ServiceType::Box => "Box",
                 crate::domain::auth::ServiceType::OneDriveBusiness
                 | crate::domain::auth::ServiceType::OneDrivePersonal => "OneDrive",
                 crate::domain::auth::ServiceType::SharePoint => "SharePoint",

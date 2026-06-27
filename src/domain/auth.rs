@@ -55,6 +55,13 @@ pub const DROPBOX_SCOPES: &[&str] = &[
     "files.metadata.read",
 ];
 
+/// Box 用スコープ
+///
+/// `root_readwrite` は認証ユーザーに対する読み書きアクセス（アップロード/ダウンロード/
+/// フォルダー作成/削除など）。authorize リクエストで省略するとアプリ作成時の設定が
+/// 使われるが、明示的に指定する。
+pub const BOX_SCOPES: &[&str] = &["root_readwrite"];
+
 /// 後方互換エイリアス
 pub const DEFAULT_SCOPES: &[&str] = MICROSOFT_BUSINESS_SCOPES;
 
@@ -67,6 +74,7 @@ pub enum ServiceType {
     OneDrivePersonal,
     GoogleDrive,
     Dropbox,
+    Box,
 }
 
 /// 認証設定（方式非依存）
@@ -110,7 +118,7 @@ impl AuthConfig {
     pub fn tenant_segment(&self) -> &str {
         match self.service_type {
             ServiceType::OneDrivePersonal => "consumers",
-            ServiceType::GoogleDrive | ServiceType::Dropbox => "",
+            ServiceType::GoogleDrive | ServiceType::Dropbox | ServiceType::Box => "",
             _ => &self.tenant_id,
         }
     }
@@ -223,13 +231,32 @@ impl AuthConfig {
         }
     }
 
+    /// Box 用 AuthConfig を生成する（Bring-your-own credentials）。
+    ///
+    /// Box の OAuth 2.0 は confidential client（token 交換に `client_secret` 必須）で
+    /// PKCE 非対応のため、Google Drive と同じく secret をドロップできない。Nextfiler は
+    /// 公式 secret を同梱せず、ユーザーが自分の Box アプリの `client_id` / `client_secret`
+    /// を登録する方式を採る。未設定時は空の `client_id` と `None` の secret を持つ
+    /// 「未構成」状態となり、[`AuthConfig::is_ready`] が `false` を返す。
+    pub fn for_box(client_id: Option<String>, client_secret: Option<String>) -> Self {
+        Self {
+            client_id: normalize_optional(&client_id).unwrap_or_default(),
+            client_secret: normalize_optional(&client_secret),
+            tenant_id: String::new(),
+            scopes: BOX_SCOPES.iter().map(|s| s.to_string()).collect(),
+            service_type: ServiceType::Box,
+        }
+    }
+
     /// 対話的ログインに必要な資格情報が揃っているか。
     ///
-    /// Google Drive は BYO 方式のため `client_id` と `client_secret` の両方が必須。
+    /// Google Drive / Box は BYO 方式のため `client_id` と `client_secret` の両方が必須。
     /// その他のサービスは `DEFAULT_CLIENT_ID` ＋ PKCE で動作するため常に `true`。
     pub fn is_ready(&self) -> bool {
         match self.service_type {
-            ServiceType::GoogleDrive => !self.client_id.is_empty() && self.client_secret.is_some(),
+            ServiceType::GoogleDrive | ServiceType::Box => {
+                !self.client_id.is_empty() && self.client_secret.is_some()
+            }
             _ => true,
         }
     }
@@ -529,6 +556,50 @@ mod tests {
         assert!(config.client_id.is_empty());
         assert_eq!(config.client_secret, None);
         assert!(!config.is_ready());
+    }
+
+    #[test]
+    fn test_for_box_with_credentials_is_ready() {
+        let config = AuthConfig::for_box(
+            Some("box-client".to_string()),
+            Some("box-secret".to_string()),
+        );
+        assert_eq!(config.service_type, ServiceType::Box);
+        assert_eq!(config.client_id, "box-client");
+        assert_eq!(config.client_secret, Some("box-secret".to_string()));
+        assert!(config.is_ready());
+        assert!(config.scopes.iter().any(|s| s == "root_readwrite"));
+    }
+
+    #[test]
+    fn test_for_box_missing_secret_is_not_ready() {
+        let config = AuthConfig::for_box(Some("box-client".to_string()), None);
+        assert_eq!(config.client_id, "box-client");
+        assert_eq!(config.client_secret, None);
+        assert!(!config.is_ready());
+    }
+
+    #[test]
+    fn test_for_box_missing_client_id_is_not_ready() {
+        let config = AuthConfig::for_box(None, Some("box-secret".to_string()));
+        // MS の DEFAULT_CLIENT_ID へはフォールバックしない
+        assert!(config.client_id.is_empty());
+        assert_ne!(config.client_id, DEFAULT_CLIENT_ID);
+        assert!(!config.is_ready());
+    }
+
+    #[test]
+    fn test_for_box_blank_values_are_unconfigured() {
+        let config = AuthConfig::for_box(Some("   ".to_string()), Some("".to_string()));
+        assert!(config.client_id.is_empty());
+        assert_eq!(config.client_secret, None);
+        assert!(!config.is_ready());
+    }
+
+    #[test]
+    fn test_box_tenant_segment_is_empty() {
+        let config = AuthConfig::for_box(Some("c".to_string()), Some("s".to_string()));
+        assert_eq!(config.tenant_segment(), "");
     }
 
     #[test]

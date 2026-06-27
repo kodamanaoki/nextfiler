@@ -9,6 +9,7 @@ pub const STORAGE_KEY_ONEDRIVE_PERSONAL: &str = "onedrive_personal_token";
 pub const STORAGE_KEY_MICROSOFT_BUSINESS: &str = "microsoft_business_token";
 pub const STORAGE_KEY_GOOGLE_DRIVE: &str = "google_drive_token";
 pub const STORAGE_KEY_DROPBOX: &str = "dropbox_token";
+pub const STORAGE_KEY_BOX: &str = "box_token";
 
 #[derive(Default)]
 pub struct DpapiTokenStorage {

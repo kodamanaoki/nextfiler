@@ -118,6 +118,7 @@ error-sharepoint = SharePoint error occurred: {$message}
 error-onedrive = OneDrive error occurred: {$message}
 error-google-drive = Google Drive error occurred: {$message}
 error-dropbox = Dropbox error occurred: {$message}
+error-box = Box error occurred: {$message}
 error-unknown = Unknown error: {$message}
 error-internal = Internal error: {$message}
 error-invalid-file-name = Invalid file name: {$name}

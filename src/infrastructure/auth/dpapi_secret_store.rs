@@ -6,6 +6,9 @@ use super::dpapi_token_storage::DpapiTokenStorage;
 /// Google Drive の `client_secret` 保存用キー。
 pub const SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET: &str = "google_drive_client_secret";
 
+/// Box の `client_secret` 保存用キー。
+pub const SECRET_KEY_BOX_CLIENT_SECRET: &str = "box_client_secret";
+
 /// DPAPI で暗号化した秘密文字列をローカルファイルへ保存する汎用ストア。
 ///
 /// Google Drive の `client_secret`（Bring-your-own credentials）のように、config.toml へ
@@ -84,6 +87,31 @@ pub fn resolve_or_migrate_google_drive_secret(
     }
 }
 
+/// 起動時に Box の `client_secret` を解決する。
+///
+/// [`resolve_or_migrate_google_drive_secret`] と同じ方針で、DPAPI ストアの値を優先し、
+/// 未保存の場合は旧 config.toml の平文 `client_secret`（`legacy_secret`）を DPAPI ストアへ
+/// 移行する。戻り値の `bool` は移行が発生したか（＝呼び出し側で config を再保存して toml から
+/// 平文 secret を除去すべきか）を表す。
+pub fn resolve_or_migrate_box_secret(legacy_secret: Option<&str>) -> (Option<String>, bool) {
+    let store = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET);
+    if let Ok(Some(secret)) = store.load() {
+        return (Some(secret), false);
+    }
+    // DPAPI に未保存。旧 toml の平文 secret があれば DPAPI へ移行する。
+    match legacy_secret.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(secret) => {
+            if let Err(e) = store.save(secret) {
+                log::warn!("Failed to migrate Box client_secret to DPAPI: {e}");
+                // 移行に失敗しても今回のセッションでは値を使う（再保存はしない）
+                return (Some(secret.to_string()), false);
+            }
+            (Some(secret.to_string()), true)
+        }
+        None => (None, false),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,5 +120,11 @@ mod tests {
     fn test_with_key_builds_dat_path() {
         let store = DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET);
         assert!(store.file_path.ends_with("google_drive_client_secret.dat"));
+    }
+
+    #[test]
+    fn test_with_key_builds_box_dat_path() {
+        let store = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET);
+        assert!(store.file_path.ends_with("box_client_secret.dat"));
     }
 }

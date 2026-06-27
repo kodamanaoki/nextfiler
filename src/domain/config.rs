@@ -70,6 +70,10 @@ pub struct AppConfig {
     pub onedrive: Option<OneDriveConfig>,
     pub google_drive: Option<GoogleDriveConfig>,
     pub dropbox: Option<DropboxConfig>,
+    /// Box の OAuth クライアント情報。`box` は Rust の予約語のためフィールド名は
+    /// `box_storage` とし、toml セクション名は `[box]` になるよう serde で rename する。
+    #[serde(rename = "box")]
+    pub box_storage: Option<BoxConfig>,
     pub registered_folders: Option<Vec<RegisteredFolder>>,
     /// ZIP のエントリ名復号に使う Windows コードページ番号。
     ///
@@ -137,6 +141,25 @@ pub struct GoogleDriveConfig {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct DropboxConfig {
     pub client_id: Option<String>,
+}
+
+/// Box の OAuth クライアント情報（Bring-your-own credentials）。
+///
+/// Box の OAuth 2.0 は token 交換に `client_secret` が必須（confidential client）で
+/// PKCE 非対応のため secret をドロップできない。Nextfiler は公式 secret を同梱せず、
+/// ユーザーが自分の Box アプリで発行した `client_id` / `client_secret` を登録する方式を採る。
+///
+/// `client_id` は公開識別子のため config.toml に平文で保存するが、`client_secret` は
+/// DPAPI で暗号化して別ファイルに保存し、**config.toml には書き出さない**
+/// (`skip_serializing`)。旧 config.toml に平文の `client_secret` が残っている場合は
+/// 読み取り時のみ受け取り、起動時に DPAPI ストアへ移行する。
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct BoxConfig {
+    pub client_id: Option<String>,
+    /// 旧 config.toml 互換の読み取り専用フィールド（移行用）。
+    /// DPAPI 保護のため toml へは書き出さない。
+    #[serde(skip_serializing, default)]
+    pub client_secret: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -366,6 +389,42 @@ mod tests {
         let onedrive = loaded.onedrive.expect("OneDrive config should be present");
         assert_eq!(onedrive.client_id, Some("test-client-id".to_string()));
         assert_eq!(onedrive.tenant_id, Some("test-tenant-id".to_string()));
+    }
+
+    #[test]
+    fn test_box_config_toml_roundtrip_uses_box_section() {
+        // `box` は Rust の予約語のためフィールド名は box_storage だが、
+        // serde rename により toml セクションは [box] になることを確認する。
+        let config = AppConfig {
+            box_storage: Some(BoxConfig {
+                client_id: Some("box-client".to_string()),
+                client_secret: None,
+            }),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        assert!(
+            toml_str.contains("[box]"),
+            "toml セクションは [box] であるべき: {toml_str}"
+        );
+        let loaded = roundtrip(config);
+        let box_cfg = loaded.box_storage.expect("box config should be present");
+        assert_eq!(box_cfg.client_id, Some("box-client".to_string()));
+    }
+
+    #[test]
+    fn test_box_config_client_secret_not_serialized() {
+        // client_secret は DPAPI 保護のため toml へ書き出さない（skip_serializing）。
+        let config = AppConfig {
+            box_storage: Some(BoxConfig {
+                client_id: Some("box-client".to_string()),
+                client_secret: Some("should-not-appear".to_string()),
+            }),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        assert!(!toml_str.contains("should-not-appear"));
+        assert!(!toml_str.contains("client_secret"));
     }
 
     #[test]
