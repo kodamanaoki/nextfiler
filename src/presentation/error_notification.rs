@@ -30,6 +30,7 @@ impl ErrorPresenter {
             AppError::OneDriveError(m) => crate::fl!("error-onedrive", message = m.clone()),
             AppError::GoogleDriveError(m) => crate::fl!("error-google-drive", message = m.clone()),
             AppError::DropboxError(m) => crate::fl!("error-dropbox", message = m.clone()),
+            AppError::BoxError(m) => crate::fl!("error-box", message = m.clone()),
             AppError::AuthenticationError(m) => {
                 crate::fl!("error-authentication", message = m.clone())
             }

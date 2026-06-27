@@ -118,6 +118,7 @@ error-sharepoint = SharePointエラーが発生しました: {$message}
 error-onedrive = OneDriveエラーが発生しました: {$message}
 error-google-drive = Google Driveエラーが発生しました: {$message}
 error-dropbox = Dropboxエラーが発生しました: {$message}
+error-box = Boxエラーが発生しました: {$message}
 error-unknown = 不明なエラーが発生しました: {$message}
 error-internal = 内部エラーが発生しました: {$message}
 error-invalid-file-name = 無効なファイル名です: {$name}

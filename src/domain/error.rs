@@ -55,6 +55,8 @@ pub enum AppError {
     GoogleDriveError(String),
     #[error("Dropbox error: {0}")]
     DropboxError(String),
+    #[error("Box error: {0}")]
+    BoxError(String),
     #[error("Unsupported operation")]
     Unsupported,
 
@@ -94,6 +96,7 @@ impl AppError {
             AppError::OneDriveError(_) => "error-onedrive",
             AppError::GoogleDriveError(_) => "error-google-drive",
             AppError::DropboxError(_) => "error-dropbox",
+            AppError::BoxError(_) => "error-box",
             AppError::Unsupported => "error-unsupported",
             AppError::SmbConnectionError { .. } => "error-smb-connection",
             AppError::SmbAuthError { .. } => "error-smb-auth",
