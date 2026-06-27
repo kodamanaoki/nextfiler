@@ -62,12 +62,13 @@ anyhow = "1.0.102"
 simplelog = "0.12.2"
 time = { version = "0.3.47", features = ["macros", "local-offset", "formatting"] }
 thiserror = "2.0.18"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "form", "multipart"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 url = "2.5"
 urlencoding = "2.1"
 base64 = "0.22"
 sha2 = "0.11"
+sha1 = "0.11"
 rand = "0.10"
 dirs = "6.0"
 sevenz-rust2 = "0.21.0"

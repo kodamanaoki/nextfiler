@@ -6,6 +6,8 @@
 //! [`ChunkUploader`] が担い、プロバイダー固有の HTTP 送信ロジックは
 //! [`ChunkUploadStrategy`] の実装に隠蔽される。
 
+use base64::Engine as _;
+use sha1::{Digest as _, Sha1};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -27,6 +29,15 @@ pub(crate) trait ChunkUploadStrategy: Send + Sync {
         is_last: bool,
         total_size: Option<u64>,
     ) -> impl std::future::Future<Output = std::io::Result<()>> + Send;
+
+    /// 全チャンク送信が成功した後に 1 回だけ呼ばれる確定処理。
+    ///
+    /// Box のようにアップロードセッションへ全パートを送った後に `commit` が必要な
+    /// プロバイダーで実装する。Microsoft Graph / Google Drive は最終チャンクの
+    /// レスポンスで確定するため確定処理は不要で、既定実装（no-op）をそのまま使う。
+    fn finalize(&self) -> impl std::future::Future<Output = std::io::Result<()>> + Send {
+        async { Ok(()) }
+    }
 }
 
 // ─── 汎用オーケストレーター ───────────────────────────────────────────────────
@@ -123,6 +134,12 @@ impl<S: ChunkUploadStrategy> ChunkUploader<S> {
                     break;
                 }
             }
+        }
+
+        // 全パート送信が成功した場合のみ確定処理を実行する（Box の commit 等）。
+        // 既定実装は no-op のため Graph / Google Drive は影響を受けない。
+        if upload_result.is_ok() {
+            upload_result = self.strategy.finalize().await;
         }
 
         let _ = result_tx.send(upload_result);
@@ -308,6 +325,205 @@ impl ChunkUploadStrategy for GoogleDriveChunkStrategy {
                         return Err(std::io::Error::other(format!(
                             "Upload chunk failed ({}): {}",
                             range, body
+                        )));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ─── Box API 実装 ──────────────────────────────────────────────────────────────
+
+/// Box のチャンクアップロード仕様に準拠したストラテジー。
+///
+/// Graph / Google Drive との差分:
+/// - 各パートを `PUT {upload}/files/upload_sessions/{id}` へ送り、パートごとに
+///   `Digest: sha=<base64(SHA-1(part))>` を付与する。レスポンスの `part` オブジェクトを
+///   収集し、`finalize`（commit）でまとめて送る必要がある。
+/// - 全パート送信後に `POST .../commit` を呼び、全体の `Digest: sha=<base64(SHA-1(file))>`
+///   と収集したパート配列を送って初めてファイルが確定する。
+/// - 各パートの `Content-Range` total は常に既知（chunked は総サイズが判明している場合のみ）。
+///
+/// パート PUT のレスポンス `part` 収集と全体 SHA-1 は内部可変状態として保持する。
+/// リトライ条件: ネットワークエラーまたは 5xx サーバーエラー。
+pub(crate) struct BoxChunkStrategy {
+    client: reqwest::Client,
+    token: String,
+    /// パート PUT 先（`{upload}/files/upload_sessions/{session_id}`）。
+    part_url: String,
+    /// commit 先（`{upload}/files/upload_sessions/{session_id}/commit`）。
+    commit_url: String,
+    max_retries: u32,
+    /// パート PUT で返る `part` オブジェクトを送信順に収集する（commit 用）。
+    parts: std::sync::Mutex<Vec<serde_json::Value>>,
+    /// ファイル全体の SHA-1（commit の `Digest` ヘッダー用）。パートを送るたびに更新する。
+    whole_sha1: std::sync::Mutex<Sha1>,
+}
+
+impl BoxChunkStrategy {
+    pub(crate) fn new(
+        client: reqwest::Client,
+        token: String,
+        part_url: String,
+        commit_url: String,
+        max_retries: u32,
+    ) -> Self {
+        Self {
+            client,
+            token,
+            part_url,
+            commit_url,
+            max_retries,
+            parts: std::sync::Mutex::new(Vec::new()),
+            whole_sha1: std::sync::Mutex::new(Sha1::new()),
+        }
+    }
+
+    /// バイト列の SHA-1 を base64（標準）にした Box の `Digest` ヘッダー値（`sha=...`）。
+    fn digest_header(bytes: &[u8]) -> String {
+        let mut hasher = Sha1::new();
+        hasher.update(bytes);
+        let digest = hasher.finalize();
+        format!(
+            "sha={}",
+            base64::engine::general_purpose::STANDARD.encode(digest)
+        )
+    }
+}
+
+impl ChunkUploadStrategy for BoxChunkStrategy {
+    async fn upload_chunk(
+        &self,
+        chunk: &[u8],
+        offset: u64,
+        is_last: bool,
+        total_size: Option<u64>,
+    ) -> std::io::Result<()> {
+        let chunk_len = chunk.len() as u64;
+        let range =
+            GraphApiChunkStrategy::build_content_range(offset, chunk_len, is_last, total_size);
+        let part_digest = Self::digest_header(chunk);
+        // 全体 SHA-1 をパート順に更新する（commit 用）。
+        if let Ok(mut h) = self.whole_sha1.lock() {
+            h.update(chunk);
+        }
+        let mut attempt = 0u32;
+
+        loop {
+            attempt += 1;
+            let resp = self
+                .client
+                .put(&self.part_url)
+                .bearer_auth(&self.token)
+                .header("Digest", &part_digest)
+                .header("Content-Range", &range)
+                .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                .body(chunk.to_vec())
+                .send()
+                .await;
+
+            match resp {
+                // ネットワークエラー: リトライ可能
+                Err(_e) if attempt < self.max_retries => {
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
+                        .await;
+                }
+                Err(e) => return Err(std::io::Error::other(e.to_string())),
+                Ok(r) => {
+                    let status = r.status();
+                    if status.is_success() {
+                        // レスポンスの `part` オブジェクトを収集する（commit で必須）。
+                        let body: serde_json::Value = r
+                            .json()
+                            .await
+                            .map_err(|e| std::io::Error::other(e.to_string()))?;
+                        let part = body.get("part").cloned().ok_or_else(|| {
+                            std::io::Error::other("Box upload part response missing 'part'")
+                        })?;
+                        if let Ok(mut parts) = self.parts.lock() {
+                            parts.push(part);
+                        }
+                        return Ok(());
+                    } else if status.is_server_error() && attempt < self.max_retries {
+                        // 5xx: リトライ可能
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            500 * u64::from(attempt),
+                        ))
+                        .await;
+                    } else {
+                        // 4xx やその他: 即座に失敗（リトライしない）
+                        let body = r.text().await.unwrap_or_default();
+                        return Err(std::io::Error::other(format!(
+                            "Box upload part failed ({}): {}",
+                            range, body
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    /// 収集した全パートと全体 SHA-1 を `commit` エンドポイントへ送り、ファイルを確定する。
+    async fn finalize(&self) -> std::io::Result<()> {
+        let parts = self.parts.lock().map(|p| p.clone()).unwrap_or_default();
+        let whole_digest = {
+            let hasher = self
+                .whole_sha1
+                .lock()
+                .map_err(|_| std::io::Error::other("whole-file SHA-1 mutex poisoned"))?
+                .clone();
+            let digest = hasher.finalize();
+            format!(
+                "sha={}",
+                base64::engine::general_purpose::STANDARD.encode(digest)
+            )
+        };
+        let body = serde_json::json!({ "parts": parts });
+        let mut attempt = 0u32;
+
+        loop {
+            attempt += 1;
+            let resp = self
+                .client
+                .post(&self.commit_url)
+                .bearer_auth(&self.token)
+                .header("Digest", &whole_digest)
+                .json(&body)
+                .send()
+                .await;
+
+            match resp {
+                Err(_e) if attempt < self.max_retries => {
+                    tokio::time::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)))
+                        .await;
+                }
+                Err(e) => return Err(std::io::Error::other(e.to_string())),
+                Ok(r) => {
+                    let status = r.status();
+                    if status.is_success() {
+                        // 201 Created: 確定完了。
+                        return Ok(());
+                    } else if status == reqwest::StatusCode::ACCEPTED && attempt < self.max_retries
+                    {
+                        // 202 Accepted: 非同期処理中。Retry-After 後に commit を再試行する。
+                        let retry_after = r
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(1);
+                        tokio::time::sleep(std::time::Duration::from_secs(retry_after)).await;
+                    } else if status.is_server_error() && attempt < self.max_retries {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            500 * u64::from(attempt),
+                        ))
+                        .await;
+                    } else {
+                        let body = r.text().await.unwrap_or_default();
+                        return Err(std::io::Error::other(format!(
+                            "Box upload commit failed: HTTP {} - {}",
+                            status, body
                         )));
                     }
                 }
