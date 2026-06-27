@@ -393,6 +393,10 @@ struct ViewState {
     /// `WM_LBUTTONDOWN` がヘッダー上のクリックを検出してトグルを計算し立て、`ILVN_HEADER_CLICK`
     /// 通知後に親が [`ItemListView::take_pending_sort`] で引き取る。
     pending_sort: Option<(SortRole, bool)>,
+    /// 最後にユーザーが要求したソート（#540 経路B P2）。背景ソートは完了までモデルの sort 状態を
+    /// 更新しないため、トグル判定の基準にモデルでなくこの値を使う（async 完了前の再クリックでも
+    /// 昇順/降順を正しく切り替える）。新規一覧（`set_model`）でリセットし、既定（Name 昇順）へ戻す。
+    requested_sort: Option<(SortRole, bool)>,
 }
 
 impl ViewState {
@@ -576,6 +580,7 @@ impl ItemListView {
             drag_over_droppable: false,
             rdrag: None,
             pending_sort: None,
+            requested_sort: None,
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -634,6 +639,8 @@ impl ItemListView {
         // 旧一覧で解決した実アイコンは新一覧では無効なので破棄する。
         state.icon_overrides.clear();
         state.last_selected_node = None;
+        // 新規一覧はモデルが既定（Name 昇順）。トグル基準もリセットする（#540 経路B P2）。
+        state.requested_sort = None;
         state.selection.reset();
         state.selection.set_count(count);
         // List モードは現行 ListView と同じく一覧反映時に先頭行へ選択・フォーカスを作る
@@ -2340,14 +2347,20 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
         return false;
     };
     let role = spec.column.sort_role();
-    // 現在のソートと同一ロールなら方向をトグル、別ロールなら昇順から。
-    let (cur_role, cur_desc) = state
-        .model
-        .as_deref()
-        .map(|m| (m.sort_role(), m.descending()))
-        .unwrap_or((SortRole::default(), false));
+    // トグル判定の基準は「最後にユーザーが要求したソート」。背景ソート（#540 経路B）は完了まで
+    // モデルの sort 状態を更新しないため、モデルだけを見ると未完了の async 要求中に再クリックしても
+    // 方向が切り替わらない（P2）。`requested_sort` を優先し、無ければモデルの現在値を使う。
+    let (cur_role, cur_desc) = state.requested_sort.unwrap_or_else(|| {
+        state
+            .model
+            .as_deref()
+            .map(|m| (m.sort_role(), m.descending()))
+            .unwrap_or((SortRole::default(), false))
+    });
     let descending = role == cur_role && !cur_desc;
     state.pending_sort = Some((role, descending));
+    // 次回のトグル基準として要求済みソートを記録する（async 完了前でも正しくトグルさせる）。
+    state.requested_sort = Some((role, descending));
     true
 }
 

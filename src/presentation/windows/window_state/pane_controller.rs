@@ -834,6 +834,15 @@ impl PaneController {
             lv.append_streaming_batch(items);
         }
 
+        // ストリーミングでモデルが差し替わった/増えたので世代を進める（#540 経路B P1）。これにより
+        // partial 列挙中に開始した async ソートが完了時に陳腐化検出され、snapshot 後に到着した
+        // バッチを欠いた order の誤適用（後続行の脱落）を防ぐ。初回バッチは旧フォルダーの in-flight
+        // sort も破棄する。
+        tab.bump_sort_generation();
+        if is_first {
+            tab.in_flight_sort = None;
+        }
+
         if pane_idx == state.ui.pane_manager.active_pane_index {
             // 早期確定したアドレスバー表示も遷移先へ同期する（入力中でも force=true で確実に
             // 更新, #557）。背景ペインのストリーミングでは active ペインの表示を乱さない。
