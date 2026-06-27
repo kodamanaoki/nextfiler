@@ -8,7 +8,7 @@ use crate::application::auth_service::AuthService;
 use crate::application::history_manager::HistoryManager;
 use crate::application::job_manager::{
     FileOperationNotifier, JobId, JobManager, ListDirectoryNotifier, RoleResolvedNotifier,
-    TreeExpansionNotifier,
+    SortDoneNotifier, TreeExpansionNotifier,
 };
 use crate::application::navigator::CloudFileSystems;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
@@ -51,6 +51,9 @@ pub struct WindowServices {
     /// 可視範囲ロール解決ジョブ専用の通知先。`file_operation_notifier` と
     /// 同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
     pub role_resolved_notifier: Arc<dyn RoleResolvedNotifier>,
+    /// 列ヘッダー再ソートの背景ジョブ専用の通知先（#540 Phase 2b 経路B）。`file_operation_notifier`
+    /// と同一の `FileOperationWindowsNotifier` インスタンスを別 trait object として保持する。
+    pub sort_done_notifier: Arc<dyn SortDoneNotifier>,
     /// 可視範囲ロール解決のバックエンド（既定は `SHGetFileInfoW` ベース）。
     /// `RolesUpdater` から `JobManager::request_role_resolve` 経由で呼ばれる。
     pub role_resolver: Arc<dyn RoleResolver>,

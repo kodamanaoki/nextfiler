@@ -393,6 +393,10 @@ struct ViewState {
     /// `WM_LBUTTONDOWN` がヘッダー上のクリックを検出してトグルを計算し立て、`ILVN_HEADER_CLICK`
     /// 通知後に親が [`ItemListView::take_pending_sort`] で引き取る。
     pending_sort: Option<(SortRole, bool)>,
+    /// 最後にユーザーが要求したソート（#540 経路B P2）。背景ソートは完了までモデルの sort 状態を
+    /// 更新しないため、トグル判定の基準にモデルでなくこの値を使う（async 完了前の再クリックでも
+    /// 昇順/降順を正しく切り替える）。新規一覧（`set_model`）でリセットし、既定（Name 昇順）へ戻す。
+    requested_sort: Option<(SortRole, bool)>,
 }
 
 impl ViewState {
@@ -576,6 +580,7 @@ impl ItemListView {
             drag_over_droppable: false,
             rdrag: None,
             pending_sort: None,
+            requested_sort: None,
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -634,6 +639,8 @@ impl ItemListView {
         // 旧一覧で解決した実アイコンは新一覧では無効なので破棄する。
         state.icon_overrides.clear();
         state.last_selected_node = None;
+        // 新規一覧はモデルが既定（Name 昇順）。トグル基準もリセットする（#540 経路B P2）。
+        state.requested_sort = None;
         state.selection.reset();
         state.selection.set_count(count);
         // List モードは現行 ListView と同じく一覧反映時に先頭行へ選択・フォーカスを作る
@@ -1467,10 +1474,14 @@ impl ItemListView {
         }
     }
 
-    /// ソートロールと昇順/降順を適用して表示順を再構築する（#540 Phase 2）。スクロール offset を
-    /// 保ち、選択・チェック・フォーカス・アンカーを **安定 ID** で再マップして「同じアイテム」へ
-    /// 追従させる（[`apply_diff`](Self::apply_diff) と同じ作法）。フラットモデル以外では何もしない。
-    pub fn set_sort(&self, role: SortRole, descending: bool) {
+    /// 表示順を変える共通処理（#540 Phase 2）。スクロール offset を保ち、選択・チェック・フォーカス・
+    /// アンカーを **安定 ID** で再マップして「同じアイテム」へ追従させる（[`apply_diff`](Self::apply_diff)
+    /// と同じ作法）。`mutate` がモデルの表示順を変える。`mutate` が `false` を返した場合
+    /// （フラットモデル以外＝ツリー）は何もしない。
+    fn reorder_with_selection<F>(&self, mutate: F)
+    where
+        F: FnOnce(&mut dyn ItemModel) -> bool,
+    {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
@@ -1492,15 +1503,14 @@ impl ItemListView {
             .anchor()
             .and_then(|i| model_ref.and_then(|m| m.stable_id(i)));
 
-        // 並べ替えを適用。フラットモデル以外（ツリー）は対象外。
+        // 並べ替えを適用。`mutate` が false（フラットモデル以外）なら何もしない。
         {
             let Some(model) = state.model.as_deref_mut() else {
                 return;
             };
-            if model.as_flat_mut().is_none() {
+            if !mutate(model) {
                 return;
             }
-            model.set_sort(role, descending);
         }
 
         // 退避した安定 ID を新しい表示 index へ再マップする。
@@ -1524,6 +1534,37 @@ impl ItemListView {
         state.layouter.set_item_count(count);
         update_scrollbar(self.handle, state);
         self.invalidate();
+    }
+
+    /// ソートロールと昇順/降順を **同期で** 適用して表示順を再構築する（#540 Phase 2a）。
+    /// 小さい一覧や背景ソートの同期フォールバックで使う。フラットモデル以外では何もしない。
+    pub fn set_sort(&self, role: SortRole, descending: bool) {
+        self.reorder_with_selection(|model| {
+            if model.as_flat_mut().is_none() {
+                return false;
+            }
+            model.set_sort(role, descending);
+            true
+        });
+    }
+
+    /// 背景ソート（#540 Phase 2b 経路B）用に、現在のキーと表示順のスナップショットを取り出す。
+    /// フラットモデルのみ `Some`（ツリーは同期ソート）。
+    pub fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state.model.as_deref().and_then(|m| m.sort_snapshot())
+    }
+
+    /// 背景ソートが算出した新しい表示順 `order` を適用する（#540 Phase 2b 経路B）。
+    /// 選択・スクロールは [`set_sort`](Self::set_sort) と同じく安定 ID で保持する。
+    pub fn apply_sorted_order(&self, role: SortRole, descending: bool, order: Vec<usize>) {
+        self.reorder_with_selection(move |model| {
+            if model.as_flat_mut().is_none() {
+                return false;
+            }
+            model.apply_sorted_order(role, descending, order);
+            true
+        });
     }
 }
 
@@ -1633,6 +1674,12 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
     fn set_sort(&self, role: SortRole, descending: bool) {
         self.set_sort(role, descending);
+    }
+    fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {
+        self.sort_snapshot()
+    }
+    fn apply_sorted_order(&self, role: SortRole, descending: bool, order: Vec<usize>) {
+        self.apply_sorted_order(role, descending, order);
     }
     fn stable_id(&self, index: usize) -> Option<usize> {
         self.stable_id(index)
@@ -2300,14 +2347,20 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
         return false;
     };
     let role = spec.column.sort_role();
-    // 現在のソートと同一ロールなら方向をトグル、別ロールなら昇順から。
-    let (cur_role, cur_desc) = state
-        .model
-        .as_deref()
-        .map(|m| (m.sort_role(), m.descending()))
-        .unwrap_or((SortRole::default(), false));
+    // トグル判定の基準は「最後にユーザーが要求したソート」。背景ソート（#540 経路B）は完了まで
+    // モデルの sort 状態を更新しないため、モデルだけを見ると未完了の async 要求中に再クリックしても
+    // 方向が切り替わらない（P2）。`requested_sort` を優先し、無ければモデルの現在値を使う。
+    let (cur_role, cur_desc) = state.requested_sort.unwrap_or_else(|| {
+        state
+            .model
+            .as_deref()
+            .map(|m| (m.sort_role(), m.descending()))
+            .unwrap_or((SortRole::default(), false))
+    });
     let descending = role == cur_role && !cur_desc;
     state.pending_sort = Some((role, descending));
+    // 次回のトグル基準として要求済みソートを記録する（async 完了前でも正しくトグルさせる）。
+    state.requested_sort = Some((role, descending));
     true
 }
 

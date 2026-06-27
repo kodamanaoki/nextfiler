@@ -273,6 +273,7 @@ mod tests {
             role_resolved_notifier: Arc::new(
                 crate::application::job_manager::NoopRoleResolvedNotifier,
             ),
+            sort_done_notifier: Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
             role_resolver: Arc::new(crate::application::roles_updater::DefaultRoleResolver),
             archive_factory: Box::new(
                 crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl,

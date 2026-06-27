@@ -753,6 +753,66 @@ impl FileJob for RoleResolveJob {
     }
 }
 
+// ─── SortJob (Concurrent レーン) ──────────────────────────────────────────
+// 列ヘッダー再ソートの並べ替えを JobManager の Concurrent レーンで実行する（#540 Phase 2b 経路B）。
+// 重い `order.sort_by(key_cmp)` を UI スレッドから外す。結果（新しい表示順）は execute の戻り値では
+// 運べないため、専用の `SortDoneNotifier` 経由でカスタムウィンドウメッセージとして UI へ送る。
+
+use crate::application::item_model::{SortRole, SortSnapshot};
+
+/// 背景ソートジョブ。Concurrent レーンで `thread::spawn` 実行される。
+///
+/// `snapshot`（モデルのキー＋表示順スナップショット）を `role`/`descending` で整列し、
+/// `sort_notifier` 経由で UI スレッドへ新しい表示順を渡す。
+pub struct SortJob {
+    pub view_id: ViewId,
+    pub generation: u64,
+    pub snapshot: SortSnapshot,
+    pub role: SortRole,
+    pub descending: bool,
+    pub sort_notifier: Arc<dyn super::SortDoneNotifier>,
+}
+
+impl FileJob for SortJob {
+    fn op_type(&self) -> usize {
+        file_op::SORT
+    }
+
+    /// 進捗ダイアログを伴わない読み取り系（並べ替え計算）なので Concurrent レーンで実行する。
+    fn lane(&self) -> JobLane {
+        JobLane::Concurrent
+    }
+
+    fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
+        // 実行直前にキャンセル確認。再クリック等で上書きされた古いソートを中断するため。
+        if ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        // 重いソートはここ（ワーカースレッド）で実行する。
+        let order = self.snapshot.sorted_order(self.role, self.descending);
+        // 算出後の二度目のキャンセル確認。長い並べ替えの後に上書きされた結果を捨てる。
+        if ctx
+            .cancellation_token
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Ok(());
+        }
+        self.sort_notifier
+            .notify_sort_done(super::SortDoneCompletion {
+                job_id: ctx.job_id,
+                view_id: self.view_id,
+                generation: self.generation,
+                role: self.role,
+                descending: self.descending,
+                order,
+            });
+        Ok(())
+    }
+}
+
 // ─── ListDirectoryJob (Concurrent レーン) ─────────────────────────────────
 // list view のディレクトリ列挙を JobManager の Concurrent レーンで実行する。
 // 結果データ (Vec<FileItem>) は execute の戻り値では運べないため、専用の

@@ -22,6 +22,13 @@ pub struct Tab {
     pub streaming_listing: Option<JobId>,
     /// 可視範囲ロール解決（RolesUpdater）で 1 タブを識別する ID。タブ生成時に発行する。
     pub view_id: ViewId,
+    /// 実行中の背景ソートジョブ（#540 Phase 2b 経路B）。列ヘッダー再クリックで旧ジョブを
+    /// `request_cancel` し、完了通知時に JobId 一致で stale 結果を破棄するための識別子。
+    pub in_flight_sort: Option<JobId>,
+    /// 一覧（モデル）の世代。背景ソート投入時に捕捉し、完了時に一致するかで陳腐化を判定する。
+    /// ソート中にファイル監視差分や新規列挙でモデルが変化したらインクリメントし、陳腐化した
+    /// 背景ソート結果を破棄して同期再ソートへフォールバックさせる（#540 Phase 2b 経路B）。
+    pub sort_generation: u64,
 }
 
 /// `Tab` 生成時に発行する `ViewId` のグローバルカウンタ。LV と TV で名前空間を分けるため
@@ -67,7 +74,15 @@ impl Tab {
             in_flight_listing: None,
             streaming_listing: None,
             view_id: next_lv_view_id(),
+            in_flight_sort: None,
+            sort_generation: 0,
         }
+    }
+
+    /// 一覧（モデル）が変化したことを記録する（#540 Phase 2b 経路B）。実行中の背景ソートが
+    /// あれば、その結果は陳腐化したものとして完了時に破棄される。新規列挙・ファイル監視差分で呼ぶ。
+    pub fn bump_sort_generation(&mut self) {
+        self.sort_generation = self.sort_generation.wrapping_add(1);
     }
 
     pub fn get_name(&self) -> String {
