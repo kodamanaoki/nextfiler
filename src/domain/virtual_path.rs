@@ -44,6 +44,14 @@ pub enum VirtualPath {
     /// ルート例: "https://www.dropbox.com/home"
     /// フォルダー例: "https://www.dropbox.com/home/Work/Projects"
     Dropbox { url: String },
+    /// Box のパス（ルートからの folder_id/file_id + 表示名のチェーン）。
+    /// Google Drive と同じ ID ベース方式。ルートフォルダーの ID は `"0"`。
+    /// ルート例: Box { segments: vec![("0".into(), "Box".into())] }
+    /// フォルダー例: Box { segments: vec![
+    ///     ("0".into(), "Box".into()),
+    ///     ("12345".into(), "フォルダ1".into()),
+    /// ]}
+    Box { segments: Vec<(String, String)> },
 }
 
 impl PartialEq for VirtualPath {
@@ -68,6 +76,10 @@ impl PartialEq for VirtualPath {
                 a.iter().map(|(id, _)| id).eq(b.iter().map(|(id, _)| id))
             }
             (Self::Dropbox { url: a }, Self::Dropbox { url: b }) => a == b,
+            // file_id チェーンのみで比較（表示名は無視）
+            (Self::Box { segments: a }, Self::Box { segments: b }) => {
+                a.iter().map(|(id, _)| id).eq(b.iter().map(|(id, _)| id))
+            }
             _ => false,
         }
     }
@@ -158,6 +170,11 @@ impl VirtualPath {
         matches!(self, Self::Dropbox { .. })
     }
 
+    /// Box 関連かどうか
+    pub fn is_box(&self) -> bool {
+        matches!(self, Self::Box { .. })
+    }
+
     /// SMB/UNCパス（\\server\share 形式）かどうかを返す
     pub fn is_smb(&self) -> bool {
         match self {
@@ -184,7 +201,8 @@ impl VirtualPath {
             | VirtualPath::SharePoint { .. }
             | VirtualPath::OneDrive { .. }
             | VirtualPath::GoogleDrive { .. }
-            | VirtualPath::Dropbox { .. } => None,
+            | VirtualPath::Dropbox { .. }
+            | VirtualPath::Box { .. } => None,
         }
     }
 
@@ -194,6 +212,19 @@ impl VirtualPath {
             let mut new_segments = segments.clone();
             new_segments.push((file_id.to_string(), display_name.to_string()));
             Some(Self::GoogleDrive {
+                segments: new_segments,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Box 専用: 現在のパスに子フォルダを追加した新しい VirtualPath を返す
+    pub fn box_child(&self, file_id: &str, display_name: &str) -> Option<Self> {
+        if let Self::Box { segments } = self {
+            let mut new_segments = segments.clone();
+            new_segments.push((file_id.to_string(), display_name.to_string()));
+            Some(Self::Box {
                 segments: new_segments,
             })
         } else {
@@ -212,6 +243,10 @@ impl VirtualPath {
             | VirtualPath::OneDrive { url }
             | VirtualPath::Dropbox { url } => PathBuf::from(url),
             VirtualPath::GoogleDrive { segments } => segments
+                .last()
+                .map(|(id, _)| PathBuf::from(id))
+                .unwrap_or_default(),
+            VirtualPath::Box { segments } => segments
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_default(),
@@ -257,6 +292,10 @@ impl VirtualPath {
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_else(|| PathBuf::from("root")),
+            VirtualPath::Box { segments } => segments
+                .last()
+                .map(|(id, _)| PathBuf::from(id))
+                .unwrap_or_else(|| PathBuf::from("0")),
         }
     }
 

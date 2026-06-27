@@ -54,11 +54,13 @@ impl TestSetup {
             None, // onedrive_business_auth_service
             None, // onedrive_personal_auth_service
             None, // google_drive_auth_service
+            None, // dropbox_auth_service
+            None, // box_auth_service
             None, // onedrive_business_fs
             None, // onedrive_personal_fs
             None, // google_drive_fs
-            None, // dropbox_auth_service
             None, // dropbox_fs
+            None, // box_fs
         );
 
         Self {

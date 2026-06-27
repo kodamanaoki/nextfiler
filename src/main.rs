@@ -6,7 +6,7 @@ use nextfiler::domain::config::ConfigStore;
 use nextfiler::infrastructure;
 use nextfiler::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl;
 use nextfiler::infrastructure::auth::dpapi_token_storage::{
-    DpapiTokenStorage, STORAGE_KEY_DROPBOX, STORAGE_KEY_GOOGLE_DRIVE,
+    DpapiTokenStorage, STORAGE_KEY_BOX, STORAGE_KEY_DROPBOX, STORAGE_KEY_GOOGLE_DRIVE,
     STORAGE_KEY_MICROSOFT_BUSINESS, STORAGE_KEY_ONEDRIVE_PERSONAL,
 };
 use nextfiler::infrastructure::auth::oauth_token_provider::OAuthTokenProvider;
@@ -173,6 +173,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         db_auth_config,
     ));
 
+    // Initialize Box Authentication (Bring-your-own credentials)
+    // Google Drive と同じく client_id は config.toml、client_secret は DPAPI ストアから
+    // 解決する。旧 config.toml に平文 secret が残っていれば DPAPI へ移行し toml から除去する。
+    let box_client_id = config
+        .box_storage
+        .as_ref()
+        .and_then(|c| c.client_id.clone());
+    let box_legacy_secret = config
+        .box_storage
+        .as_ref()
+        .and_then(|c| c.client_secret.clone());
+    let (box_client_secret, box_secret_migrated) =
+        nextfiler::infrastructure::auth::dpapi_secret_store::resolve_or_migrate_box_secret(
+            box_legacy_secret.as_deref(),
+        );
+    if box_secret_migrated {
+        // skip_serializing により再保存で平文 secret が toml から取り除かれる
+        if let Some(b) = config.box_storage.as_mut() {
+            b.client_secret = None;
+        }
+        if let Err(e) = config_store.save(&config) {
+            log::warn!("Failed to persist Box client_secret migration: {e:?}");
+        } else {
+            log::info!("Migrated Box client_secret from config.toml to DPAPI store");
+        }
+    }
+    let box_auth_config =
+        nextfiler::domain::auth::AuthConfig::for_box(box_client_id, box_client_secret);
+    let box_auth_service = Arc::new(AuthService::new(
+        Arc::new(OAuthTokenProvider::new()),
+        Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_BOX)),
+        box_auth_config,
+    ));
+
     // Try to restore sessions
     // Microsoft Business 認証が復元できた場合は SharePoint と OneDrive Business の両方を有効化
     let mut sharepoint_fs = None;
@@ -225,6 +259,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
+    let mut box_fs = None;
+    if let Ok(true) = box_auth_service.try_restore_session() {
+        log::info!("Box authentication session restored");
+        box_fs = Some(Arc::new(
+            nextfiler::infrastructure::box_filesystem::BoxFileSystem::new(box_auth_service.clone()),
+        ) as Arc<dyn nextfiler::domain::FileSystem>);
+    }
+
     let window = MainWindow::new(
         infrastructure::i18n::APP_NAME,
         fs,
@@ -240,10 +282,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         odp_auth_service,
         gd_auth_service,
         db_auth_service,
+        box_auth_service,
         onedrive_business_fs,
         onedrive_personal_fs,
         google_drive_fs,
         dropbox_fs,
+        box_fs,
     )?;
     window.run()?;
 

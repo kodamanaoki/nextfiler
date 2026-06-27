@@ -30,6 +30,7 @@ struct Slots {
     onedrive_personal: Option<Arc<dyn FileSystem>>,
     google_drive: Option<Arc<dyn FileSystem>>,
     dropbox: Option<Arc<dyn FileSystem>>,
+    box_storage: Option<Arc<dyn FileSystem>>,
 }
 
 macro_rules! cloud_slot_accessors {
@@ -56,6 +57,7 @@ impl CloudFileSystems {
     cloud_slot_accessors!(onedrive_personal, onedrive_personal, set_onedrive_personal);
     cloud_slot_accessors!(google_drive, google_drive, set_google_drive);
     cloud_slot_accessors!(dropbox, dropbox, set_dropbox);
+    cloud_slot_accessors!(box_storage, box_storage, set_box_storage);
 
     /// SharePoint 合成リスティング用の登録フォルダー管理を返す（未投入なら `None`）。
     pub fn registered_folder_manager(&self) -> Option<Arc<RegisteredFolderManager>> {

@@ -20,6 +20,7 @@ pub struct FileSystemRouter {
     onedrive_personal_auth_service: Option<Arc<AuthService>>,
     google_drive_auth_service: Option<Arc<AuthService>>,
     dropbox_auth_service: Option<Arc<AuthService>>,
+    box_auth_service: Option<Arc<AuthService>>,
     providers: Vec<Arc<dyn ArchiveProvider>>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
 }
@@ -35,6 +36,7 @@ impl FileSystemRouter {
         onedrive_personal_auth_service: Option<Arc<AuthService>>,
         google_drive_auth_service: Option<Arc<AuthService>>,
         dropbox_auth_service: Option<Arc<AuthService>>,
+        box_auth_service: Option<Arc<AuthService>>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -47,6 +49,7 @@ impl FileSystemRouter {
             onedrive_personal_auth_service,
             google_drive_auth_service,
             dropbox_auth_service,
+            box_auth_service,
             providers,
             archive_fs_factory,
         }
@@ -249,6 +252,21 @@ impl FileSystemRouter {
                     AppError::DropboxError("Dropbox is not configured or not logged in".to_string())
                 })
             }
+            VirtualPath::Box { .. } => {
+                if self.cloud_fs.box_storage().is_none()
+                    && let Some(auth) = self.box_auth_service.as_ref()
+                    && auth.is_authenticated()?
+                {
+                    let box_fs: Arc<dyn FileSystem> = Arc::new(
+                        crate::infrastructure::box_filesystem::BoxFileSystem::new(auth.clone()),
+                    );
+                    self.cloud_fs.set_box_storage(Some(box_fs));
+                }
+
+                self.cloud_fs.box_storage().ok_or_else(|| {
+                    AppError::BoxError("Box is not configured or not logged in".to_string())
+                })
+            }
 
             VirtualPath::OneDrive { url } => {
                 // URL でビジネス / 個人を判別する
@@ -316,6 +334,11 @@ impl FileSystemRouter {
     #[cfg(test)]
     pub fn inject_dropbox_fs(&mut self, fs: Arc<dyn FileSystem>) {
         self.cloud_fs.set_dropbox(Some(fs));
+    }
+
+    #[cfg(test)]
+    pub fn inject_box_fs(&mut self, fs: Arc<dyn FileSystem>) {
+        self.cloud_fs.set_box_storage(Some(fs));
     }
 }
 
@@ -452,6 +475,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         )
@@ -490,6 +514,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -523,6 +548,7 @@ mod tests {
             local_fs.clone(),
             Arc::new(MockFileSystem::new(vec![])),
             Arc::new(super::CloudFileSystems::new()),
+            None,
             None,
             None,
             None,
@@ -619,6 +645,7 @@ mod tests {
             shell_fs,
             Arc::new(super::CloudFileSystems::new()),
             Some(make_auth_service(false)), // 未ログイン
+            None,
             None,
             None,
             None,
@@ -738,6 +765,7 @@ mod tests {
                 Arc::new(MockFileSystem::new(vec!["C:\\"])),
                 Arc::new(MockFileSystem::new(vec![])),
                 cloud_fs.clone(),
+                None,
                 None,
                 None,
                 None,

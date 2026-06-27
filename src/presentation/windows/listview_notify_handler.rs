@@ -259,6 +259,18 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
                     current
                         .google_drive_child(&file_id, &item.name)
                         .unwrap_or_else(|| VirtualPath::from_string(&item.path.to_string_lossy()))
+                } else if matches!(current, VirtualPath::Box { .. }) {
+                    // Box も ID ベース。item.path は `box://{id}` 形式なので ID を取り出し、
+                    // 表示名と組で child を作る。join(&item.name) だと表示名が item_id として
+                    // 扱われ `/folders/{表示名}/items` を叩いてフォルダーを開けない。
+                    let file_id_cow = item.path.to_string_lossy();
+                    let file_id = file_id_cow
+                        .strip_prefix("box://")
+                        .unwrap_or(&file_id_cow)
+                        .to_string();
+                    current
+                        .box_child(&file_id, &item.name)
+                        .unwrap_or_else(|| VirtualPath::from_string(&item.path.to_string_lossy()))
                 } else {
                     current.join(&item.name)
                 }

@@ -261,6 +261,7 @@ mod tests {
             shell_fs: file_system.clone(),
             cloud_fs: cloud_fs.clone(),
             dropbox_auth_service: None,
+            box_auth_service: None,
             file_operation_notifier: Arc::new(
                 crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
             ),
@@ -293,6 +294,7 @@ mod tests {
             None,
             None,
             None, // dropbox_auth_service
+            None, // box_auth_service
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );
@@ -448,6 +450,7 @@ mod tests {
             None,
             None,
             None, // dropbox_auth_service
+            None, // box_auth_service
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );

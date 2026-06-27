@@ -122,6 +122,8 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
             VirtualPath::OneDrive { .. } => load_svg_icon_or_stock(108, SIID_MYNETWORK),
             VirtualPath::GoogleDrive { .. } => load_svg_icon_or_stock(109, SIID_MYNETWORK),
             VirtualPath::Dropbox { .. } => load_svg_icon_or_stock(111, SIID_MYNETWORK),
+            // アイコンリソース 112 は Phase 4 で追加する。未登録の間は SIID_MYNETWORK へフォールバックする。
+            VirtualPath::Box { .. } => load_svg_icon_or_stock(112, SIID_MYNETWORK),
         }
     }
 }
