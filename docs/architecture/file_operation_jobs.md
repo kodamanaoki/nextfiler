@@ -155,8 +155,13 @@ let status: Option<JobStatus> = job_manager.job_status(id);
   （空リスト等で未投入の場合は `None`）。
 - `submit()` は `JobId` を採番し、`registry` に `Queued`・`cancellation_tokens` にトークンを登録した上で、
   ジョブの `lane()` に応じて Exclusive ワーカーへ送る／Concurrent スレッドを spawn する。
-- 各レーンは受信したジョブを `Running` → `Succeeded` / `Failed` / `Cancelled` と状態遷移させながら
-  `execute()` し、完了時に `FileOperationNotifier` で UI スレッドへ通知する。
+- 各レーンは受信したジョブを `Queued` → `Running` と状態遷移させながら `execute()` し、完了時に
+  `FileOperationNotifier` で UI スレッドへ通知する。
+- `registry` は**実行中ジョブの追跡専用**で、完了（成功/失敗/キャンセル）したジョブのエントリは
+  完了通知の直前に削除する（#450）。これにより長時間セッションでの緩やかなメモリ増加を防ぐ。
+  終了状態は registry に残らないため、`job_status()` は完了後 `None` を返す（成否は通知側で伝える）。
+  なお Undo/Redo は registry を参照せず、`FileOperationNotifier::notify_complete` の成否と
+  `TransferUndoInfo` から独自の履歴スタックを更新する（#541）。
 - `request_cancel(JobId)` は対象ジョブのトークンを立てる。キュー待機中のジョブも対象で、
   実行直前にトークンが立っていれば実行せず `Cancelled` として完了する。
 

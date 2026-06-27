@@ -313,14 +313,16 @@ impl JobId {
     }
 }
 
-/// JobManager が追跡するジョブの状態。
+/// JobManager が追跡する**実行中**ジョブの状態。
+///
+/// registry は実行中ジョブの追跡専用で、完了（成功/失敗/キャンセル）したジョブのエントリは
+/// `run_job` の完了時に即削除する（#450）。このため終了状態（`Succeeded`/`Failed`/`Cancelled`）は
+/// registry に残らず、`job_status()` は完了後 `None` を返す。完了の成否は `FileOperationNotifier`
+/// 経由で UI へ通知され、registry を介して問い合わせる経路は無い。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum JobStatus {
     Queued,
     Running,
-    Succeeded,
-    Failed,
-    Cancelled,
 }
 
 type JobRegistry = Arc<std::sync::Mutex<HashMap<JobId, JobStatus>>>;
@@ -416,7 +418,8 @@ impl JobManager {
         }
     }
 
-    /// 投入済みジョブの現在の状態を返す。未知の `JobId` なら `None`。
+    /// 実行中ジョブの現在の状態を返す。未知の `JobId`、または既に完了して registry から
+    /// 削除されたジョブ（#450）なら `None`。完了の成否は `FileOperationNotifier` 経由で通知される。
     pub fn job_status(&self, id: JobId) -> Option<JobStatus> {
         self.registry.lock().ok().and_then(|r| r.get(&id).cloned())
     }
@@ -800,11 +803,12 @@ impl JobManager {
         let cancellation_guard = CancellationGuard::new(cancellation_tokens, id);
 
         // キュー待機中にキャンセルされていた場合は実行せず Cancelled として完了する。
+        // registry は実行中追跡専用のため、完了時にエントリを削除する（#450）。
         if cancellation_guard
             .token()
             .load(std::sync::atomic::Ordering::Relaxed)
         {
-            Self::set_status(registry, id, JobStatus::Cancelled);
+            Self::remove_status(registry, id);
             notifier.notify_complete(id, op_type, Err(AppError::OperationCancelled), None);
             return;
         }
@@ -828,7 +832,10 @@ impl JobManager {
         // copy/move ジョブが捕捉した「実際に作られた宛先」を取り出し、完了通知へ載せる（#560）。
         let transfer_undo = ctx.transfer_undo.borrow_mut().take();
 
-        Self::set_status(registry, id, Self::status_from_result(&result));
+        // 完了したジョブは registry から削除する（#450）。実行中追跡専用のため終了状態は保持しない。
+        // notify_complete より前に削除することで、完了通知を観測した時点で job_status が確実に
+        // `None` を返す（成否は通知の `result` で伝える）。
+        Self::remove_status(registry, id);
         notifier.notify_complete(id, op_type, result, transfer_undo);
         // cancellation_guard の Drop でトークンを自動クリア
     }
@@ -839,11 +846,11 @@ impl JobManager {
         }
     }
 
-    fn status_from_result(result: &Result<(), AppError>) -> JobStatus {
-        match result {
-            Ok(()) => JobStatus::Succeeded,
-            Err(AppError::OperationCancelled) => JobStatus::Cancelled,
-            Err(_) => JobStatus::Failed,
+    /// 完了したジョブのエントリを registry から削除する（#450）。registry を実行中ジョブの
+    /// 追跡専用に保ち、長時間セッションでの緩やかなメモリ増加を防ぐ。
+    fn remove_status(registry: &JobRegistry, id: JobId) {
+        if let Ok(mut reg) = registry.lock() {
+            reg.remove(&id);
         }
     }
 }

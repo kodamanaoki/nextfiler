@@ -155,7 +155,8 @@ fn test_job_manager_tracks_status() {
     // ワーカーが完了するまで待つ
     std::thread::sleep(std::time::Duration::from_millis(100));
 
-    assert_eq!(manager.job_status(id), Some(JobStatus::Succeeded));
+    // registry は実行中追跡専用のため、完了したジョブのエントリは削除され `None` を返す（#450）。
+    assert_eq!(manager.job_status(id), None);
     assert_eq!(manager.job_status(JobId(99999)), None);
 }
 
@@ -212,6 +213,7 @@ fn test_concurrent_lane_runs_in_parallel() {
         2,
         "両 Concurrent ジョブが並列実行されるべき"
     );
-    assert_eq!(manager.job_status(id1), Some(JobStatus::Succeeded));
-    assert_eq!(manager.job_status(id2), Some(JobStatus::Succeeded));
+    // 完了したジョブは registry から削除される（#450）。
+    assert_eq!(manager.job_status(id1), None);
+    assert_eq!(manager.job_status(id2), None);
 }
