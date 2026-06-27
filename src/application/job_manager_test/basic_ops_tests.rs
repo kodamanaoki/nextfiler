@@ -656,7 +656,8 @@ fn test_cancellation_behavior() {
     service.request_cancel(id);
 
     // 完了通知が記録されるまで待つ。
-    // （status は notify_complete より前にセットされるため、status ではなく通知の到達を待つ）
+    // （registry の削除は notify_complete より前に行われるため、通知の到達を待てば
+    //   job_status は確実に `None` を返す）
     let mut waited = 0;
     loop {
         if notifier.completions.lock().unwrap().len() == 1 {
@@ -669,7 +670,8 @@ fn test_cancellation_behavior() {
         waited += 1;
     }
 
-    assert_eq!(service.job_status(id), Some(JobStatus::Cancelled));
+    // 完了（キャンセル）したジョブは registry から削除される（#450）。
+    assert_eq!(service.job_status(id), None);
 
     let completions = notifier.completions.lock().unwrap();
     assert_eq!(completions.len(), 1);

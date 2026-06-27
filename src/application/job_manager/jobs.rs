@@ -890,7 +890,7 @@ impl FileJob for ListDirectoryJob {
             });
 
         // `run_job` の汎用 `notify_complete` は UI 側で `op_type == LIST_DIR` を早期 return
-        // するため、ここでは常に `Ok(())` を返して JobStatus::Succeeded として扱ってよい。
+        // するため、ここでは常に `Ok(())` を返して成功扱いとしてよい。
         Ok(())
     }
 }
@@ -1010,7 +1010,7 @@ impl FileJob for TreeExpansionJob {
             });
 
         // `run_job` の汎用 `notify_complete` は UI 側で `op_type == TREE_EXPAND` を早期 return
-        // するため、ここでは常に `Ok(())` を返して JobStatus::Succeeded として扱ってよい。
+        // するため、ここでは常に `Ok(())` を返して成功扱いとしてよい。
         Ok(())
     }
 }
