@@ -100,9 +100,10 @@ impl ListViewOperation for MockListView {
     fn item_at(&self, index: usize) -> Option<FileItem> {
         self.model_items.lock().unwrap().get(index).cloned()
     }
-    fn for_each_item(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+    fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
+        // モックは安定 ID を表示 index 恒等として渡す（実モデルの source index 相当）。
         for (i, item) in self.model_items.lock().unwrap().iter().enumerate() {
-            f(i, item);
+            f(i, i, item);
         }
     }
     fn apply_resolved_icon(&self, index: usize, icon: i32) {

@@ -217,6 +217,28 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    /// 単一ソース化 (#625): 1 件を選択状態にした MockListView を作る。items はモデル経由で
+    /// 供給する（`set_model` は選択をリセットするため、チェック設定はその後に行う）。
+    fn single_selected_lv(
+        name: &str,
+        path: &str,
+    ) -> Box<crate::tests::mocks::ui_mock::MockListView> {
+        use crate::application::item_model::FileItemModel;
+        use crate::presentation::components::specs::ListViewOperation;
+        let items = vec![crate::domain::file_system::FileItem::new(
+            name.to_string(),
+            PathBuf::from(path),
+            crate::domain::file_system::FileType::File,
+            0,
+            None,
+            0,
+        )];
+        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
+        mock_lv.set_model(Box::new(FileItemModel::new(items)));
+        mock_lv.checked_indices.lock().unwrap().push(0);
+        mock_lv
+    }
+
     fn setup_test_state() -> (WindowState, Arc<MockDialogService>, Arc<MockFileSystem>) {
         let dialog_service = Arc::new(MockDialogService::new());
         let file_system = Arc::new(MockFileSystem::new(vec![]));
@@ -339,18 +361,7 @@ mod tests {
 
         // Set up selection
         let pane = &mut state.ui.pane_manager.panes[0];
-        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
-        *mock_lv.item_count.lock().unwrap() = 1;
-        mock_lv.checked_indices.lock().unwrap().push(0);
-        pane.active_tab_mut().list_view = Some(mock_lv);
-        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
-            "test.txt".to_string(),
-            PathBuf::from("C:\\test.txt"),
-            crate::domain::file_system::FileType::File,
-            0,
-            None,
-            0,
-        )];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("test.txt", "C:\\test.txt"));
 
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
@@ -380,18 +391,8 @@ mod tests {
 
         // Set up selection: 表示名と path が一致しない（GD 相当）アイテム
         let pane = &mut state.ui.pane_manager.panes[0];
-        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
-        *mock_lv.item_count.lock().unwrap() = 1;
-        mock_lv.checked_indices.lock().unwrap().push(0);
-        pane.active_tab_mut().list_view = Some(mock_lv);
-        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
-            "real_name.txt".to_string(),
-            PathBuf::from("gdrive://opaqueid123"),
-            crate::domain::file_system::FileType::File,
-            0,
-            None,
-            0,
-        )];
+        pane.active_tab_mut().list_view =
+            Some(single_selected_lv("real_name.txt", "gdrive://opaqueid123"));
 
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
@@ -411,18 +412,7 @@ mod tests {
 
         // Set up selection (Exactly 1)
         let pane = &mut state.ui.pane_manager.panes[0];
-        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
-        *mock_lv.item_count.lock().unwrap() = 1;
-        mock_lv.checked_indices.lock().unwrap().push(0);
-        pane.active_tab_mut().list_view = Some(mock_lv);
-        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
-            "test.txt".to_string(),
-            PathBuf::from("C:\\test.txt"),
-            crate::domain::file_system::FileType::File,
-            0,
-            None,
-            0,
-        )];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("test.txt", "C:\\test.txt"));
 
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
@@ -464,18 +454,7 @@ mod tests {
 
         // Set up selection in active pane (0)
         let pane = &mut state.ui.pane_manager.panes[0];
-        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
-        *mock_lv.item_count.lock().unwrap() = 1;
-        mock_lv.checked_indices.lock().unwrap().push(0);
-        pane.active_tab_mut().list_view = Some(mock_lv);
-        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
-            "test.txt".to_string(),
-            PathBuf::from("C:\\test.txt"),
-            crate::domain::file_system::FileType::File,
-            0,
-            None,
-            0,
-        )];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("test.txt", "C:\\test.txt"));
 
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
         state.ui.pane_manager.active_pane_index = 0;
@@ -510,18 +489,7 @@ mod tests {
         let window = HWND(std::ptr::null_mut());
 
         let pane = &mut state.ui.pane_manager.panes[0];
-        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
-        *mock_lv.item_count.lock().unwrap() = 1;
-        mock_lv.checked_indices.lock().unwrap().push(0);
-        pane.active_tab_mut().list_view = Some(mock_lv);
-        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
-            "file.txt".to_string(),
-            PathBuf::from("C:\\src\\file.txt"),
-            crate::domain::file_system::FileType::File,
-            0,
-            None,
-            0,
-        )];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("file.txt", "C:\\src\\file.txt"));
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
         // 登録フォルダーが空のまま呼び出す
@@ -541,18 +509,7 @@ mod tests {
             .add("D:\\dest".to_string());
 
         let pane = &mut state.ui.pane_manager.panes[0];
-        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
-        *mock_lv.item_count.lock().unwrap() = 1;
-        mock_lv.checked_indices.lock().unwrap().push(0);
-        pane.active_tab_mut().list_view = Some(mock_lv);
-        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
-            "file.txt".to_string(),
-            PathBuf::from("C:\\src\\file.txt"),
-            crate::domain::file_system::FileType::File,
-            0,
-            None,
-            0,
-        )];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("file.txt", "C:\\src\\file.txt"));
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
         // ダイアログでキャンセル（None を返す）
@@ -574,18 +531,7 @@ mod tests {
             .add("D:\\dest".to_string());
 
         let pane = &mut state.ui.pane_manager.panes[0];
-        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
-        *mock_lv.item_count.lock().unwrap() = 1;
-        mock_lv.checked_indices.lock().unwrap().push(0);
-        pane.active_tab_mut().list_view = Some(mock_lv);
-        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
-            "file.txt".to_string(),
-            PathBuf::from("C:\\src\\file.txt"),
-            crate::domain::file_system::FileType::File,
-            0,
-            None,
-            0,
-        )];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("file.txt", "C:\\src\\file.txt"));
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(
@@ -610,18 +556,7 @@ mod tests {
             .add("D:\\dest".to_string());
 
         let pane = &mut state.ui.pane_manager.panes[0];
-        let mock_lv = Box::new(crate::tests::mocks::ui_mock::MockListView::new());
-        *mock_lv.item_count.lock().unwrap() = 1;
-        mock_lv.checked_indices.lock().unwrap().push(0);
-        pane.active_tab_mut().list_view = Some(mock_lv);
-        pane.active_tab_mut().current_items = vec![crate::domain::file_system::FileItem::new(
-            "file.txt".to_string(),
-            PathBuf::from("C:\\src\\file.txt"),
-            crate::domain::file_system::FileType::File,
-            0,
-            None,
-            0,
-        )];
+        pane.active_tab_mut().list_view = Some(single_selected_lv("file.txt", "C:\\src\\file.txt"));
         state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
 
         state.services.job_manager = Some(crate::application::job_manager::JobManager::new(

@@ -1016,7 +1016,7 @@ impl FileOperationController {
             let pane = &state.ui.pane_manager.panes[idx];
             let target_dir = match folder_idx {
                 Some(i) => {
-                    let item = pane.active_tab().current_items.get(i)?;
+                    let item = pane.active_tab().list_view.as_ref()?.item_at(i)?;
                     // フォルダ行の宛先は item.path（その FS ネイティブの識別子）を、現在パスと同じ
                     // VirtualPath→FS 境界変換で落とす。表示名から再構築すると、GD の `gdrive://{id}`
                     // のようにパスと表示名が乖離する FS で誤った親（名前を id 扱い）になるため。

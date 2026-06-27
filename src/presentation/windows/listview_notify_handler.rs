@@ -150,13 +150,9 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
         .active_tab()
         .list_view
         .as_ref()
-        .and_then(|lv| lv.get_focused_item_index())
-        .and_then(|index| {
-            state.ui.pane_manager.panes[active_idx]
-                .active_tab()
-                .current_items
-                .get(index as usize)
-                .cloned()
+        .and_then(|lv| {
+            lv.get_focused_item_index()
+                .and_then(|index| lv.item_at(index as usize))
         })
     else {
         return;

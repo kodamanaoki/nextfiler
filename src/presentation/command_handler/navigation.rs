@@ -24,7 +24,7 @@ impl NavigationHandler {
             let active_pane = &state.ui.pane_manager.panes[active_idx];
             if let Some(lv) = &active_pane.active_tab().list_view
                 && let Some(index) = lv.get_focused_item_index()
-                && let Some(item) = active_pane.active_tab().current_items.get(index as usize)
+                && let Some(item) = lv.item_at(index as usize)
             {
                 match item.file_type {
                     crate::domain::FileType::Directory => {

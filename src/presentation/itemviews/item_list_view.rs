@@ -1448,9 +1448,11 @@ impl ItemListView {
             .cloned()
     }
 
-    /// 全アイテムを表示順に走査し、各 `(表示 index, &FileItem)` を `f` へ渡す（#625 単一ソース化）。
-    /// 全件複製を避けて反復消費（roles 登録・名前解決・件数集計）するための入口。
-    pub fn for_each_item(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+    /// 全アイテムを表示順に走査し、各 `(表示 index, 安定 ID, &FileItem)` を `f` へ渡す
+    /// （#625 単一ソース化）。全件複製を避けて反復消費（roles 登録・名前解決・件数集計）する
+    /// ための入口。`f` 内で再度ビューを触ると `state_mut` の二重借用になるため、roles 登録に
+    /// 要る安定 ID（フラットモデルは source index）を引数で渡す。
+    pub fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
@@ -1459,7 +1461,8 @@ impl ItemListView {
         };
         for i in 0..model.count() {
             if let Some(item) = model.item_at(i) {
-                f(i, item);
+                let stable = model.stable_id(i).unwrap_or(i);
+                f(i, stable, item);
             }
         }
     }
@@ -1637,7 +1640,7 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn item_at(&self, index: usize) -> Option<FileItem> {
         self.item_at(index)
     }
-    fn for_each_item(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+    fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
         self.for_each_item(f);
     }
 }

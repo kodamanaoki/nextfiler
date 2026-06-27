@@ -45,11 +45,11 @@ impl PaneController {
     pub fn get_focused_item(
         state: &WindowState,
         pane_index: usize,
-    ) -> Option<&crate::domain::FileItem> {
+    ) -> Option<crate::domain::FileItem> {
         let pane = state.ui.pane_manager.panes.get(pane_index)?;
         let lv = pane.active_tab().list_view.as_ref()?;
         let index = lv.get_focused_item_index()?;
-        pane.active_tab().current_items.get(index as usize)
+        lv.item_at(index as usize)
     }
 
     pub fn refresh_active_pane(
@@ -170,25 +170,24 @@ impl PaneController {
         // モデルの order が恒等（表示 index == source index）なので `index == i`。列ヘッダー再ソート
         // （#540 Phase 2）後は `current_items` がモデルと同一の新表示順で、安定 ID は `lv.stable_id(i)`
         // が返す source index（表示順とは別物）になるため、表示順は i、安定キーは stable_id を使う。
-        let lv = tab.list_view.as_ref();
-        let role_items: Vec<crate::application::roles_updater::RoleItem> = tab
-            .current_items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
+        // 単一ソース化 (#625): items はモデルから表示順に走査する。`for_each_item` は安定 ID を
+        // 引数で渡すため、クロージャ内で `lv.stable_id` を呼ばずに済む（二重借用回避）。
+        let mut role_items: Vec<crate::application::roles_updater::RoleItem> = Vec::new();
+        if let Some(lv) = tab.list_view.as_ref() {
+            lv.for_each_item(&mut |_i, stable_id, item| {
                 let path_str = item.path.to_string_lossy();
                 let is_virtual = path_str.starts_with("https://")
                     || path_str.starts_with("gdrive://")
                     || (item.path.is_relative() && !VirtualPath::is_shell_parsing_name(&path_str));
-                crate::application::roles_updater::RoleItem {
-                    index: lv.and_then(|lv| lv.stable_id(i)).unwrap_or(i),
+                role_items.push(crate::application::roles_updater::RoleItem {
+                    index: stable_id,
                     path: item.path.clone(),
                     file_type: item.file_type,
                     name: item.name.clone(),
                     is_virtual,
-                }
-            })
-            .collect();
+                });
+            });
+        }
 
         let viewport = pane
             .active_tab()
@@ -839,14 +838,15 @@ impl PaneController {
                 let text = crate::fl!("status-processing", count = state.ui.processing_tasks_count);
                 sb.set_text(&text);
             } else {
-                let count = pane
-                    .active_tab()
-                    .current_items
-                    .iter()
-                    .filter(|item| {
-                        item.file_type != crate::domain::file_system::FileType::ParentDir
-                    })
-                    .count();
+                // 単一ソース化 (#625): 件数はモデルから数える（`..` を除く）。
+                let mut count = 0usize;
+                if let Some(lv) = &pane.active_tab().list_view {
+                    lv.for_each_item(&mut |_i, _id, item| {
+                        if item.file_type != crate::domain::file_system::FileType::ParentDir {
+                            count += 1;
+                        }
+                    });
+                }
                 let text = crate::fl!("status-items", count = count);
                 sb.set_text(&text);
             }

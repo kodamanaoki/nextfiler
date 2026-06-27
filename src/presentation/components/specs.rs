@@ -130,10 +130,12 @@ pub trait ListViewOperation {
     fn item_at(&self, _index: usize) -> Option<FileItem> {
         None
     }
-    /// 全アイテムを表示順に走査し、各 `(表示 index, &FileItem)` を `f` へ渡す（#625 単一ソース化）。
-    /// 全件 `item_at` の複製を避けつつ反復消費（roles 登録・名前解決・件数集計）を行うための入口。
-    /// object-safe にするため `&mut dyn FnMut` を取る。既定 no-op。
-    fn for_each_item(&self, _f: &mut dyn FnMut(usize, &FileItem)) {}
+    /// 全アイテムを表示順に走査し、各 `(表示 index, 安定 ID, &FileItem)` を `f` へ渡す
+    /// （#625 単一ソース化）。全件 `item_at` の複製を避けつつ反復消費（roles 登録・名前解決・
+    /// 件数集計）を行うための入口。`f` 内で再度ビューのメソッド（`state_mut`）を呼ぶと二重可変
+    /// 借用になるため、roles 登録に必要な安定 ID は引数で渡す。object-safe にするため
+    /// `&mut dyn FnMut` を取る。既定 no-op。
+    fn for_each_item(&self, _f: &mut dyn FnMut(usize, usize, &FileItem)) {}
 }
 
 /// TabControl操作の抽象インターフェース
