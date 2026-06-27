@@ -67,6 +67,13 @@ pub trait ItemModel {
     /// 表示順 `index` のアイテムの表示ロールを返す。範囲外なら `None`。
     fn data(&self, index: usize) -> Option<ItemRoles>;
 
+    /// 表示順 `index` に対応する元の `FileItem` を借用で返す。範囲外なら `None`。
+    /// ディレクトリ一覧の単一ソース化 (#625) で、消費側が表示 index から
+    /// ドメインオブジェクトを引くための入口。フラットモデルが実装し、ツリー等の既定は `None`。
+    fn item_at(&self, _index: usize) -> Option<&FileItem> {
+        None
+    }
+
     /// 現在のソートロール。
     fn sort_role(&self) -> SortRole;
 
@@ -496,6 +503,11 @@ impl ItemModel for FileItemModel {
         let src_idx = self.source_index(index)?;
         let item = &self.items()[src_idx];
         Some(self.roles_for(item, src_idx))
+    }
+
+    fn item_at(&self, index: usize) -> Option<&FileItem> {
+        let src_idx = self.source_index(index)?;
+        self.items.get(src_idx)
     }
 
     fn stable_id(&self, index: usize) -> Option<usize> {
@@ -973,6 +985,51 @@ mod tests {
                 assert_eq!(by_fn, by_model, "role={role:?} descending={descending}");
             }
         }
+    }
+
+    #[test]
+    fn item_at_returns_items_in_display_order() {
+        // 単一ソース化 (#625): item_at(i) は data(i) と同じ表示順のアイテムを返す。
+        let base = vec![
+            item("banana.txt", FileType::File, 20, 200),
+            item("..", FileType::ParentDir, 0, 0),
+            item("adir", FileType::Directory, 0, 70),
+            item("Apple.zip", FileType::File, 10, 300),
+        ];
+        let model = FileItemModel::new({
+            let mut v = base.clone();
+            sort_in_display_order(&mut v);
+            v
+        });
+        for i in 0..model.count() {
+            assert_eq!(model.item_at(i).unwrap().name, model.data(i).unwrap().name);
+        }
+        assert!(model.item_at(model.count()).is_none(), "範囲外は None");
+    }
+
+    #[test]
+    fn item_at_tracks_display_order_across_sort_and_diff() {
+        // ソート・差分後も item_at の順序が data() の表示順に追従する（#625）。
+        let mut items = vec![
+            item("a.txt", FileType::File, 30, 0),
+            item("b.txt", FileType::File, 10, 0),
+            item("c.txt", FileType::File, 20, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+
+        model.set_sort(SortRole::Size, false);
+        let by_item_at: Vec<String> = (0..model.count())
+            .map(|i| model.item_at(i).unwrap().name.clone())
+            .collect();
+        assert_eq!(by_item_at, names(&model));
+
+        // 差分挿入後も一致し続ける。
+        model.insert_item(item("d.txt", FileType::File, 15, 0));
+        let by_item_at: Vec<String> = (0..model.count())
+            .map(|i| model.item_at(i).unwrap().name.clone())
+            .collect();
+        assert_eq!(by_item_at, names(&model));
     }
 
     #[test]

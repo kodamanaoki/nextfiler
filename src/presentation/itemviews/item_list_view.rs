@@ -1437,6 +1437,33 @@ impl ItemListView {
         state.model.as_deref().and_then(|m| m.stable_id(index))
     }
 
+    /// 表示順 `index` のアイテムを複製して返す（#625 単一ソース化）。モデルは HWND userdata の
+    /// 背後にあり借用を外へ持ち出せないため、複製を返す。範囲外・モデル未設定なら `None`。
+    pub fn item_at(&self, index: usize) -> Option<FileItem> {
+        let state = unsafe { state_mut(self.handle) }?;
+        state
+            .model
+            .as_deref()
+            .and_then(|m| m.item_at(index))
+            .cloned()
+    }
+
+    /// 全アイテムを表示順に走査し、各 `(表示 index, &FileItem)` を `f` へ渡す（#625 単一ソース化）。
+    /// 全件複製を避けて反復消費（roles 登録・名前解決・件数集計）するための入口。
+    pub fn for_each_item(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        for i in 0..model.count() {
+            if let Some(item) = model.item_at(i) {
+                f(i, item);
+            }
+        }
+    }
+
     /// ソートロールと昇順/降順を適用して表示順を再構築する（#540 Phase 2）。スクロール offset を
     /// 保ち、選択・チェック・フォーカス・アンカーを **安定 ID** で再マップして「同じアイテム」へ
     /// 追従させる（[`apply_diff`](Self::apply_diff) と同じ作法）。フラットモデル以外では何もしない。
@@ -1606,6 +1633,12 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
     fn stable_id(&self, index: usize) -> Option<usize> {
         self.stable_id(index)
+    }
+    fn item_at(&self, index: usize) -> Option<FileItem> {
+        self.item_at(index)
+    }
+    fn for_each_item(&self, f: &mut dyn FnMut(usize, &FileItem)) {
+        self.for_each_item(f);
     }
 }
 

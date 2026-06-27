@@ -124,6 +124,16 @@ pub trait ListViewOperation {
     fn stable_id(&self, _index: usize) -> Option<usize> {
         None
     }
+    /// 表示順 `index` のアイテムを複製して返す（#625 単一ソース化）。消費側が表示 index から
+    /// ドメインオブジェクトを引く入口。モデルは内部可変性の背後にあるため借用ではなく複製を返す。
+    /// 範囲外・モデル未設定なら `None`。既定 `None`。
+    fn item_at(&self, _index: usize) -> Option<FileItem> {
+        None
+    }
+    /// 全アイテムを表示順に走査し、各 `(表示 index, &FileItem)` を `f` へ渡す（#625 単一ソース化）。
+    /// 全件 `item_at` の複製を避けつつ反復消費（roles 登録・名前解決・件数集計）を行うための入口。
+    /// object-safe にするため `&mut dyn FnMut` を取る。既定 no-op。
+    fn for_each_item(&self, _f: &mut dyn FnMut(usize, &FileItem)) {}
 }
 
 /// TabControl操作の抽象インターフェース
