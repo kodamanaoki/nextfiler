@@ -94,15 +94,11 @@ mod tests {
         let mut pane = create_dummy_pane();
         let mock_lv = Box::new(MockListView::new());
 
-        // Setup mock behavior
-        *mock_lv.item_count.lock().unwrap() = 2;
-        mock_lv.checked_indices.lock().unwrap().push(1); // Select item at index 1
-
-        pane.active_tab_mut().list_view = Some(mock_lv);
-
-        // Mock items in the tab
+        // 単一ソース化 (#625): items はモデル経由で供給する。
+        use crate::application::item_model::FileItemModel;
         use crate::domain::{FileItem, FileType};
-        pane.active_tab_mut().current_items = vec![
+        use crate::presentation::components::specs::ListViewOperation;
+        let items = vec![
             FileItem::new(
                 "item1".to_string(),
                 PathBuf::from("C:\\item1"),
@@ -120,6 +116,10 @@ mod tests {
                 0,
             ),
         ];
+        // set_model は選択状態をリセットするため、チェック設定より先に呼ぶ。
+        mock_lv.set_model(Box::new(FileItemModel::new(items)));
+        mock_lv.checked_indices.lock().unwrap().push(1); // Select item at index 1
+        pane.active_tab_mut().list_view = Some(mock_lv);
 
         let paths = pane.get_selected_paths();
 

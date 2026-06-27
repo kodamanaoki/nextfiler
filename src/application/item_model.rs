@@ -67,6 +67,13 @@ pub trait ItemModel {
     /// 表示順 `index` のアイテムの表示ロールを返す。範囲外なら `None`。
     fn data(&self, index: usize) -> Option<ItemRoles>;
 
+    /// 表示順 `index` に対応する元の `FileItem` を借用で返す。範囲外なら `None`。
+    /// ディレクトリ一覧の単一ソース化 (#625) で、消費側が表示 index から
+    /// ドメインオブジェクトを引くための入口。フラットモデルが実装し、ツリー等の既定は `None`。
+    fn item_at(&self, _index: usize) -> Option<&FileItem> {
+        None
+    }
+
     /// 現在のソートロール。
     fn sort_role(&self) -> SortRole;
 
@@ -218,11 +225,10 @@ fn key_cmp(a: &SortKey, b: &SortKey, sort: SortRole, descending: bool) -> std::c
 }
 
 /// 一覧を表示順（既定ロール `Name`: `..` 先頭・ディレクトリ優先・名前 case-insensitive）へ
-/// 整列する。list view の `current_items` と [`FileItemModel`] を**同一順序**に保ち、差分挿入
-/// [`FileItemModel::insert_item`] の二分探索前提（`order` が [`key_cmp`] 順にソート済み）を
-/// 満たすため、列挙直後（`current_items` へ格納する直前）に呼ぶ。ローカル FS の `list_directory`
-/// は `FindFirstFileW` の列挙順（ディレクトリ・ファイル混在）をそのまま返すため、ここで正規化
-/// する。アーカイブ / クラウドは自前で整列済みだが、ここで再整列しても結果は同値。
+/// 整列する。差分挿入 [`FileItemModel::insert_item`] の二分探索前提（`order` が [`key_cmp`] 順に
+/// ソート済み）を満たすため、列挙直後（[`FileItemModel`] を構築する直前）に呼ぶ。ローカル FS の
+/// `list_directory` は `FindFirstFileW` の列挙順（ディレクトリ・ファイル混在）をそのまま返すため、
+/// ここで正規化する。アーカイブ / クラウドは自前で整列済みだが、ここで再整列しても結果は同値。
 ///
 /// 既定ロール（`Name`）の整列は `(!is_parent, !is_dir, name_lower)` の辞書順と一致するため、
 /// 比較ごとに `to_lowercase()` を再アロケートせず、アイテムにつき 1 回だけキーを生成する
@@ -236,19 +242,6 @@ pub fn sort_in_display_order(items: &mut [FileItem]) {
             item.name.to_lowercase(),
         )
     });
-}
-
-/// `items` を任意のロール・昇順/降順で表示順へ並べ替える（#540 Phase 2: 列ヘッダー再ソート）。
-/// [`FileItemModel`] の `order` 再構築と**同一の全順序**（[`key_cmp`]）で並べるため、ビューの
-/// `current_items` をモデルの表示順と一致させ続けられる（名前はフォルダー内で一意のため全順序）。
-/// 比較ごとの再アロケートを避けるためキーを 1 アイテム 1 回だけ生成する。
-pub fn sort_items_by(items: &mut [FileItem], role: SortRole, descending: bool) {
-    let keys: Vec<SortKey> = items.iter().map(SortKey::from_item).collect();
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by(|&a, &b| key_cmp(&keys[a], &keys[b], role, descending));
-    // 並べ替え後の順序を items へ反映する（インデックス置換を 1 度のクローンで適用）。
-    let sorted: Vec<FileItem> = order.into_iter().map(|i| items[i].clone()).collect();
-    items.clone_from_slice(&sorted);
 }
 
 /// `FileItem` 列を `ItemModel` として具象化する。
@@ -496,6 +489,11 @@ impl ItemModel for FileItemModel {
         let src_idx = self.source_index(index)?;
         let item = &self.items()[src_idx];
         Some(self.roles_for(item, src_idx))
+    }
+
+    fn item_at(&self, index: usize) -> Option<&FileItem> {
+        let src_idx = self.source_index(index)?;
+        self.items.get(src_idx)
     }
 
     fn stable_id(&self, index: usize) -> Option<usize> {
@@ -944,35 +942,48 @@ mod tests {
     }
 
     #[test]
-    fn sort_items_by_matches_model_order_for_all_roles_and_directions() {
-        // sort_items_by（current_items 用）が FileItemModel の order と同一順序になることを保証する。
-        // ビューの current_items は表示 index でアクセスされるため、両者の順序一致が不変条件。
+    fn item_at_returns_items_in_display_order() {
+        // 単一ソース化 (#625): item_at(i) は data(i) と同じ表示順のアイテムを返す。
         let base = vec![
-            item("file.txt", FileType::File, 30, 100),
-            item("zdir", FileType::Directory, 0, 50),
+            item("banana.txt", FileType::File, 20, 200),
             item("..", FileType::ParentDir, 0, 0),
             item("adir", FileType::Directory, 0, 70),
             item("Apple.zip", FileType::File, 10, 300),
-            item("banana.txt", FileType::File, 20, 200),
         ];
-        for role in [
-            SortRole::Name,
-            SortRole::Size,
-            SortRole::ModifiedTime,
-            SortRole::Type,
-        ] {
-            for descending in [false, true] {
-                let mut items = base.clone();
-                sort_items_by(&mut items, role, descending);
-                let by_fn: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
-
-                let mut model = FileItemModel::new(base.clone());
-                model.set_sort(role, descending);
-                let by_model = names(&model);
-
-                assert_eq!(by_fn, by_model, "role={role:?} descending={descending}");
-            }
+        let model = FileItemModel::new({
+            let mut v = base.clone();
+            sort_in_display_order(&mut v);
+            v
+        });
+        for i in 0..model.count() {
+            assert_eq!(model.item_at(i).unwrap().name, model.data(i).unwrap().name);
         }
+        assert!(model.item_at(model.count()).is_none(), "範囲外は None");
+    }
+
+    #[test]
+    fn item_at_tracks_display_order_across_sort_and_diff() {
+        // ソート・差分後も item_at の順序が data() の表示順に追従する（#625）。
+        let mut items = vec![
+            item("a.txt", FileType::File, 30, 0),
+            item("b.txt", FileType::File, 10, 0),
+            item("c.txt", FileType::File, 20, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+
+        model.set_sort(SortRole::Size, false);
+        let by_item_at: Vec<String> = (0..model.count())
+            .map(|i| model.item_at(i).unwrap().name.clone())
+            .collect();
+        assert_eq!(by_item_at, names(&model));
+
+        // 差分挿入後も一致し続ける。
+        model.insert_item(item("d.txt", FileType::File, 15, 0));
+        let by_item_at: Vec<String> = (0..model.count())
+            .map(|i| model.item_at(i).unwrap().name.clone())
+            .collect();
+        assert_eq!(by_item_at, names(&model));
     }
 
     #[test]

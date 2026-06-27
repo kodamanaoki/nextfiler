@@ -2,7 +2,6 @@ use crate::application::auth_service::AuthService;
 use crate::application::job_manager::JobId;
 use crate::application::navigator::{CloudFileSystems, Navigator};
 use crate::application::roles_updater::ViewId;
-use crate::domain::FileItem;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::virtual_path::VirtualPath;
@@ -13,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub struct Tab {
     pub navigator: Navigator,
     pub list_view: Option<Box<dyn ListViewOperation>>,
-    pub current_items: Vec<FileItem>,
     pub temp_focused_index: Option<i32>,
     /// このタブで実行中の listing ジョブ。新ナビ投入時に旧ジョブを `request_cancel` し、
     /// 完了通知時に JobId 一致で stale 結果を破棄するための識別子。
@@ -65,7 +63,6 @@ impl Tab {
         Self {
             navigator,
             list_view: None,
-            current_items: Vec::new(),
             temp_focused_index: None,
             in_flight_listing: None,
             streaming_listing: None,

@@ -124,6 +124,18 @@ pub trait ListViewOperation {
     fn stable_id(&self, _index: usize) -> Option<usize> {
         None
     }
+    /// 表示順 `index` のアイテムを複製して返す（#625 単一ソース化）。消費側が表示 index から
+    /// ドメインオブジェクトを引く入口。モデルは内部可変性の背後にあるため借用ではなく複製を返す。
+    /// 範囲外・モデル未設定なら `None`。既定 `None`。
+    fn item_at(&self, _index: usize) -> Option<FileItem> {
+        None
+    }
+    /// 全アイテムを表示順に走査し、各 `(表示 index, 安定 ID, &FileItem)` を `f` へ渡す
+    /// （#625 単一ソース化）。全件 `item_at` の複製を避けつつ反復消費（roles 登録・名前解決・
+    /// 件数集計）を行うための入口。`f` 内で再度ビューのメソッド（`state_mut`）を呼ぶと二重可変
+    /// 借用になるため、roles 登録に必要な安定 ID は引数で渡す。object-safe にするため
+    /// `&mut dyn FnMut` を取る。既定 no-op。
+    fn for_each_item(&self, _f: &mut dyn FnMut(usize, usize, &FileItem)) {}
 }
 
 /// TabControl操作の抽象インターフェース
@@ -157,7 +169,7 @@ pub trait TabControlOperation {
 /// [`TreeItemModel`](crate::application::tree_item_model::TreeItemModel) のアリーナ index）で
 /// ノードを識別する。展開/折り畳み/ソートで表示順が変わってもハンドルは不変のため、
 /// node→VirtualPath 対応と非同期ロール解決の bookkeeping を駆動側（`tree_controller`）が安全に
-/// 保持できる（List 側の `current_items` / roles_updater と同じ責務配置）。
+/// 保持できる（List 側の roles_updater と同じ責務配置）。
 pub trait TreeViewOperation {
     fn get_handle(&self) -> HWND;
     fn set_focus(&self);

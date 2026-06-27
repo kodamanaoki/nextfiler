@@ -54,7 +54,7 @@ impl FileOperationController {
             let Some(index) = lv.get_focused_item_index() else {
                 return;
             };
-            let Some(item) = tab.current_items.get(index as usize) else {
+            let Some(item) = lv.item_at(index as usize) else {
                 return;
             };
             if item.file_type != crate::domain::FileType::Directory {

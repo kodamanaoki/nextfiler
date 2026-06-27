@@ -1,4 +1,5 @@
 use crate::application::item_model::ItemModel;
+use crate::domain::file_system::FileItem;
 use crate::presentation::components::specs::{
     AddressBarOperation, DriveBarOperation, ListViewOperation, StatusBarOperation,
     TabControlOperation, ToolbarOperation, TreeViewOperation,
@@ -14,6 +15,9 @@ use windows::Win32::UI::WindowsAndMessaging::HICON;
 pub struct MockListView {
     pub handle: HWND,
     pub items: Arc<Mutex<Vec<String>>>,
+    /// `set_model` で取り込んだ表示順の `FileItem`（#625 単一ソース化で `item_at`/`for_each_item`
+    /// を提供するため保持する）。
+    pub model_items: Arc<Mutex<Vec<FileItem>>>,
     pub calls: Arc<Mutex<Vec<String>>>,
     pub item_count: Arc<Mutex<i32>>,
     pub selected_index: Arc<Mutex<Option<i32>>>,
@@ -26,6 +30,7 @@ impl MockListView {
         Self {
             handle: HWND(null_mut()),
             items: Arc::new(Mutex::new(Vec::new())),
+            model_items: Arc::new(Mutex::new(Vec::new())),
             calls: Arc::new(Mutex::new(Vec::new())),
             item_count: Arc::new(Mutex::new(0)),
             selected_index: Arc::new(Mutex::new(None)),
@@ -74,18 +79,32 @@ impl ListViewOperation for MockListView {
             .push("update_column_headers".to_string());
     }
     fn set_model(&self, model: Box<dyn ItemModel>) {
-        // 一覧反映: 旧状態をクリアし、モデルから件数と表示名を取り込む。
+        // 一覧反映: 旧状態をクリアし、モデルから件数・表示名・FileItem を取り込む。
         self.calls.lock().unwrap().push("set_model".to_string());
         let mut items = self.items.lock().unwrap();
+        let mut model_items = self.model_items.lock().unwrap();
         items.clear();
+        model_items.clear();
         for i in 0..model.count() {
             if let Some(roles) = model.data(i) {
                 items.push(roles.name);
+            }
+            if let Some(item) = model.item_at(i) {
+                model_items.push(item.clone());
             }
         }
         *self.item_count.lock().unwrap() = model.count() as i32;
         *self.selected_index.lock().unwrap() = None;
         self.checked_indices.lock().unwrap().clear();
+    }
+    fn item_at(&self, index: usize) -> Option<FileItem> {
+        self.model_items.lock().unwrap().get(index).cloned()
+    }
+    fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
+        // モックは安定 ID を表示 index 恒等として渡す（実モデルの source index 相当）。
+        for (i, item) in self.model_items.lock().unwrap().iter().enumerate() {
+            f(i, i, item);
+        }
     }
     fn apply_resolved_icon(&self, index: usize, icon: i32) {
         self.calls

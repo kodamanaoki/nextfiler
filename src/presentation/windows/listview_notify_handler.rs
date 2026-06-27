@@ -96,9 +96,10 @@ fn handle_header_click(state: &mut WindowState, pane_index: usize) {
     else {
         return;
     };
-    // ビューのモデルと `current_items`（表示 index でアクセスされる）を同一順序へ保つ。
-    let tab = state.ui.pane_manager.panes[pane_index].active_tab_mut();
-    crate::application::item_model::sort_items_by(&mut tab.current_items, role, descending);
+    // 単一ソース化 (#625): 一覧はモデルが唯一の保持先。モデルの order を並べ替えるだけで
+    // 表示順が変わる（旧 current_items の全件物理再配置を廃止）。これにより #540 経路B
+    // （列クリック再ソートの背景化）で UI スレッドに残る既約コストが消える。
+    let tab = state.ui.pane_manager.panes[pane_index].active_tab();
     if let Some(lv) = tab.list_view.as_ref() {
         lv.set_sort(role, descending);
     }
@@ -150,13 +151,9 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
         .active_tab()
         .list_view
         .as_ref()
-        .and_then(|lv| lv.get_focused_item_index())
-        .and_then(|index| {
-            state.ui.pane_manager.panes[active_idx]
-                .active_tab()
-                .current_items
-                .get(index as usize)
-                .cloned()
+        .and_then(|lv| {
+            lv.get_focused_item_index()
+                .and_then(|index| lv.item_at(index as usize))
         })
     else {
         return;

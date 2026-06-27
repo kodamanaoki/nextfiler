@@ -1,7 +1,7 @@
 use super::KeyboardHandler;
 use super::constants::*;
 use crate::application::smb_connection_service::SmbConnectionService;
-use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::specs::AddressBarOperation;
@@ -122,7 +122,7 @@ impl KeyboardHandler {
                         let resolved = resolve_gd_display_path(
                             &path_str,
                             tab.navigator.get_current_path(),
-                            &tab.current_items,
+                            tab.list_view.as_deref(),
                         );
                         match resolved {
                             Some(vp) => vp,
@@ -178,12 +178,8 @@ impl KeyboardHandler {
             .list_view
             && let Some(index) = lv.get_focused_item_index()
         {
-            let is_parent_dir = state
-                .ui
-                .pane_manager
-                .panes
-                .get(active_idx)
-                .and_then(|pane| pane.active_tab().current_items.get(index as usize))
+            let is_parent_dir = lv
+                .item_at(index as usize)
                 .map(|item| item.file_type == FileType::ParentDir)
                 .unwrap_or(false);
 
@@ -622,12 +618,12 @@ impl KeyboardHandler {
 ///
 /// - 完全一致: current_path をそのまま返す
 /// - 祖先パス: current_path の segments を切り詰めて返す
-/// - 直接子パス: current_items から一致する FileItem の ID を使って返す
+/// - 直接子パス: ビューのモデル (#625 単一ソース) から一致する FileItem の ID を使って返す
 /// - 解決不能: None（呼び出し元が gd_root にフォールバック）
 fn resolve_gd_display_path(
     path_str: &str,
     current_path: &VirtualPath,
-    current_items: &[FileItem],
+    lv: Option<&dyn crate::presentation::components::specs::ListViewOperation>,
 ) -> Option<VirtualPath> {
     let VirtualPath::GoogleDrive {
         segments: current_segs,
@@ -657,16 +653,23 @@ fn resolve_gd_display_path(
     let gd_prefix = format!("{}/", current_display);
     if let Some(child_name) = path_str.strip_prefix(&gd_prefix)
         && !child_name.contains('/')
-        && let Some(item) = current_items.iter().find(|i| i.name == child_name)
+        && let Some(lv) = lv
     {
-        let raw_path = item.path.to_string_lossy();
-        let child_id = raw_path
-            .strip_prefix("gdrive://")
-            .unwrap_or(&raw_path)
-            .to_string();
-        let mut new_segs = current_segs.clone();
-        new_segs.push((child_id, child_name.to_string()));
-        return Some(VirtualPath::GoogleDrive { segments: new_segs });
+        let mut child = None;
+        lv.for_each_item(&mut |_i, _id, item| {
+            if child.is_none() && item.name == child_name {
+                child = Some(item.path.to_string_lossy().into_owned());
+            }
+        });
+        if let Some(raw_path) = child {
+            let child_id = raw_path
+                .strip_prefix("gdrive://")
+                .unwrap_or(&raw_path)
+                .to_string();
+            let mut new_segs = current_segs.clone();
+            new_segs.push((child_id, child_name.to_string()));
+            return Some(VirtualPath::GoogleDrive { segments: new_segs });
+        }
     }
 
     None

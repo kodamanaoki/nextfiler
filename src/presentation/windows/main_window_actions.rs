@@ -69,10 +69,7 @@ impl MainWindowActions {
                     && index >= 0
                 {
                     has_selection = true;
-                    if let Some(item) = state.ui.pane_manager.panes[idx]
-                        .active_tab()
-                        .current_items
-                        .get(index as usize)
+                    if let Some(item) = lv.item_at(index as usize)
                         && item.file_type == crate::domain::FileType::Directory
                     {
                         selected_is_dir = true;

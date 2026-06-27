@@ -54,7 +54,9 @@ impl SearchController {
             .panes
             .get(state.ui.pane_manager.active_pane_index)?;
         let query_lower = state.ui.search_state.query.to_lowercase();
-        let item_count = pane.active_tab().current_items.len() as i32;
+        // 単一ソース化 (#625): 件数・名前はモデルから引く。
+        let lv = pane.active_tab().list_view.as_ref()?;
+        let item_count = lv.get_item_count();
 
         if item_count == 0 {
             return None;
@@ -68,10 +70,8 @@ impl SearchController {
         // start_idxから先頭に戻って一周検索
         for offset in 0..item_count {
             let i = ((start_idx + offset) % item_count) as usize;
-            if pane.active_tab().current_items[i]
-                .name
-                .to_lowercase()
-                .starts_with(&query_lower)
+            if let Some(item) = lv.item_at(i)
+                && item.name.to_lowercase().starts_with(&query_lower)
             {
                 return Some(i as i32);
             }
@@ -91,7 +91,9 @@ impl SearchController {
             .panes
             .get(state.ui.pane_manager.active_pane_index)?;
         let query_lower = state.ui.search_state.query.to_lowercase();
-        let item_count = pane.active_tab().current_items.len() as i32;
+        // 単一ソース化 (#625): 件数・名前はモデルから引く。
+        let lv = pane.active_tab().list_view.as_ref()?;
+        let item_count = lv.get_item_count();
 
         if item_count == 0 {
             return None;
@@ -105,10 +107,8 @@ impl SearchController {
         // start_idxから末尾に折り返して逆順に一周検索
         for offset in 0..item_count {
             let i = ((start_idx - offset + item_count) % item_count) as usize;
-            if pane.active_tab().current_items[i]
-                .name
-                .to_lowercase()
-                .starts_with(&query_lower)
+            if let Some(item) = lv.item_at(i)
+                && item.name.to_lowercase().starts_with(&query_lower)
             {
                 return Some(i as i32);
             }
