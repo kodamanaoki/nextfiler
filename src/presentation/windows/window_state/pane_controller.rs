@@ -103,6 +103,10 @@ impl PaneController {
         }
         if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
             let tab = pane.active_tab_mut();
+            // 新しいモデルで一覧を差し替えるので、進行中の背景ソートは陳腐化する（#540 経路B）。
+            // 世代を進めて完了通知を破棄させ、in_flight_sort もクリアする（ジョブは結果破棄で十分）。
+            tab.bump_sort_generation();
+            tab.in_flight_sort = None;
             if let Some(lv) = &tab.list_view {
                 // Determine selection strategy
                 let strategy = if let Some(target) = target_name {
@@ -195,6 +199,86 @@ impl PaneController {
             .map(|lv| lv.viewport_range())
             .unwrap_or_default();
         Self::submit_role_jobs(state, view_id, Some(role_items), viewport);
+    }
+
+    /// 列ヘッダーソートを **同期で** 適用する（#540 Phase 2b 経路B）。小さい一覧と、背景ソートが
+    /// 陳腐化した場合の同期フォールバックで使う。モデルの order を並べ替え、`roles_updater` を
+    /// 新表示順で再 seed する。
+    pub(crate) fn apply_sort_sync(
+        state: &mut WindowState,
+        pane_index: usize,
+        role: crate::application::item_model::SortRole,
+        descending: bool,
+    ) {
+        if let Some(lv) = state.ui.pane_manager.panes[pane_index]
+            .active_tab()
+            .list_view
+            .as_ref()
+        {
+            lv.set_sort(role, descending);
+        }
+        Self::seed_roles_updater_for_pane(state, pane_index);
+    }
+
+    /// 背景ソートジョブ完了（`WM_APP_SORT_DONE`、#540 Phase 2b 経路B）。算出された新しい表示順を
+    /// 適用する。`view_id` でアクティブタブを照合し、`in_flight_sort == job_id` かつ世代一致のときだけ
+    /// `order` を適用する。世代不一致（ソート中にファイル監視差分等でモデルが変化）なら破棄して
+    /// 同期で再ソートする。古い/上書き済み（job_id 不一致）・タブ非アクティブ化は破棄。
+    pub fn handle_sort_done(state: &mut WindowState, payload_ptr: isize) {
+        if payload_ptr == 0 {
+            return;
+        }
+        // SAFETY: `payload_ptr` は `notify_sort_done` の `Box::into_raw(Box::new(SortDoneCompletion))`
+        // で生成した有効な非ヌルポインタ。`WM_APP_SORT_DONE` は単一ウィンドウへ配送され所有権移転は一度だけ。
+        let completion: Box<crate::application::job_manager::SortDoneCompletion> =
+            unsafe { Box::from_raw(payload_ptr as *mut _) };
+        let crate::application::job_manager::SortDoneCompletion {
+            job_id,
+            view_id,
+            generation,
+            role,
+            descending,
+            order,
+        } = *completion;
+
+        // view_id が一致する「アクティブな」タブを探す。非アクティブ化していれば破棄
+        // （ユーザーが他タブ/他フォルダーへ移った）。
+        let target = state
+            .ui
+            .pane_manager
+            .panes
+            .iter()
+            .enumerate()
+            .find_map(|(pi, pane)| (pane.active_tab().view_id == view_id).then_some(pi));
+        let Some(pane_idx) = target else {
+            return;
+        };
+
+        let tab = state.ui.pane_manager.panes[pane_idx].active_tab_mut();
+        // 上書き済み/キャンセル済み（再クリックで in_flight_sort が別 job_id）なら破棄。
+        if tab.in_flight_sort != Some(job_id) {
+            return;
+        }
+        tab.in_flight_sort = None;
+        let stale = tab.sort_generation != generation;
+
+        if stale {
+            // ソート中にモデルが変化（差分/再列挙）。陳腐化した order は使えないので同期で再ソートする。
+            Self::apply_sort_sync(state, pane_idx, role, descending);
+            return;
+        }
+
+        // 世代一致＝モデル不変。算出された order をそのまま適用（O(1)）。`roles_updater` は
+        // 新表示順へ並べ替え（全件再構築せず move のみ）、可視範囲を再投入する。
+        state.ui.roles_updater.reorder(view_id, &order);
+        if let Some(lv) = state.ui.pane_manager.panes[pane_idx]
+            .active_tab()
+            .list_view
+            .as_ref()
+        {
+            lv.apply_sorted_order(role, descending, order);
+        }
+        Self::update_roles_viewport_for_active_tab(state, pane_idx);
     }
 
     /// `roles_updater` への登録と viewport 投入を 1 か所にまとめる。
@@ -1201,6 +1285,12 @@ impl PaneController {
             return;
         };
 
+        // モデルが変化したので世代を進める（#540 経路B）。実行中の背景ソートがあれば、その snapshot は
+        // この差分を含まないため完了時に陳腐化として破棄され、同期で再ソートされる。
+        if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_index) {
+            pane.active_tab_mut().bump_sort_generation();
+        }
+
         // 単一ソース化 (#625): 一覧はモデルが唯一の保持先。差分は上の apply_diff でモデルへ
         // 適用済みのため、ここで別途の更新は不要（旧 current_items への二重 remove/insert を廃止）。
 
@@ -1651,6 +1741,7 @@ mod tests {
                 role_resolved_notifier: Arc::new(
                     crate::application::job_manager::NoopRoleResolvedNotifier,
                 ),
+                sort_done_notifier: Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
                 role_resolver: Arc::new(crate::application::roles_updater::DefaultRoleResolver),
                 archive_factory,
                 archive_providers: Vec::new(),
@@ -1736,6 +1827,7 @@ mod tests {
                 role_resolved_notifier: Arc::new(
                     crate::application::job_manager::NoopRoleResolvedNotifier,
                 ),
+                sort_done_notifier: Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
                 role_resolver: Arc::new(crate::application::roles_updater::DefaultRoleResolver),
                 archive_factory,
                 archive_providers: Vec::new(),

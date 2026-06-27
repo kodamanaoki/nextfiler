@@ -116,9 +116,17 @@ pub trait ListViewOperation {
     fn take_pending_sort(&self) -> Option<(SortRole, bool)> {
         None
     }
-    /// ソートロールと昇順/降順を適用し、表示順を再構築する（#540 Phase 2）。選択・スクロールを
-    /// 保持する。フラットモデル以外では no-op。既定 no-op。
+    /// ソートロールと昇順/降順を **同期で** 適用し、表示順を再構築する（#540 Phase 2a）。選択・
+    /// スクロールを保持する。フラットモデル以外では no-op。既定 no-op。
     fn set_sort(&self, _role: SortRole, _descending: bool) {}
+    /// 背景ソート（#540 Phase 2b 経路B）用に、現在のキー・表示順のスナップショットを取り出す。
+    /// フラットモデルのみ `Some`。既定 `None`（背景ソート非対応＝同期にフォールバック）。
+    fn sort_snapshot(&self) -> Option<crate::application::item_model::SortSnapshot> {
+        None
+    }
+    /// 背景ソートが算出した新しい表示順 `order` を適用する（#540 Phase 2b 経路B）。選択・スクロールを
+    /// 保持する。フラットモデル以外では no-op。既定 no-op。
+    fn apply_sorted_order(&self, _role: SortRole, _descending: bool, _order: Vec<usize>) {}
     /// 表示順 `index` の安定 ID（フラットモデルは source index）。ソート後の `roles_updater`
     /// 再登録で安定キーを揃えるのに使う（#540 Phase 2）。既定 `None`。
     fn stable_id(&self, _index: usize) -> Option<usize> {

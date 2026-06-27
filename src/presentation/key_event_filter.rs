@@ -388,6 +388,9 @@ mod tests {
                 role_resolved_notifier: std::sync::Arc::new(
                     crate::application::job_manager::NoopRoleResolvedNotifier,
                 ),
+                sort_done_notifier: std::sync::Arc::new(
+                    crate::application::job_manager::NoopSortDoneNotifier,
+                ),
                 role_resolver: std::sync::Arc::new(
                     crate::application::roles_updater::DefaultRoleResolver,
                 ),

@@ -190,6 +190,26 @@ impl ViewportRolesUpdater {
         entry.items.insert(pos, item);
     }
 
+    /// 背景ソート適用後の再整列（#540 Phase 2b 経路B）。`entry.items` を新しい表示順
+    /// `new_order`（source index = 安定 ID の列）へ並べ替える。`RoleItem` は move で移し替えるだけで
+    /// 再生成（path/name の再クローン）しないため、列挙時の全件 seed より安価。`resolved`/`in_flight`
+    /// は安定キー基準なので不変。呼び出し側は世代ガードで `new_order` の安定 ID 集合が現在の
+    /// `entry.items` と一致することを担保する（差分が入った場合は本 API でなく再 seed する）。
+    pub fn reorder(&mut self, view_id: ViewId, new_order: &[usize]) {
+        let Some(entry) = self.views.get_mut(&view_id) else {
+            return;
+        };
+        let mut by_id: HashMap<usize, RoleItem> =
+            entry.items.drain(..).map(|ri| (ri.index, ri)).collect();
+        let mut reordered = Vec::with_capacity(new_order.len());
+        for &sid in new_order {
+            if let Some(ri) = by_id.remove(&sid) {
+                reordered.push(ri);
+            }
+        }
+        entry.items = reordered;
+    }
+
     /// 差分削除: 表示位置 `pos` の `RoleItem` を除去する（#548）。除去アイテムの安定キーに紐づく
     /// `resolved`/`in_flight` も破棄する（in_flight はキャンセル）。
     pub fn remove_role_item<C>(&mut self, view_id: ViewId, pos: usize, mut canceler: C)
@@ -382,6 +402,50 @@ mod tests {
         // viewport 50..60 + buffer 10 → 40..70 = 30 件
         assert_eq!(s.len(), 30);
         assert!(s.iter().all(|&i| (40..70).contains(&i)));
+    }
+
+    #[test]
+    fn reorder_permutes_items_to_new_display_order_preserving_resolved() {
+        // #540 経路B: reorder は entry.items を new_order（安定ID列）へ並べ替える。
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        // 安定 ID 0..100 が表示順 0..100。
+        up.set_items(view, (0..100).map(make_item).collect(), empty_canceler());
+        // 既に解決済みの項目（安定 ID 99）は reorder 後も再投入されないこと。
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange {
+                start: 99,
+                end: 100,
+            },
+            |_item, _kind| {
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        assert!(up.mark_resolved(view, 99, RoleKind::Icon));
+
+        // 表示順を反転（先頭が安定 ID 99）。
+        let new_order: Vec<usize> = (0..100).rev().collect();
+        up.reorder(view, &new_order);
+
+        // viewport 0..1 + buffer 10 → 表示位置 0..11 = 反転後の安定 ID 99..=89。
+        let submitted = RefCell::new(Vec::<usize>::new());
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 1 },
+            |item, _kind| {
+                submitted.borrow_mut().push(item.index);
+                JobId::from_raw(1)
+            },
+            empty_canceler(),
+        );
+        let s = submitted.borrow();
+        // 先頭の安定 ID 99 は解決済みなので投入されず、残り 98..=89 が新表示順で投入される。
+        assert_eq!(s.as_slice(), &[98, 97, 96, 95, 94, 93, 92, 91, 90, 89]);
     }
 
     #[test]

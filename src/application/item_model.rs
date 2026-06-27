@@ -14,6 +14,7 @@
 use crate::domain::file_system::{FileItem, FileType};
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// ソート / グループの基準となるロール。
@@ -90,6 +91,19 @@ pub trait ItemModel {
     fn set_sort(&mut self, role: SortRole, descending: bool) {
         let _ = descending;
         self.set_sort_role(role);
+    }
+
+    /// 背景ソート（#540 Phase 2b 経路B）用のスナップショットを返す。フラットモデルのみ `Some`。
+    /// 既定は `None`（背景ソート非対応＝ツリー・テストスタブは同期ソートのまま）。
+    fn sort_snapshot(&self) -> Option<SortSnapshot> {
+        None
+    }
+
+    /// 背景ソートが算出した新しい表示順を適用する（#540 Phase 2b 経路B）。
+    /// 既定は同期 [`set_sort`](Self::set_sort) へフォールバック（`order` を無視して再ソート）。
+    fn apply_sorted_order(&mut self, role: SortRole, descending: bool, order: Vec<usize>) {
+        let _ = order;
+        self.set_sort(role, descending);
     }
 
     /// グループ化に使うロール。未グループ化なら `None`。
@@ -170,7 +184,7 @@ pub trait ItemModel {
 /// アイテムにつき 1 回だけ生成してキャッシュする（#540）。`order` の再ソート・差分挿入の二分探索は
 /// 全てこのキー同士の比較 ([`key_cmp`]) で行う。
 #[derive(Clone, Debug)]
-struct SortKey {
+pub(crate) struct SortKey {
     /// `..`（`ParentDir`）か。常に先頭へ置くための最優先キー。
     is_parent: bool,
     /// ディレクトリ（`Directory` / `ParentDir`）か。ファイルより前に置く。
@@ -224,6 +238,33 @@ fn key_cmp(a: &SortKey, b: &SortKey, sort: SortRole, descending: bool) -> std::c
     if descending { ord.reverse() } else { ord }
 }
 
+/// `order`（source index 列）を事前計算済み `keys` で `role`/`descending` に整列する。
+/// [`FileItemModel::refresh_order`] と背景ソートジョブ ([`SortSnapshot::into_sorted_order`]) で共用する。
+fn sort_order(keys: &[SortKey], order: &mut [usize], sort: SortRole, descending: bool) {
+    order.sort_by(|&a, &b| key_cmp(&keys[a], &keys[b], sort, descending));
+}
+
+/// 背景ソート（#540 Phase 2b 経路B）のために [`FileItemModel`] から切り出した不変スナップショット。
+///
+/// ビュー（UI スレッド）がモデルから O(1) で取得し（`keys` は `Arc` 共有、`order` のみ複製）、
+/// `SortJob`（ワーカースレッド）へ渡す。ワーカーは [`into_sorted_order`](Self::into_sorted_order) で
+/// 新しい表示順 `order` を計算して返し、UI スレッドが [`FileItemModel::apply_sorted_order`] で適用する。
+/// 内部の [`SortKey`] は不透明（フィールド非公開）で、層をまたいでも比較ロジックは本モジュールに閉じる。
+pub struct SortSnapshot {
+    keys: Arc<Vec<SortKey>>,
+    order: Vec<usize>,
+}
+
+impl SortSnapshot {
+    /// スナップショットを `role`/`descending` で整列した新しい表示順 `order` を返す。
+    /// ワーカースレッドで実行する想定（重い `sort` を UI スレッドから外す）。
+    pub(crate) fn sorted_order(&self, sort: SortRole, descending: bool) -> Vec<usize> {
+        let mut order = self.order.clone();
+        sort_order(&self.keys, &mut order, sort, descending);
+        order
+    }
+}
+
 /// 一覧を表示順（既定ロール `Name`: `..` 先頭・ディレクトリ優先・名前 case-insensitive）へ
 /// 整列する。差分挿入 [`FileItemModel::insert_item`] の二分探索前提（`order` が [`key_cmp`] 順に
 /// ソート済み）を満たすため、列挙直後（[`FileItemModel`] を構築する直前）に呼ぶ。ローカル FS の
@@ -267,7 +308,9 @@ pub struct FileItemModel {
     items: Vec<FileItem>,
     /// `items` と並列の事前計算済みソートキー（source index で添字）。比較ごとの
     /// `to_lowercase()` 再アロケートを避けるため、アイテム追加・置換時に同期更新する（#540）。
-    keys: Vec<SortKey>,
+    /// 背景ソート（#540 Phase 2b 経路B）へ O(1) でスナップショット共有するため `Arc`。
+    /// 差分での変更は `Arc::make_mut`（共有中＝背景ソート実行中のみ全件クローン、稀な競合）。
+    keys: Arc<Vec<SortKey>>,
     /// 表示順 → `items` の source index（生存中のもののみ）。
     order: Vec<usize>,
     sort: SortRole,
@@ -283,7 +326,7 @@ impl FileItemModel {
     /// （列挙チョークポイントが保証する）。`set_sort_role` のみ使う場合は任意順でよい。
     pub fn new(items: Vec<FileItem>) -> Self {
         let len = items.len();
-        let keys = items.iter().map(SortKey::from_item).collect();
+        let keys = Arc::new(items.iter().map(SortKey::from_item).collect());
         Self {
             items,
             keys,
@@ -321,11 +364,29 @@ impl FileItemModel {
     /// 比較ごとの文字列アロケートを生じない（#540）。
     fn rebuild_order(&mut self) {
         // `order`（可変借用）と `keys`（不変借用）はフィールドが異なるため同時借用できる。
-        let keys = &self.keys;
-        let sort = self.sort;
-        let descending = self.descending;
-        self.order
-            .sort_by(|&a, &b| key_cmp(&keys[a], &keys[b], sort, descending));
+        sort_order(&self.keys, &mut self.order, self.sort, self.descending);
+    }
+
+    /// 背景ソート（#540 Phase 2b 経路B）用に現在のキーと表示順を O(1) で切り出す。
+    /// `keys` は `Arc` 共有のためクローンは参照カウント増のみ、`order` のみ複製する。
+    pub fn sort_snapshot(&self) -> SortSnapshot {
+        SortSnapshot {
+            keys: self.keys.clone(),
+            order: self.order.clone(),
+        }
+    }
+
+    /// 背景ソートが算出した新しい表示順 `order` を適用する（#540 Phase 2b 経路B）。
+    /// `order` はスナップショット時点の `self.order` の置換である前提（呼び出し側が世代ガードで担保）。
+    pub fn apply_sorted_order(&mut self, role: SortRole, descending: bool, order: Vec<usize>) {
+        debug_assert_eq!(
+            order.len(),
+            self.order.len(),
+            "sorted order length mismatch"
+        );
+        self.sort = role;
+        self.descending = descending;
+        self.order = order;
     }
 
     /// `order` 内で source index `arena_id` の項目を `self.sort` 順に挿入すべき位置を返す。
@@ -369,7 +430,7 @@ impl FileItemModel {
     pub fn append_items(&mut self, items: impl IntoIterator<Item = FileItem>) {
         for item in items {
             let arena_id = self.items.len();
-            self.keys.push(SortKey::from_item(&item));
+            Arc::make_mut(&mut self.keys).push(SortKey::from_item(&item));
             self.items.push(item);
             self.order.push(arena_id);
         }
@@ -378,7 +439,7 @@ impl FileItemModel {
     /// 1 件をソート順を保って挿入する。挿入後の表示インデックスを返す（#538）。
     pub fn insert_item(&mut self, item: FileItem) -> usize {
         let arena_id = self.items.len();
-        self.keys.push(SortKey::from_item(&item));
+        Arc::make_mut(&mut self.keys).push(SortKey::from_item(&item));
         self.items.push(item);
         let pos = self.insertion_point(arena_id);
         self.order.insert(pos, arena_id);
@@ -402,7 +463,7 @@ impl FileItemModel {
     ) -> Option<(usize, usize)> {
         let old_pos = self.position_by_name(lookup_name)?;
         let arena_id = self.order[old_pos];
-        self.keys[arena_id] = SortKey::from_item(&new_item);
+        Arc::make_mut(&mut self.keys)[arena_id] = SortKey::from_item(&new_item);
         self.items[arena_id] = new_item;
         self.order.remove(old_pos);
         let new_pos = self.insertion_point(arena_id);
@@ -527,6 +588,14 @@ impl ItemModel for FileItemModel {
         self.sort = role;
         self.descending = descending;
         self.rebuild_order();
+    }
+
+    fn sort_snapshot(&self) -> Option<SortSnapshot> {
+        Some(FileItemModel::sort_snapshot(self))
+    }
+
+    fn apply_sorted_order(&mut self, role: SortRole, descending: bool, order: Vec<usize>) {
+        FileItemModel::apply_sorted_order(self, role, descending, order);
     }
 
     fn is_expanded(&self, index: usize) -> bool {
@@ -939,6 +1008,60 @@ mod tests {
             names(&model),
             vec!["..", "adir", "zdir", "Apple.txt", "file.txt"]
         );
+    }
+
+    #[test]
+    fn background_sort_pipeline_matches_sync_set_sort() {
+        // #540 経路B: スナップショット → sorted_order（ワーカー相当）→ apply_sorted_order が、
+        // 同期 set_sort と全ロール・両方向で同一の表示順になることを保証する。
+        let base = vec![
+            item("file.txt", FileType::File, 30, 100),
+            item("zdir", FileType::Directory, 0, 50),
+            item("..", FileType::ParentDir, 0, 0),
+            item("adir", FileType::Directory, 0, 70),
+            item("Apple.zip", FileType::File, 10, 300),
+            item("banana.txt", FileType::File, 20, 200),
+        ];
+        for role in [
+            SortRole::Name,
+            SortRole::Size,
+            SortRole::ModifiedTime,
+            SortRole::Type,
+        ] {
+            for descending in [false, true] {
+                // 同期版。
+                let mut sync_model = FileItemModel::new(base.clone());
+                sync_model.set_sort(role, descending);
+                let by_sync = names(&sync_model);
+
+                // 背景版: snapshot → sorted_order → apply_sorted_order。
+                let mut bg_model = FileItemModel::new(base.clone());
+                let snapshot = bg_model.sort_snapshot();
+                let new_order = snapshot.sorted_order(role, descending);
+                bg_model.apply_sorted_order(role, descending, new_order);
+                let by_bg = names(&bg_model);
+
+                assert_eq!(by_sync, by_bg, "role={role:?} descending={descending}");
+                assert_eq!(bg_model.descending(), descending);
+            }
+        }
+    }
+
+    #[test]
+    fn sort_snapshot_shares_keys_without_blocking_diff() {
+        // snapshot 中（Arc 共有中）でも差分挿入が機能する（make_mut で COW）。
+        let mut model = FileItemModel::new(vec![
+            item("a.txt", FileType::File, 0, 0),
+            item("c.txt", FileType::File, 0, 0),
+        ]);
+        let snapshot = model.sort_snapshot();
+        // 共有中に挿入（make_mut が走る）。
+        let pos = model.insert_item(item("b.txt", FileType::File, 0, 0));
+        assert_eq!(pos, 1);
+        assert_eq!(names(&model), vec!["a.txt", "b.txt", "c.txt"]);
+        // 古い snapshot は挿入前の 2 件のままで整列できる（陳腐化＝呼び出し側が世代で破棄）。
+        let order = snapshot.sorted_order(SortRole::Name, false);
+        assert_eq!(order.len(), 2);
     }
 
     #[test]

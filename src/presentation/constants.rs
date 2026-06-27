@@ -107,6 +107,9 @@ pub mod msg {
     /// の非同期転送完了（`EndOperation`）がワーカースレッドから投函し、UI スレッドで元削除を
     /// `submit_delete`（FS-aware・Undo 連携）へ流す。ペイロードは `Box<VirtualMoveDeletePayload>`。
     pub const WM_APP_OFFSET_VIRTUAL_MOVE_DELETE: u32 = 39;
+    /// 列ヘッダー再ソートの背景ジョブ（#540 Phase 2b 経路B）の完了通知。Concurrent レーンの
+    /// `SortJob` が算出した新しい表示順を UI スレッドへ運ぶ。ペイロードは `Box<SortDoneCompletion>`。
+    pub const WM_APP_OFFSET_SORT_DONE: u32 = 40;
 }
 
 pub mod file_op {
@@ -132,6 +135,8 @@ pub mod file_op {
     pub const RESTORE_ITEMS: usize = 16;
     // ショートカット（.lnk）作成ジョブ（右ドラッグ／Ctrl+Shift D&D。#590）
     pub const CREATE_SHORTCUTS: usize = 17;
+    // 列ヘッダー再ソートの背景ジョブ（#540 Phase 2b 経路B。Concurrent レーン）
+    pub const SORT: usize = 18;
 }
 
 pub mod time {

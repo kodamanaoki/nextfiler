@@ -84,29 +84,59 @@ pub unsafe fn handle(
     }
 }
 
+/// この件数以上の一覧はソートを背景ジョブ化する（#540 Phase 2b 経路B）。これ未満は同期ソート
+/// （Phase 1 の高速キーで体感ゼロ）。100万件規模で UI をブロックしないための閾値。
+const ASYNC_SORT_THRESHOLD: i32 = 50_000;
+
 /// 列ヘッダークリック（`ILVN_HEADER_CLICK`、#540 Phase 2）。通知元ペインのビューから確定した
-/// ソート要求 `(SortRole, descending)` を引き取り、同期でソートを適用する（PR-2 で背景ジョブ化）。
-/// 並べ替えで可視範囲が変わるため、ロール解決（アイコン）の viewport を再投入する。
+/// ソート要求 `(SortRole, descending)` を引き取り、件数に応じて同期/背景ソートを選ぶ。
+/// 小さい一覧は同期で即適用、大きい一覧は `SortJob`（Concurrent レーン）へ投入し、完了通知
+/// (`handle_sort_done`) で適用する（その間 UI は応答を保つ）。
 fn handle_header_click(state: &mut WindowState, pane_index: usize) {
-    let Some((role, descending)) = state.ui.pane_manager.panes[pane_index]
-        .active_tab()
-        .list_view
-        .as_ref()
-        .and_then(|lv| lv.take_pending_sort())
+    // ビューから (role, descending) と件数を取り出す（借用は本スコープで閉じる）。
+    let (role, descending, count) = {
+        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+        let Some(lv) = tab.list_view.as_ref() else {
+            return;
+        };
+        let Some((role, descending)) = lv.take_pending_sort() else {
+            return;
+        };
+        (role, descending, lv.get_item_count())
+    };
+
+    // 小さい一覧は同期ソートで即適用する（背景ジョブのオーバーヘッド・適用遅延を避ける）。
+    if count < ASYNC_SORT_THRESHOLD {
+        PaneController::apply_sort_sync(state, pane_index, role, descending);
+        return;
+    }
+
+    // 大きい一覧は背景ソート。スナップショット（キーは Arc 共有で O(1)）と view_id/世代を取る。
+    let prepared = {
+        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+        tab.list_view
+            .as_ref()
+            .and_then(|lv| lv.sort_snapshot())
+            .map(|snap| (snap, tab.view_id, tab.sort_generation))
+    };
+    let (Some((snapshot, view_id, generation)), Some(jm)) =
+        (prepared, state.services.job_manager.as_ref())
     else {
+        // スナップショットを取れない（非フラット）／JobManager 不在なら同期へフォールバック。
+        PaneController::apply_sort_sync(state, pane_index, role, descending);
         return;
     };
-    // 単一ソース化 (#625): 一覧はモデルが唯一の保持先。モデルの order を並べ替えるだけで
-    // 表示順が変わる（旧 current_items の全件物理再配置を廃止）。これにより #540 経路B
-    // （列クリック再ソートの背景化）で UI スレッドに残る既約コストが消える。
-    let tab = state.ui.pane_manager.panes[pane_index].active_tab();
-    if let Some(lv) = tab.list_view.as_ref() {
-        lv.set_sort(role, descending);
+    // 進行中の旧ソートがあればキャンセルしてから新ジョブを投入する（再クリックの上書き）。
+    if let Some(old) = state.ui.pane_manager.panes[pane_index]
+        .active_tab()
+        .in_flight_sort
+    {
+        jm.request_cancel(old);
     }
-    // 表示順が変わったので `roles_updater` を新しい表示順で再登録する。`update_viewport` だけでは
-    // 旧表示順の `entry.items[i]` に対して解決ジョブを投げ、ソートで上位が入れ替わった可視行の
-    // アイコンが解決されない（欠ける）。安定 ID は維持されるため解決済みアイコンは保持される。
-    PaneController::seed_roles_updater_for_pane(state, pane_index);
+    let job_id = jm.request_sort(view_id, generation, snapshot, role, descending);
+    state.ui.pane_manager.panes[pane_index]
+        .active_tab_mut()
+        .in_flight_sort = Some(job_id);
 }
 
 /// 内部 D&D（#587）のドロップ確定（`ILVN_DROP`）。通知元ペインのビューから確定情報を引き取り、

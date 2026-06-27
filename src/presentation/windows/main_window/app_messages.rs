@@ -578,6 +578,14 @@ pub unsafe fn handle(
             }
             return Some(LRESULT(0));
         }
+        crate::application::job_manager::WM_APP_SORT_DONE => {
+            if !state_ptr.is_null() {
+                unsafe {
+                    PaneController::handle_sort_done(&mut *state_ptr, lparam.0);
+                }
+            }
+            return Some(LRESULT(0));
+        }
         WM_APP_FILE_OP_COMPLETE => {
             if !state_ptr.is_null() {
                 unsafe {

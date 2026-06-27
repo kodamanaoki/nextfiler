@@ -257,6 +257,7 @@ impl MainWindowInitializer {
             state.services.list_directory_notifier.clone(),
             state.services.tree_expansion_notifier.clone(),
             state.services.role_resolved_notifier.clone(),
+            state.services.sort_done_notifier.clone(),
         );
 
         if let Ok(ab) = address_bar {

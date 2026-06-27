@@ -18,7 +18,7 @@ mod jobs;
 pub use jobs::{
     ChangeAttributesJob, CompressJob, CopyJob, CreateDirJob, CreateFileJob, CreateShortcutsJob,
     DeleteJob, DuplicateJob, ExtractJob, FileJob, JobContext, JobLane, ListDirectoryJob, MoveJob,
-    RenameJob, RestoreItemsJob, RoleResolveJob, TreeExpansionJob, TreeExpansionProducer,
+    RenameJob, RestoreItemsJob, RoleResolveJob, SortJob, TreeExpansionJob, TreeExpansionProducer,
     UpdateTimestampsJob,
 };
 
@@ -70,6 +70,10 @@ pub const WM_APP_TREE_EXPAND_COMPLETE: u32 =
 /// ペイロードは `Box::into_raw(Box<RoleResolvedPayload>)` のポインタを `LPARAM` に載せる。
 pub const WM_APP_ROLE_RESOLVED: u32 =
     WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_ROLE_RESOLVED;
+/// 列ヘッダー再ソートの背景ジョブ完了通知（#540 Phase 2b 経路B）。Concurrent レーン専用。
+/// ペイロードは `Box::into_raw(Box<SortDoneCompletion>)` のポインタを `LPARAM` に載せる。
+pub const WM_APP_SORT_DONE: u32 =
+    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_SORT_DONE;
 /// copy/move 完了時に UI（Undo 基盤 #560）へ運ぶ「実際に作られた宛先」情報。
 ///
 /// `items` はトップレベル項目の `(src, dest)` 対。`clean` は全項目が完全コピーされ、かつ
@@ -194,6 +198,34 @@ impl RoleResolvedNotifier for NoopRoleResolvedNotifier {
     fn notify_role_resolved(&self, _payload: RoleResolvedPayload) {}
 }
 
+/// 列ヘッダー再ソートの背景ジョブ（`SortJob`、#540 Phase 2b 経路B）の完了をワーカースレッドから
+/// UI スレッドへ通知する。算出した新しい表示順 `order` を運ぶため専用経路を持つ。
+pub trait SortDoneNotifier: Send + Sync {
+    fn notify_sort_done(&self, completion: SortDoneCompletion);
+}
+
+/// `WM_APP_SORT_DONE` のペイロード（#540 Phase 2b 経路B）。
+///
+/// 受信側（UI スレッド）は `view_id` で対象タブを特定し、`in_flight_sort == Some(job_id)` かつ
+/// `generation == Tab.sort_generation` のときだけ `order` を適用する。世代不一致（ソート中に
+/// ファイル監視差分等でモデルが変化）なら破棄して同期で再ソートする。
+pub struct SortDoneCompletion {
+    pub job_id: JobId,
+    pub view_id: crate::application::roles_updater::ViewId,
+    /// 投入時のモデル世代。適用時に `Tab.sort_generation` と一致するかで陳腐化を判定する。
+    pub generation: u64,
+    pub role: crate::application::item_model::SortRole,
+    pub descending: bool,
+    /// 算出された新しい表示順（source index 列）。
+    pub order: Vec<usize>,
+}
+
+/// テスト/ヘッドレス向けの no-op `SortDoneNotifier`。
+pub struct NoopSortDoneNotifier;
+impl SortDoneNotifier for NoopSortDoneNotifier {
+    fn notify_sort_done(&self, _completion: SortDoneCompletion) {}
+}
+
 /// COM の初期化とクリーンアップを RAII で管理する構造体。
 ///
 /// `CoInitializeEx` が `S_OK` または `S_FALSE`（同一スレッドで既に初期化済み）を返した
@@ -315,6 +347,8 @@ pub struct JobManager {
     tree_notifier: Arc<dyn TreeExpansionNotifier>,
     // RoleResolveJob 専用の結果通知先。可視範囲アイコン解決結果を UI へ運ぶ別経路。
     role_notifier: Arc<dyn RoleResolvedNotifier>,
+    // SortJob 専用の結果通知先。背景ソートの新しい表示順を UI へ運ぶ別経路（#540 経路B）。
+    sort_notifier: Arc<dyn SortDoneNotifier>,
 }
 
 impl JobManager {
@@ -326,16 +360,18 @@ impl JobManager {
             Arc::new(NoopListDirectoryNotifier),
             Arc::new(NoopTreeExpansionNotifier),
             Arc::new(NoopRoleResolvedNotifier),
+            Arc::new(NoopSortDoneNotifier),
         )
     }
 
-    /// 通知先・UI 委譲先・list/tree/role 通知先を指定して生成する。本番（presentation）はこちらを使う。
+    /// 通知先・UI 委譲先・list/tree/role/sort 通知先を指定して生成する。本番（presentation）はこちらを使う。
     pub fn new_with_ui_delegate(
         notifier: Arc<dyn FileOperationNotifier>,
         ui_delegate: Arc<dyn JobUiDelegate>,
         list_notifier: Arc<dyn ListDirectoryNotifier>,
         tree_notifier: Arc<dyn TreeExpansionNotifier>,
         role_notifier: Arc<dyn RoleResolvedNotifier>,
+        sort_notifier: Arc<dyn SortDoneNotifier>,
     ) -> Self {
         let (sender, receiver) = unbounded();
         let cancellation_tokens: CancellationTokenStore =
@@ -367,6 +403,7 @@ impl JobManager {
             list_notifier,
             tree_notifier,
             role_notifier,
+            sort_notifier,
         }
     }
 
@@ -698,6 +735,30 @@ impl JobManager {
             kind,
             resolver,
             role_notifier: self.role_notifier.clone(),
+        }))
+    }
+
+    /// 列ヘッダー再ソートを Concurrent レーンに投入する（#540 Phase 2b 経路B）。
+    ///
+    /// `snapshot` はモデルから O(1) で取得したキー＋表示順。ワーカーが新しい表示順を算出し、
+    /// `sort_notifier.notify_sort_done` → `WM_APP_SORT_DONE` で UI へ通知する。`generation` は
+    /// 投入時のモデル世代で、適用時に陳腐化判定に使う。返す `JobId` を `Tab.in_flight_sort` に
+    /// 保持し、再クリック時に `request_cancel` で旧ソートを破棄する。
+    pub fn request_sort(
+        &self,
+        view_id: crate::application::roles_updater::ViewId,
+        generation: u64,
+        snapshot: crate::application::item_model::SortSnapshot,
+        role: crate::application::item_model::SortRole,
+        descending: bool,
+    ) -> JobId {
+        self.submit(Box::new(SortJob {
+            view_id,
+            generation,
+            snapshot,
+            role,
+            descending,
+            sort_notifier: self.sort_notifier.clone(),
         }))
     }
 
