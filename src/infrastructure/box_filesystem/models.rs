@@ -61,10 +61,20 @@ pub struct BoxUploadResult {
 /// `POST /files/{id}/upload_sessions` のレスポンス（chunked upload セッション）。
 #[derive(Deserialize, Debug)]
 pub struct BoxUploadSession {
-    /// セッション ID。パート PUT / commit の URL 構築に使う。
+    /// セッション ID。
     pub id: String,
     /// 1 パートあたりのバイト数（最終パートを除き厳守する必要がある）。
     pub part_size: u64,
+    /// Box が割り当てたパート PUT / commit の実 URL。
+    /// リージョン等により upload ホストが変わり得るため、自前で組み立てず必ずこれを使う。
+    pub session_endpoints: BoxUploadSessionEndpoints,
+}
+
+/// upload session のパート PUT / commit エンドポイント URL。
+#[derive(Deserialize, Debug)]
+pub struct BoxUploadSessionEndpoints {
+    pub upload_part: String,
+    pub commit: String,
 }
 
 impl BoxEntry {

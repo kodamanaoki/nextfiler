@@ -433,6 +433,8 @@ async fn test_open_write_simple_new_version() {
     let mut server = Server::new_async().await;
     let m = server
         .mock("POST", "/files/F2/content")
+        // Box は upload version でも `attributes` パートを必須とする。欠落の回帰を捕捉する。
+        .match_body(Matcher::Regex(r#"name="attributes""#.to_string()))
         .with_status(200)
         .with_body(
             r#"{"total_count":1,"entries":[{"type":"file","id":"F2","name":"a.txt","size":5}]}"#,
@@ -459,14 +461,19 @@ async fn test_open_write_simple_new_version() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_open_write_chunked_session_commit() {
     let mut server = Server::new_async().await;
-    // セッション作成（part_size を小さくしてパート分割を発生させる）
+    let base = server.url();
+    // セッション作成（part_size を小さくしてパート分割を発生させる）。
+    // パート PUT / commit の URL はレスポンスの session_endpoints を使うため、
+    // モックサーバーの実 URL を返す（自前 URL 構築には依存しない）。
     let _sess = server
         .mock(
             "POST",
             Matcher::Regex(r"^/files/F1/upload_sessions$".to_string()),
         )
         .with_status(201)
-        .with_body(r#"{"id":"S1","part_size":8}"#)
+        .with_body(format!(
+            r#"{{"id":"S1","part_size":8,"session_endpoints":{{"upload_part":"{base}/files/upload_sessions/S1","commit":"{base}/files/upload_sessions/S1/commit"}}}}"#
+        ))
         .create_async()
         .await;
     // 各パート PUT（複数回呼ばれる）

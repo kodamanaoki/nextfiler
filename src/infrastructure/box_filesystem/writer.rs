@@ -48,13 +48,15 @@ pub fn open_write(
         }));
     }
 
-    // chunked: セッションを開始して part_size とセッション URL を得る。
+    // chunked: セッションを開始して part_size と Box 割り当ての実エンドポイントを得る。
+    // パート PUT / commit の URL はリージョン等で upload ホストが変わり得るため、
+    // 自前で組み立てず必ずレスポンスの session_endpoints を使う。
     let total_size = size_hint;
     let session = block_on_async(fs.create_upload_session_async(&file_id, size_hint.unwrap_or(0)))
         .and_then(|r| r)?;
     let part_size = session.part_size.max(1) as usize;
-    let part_url = format!("{}/files/upload_sessions/{}", upload_base, session.id);
-    let commit_url = format!("{}/commit", part_url);
+    let part_url = session.session_endpoints.upload_part;
+    let commit_url = session.session_endpoints.commit;
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
     let (result_tx, result_rx) = std::sync::mpsc::channel::<io::Result<()>>();
@@ -101,16 +103,21 @@ pub fn open_write(
 }
 
 /// 小ファイルを新バージョンとしてマルチパートで一括アップロードする。
+///
+/// Box の upload／upload version は `attributes`（JSON）パートを `file` より先に必須とする。
+/// 新バージョンでは名前・親を変更しないため空オブジェクトを送る。
 async fn do_simple_upload(
     client: &reqwest::Client,
     token: &str,
     url: &str,
     bytes: Vec<u8>,
 ) -> io::Result<()> {
-    let form = reqwest::multipart::Form::new().part(
-        "file",
-        reqwest::multipart::Part::bytes(bytes).file_name("file"),
-    );
+    let form = reqwest::multipart::Form::new()
+        .text("attributes", "{}")
+        .part(
+            "file",
+            reqwest::multipart::Part::bytes(bytes).file_name("file"),
+        );
     let resp = client
         .post(url)
         .bearer_auth(token)
