@@ -44,8 +44,11 @@ impl CloudChecks {
     }
 }
 
-/// 各チェックボックスの y 座標（96 DPI 基準）。表示順に対応。
-const ROW_Y: [i32; 5] = [56, 88, 120, 152, 184];
+/// 説明ラベルの矩形（96 DPI 基準）。2 行の説明が見切れないよう高さを確保する。
+const DESC_RECT: (i32, i32, i32, i32) = (16, 12, 460, 56);
+
+/// 各チェックボックスの y 座標（96 DPI 基準）。表示順に対応。説明ラベル下から開始する。
+const ROW_Y: [i32; 5] = [76, 108, 140, 172, 204];
 
 /// クラウドパネルのコントロールを生成する。
 /// 5 サービスの有効/無効チェックボックス HWND を返す。
@@ -58,7 +61,7 @@ pub fn create(
     // 説明（無効化したサービスは左ペインから隠れる旨）
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-cloud-description"))
-        .rect(16, 12, 460, 36)
+        .rect(DESC_RECT.0, DESC_RECT.1, DESC_RECT.2, DESC_RECT.3)
         .id(ID_CLOUD_DESC_LABEL)
         .build()?;
 
@@ -166,7 +169,13 @@ pub fn reposition(panel: HWND, dpi: u32) {
             );
         }
     };
-    place(ID_CLOUD_DESC_LABEL, 16, 12, 460, 36);
+    place(
+        ID_CLOUD_DESC_LABEL,
+        DESC_RECT.0,
+        DESC_RECT.1,
+        DESC_RECT.2,
+        DESC_RECT.3,
+    );
     let ids = [
         ID_CHECK_SHAREPOINT,
         ID_CHECK_ONEDRIVE,
