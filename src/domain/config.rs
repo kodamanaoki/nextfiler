@@ -88,44 +88,44 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// SharePoint を左ペインのツリールートに表示するか。未設定は有効扱い。
+    /// SharePoint を左ペインのツリールートに表示するか。未設定は無効扱い（既定オフ）。
     pub fn sharepoint_enabled(&self) -> bool {
         self.sharepoint
             .as_ref()
             .and_then(|c| c.enabled)
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
-    /// OneDrive を左ペインのツリールートに表示するか。未設定は有効扱い。
+    /// OneDrive を左ペインのツリールートに表示するか。未設定は無効扱い（既定オフ）。
     pub fn onedrive_enabled(&self) -> bool {
         self.onedrive
             .as_ref()
             .and_then(|c| c.enabled)
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
-    /// Google Drive を左ペインのツリールートに表示するか。未設定は有効扱い。
+    /// Google Drive を左ペインのツリールートに表示するか。未設定は無効扱い（既定オフ）。
     pub fn google_drive_enabled(&self) -> bool {
         self.google_drive
             .as_ref()
             .and_then(|c| c.enabled)
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
-    /// Dropbox を左ペインのツリールートに表示するか。未設定は有効扱い。
+    /// Dropbox を左ペインのツリールートに表示するか。未設定は無効扱い（既定オフ）。
     pub fn dropbox_enabled(&self) -> bool {
         self.dropbox
             .as_ref()
             .and_then(|c| c.enabled)
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
-    /// Box を左ペインのツリールートに表示するか。未設定は有効扱い。
+    /// Box を左ペインのツリールートに表示するか。未設定は無効扱い（既定オフ）。
     pub fn box_enabled(&self) -> bool {
         self.box_storage
             .as_ref()
             .and_then(|c| c.enabled)
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 }
 
@@ -147,7 +147,7 @@ pub struct ThemeConfig {
 pub struct SharePointConfig {
     pub client_id: Option<String>,
     pub tenant_id: Option<String>,
-    /// 左ペインのツリールートへ表示するか。`None`/未設定は有効（true）扱い。
+    /// 左ペインのツリールートへ表示するか。`None`/未設定は無効（false）扱い（既定オフ）。
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -156,7 +156,7 @@ pub struct SharePointConfig {
 pub struct OneDriveConfig {
     pub client_id: Option<String>,
     pub tenant_id: Option<String>,
-    /// 左ペインのツリールートへ表示するか。`None`/未設定は有効（true）扱い。
+    /// 左ペインのツリールートへ表示するか。`None`/未設定は無効（false）扱い（既定オフ）。
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -179,7 +179,7 @@ pub struct GoogleDriveConfig {
     /// DPAPI 保護のため toml へは書き出さない。
     #[serde(skip_serializing, default)]
     pub client_secret: Option<String>,
-    /// 左ペインのツリールートへ表示するか。`None`/未設定は有効（true）扱い。
+    /// 左ペインのツリールートへ表示するか。`None`/未設定は無効（false）扱い（既定オフ）。
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -192,7 +192,7 @@ pub struct GoogleDriveConfig {
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct DropboxConfig {
     pub client_id: Option<String>,
-    /// 左ペインのツリールートへ表示するか。`None`/未設定は有効（true）扱い。
+    /// 左ペインのツリールートへ表示するか。`None`/未設定は無効（false）扱い（既定オフ）。
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -214,7 +214,7 @@ pub struct BoxConfig {
     /// DPAPI 保護のため toml へは書き出さない。
     #[serde(skip_serializing, default)]
     pub client_secret: Option<String>,
-    /// 左ペインのツリールートへ表示するか。`None`/未設定は有効（true）扱い。
+    /// 左ペインのツリールートへ表示するか。`None`/未設定は無効（false）扱い（既定オフ）。
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -450,22 +450,22 @@ mod tests {
     }
 
     #[test]
-    fn test_cloud_enabled_defaults_true_when_unset() {
+    fn test_cloud_enabled_defaults_false_when_unset() {
         // enabled 未設定（config 構造体ごと None、または enabled = None）は
-        // すべて有効扱い（既存ユーザーの後方互換）。
+        // すべて無効扱い（既定オフ）。明示的に enabled = true を書いたサービスのみ表示する。
         let config = AppConfig::default();
-        assert!(config.sharepoint_enabled());
-        assert!(config.onedrive_enabled());
-        assert!(config.google_drive_enabled());
-        assert!(config.dropbox_enabled());
-        assert!(config.box_enabled());
+        assert!(!config.sharepoint_enabled());
+        assert!(!config.onedrive_enabled());
+        assert!(!config.google_drive_enabled());
+        assert!(!config.dropbox_enabled());
+        assert!(!config.box_enabled());
     }
 
     #[test]
-    fn test_cloud_enabled_reflects_explicit_false() {
+    fn test_cloud_enabled_reflects_explicit_value() {
         let config = AppConfig {
             sharepoint: Some(SharePointConfig {
-                enabled: Some(false),
+                enabled: Some(true),
                 ..Default::default()
             }),
             dropbox: Some(DropboxConfig {
@@ -474,25 +474,26 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(!config.sharepoint_enabled());
+        // 明示 true は有効、明示 false は無効。
+        assert!(config.sharepoint_enabled());
         assert!(!config.dropbox_enabled());
-        // 設定していないサービスは引き続き有効扱い。
-        assert!(config.onedrive_enabled());
+        // enabled を持たないサービスは無効扱い（既定オフ）。
+        assert!(!config.onedrive_enabled());
     }
 
     #[test]
     fn test_cloud_enabled_roundtrip() {
-        // enabled = Some(false) が toml 往復で保持されることを確認。
+        // enabled = Some(true) が toml 往復で保持されることを確認。
         let config = AppConfig {
             box_storage: Some(BoxConfig {
                 client_id: Some("box-client".to_string()),
                 client_secret: None,
-                enabled: Some(false),
+                enabled: Some(true),
             }),
             ..Default::default()
         };
         let loaded = roundtrip(config);
-        assert_eq!(loaded.box_enabled(), false);
+        assert!(loaded.box_enabled());
     }
 
     #[test]
