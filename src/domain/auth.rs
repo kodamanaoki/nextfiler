@@ -406,6 +406,7 @@ mod tests {
         let sp = Some(SharePointConfig {
             client_id: Some("mb-client".to_string()),
             tenant_id: Some("mb-tenant".to_string()),
+            enabled: None,
         });
         let config = AuthConfig::from_microsoft_business_config(&sp);
         assert_eq!(config.service_type, ServiceType::SharePoint);
@@ -428,6 +429,7 @@ mod tests {
         let sp = Some(SharePointConfig {
             client_id: Some("sp-client".to_string()),
             tenant_id: Some("sp-tenant".to_string()),
+            enabled: None,
         });
         let config = AuthConfig::from_sharepoint_config(&sp);
         assert_eq!(config.service_type, ServiceType::SharePoint);
@@ -451,6 +453,7 @@ mod tests {
         let od = Some(OneDriveConfig {
             client_id: Some("od-client".to_string()),
             tenant_id: Some("od-tenant".to_string()),
+            enabled: None,
         });
         let config = AuthConfig::from_onedrive_business_config(&od);
         assert_eq!(config.service_type, ServiceType::OneDriveBusiness);
@@ -486,6 +489,7 @@ mod tests {
         let od = Some(OneDriveConfig {
             client_id: Some("msa-client".to_string()),
             tenant_id: Some("should-be-ignored".to_string()),
+            enabled: None,
         });
         let config = AuthConfig::from_onedrive_personal_config(&od);
         assert_eq!(config.service_type, ServiceType::OneDrivePersonal);
@@ -506,6 +510,7 @@ mod tests {
     fn test_from_dropbox_config_uses_configured_client_id_without_secret() {
         let db = Some(crate::domain::config::DropboxConfig {
             client_id: Some("db-app-key".to_string()),
+            enabled: None,
         });
         let config = AuthConfig::from_dropbox_config(&db);
         assert_eq!(config.client_id, "db-app-key");
@@ -662,6 +667,7 @@ mod tests {
         let sp = Some(SharePointConfig {
             client_id: Some("sp-client".to_string()),
             tenant_id: Some("".to_string()),
+            enabled: None,
         });
         let config = AuthConfig::from_sharepoint_config(&sp);
         assert_eq!(config.tenant_id, DEFAULT_TENANT_ID);
@@ -673,6 +679,7 @@ mod tests {
         let sp = Some(SharePointConfig {
             client_id: None,
             tenant_id: Some("   ".to_string()),
+            enabled: None,
         });
         let config = AuthConfig::from_sharepoint_config(&sp);
         assert_eq!(config.tenant_id, DEFAULT_TENANT_ID);
@@ -685,6 +692,7 @@ mod tests {
         let sp = Some(SharePointConfig {
             client_id: Some("sp-client".to_string()),
             tenant_id: Some("11111111-2222-3333-4444-555555555555".to_string()),
+            enabled: None,
         });
         let config = AuthConfig::from_sharepoint_config(&sp);
         assert_eq!(config.tenant_id, "11111111-2222-3333-4444-555555555555");
@@ -699,6 +707,7 @@ mod tests {
         let od = Some(OneDriveConfig {
             client_id: Some("od-client".to_string()),
             tenant_id: Some("".to_string()),
+            enabled: None,
         });
         let config = AuthConfig::from_onedrive_business_config(&od);
         assert_eq!(config.tenant_id, DEFAULT_TENANT_ID);
@@ -709,6 +718,7 @@ mod tests {
         let sp = Some(SharePointConfig {
             client_id: None,
             tenant_id: Some("".to_string()),
+            enabled: None,
         });
         let config = AuthConfig::from_microsoft_business_config(&sp);
         assert_eq!(config.tenant_id, DEFAULT_TENANT_ID);
