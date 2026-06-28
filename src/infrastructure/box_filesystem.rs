@@ -1,15 +1,19 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileSystem, ListingSink};
+use crate::domain::file_system::{
+    FileItem, FileSystem, ListingSink, ProgressInfo, WritableFileSystem,
+};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
 
 pub mod api;
 pub mod models;
 pub(crate) mod reader;
+pub(crate) mod writer;
 
 #[cfg(test)]
 #[path = "box_filesystem/tests.rs"]
@@ -77,6 +81,10 @@ impl FileSystem for BoxFileSystem {
         reader::open_read(self, path)
     }
 
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        Some(self)
+    }
+
     /// 単一セグメントの Box パス（アドレスバー直接入力等）に親フォルダー情報を
     /// API で補完し、go_up() が機能するようにする。Google Drive と同方針。
     fn resolve_virtual_path(&self, path: VirtualPath) -> VirtualPath {
@@ -119,5 +127,124 @@ impl FileSystem for BoxFileSystem {
         VirtualPath::Box {
             segments: vec![(parent.id, parent_name), (folder_id, current_name)],
         }
+    }
+}
+
+// ─── WritableFileSystem トレイト実装 ──────────────────────────────────────
+
+impl WritableFileSystem for BoxFileSystem {
+    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
+        block_on_async(self.create_dir_async(parent_path))?
+    }
+
+    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+        block_on_async(self.create_file_async(parent_path, base_name))?
+    }
+
+    /// Box はファイル本体への書き込み前に、`create_file` で実 id を取得する必要がある。
+    fn requires_create_before_write(&self) -> bool {
+        true
+    }
+
+    fn resolve_existing(&self, dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {
+        block_on_async(self.resolve_existing_async(dir, name))?
+    }
+
+    fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
+        block_on_async(self.rename_async(target, new_name))?
+    }
+
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        names: Option<&[String]>,
+        _owner: Option<isize>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        block_on_async(self.delete_items_async(
+            paths,
+            names,
+            progress_callback,
+            cancellation_token,
+        ))?
+    }
+
+    fn copy_items(
+        &self,
+        srcs: &[PathBuf],
+        names: Option<&[String]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        block_on_async(self.copy_items_async(
+            srcs,
+            names,
+            dest,
+            progress_callback,
+            cancellation_token,
+        ))?
+    }
+
+    fn move_items(
+        &self,
+        srcs: &[PathBuf],
+        names: Option<&[String]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        _conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        block_on_async(self.move_items_async(
+            srcs,
+            names,
+            dest,
+            progress_callback,
+            cancellation_token,
+        ))?
+    }
+
+    fn duplicate_item(
+        &self,
+        src: &Path,
+        dest_dir: &Path,
+        new_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        // フラット ID パスでは `src.parent()` が複製先を導けないため、呼び出し元が渡す
+        // 複製先フォルダー (`dest_dir`) をそのまま親 ID として使う（GD と同方針）。
+        block_on_async(self.copy_item_async(src, dest_dir, Some(new_name)))?
+    }
+
+    fn update_timestamps(
+        &self,
+        path: &Path,
+        _created: Option<SystemTime>,
+        modified: Option<SystemTime>,
+        _accessed: Option<SystemTime>,
+        _owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        let Some(mtime) = modified else {
+            return Ok(());
+        };
+        block_on_async(self.update_modified_time_async(path, mtime))?
+    }
+
+    fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
+        Err(AppError::Unsupported)
+    }
+
+    fn open_write(
+        &self,
+        path: &Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        writer::open_write(self, path, size_hint, progress_callback, cancellation_token)
     }
 }

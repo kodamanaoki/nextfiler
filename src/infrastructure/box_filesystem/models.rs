@@ -50,6 +50,33 @@ pub struct BoxFolderItems {
     pub limit: u64,
 }
 
+/// simple upload（`POST /files/content` ／ `/files/{id}/content`）のレスポンス。
+/// 作成・更新されたファイルが `entries` に 1 件返る。
+#[derive(Deserialize, Debug)]
+pub struct BoxUploadResult {
+    #[serde(default)]
+    pub entries: Vec<BoxEntry>,
+}
+
+/// `POST /files/{id}/upload_sessions` のレスポンス（chunked upload セッション）。
+#[derive(Deserialize, Debug)]
+pub struct BoxUploadSession {
+    /// セッション ID。
+    pub id: String,
+    /// 1 パートあたりのバイト数（最終パートを除き厳守する必要がある）。
+    pub part_size: u64,
+    /// Box が割り当てたパート PUT / commit の実 URL。
+    /// リージョン等により upload ホストが変わり得るため、自前で組み立てず必ずこれを使う。
+    pub session_endpoints: BoxUploadSessionEndpoints,
+}
+
+/// upload session のパート PUT / commit エンドポイント URL。
+#[derive(Deserialize, Debug)]
+pub struct BoxUploadSessionEndpoints {
+    pub upload_part: String,
+    pub commit: String,
+}
+
 impl BoxEntry {
     pub fn is_folder(&self) -> bool {
         self.entry_type == FOLDER_TYPE
