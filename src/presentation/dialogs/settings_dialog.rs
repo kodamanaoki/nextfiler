@@ -231,7 +231,7 @@ impl DialogState {
         );
         Self::insert_tree_node(
             hwnd_tree,
-            &crate::fl!("dialog-settings-category-cloud-storage"),
+            &crate::fl!("dialog-settings-category-cloud-general"),
             h_cloud,
             10,
         );

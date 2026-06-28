@@ -25,7 +25,7 @@ pub const CATEGORY_KEYS: [&str; PANEL_COUNT] = [
     "dialog-settings-category-google-drive",  // 7（クラウドの子）
     "dialog-settings-category-box",           // 8（クラウドの子）
     "dialog-settings-category-cloud",         // 9（親・グルーピング）
-    "dialog-settings-category-cloud-storage", // 10（クラウドの子・有効/無効）
+    "dialog-settings-category-cloud-general", // 10（クラウドの子・全般/有効無効トグル）
 ];
 
 pub use crate::presentation::dialogs::dialog_helper::scale_to_dpi;
