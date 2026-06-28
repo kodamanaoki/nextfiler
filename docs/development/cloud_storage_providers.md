@@ -2,7 +2,7 @@
 
 ## アーキテクチャ概要
 
-Nextfiler は SharePoint・OneDrive・Google Drive・Dropbox などのクラウドストレージを、ローカルファイルシステムと同じ操作体系でナビゲートできる。
+Nextfiler は SharePoint・OneDrive・Google Drive・Dropbox・Box などのクラウドストレージを、ローカルファイルシステムと同じ操作体系でナビゲートできる。
 各サービスは `FileSystem` トレイトを実装した独立したモジュールとして実装されており、`FileSystemRouter` がパスの種別に応じて適切な実装を選択する。
 （同じ仕組みで `shell_filesystem.rs` がシェルネームスペース（PC / ごみ箱等）も扱う。）
 
@@ -21,6 +21,7 @@ Infrastructure
   OneDriveFileSystem                  src/infrastructure/onedrive_filesystem.rs
   GoogleDriveFileSystem               src/infrastructure/google_drive_filesystem.rs
   DropboxFileSystem                   src/infrastructure/dropbox_filesystem.rs
+  BoxFileSystem                       src/infrastructure/box_filesystem.rs
     └── 各サービスに api / models / reader / writer サブモジュール
   ShellFileSystem                     src/infrastructure/shell_filesystem.rs
     └── シェルネームスペース（PC / ごみ箱等）
@@ -141,6 +142,22 @@ impl AuthConfig {
 ```rust
 pub const STORAGE_KEY_MY_SERVICE: &str = "nextfiler_my_service_token";
 ```
+
+> [!NOTE]
+> **OAuth クライアント種別の分岐**。`OAuthTokenProvider` は PKCE の有無・`client_secret` の有無を
+> サービスごとに切り替える。実装済みの代表的なケース:
+>
+> | サービス | PKCE | client_secret | リダイレクト | 備考 |
+> | --- | --- | --- | --- | --- |
+> | SharePoint / OneDrive | あり | 不要 | `127.0.0.1:0`（任意ポート） | `DEFAULT_CLIENT_ID` ＋ PKCE のパブリッククライアント |
+> | Dropbox | あり | 不要 | `127.0.0.1:48484`（固定） | PKCE のパブリッククライアント。redirect は完全一致のため固定ポート |
+> | Google Drive | あり | **必須** | `127.0.0.1:0`（任意ポート） | デスクトップアプリ型で PKCE 併用でも secret 必須。BYO credentials |
+> | **Box** | **なし** | **必須** | `127.0.0.1:48485`（固定） | **confidential client**。PKCE 非対応で信頼を secret で担保。redirect は完全一致のため固定ポート。BYO credentials |
+>
+> `is_ready()` は Google Drive / Box のみ `client_id` ＋ `client_secret` の両方を要求する。
+> Box の `uses_pkce()` は `false`（authorize に `code_challenge` を送らない）。BYO credentials 方式では
+> 公式 `client_secret` を同梱せず、各ユーザーが設定ダイアログから登録し DPAPI で保護する。
+> 詳細は [`docs/specs/filesystem/box.md`](../specs/filesystem/box.md) を参照。
 
 **`src/main.rs`** — `AuthService` をインスタンス化し、セッション復元を行う。
 

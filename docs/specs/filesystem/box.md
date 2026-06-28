@@ -1,0 +1,361 @@
+# Box アクセス機能 詳細仕様
+
+NextFiler における Box ファイルシステムへのアクセス機能の詳細仕様。
+
+> [!IMPORTANT]
+> Box は OneDrive / SharePoint（いずれも Microsoft Graph の **URL パスベース**）と異なり、
+> ファイル/フォルダーを **ID で一意に識別する ID ベース** のストレージである（Google Drive と同型）。
+> 本仕様の各所でこの差異が現れる。
+
+---
+
+## 1. ファイルシステムの構成要素
+
+### 1.1 ドメインモデル
+
+`src/infrastructure/box_filesystem.rs` および `box_filesystem/` 配下に定義される主要型:
+
+| 型 | 用途 |
+| --- | --- |
+| `BoxFileSystem` | `FileSystem` / `WritableFileSystem` トレイトの実装本体。`auth_service` / `reqwest::Client` / `base_url` を保持 |
+| `BoxWriter` | アップロードの `Write` 実装（Simple multipart / chunked upload セッションを内包） |
+
+REST API レスポンスのデシリアライズに使用する内部 serde 型（`box_filesystem/models.rs`）:
+
+| 型 | 用途 |
+| --- | --- |
+| `BoxEntry` | ファイル/フォルダーのメタデータ（`type`, `id`, `name`, `size`, `modified_at`, `parent`） |
+| `BoxFolderItems` | `{ "entries": [...], "total_count", "offset", "limit" }` の一覧レスポンス |
+| `BoxUploadResult` | simple upload の `{ "entries": [file] }` レスポンス |
+| `BoxUploadSession` | chunked upload セッション（`id`, `part_size`, `session_endpoints`） |
+| `BoxUploadSessionEndpoints` | パート PUT / commit の実 URL（`upload_part`, `commit`） |
+
+`BoxEntry::to_file_item()` が `BoxEntry` を内部 `FileItem` に変換する。フォルダー判定は
+`type == "folder"` で行う。
+
+### 1.2 ベース URL
+
+| 用途 | URL |
+| --- | --- |
+| Content API（一覧・メタデータ・作成・更新・削除・コピー・移動） | `https://api.box.com/2.0` |
+| アップロード（simple / chunked） | `https://upload.box.com/api/2.0` |
+
+既定値は `https://api.box.com/2.0`。テスト時は `with_base_url()` で差し替え可能。アップロード用
+ベース URL は `upload_base()` が `api.box.com/2.0` → `upload.box.com/api/2.0` の置換で導出する
+（テストではモックサーバー URL のため置換は no-op となり同一サーバーへ向かう）。
+
+---
+
+## 2. VirtualPath::Box
+
+### 2.1 パス表現
+
+`src/domain/virtual_path.rs` に定義される Box パス表現:
+
+```rust
+VirtualPath::Box {
+    segments: Vec<(String, String)>,  // (item_id, display_name) のチェーン
+}
+```
+
+各セグメントは `(item_id, 表示名)` のタプルで、ルートから現在地までの経路を保持する。
+
+```text
+ルート:        [("0", "Box")]
+ネストパス:    [("0", "Box"), ("folder_id_1", "フォルダ1"), ("file_id_2", "メモ.txt")]
+```
+
+> [!NOTE]
+> `segments` は「どの親をたどって現在地に来たか」を記録する**包み紙**に過ぎない。FileSystem 操作で
+> 実際に意味を持つのは**末尾セグメントの `item_id`** のみ。`to_fs_path()` / `to_path_buf()` は末尾の ID
+> （未指定時は `"0"`）を返す。ルートフォルダーは特殊な物理パスではなく Box の予約 ID 文字列 `"0"` で表す。
+
+> [!NOTE]
+> Rust の `box` は予約語のため、バリアントは `VirtualPath::Box`、構造体は `BoxFileSystem`、モジュールは
+> `box_filesystem`、`AppConfig` のフィールドは `box_storage`（`#[serde(rename = "box")]` で toml セクションは
+> `[box]`）としている。
+
+### 2.2 正規 URL 形式（`box://`）
+
+`to_canonical_url()` は次の形式の文字列を返す（`display.rs`）:
+
+```text
+box://{id}:{name}/{id}:{name}/...
+例（ルート）:   box://0:Box
+例（ネスト）:   box://0:Box/folder_id_1:フォルダ1/file_id_2:メモ%2Etxt
+```
+
+- `id` と `name` は `:` で区切り、`name` は URL エンコードする
+- 後方互換として `:` を含まない `box://{id}` 形式（ID のみ）も受け付ける
+
+### 2.3 URL 判定・パース
+
+`parser.rs` は `box://` プレフィックスを検出して `VirtualPath::Box` にパースする。`/` でセグメントに
+分割し、各セグメントを `id:name`（`name` はデコード）または `id` のみとして解釈する。空（`box://`）は
+ルート `[("0", "Box")]` にフォールバックする。
+
+### 2.4 パス操作
+
+| 操作 | 動作 |
+| --- | --- |
+| `to_canonical_url()` | 上記 `box://...` 形式を返す |
+| `address_bar_path()` | 各セグメントの表示名を `/` で連結した人間可読パス（例 `Box/フォルダ1`） |
+| `parent()` | `segments.len() <= 1` なら `None`、それ以外は末尾セグメントを除去 |
+| `box_child(id, name)` | `segments` に `(id, name)` を追加した子パスを返す（一覧/ナビ時に ID チェーンを保つ） |
+| `file_name()` | 末尾セグメントの表示名（未設定時は ID または `"Box"`） |
+| `normalize()` | `.` / `..` の概念がないため no-op（自身を複製して返す） |
+
+> [!NOTE]
+> アドレスバーや移動ダイアログには `address_bar_path()` の人間可読パス（例 `Box/フォルダ1`）が表示・入力
+> される。これを ID チェーン付き `VirtualPath::Box` へ戻すため、`keyboard/navigation.rs` の
+> `resolve_cloud_display_path`（Google Drive と共通）が「完全一致・祖先・直下の子（子は list view の
+> 名前→id で解決）」を逆引きする。
+
+---
+
+## 3. アクセス方法
+
+### 3.0 認証情報の登録（Bring-your-own credentials）
+
+Box 連携は **Bring-your-own credentials 方式**である。ユーザーが自分の Box Developer Console で作成した
+OAuth 2.0 アプリの `client_id` / `client_secret` を Nextfiler に登録して利用する。
+
+> [!IMPORTANT]
+> Box の OAuth 2.0 は **confidential client（`client_secret` 必須）** であり、**PKCE 非対応**（authorize に
+> `code_challenge` パラメータが定義されていない）。信頼は `client_secret` で担保する。Dropbox の PKCE 移行
+> （secret 廃止）とは逆で、Google Drive と同じく公式 secret を**同梱しない**。配布バイナリ・公開ソースに Box の
+> `client_secret` は含まれない。
+
+#### セットアップ手順
+
+1. [Box Developer Console](https://app.box.com/developers/console) で **カスタムアプリ** を新規作成する。
+2. 認証方式は **「ユーザー認証 (OAuth 2.0)」** を選択する（JWT / Client Credentials は不可）。
+3. 構成（Configuration）タブで:
+   - **OAuth 2.0 リダイレクト URI** に `http://localhost:48485` を追加する。
+   - **アプリケーションスコープ** で「すべてのファイルとフォルダーの読み取り/書き込み」（`root_readwrite` 相当）を有効化する。
+   - 変更を保存する。
+4. `client_id` / `client_secret` を取得する。
+5. Nextfiler の **設定ダイアログ → 「Box」** カテゴリで `client_id` / `client_secret` を入力して OK する。
+   設定は再起動なしで即時反映される（`AuthService` の config を差し替え）。
+
+> [!IMPORTANT]
+> **リダイレクト URI はポートまで完全一致**で照合される。Box には Google のような「localhost ならポート
+> 任意」の特例が無いため、Nextfiler は Box 用に**固定ポート `48485`** を使用する
+> （`oauth_token_provider.rs` の `bind_addr`、Dropbox と同方式）。Developer Console には必ず
+> `http://localhost:48485` を登録すること。
+>
+> また、**Enterprise 管理アカウントでは管理者のセキュリティポリシーにより `http://localhost` 形式の
+> リダイレクト URI 登録が拒否される**ことがある（保存時にエラーになる）。その場合は管理者にポリシー緩和を
+> 依頼するか、個人の Box 開発者アカウントでアプリを作成する。
+
+#### 保存形式
+
+| 項目 | 保存先 |
+| --- | --- |
+| `client_id` | `config.toml` の `[box]`（公開識別子のため平文） |
+| `client_secret` | DPAPI 暗号化ファイル `<data_dir>/nextfiler/box_client_secret.dat`（**config.toml には書かない**） |
+| アクセストークン / リフレッシュトークン | DPAPI 暗号化ファイル（`box_token.dat`） |
+
+> [!NOTE]
+> 旧バージョンで `config.toml` の `[box]` に平文の `client_secret` を記載していた場合は、起動時に自動で
+> DPAPI ストアへ移行し、`config.toml` からは除去される
+> (`dpapi_secret_store::resolve_or_migrate_box_secret`)。
+
+未登録（`client_id` または `client_secret` が欠落）の状態で Box ログイン／`box://` への遷移を行うと、
+設定ダイアログへ誘導する案内が表示され、ブラウザ認証は開始されない（`AuthConfig::is_ready()` が `false`）。
+
+### 3.1 アドレスバー入力
+
+```text
+box://
+box://0:Box
+box://folder_id_1:フォルダ1
+Box/フォルダ1            # 人間可読の表示パス（resolve_cloud_display_path が逆解決）
+```
+
+### 3.2 認証済みセッション
+
+- メニュー「ネットワーク → Box ログイン」で OAuth 2.0 認証を実行
+- 認証成功後、`AuthService` がアクセストークンを保持し、トークンリフレッシュタイマーを開始
+- `Navigator`（`filesystem_router`）は `VirtualPath::Box` への遷移時に `BoxFileSystem` を構築
+- 各 API 呼び出し直前に `get_token()` でトークンを取得し、`Authorization: Bearer {token}` を付与する
+
+---
+
+## 4. ファイルシステムのブラウズ
+
+### 4.1 一覧の取得
+
+```text
+GET /folders/{folder_id}/items?fields=id,name,type,size,modified_at&limit=1000&offset={offset}
+```
+
+- `fields`: `id,name,type,size,modified_at`
+- `limit=1000`（Box の上限）
+
+### 4.2 レスポンスのマッピング
+
+| Box API フィールド | `FileItem` フィールド | 備考 |
+| --- | --- | --- |
+| `name` | `name` | ファイル/フォルダー名 |
+| `size` | `size` | バイト数（フォルダー等は省略され `0`） |
+| `type` | `file_type` | `"folder"` → `Directory`、その他 → `File` |
+| `modified_at` | `last_modified` | RFC 3339（オフセット付き）→ `SystemTime` 変換 |
+| `id` | `path` (PathBuf) | `box://{id}` 形式で格納し、後続操作にそのまま渡せるようにする |
+
+> [!NOTE]
+> 一覧から返す各アイテムの `path` は `box://{id}` 形式（ID のみ）。コピー/削除/リネーム時はこの形式の
+> まま渡ってくるため、API 呼び出し前に `extract_file_id` でスキームを剥がして ID を取り出す。
+
+### 4.3 ページネーション
+
+`offset` ベースのページネーション。`offset + len(entries) >= total_count` になるか `entries` が空になる
+まで `offset` を進めて全アイテムを収集してから返す。
+
+### 4.4 メタデータ取得とフォルダー/ファイルの判別
+
+Box は ID だけでは file/folder を判別できず取得エンドポイントが分かれるため、まず `GET /folders/{id}` を
+試し、`404` の場合は `GET /files/{id}` を試す（`fetch_entry`）。この「folders → files の 404 フォールバック」
+パターンは rename / delete / copy でも種別判別に用いる。
+
+---
+
+## 5. ファイル操作
+
+`BoxFileSystem` は `FileSystem` / `WritableFileSystem` トレイトを実装する。
+
+### 5.1 実装状況
+
+| 操作 | メソッド | 状態 | Box REST API |
+| --- | --- | --- | --- |
+| 一覧取得 | `list_directory` | ✅ 実装済 | `GET /folders/{id}/items` |
+| 存在確認 | `exists` | ✅ 実装済 | `GET /folders\|files/{id}` |
+| アイテム取得 | `get_item` | ✅ 実装済 | `GET /folders\|files/{id}` |
+| ダウンロード | `open_read` | ✅ 実装済 | `GET /files/{id}/content`（302 追従） |
+| アップロード | `open_write` | ✅ 実装済 | `POST /files/{id}/content`（simple） / upload session（chunked） |
+| リネーム | `rename` | ✅ 実装済 | `PUT /files\|folders/{id}` `{ "name": ... }` |
+| 削除 | `delete_items` | ✅ 実装済 | `DELETE /files/{id}` ／ `DELETE /folders/{id}?recursive=true` |
+| コピー | `copy_items` | ✅ 実装済 | `POST /files\|folders/{id}/copy` |
+| 移動 | `move_items` | ✅ 実装済 | `PUT /files\|folders/{id}` `{ "parent": { "id": ... } }` |
+| 複製 | `duplicate_item` | ✅ 実装済 | `POST /files\|folders/{id}/copy`（ラッパー） |
+| フォルダー作成 | `create_dir` | ✅ 実装済 | `POST /folders` `{ name, parent }` |
+| ファイル作成 | `create_file` | ✅ 実装済 | 空ファイルの simple upload（`POST /files/content`） |
+| タイムスタンプ変更 | `update_timestamps` | ⚠️ 部分対応 | `PUT /files/{id}` `{ "content_modified_at": ... }`（更新日時のみ） |
+| 属性変更 | `set_attributes` | ❌ 非サポート | （`AppError::Unsupported`） |
+
+### 5.2 create-before-write
+
+`requires_create_before_write()` が `true` を返す。Box にはメタデータのみのファイル作成エンドポイントが
+無いため、`create_file()` で**空ファイルを simple upload** して**実 ID を取得**し、その後 `open_write()` が
+その ID へ**新バージョン**をアップロードする（Google Drive と同パターン）。
+
+### 5.3 ダウンロード（`open_read`）
+
+`GET /files/{id}/content` を呼び、`302` リダイレクト（実体の配信 URL）を追従してストリーミング受信する。
+
+### 5.4 アップロード（`open_write`）
+
+`BoxWriter` はサイズに応じて戦略を切り替える（閾値は writer 内定数 `CHUNK_THRESHOLD = 20 MiB`）:
+
+| サイズ | 戦略 | API |
+| --- | --- | --- |
+| ≤ 20 MiB / 不明 | **Simple multipart** | `POST /files/{id}/content`（`attributes` + `file` の multipart） |
+| > 20 MiB | **Chunked upload session** | `POST /files/{id}/upload_sessions` → 各パート `PUT` → `commit` |
+
+- **simple**: multipart/form-data に `attributes`（JSON）と `file` パートを送る。新バージョンでは
+  `attributes` は空オブジェクト `{}`、新規作成では `{ name, parent }` を入れる。`attributes` パートは
+  Box が必須とするため省略しない。
+- **chunked**: `file_size` を指定してセッションを作成し、レスポンスの `part_size` 単位でパートを送る。
+  各パート PUT には `Digest: sha=<base64(SHA-1(part))>` と `Content-Range` を付け、レスポンスの `part`
+  オブジェクトを収集する。全パート送信後、`commit` に全パート配列と全体の `Digest: sha=<base64(SHA-1(file))>`
+  を送って確定する。
+- パート PUT / commit の URL は**自前で組み立てず、セッション作成レスポンスの `session_endpoints` を使う**
+  （リージョン等で upload ホストが変わり得るため）。
+- chunked はセッション作成時に総サイズが必須のため、**サイズ不明時は simple にフォールバック**する。
+- `write()` は ACK 待ちでバックプレッシャーをかけ、実アップロード速度に律速。
+- チャンク失敗時は最大 `MAX_CHUNK_RETRIES = 3` 回リトライ。
+
+> [!NOTE]
+> chunked upload は共有の `ChunkUploader`（`chunk_uploader.rs`）にオーケストレーションを委譲する。
+> Box 固有の commit を表現するため、`ChunkUploadStrategy` に **既定 no-op の `finalize()` フック**を追加し、
+> `BoxChunkStrategy::finalize()` が commit を行う。Microsoft Graph / Google Drive は最終チャンクの
+> レスポンスで確定するため `finalize()` の既定実装（no-op）をそのまま使い、挙動は変わらない。
+
+### 5.5 リネーム / 移動 / コピー / 削除
+
+- **リネーム**: `PUT /files/{id}` `{ "name": ... }`。`404` なら `/folders/{id}` を試す。
+- **移動**: `PUT /files\|folders/{id}` `{ "parent": { "id": dest } }`（親 ID の付け替え。Box は単一親）。
+- **コピー**: `POST /files\|folders/{id}/copy` `{ "parent": { "id": dest }, "name"? }`。
+- **削除**: ファイルは `DELETE /files/{id}`、フォルダーは `DELETE /folders/{id}?recursive=true`。
+  files を試し `404` なら folders（recursive）へフォールバックする。
+
+### 5.6 進捗監視
+
+コピー/移動/削除はアイテム単位（`processed_items / total_items`）で進捗を報告する。`box://{id}` パスからは
+実名を復元できないため、進捗 UI には呼び出し元が渡した表示名（`names`）を優先して用いる。
+
+### 5.7 ローカル ↔ Box 間の操作
+
+`open_read` / `open_write` を通じてクロス FS コピーが可能。`job_manager::cross_fs_copy_items` が
+ソース側 `open_read`・デスティネーション側 `open_write` を組み合わせてストリーミング転送する。
+20 MiB 超のファイルは chunked upload セッション経由で送られる。
+
+---
+
+## 6. 非同期とスレッドの設計
+
+`FileSystem` / `WritableFileSystem` の同期シグネチャから内部の async 実装を呼ぶため、
+`infrastructure/async_utils.rs` の `block_on_async` を用いる:
+
+- Tokio コンテキストが存在する場合: `std::thread::scope` で別スレッドを建てて `rt.block_on()`（デッドロック回避）
+- 存在しない場合: `new_current_thread` で新規ランタイムを生成して実行
+
+chunked upload のバックグラウンドタスクは既存の Tokio ランタイム上（または `open_write` 内で生成した
+専用ランタイム上）で動作し、`write()`/`flush()` とは mpsc + ACK チャネルで連携する。
+
+---
+
+## 7. エラーハンドリング
+
+### 7.1 エラー型
+
+`AppError::BoxError(String)` — Box 関連の全エラーを包括。
+
+| エラー場面 | 返却型 |
+| --- | --- |
+| トークン無効（HTTP 401） | `AppError::Unauthorized` |
+| HTTP / ネットワーク / JSON パース失敗 | `AppError::BoxError` |
+| 属性変更 | `AppError::Unsupported` |
+| キャンセル | `AppError::OperationCancelled` |
+
+---
+
+## Appendix: REST API エンドポイント一覧
+
+ベース URL: `https://api.box.com/2.0`（アップロードのみ `https://upload.box.com/api/2.0`）
+
+| 操作 | メソッド | エンドポイント | 主なパラメータ |
+| --- | --- | --- | --- |
+| 一覧取得 | GET | `/folders/{id}/items` | `fields`, `limit`, `offset` |
+| メタデータ取得（フォルダー） | GET | `/folders/{id}` | `fields` |
+| メタデータ取得（ファイル） | GET | `/files/{id}` | `fields` |
+| ダウンロード | GET | `/files/{id}/content` | （302 追従） |
+| フォルダー作成 | POST | `/folders` | body: `{ name, parent: { id } }` |
+| アップロード（simple） | POST | `{upload}/files/content` ／ `{upload}/files/{id}/content` | multipart: `attributes` + `file` |
+| アップロードセッション作成 | POST | `{upload}/files/{id}/upload_sessions` | body: `{ file_size }` |
+| パートアップロード | PUT | `{session_endpoints.upload_part}` | `Digest`, `Content-Range` |
+| アップロード確定 | POST | `{session_endpoints.commit}` | `Digest`, body: `{ parts }` |
+| リネーム / 移動 | PUT | `/files\|folders/{id}` | body: `{ name }` / `{ parent: { id } }` |
+| コピー | POST | `/files\|folders/{id}/copy` | body: `{ parent: { id }, name? }` |
+| 削除（ファイル） | DELETE | `/files/{id}` | — |
+| 削除（フォルダー） | DELETE | `/folders/{id}` | `recursive=true` |
+| タイムスタンプ更新 | PUT | `/files/{id}` | body: `{ content_modified_at }` |
+
+OAuth 2.0 エンドポイント:
+
+| 用途 | URL |
+| --- | --- |
+| authorize | `https://account.box.com/api/oauth2/authorize` |
+| token | `https://api.box.com/oauth2/token` |
+| redirect（固定） | `http://localhost:48485` |
+| スコープ | `root_readwrite` |
