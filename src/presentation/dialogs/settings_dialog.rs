@@ -30,6 +30,7 @@ pub mod layout;
 pub mod panel_appearance;
 pub mod panel_bookmark;
 pub mod panel_box;
+pub mod panel_cloud;
 pub mod panel_display;
 pub mod panel_font;
 pub mod panel_google_drive;
@@ -65,6 +66,7 @@ struct DialogState {
     hwnd_gd_client_secret: HWND,
     hwnd_box_client_id: HWND,
     hwnd_box_client_secret: HWND,
+    cloud_checks: panel_cloud::CloudChecks,
 }
 
 impl DialogState {
@@ -122,6 +124,7 @@ impl DialogState {
         HWND,
         HWND,
         HWND,
+        panel_cloud::CloudChecks,
     )> {
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
@@ -231,6 +234,12 @@ impl DialogState {
             TVI_ROOT,
             8,
         );
+        Self::insert_tree_node(
+            hwnd_tree,
+            &crate::fl!("dialog-settings-category-cloud"),
+            TVI_ROOT,
+            9,
+        );
 
         unsafe {
             SendMessageW(
@@ -275,6 +284,8 @@ impl DialogState {
         let (hwnd_box_client_id, hwnd_box_client_secret) =
             panel_box::create(hwnd_panels[8], h_font, dpi, &config)?;
 
+        let cloud_checks = panel_cloud::create(hwnd_panels[9], h_font, dpi, &config)?;
+
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         DialogHelper::create_ok_cancel_buttons(
             window,
@@ -303,6 +314,7 @@ impl DialogState {
             hwnd_gd_client_secret,
             hwnd_box_client_id,
             hwnd_box_client_secret,
+            cloud_checks,
         ))
     }
 
@@ -373,6 +385,7 @@ impl DialogHandler for DialogState {
                 hwnd_gd_client_secret,
                 hwnd_box_client_id,
                 hwnd_box_client_secret,
+                cloud_checks,
             )) => {
                 self.hwnd_tree = hwnd_tree;
                 self.hwnd_panels = hwnd_panels;
@@ -390,6 +403,7 @@ impl DialogHandler for DialogState {
                 self.hwnd_gd_client_secret = hwnd_gd_client_secret;
                 self.hwnd_box_client_id = hwnd_box_client_id;
                 self.hwnd_box_client_secret = hwnd_box_client_secret;
+                self.cloud_checks = cloud_checks;
 
                 let bm_panel = self.hwnd_panels[6];
                 let old_proc = unsafe {
@@ -509,6 +523,33 @@ impl DialogHandler for DialogState {
                 if let Err(e) = result {
                     log::error!("Failed to persist Box client_secret: {e}");
                 }
+            }
+
+            // クラウドサービスの有効/無効（#639）。各 *Config の enabled へ反映する。
+            // config 構造体が未生成のサービスは unwrap_or_default で生成してから設定する。
+            {
+                let (sp_on, od_on, gd_on, db_on, box_on) =
+                    panel_cloud::read_values(&self.cloud_checks);
+
+                let mut sp = config.sharepoint.clone().unwrap_or_default();
+                sp.enabled = Some(sp_on);
+                config.sharepoint = Some(sp);
+
+                let mut od = config.onedrive.clone().unwrap_or_default();
+                od.enabled = Some(od_on);
+                config.onedrive = Some(od);
+
+                let mut gd2 = config.google_drive.clone().unwrap_or_default();
+                gd2.enabled = Some(gd_on);
+                config.google_drive = Some(gd2);
+
+                let mut db = config.dropbox.clone().unwrap_or_default();
+                db.enabled = Some(db_on);
+                config.dropbox = Some(db);
+
+                let mut box2 = config.box_storage.clone().unwrap_or_default();
+                box2.enabled = Some(box_on);
+                config.box_storage = Some(box2);
             }
 
             if let Err(e) = self.config_store.save(&config) {
@@ -633,6 +674,11 @@ impl DialogHandler for DialogState {
                 ],
                 new_font,
             );
+            DialogHelper::apply_font_to_controls(
+                self.hwnd_panels[9],
+                &panel_cloud::ALL_IDS,
+                new_font,
+            );
             if let Some(old) = self.owned_font.replace(new_font) {
                 unsafe {
                     let _ = DeleteObject(old.into());
@@ -705,6 +751,7 @@ impl DialogHandler for DialogState {
             self.hwnd_box_client_secret,
             dpi,
         );
+        panel_cloud::reposition(self.hwnd_panels[9], dpi);
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         unsafe {
@@ -790,6 +837,7 @@ impl SettingsDialog {
             hwnd_gd_client_secret: HWND(null_mut()),
             hwnd_box_client_id: HWND(null_mut()),
             hwnd_box_client_secret: HWND(null_mut()),
+            cloud_checks: panel_cloud::CloudChecks::null(),
         }));
 
         let state_ptr = Rc::into_raw(state.clone());

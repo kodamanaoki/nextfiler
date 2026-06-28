@@ -45,6 +45,9 @@ mode = "system"
 # tenant_id は未設定・空だと "common"（マルチテナント）で動作します。
 # 特定テナントへ固定したいときだけ GUID または ドメインを指定してください。
 # tenant_id = "common"
+# enabled を false にすると左ペインのツリーから SharePoint を隠します
+# （未設定は有効）。設定ダイアログの「クラウド」からも切り替えられます。
+# enabled = false
 
 # OneDrive
 # OneDrive for Business は [sharepoint] と同じ Azure テナントで認証するため、
@@ -53,6 +56,7 @@ mode = "system"
 [onedrive]
 # client_id = "YOUR_AZURE_APP_CLIENT_ID"
 # tenant_id = "common"
+# enabled = false  # 左ペインから OneDrive を隠す（未設定は有効）
 
 # Google Drive（Bring-your-own credentials）
 # GCP プロジェクトで発行した OAuth クライアントの client_id を設定します。
@@ -61,6 +65,7 @@ mode = "system"
 # DPAPI で暗号化したファイルに保存されます。
 [google_drive]
 # client_id = "YOUR_GOOGLE_OAUTH_CLIENT_ID.apps.googleusercontent.com"
+# enabled = false  # 左ペインから Google Drive を隠す（未設定は有効）
 
 # Dropbox（パブリッククライアント + PKCE）
 # App Console で取得した App key を client_id に設定します。
@@ -69,6 +74,7 @@ mode = "system"
 # 使われます。空文字 "" は既定へフォールバックしないため設定しないでください。
 [dropbox]
 # client_id = "YOUR_DROPBOX_APP_KEY"
+# enabled = false  # 左ペインから Dropbox を隠す（未設定は有効）
 
 # Box（Bring-your-own credentials）
 # Box の OAuth 2.0 は confidential client（client_secret 必須）で PKCE 非対応のため、
@@ -81,6 +87,7 @@ mode = "system"
 # 固定ポート 48485 を使用します）。
 [box]
 # client_id = "YOUR_BOX_CLIENT_ID"
+# enabled = false  # 左ペインから Box を隠す（未設定は有効）
 
 # --- 登録フォルダー（ブックマーク） ----------------------------------------
 # 個人データのためこのサンプルには含めていません。アプリ上の「登録フォルダー」

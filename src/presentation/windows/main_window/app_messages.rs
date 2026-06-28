@@ -902,13 +902,13 @@ pub unsafe fn handle(
             use crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH;
             use crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH;
             let item_map = &state.ui.tree_view_state.item_map;
-            let any = |pred: &dyn Fn(&VirtualPath) -> bool| item_map.values().any(|v| pred(v));
-            let cur_sp = any(&|v| {
-                matches!(v, VirtualPath::Physical(p) if p.as_os_str() == SHAREPOINT_ROOT_PATH)
-            });
-            let cur_od = any(&|v| {
-                matches!(v, VirtualPath::Physical(p) if p.as_os_str() == ONEDRIVE_ROOT_PATH)
-            });
+            let any = |pred: &dyn Fn(&VirtualPath) -> bool| item_map.values().any(pred);
+            let cur_sp = any(
+                &|v| matches!(v, VirtualPath::Physical(p) if p.as_os_str() == SHAREPOINT_ROOT_PATH),
+            );
+            let cur_od = any(
+                &|v| matches!(v, VirtualPath::Physical(p) if p.as_os_str() == ONEDRIVE_ROOT_PATH),
+            );
             let cur_gd = any(&|v| matches!(v, VirtualPath::GoogleDrive { .. }));
             let cur_db = any(&|v| matches!(v, VirtualPath::Dropbox { .. }));
             let cur_box = any(&|v| matches!(v, VirtualPath::Box { .. }));
