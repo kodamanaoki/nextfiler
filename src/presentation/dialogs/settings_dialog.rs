@@ -222,23 +222,30 @@ impl DialogState {
             TVI_ROOT,
             6,
         );
+        // クラウド（親）配下に「有効/無効」「Google Drive」「Box」の 3 ページを並べる。
+        let h_cloud = Self::insert_tree_node(
+            hwnd_tree,
+            &crate::fl!("dialog-settings-category-cloud"),
+            TVI_ROOT,
+            9,
+        );
+        Self::insert_tree_node(
+            hwnd_tree,
+            &crate::fl!("dialog-settings-category-cloud-storage"),
+            h_cloud,
+            10,
+        );
         Self::insert_tree_node(
             hwnd_tree,
             &crate::fl!("dialog-settings-category-google-drive"),
-            TVI_ROOT,
+            h_cloud,
             7,
         );
         Self::insert_tree_node(
             hwnd_tree,
             &crate::fl!("dialog-settings-category-box"),
-            TVI_ROOT,
+            h_cloud,
             8,
-        );
-        Self::insert_tree_node(
-            hwnd_tree,
-            &crate::fl!("dialog-settings-category-cloud"),
-            TVI_ROOT,
-            9,
         );
 
         unsafe {
@@ -253,6 +260,12 @@ impl DialogState {
                 TVM_EXPAND,
                 Some(WPARAM(TVE_EXPAND.0 as usize)),
                 Some(LPARAM(h_appearance.0)),
+            );
+            SendMessageW(
+                hwnd_tree,
+                TVM_EXPAND,
+                Some(WPARAM(TVE_EXPAND.0 as usize)),
+                Some(LPARAM(h_cloud.0)),
             );
             SendMessageW(
                 hwnd_tree,
@@ -284,7 +297,8 @@ impl DialogState {
         let (hwnd_box_client_id, hwnd_box_client_secret) =
             panel_box::create(hwnd_panels[8], h_font, dpi, &config)?;
 
-        let cloud_checks = panel_cloud::create(hwnd_panels[9], h_font, dpi, &config)?;
+        // パネル 9 は「クラウド」親（グルーピング・空パネル）。トグルは子パネル 10。
+        let cloud_checks = panel_cloud::create(hwnd_panels[10], h_font, dpi, &config)?;
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         DialogHelper::create_ok_cancel_buttons(
@@ -675,7 +689,7 @@ impl DialogHandler for DialogState {
                 new_font,
             );
             DialogHelper::apply_font_to_controls(
-                self.hwnd_panels[9],
+                self.hwnd_panels[10],
                 &panel_cloud::ALL_IDS,
                 new_font,
             );
@@ -751,7 +765,7 @@ impl DialogHandler for DialogState {
             self.hwnd_box_client_secret,
             dpi,
         );
-        panel_cloud::reposition(self.hwnd_panels[9], dpi);
+        panel_cloud::reposition(self.hwnd_panels[10], dpi);
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         unsafe {
