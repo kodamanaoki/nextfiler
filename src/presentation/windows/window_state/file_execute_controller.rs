@@ -47,6 +47,18 @@ impl FileExecuteController {
                                     VirtualPath::from_string(&path.to_string_lossy())
                                 })
                         }
+                        // Box も ID チェーン方式のため、box://{id} を親 segments に表示名つきで
+                        // 連結する（ダブルクリック経路と同じ変換。Physical に落とすと id 喪失）。
+                        VirtualPath::Box { .. } => {
+                            let file_id_cow = path.to_string_lossy();
+                            let file_id = file_id_cow
+                                .strip_prefix("box://")
+                                .unwrap_or(&file_id_cow)
+                                .to_string();
+                            current_path.box_child(&file_id, &name).unwrap_or_else(|| {
+                                VirtualPath::from_string(&path.to_string_lossy())
+                            })
+                        }
                         _ => VirtualPath::from_physical(path.clone()),
                     };
                     // 非同期ナビゲーション（旧 set_path + refresh_pane を 1 回で）。

@@ -76,8 +76,9 @@ mode = "system"
 # 既定値は無く、設定しない限り Box は未構成（ログイン不可）のままです。
 # client_secret は config.toml には書きません。設定ダイアログから入力すると
 # DPAPI で暗号化したファイルに保存されます。
-# Developer Console には redirect URI として "http://localhost" を登録してください
-# （Box は localhost のループバックに限り任意ポートの http を許可します）。
+# Developer Console には redirect URI として "http://localhost:48485" を登録してください
+# （Box は redirect URI をポート含め完全一致で照合するため、Nextfiler は Box 用に
+# 固定ポート 48485 を使用します）。
 [box]
 # client_id = "YOUR_BOX_CLIENT_ID"
 

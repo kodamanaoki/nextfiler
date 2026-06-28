@@ -17,10 +17,11 @@ const RES_M365: u16 = 110;
 const RES_ODP: u16 = 108;
 const RES_GD: u16 = 109;
 const RES_DROPBOX: u16 = 111;
+const RES_BOX: u16 = 112;
 
 /// 管理するクラウドサービス数（= ステータスバーに並ぶアイコン数）。
 /// 配列サイズ・描画ループ・必要幅算出の基準とする単一の真実。
-const ICON_COUNT: usize = 4;
+const ICON_COUNT: usize = 5;
 
 const ICON_SIZE_DIP: f32 = 16.0;
 const ICON_GAP: i32 = 4;
@@ -29,7 +30,7 @@ const ICON_MARGIN_RIGHT: i32 = 5;
 const ICON_MARGIN_LEFT: i32 = 10;
 
 /// ステータスバー右端に表示するクラウドサービス接続状態アイコン。
-/// [0]=M365, [1]=OneDrive Personal, [2]=Google Drive, [3]=Dropbox の順で管理する。
+/// [0]=M365, [1]=OneDrive Personal, [2]=Google Drive, [3]=Dropbox, [4]=Box の順で管理する。
 pub struct CloudStatusIcons {
     status_bar: HWND,
     icons: [Option<HICON>; ICON_COUNT],
@@ -85,6 +86,7 @@ impl CloudStatusIcons {
             is_connected(services.onedrive_personal_auth_service.as_deref()),
             is_connected(services.google_drive_auth_service.as_deref()),
             is_connected(services.dropbox_auth_service.as_deref()),
+            is_connected(services.box_auth_service.as_deref()),
         ];
 
         let part_rect = unsafe { get_part_rect(self.status_bar, 1) };
@@ -177,6 +179,11 @@ impl CloudStatusIcons {
                 services.dropbox_auth_service.as_deref(),
                 |user| crate::fl!("status-dropbox-connected", user = user),
                 || crate::fl!("status-dropbox-connected-anonymous"),
+            ),
+            build_tooltip_text(
+                services.box_auth_service.as_deref(),
+                |user| crate::fl!("status-box-connected", user = user),
+                || crate::fl!("status-box-connected-anonymous"),
             ),
         ];
 
@@ -286,6 +293,7 @@ fn load_icons(size: u32) -> [Option<HICON>; ICON_COUNT] {
         ImageLoader::load_svg_as_hicon(RES_ODP, size, size).ok(),
         ImageLoader::load_svg_as_hicon(RES_GD, size, size).ok(),
         ImageLoader::load_svg_as_hicon(RES_DROPBOX, size, size).ok(),
+        ImageLoader::load_svg_as_hicon(RES_BOX, size, size).ok(),
     ]
 }
 

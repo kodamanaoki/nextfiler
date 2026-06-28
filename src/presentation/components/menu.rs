@@ -29,6 +29,8 @@ pub const IDM_NET_GD_LOGOUT: usize = 163;
 pub const IDM_CLOUD_MANAGE: usize = 164;
 pub const IDM_NET_DROPBOX_LOGIN: usize = 165;
 pub const IDM_NET_DROPBOX_LOGOUT: usize = 166;
+pub const IDM_NET_BOX_LOGIN: usize = 167;
+pub const IDM_NET_BOX_LOGOUT: usize = 168;
 pub const IDM_HELP_ABOUT: usize = 191;
 
 // Context Menu Specific IDs
@@ -75,6 +77,7 @@ pub fn create_menu(window: HWND) -> Result<(), windows::core::Error> {
             )
             .add_item(IDM_NET_GD_LOGIN, &crate::fl!("menu-google-drive-login"))
             .add_item(IDM_NET_DROPBOX_LOGIN, &crate::fl!("menu-dropbox-login"))
+            .add_item(IDM_NET_BOX_LOGIN, &crate::fl!("menu-box-login"))
             .add_separator()
             .add_item(IDM_CLOUD_MANAGE, &crate::fl!("menu-cloud-manage"));
         builder = builder.add_submenu(net_menu, &crate::fl!("menu-network"));

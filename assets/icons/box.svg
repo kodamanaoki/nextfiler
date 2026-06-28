@@ -1,0 +1,9 @@
+<svg width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Box">
+  <!-- Isometric cube in Box brand blue -->
+  <!-- Top face -->
+  <polygon points="8,1 15,4.5 8,8 1,4.5" fill="#0061D5"/>
+  <!-- Left face -->
+  <polygon points="1,4.5 8,8 8,15 1,11.5" fill="#0050B0"/>
+  <!-- Right face -->
+  <polygon points="15,4.5 8,8 8,15 15,11.5" fill="#0061D5"/>
+</svg>

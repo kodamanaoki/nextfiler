@@ -21,9 +21,9 @@ pub unsafe fn handle(
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
     use crate::presentation::components::menu::{
-        IDM_NET_DROPBOX_LOGIN, IDM_NET_DROPBOX_LOGOUT, IDM_NET_GD_LOGIN, IDM_NET_GD_LOGOUT,
-        IDM_NET_M365_LOGIN, IDM_NET_M365_LOGOUT, IDM_NET_ODP_LOGIN, IDM_NET_ODP_LOGOUT,
-        IDM_TOGGLE_REGISTERED_FOLDER,
+        IDM_NET_BOX_LOGIN, IDM_NET_BOX_LOGOUT, IDM_NET_DROPBOX_LOGIN, IDM_NET_DROPBOX_LOGOUT,
+        IDM_NET_GD_LOGIN, IDM_NET_GD_LOGOUT, IDM_NET_M365_LOGIN, IDM_NET_M365_LOGOUT,
+        IDM_NET_ODP_LOGIN, IDM_NET_ODP_LOGOUT, IDM_TOGGLE_REGISTERED_FOLDER,
     };
     use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
@@ -210,6 +210,48 @@ pub unsafe fn handle(
                                 IDM_NET_DROPBOX_LOGOUT as u32,
                                 MF_BYCOMMAND | MF_STRING,
                                 IDM_NET_DROPBOX_LOGIN,
+                                windows::core::PCWSTR(wide_text.as_ptr()),
+                            );
+                        }
+                    }
+                }
+
+                // Box
+                if let Some(box_auth) = &state.services.box_auth_service {
+                    let is_box_auth = box_auth.is_authenticated().unwrap_or_else(|e| {
+                        log::error!("is_authenticated failed: {e}");
+                        false
+                    });
+                    let box_login_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_BOX_LOGIN as u32, MF_BYCOMMAND) };
+                    let box_logout_state =
+                        unsafe { GetMenuState(hmenu, IDM_NET_BOX_LOGOUT as u32, MF_BYCOMMAND) };
+
+                    if is_box_auth {
+                        if box_login_state != 0xFFFFFFFF {
+                            let text = crate::fl!("menu-box-logout");
+                            let wide_text: Vec<u16> =
+                                text.encode_utf16().chain(std::iter::once(0)).collect();
+                            unsafe {
+                                let _ = ModifyMenuW(
+                                    hmenu,
+                                    IDM_NET_BOX_LOGIN as u32,
+                                    MF_BYCOMMAND | MF_STRING,
+                                    IDM_NET_BOX_LOGOUT,
+                                    windows::core::PCWSTR(wide_text.as_ptr()),
+                                );
+                            }
+                        }
+                    } else if box_logout_state != 0xFFFFFFFF {
+                        let text = crate::fl!("menu-box-login");
+                        let wide_text: Vec<u16> =
+                            text.encode_utf16().chain(std::iter::once(0)).collect();
+                        unsafe {
+                            let _ = ModifyMenuW(
+                                hmenu,
+                                IDM_NET_BOX_LOGOUT as u32,
+                                MF_BYCOMMAND | MF_STRING,
+                                IDM_NET_BOX_LOGIN,
                                 windows::core::PCWSTR(wide_text.as_ptr()),
                             );
                         }

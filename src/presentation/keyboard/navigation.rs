@@ -105,6 +105,30 @@ impl KeyboardHandler {
                 return Some(LRESULT(0));
             }
 
+            // Box: 未ログイン時はログイン確認ダイアログを表示する
+            if matches!(virtual_path, VirtualPath::Box { .. })
+                && state.services.cloud_fs.box_storage().is_none()
+                && state.services.box_auth_service.is_some()
+            {
+                if DialogHelper::show_login_confirm(window, "Box")
+                    && let Some(auth) = state.services.box_auth_service.clone()
+                {
+                    state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        window.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "Box",
+                        WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR,
+                    );
+                }
+                return Some(LRESULT(0));
+            }
+
             // 表示形式 "Google Drive/..." → GD VirtualPath に変換（ログイン済み・未済共通）
             let virtual_path = if matches!(virtual_path, VirtualPath::Physical(_))
                 && state.services.google_drive_auth_service.is_some()
@@ -119,7 +143,7 @@ impl KeyboardHandler {
                         gd_root.clone()
                     } else {
                         let tab = state.ui.pane_manager.panes[active_idx].active_tab();
-                        let resolved = resolve_gd_display_path(
+                        let resolved = resolve_cloud_display_path(
                             &path_str,
                             tab.navigator.get_current_path(),
                             tab.list_view.as_deref(),
@@ -156,6 +180,65 @@ impl KeyboardHandler {
                         return Some(LRESULT(0));
                     }
                     gd_target
+                } else {
+                    virtual_path
+                }
+            } else {
+                virtual_path
+            };
+
+            // 表示形式 "Box/..." → Box VirtualPath に変換（GD と同方針。アドレスバーには
+            // address_bar_path() の人間可読パスが出るため、未変更 Enter でも解決できる必要がある）。
+            let virtual_path = if matches!(virtual_path, VirtualPath::Physical(_))
+                && state.services.box_auth_service.is_some()
+            {
+                let box_root = VirtualPath::Box {
+                    segments: vec![("0".into(), "Box".into())],
+                };
+                let box_root_display = box_root.address_bar_path();
+                let box_prefix = format!("{}/", box_root_display);
+                if path_str == box_root_display || path_str.starts_with(&box_prefix) {
+                    let box_target = if path_str == box_root_display {
+                        box_root.clone()
+                    } else {
+                        let tab = state.ui.pane_manager.panes[active_idx].active_tab();
+                        let resolved = resolve_cloud_display_path(
+                            &path_str,
+                            tab.navigator.get_current_path(),
+                            tab.list_view.as_deref(),
+                        );
+                        match resolved {
+                            Some(vp) => vp,
+                            None => {
+                                DialogHelper::show_error_message(
+                                    window,
+                                    &crate::fl!("error-invalid-path-title"),
+                                    &crate::fl!("error-invalid-path", message = path_str.as_str()),
+                                );
+                                return Some(LRESULT(0));
+                            }
+                        }
+                    };
+                    if state.services.cloud_fs.box_storage().is_none() {
+                        if DialogHelper::show_login_confirm(window, "Box")
+                            && let Some(auth) = state.services.box_auth_service.clone()
+                        {
+                            state.ui.tree_view_state.pending_cloud_nav = Some(box_target);
+                            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                            use crate::presentation::constants::msg::*;
+                            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                            AuthenticationOrchestrator::run_login(
+                                window.0 as isize,
+                                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                                auth,
+                                "Box",
+                                WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
+                                WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR,
+                            );
+                        }
+                        return Some(LRESULT(0));
+                    }
+                    box_target
                 } else {
                     virtual_path
                 }
@@ -396,15 +479,27 @@ impl KeyboardHandler {
                     candidate,
                     crate::domain::virtual_path::VirtualPath::Physical(_)
                 ) {
-                    let path_buf = PathBuf::from(&target_path);
-                    if path_buf.is_relative() {
-                        state.ui.pane_manager.panes[active_idx]
-                            .active_tab()
-                            .navigator
-                            .get_current_path()
-                            .join(&path_buf.to_string_lossy())
+                    // クラウド（GD / Box）表示中は "Box/Folder1" のような人間可読パスが
+                    // 入力され得る。ID チェーン付き VirtualPath へ逆解決を試みる。
+                    let tab = state.ui.pane_manager.panes[active_idx].active_tab();
+                    let cloud_resolved = resolve_cloud_display_path(
+                        &target_path,
+                        tab.navigator.get_current_path(),
+                        tab.list_view.as_deref(),
+                    );
+                    if let Some(vp) = cloud_resolved {
+                        vp
                     } else {
-                        candidate
+                        let path_buf = PathBuf::from(&target_path);
+                        if path_buf.is_relative() {
+                            state.ui.pane_manager.panes[active_idx]
+                                .active_tab()
+                                .navigator
+                                .get_current_path()
+                                .join(&path_buf.to_string_lossy())
+                        } else {
+                            candidate
+                        }
                     }
                 } else {
                     candidate
@@ -620,16 +715,23 @@ impl KeyboardHandler {
 /// - 祖先パス: current_path の segments を切り詰めて返す
 /// - 直接子パス: ビューのモデル (#625 単一ソース) から一致する FileItem の ID を使って返す
 /// - 解決不能: None（呼び出し元が gd_root にフォールバック）
-fn resolve_gd_display_path(
+// クラウド（Google Drive / Box）の表示パス文字列（例 "Box/Folder1"）を、ID チェーンを
+// 保持した VirtualPath へ解決する。current_path を基準に「完全一致・祖先・直下の子
+// （子は list view の名前→id で引く）」を解決する。GoogleDrive / Box 以外、または解決
+// できない場合は None。両者は ID チェーン構造が同一のため共通化している。
+fn resolve_cloud_display_path(
     path_str: &str,
     current_path: &VirtualPath,
     lv: Option<&dyn crate::presentation::components::specs::ListViewOperation>,
 ) -> Option<VirtualPath> {
-    let VirtualPath::GoogleDrive {
-        segments: current_segs,
-    } = current_path
-    else {
-        return None;
+    let (current_segs, scheme) = match current_path {
+        VirtualPath::GoogleDrive { segments } => (segments, "gdrive://"),
+        VirtualPath::Box { segments } => (segments, "box://"),
+        _ => return None,
+    };
+    let rebuild = |segs: Vec<(String, String)>| match current_path {
+        VirtualPath::GoogleDrive { .. } => VirtualPath::GoogleDrive { segments: segs },
+        _ => VirtualPath::Box { segments: segs },
     };
 
     // 完全一致
@@ -640,9 +742,7 @@ fn resolve_gd_display_path(
     // 祖先パス: target の "/" 区切り数が current より少ない
     let target_depth = path_str.split('/').count();
     if target_depth < current_segs.len() {
-        let candidate = VirtualPath::GoogleDrive {
-            segments: current_segs[..target_depth].to_vec(),
-        };
+        let candidate = rebuild(current_segs[..target_depth].to_vec());
         if candidate.address_bar_path() == path_str {
             return Some(candidate);
         }
@@ -650,8 +750,8 @@ fn resolve_gd_display_path(
 
     // 直接子パス: current_display + "/" で始まり、さらに "/" を含まない
     let current_display = current_path.address_bar_path();
-    let gd_prefix = format!("{}/", current_display);
-    if let Some(child_name) = path_str.strip_prefix(&gd_prefix)
+    let prefix = format!("{}/", current_display);
+    if let Some(child_name) = path_str.strip_prefix(&prefix)
         && !child_name.contains('/')
         && let Some(lv) = lv
     {
@@ -663,12 +763,12 @@ fn resolve_gd_display_path(
         });
         if let Some(raw_path) = child {
             let child_id = raw_path
-                .strip_prefix("gdrive://")
+                .strip_prefix(scheme)
                 .unwrap_or(&raw_path)
                 .to_string();
             let mut new_segs = current_segs.clone();
             new_segs.push((child_id, child_name.to_string()));
-            return Some(VirtualPath::GoogleDrive { segments: new_segs });
+            return Some(rebuild(new_segs));
         }
     }
 

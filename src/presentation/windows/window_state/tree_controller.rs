@@ -111,6 +111,12 @@ impl TreeController {
                 });
             }
 
+            if matches!(current_vpath, VirtualPath::Box { .. }) {
+                paths_to_expand.push(VirtualPath::Box {
+                    segments: vec![("0".into(), "Box".into())],
+                });
+            }
+
             paths_to_expand.reverse();
 
             // 非同期読み込みを起動したかどうか（起動した場合は完了後にリトライが必要）
@@ -462,6 +468,45 @@ impl TreeController {
             }
             return;
         }
+        // Box: item_map から VirtualPath::Box を取得してリスト
+        let box_fs_path = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&h_item)
+            .and_then(|vp| {
+                if matches!(vp, VirtualPath::Box { .. }) {
+                    Some(vp.to_fs_path())
+                } else {
+                    None
+                }
+            });
+        if let Some(fs_path) = box_fs_path {
+            if state.services.cloud_fs.box_storage().is_none() {
+                let confirmed =
+                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                        hwnd, "Box",
+                    );
+                if confirmed && let Some(auth) = state.services.box_auth_service.clone() {
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        hwnd.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "Box",
+                        WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR,
+                    );
+                }
+                return;
+            }
+            if let Some(fs) = state.services.cloud_fs.box_storage() {
+                Self::spawn_tree_expansion_job(state, h_item, fs, fs_path);
+            }
+            return;
+        }
         // ローカル / Shell パスのフォールバック
         let fs = if VirtualPath::is_shell_parsing_name(&path.to_string_lossy()) {
             state.services.shell_fs.clone()
@@ -522,14 +567,18 @@ impl TreeController {
             return;
         }
 
-        // Google Drive の場合は親 VirtualPath を直接取得する（name 情報が保持される）
-        let parent_gdrive_vpath: Option<VirtualPath> = state
+        // Google Drive / Box は ID チェーン方式のため、親 VirtualPath を直接取得して
+        // 子セグメントに表示名を引き継ぐ（子 FileItem の path は id しか持たないため）。
+        let parent_cloud_vpath: Option<VirtualPath> = state
             .ui
             .tree_view_state
             .item_map
             .get(&h_item)
             .and_then(|vp| {
-                if matches!(vp, VirtualPath::GoogleDrive { .. }) {
+                if matches!(
+                    vp,
+                    VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+                ) {
                     Some(vp.clone())
                 } else {
                     None
@@ -547,21 +596,25 @@ impl TreeController {
             .collect();
 
         // 子の VirtualPath を入力順で事前計算する（set_children は入力順ハンドルを返すためジップ可）。
-        // Google Drive は親 segments に file_id と表示名を足した VirtualPath を登録する。
+        // Google Drive / Box は親 segments に file_id と表示名を足した VirtualPath を登録する。
         let child_vpaths: Vec<VirtualPath> = children
             .iter()
             .map(|dir| {
-                if let Some(ref parent_vpath) = parent_gdrive_vpath {
-                    let file_id_cow = dir.path.to_string_lossy();
-                    let file_id = file_id_cow
-                        .strip_prefix("gdrive://")
-                        .unwrap_or(&file_id_cow)
-                        .to_string();
-                    parent_vpath
-                        .google_drive_child(&file_id, &dir.name)
-                        .unwrap_or_else(|| VirtualPath::from_string(&dir.path.to_string_lossy()))
-                } else {
-                    VirtualPath::from_string(&dir.path.to_string_lossy())
+                let path_cow = dir.path.to_string_lossy();
+                match parent_cloud_vpath {
+                    Some(ref parent_vpath @ VirtualPath::GoogleDrive { .. }) => {
+                        let file_id = path_cow.strip_prefix("gdrive://").unwrap_or(&path_cow);
+                        parent_vpath
+                            .google_drive_child(file_id, &dir.name)
+                            .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
+                    }
+                    Some(ref parent_vpath @ VirtualPath::Box { .. }) => {
+                        let file_id = path_cow.strip_prefix("box://").unwrap_or(&path_cow);
+                        parent_vpath
+                            .box_child(file_id, &dir.name)
+                            .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
+                    }
+                    _ => VirtualPath::from_string(&path_cow),
                 }
             })
             .collect();
@@ -1632,6 +1685,15 @@ impl TreeController {
         if let Some(h_gd) = Self::find_tree_item_by_virtual_path(state, &gd_root) {
             state.ui.tree_view_state.ignore_selection_change = true;
             Self::collapse_to_unloaded(state, h_gd);
+            state.ui.tree_view_state.ignore_selection_change = false;
+        }
+        // Box root
+        let box_root = VirtualPath::Box {
+            segments: vec![("0".to_string(), "Box".to_string())],
+        };
+        if let Some(h_box) = Self::find_tree_item_by_virtual_path(state, &box_root) {
+            state.ui.tree_view_state.ignore_selection_change = true;
+            Self::collapse_to_unloaded(state, h_box);
             state.ui.tree_view_state.ignore_selection_change = false;
         }
     }
