@@ -98,8 +98,9 @@ error-invalid-path-title = 無効なパスです
 error-operation-cancelled = 操作がキャンセルされました。
 error-authentication = 認証エラー: {$message}
 error-authentication-cancelled = 認証がキャンセルされました
-error-credentials-not-configured = {$service} の認証情報（client_id / client_secret）が登録されていません。設定ダイアログの「Google Drive」で登録してください。
+error-credentials-not-configured = {$service} の認証情報（client_id / client_secret）が登録されていません。設定ダイアログの「{$service}」で登録してください。
 cloud-google-drive-credentials-title = Google Drive 認証情報
+cloud-box-credentials-title = Box 認証情報
 auth-dialog-title = SharePoint ログイン
 auth-dialog-message = ブラウザで認証を完了してください
 auth-dialog-description = お使いのブラウザで Microsoft のログイン画面が開きます。認証が完了するまでこの画面を閉じないでください。
@@ -112,6 +113,8 @@ menu-google-drive-login = Google Drive ログイン(&G)
 menu-google-drive-logout = Google Drive ログアウト(&G)
 menu-dropbox-login = Dropbox ログイン(&D)
 menu-dropbox-logout = Dropbox ログアウト(&D)
+menu-box-login = Box ログイン(&B)
+menu-box-logout = Box ログアウト(&B)
 error-archive = アーカイブエラーが発生しました: {$message}
 error-config = 設定エラーが発生しました: {$message}
 error-sharepoint = SharePointエラーが発生しました: {$message}
@@ -224,6 +227,14 @@ error-dropbox-login-message = Dropbox へのログインに失敗しました。
 status-dropbox-connected = Dropbox: {$user}
 status-dropbox-connected-anonymous = Dropbox: 接続済み
 
+# Box ログインエラーダイアログ
+error-box-login-title = Box ログインエラー
+error-box-login-message = Box へのログインに失敗しました。もう一度お試しください。
+
+# Box ステータスバー
+status-box-connected = Box: {$user}
+status-box-connected-anonymous = Box: 接続済み
+
 # SMB接続ダイアログ
 menu-smb-connect = SMB共有に接続(&S)...
 smb-connect-dialog-title = SMB共有フォルダーへの接続
@@ -271,6 +282,10 @@ dialog-settings-category-google-drive = Google Drive
 settings-google-drive-description = ご自身の Google Cloud プロジェクトで発行したデスクトップアプリ用 OAuth クライアントの client_id / client_secret を登録してください。
 settings-google-drive-client-id-label = client_id
 settings-google-drive-client-secret-label = client_secret
+dialog-settings-category-box = Box
+settings-box-description = ご自身の Box Developer Console で作成した OAuth 2.0 アプリの client_id / client_secret を登録してください。リダイレクト URI に http://localhost を追加してください。
+settings-box-client-id-label = client_id
+settings-box-client-secret-label = client_secret
 settings-language-label = 言語
 settings-language-japanese = 日本語
 settings-language-english = English
@@ -298,6 +313,7 @@ tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
 tree-google-drive = Google Drive
 tree-dropbox = Dropbox
+tree-box = Box
 tree-onedrive-personal = OneDrive Personal
 tree-onedrive-business = OneDrive Business
 
@@ -327,5 +343,6 @@ cloud-connection-edit-label-name = 表示名（省略可）:
 cloud-connections-service-sharepoint = SharePoint
 cloud-connections-service-onedrive = OneDrive
 cloud-connections-service-google-drive = Google Drive
+cloud-connections-service-box = Box
 cloud-connections-service-other = その他
 cloud-connection-edit-error-invalid-url = このURLはクラウドストレージとして認識できません。SharePoint（.sharepoint.com/sites/…）またはOneDrive（onedrive.live.com 等）のURLを入力してください。Google DriveのパスはツリービューのGoogle Driveフォルダーから右クリックで登録してください。

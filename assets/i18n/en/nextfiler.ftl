@@ -98,8 +98,9 @@ error-invalid-path-title = Invalid path
 error-operation-cancelled = Operation cancelled.
 error-authentication = Authentication error: {$message}
 error-authentication-cancelled = Authentication cancelled.
-error-credentials-not-configured = {$service} credentials (client_id / client_secret) are not registered. Please register them under "Google Drive" in the Settings dialog.
+error-credentials-not-configured = {$service} credentials (client_id / client_secret) are not registered. Please register them under "{$service}" in the Settings dialog.
 cloud-google-drive-credentials-title = Google Drive Credentials
+cloud-box-credentials-title = Box Credentials
 auth-dialog-title = SharePoint Login
 auth-dialog-message = Please complete the authentication in your browser
 auth-dialog-description = A Microsoft login page will open in your default browser. Please do not close this window until the authentication is complete.
@@ -112,6 +113,8 @@ menu-google-drive-login = &Google Drive Login
 menu-google-drive-logout = Google Drive Lo&gout
 menu-dropbox-login = &Dropbox Login
 menu-dropbox-logout = Dropbox Lo&gout
+menu-box-login = &Box Login
+menu-box-logout = Box Lo&gout
 error-archive = Archive error: {$message}
 error-config = Configuration error: {$message}
 error-sharepoint = SharePoint error occurred: {$message}
@@ -224,6 +227,14 @@ error-dropbox-login-message = Failed to login to Dropbox. Please try again.
 status-dropbox-connected = Dropbox: {$user}
 status-dropbox-connected-anonymous = Dropbox: Connected
 
+# Box login error dialogs
+error-box-login-title = Box Login Error
+error-box-login-message = Failed to login to Box. Please try again.
+
+# Box status bar
+status-box-connected = Box: {$user}
+status-box-connected-anonymous = Box: Connected
+
 # SMB Connect Dialog
 menu-smb-connect = Connect to SMB Share(&S)...
 smb-connect-dialog-title = Connect to SMB Share
@@ -271,6 +282,10 @@ dialog-settings-category-google-drive = Google Drive
 settings-google-drive-description = Register the client_id / client_secret of a Desktop-app OAuth client issued in your own Google Cloud project.
 settings-google-drive-client-id-label = client_id
 settings-google-drive-client-secret-label = client_secret
+dialog-settings-category-box = Box
+settings-box-description = Register the client_id / client_secret of an OAuth 2.0 app created in your own Box Developer Console. Add http://localhost as a redirect URI.
+settings-box-client-id-label = client_id
+settings-box-client-secret-label = client_secret
 settings-language-label = Language
 settings-language-japanese = Japanese
 settings-language-english = English
@@ -298,6 +313,7 @@ tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
 tree-google-drive = Google Drive
 tree-dropbox = Dropbox
+tree-box = Box
 tree-onedrive-personal = OneDrive Personal
 tree-onedrive-business = OneDrive Business
 
@@ -327,5 +343,6 @@ cloud-connection-edit-label-name = Display Name (optional):
 cloud-connections-service-sharepoint = SharePoint
 cloud-connections-service-onedrive = OneDrive
 cloud-connections-service-google-drive = Google Drive
+cloud-connections-service-box = Box
 cloud-connections-service-other = Other
 cloud-connection-edit-error-invalid-url = The URL is not recognized as a cloud storage path. Please enter a SharePoint (.sharepoint.com/sites/...) or OneDrive (onedrive.live.com, etc.) URL. Google Drive paths are registered via the tree view.

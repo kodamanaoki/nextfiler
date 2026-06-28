@@ -110,6 +110,10 @@ pub mod msg {
     /// 列ヘッダー再ソートの背景ジョブ（#540 Phase 2b 経路B）の完了通知。Concurrent レーンの
     /// `SortJob` が算出した新しい表示順を UI スレッドへ運ぶ。ペイロードは `Box<SortDoneCompletion>`。
     pub const WM_APP_OFFSET_SORT_DONE: u32 = 40;
+    pub const WM_APP_OFFSET_BOX_LOGIN_SUCCESS: u32 = 41;
+    pub const WM_APP_OFFSET_BOX_LOGIN_ERROR: u32 = 42;
+    pub const WM_APP_OFFSET_BOX_TOKEN_REFRESHED: u32 = 43;
+    pub const WM_APP_OFFSET_BOX_TOKEN_REFRESH_FAILED: u32 = 44;
 }
 
 pub mod file_op {
@@ -159,6 +163,7 @@ pub mod timer {
     /// 表示中ローカルフォルダーの存在確認 (#552)。親より上の階層の外部削除は監視で検知
     /// できないため、定期的に存在を確認し、消えていれば最寄りの祖先へフォールバックする。
     pub const FOLDER_EXISTENCE_TIMER_ID: usize = 7;
+    pub const BOX_TOKEN_REFRESH_TIMER_ID: usize = 8;
 }
 
 pub mod shell {

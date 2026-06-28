@@ -1,0 +1,156 @@
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::HFONT;
+use windows::Win32::UI::WindowsAndMessaging::{
+    ES_AUTOHSCROLL, ES_PASSWORD, GetWindowTextLengthW, GetWindowTextW, WINDOW_STYLE, WS_BORDER,
+    WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+};
+use windows::core::w;
+
+use crate::domain::config::AppConfig as Config;
+use crate::infrastructure::auth::dpapi_secret_store::{
+    DpapiSecretStore, SECRET_KEY_BOX_CLIENT_SECRET,
+};
+use crate::presentation::dialogs::control_builder::ControlBuilder;
+use crate::presentation::dialogs::dialog_helper::DialogHelper;
+
+use super::layout::scale_to_dpi as s;
+
+pub const ID_BOX_DESC_LABEL: i32 = 810;
+pub const ID_BOX_CLIENT_ID_LABEL: i32 = 811;
+pub const ID_BOX_CLIENT_ID_EDIT: i32 = 812;
+pub const ID_BOX_CLIENT_SECRET_LABEL: i32 = 813;
+pub const ID_BOX_CLIENT_SECRET_EDIT: i32 = 814;
+
+const ALL_IDS: [i32; 5] = [
+    ID_BOX_DESC_LABEL,
+    ID_BOX_CLIENT_ID_LABEL,
+    ID_BOX_CLIENT_ID_EDIT,
+    ID_BOX_CLIENT_SECRET_LABEL,
+    ID_BOX_CLIENT_SECRET_EDIT,
+];
+
+/// Box 認証情報パネルのコントロールを生成する。
+/// (client_id エディット, client_secret エディット) を返す。
+///
+/// `client_id` は config.toml、`client_secret` は DPAPI ストアから読み込んで初期値とする。
+pub fn create(
+    parent: HWND,
+    h_font: HFONT,
+    dpi: u32,
+    config: &Config,
+) -> anyhow::Result<(HWND, HWND)> {
+    let client_id_init = config
+        .box_storage
+        .as_ref()
+        .and_then(|c| c.client_id.clone())
+        .unwrap_or_default();
+    let secret_init = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET)
+        .load()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+
+    // 説明（Bring-your-own credentials の案内）
+    ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!("settings-box-description"))
+        .rect(16, 12, 460, 56)
+        .id(ID_BOX_DESC_LABEL)
+        .build()?;
+
+    ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!("settings-box-client-id-label"))
+        .rect(16, 80, 200, 20)
+        .id(ID_BOX_CLIENT_ID_LABEL)
+        .build()?;
+
+    let hwnd_client_id = ControlBuilder::new(parent, dpi)
+        .class(w!("EDIT"))
+        .text(&client_id_init)
+        // ES_AUTOHSCROLL: 長い client_id を横スクロールで入力・表示できるようにする
+        .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | WINDOW_STYLE(ES_AUTOHSCROLL as u32))
+        .rect(16, 104, 460, 24)
+        .id(ID_BOX_CLIENT_ID_EDIT)
+        .build()?;
+
+    ControlBuilder::new(parent, dpi)
+        .text(&crate::fl!("settings-box-client-secret-label"))
+        .rect(16, 140, 200, 20)
+        .id(ID_BOX_CLIENT_SECRET_LABEL)
+        .build()?;
+
+    let hwnd_client_secret = ControlBuilder::new(parent, dpi)
+        .class(w!("EDIT"))
+        .text(&secret_init)
+        .style(
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | WINDOW_STYLE((ES_PASSWORD | ES_AUTOHSCROLL) as u32),
+        )
+        .rect(16, 164, 460, 24)
+        .id(ID_BOX_CLIENT_SECRET_EDIT)
+        .build()?;
+
+    DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
+
+    Ok((hwnd_client_id, hwnd_client_secret))
+}
+
+/// DPI 変更時にコントロールを再配置する。
+pub fn reposition(panel: HWND, hwnd_client_id: HWND, hwnd_client_secret: HWND, dpi: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+    };
+    let place = |ctrl: HWND, x: i32, y: i32, w: i32, h: i32| unsafe {
+        let _ = SetWindowPos(
+            ctrl,
+            None,
+            s(x, dpi),
+            s(y, dpi),
+            s(w, dpi),
+            s(h, dpi),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    };
+    unsafe {
+        if let Ok(ctrl) = GetDlgItem(Some(panel), ID_BOX_DESC_LABEL) {
+            place(ctrl, 16, 12, 460, 56);
+        }
+        if let Ok(ctrl) = GetDlgItem(Some(panel), ID_BOX_CLIENT_ID_LABEL) {
+            place(ctrl, 16, 80, 200, 20);
+        }
+        if let Ok(ctrl) = GetDlgItem(Some(panel), ID_BOX_CLIENT_SECRET_LABEL) {
+            place(ctrl, 16, 140, 200, 20);
+        }
+    }
+    place(hwnd_client_id, 16, 104, 460, 24);
+    place(hwnd_client_secret, 16, 164, 460, 24);
+}
+
+/// エディットから資格情報を読み取る。空欄は `None`。
+/// 戻り値: (client_id, client_secret)
+pub fn read_credentials(
+    hwnd_client_id: HWND,
+    hwnd_client_secret: HWND,
+) -> (Option<String>, Option<String>) {
+    (read_edit(hwnd_client_id), read_edit(hwnd_client_secret))
+}
+
+fn read_edit(hwnd: HWND) -> Option<String> {
+    unsafe {
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return None;
+        }
+        let mut buf: Vec<u16> = vec![0u16; (len + 1) as usize];
+        GetWindowTextW(hwnd, &mut buf);
+        let text = String::from_utf16_lossy(&buf[..len as usize]);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}

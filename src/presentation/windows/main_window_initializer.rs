@@ -149,6 +149,21 @@ impl MainWindowInitializer {
             icon: load_cloud_icon(111),
             is_cloud: true,
         });
+        specs.push(RootSpec {
+            item: FileItem::new(
+                crate::fl!("tree-box"),
+                std::path::PathBuf::from("box://0"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            vpath: VirtualPath::Box {
+                segments: vec![("0".into(), "Box".into())],
+            },
+            icon: load_cloud_icon(112),
+            is_cloud: true,
+        });
 
         // ルートをモデルへ一括投入し、入力順のノードハンドルを得る。
         let roots: Vec<FileItem> = specs.iter().map(|s| s.item.clone()).collect();

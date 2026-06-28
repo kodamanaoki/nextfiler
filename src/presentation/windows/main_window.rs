@@ -505,6 +505,39 @@ impl MainWindow {
                                     });
                                 }
                             } else if timer_id
+                                == crate::presentation::constants::timer::BOX_TOKEN_REFRESH_TIMER_ID
+                            {
+                                let state = &*state_ptr;
+                                if let Some(auth_service) = state.services.box_auth_service.clone() {
+                                    let hwnd_val = hwnd.0 as isize;
+                                    std::thread::spawn(move || {
+                                        let hwnd_clone = windows::Win32::Foundation::HWND(
+                                            hwnd_val as *mut std::ffi::c_void,
+                                        );
+                                        match auth_service.try_background_refresh() {
+                                            Ok(true) => {
+                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                                    Some(hwnd_clone),
+                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_BOX_TOKEN_REFRESHED,
+                                                    WPARAM(0),
+                                                    LPARAM(0),
+                                                );
+                                            }
+                                            Ok(false) => {}
+                                            Err(e) => {
+                                                let err_str = e.to_string();
+                                                let err_box = Box::new(err_str);
+                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                                    Some(hwnd_clone),
+                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_BOX_TOKEN_REFRESH_FAILED,
+                                                    WPARAM(0),
+                                                    LPARAM(Box::into_raw(err_box) as isize),
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            } else if timer_id
                                 == crate::presentation::constants::timer::FOLDER_EXISTENCE_TIMER_ID
                             {
                                 // 表示中ローカルフォルダーが外部削除（親より上の階層含む）で消えて

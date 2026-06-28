@@ -29,6 +29,7 @@ use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 pub mod layout;
 pub mod panel_appearance;
 pub mod panel_bookmark;
+pub mod panel_box;
 pub mod panel_display;
 pub mod panel_font;
 pub mod panel_google_drive;
@@ -62,6 +63,8 @@ struct DialogState {
     hwnd_bookmarks_listbox: HWND,
     hwnd_gd_client_id: HWND,
     hwnd_gd_client_secret: HWND,
+    hwnd_box_client_id: HWND,
+    hwnd_box_client_secret: HWND,
 }
 
 impl DialogState {
@@ -105,6 +108,8 @@ impl DialogState {
     ) -> anyhow::Result<(
         HWND,
         [HWND; PANEL_COUNT],
+        HWND,
+        HWND,
         HWND,
         HWND,
         HWND,
@@ -220,6 +225,12 @@ impl DialogState {
             TVI_ROOT,
             7,
         );
+        Self::insert_tree_node(
+            hwnd_tree,
+            &crate::fl!("dialog-settings-category-box"),
+            TVI_ROOT,
+            8,
+        );
 
         unsafe {
             SendMessageW(
@@ -261,6 +272,9 @@ impl DialogState {
         let (hwnd_gd_client_id, hwnd_gd_client_secret) =
             panel_google_drive::create(hwnd_panels[7], h_font, dpi, &config)?;
 
+        let (hwnd_box_client_id, hwnd_box_client_secret) =
+            panel_box::create(hwnd_panels[8], h_font, dpi, &config)?;
+
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         DialogHelper::create_ok_cancel_buttons(
             window,
@@ -287,6 +301,8 @@ impl DialogState {
             hwnd_bookmarks_listbox,
             hwnd_gd_client_id,
             hwnd_gd_client_secret,
+            hwnd_box_client_id,
+            hwnd_box_client_secret,
         ))
     }
 
@@ -355,6 +371,8 @@ impl DialogHandler for DialogState {
                 hwnd_bookmarks_listbox,
                 hwnd_gd_client_id,
                 hwnd_gd_client_secret,
+                hwnd_box_client_id,
+                hwnd_box_client_secret,
             )) => {
                 self.hwnd_tree = hwnd_tree;
                 self.hwnd_panels = hwnd_panels;
@@ -370,6 +388,8 @@ impl DialogHandler for DialogState {
                 self.hwnd_bookmarks_listbox = hwnd_bookmarks_listbox;
                 self.hwnd_gd_client_id = hwnd_gd_client_id;
                 self.hwnd_gd_client_secret = hwnd_gd_client_secret;
+                self.hwnd_box_client_id = hwnd_box_client_id;
+                self.hwnd_box_client_secret = hwnd_box_client_secret;
 
                 let bm_panel = self.hwnd_panels[6];
                 let old_proc = unsafe {
@@ -467,6 +487,27 @@ impl DialogHandler for DialogState {
                 };
                 if let Err(e) = result {
                     log::error!("Failed to persist Google Drive client_secret: {e}");
+                }
+            }
+
+            // Box 認証情報（BYO）。GD と同様 client_id は config.toml、secret は DPAPI へ。
+            let (box_client_id, box_client_secret) =
+                panel_box::read_credentials(self.hwnd_box_client_id, self.hwnd_box_client_secret);
+            let mut box_cfg = config.box_storage.clone().unwrap_or_default();
+            box_cfg.client_id = box_client_id;
+            box_cfg.client_secret = None; // toml には secret を残さない
+            config.box_storage = Some(box_cfg);
+            {
+                use crate::infrastructure::auth::dpapi_secret_store::{
+                    DpapiSecretStore, SECRET_KEY_BOX_CLIENT_SECRET,
+                };
+                let store = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET);
+                let result = match &box_client_secret {
+                    Some(secret) => store.save(secret),
+                    None => store.clear(),
+                };
+                if let Err(e) = result {
+                    log::error!("Failed to persist Box client_secret: {e}");
                 }
             }
 
@@ -581,6 +622,17 @@ impl DialogHandler for DialogState {
                 ],
                 new_font,
             );
+            DialogHelper::apply_font_to_controls(
+                self.hwnd_panels[8],
+                &[
+                    panel_box::ID_BOX_DESC_LABEL,
+                    panel_box::ID_BOX_CLIENT_ID_LABEL,
+                    panel_box::ID_BOX_CLIENT_ID_EDIT,
+                    panel_box::ID_BOX_CLIENT_SECRET_LABEL,
+                    panel_box::ID_BOX_CLIENT_SECRET_EDIT,
+                ],
+                new_font,
+            );
             if let Some(old) = self.owned_font.replace(new_font) {
                 unsafe {
                     let _ = DeleteObject(old.into());
@@ -645,6 +697,12 @@ impl DialogHandler for DialogState {
             self.hwnd_panels[7],
             self.hwnd_gd_client_id,
             self.hwnd_gd_client_secret,
+            dpi,
+        );
+        panel_box::reposition(
+            self.hwnd_panels[8],
+            self.hwnd_box_client_id,
+            self.hwnd_box_client_secret,
             dpi,
         );
 
@@ -730,6 +788,8 @@ impl SettingsDialog {
             hwnd_bookmarks_listbox: HWND(null_mut()),
             hwnd_gd_client_id: HWND(null_mut()),
             hwnd_gd_client_secret: HWND(null_mut()),
+            hwnd_box_client_id: HWND(null_mut()),
+            hwnd_box_client_secret: HWND(null_mut()),
         }));
 
         let state_ptr = Rc::into_raw(state.clone());

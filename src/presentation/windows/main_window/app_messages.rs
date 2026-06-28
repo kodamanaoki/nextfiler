@@ -48,17 +48,19 @@ pub unsafe fn handle(
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
     use crate::presentation::constants::msg::{
-        WM_APP_OFFSET_APPLY_THEME, WM_APP_OFFSET_AUTH_DIALOG_CLOSED,
-        WM_APP_OFFSET_DROPBOX_LOGIN_ERROR, WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
-        WM_APP_OFFSET_DROPBOX_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_DROPBOX_TOKEN_REFRESHED,
-        WM_APP_OFFSET_GD_LOGIN_ERROR, WM_APP_OFFSET_GD_LOGIN_SUCCESS,
-        WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_GD_TOKEN_REFRESHED,
-        WM_APP_OFFSET_KEY_EVENT, WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED,
-        WM_APP_OFFSET_ODB_TOKEN_REFRESHED, WM_APP_OFFSET_ODP_LOGIN_ERROR,
-        WM_APP_OFFSET_ODP_LOGIN_SUCCESS, WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED,
-        WM_APP_OFFSET_ODP_TOKEN_REFRESHED, WM_APP_OFFSET_SETTINGS_CHANGED,
-        WM_APP_OFFSET_SP_LOGIN_ERROR, WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-        WM_APP_OFFSET_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_TOKEN_REFRESHED,
+        WM_APP_OFFSET_APPLY_THEME, WM_APP_OFFSET_AUTH_DIALOG_CLOSED, WM_APP_OFFSET_BOX_LOGIN_ERROR,
+        WM_APP_OFFSET_BOX_LOGIN_SUCCESS, WM_APP_OFFSET_BOX_TOKEN_REFRESH_FAILED,
+        WM_APP_OFFSET_BOX_TOKEN_REFRESHED, WM_APP_OFFSET_DROPBOX_LOGIN_ERROR,
+        WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS, WM_APP_OFFSET_DROPBOX_TOKEN_REFRESH_FAILED,
+        WM_APP_OFFSET_DROPBOX_TOKEN_REFRESHED, WM_APP_OFFSET_GD_LOGIN_ERROR,
+        WM_APP_OFFSET_GD_LOGIN_SUCCESS, WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED,
+        WM_APP_OFFSET_GD_TOKEN_REFRESHED, WM_APP_OFFSET_KEY_EVENT,
+        WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODB_TOKEN_REFRESHED,
+        WM_APP_OFFSET_ODP_LOGIN_ERROR, WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
+        WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODP_TOKEN_REFRESHED,
+        WM_APP_OFFSET_SETTINGS_CHANGED, WM_APP_OFFSET_SP_LOGIN_ERROR,
+        WM_APP_OFFSET_SP_LOGIN_SUCCESS, WM_APP_OFFSET_TOKEN_REFRESH_FAILED,
+        WM_APP_OFFSET_TOKEN_REFRESHED,
     };
     use crate::presentation::windows::main_window::{
         WM_APP_CLOSE_TAB, WM_APP_SYNC_TREE, WM_APP_TAB_SELECTED,
@@ -85,6 +87,10 @@ pub unsafe fn handle(
     let wm_app_dropbox_token_refreshed = wm_app_base + WM_APP_OFFSET_DROPBOX_TOKEN_REFRESHED;
     let wm_app_dropbox_token_refresh_failed =
         wm_app_base + WM_APP_OFFSET_DROPBOX_TOKEN_REFRESH_FAILED;
+    let wm_app_box_login_success = WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS;
+    let wm_app_box_login_error = WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR;
+    let wm_app_box_token_refreshed = wm_app_base + WM_APP_OFFSET_BOX_TOKEN_REFRESHED;
+    let wm_app_box_token_refresh_failed = wm_app_base + WM_APP_OFFSET_BOX_TOKEN_REFRESH_FAILED;
     let wm_app_apply_theme = wm_app_base + WM_APP_OFFSET_APPLY_THEME;
     let wm_app_auth_dialog_closed = wm_app_base + WM_APP_OFFSET_AUTH_DIALOG_CLOSED;
     let wm_app_settings_changed = wm_app_base + WM_APP_OFFSET_SETTINGS_CHANGED;
@@ -543,6 +549,100 @@ pub unsafe fn handle(
         });
     }
 
+    if msg == wm_app_box_login_success {
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            let auth_opt = state.services.box_auth_service.clone();
+            if let Some(auth) = auth_opt {
+                use crate::infrastructure::box_filesystem::BoxFileSystem;
+                use std::sync::Arc;
+                state
+                    .services
+                    .cloud_fs
+                    .set_box_storage(Some(Arc::new(BoxFileSystem::new(auth.clone()))));
+                PaneController::update_ui_state(state);
+                // Box ルートノードの子ロードとペインナビゲーション
+                {
+                    use crate::domain::virtual_path::VirtualPath;
+                    let box_root = VirtualPath::Box {
+                        segments: vec![("0".into(), "Box".into())],
+                    };
+                    if let Some(h_box) =
+                        TreeController::find_tree_item_by_virtual_path(state, &box_root)
+                    {
+                        let path = box_root.to_path_buf();
+                        TreeController::populate_tree_children(state, hwnd, h_box, &path);
+                    }
+                    // アドレスバー履歴からのペンディングナビゲーションがあればそこへ、なければ Box ルート
+                    let nav_target = state
+                        .ui
+                        .tree_view_state
+                        .pending_cloud_nav
+                        .take()
+                        .filter(|p| matches!(p, VirtualPath::Box { .. }))
+                        .unwrap_or(box_root);
+                    let active_idx = state.ui.pane_manager.active_pane_index;
+                    // 描画・ツリー同期は handle_list_dir_complete に集約。
+                    PaneController::navigate_to_path(state, hwnd, active_idx, nav_target, None);
+                }
+                use crate::presentation::windows::window_state::LayoutController;
+                LayoutController::restore_active_pane_focus(state);
+
+                let interval =
+                    crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                        Some(hwnd),
+                        crate::presentation::constants::timer::BOX_TOKEN_REFRESH_TIMER_ID,
+                        interval,
+                        None,
+                    )
+                };
+                log::info!("Box token refresh timer started after login");
+            }
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_box_login_error {
+        use crate::presentation::dialogs::dialog_helper::DialogHelper;
+        DialogHelper::show_error_message(
+            hwnd,
+            &crate::fl!("error-box-login-title"),
+            &crate::fl!("error-box-login-message"),
+        );
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            use crate::presentation::windows::window_state::LayoutController;
+            LayoutController::restore_active_pane_focus(state);
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_box_token_refreshed {
+        log::info!("Box token refreshed successfully in background");
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            PaneController::update_status_bar(state);
+        }
+        return Some(LRESULT(0));
+    }
+
+    if msg == wm_app_box_token_refresh_failed {
+        return Some(unsafe {
+            handle_token_refresh_failed(
+                hwnd,
+                lparam,
+                state_ptr,
+                "Box background token refresh failed",
+                crate::presentation::constants::timer::BOX_TOKEN_REFRESH_TIMER_ID,
+                |state| {
+                    state.services.cloud_fs.set_box_storage(None);
+                },
+            )
+        });
+    }
+
     match msg {
         WM_APP_KEY_EVENT => {
             if state_ptr.is_null() {
@@ -917,6 +1017,42 @@ pub unsafe fn handle(
                 state.services.cloud_fs.set_google_drive(None);
                 PaneController::update_status_bar(state);
                 log::info!("Google Drive credentials changed; cleared session and stale token");
+            }
+        }
+
+        // Box も同様に実行中の AuthService の設定を差し替える（再起動不要）。
+        if let Some(box_auth) = state.services.box_auth_service.clone() {
+            let client_id = config
+                .box_storage
+                .as_ref()
+                .and_then(|c| c.client_id.clone());
+            let secret =
+                crate::infrastructure::auth::dpapi_secret_store::DpapiSecretStore::with_key(
+                    crate::infrastructure::auth::dpapi_secret_store::SECRET_KEY_BOX_CLIENT_SECRET,
+                )
+                .load()
+                .unwrap_or(None);
+            let new_config = crate::domain::auth::AuthConfig::for_box(client_id, secret);
+
+            let (old_id, old_secret) = box_auth.current_credentials();
+            let credentials_changed =
+                old_id != new_config.client_id || old_secret != new_config.client_secret;
+
+            box_auth.update_config(new_config);
+
+            if credentials_changed {
+                if let Err(e) = box_auth.logout() {
+                    log::error!("Box logout on credentials change failed: {e}");
+                }
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                        Some(hwnd),
+                        crate::presentation::constants::timer::BOX_TOKEN_REFRESH_TIMER_ID,
+                    )
+                };
+                state.services.cloud_fs.set_box_storage(None);
+                PaneController::update_status_bar(state);
+                log::info!("Box credentials changed; cleared session and stale token");
             }
         }
 

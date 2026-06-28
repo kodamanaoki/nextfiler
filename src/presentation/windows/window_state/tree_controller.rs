@@ -111,6 +111,12 @@ impl TreeController {
                 });
             }
 
+            if matches!(current_vpath, VirtualPath::Box { .. }) {
+                paths_to_expand.push(VirtualPath::Box {
+                    segments: vec![("0".into(), "Box".into())],
+                });
+            }
+
             paths_to_expand.reverse();
 
             // 非同期読み込みを起動したかどうか（起動した場合は完了後にリトライが必要）
@@ -458,6 +464,45 @@ impl TreeController {
                 return;
             }
             if let Some(fs) = state.services.cloud_fs.dropbox() {
+                Self::spawn_tree_expansion_job(state, h_item, fs, fs_path);
+            }
+            return;
+        }
+        // Box: item_map から VirtualPath::Box を取得してリスト
+        let box_fs_path = state
+            .ui
+            .tree_view_state
+            .item_map
+            .get(&h_item)
+            .and_then(|vp| {
+                if matches!(vp, VirtualPath::Box { .. }) {
+                    Some(vp.to_fs_path())
+                } else {
+                    None
+                }
+            });
+        if let Some(fs_path) = box_fs_path {
+            if state.services.cloud_fs.box_storage().is_none() {
+                let confirmed =
+                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+                        hwnd, "Box",
+                    );
+                if confirmed && let Some(auth) = state.services.box_auth_service.clone() {
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        hwnd.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "Box",
+                        WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR,
+                    );
+                }
+                return;
+            }
+            if let Some(fs) = state.services.cloud_fs.box_storage() {
                 Self::spawn_tree_expansion_job(state, h_item, fs, fs_path);
             }
             return;
@@ -1632,6 +1677,15 @@ impl TreeController {
         if let Some(h_gd) = Self::find_tree_item_by_virtual_path(state, &gd_root) {
             state.ui.tree_view_state.ignore_selection_change = true;
             Self::collapse_to_unloaded(state, h_gd);
+            state.ui.tree_view_state.ignore_selection_change = false;
+        }
+        // Box root
+        let box_root = VirtualPath::Box {
+            segments: vec![("0".to_string(), "Box".to_string())],
+        };
+        if let Some(h_box) = Self::find_tree_item_by_virtual_path(state, &box_root) {
+            state.ui.tree_view_state.ignore_selection_change = true;
+            Self::collapse_to_unloaded(state, h_box);
             state.ui.tree_view_state.ignore_selection_change = false;
         }
     }

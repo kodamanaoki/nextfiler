@@ -65,6 +65,16 @@ impl NetworkHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_NET_BOX_LOGIN {
+            Self::handle_box_login(window, state);
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_NET_BOX_LOGOUT {
+            Self::handle_box_logout(window, state);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_CLOUD_MANAGE {
             Self::handle_cloud_manage(window, state);
             return Some(LRESULT(0));
@@ -369,6 +379,63 @@ impl NetworkHandler {
             }
 
             state.services.cloud_fs.set_google_drive(None);
+
+            PaneController::update_status_bar(state);
+        }
+    }
+
+    fn handle_box_login(window: HWND, state: &mut WindowState) {
+        if let Some(auth) = state.services.box_auth_service.clone() {
+            if auth.is_authenticated().unwrap_or_else(|e| {
+                log::error!("is_authenticated failed: {e}");
+                false
+            }) {
+                log::info!("Box is already logged in, skipping login flow.");
+                return;
+            }
+
+            // Bring-your-own credentials: client_id / client_secret 未登録ならログインを始めず案内する
+            if !auth.credentials_ready() {
+                DialogHelper::show_error_message(
+                    window,
+                    &crate::fl!("cloud-box-credentials-title"),
+                    &crate::fl!("error-credentials-not-configured", service = "Box"),
+                );
+                return;
+            }
+
+            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+            use crate::presentation::constants::msg::{
+                WM_APP_OFFSET_BOX_LOGIN_ERROR, WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+            AuthenticationOrchestrator::run_login(
+                window.0 as isize,
+                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                auth,
+                "Box",
+                WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
+                WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR,
+            );
+        }
+    }
+
+    fn handle_box_logout(window: HWND, state: &mut WindowState) {
+        if let Some(ref auth) = state.services.box_auth_service {
+            if let Err(e) = auth.logout() {
+                log::error!("Box logout failed: {}", e);
+            }
+
+            let _ = unsafe {
+                windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                    Some(window),
+                    crate::presentation::constants::timer::BOX_TOKEN_REFRESH_TIMER_ID,
+                )
+            };
+            log::info!("Box token refresh timer stopped on logout");
+
+            state.services.cloud_fs.set_box_storage(None);
 
             PaneController::update_status_bar(state);
         }

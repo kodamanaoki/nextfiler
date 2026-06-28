@@ -105,6 +105,30 @@ impl KeyboardHandler {
                 return Some(LRESULT(0));
             }
 
+            // Box: 未ログイン時はログイン確認ダイアログを表示する
+            if matches!(virtual_path, VirtualPath::Box { .. })
+                && state.services.cloud_fs.box_storage().is_none()
+                && state.services.box_auth_service.is_some()
+            {
+                if DialogHelper::show_login_confirm(window, "Box")
+                    && let Some(auth) = state.services.box_auth_service.clone()
+                {
+                    state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
+                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                    use crate::presentation::constants::msg::*;
+                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    AuthenticationOrchestrator::run_login(
+                        window.0 as isize,
+                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                        auth,
+                        "Box",
+                        WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
+                        WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR,
+                    );
+                }
+                return Some(LRESULT(0));
+            }
+
             // 表示形式 "Google Drive/..." → GD VirtualPath に変換（ログイン済み・未済共通）
             let virtual_path = if matches!(virtual_path, VirtualPath::Physical(_))
                 && state.services.google_drive_auth_service.is_some()
