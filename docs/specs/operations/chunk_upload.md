@@ -22,6 +22,15 @@ Infrastructure 層
 - [`src/infrastructure/upload_config.rs`](../../../src/infrastructure/upload_config.rs) — サイズ定数
 - [`src/infrastructure/sharepoint_filesystem/writer.rs`](../../../src/infrastructure/sharepoint_filesystem/writer.rs) — SharePoint Writer
 - [`src/infrastructure/onedrive_filesystem/upload.rs`](../../../src/infrastructure/onedrive_filesystem/upload.rs) — OneDrive アップロードタスク
+- [`src/infrastructure/box_filesystem/writer.rs`](../../../src/infrastructure/box_filesystem/writer.rs) — Box Writer
+
+> [!NOTE]
+> `ChunkUploadStrategy` は HTTP 送信を担うプロバイダー固有トレイトで、`GraphApiChunkStrategy`
+> （SharePoint / OneDrive）・`GoogleDriveChunkStrategy`・`BoxChunkStrategy` の実装がある。Box は全パート
+> 送信後に `commit` が必要なため、トレイトに**既定 no-op の `finalize()` フック**を設け、`BoxChunkStrategy`
+> がそこで commit する（Graph / Google Drive は既定実装のままで挙動不変）。Box はセッション作成時に総サイズが
+> 必須で、パートサイズはサーバー指定の `part_size`、パートごとと全体に SHA-1 の `Digest` を付ける点が Graph と
+> 異なる。詳細は [`docs/specs/filesystem/box.md`](../filesystem/box.md) を参照。
 
 ---
 

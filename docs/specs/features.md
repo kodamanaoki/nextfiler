@@ -11,10 +11,10 @@ NextFiler の機能要件・実行モデルに関する仕様です。
 | **ローカル**             | Windows ファイルシステム                                  |
 | **シェルネームスペース** | PC・ごみ箱などのシェルネームスペースのブラウズ            |
 | **圧縮ファイル**         | 圧縮ファイルのブラウズ（読み取り専用。ZIP / RAR / 7z / tar 系 / gz / xz / zst / lz4 / CAB / ISO / LZH） |
-| **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox（iCloud 等は未対応） |
+| **クラウド**             | SharePoint / OneDrive（Business・Personal）/ Google Drive / Dropbox / Box（iCloud 等は未対応） |
 | **ネットワーク**         | SMB（FTP / HTTP 等は未対応）                              |
 
-各ストレージの詳細仕様: [SharePoint](filesystem/sharepoint.md) / [OneDrive](filesystem/onedrive.md) / [Google Drive](filesystem/google_drive.md) / [Dropbox](filesystem/dropbox.md) / [SMB](filesystem/smb.md) / [パスの扱い](filesystem/path_handling.md)
+各ストレージの詳細仕様: [SharePoint](filesystem/sharepoint.md) / [OneDrive](filesystem/onedrive.md) / [Google Drive](filesystem/google_drive.md) / [Dropbox](filesystem/dropbox.md) / [Box](filesystem/box.md) / [SMB](filesystem/smb.md) / [パスの扱い](filesystem/path_handling.md)
 
 ---
 

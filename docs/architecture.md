@@ -38,7 +38,7 @@ graph TB
     subgraph Infrastructure["Infrastructure層 (外部依存)"]
         LocalFileSystem["local_filesystem.rs"]
         ArchiveFileSystem["archive_filesystem.rs + *_provider.rs"]
-        CloudFileSystem["sharepoint / onedrive / google_drive / dropbox"]
+        CloudFileSystem["sharepoint / onedrive / google_drive / dropbox / box"]
         SmbFileSystem["smb_filesystem.rs / shell_filesystem.rs"]
         Auth["auth.rs (DPAPI / OAuth)"]
         ConfigRepo["config_repository.rs"]
@@ -103,6 +103,7 @@ src/
 │   ├── onedrive_filesystem.rs     # OneDrive FS（+ サブモジュール api/reader/writer/upload/download 等）
 │   ├── google_drive_filesystem.rs # Google Drive FS（+ サブモジュール）
 │   ├── dropbox_filesystem.rs      # Dropbox FS（+ サブモジュール）
+│   ├── box_filesystem.rs          # Box FS（+ サブモジュール）
 │   ├── smb_filesystem.rs          # SMB FS（+ connection.rs）
 │   ├── shell_filesystem.rs        # シェルネームスペース（PC/ごみ箱等）
 │   ├── auth.rs                    # 認証基盤（+ auth/dpapi_token_storage / oauth_token_provider）
@@ -256,7 +257,7 @@ src/
 | `local_filesystem.rs`                       | `FileSystem` トレイトの Windows ローカルファイルシステム実装 |
 | `archive_filesystem.rs`                     | `FileSystem` トレイトのアーカイブファイルシステム実装（読み取り専用） |
 | `zip_provider.rs` 他 `*_provider.rs`        | `ArchiveProvider` 実装。ZIP / RAR / 7z / tar 系 / gz / xz / zst / lz4 / CAB / ISO / LZH に対応。詳細: [`development/archive_providers.md`](development/archive_providers.md) |
-| `sharepoint_filesystem.rs` / `onedrive_filesystem.rs` / `google_drive_filesystem.rs` / `dropbox_filesystem.rs` | クラウドストレージの `FileSystem` 実装。実装ガイド: [`development/cloud_storage_providers.md`](development/cloud_storage_providers.md)／個別仕様: [SharePoint](specs/filesystem/sharepoint.md) / [OneDrive](specs/filesystem/onedrive.md) / [Google Drive](specs/filesystem/google_drive.md) / [Dropbox](specs/filesystem/dropbox.md) |
+| `sharepoint_filesystem.rs` / `onedrive_filesystem.rs` / `google_drive_filesystem.rs` / `dropbox_filesystem.rs` / `box_filesystem.rs` | クラウドストレージの `FileSystem` 実装。実装ガイド: [`development/cloud_storage_providers.md`](development/cloud_storage_providers.md)／個別仕様: [SharePoint](specs/filesystem/sharepoint.md) / [OneDrive](specs/filesystem/onedrive.md) / [Google Drive](specs/filesystem/google_drive.md) / [Dropbox](specs/filesystem/dropbox.md) / [Box](specs/filesystem/box.md) |
 | `smb_filesystem.rs`                         | SMB（ネットワーク共有）の `FileSystem` 実装                   |
 | `shell_filesystem.rs`                       | シェルネームスペース（PC / ごみ箱等）の `FileSystem` 実装     |
 | `auth.rs` (`auth/`)                         | DPAPI トークン保存（`dpapi_token_storage`）と OAuth トークン提供（`oauth_token_provider`） |
