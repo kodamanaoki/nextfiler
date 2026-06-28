@@ -4,7 +4,7 @@ use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::{
-    AddressBarOperation, DriveBarOperation, ListViewOperation,
+    AddressBarOperation, DriveBarOperation, ListViewOperation, TreeViewOperation,
 };
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
@@ -24,8 +24,16 @@ impl MainWindowInitializer {
     /// ネイティブ TreeView の逐次 `insert_item` に代わり、ルートを `TreeItemModel` として
     /// 一括 `set_model` し、返ったノードハンドルへ VirtualPath・実アイコン・（クラウドは）
     /// カスタム SVG アイコンを割り当てる。クラウドルートはロール解決対象から外す (#477)。
-    fn build_tree_roots(state: &mut WindowState, tv: &ItemListView) {
+    fn build_tree_roots(state: &mut WindowState, tv: &dyn TreeViewOperation) {
         use crate::presentation::icon_helper::get_file_icon_index;
+
+        // 再構築（設定変更等）に備え、旧モデルに紐づくノードの台帳を掃除する。
+        // `set_model` でアリーナ index が振り直されるため、古いハンドルを残すと
+        // 別ノードへ誤って解決される恐れがある。初回構築時は空なので no-op。
+        state.ui.tree_view_state.item_map.clear();
+        state.ui.tree_view_state.resolved_role_handles.clear();
+        state.ui.tree_view_state.in_flight_expansions.clear();
+        state.ui.tree_view_state.in_flight_role_jobs.clear();
 
         // ルート 1 件分の仕様: 表示名・パス・VirtualPath・初期 iIcon・クラウド(SVG)か。
         struct RootSpec {
@@ -79,7 +87,17 @@ impl MainWindowInitializer {
             });
         }
 
-        // クラウドルート（認証状態を問わず常に表示）。SVG をカスタムアイコンとして追加する。
+        // クラウドルート。設定で有効化されたサービスのみ表示する（#639）。
+        // 認証状態は問わず、enabled なサービスは未ログインでも表示する。
+        // config 未設定（フィールド欠如）のサービスは有効扱い（既存ユーザーの後方互換）。
+        let config = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default();
+
+        // SVG をカスタムアイコンとして追加する。
         let load_cloud_icon = |res_id: u16| -> i32 {
             match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(res_id, 16, 16)
             {
@@ -93,77 +111,87 @@ impl MainWindowInitializer {
                 Err(_) => -1,
             }
         };
-        specs.push(RootSpec {
-            item: FileItem::new(
-                crate::fl!("tree-sharepoint"),
-                std::path::PathBuf::from("sharepoint-root://"),
-                FileType::Directory,
-                0,
-                None,
-                0,
-            ),
-            vpath: VirtualPath::Physical(std::path::PathBuf::from("sharepoint-root://")),
-            icon: load_cloud_icon(107),
-            is_cloud: true,
-        });
-        specs.push(RootSpec {
-            item: FileItem::new(
-                crate::fl!("tree-onedrive"),
-                std::path::PathBuf::from("onedrive-root://"),
-                FileType::Directory,
-                0,
-                None,
-                0,
-            ),
-            vpath: VirtualPath::Physical(std::path::PathBuf::from("onedrive-root://")),
-            icon: load_cloud_icon(108),
-            is_cloud: true,
-        });
-        specs.push(RootSpec {
-            item: FileItem::new(
-                crate::fl!("tree-google-drive"),
-                std::path::PathBuf::from("gdrive://root"),
-                FileType::Directory,
-                0,
-                None,
-                0,
-            ),
-            vpath: VirtualPath::GoogleDrive {
-                segments: vec![("root".into(), "Google Drive".into())],
-            },
-            icon: load_cloud_icon(109),
-            is_cloud: true,
-        });
-        specs.push(RootSpec {
-            item: FileItem::new(
-                crate::fl!("tree-dropbox"),
-                std::path::PathBuf::from("https://www.dropbox.com/home"),
-                FileType::Directory,
-                0,
-                None,
-                0,
-            ),
-            vpath: VirtualPath::Dropbox {
-                url: "https://www.dropbox.com/home".to_string(),
-            },
-            icon: load_cloud_icon(111),
-            is_cloud: true,
-        });
-        specs.push(RootSpec {
-            item: FileItem::new(
-                crate::fl!("tree-box"),
-                std::path::PathBuf::from("box://0"),
-                FileType::Directory,
-                0,
-                None,
-                0,
-            ),
-            vpath: VirtualPath::Box {
-                segments: vec![("0".into(), "Box".into())],
-            },
-            icon: load_cloud_icon(112),
-            is_cloud: true,
-        });
+        if config.sharepoint_enabled() {
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-sharepoint"),
+                    std::path::PathBuf::from("sharepoint-root://"),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Physical(std::path::PathBuf::from("sharepoint-root://")),
+                icon: load_cloud_icon(107),
+                is_cloud: true,
+            });
+        }
+        if config.onedrive_enabled() {
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-onedrive"),
+                    std::path::PathBuf::from("onedrive-root://"),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Physical(std::path::PathBuf::from("onedrive-root://")),
+                icon: load_cloud_icon(108),
+                is_cloud: true,
+            });
+        }
+        if config.google_drive_enabled() {
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-google-drive"),
+                    std::path::PathBuf::from("gdrive://root"),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::GoogleDrive {
+                    segments: vec![("root".into(), "Google Drive".into())],
+                },
+                icon: load_cloud_icon(109),
+                is_cloud: true,
+            });
+        }
+        if config.dropbox_enabled() {
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-dropbox"),
+                    std::path::PathBuf::from("https://www.dropbox.com/home"),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Dropbox {
+                    url: "https://www.dropbox.com/home".to_string(),
+                },
+                icon: load_cloud_icon(111),
+                is_cloud: true,
+            });
+        }
+        if config.box_enabled() {
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-box"),
+                    std::path::PathBuf::from("box://0"),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Box {
+                    segments: vec![("0".into(), "Box".into())],
+                },
+                icon: load_cloud_icon(112),
+                is_cloud: true,
+            });
+        }
 
         // ルートをモデルへ一括投入し、入力順のノードハンドルを得る。
         let roots: Vec<FileItem> = specs.iter().map(|s| s.item.clone()).collect();
@@ -219,6 +247,16 @@ impl MainWindowInitializer {
                 state.ui.tree_view_state.item_map.insert(*node, vpath);
             }
             tv.expand_node(this_pc_node);
+        }
+    }
+
+    /// ツリーのルートノードを再構築する（設定変更でクラウドの有効/無効が
+    /// 変わったときに呼ぶ）。`build_tree_roots` は `&mut state` と
+    /// `&dyn TreeViewOperation` を同時に取るため、view を一旦 take して借用衝突を避ける。
+    pub fn rebuild_tree_roots(state: &mut WindowState) {
+        if let Some(view) = state.ui.tree_view_state.view.take() {
+            Self::build_tree_roots(state, view.as_ref());
+            state.ui.tree_view_state.view = Some(view);
         }
     }
 
