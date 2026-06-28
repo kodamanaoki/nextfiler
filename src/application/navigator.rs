@@ -388,6 +388,15 @@ impl Navigator {
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "Google Drive".to_string());
         }
+        // Box も ID チェーン方式のため、to_fs_path() は id しか返さない。
+        // セグメントが保持する表示名を file_name() で取り出す（Google Drive と同方針）。
+        if let VirtualPath::Box { .. } = &self.current_path {
+            return self
+                .current_path
+                .file_name()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "Box".to_string());
+        }
         let path = self.current_path.to_fs_path();
         let name = self
             .current_fs

@@ -567,14 +567,18 @@ impl TreeController {
             return;
         }
 
-        // Google Drive の場合は親 VirtualPath を直接取得する（name 情報が保持される）
-        let parent_gdrive_vpath: Option<VirtualPath> = state
+        // Google Drive / Box は ID チェーン方式のため、親 VirtualPath を直接取得して
+        // 子セグメントに表示名を引き継ぐ（子 FileItem の path は id しか持たないため）。
+        let parent_cloud_vpath: Option<VirtualPath> = state
             .ui
             .tree_view_state
             .item_map
             .get(&h_item)
             .and_then(|vp| {
-                if matches!(vp, VirtualPath::GoogleDrive { .. }) {
+                if matches!(
+                    vp,
+                    VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
+                ) {
                     Some(vp.clone())
                 } else {
                     None
@@ -592,21 +596,25 @@ impl TreeController {
             .collect();
 
         // 子の VirtualPath を入力順で事前計算する（set_children は入力順ハンドルを返すためジップ可）。
-        // Google Drive は親 segments に file_id と表示名を足した VirtualPath を登録する。
+        // Google Drive / Box は親 segments に file_id と表示名を足した VirtualPath を登録する。
         let child_vpaths: Vec<VirtualPath> = children
             .iter()
             .map(|dir| {
-                if let Some(ref parent_vpath) = parent_gdrive_vpath {
-                    let file_id_cow = dir.path.to_string_lossy();
-                    let file_id = file_id_cow
-                        .strip_prefix("gdrive://")
-                        .unwrap_or(&file_id_cow)
-                        .to_string();
-                    parent_vpath
-                        .google_drive_child(&file_id, &dir.name)
-                        .unwrap_or_else(|| VirtualPath::from_string(&dir.path.to_string_lossy()))
-                } else {
-                    VirtualPath::from_string(&dir.path.to_string_lossy())
+                let path_cow = dir.path.to_string_lossy();
+                match parent_cloud_vpath {
+                    Some(ref parent_vpath @ VirtualPath::GoogleDrive { .. }) => {
+                        let file_id = path_cow.strip_prefix("gdrive://").unwrap_or(&path_cow);
+                        parent_vpath
+                            .google_drive_child(file_id, &dir.name)
+                            .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
+                    }
+                    Some(ref parent_vpath @ VirtualPath::Box { .. }) => {
+                        let file_id = path_cow.strip_prefix("box://").unwrap_or(&path_cow);
+                        parent_vpath
+                            .box_child(file_id, &dir.name)
+                            .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
+                    }
+                    _ => VirtualPath::from_string(&path_cow),
                 }
             })
             .collect();
