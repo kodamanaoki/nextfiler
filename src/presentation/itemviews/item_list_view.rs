@@ -1568,6 +1568,36 @@ impl ItemListView {
             true
         });
     }
+
+    /// 即時フィルタ（#642）の照合語を適用する。非該当行を隠し、選択・チェック・フォーカスは
+    /// 安定 ID で追従する（[`set_sort`](Self::set_sort) と同じ作法で件数変化に対応）。`query` が
+    /// 空 / `None` のとき解除。フラットモデル以外では何もしない。
+    pub fn set_filter(&self, query: Option<&str>) {
+        let query = query.map(str::to_owned);
+        self.reorder_with_selection(move |model| {
+            let Some(flat) = model.as_flat_mut() else {
+                return false;
+            };
+            flat.set_filter(query.as_deref());
+            true
+        });
+    }
+
+    /// 即時フィルタが有効か（#642）。
+    pub fn filter_active(&self) -> bool {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return false;
+        };
+        state.model.as_deref().is_some_and(|m| m.is_filtered())
+    }
+
+    /// フィルタを無視した `..` を除く全件数（状態バー「N / M」表示の分母 M, #642）。
+    pub fn total_item_count(&self) -> usize {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return 0;
+        };
+        state.model.as_deref().map_or(0, |m| m.total_count())
+    }
 }
 
 /// アプリ層が依存するプレゼンテーション層ポート [`ListViewOperation`] の本番実装。
@@ -1691,6 +1721,15 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
     fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
         self.for_each_item(f);
+    }
+    fn set_filter(&self, query: Option<&str>) {
+        self.set_filter(query);
+    }
+    fn filter_active(&self) -> bool {
+        self.filter_active()
+    }
+    fn total_item_count(&self) -> usize {
+        self.total_item_count()
     }
 }
 

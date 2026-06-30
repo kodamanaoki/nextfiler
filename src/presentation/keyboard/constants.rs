@@ -25,3 +25,5 @@ pub const KEY_F: u16 = 0x46;
 pub const KEY_Q: u16 = 0x51;
 pub const KEY_Y: u16 = 0x59;
 pub const KEY_Z: u16 = 0x5A;
+/// `/`（VK_OEM_2）。即時フィルタモードの起動キー（#642）。
+pub const KEY_SLASH: u16 = 0xBF;

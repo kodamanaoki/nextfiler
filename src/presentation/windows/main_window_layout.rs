@@ -66,6 +66,25 @@ impl MainWindowLayout {
             };
         }
 
+        // 1b. 即時フィルタ入力欄（#642）。アドレスバーと同じ矩形に重ねて置く（可視性は
+        // FilterController が切り替える）。COMBOBOX のような大きなドロップダウン高は不要なので
+        // 行の実効高 ab_height に合わせる。
+        if let Some(fi) = &state.ui.ui_components.filter_input {
+            *hdwp = unsafe {
+                DeferWindowPos(
+                    *hdwp,
+                    fi.get_handle(),
+                    None,
+                    side_margin,
+                    ab_y,
+                    width - side_margin * 2,
+                    ab_height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+                .unwrap_or(*hdwp)
+            };
+        }
+
         // 2. Toolbar
         if let Some(tb) = &mut state.ui.ui_components.toolbar {
             tb.resize(side_margin, tb_y, width - side_margin * 2, tb_height);

@@ -38,6 +38,7 @@ menu-help-about = About(&A)
 status-processing = Processing... ({$count})
 status-preparing = Preparing...
 status-items = {$count} items
+status-items-filtered = {$visible} / {$total} items
 status-m365-connected = Microsoft 365: {$user}
 status-m365-connected-anonymous = Microsoft 365: Connected
 status-reauth-required = Re-authentication required

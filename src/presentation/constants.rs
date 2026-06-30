@@ -43,6 +43,8 @@ pub mod id {
     pub const LIST_VIEW_2: i32 = 6;
     pub const TAB_CONTROL_1: i32 = 7;
     pub const TAB_CONTROL_2: i32 = 8;
+    /// 即時フィルタ入力欄（#642）。アドレスバー行に重ねて表示する EDIT。
+    pub const FILTER_INPUT: i32 = 9;
 
     // Dialog Controls (Common)
     pub const ID_OK: i32 = 1;

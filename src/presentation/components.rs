@@ -2,6 +2,7 @@ pub mod address_bar;
 pub mod cloud_status_icons;
 pub mod date_time_picker;
 pub mod drive_bar;
+pub mod filter_input;
 pub mod menu;
 pub mod menu_builder;
 pub mod pane;
