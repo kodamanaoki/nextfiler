@@ -397,6 +397,19 @@ struct ViewState {
     /// 更新しないため、トグル判定の基準にモデルでなくこの値を使う（async 完了前の再クリックでも
     /// 昇順/降順を正しく切り替える）。新規一覧（`set_model`）でリセットし、既定（Name 昇順）へ戻す。
     requested_sort: Option<(SortRole, bool)>,
+    /// 即時フィルタ（#642）セッション中の選択バックアップ（安定 ID 空間）。フィルタで隠れた選択も
+    /// 失わないよう、フィルタ中は「フィルタが無いものとした全選択」を安定 ID で保持し、解除時に
+    /// 全件へ復元する。フィルタ無効時は `None`。
+    filter_sel_backup: Option<FilterSelBackup>,
+}
+
+/// 即時フィルタ中の選択状態を安定 ID で保持するバックアップ（#642）。
+#[derive(Default, Clone)]
+struct FilterSelBackup {
+    selected: Vec<usize>,
+    checked: Vec<usize>,
+    current: Option<usize>,
+    anchor: Option<usize>,
 }
 
 impl ViewState {
@@ -581,6 +594,7 @@ impl ItemListView {
             rdrag: None,
             pending_sort: None,
             requested_sort: None,
+            filter_sel_backup: None,
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -641,6 +655,8 @@ impl ItemListView {
         state.last_selected_node = None;
         // 新規一覧はモデルが既定（Name 昇順）。トグル基準もリセットする（#540 経路B P2）。
         state.requested_sort = None;
+        // 新規一覧では即時フィルタの選択バックアップも破棄する（#642）。
+        state.filter_sel_backup = None;
         state.selection.reset();
         state.selection.set_count(count);
         // List モードは現行 ListView と同じく一覧反映時に先頭行へ選択・フォーカスを作る
@@ -1569,18 +1585,102 @@ impl ItemListView {
         });
     }
 
-    /// 即時フィルタ（#642）の照合語を適用する。非該当行を隠し、選択・チェック・フォーカスは
-    /// 安定 ID で追従する（[`set_sort`](Self::set_sort) と同じ作法で件数変化に対応）。`query` が
-    /// 空 / `None` のとき解除。フラットモデル以外では何もしない。
+    /// 即時フィルタ（#642）の照合語を適用する。非該当行を隠す。`query` が空 / `None` のとき解除。
+    /// フラットモデル以外では何もしない。
+    ///
+    /// 選択・チェック・フォーカスは**安定 ID 空間のバックアップ**で保持する。`reorder_with_selection`
+    /// と違い、フィルタは項目を「隠す」ため `visible_index_of=None` の選択が出る。これを毎回
+    /// 落とすと解除時に復元できない（隠した選択が失われる）。そこでフィルタ中は「フィルタが無い
+    /// ものとした全選択」を `filter_sel_backup` に安定 ID で保ち、解除時に全件へ復元する。
     pub fn set_filter(&self, query: Option<&str>) {
-        let query = query.map(str::to_owned);
-        self.reorder_with_selection(move |model| {
-            let Some(flat) = model.as_flat_mut() else {
-                return false;
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        // フラットモデルのみ対応（ツリーは何もしない）。
+        if state.model.as_deref().and_then(|m| m.as_tree()).is_some() || state.model.is_none() {
+            return;
+        }
+
+        let entering = query.map(|q| !q.trim().is_empty()).unwrap_or(false);
+
+        // 適用前モデル基準で現在の可視選択を安定 ID 化する。
+        let cur = {
+            let model = state.model.as_deref();
+            let to_sids = |idxs: Vec<usize>| -> Vec<usize> {
+                idxs.into_iter()
+                    .filter_map(|i| model.and_then(|m| m.stable_id(i)))
+                    .collect()
             };
-            flat.set_filter(query.as_deref());
-            true
-        });
+            FilterSelBackup {
+                selected: to_sids(state.selection.selected_indices()),
+                checked: to_sids(state.selection.checked_indices()),
+                current: state
+                    .selection
+                    .current()
+                    .and_then(|i| model.and_then(|m| m.stable_id(i))),
+                anchor: state
+                    .selection
+                    .anchor()
+                    .and_then(|i| model.and_then(|m| m.stable_id(i))),
+            }
+        };
+
+        // backup = フィルタが無いものとした全選択（安定 ID）。
+        let backup: FilterSelBackup = if entering {
+            // 前 backup のうち現在不可視のもの（隠れた選択）＋現在の可視選択 の和を維持する。
+            // これで「フィルタ中に新規選択」も保持し、「可視項目の選択解除」も反映される。
+            let prev = state.filter_sel_backup.take().unwrap_or_default();
+            let m = state.model.as_deref();
+            let merge = |cur_visible: Vec<usize>, prev_all: Vec<usize>| -> Vec<usize> {
+                let mut out: Vec<usize> = prev_all
+                    .into_iter()
+                    .filter(|s| m.and_then(|mm| mm.visible_index_of(*s)).is_none())
+                    .collect();
+                for s in cur_visible {
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+                out
+            };
+            let nb = FilterSelBackup {
+                selected: merge(cur.selected, prev.selected),
+                checked: merge(cur.checked, prev.checked),
+                current: cur.current.or(prev.current),
+                anchor: cur.anchor.or(prev.anchor),
+            };
+            state.filter_sel_backup = Some(nb.clone());
+            nb
+        } else {
+            // 解除: backup があればそれを全件へ復元。無ければ現在の選択のまま。
+            state.filter_sel_backup.take().unwrap_or(cur)
+        };
+
+        // フィルタをモデルへ適用。
+        if let Some(flat) = state.model.as_deref_mut().and_then(|m| m.as_flat_mut()) {
+            flat.set_filter(query);
+        }
+
+        // backup の安定 ID を新しい表示 index へ再マップ（不可視は None で脱落）。解除時は全件が
+        // 可視になるため、隠していた選択もここで復元される。
+        let count = state.model.as_deref().map_or(0, |m| m.count());
+        let m2 = state.model.as_deref();
+        let to_idx = |sids: &[usize]| -> Vec<usize> {
+            sids.iter()
+                .filter_map(|&s| m2.and_then(|m| m.visible_index_of(s)))
+                .collect()
+        };
+        let selected = to_idx(&backup.selected);
+        let checked = to_idx(&backup.checked);
+        let current = backup.current.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        let anchor = backup.anchor.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+
+        state
+            .selection
+            .remap(count, selected, checked, current, anchor);
+        state.layouter.set_item_count(count);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
     }
 
     /// 即時フィルタが有効か（#642）。
