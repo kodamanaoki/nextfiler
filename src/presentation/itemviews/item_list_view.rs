@@ -1143,7 +1143,9 @@ impl ItemListView {
                         )
                     } else {
                         let pos = flat.insert_item(item);
-                        let source_id = flat.stable_id(pos)?;
+                        // `pos` は `order` 上の位置。フィルタ有効時は表示順 index と食い違うため、
+                        // 表示順依存の stable_id ではなく order 直参照で安定 ID を得る（#642）。
+                        let source_id = flat.source_id_at_order(pos)?;
                         (
                             ListDiffApplied {
                                 old_pos: None,
