@@ -1626,9 +1626,11 @@ impl ItemListView {
         };
 
         // backup = フィルタが無いものとした全選択（安定 ID）。
-        let backup: FilterSelBackup = if entering {
-            // 前 backup のうち現在不可視のもの（隠れた選択）＋現在の可視選択 の和を維持する。
-            // これで「フィルタ中に新規選択」も保持し、「可視項目の選択解除」も反映される。
+        // 「前 backup のうち現在不可視のもの（隠れた選択）」＋「現在の可視選択」の和を取る。
+        // これで (a) 隠れた選択の保持、(b) フィルタ中の新規選択の保持、(c) 可視項目の選択解除の反映、
+        // のすべてを満たす。解除時（entering=false）も同じマージを行い、フィルタ中に新規選択した
+        // 項目を取りこぼさない。
+        let backup: FilterSelBackup = {
             let prev = state.filter_sel_backup.take().unwrap_or_default();
             let m = state.model.as_deref();
             let merge = |cur_visible: Vec<usize>, prev_all: Vec<usize>| -> Vec<usize> {
@@ -1643,18 +1645,15 @@ impl ItemListView {
                 }
                 out
             };
-            let nb = FilterSelBackup {
+            FilterSelBackup {
                 selected: merge(cur.selected, prev.selected),
                 checked: merge(cur.checked, prev.checked),
                 current: cur.current.or(prev.current),
                 anchor: cur.anchor.or(prev.anchor),
-            };
-            state.filter_sel_backup = Some(nb.clone());
-            nb
-        } else {
-            // 解除: backup があればそれを全件へ復元。無ければ現在の選択のまま。
-            state.filter_sel_backup.take().unwrap_or(cur)
+            }
         };
+        // フィルタ継続中のみ backup を保持。解除時は破棄（選択は全件へ復元済みになる）。
+        state.filter_sel_backup = entering.then(|| backup.clone());
 
         // フィルタをモデルへ適用。
         if let Some(flat) = state.model.as_deref_mut().and_then(|m| m.as_flat_mut()) {
