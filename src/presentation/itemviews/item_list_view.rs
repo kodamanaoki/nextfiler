@@ -2220,6 +2220,11 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_SETFOCUS => {
                 // ネイティブ ListView の NM_SETFOCUS 相当。親がアクティブペイン切替に使う。
+                // 即時フィルタ中（#642）で可視のフォーカス行が無ければ先頭可視行を選ぶ
+                // （フィルタ前のフォーカス行が隠れているケースの起点作り）。
+                if let Some(state) = state_mut(hwnd) {
+                    ensure_filter_focus(state);
+                }
                 // 選択ハイライトをアクティブ色へ描き直す。
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 notify_focus_gained(hwnd);
@@ -2393,6 +2398,56 @@ fn handle_vscroll(hwnd: HWND, state: &mut ViewState, command: u32) {
     };
     state.layouter.set_scroll_offset(new_pos);
     sync_scroll_pos(hwnd, state);
+}
+
+/// 即時フィルタ中（#642）にフォーカスが入った際、可視のフォーカス行が無ければ起点を作る。
+///
+/// フィルタ前のフォーカス行が隠れると `current` が `None` になり、リストへフォーカスを移しても
+/// 強調表示・矢印移動の起点が無くなる。可視の既存選択があればそこへフォーカスを寄せ、無ければ
+/// 先頭の可視行（`..` は避ける）を単独選択してフォーカスする。フィルタ無効時・既にフォーカス行が
+/// あるとき・空一覧では何もしない（通常操作には干渉しない）。
+fn ensure_filter_focus(state: &mut ViewState) {
+    // model 借用を閉じたブロック内で対象行を決め、所有値だけ取り出す（後段で selection を可変借用）。
+    let target: Option<(usize, bool)> = {
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        if !model.is_filtered() || state.selection.current().is_some() {
+            return;
+        }
+        let count = model.count();
+        if count == 0 {
+            return;
+        }
+        if let Some(first_sel) = state.selection.selected_indices().first().copied() {
+            // 可視の既存選択へフォーカスのみ寄せる（選択は変えない）。
+            Some((first_sel, false))
+        } else {
+            // 可視選択が無い: 先頭の可視行（`..` 以外を優先）を単独選択＋フォーカス。
+            let idx = (0..count)
+                .find(|&i| {
+                    model
+                        .item_at(i)
+                        .map(|it| {
+                            it.file_type != crate::domain::file_system::FileType::ParentDir
+                        })
+                        .unwrap_or(false)
+                })
+                .unwrap_or(0);
+            Some((idx, true))
+        }
+    };
+    if let Some((idx, single)) = target {
+        if single {
+            state.selection.select_single(idx);
+        } else {
+            state.selection.set_focus(idx);
+        }
+        let offset = state.layouter.offset_to_reveal(idx);
+        if offset != state.layouter.scroll_offset() {
+            state.layouter.set_scroll_offset(offset);
+        }
+    }
 }
 
 /// 現在ハイライト選択中のノードハンドル（ツリーモードのみ。フラット/未選択は `None`）。
