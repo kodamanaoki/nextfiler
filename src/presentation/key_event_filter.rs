@@ -11,7 +11,7 @@ use crate::presentation::keyboard::handlers::{
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DOWN, VK_F4, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DOWN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetDlgItem, MSG, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
@@ -131,8 +131,9 @@ impl KeyEventFilter {
     /// This function is unsafe because it handles Win32 messages and performs raw pointer operations.
     pub unsafe fn process_keydown(&self, message: &MSG) -> bool {
         // Alt 併用キーは WM_SYSKEYDOWN で届く。通常のキー処理は WM_KEYDOWN のみを扱うが、
-        // フィルタモードの Omnibar 上での履歴ドロップダウン起動キー（Alt+↓ / Alt+F4 等）だけは
-        // ここで消費し、COMBOBOX にドロップダウンを開かせない（#644）。
+        // フィルタモードの Omnibar 上での履歴ドロップダウン起動キー（Alt+↓ / Alt+↑）だけは
+        // ここで消費し、COMBOBOX にドロップダウンを開かせない（#644）。Alt+F4 は Windows 標準の
+        // ウィンドウを閉じるショートカットなので抑止しない（既定処理へ委ねる）。
         let is_syskey = message.message == WM_SYSKEYDOWN;
         if message.message != WM_KEYDOWN && !is_syskey {
             return false;
@@ -163,7 +164,8 @@ impl KeyEventFilter {
         // Alt 併用キー（WM_SYSKEYDOWN）: フィルタモードの Omnibar 上でのドロップダウン起動キーだけ
         // 消費する。それ以外（Alt メニュー・Alt+F4 の通常ウィンドウ処理など）は既定へ委ねる。
         if is_syskey {
-            let is_dropdown_key = vkey == VK_F4.0 || vkey == VK_DOWN.0 || vkey == VK_UP.0;
+            // Alt+↓ / Alt+↑ のみ抑止。Alt+F4（ウィンドウを閉じる標準ショートカット）は含めない。
+            let is_dropdown_key = vkey == VK_DOWN.0 || vkey == VK_UP.0;
             if is_dropdown_key
                 && matches!(
                     unsafe { self.determine_active_control(state, focus_hwnd, message) },
