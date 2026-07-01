@@ -147,9 +147,10 @@ impl PaneController {
         }
 
         if pane_index == state.ui.pane_manager.active_pane_index {
-            // 新しい一覧へ差し替わったらフィルタモードは畳む（モデルは未フィルタで再構築済み, #642）。
-            // 入力欄が残るとパスと不整合になるため。フィルタは現フォルダー内の transient な絞り込み。
-            crate::presentation::windows::window_state::OmnibarController::dismiss_if_active(
+            // モデル再構築後のフィルタモード処理（#644）。同一ディレクトリの refresh（ファイル操作
+            // 完了・監視）なら未フィルタの新モデルへ照合語を再適用して維持し、別ディレクトリへの
+            // ナビゲーションなら畳む。フィルタは現フォルダー内の transient な絞り込み（#642）。
+            crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
                 state,
                 windows::Win32::Foundation::HWND(std::ptr::null_mut()),
             );

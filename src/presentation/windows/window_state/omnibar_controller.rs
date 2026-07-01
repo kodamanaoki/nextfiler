@@ -35,6 +35,10 @@ impl OmnibarController {
     pub fn activate(state: &mut WindowState, _window: HWND) {
         let already = Self::is_active(state);
         state.ui.ui_components.omnibar_mode = OmnibarMode::Filter;
+        // 同一ディレクトリ refresh でフィルタを維持するための基準ディレクトリを記録する。
+        if !already {
+            state.ui.ui_components.omnibar_filter_origin = Self::active_pane_canonical(state);
+        }
         let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
             return;
         };
@@ -84,6 +88,7 @@ impl OmnibarController {
         // モードを戻してから Omnibar 表示を現在パスへ復元する（mode==Path なので
         // refresh のパス上書きガードは効かない）。
         state.ui.ui_components.omnibar_mode = OmnibarMode::Path;
+        state.ui.ui_components.omnibar_filter_origin = None;
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.set_cue_banner(None);
         }
@@ -101,6 +106,35 @@ impl OmnibarController {
         if Self::is_active(state) {
             Self::deactivate(state, window);
         }
+    }
+
+    /// アクティブペインのモデルが再構築された直後に呼ぶ（#644）。フィルタモード中のとき、
+    /// 再構築が「同一ディレクトリの refresh（ファイル操作完了・ファイル監視）」なら照合語を
+    /// 未フィルタの新モデルへ再適用してフィルタを維持し、「別ディレクトリへのナビゲーション」なら
+    /// フィルタを畳む（#642 の transient 性）。判定は起動時に記録した基準ディレクトリと現在の
+    /// ディレクトリ（canonical URL）の一致で行う。
+    pub fn on_model_rebuilt(state: &mut WindowState, window: HWND) {
+        if !Self::is_active(state) {
+            return;
+        }
+        let current = Self::active_pane_canonical(state);
+        if current.is_some() && current == state.ui.ui_components.omnibar_filter_origin {
+            // 同一ディレクトリ: 未フィルタで再構築された新モデルへ照合語を再適用する。
+            Self::on_query_changed(state);
+        } else {
+            // 別ディレクトリ（ナビゲーション）: フィルタを畳む。
+            Self::deactivate(state, window);
+        }
+    }
+
+    /// アクティブペインの現在ディレクトリの canonical URL。
+    fn active_pane_canonical(state: &WindowState) -> Option<String> {
+        state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)
+            .map(|p| p.get_current_path().to_canonical_url())
     }
 
     /// アクティブペインのアクティブタブのリストビュー。
