@@ -1,10 +1,13 @@
+use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
 use crate::presentation::windows::window_state::{
-    FilterController, WindowState, pane_controller::PaneController,
+    OmnibarController, WindowState, pane_controller::PaneController,
     search_controller::SearchController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
-use windows::Win32::UI::WindowsAndMessaging::{CBN_SELCHANGE, CBN_SETFOCUS, EN_CHANGE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CBN_DROPDOWN, CBN_EDITCHANGE, CBN_SELCHANGE, CBN_SETFOCUS,
+};
 
 pub struct ControlEventHandler;
 
@@ -13,15 +16,6 @@ impl ControlEventHandler {
         // AddressBar ID (1), DriveBar ID (2) - constants::id に合わせる
         const ID_ADDRESSBAR: u32 = 1;
         const ID_DRIVEBAR: u32 = 2;
-        let id_filter_input = crate::presentation::constants::id::FILTER_INPUT as u32;
-
-        // 即時フィルタ入力欄（#642）の入力変更で表示中リストを絞り込む。
-        if id == id_filter_input {
-            if code == EN_CHANGE {
-                FilterController::on_query_changed(state);
-            }
-            return Some(LRESULT(0));
-        }
 
         if id == ID_DRIVEBAR {
             if code == CBN_SELCHANGE
@@ -46,11 +40,30 @@ impl ControlEventHandler {
         }
 
         if id == ID_ADDRESSBAR {
+            // フィルタモード（#644）中は COMBOBOX の意味が「照合語入力」になる。
+            let filter_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Filter;
+
+            // 入力変更で表示中リストを絞り込む（COMBOBOX の EDIT 部変更は CBN_EDITCHANGE）。
+            if filter_mode {
+                if code == CBN_EDITCHANGE {
+                    OmnibarController::on_query_changed(state);
+                    return Some(LRESULT(0));
+                }
+                // フィルタ中は履歴ドロップダウンを抑止する（パス履歴とモードの意味衝突を避ける）。
+                if code == CBN_DROPDOWN
+                    && let Some(ab) = &state.ui.ui_components.address_bar
+                {
+                    ab.close_dropdown();
+                    return Some(LRESULT(0));
+                }
+            }
+
             if code == CBN_SETFOCUS {
                 return Some(LRESULT(0));
             }
 
-            if code == CBN_SELCHANGE {
+            // 履歴選択によるナビゲートはパスモードのみ（フィルタ中はドロップダウン抑止済み）。
+            if code == CBN_SELCHANGE && !filter_mode {
                 if let Some(ab) = &state.ui.ui_components.address_bar
                     && let Some(history) = ab.get_selected_history()
                 {

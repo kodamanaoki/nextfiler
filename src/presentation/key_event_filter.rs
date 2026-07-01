@@ -99,15 +99,9 @@ impl KeyEventFilter {
             return ActiveControl::TreeView;
         }
 
-        // FilterInput 判定（#642）。フィルタモード中の入力欄はアドレスバーと別系統で扱う。
-        if let Some(fi) = &state.ui.ui_components.filter_input {
-            let fi_hwnd = fi.get_handle();
-            if focus_hwnd == fi_hwnd || message.hwnd == fi_hwnd {
-                return ActiveControl::FilterInput;
-            }
-        }
-
-        // AddressBar 判定
+        // Omnibar（アドレスバー行の単一 COMBOBOX, #644）判定。フォーカスが Omnibar にあるとき、
+        // モードでハンドラを振り分ける: フィルタモードは FilterInput（Esc/Enter を横取り）、
+        // それ以外はパス編集の AddressBar。
         if let Some(ab) = &state.ui.ui_components.address_bar {
             let ab_hwnd = ab.get_handle();
             if focus_hwnd == ab_hwnd
@@ -117,6 +111,10 @@ impl KeyEventFilter {
                 || self.provider.is_child(ab_hwnd, focus_hwnd)
                 || self.provider.is_child(address_bar_hwnd, focus_hwnd)
             {
+                use crate::presentation::components::omnibar::OmnibarMode;
+                if state.ui.ui_components.omnibar_mode == OmnibarMode::Filter {
+                    return ActiveControl::FilterInput;
+                }
                 return ActiveControl::AddressBar;
             }
         }

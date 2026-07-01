@@ -275,6 +275,13 @@ pub trait AddressBarOperation {
     fn apply_font(&self, font: HFONT);
     fn set_item_height(&self, index: i32, height: i32);
     fn delete_word_backwards(&self);
+    /// プレースホルダ（cue banner）を設定/解除する（#644 Omnibar のモード表示）。
+    /// COMBOBOX 自体は `EM_SETCUEBANNER` を受けないため、実装は EDIT 子へ転送する。
+    /// デフォルトは何もしない（テストモック等の後方互換）。
+    fn set_cue_banner(&self, _text: Option<&str>) {}
+    /// 履歴ドロップダウンを閉じる（#644 フィルタモード中は履歴表示を抑止する）。
+    /// デフォルトは何もしない。
+    fn close_dropdown(&self) {}
 }
 
 /// DateTimePicker操作の抽象インターフェース

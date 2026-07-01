@@ -1,14 +1,15 @@
 use crate::presentation::components::address_bar::AddressBar;
 use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
-use crate::presentation::components::filter_input::FilterInput;
+use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 
 #[derive(Default)]
 pub struct UIComponents {
+    /// Omnibar 本体（#644）。パス入力/フィルタ等を単一 COMBOBOX で扱う。
     pub address_bar: Option<AddressBar>,
-    /// 即時フィルタ入力欄（#642）。アドレスバー行に重ねて表示し、フィルタモード時のみ可視。
-    pub filter_input: Option<FilterInput>,
+    /// Omnibar の現在モード（#644）。`address_bar` の意味・通知・背景更新可否を切り替える。
+    pub omnibar_mode: OmnibarMode,
     pub toolbar: Option<Toolbar>,
     pub status_bar: Option<StatusBar>,
     pub cloud_status_icons: Option<CloudStatusIcons>,

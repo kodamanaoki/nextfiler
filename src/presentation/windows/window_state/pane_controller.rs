@@ -149,7 +149,7 @@ impl PaneController {
         if pane_index == state.ui.pane_manager.active_pane_index {
             // 新しい一覧へ差し替わったらフィルタモードは畳む（モデルは未フィルタで再構築済み, #642）。
             // 入力欄が残るとパスと不整合になるため。フィルタは現フォルダー内の transient な絞り込み。
-            crate::presentation::windows::window_state::FilterController::dismiss_if_active(
+            crate::presentation::windows::window_state::OmnibarController::dismiss_if_active(
                 state,
                 windows::Win32::Foundation::HWND(std::ptr::null_mut()),
             );
@@ -883,6 +883,14 @@ impl PaneController {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
+        // フィルタモード（Omnibar #644）中は COMBOBOX が照合語入力を保持している。現在パスを
+        // 書き込むと照合語を上書きしてしまうため（#531 と同型）、force に関わらず抑止する。
+        if state.ui.ui_components.omnibar_mode
+            == crate::presentation::components::omnibar::OmnibarMode::Filter
+        {
+            return;
+        }
+
         // Update Address Bar
         if let Some(ab) = &state.ui.ui_components.address_bar {
             if !force {
