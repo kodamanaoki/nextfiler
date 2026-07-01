@@ -1141,6 +1141,10 @@ impl ItemListView {
 
         // モデルを変更し、`(結果, 解決アイコン override を破棄すべきか)` を得る。model 借用は
         // このブロック内で完結させ、後段の icon_overrides / selection 借用と衝突させない。
+        // `old_pos`/`new_pos` は **表示（フィルタ後）インデックス**で返す。`PaneController` がこれを
+        // `roles_updater` の表示リスト位置として使うため、フィルタで非表示の項目が前にあっても
+        // ずれないよう `visible_index_of`（変更前後）で解決する（非該当は `None`）。フィルタ無効時は
+        // 表示 index == order 位置なので従来と同値（#642 レビュー指摘）。
         let (applied, drop_override): (ListDiffApplied, bool) = {
             let flat = state.model.as_deref_mut()?.as_flat_mut()?;
             match diff {
@@ -1148,11 +1152,13 @@ impl ItemListView {
                     let name = item.name.clone();
                     // 既に同名があれば重複挿入を避け内容更新として扱う（ADDED の重複/競合救済）。
                     if let Some(source_id) = flat.source_id_of(&name) {
-                        let (old_pos, new_pos) = flat.update_item(&name, item)?;
+                        let old_disp = flat.visible_index_of(source_id);
+                        flat.update_item(&name, item)?;
+                        let new_disp = flat.visible_index_of(source_id);
                         (
                             ListDiffApplied {
-                                old_pos: Some(old_pos),
-                                new_pos: Some(new_pos),
+                                old_pos: old_disp,
+                                new_pos: new_disp,
                                 source_id,
                             },
                             false,
@@ -1162,10 +1168,11 @@ impl ItemListView {
                         // `pos` は `order` 上の位置。フィルタ有効時は表示順 index と食い違うため、
                         // 表示順依存の stable_id ではなく order 直参照で安定 ID を得る（#642）。
                         let source_id = flat.source_id_at_order(pos)?;
+                        let new_disp = flat.visible_index_of(source_id);
                         (
                             ListDiffApplied {
                                 old_pos: None,
-                                new_pos: Some(pos),
+                                new_pos: new_disp,
                                 source_id,
                             },
                             false,
@@ -1174,10 +1181,11 @@ impl ItemListView {
                 }
                 ListDiff::Remove(name) => {
                     let source_id = flat.source_id_of(&name)?;
-                    let pos = flat.remove_item(&name)?;
+                    let old_disp = flat.visible_index_of(source_id);
+                    flat.remove_item(&name)?;
                     (
                         ListDiffApplied {
-                            old_pos: Some(pos),
+                            old_pos: old_disp,
                             new_pos: None,
                             source_id,
                         },
@@ -1186,12 +1194,14 @@ impl ItemListView {
                 }
                 ListDiff::Update { name, item } => {
                     let source_id = flat.source_id_of(&name)?;
-                    let (old_pos, new_pos) = flat.update_item(&name, item)?;
+                    let old_disp = flat.visible_index_of(source_id);
+                    flat.update_item(&name, item)?;
+                    let new_disp = flat.visible_index_of(source_id);
                     // 内容更新（サイズ/日時）ではアイコンは不変なので override は維持。
                     (
                         ListDiffApplied {
-                            old_pos: Some(old_pos),
-                            new_pos: Some(new_pos),
+                            old_pos: old_disp,
+                            new_pos: new_disp,
                             source_id,
                         },
                         false,
@@ -1199,12 +1209,14 @@ impl ItemListView {
                 }
                 ListDiff::Rename { old_name, item } => {
                     let source_id = flat.source_id_of(&old_name)?;
-                    let (old_pos, new_pos) = flat.rename_item(&old_name, item)?;
+                    let old_disp = flat.visible_index_of(source_id);
+                    flat.rename_item(&old_name, item)?;
+                    let new_disp = flat.visible_index_of(source_id);
                     // 拡張子が変わるとアイコンが変わり得るため override を破棄し再解決させる。
                     (
                         ListDiffApplied {
-                            old_pos: Some(old_pos),
-                            new_pos: Some(new_pos),
+                            old_pos: old_disp,
+                            new_pos: new_disp,
                             source_id,
                         },
                         true,

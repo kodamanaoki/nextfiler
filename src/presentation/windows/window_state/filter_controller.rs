@@ -66,6 +66,10 @@ impl FilterController {
         if let Some(lv) = Self::active_list_view(state) {
             lv.set_filter(arg);
         }
+        // 可視集合が変わったので、絞り込み後の表示リストでロール解決（アイコン）を張り直す。
+        // 旧 viewport 前提のままだと、絞り込みで新たに可視化された項目のアイコンが解決されない（#642）。
+        let idx = state.ui.pane_manager.active_pane_index;
+        PaneController::seed_roles_updater_for_pane(state, idx);
         PaneController::update_status_bar(state);
     }
 
@@ -76,6 +80,9 @@ impl FilterController {
         if let Some(lv) = Self::active_list_view(state) {
             lv.set_filter(None);
         }
+        // 全件表示へ戻ったので、旧フィルタ表示リストで seed されたロール解決を全件で張り直す（#642）。
+        let idx = state.ui.pane_manager.active_pane_index;
+        PaneController::seed_roles_updater_for_pane(state, idx);
         if let Some(fi) = state.ui.ui_components.filter_input.as_ref() {
             fi.set_visible(false);
             fi.set_text("");
