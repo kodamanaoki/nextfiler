@@ -419,7 +419,6 @@ impl FileItemModel {
         });
     }
 
-
     /// 現在の `sort` に従って `order` を並べ替える。比較は事前計算済みキー同士で行い、
     /// 比較ごとの文字列アロケートを生じない（#540）。
     fn rebuild_order(&mut self) {
@@ -1319,7 +1318,7 @@ mod tests {
         model.set_filter(Some("ap"));
         // 到着分のうち該当のみ可視ビュー末尾へ。
         model.append_items(vec![
-            item("zebra.txt", FileType::File, 0, 0), // 非該当
+            item("zebra.txt", FileType::File, 0, 0),   // 非該当
             item("apricot.txt", FileType::File, 0, 0), // 該当
         ]);
         assert_eq!(names(&model), vec!["apple.txt", "apricot.txt"]);
@@ -1387,10 +1386,7 @@ mod tests {
         assert_eq!(names(&model), vec!["apex.txt"]);
         // 解除で全件（非該当含む）。
         model.set_filter(None);
-        assert_eq!(
-            names(&model),
-            vec!["apex.txt", "banana.txt", "cherry.txt"]
-        );
+        assert_eq!(names(&model), vec!["apex.txt", "banana.txt", "cherry.txt"]);
     }
 
     /// 大規模件数のソート性能を測る簡易ベンチ（既定では `--ignored` 指定時のみ実行）。

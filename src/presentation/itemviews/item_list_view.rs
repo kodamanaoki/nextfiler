@@ -1671,8 +1671,12 @@ impl ItemListView {
         };
         let selected = to_idx(&backup.selected);
         let checked = to_idx(&backup.checked);
-        let current = backup.current.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
-        let anchor = backup.anchor.and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        let current = backup
+            .current
+            .and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        let anchor = backup
+            .anchor
+            .and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
 
         state
             .selection
@@ -2428,9 +2432,7 @@ fn ensure_filter_focus(state: &mut ViewState) {
                 .find(|&i| {
                     model
                         .item_at(i)
-                        .map(|it| {
-                            it.file_type != crate::domain::file_system::FileType::ParentDir
-                        })
+                        .map(|it| it.file_type != crate::domain::file_system::FileType::ParentDir)
                         .unwrap_or(false)
                 })
                 .unwrap_or(0);

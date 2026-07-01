@@ -8,8 +8,8 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, HMENU, SendMessageW, SetWindowTextW,
-    SHOW_WINDOW_CMD, SW_HIDE, SW_SHOW, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, HMENU, SHOW_WINDOW_CMD, SW_HIDE,
+    SW_SHOW, SWP_NOZORDER, SendMessageW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_CHILD,
 };
 use windows::core::{PCWSTR, w};
@@ -72,15 +72,7 @@ impl FilterInput {
     /// 親レイアウトに合わせて位置・サイズを変更する。
     pub fn resize(&self, x: i32, y: i32, width: i32, height: i32) {
         unsafe {
-            let _ = SetWindowPos(
-                self.handle,
-                None,
-                x,
-                y,
-                width,
-                height,
-                SWP_NOZORDER,
-            );
+            let _ = SetWindowPos(self.handle, None, x, y, width, height, SWP_NOZORDER);
         }
     }
 
@@ -94,9 +86,7 @@ impl FilterInput {
 
     /// 表示中か。フィルタモードが有効かの判定に使う。
     pub fn is_visible(&self) -> bool {
-        unsafe {
-            windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.handle).as_bool()
-        }
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.handle).as_bool() }
     }
 
     /// 入力欄へフォーカスを移す。
@@ -111,12 +101,7 @@ impl FilterInput {
         unsafe {
             // EM_SETSEL(0, -1)
             const EM_SETSEL: u32 = 0x00B1;
-            SendMessageW(
-                self.handle,
-                EM_SETSEL,
-                Some(WPARAM(0)),
-                Some(LPARAM(-1)),
-            );
+            SendMessageW(self.handle, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
         }
     }
 
