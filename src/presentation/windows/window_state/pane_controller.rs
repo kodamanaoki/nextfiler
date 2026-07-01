@@ -147,6 +147,12 @@ impl PaneController {
         }
 
         if pane_index == state.ui.pane_manager.active_pane_index {
+            // 新しい一覧へ差し替わったらフィルタモードは畳む（モデルは未フィルタで再構築済み, #642）。
+            // 入力欄が残るとパスと不整合になるため。フィルタは現フォルダー内の transient な絞り込み。
+            crate::presentation::windows::window_state::FilterController::dismiss_if_active(
+                state,
+                windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+            );
             Self::update_ui_state(state);
             Self::update_status_bar(state);
         }
@@ -934,14 +940,23 @@ impl PaneController {
             } else {
                 // 単一ソース化 (#625): 件数はモデルから数える（`..` を除く）。
                 let mut count = 0usize;
+                let mut filtered = false;
+                let mut total = 0usize;
                 if let Some(lv) = &pane.active_tab().list_view {
                     lv.for_each_item(&mut |_i, _id, item| {
                         if item.file_type != crate::domain::file_system::FileType::ParentDir {
                             count += 1;
                         }
                     });
+                    // 即時フィルタ有効時は「N / M 件」を出す（#642）。N=可視, M=全件（`..` 除く）。
+                    filtered = lv.filter_active();
+                    total = lv.total_item_count();
                 }
-                let text = crate::fl!("status-items", count = count);
+                let text = if filtered {
+                    crate::fl!("status-items-filtered", visible = count, total = total)
+                } else {
+                    crate::fl!("status-items", count = count)
+                };
                 sb.set_text(&text);
             }
         }

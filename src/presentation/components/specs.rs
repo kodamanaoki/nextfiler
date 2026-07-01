@@ -144,6 +144,17 @@ pub trait ListViewOperation {
     /// 借用になるため、roles 登録に必要な安定 ID は引数で渡す。object-safe にするため
     /// `&mut dyn FnMut` を取る。既定 no-op。
     fn for_each_item(&self, _f: &mut dyn FnMut(usize, usize, &FileItem)) {}
+    /// 即時フィルタ（#642）の照合語を適用する。非該当行を隠し選択は安定 ID で追従する。
+    /// `query` が空 / `None` で解除。フラットモデル以外では no-op。既定 no-op。
+    fn set_filter(&self, _query: Option<&str>) {}
+    /// 即時フィルタが有効か（#642）。既定 `false`。
+    fn filter_active(&self) -> bool {
+        false
+    }
+    /// フィルタを無視した `..` を除く全件数（状態バー「N / M」の分母 M, #642）。既定 0。
+    fn total_item_count(&self) -> usize {
+        0
+    }
 }
 
 /// TabControl操作の抽象インターフェース

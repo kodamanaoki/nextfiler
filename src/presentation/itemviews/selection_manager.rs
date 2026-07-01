@@ -162,6 +162,16 @@ impl SelectionManager {
         }
     }
 
+    /// ハイライト選択を変えずにフォーカス行（とアンカー）だけを `index` に置く（#642）。
+    /// 即時フィルタで元のフォーカス行が隠れた際、可視の既存選択へフォーカスを寄せるのに使う。
+    pub fn set_focus(&mut self, index: usize) {
+        if !self.in_range(index) {
+            return;
+        }
+        self.current = Some(index);
+        self.anchor = Some(index);
+    }
+
     /// ハイライト選択とフォーカス・アンカーをすべて解除する（チェックは保持）。
     pub fn clear_selection(&mut self) {
         self.selected.clear();

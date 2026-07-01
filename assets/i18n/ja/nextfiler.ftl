@@ -38,6 +38,7 @@ menu-help-about = バージョン情報(&A)
 status-processing = 処理中... ({$count})
 status-preparing = 準備中...
 status-items = {$count} 項目
+status-items-filtered = {$visible} / {$total} 項目
 status-m365-connected = Microsoft 365: {$user}
 status-m365-connected-anonymous = Microsoft 365: 接続済み
 status-reauth-required = 再認証が必要です

@@ -1,9 +1,10 @@
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
 use crate::presentation::windows::window_state::{
-    WindowState, pane_controller::PaneController, search_controller::SearchController,
+    FilterController, WindowState, pane_controller::PaneController,
+    search_controller::SearchController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
-use windows::Win32::UI::WindowsAndMessaging::{CBN_SELCHANGE, CBN_SETFOCUS};
+use windows::Win32::UI::WindowsAndMessaging::{CBN_SELCHANGE, CBN_SETFOCUS, EN_CHANGE};
 
 pub struct ControlEventHandler;
 
@@ -12,6 +13,15 @@ impl ControlEventHandler {
         // AddressBar ID (1), DriveBar ID (2) - constants::id に合わせる
         const ID_ADDRESSBAR: u32 = 1;
         const ID_DRIVEBAR: u32 = 2;
+        let id_filter_input = crate::presentation::constants::id::FILTER_INPUT as u32;
+
+        // 即時フィルタ入力欄（#642）の入力変更で表示中リストを絞り込む。
+        if id == id_filter_input {
+            if code == EN_CHANGE {
+                FilterController::on_query_changed(state);
+            }
+            return Some(LRESULT(0));
+        }
 
         if id == ID_DRIVEBAR {
             if code == CBN_SELCHANGE

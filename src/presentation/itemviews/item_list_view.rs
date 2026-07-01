@@ -397,6 +397,19 @@ struct ViewState {
     /// 更新しないため、トグル判定の基準にモデルでなくこの値を使う（async 完了前の再クリックでも
     /// 昇順/降順を正しく切り替える）。新規一覧（`set_model`）でリセットし、既定（Name 昇順）へ戻す。
     requested_sort: Option<(SortRole, bool)>,
+    /// 即時フィルタ（#642）セッション中の選択バックアップ（安定 ID 空間）。フィルタで隠れた選択も
+    /// 失わないよう、フィルタ中は「フィルタが無いものとした全選択」を安定 ID で保持し、解除時に
+    /// 全件へ復元する。フィルタ無効時は `None`。
+    filter_sel_backup: Option<FilterSelBackup>,
+}
+
+/// 即時フィルタ中の選択状態を安定 ID で保持するバックアップ（#642）。
+#[derive(Default, Clone)]
+struct FilterSelBackup {
+    selected: Vec<usize>,
+    checked: Vec<usize>,
+    current: Option<usize>,
+    anchor: Option<usize>,
 }
 
 impl ViewState {
@@ -581,6 +594,7 @@ impl ItemListView {
             rdrag: None,
             pending_sort: None,
             requested_sort: None,
+            filter_sel_backup: None,
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -641,6 +655,8 @@ impl ItemListView {
         state.last_selected_node = None;
         // 新規一覧はモデルが既定（Name 昇順）。トグル基準もリセットする（#540 経路B P2）。
         state.requested_sort = None;
+        // 新規一覧では即時フィルタの選択バックアップも破棄する（#642）。
+        state.filter_sel_backup = None;
         state.selection.reset();
         state.selection.set_count(count);
         // List モードは現行 ListView と同じく一覧反映時に先頭行へ選択・フォーカスを作る
@@ -1125,6 +1141,10 @@ impl ItemListView {
 
         // モデルを変更し、`(結果, 解決アイコン override を破棄すべきか)` を得る。model 借用は
         // このブロック内で完結させ、後段の icon_overrides / selection 借用と衝突させない。
+        // `old_pos`/`new_pos` は **表示（フィルタ後）インデックス**で返す。`PaneController` がこれを
+        // `roles_updater` の表示リスト位置として使うため、フィルタで非表示の項目が前にあっても
+        // ずれないよう `visible_index_of`（変更前後）で解決する（非該当は `None`）。フィルタ無効時は
+        // 表示 index == order 位置なので従来と同値（#642 レビュー指摘）。
         let (applied, drop_override): (ListDiffApplied, bool) = {
             let flat = state.model.as_deref_mut()?.as_flat_mut()?;
             match diff {
@@ -1132,22 +1152,27 @@ impl ItemListView {
                     let name = item.name.clone();
                     // 既に同名があれば重複挿入を避け内容更新として扱う（ADDED の重複/競合救済）。
                     if let Some(source_id) = flat.source_id_of(&name) {
-                        let (old_pos, new_pos) = flat.update_item(&name, item)?;
+                        let old_disp = flat.visible_index_of(source_id);
+                        flat.update_item(&name, item)?;
+                        let new_disp = flat.visible_index_of(source_id);
                         (
                             ListDiffApplied {
-                                old_pos: Some(old_pos),
-                                new_pos: Some(new_pos),
+                                old_pos: old_disp,
+                                new_pos: new_disp,
                                 source_id,
                             },
                             false,
                         )
                     } else {
                         let pos = flat.insert_item(item);
-                        let source_id = flat.stable_id(pos)?;
+                        // `pos` は `order` 上の位置。フィルタ有効時は表示順 index と食い違うため、
+                        // 表示順依存の stable_id ではなく order 直参照で安定 ID を得る（#642）。
+                        let source_id = flat.source_id_at_order(pos)?;
+                        let new_disp = flat.visible_index_of(source_id);
                         (
                             ListDiffApplied {
                                 old_pos: None,
-                                new_pos: Some(pos),
+                                new_pos: new_disp,
                                 source_id,
                             },
                             false,
@@ -1156,10 +1181,11 @@ impl ItemListView {
                 }
                 ListDiff::Remove(name) => {
                     let source_id = flat.source_id_of(&name)?;
-                    let pos = flat.remove_item(&name)?;
+                    let old_disp = flat.visible_index_of(source_id);
+                    flat.remove_item(&name)?;
                     (
                         ListDiffApplied {
-                            old_pos: Some(pos),
+                            old_pos: old_disp,
                             new_pos: None,
                             source_id,
                         },
@@ -1168,12 +1194,14 @@ impl ItemListView {
                 }
                 ListDiff::Update { name, item } => {
                     let source_id = flat.source_id_of(&name)?;
-                    let (old_pos, new_pos) = flat.update_item(&name, item)?;
+                    let old_disp = flat.visible_index_of(source_id);
+                    flat.update_item(&name, item)?;
+                    let new_disp = flat.visible_index_of(source_id);
                     // 内容更新（サイズ/日時）ではアイコンは不変なので override は維持。
                     (
                         ListDiffApplied {
-                            old_pos: Some(old_pos),
-                            new_pos: Some(new_pos),
+                            old_pos: old_disp,
+                            new_pos: new_disp,
                             source_id,
                         },
                         false,
@@ -1181,12 +1209,14 @@ impl ItemListView {
                 }
                 ListDiff::Rename { old_name, item } => {
                     let source_id = flat.source_id_of(&old_name)?;
-                    let (old_pos, new_pos) = flat.rename_item(&old_name, item)?;
+                    let old_disp = flat.visible_index_of(source_id);
+                    flat.rename_item(&old_name, item)?;
+                    let new_disp = flat.visible_index_of(source_id);
                     // 拡張子が変わるとアイコンが変わり得るため override を破棄し再解決させる。
                     (
                         ListDiffApplied {
-                            old_pos: Some(old_pos),
-                            new_pos: Some(new_pos),
+                            old_pos: old_disp,
+                            new_pos: new_disp,
                             source_id,
                         },
                         true,
@@ -1566,6 +1596,123 @@ impl ItemListView {
             true
         });
     }
+
+    /// 即時フィルタ（#642）の照合語を適用する。非該当行を隠す。`query` が空 / `None` のとき解除。
+    /// フラットモデル以外では何もしない。
+    ///
+    /// 選択・チェック・フォーカスは**安定 ID 空間のバックアップ**で保持する。`reorder_with_selection`
+    /// と違い、フィルタは項目を「隠す」ため `visible_index_of=None` の選択が出る。これを毎回
+    /// 落とすと解除時に復元できない（隠した選択が失われる）。そこでフィルタ中は「フィルタが無い
+    /// ものとした全選択」を `filter_sel_backup` に安定 ID で保ち、解除時に全件へ復元する。
+    pub fn set_filter(&self, query: Option<&str>) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return;
+        };
+        // フラットモデルのみ対応（ツリーは何もしない）。
+        if state.model.as_deref().and_then(|m| m.as_tree()).is_some() || state.model.is_none() {
+            return;
+        }
+
+        let entering = query.map(|q| !q.trim().is_empty()).unwrap_or(false);
+
+        // 適用前モデル基準で現在の可視選択を安定 ID 化する。
+        let cur = {
+            let model = state.model.as_deref();
+            let to_sids = |idxs: Vec<usize>| -> Vec<usize> {
+                idxs.into_iter()
+                    .filter_map(|i| model.and_then(|m| m.stable_id(i)))
+                    .collect()
+            };
+            FilterSelBackup {
+                selected: to_sids(state.selection.selected_indices()),
+                checked: to_sids(state.selection.checked_indices()),
+                current: state
+                    .selection
+                    .current()
+                    .and_then(|i| model.and_then(|m| m.stable_id(i))),
+                anchor: state
+                    .selection
+                    .anchor()
+                    .and_then(|i| model.and_then(|m| m.stable_id(i))),
+            }
+        };
+
+        // backup = フィルタが無いものとした全選択（安定 ID）。
+        // 「前 backup のうち現在不可視のもの（隠れた選択）」＋「現在の可視選択」の和を取る。
+        // これで (a) 隠れた選択の保持、(b) フィルタ中の新規選択の保持、(c) 可視項目の選択解除の反映、
+        // のすべてを満たす。解除時（entering=false）も同じマージを行い、フィルタ中に新規選択した
+        // 項目を取りこぼさない。
+        let backup: FilterSelBackup = {
+            let prev = state.filter_sel_backup.take().unwrap_or_default();
+            let m = state.model.as_deref();
+            let merge = |cur_visible: Vec<usize>, prev_all: Vec<usize>| -> Vec<usize> {
+                let mut out: Vec<usize> = prev_all
+                    .into_iter()
+                    .filter(|s| m.and_then(|mm| mm.visible_index_of(*s)).is_none())
+                    .collect();
+                for s in cur_visible {
+                    if !out.contains(&s) {
+                        out.push(s);
+                    }
+                }
+                out
+            };
+            FilterSelBackup {
+                selected: merge(cur.selected, prev.selected),
+                checked: merge(cur.checked, prev.checked),
+                current: cur.current.or(prev.current),
+                anchor: cur.anchor.or(prev.anchor),
+            }
+        };
+        // フィルタ継続中のみ backup を保持。解除時は破棄（選択は全件へ復元済みになる）。
+        state.filter_sel_backup = entering.then(|| backup.clone());
+
+        // フィルタをモデルへ適用。
+        if let Some(flat) = state.model.as_deref_mut().and_then(|m| m.as_flat_mut()) {
+            flat.set_filter(query);
+        }
+
+        // backup の安定 ID を新しい表示 index へ再マップ（不可視は None で脱落）。解除時は全件が
+        // 可視になるため、隠していた選択もここで復元される。
+        let count = state.model.as_deref().map_or(0, |m| m.count());
+        let m2 = state.model.as_deref();
+        let to_idx = |sids: &[usize]| -> Vec<usize> {
+            sids.iter()
+                .filter_map(|&s| m2.and_then(|m| m.visible_index_of(s)))
+                .collect()
+        };
+        let selected = to_idx(&backup.selected);
+        let checked = to_idx(&backup.checked);
+        let current = backup
+            .current
+            .and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+        let anchor = backup
+            .anchor
+            .and_then(|s| m2.and_then(|m| m.visible_index_of(s)));
+
+        state
+            .selection
+            .remap(count, selected, checked, current, anchor);
+        state.layouter.set_item_count(count);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+    }
+
+    /// 即時フィルタが有効か（#642）。
+    pub fn filter_active(&self) -> bool {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return false;
+        };
+        state.model.as_deref().is_some_and(|m| m.is_filtered())
+    }
+
+    /// フィルタを無視した `..` を除く全件数（状態バー「N / M」表示の分母 M, #642）。
+    pub fn total_item_count(&self) -> usize {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return 0;
+        };
+        state.model.as_deref().map_or(0, |m| m.total_count())
+    }
 }
 
 /// アプリ層が依存するプレゼンテーション層ポート [`ListViewOperation`] の本番実装。
@@ -1689,6 +1836,15 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
     fn for_each_item(&self, f: &mut dyn FnMut(usize, usize, &FileItem)) {
         self.for_each_item(f);
+    }
+    fn set_filter(&self, query: Option<&str>) {
+        self.set_filter(query);
+    }
+    fn filter_active(&self) -> bool {
+        self.filter_active()
+    }
+    fn total_item_count(&self) -> usize {
+        self.total_item_count()
     }
 }
 
@@ -2080,6 +2236,11 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_SETFOCUS => {
                 // ネイティブ ListView の NM_SETFOCUS 相当。親がアクティブペイン切替に使う。
+                // 即時フィルタ中（#642）で可視のフォーカス行が無ければ先頭可視行を選ぶ
+                // （フィルタ前のフォーカス行が隠れているケースの起点作り）。
+                if let Some(state) = state_mut(hwnd) {
+                    ensure_filter_focus(state);
+                }
                 // 選択ハイライトをアクティブ色へ描き直す。
                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                 notify_focus_gained(hwnd);
@@ -2253,6 +2414,54 @@ fn handle_vscroll(hwnd: HWND, state: &mut ViewState, command: u32) {
     };
     state.layouter.set_scroll_offset(new_pos);
     sync_scroll_pos(hwnd, state);
+}
+
+/// 即時フィルタ中（#642）にフォーカスが入った際、可視のフォーカス行が無ければ起点を作る。
+///
+/// フィルタ前のフォーカス行が隠れると `current` が `None` になり、リストへフォーカスを移しても
+/// 強調表示・矢印移動の起点が無くなる。可視の既存選択があればそこへフォーカスを寄せ、無ければ
+/// 先頭の可視行（`..` は避ける）を単独選択してフォーカスする。フィルタ無効時・既にフォーカス行が
+/// あるとき・空一覧では何もしない（通常操作には干渉しない）。
+fn ensure_filter_focus(state: &mut ViewState) {
+    // model 借用を閉じたブロック内で対象行を決め、所有値だけ取り出す（後段で selection を可変借用）。
+    let target: Option<(usize, bool)> = {
+        let Some(model) = state.model.as_deref() else {
+            return;
+        };
+        if !model.is_filtered() || state.selection.current().is_some() {
+            return;
+        }
+        let count = model.count();
+        if count == 0 {
+            return;
+        }
+        if let Some(first_sel) = state.selection.selected_indices().first().copied() {
+            // 可視の既存選択へフォーカスのみ寄せる（選択は変えない）。
+            Some((first_sel, false))
+        } else {
+            // 可視選択が無い: 先頭の可視行（`..` 以外を優先）を単独選択＋フォーカス。
+            let idx = (0..count)
+                .find(|&i| {
+                    model
+                        .item_at(i)
+                        .map(|it| it.file_type != crate::domain::file_system::FileType::ParentDir)
+                        .unwrap_or(false)
+                })
+                .unwrap_or(0);
+            Some((idx, true))
+        }
+    };
+    if let Some((idx, single)) = target {
+        if single {
+            state.selection.select_single(idx);
+        } else {
+            state.selection.set_focus(idx);
+        }
+        let offset = state.layouter.offset_to_reveal(idx);
+        if offset != state.layouter.scroll_offset() {
+            state.layouter.set_scroll_offset(offset);
+        }
+    }
 }
 
 /// 現在ハイライト選択中のノードハンドル（ツリーモードのみ。フラット/未選択は `None`）。

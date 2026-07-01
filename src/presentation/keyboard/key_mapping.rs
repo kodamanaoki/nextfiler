@@ -74,6 +74,7 @@ pub fn should_handle_in_list_view(
         || vkey == KEY_INSERT
         || vkey == KEY_F4
         || vkey == KEY_BACKSLASH
+        || vkey == KEY_SLASH
         || vkey == VK_ESCAPE.0
     {
         return true;
@@ -156,6 +157,13 @@ mod tests {
         // End は NextFiler のキーバインドとして横取りする（予約キー）。
         // ItemListView の既定（末尾移動）には到達させない。
         assert!(should_handle_in_list_view(VK_END.0, false, false, false));
+    }
+
+    #[test]
+    fn test_should_handle_in_list_view_key_slash() {
+        // '/' は即時フィルタ（#642）起動キーとしてリスト/ツリーで横取りする。
+        assert!(should_handle_in_list_view(KEY_SLASH, false, false, false));
+        assert!(should_handle_in_tree_view(KEY_SLASH, false, false, false));
     }
 
     #[test]

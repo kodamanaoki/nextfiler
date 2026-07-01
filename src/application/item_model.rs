@@ -134,6 +134,17 @@ pub trait ItemModel {
         None
     }
 
+    /// 即時フィルタ（#642）が有効か。フィルタ可能な実装（フラットモデル）のみ `true` を返し得る。
+    fn is_filtered(&self) -> bool {
+        false
+    }
+
+    /// フィルタを無視した全アイテム数（`..`（ParentDir）を除く）。状態バーの「N / M 件」表示の
+    /// 分母 M に使う（#642）。既定はフィルタ非対応につき可視件数（[`count`](Self::count)）と同じ。
+    fn total_count(&self) -> usize {
+        self.count()
+    }
+
     // ---- ツリー遅延 populate のフック（フラットモデルは既定で no-op）----
     //
     // ビューはモデルを `Box<dyn ItemModel>` として 1 つだけ所有するため、ツリーの遅延ロードに
@@ -318,6 +329,12 @@ pub struct FileItemModel {
     descending: bool,
     /// 展開済みアイテムの source index 集合（ツリー表示時に使用）。
     expanded: HashSet<usize>,
+    /// 即時フィルタの照合語（小文字化済み、#642）。`None` はフィルタ無効。
+    /// 部分一致・大文字小文字無視で `keys[*].name_lower` と照合する。
+    filter: Option<String>,
+    /// フィルタ該当アイテムの表示順 source index 列（#642）。`None` はフィルタ無効＝`order` をそのまま使う。
+    /// `order` から該当分だけを抜き出すため `order` のソート順をそのまま保つ。`..`（ParentDir）は常に含む。
+    view: Option<Vec<usize>>,
 }
 
 impl FileItemModel {
@@ -334,6 +351,8 @@ impl FileItemModel {
             sort: SortRole::default(),
             descending: false,
             expanded: HashSet::new(),
+            filter: None,
+            view: None,
         }
     }
 
@@ -356,8 +375,48 @@ impl FileItemModel {
     }
 
     /// 表示順 `index` に対応する source index（安定 ID）を返す。範囲外なら `None`。
+    /// フィルタ有効時は可視ビュー（`view`）越しに、無効時は `order` から直接引く（#642）。
     fn source_index(&self, index: usize) -> Option<usize> {
-        self.order.get(index).copied()
+        match &self.view {
+            Some(view) => view.get(index).copied(),
+            None => self.order.get(index).copied(),
+        }
+    }
+
+    /// 即時フィルタの照合語を設定する（#642）。`query` が空白のみ / `None` のときは解除する。
+    /// 部分一致・大文字小文字無視。ソート順（`order`）は保ったまま該当分だけを `view` に集める。
+    /// `..`（ParentDir）は照合語に依らず常に表示する（上位フォルダーへの移動導線を残すため）。
+    pub fn set_filter(&mut self, query: Option<&str>) {
+        let normalized = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
+        self.filter = normalized;
+        self.rebuild_view();
+    }
+
+    /// 現在の照合語（小文字化済み）。フィルタ無効なら `None`（#642）。
+    pub fn filter_query(&self) -> Option<&str> {
+        self.filter.as_deref()
+    }
+
+    /// フィルタが有効か（#642）。
+    pub fn is_filtered(&self) -> bool {
+        self.view.is_some()
+    }
+
+    /// 現在の `filter` に基づき可視ビュー `view` を `order` から再計算する（#642）。
+    /// `order` の並びをそのまま保ち該当分だけを残すため、ソート順は維持される。
+    /// フィルタ無効時は `view` を `None`（＝`order` 直参照）に戻す。
+    fn rebuild_view(&mut self) {
+        let keys = &self.keys;
+        self.view = self.filter.as_ref().map(|q| {
+            self.order
+                .iter()
+                .copied()
+                .filter(|&aid| keys[aid].is_parent || keys[aid].name_lower.contains(q))
+                .collect()
+        });
     }
 
     /// 現在の `sort` に従って `order` を並べ替える。比較は事前計算済みキー同士で行い、
@@ -365,6 +424,8 @@ impl FileItemModel {
     fn rebuild_order(&mut self) {
         // `order`（可変借用）と `keys`（不変借用）はフィールドが異なるため同時借用できる。
         sort_order(&self.keys, &mut self.order, self.sort, self.descending);
+        // ソート順が変わったので可視ビューも同じ並びへ作り直す（#642）。
+        self.rebuild_view();
     }
 
     /// 背景ソート（#540 Phase 2b 経路B）用に現在のキーと表示順を O(1) で切り出す。
@@ -387,6 +448,8 @@ impl FileItemModel {
         self.sort = role;
         self.descending = descending;
         self.order = order;
+        // 表示順が差し替わったので可視ビューも作り直す（#642）。
+        self.rebuild_view();
     }
 
     /// `order` 内で source index `arena_id` の項目を `self.sort` 順に挿入すべき位置を返す。
@@ -421,6 +484,14 @@ impl FileItemModel {
             .and_then(|pos| self.order.get(pos).copied())
     }
 
+    /// `order` 内の位置 `order_pos`（[`insert_item`](Self::insert_item) 等の戻り値）に対応する
+    /// 安定 ID（source index）を返す。`view`（フィルタ）を無視して `order` から直接引く（#642）。
+    /// フィルタ有効時に表示順 index と `order` index が食い違うため、差分適用が `insert_item` の
+    /// 戻り値から安定 ID を得るには表示順依存の [`stable_id`](ItemModel::stable_id) ではなくこれを使う。
+    pub fn source_id_at_order(&self, order_pos: usize) -> Option<usize> {
+        self.order.get(order_pos).copied()
+    }
+
     /// 複数件を**到着順のまま末尾へ追記**する（#533 ストリーミング表示用）。ソートは行わない。
     ///
     /// 巨大ディレクトリの逐次列挙中に到着したバッチを、再ソートのコストなく即座に末尾へ
@@ -430,7 +501,16 @@ impl FileItemModel {
     pub fn append_items(&mut self, items: impl IntoIterator<Item = FileItem>) {
         for item in items {
             let arena_id = self.items.len();
-            Arc::make_mut(&mut self.keys).push(SortKey::from_item(&item));
+            let key = SortKey::from_item(&item);
+            // フィルタ有効時は到着分のうち該当のみ可視ビュー末尾へ追記する（#642）。
+            // `order` と同じ到着順を保つため `view` へも末尾追記でよい。
+            if let Some(view) = &mut self.view
+                && let Some(q) = &self.filter
+                && (key.is_parent || key.name_lower.contains(q))
+            {
+                view.push(arena_id);
+            }
+            Arc::make_mut(&mut self.keys).push(key);
             self.items.push(item);
             self.order.push(arena_id);
         }
@@ -443,6 +523,8 @@ impl FileItemModel {
         self.items.push(item);
         let pos = self.insertion_point(arena_id);
         self.order.insert(pos, arena_id);
+        // フィルタ有効時は可視ビューへも反映する（該当しなければ含まれない, #642）。
+        self.rebuild_view();
         pos
     }
 
@@ -451,6 +533,8 @@ impl FileItemModel {
     pub fn remove_item(&mut self, name: &str) -> Option<usize> {
         let pos = self.position_by_name(name)?;
         self.order.remove(pos);
+        // フィルタ有効時は可視ビューからも取り除く（#642）。
+        self.rebuild_view();
         Some(pos)
     }
 
@@ -468,6 +552,8 @@ impl FileItemModel {
         self.order.remove(old_pos);
         let new_pos = self.insertion_point(arena_id);
         self.order.insert(new_pos, arena_id);
+        // 名前/ソートキーの変化で該当判定が変わり得るため可視ビューを作り直す（#642）。
+        self.rebuild_view();
         Some((old_pos, new_pos))
     }
 
@@ -543,7 +629,11 @@ pub fn file_item_roles(item: &FileItem, level: u16, expandable: bool, expanded: 
 
 impl ItemModel for FileItemModel {
     fn count(&self) -> usize {
-        self.order.len()
+        // フィルタ有効時は可視ビューの件数を返す（#642）。
+        match &self.view {
+            Some(view) => view.len(),
+            None => self.order.len(),
+        }
     }
 
     fn data(&self, index: usize) -> Option<ItemRoles> {
@@ -563,7 +653,23 @@ impl ItemModel for FileItemModel {
     }
 
     fn visible_index_of(&self, id: usize) -> Option<usize> {
-        self.order.iter().position(|&aid| aid == id)
+        // フィルタ有効時は可視ビュー内の位置を返す（非該当アイテムは `None`）（#642）。
+        match &self.view {
+            Some(view) => view.iter().position(|&aid| aid == id),
+            None => self.order.iter().position(|&aid| aid == id),
+        }
+    }
+
+    fn is_filtered(&self) -> bool {
+        self.view.is_some()
+    }
+
+    fn total_count(&self) -> usize {
+        // フィルタを無視した `..` 以外の全件数（状態バー「N / M」の M, #642）。
+        self.order
+            .iter()
+            .filter(|&&aid| !self.keys[aid].is_parent)
+            .count()
     }
 
     fn as_flat_mut(&mut self) -> Option<&mut FileItemModel> {
@@ -1119,6 +1225,168 @@ mod tests {
         let mut model = FileItemModel::new(items);
         model.set_sort(SortRole::Size, true);
         assert_eq!(names(&model), vec!["big", "mid", "small"]);
+    }
+
+    // ---- 即時フィルタ（#642）----
+
+    #[test]
+    fn filter_hides_non_matching_and_count_shrinks() {
+        let mut items = vec![
+            item("apple.txt", FileType::File, 0, 0),
+            item("banana.txt", FileType::File, 0, 0),
+            item("apricot.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        assert!(!model.is_filtered());
+
+        model.set_filter(Some("ap"));
+        assert!(model.is_filtered());
+        // "apple" と "apricot" のみ残り、ソート順（名前昇順）を維持する。
+        assert_eq!(names(&model), vec!["apple.txt", "apricot.txt"]);
+        assert_eq!(model.count(), 2);
+    }
+
+    #[test]
+    fn filter_is_case_insensitive_substring() {
+        let mut items = vec![
+            item("README.md", FileType::File, 0, 0),
+            item("notes.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        // 大文字小文字無視・部分一致。
+        model.set_filter(Some("ME"));
+        assert_eq!(names(&model), vec!["README.md"]);
+    }
+
+    #[test]
+    fn clearing_filter_restores_full_list() {
+        let mut items = vec![
+            item("a.txt", FileType::File, 0, 0),
+            item("b.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        model.set_filter(Some("a"));
+        assert_eq!(names(&model), vec!["a.txt"]);
+        // 空白のみ → 解除。
+        model.set_filter(Some("   "));
+        assert!(!model.is_filtered());
+        assert_eq!(names(&model), vec!["a.txt", "b.txt"]);
+        // None でも解除。
+        model.set_filter(Some("a"));
+        model.set_filter(None);
+        assert!(!model.is_filtered());
+        assert_eq!(names(&model), vec!["a.txt", "b.txt"]);
+    }
+
+    #[test]
+    fn filter_always_keeps_parent_dir() {
+        let mut items = vec![
+            item("..", FileType::ParentDir, 0, 0),
+            item("apple.txt", FileType::File, 0, 0),
+            item("zebra.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        // "zzz" はどのファイルにも一致しないが `..` は常に残る。
+        model.set_filter(Some("zzz"));
+        assert_eq!(names(&model), vec![".."]);
+        // 一致語でも `..` は先頭に残る。
+        model.set_filter(Some("apple"));
+        assert_eq!(names(&model), vec!["..", "apple.txt"]);
+    }
+
+    #[test]
+    fn filter_preserves_sort_order_when_re_sorting() {
+        let items = vec![
+            item("a_big", FileType::File, 300, 0),
+            item("a_small", FileType::File, 100, 0),
+            item("b_mid", FileType::File, 200, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        model.set_filter(Some("a_"));
+        // フィルタ中にサイズ昇順へソート → 該当分がサイズ順で並ぶ。
+        model.set_sort(SortRole::Size, false);
+        assert_eq!(names(&model), vec!["a_small", "a_big"]);
+    }
+
+    #[test]
+    fn append_during_filter_applies_to_arrivals() {
+        let mut model = FileItemModel::new(vec![item("apple.txt", FileType::File, 0, 0)]);
+        model.set_filter(Some("ap"));
+        // 到着分のうち該当のみ可視ビュー末尾へ。
+        model.append_items(vec![
+            item("zebra.txt", FileType::File, 0, 0),   // 非該当
+            item("apricot.txt", FileType::File, 0, 0), // 該当
+        ]);
+        assert_eq!(names(&model), vec!["apple.txt", "apricot.txt"]);
+        // 解除すれば到着順の全件が見える。
+        model.set_filter(None);
+        assert_eq!(names(&model), vec!["apple.txt", "zebra.txt", "apricot.txt"]);
+    }
+
+    #[test]
+    fn stable_id_and_visible_index_are_view_aware_under_filter() {
+        let mut items = vec![
+            item("apple.txt", FileType::File, 0, 0),
+            item("banana.txt", FileType::File, 0, 0),
+            item("apricot.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        let sid_apricot = model.stable_id(1).unwrap(); // 並びは apple, apricot, banana
+        model.set_filter(Some("ap")); // apple(0), apricot(1)
+        // 表示 index 1 は apricot で、その安定 ID は不変。
+        assert_eq!(model.stable_id(1), Some(sid_apricot));
+        assert_eq!(model.visible_index_of(sid_apricot), Some(1));
+        // 非該当 banana は visible_index_of で None。
+        let sid_banana = {
+            model.set_filter(None);
+            let id = model.stable_id(2).unwrap(); // banana
+            model.set_filter(Some("ap"));
+            id
+        };
+        assert_eq!(model.visible_index_of(sid_banana), None);
+    }
+
+    #[test]
+    fn total_count_ignores_filter_and_parent() {
+        let mut items = vec![
+            item("..", FileType::ParentDir, 0, 0),
+            item("apple.txt", FileType::File, 0, 0),
+            item("banana.txt", FileType::File, 0, 0),
+        ];
+        sort_in_display_order(&mut items);
+        let mut model = FileItemModel::new(items);
+        assert_eq!(model.total_count(), 2); // `..` を除く全件
+        model.set_filter(Some("apple"));
+        assert_eq!(model.count(), 2); // `..` + apple（可視件数, parent 含む）
+        assert_eq!(model.total_count(), 2); // フィルタに依らず 2 のまま
+    }
+
+    #[test]
+    fn diff_insert_and_remove_maintain_view_under_filter() {
+        let items = vec![
+            item("apple.txt", FileType::File, 0, 0),
+            item("banana.txt", FileType::File, 0, 0),
+        ];
+        let mut model = FileItemModel::new(items);
+        model.set_filter(Some("ap"));
+        assert_eq!(names(&model), vec!["apple.txt"]);
+        // 該当する新規挿入は可視ビューに現れる。
+        model.insert_item(item("apex.txt", FileType::File, 0, 0));
+        assert_eq!(names(&model), vec!["apex.txt", "apple.txt"]);
+        // 非該当の挿入は隠れたまま。
+        model.insert_item(item("cherry.txt", FileType::File, 0, 0));
+        assert_eq!(names(&model), vec!["apex.txt", "apple.txt"]);
+        // 可視アイテムの削除はビューから消える。
+        model.remove_item("apple.txt");
+        assert_eq!(names(&model), vec!["apex.txt"]);
+        // 解除で全件（非該当含む）。
+        model.set_filter(None);
+        assert_eq!(names(&model), vec!["apex.txt", "banana.txt", "cherry.txt"]);
     }
 
     /// 大規模件数のソート性能を測る簡易ベンチ（既定では `--ignored` 指定時のみ実行）。

@@ -332,6 +332,14 @@ impl MainWindowInitializer {
             state.ui.ui_components.address_bar = Some(ab);
         }
 
+        // 即時フィルタ入力欄（#642）。既定は非表示で、`/` でフィルタモードへ入ると表示する。
+        if let Ok(fi) = crate::presentation::components::filter_input::FilterInput::new(
+            window,
+            id::FILTER_INPUT,
+        ) {
+            state.ui.ui_components.filter_input = Some(fi);
+        }
+
         // Initialize Panes (ListViews and TabControls)
         for (pane_idx, pane) in state.ui.pane_manager.panes.iter_mut().enumerate() {
             let lv_id = if pane_idx == 0 {

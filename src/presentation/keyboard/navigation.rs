@@ -38,6 +38,24 @@ impl KeyboardHandler {
     }
 
     fn handle_return_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
+        // 即時フィルタ入力欄（#642）での Enter は、フィルタを維持したままリストへフォーカスを移し
+        // 絞り込み結果をキー操作できるようにする（パスモードへは戻さない）。
+        if let Some(fi) = &state.ui.ui_components.filter_input {
+            let focus_hwnd = unsafe { GetFocus() };
+            if fi.is_visible() && focus_hwnd == fi.get_handle() {
+                if let Some(pane) = state
+                    .ui
+                    .pane_manager
+                    .panes
+                    .get(state.ui.pane_manager.active_pane_index)
+                    && let Some(lv) = pane.active_tab().list_view.as_ref()
+                {
+                    lv.set_focus();
+                }
+                return Some(LRESULT(0));
+            }
+        }
+
         let mut path_to_navigate = None;
 
         if let Some(ab) = &state.ui.ui_components.address_bar {
@@ -659,6 +677,12 @@ impl KeyboardHandler {
     }
 
     fn handle_escape_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
+        // 即時フィルタモード中（#642）の Esc はフィルタ解除（パスモードへ戻る）。終了確認は出さない。
+        if crate::presentation::windows::window_state::FilterController::is_active(state) {
+            crate::presentation::windows::window_state::FilterController::deactivate(state, window);
+            return Some(LRESULT(0));
+        }
+
         // 内部 D&D（#587）進行中の Esc はドラッグ中止のみ（終了確認を出さない）。キャプチャを
         // 解放すると `WM_CAPTURECHANGED`→`cancel_drag` がソースビューで走る。
         if crate::presentation::itemviews::item_list_view::is_drag_in_progress() {

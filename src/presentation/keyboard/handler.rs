@@ -57,6 +57,17 @@ impl KeyboardHandler {
     }
 
     fn dispatch(state: &mut WindowState, window: HWND, ctx: &KeyEventContext) -> LRESULT {
+        // 0. 即時フィルタ起動（'/'）。list/tree フォーカス時のみここへ届く（#642）。
+        //    検索より前に処理し、'/' を検索入力へ流さない。
+        if ctx.vkey == constants::KEY_SLASH && !ctx.ctrl_pressed {
+            use crate::presentation::windows::window_state::FilterController;
+            if state.ui.search_state.is_searching {
+                SearchController::end_search(state, window);
+            }
+            FilterController::activate(state, window);
+            return LRESULT(0);
+        }
+
         // 1. 検索ハンドラー: マッチしなければ検索をキャンセル
         if let Some(res) =
             Self::handle_search(state, window, ctx.vkey, ctx.ctrl_pressed, ctx.shift_pressed)

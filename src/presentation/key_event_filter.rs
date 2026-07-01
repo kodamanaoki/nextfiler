@@ -5,8 +5,8 @@
 use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::keyboard::handlers::{
     DefaultKeyboardStateProvider, KeyHandler, KeyboardStateProvider,
-    address_bar::AddressBarKeyHandler, global::GlobalKeyHandler, list_view::ListViewKeyHandler,
-    tree_view::TreeViewKeyHandler,
+    address_bar::AddressBarKeyHandler, filter_input::FilterInputKeyHandler,
+    global::GlobalKeyHandler, list_view::ListViewKeyHandler, tree_view::TreeViewKeyHandler,
 };
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
@@ -19,6 +19,7 @@ enum ActiveControl {
     ListView,
     TreeView,
     AddressBar,
+    FilterInput,
     Unknown,
 }
 
@@ -30,6 +31,7 @@ pub struct KeyEventFilter {
     list_view_handler: ListViewKeyHandler,
     tree_view_handler: TreeViewKeyHandler,
     address_bar_handler: AddressBarKeyHandler,
+    filter_input_handler: FilterInputKeyHandler,
 }
 
 impl KeyEventFilter {
@@ -42,6 +44,7 @@ impl KeyEventFilter {
             list_view_handler: ListViewKeyHandler::new(main_hwnd),
             tree_view_handler: TreeViewKeyHandler::new(main_hwnd),
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
+            filter_input_handler: FilterInputKeyHandler::new(main_hwnd),
         }
     }
 
@@ -54,6 +57,7 @@ impl KeyEventFilter {
             list_view_handler: ListViewKeyHandler::new(main_hwnd),
             tree_view_handler: TreeViewKeyHandler::new(main_hwnd),
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
+            filter_input_handler: FilterInputKeyHandler::new(main_hwnd),
         }
     }
 
@@ -93,6 +97,14 @@ impl KeyEventFilter {
             && state.ui.layout_state.show_tree_view
         {
             return ActiveControl::TreeView;
+        }
+
+        // FilterInput 判定（#642）。フィルタモード中の入力欄はアドレスバーと別系統で扱う。
+        if let Some(fi) = &state.ui.ui_components.filter_input {
+            let fi_hwnd = fi.get_handle();
+            if focus_hwnd == fi_hwnd || message.hwnd == fi_hwnd {
+                return ActiveControl::FilterInput;
+            }
         }
 
         // AddressBar 判定
@@ -172,6 +184,13 @@ impl KeyEventFilter {
                 self.provider.as_ref(),
             ),
             ActiveControl::AddressBar => self.address_bar_handler.handle(
+                vkey,
+                ctrl_pressed,
+                state,
+                message,
+                self.provider.as_ref(),
+            ),
+            ActiveControl::FilterInput => self.filter_input_handler.handle(
                 vkey,
                 ctrl_pressed,
                 state,
