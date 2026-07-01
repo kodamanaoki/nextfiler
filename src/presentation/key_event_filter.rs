@@ -11,8 +11,10 @@ use crate::presentation::keyboard::handlers::{
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
-use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetDlgItem, MSG, WM_KEYDOWN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DOWN, VK_F4, VK_UP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWLP_USERDATA, GetDlgItem, MSG, WM_KEYDOWN, WM_SYSKEYDOWN,
+};
 
 /// フォーカスが当たっているコントロールの種別
 enum ActiveControl {
@@ -128,7 +130,11 @@ impl KeyEventFilter {
     ///
     /// This function is unsafe because it handles Win32 messages and performs raw pointer operations.
     pub unsafe fn process_keydown(&self, message: &MSG) -> bool {
-        if message.message != WM_KEYDOWN {
+        // Alt 併用キーは WM_SYSKEYDOWN で届く。通常のキー処理は WM_KEYDOWN のみを扱うが、
+        // フィルタモードの Omnibar 上での履歴ドロップダウン起動キー（Alt+↓ / Alt+F4 等）だけは
+        // ここで消費し、COMBOBOX にドロップダウンを開かせない（#644）。
+        let is_syskey = message.message == WM_SYSKEYDOWN;
+        if message.message != WM_KEYDOWN && !is_syskey {
             return false;
         }
 
@@ -153,6 +159,21 @@ impl KeyEventFilter {
             return false;
         }
         let state = unsafe { &*state_ptr };
+
+        // Alt 併用キー（WM_SYSKEYDOWN）: フィルタモードの Omnibar 上でのドロップダウン起動キーだけ
+        // 消費する。それ以外（Alt メニュー・Alt+F4 の通常ウィンドウ処理など）は既定へ委ねる。
+        if is_syskey {
+            let is_dropdown_key = vkey == VK_F4.0 || vkey == VK_DOWN.0 || vkey == VK_UP.0;
+            if is_dropdown_key
+                && matches!(
+                    unsafe { self.determine_active_control(state, focus_hwnd, message) },
+                    ActiveControl::FilterInput
+                )
+            {
+                return true;
+            }
+            return false;
+        }
 
         // Ctrl キーの状態確認
         let ctrl_pressed = self.provider.get_key_state(VK_CONTROL.0 as i32) < 0;
