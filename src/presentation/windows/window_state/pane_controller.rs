@@ -147,9 +147,10 @@ impl PaneController {
         }
 
         if pane_index == state.ui.pane_manager.active_pane_index {
-            // 新しい一覧へ差し替わったらフィルタモードは畳む（モデルは未フィルタで再構築済み, #642）。
-            // 入力欄が残るとパスと不整合になるため。フィルタは現フォルダー内の transient な絞り込み。
-            crate::presentation::windows::window_state::FilterController::dismiss_if_active(
+            // モデル再構築後のフィルタモード処理（#644）。同一ディレクトリの refresh（ファイル操作
+            // 完了・監視）なら未フィルタの新モデルへ照合語を再適用して維持し、別ディレクトリへの
+            // ナビゲーションなら畳む。フィルタは現フォルダー内の transient な絞り込み（#642）。
+            crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
                 state,
                 windows::Win32::Foundation::HWND(std::ptr::null_mut()),
             );
@@ -850,10 +851,20 @@ impl PaneController {
         }
 
         if pane_idx == state.ui.pane_manager.active_pane_index {
-            // 早期確定したアドレスバー表示も遷移先へ同期する（入力中でも force=true で確実に
-            // 更新, #557）。背景ペインのストリーミングでは active ペインの表示を乱さない。
             if is_first {
-                Self::refresh_address_drive_bar(state, true);
+                // ストリーミング初回バッチは apply_items_to_pane を経ないため、フィルタモードの
+                // 処理をここでも明示的に通す（#644）。別ディレクトリへのナビゲーションなら畳んで
+                // アドレスバーを新パスへ同期し、同一ディレクトリの refresh なら照合語を再適用する。
+                // フィルタ非アクティブ時のみ、早期確定したアドレスバー表示を遷移先へ同期する
+                // （入力中でも force=true で確実に更新, #557。背景ペインでは active 表示を乱さない）。
+                if crate::presentation::windows::window_state::OmnibarController::is_active(state) {
+                    crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
+                        state,
+                        windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                    );
+                } else {
+                    Self::refresh_address_drive_bar(state, true);
+                }
             }
             Self::update_status_bar(state);
         }
@@ -883,6 +894,14 @@ impl PaneController {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
+        // フィルタモード（Omnibar #644）中は COMBOBOX が照合語入力を保持している。現在パスを
+        // 書き込むと照合語を上書きしてしまうため（#531 と同型）、force に関わらず抑止する。
+        if state.ui.ui_components.omnibar_mode
+            == crate::presentation::components::omnibar::OmnibarMode::Filter
+        {
+            return;
+        }
+
         // Update Address Bar
         if let Some(ab) = &state.ui.ui_components.address_bar {
             if !force {

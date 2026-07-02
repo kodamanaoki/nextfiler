@@ -1,16 +1,20 @@
-//! 即時フィルタ入力欄（#642）にフォーカスがある間のキー処理。
+//! フィルタモード（#642 / Omnibar #644）で Omnibar（COMBOBOX）にフォーカスがある間のキー処理。
 //!
-//! 入力欄は単一行 EDIT なので、文字入力は EDIT に素通しさせ（`EN_CHANGE` で絞り込みを反映）、
+//! 文字入力は COMBOBOX の EDIT 部へ素通しさせ（`CBN_EDITCHANGE` で絞り込みを反映）、
 //! `Escape`（フィルタ解除）と `Enter`（リストへフォーカス移動）だけを横取りして
 //! メインウィンドウへ `WM_APP_KEY_EVENT` として転送する。これらは
 //! [`KeyboardHandler`](crate::presentation::keyboard::handler::KeyboardHandler) の
 //! `handle_escape_key` / `handle_return_key` が処理する。
+//!
+//! さらに、統一先が COMBOBOX なので `F4` / `↑` / `↓`（履歴ドロップダウンを開く/履歴を辿るキー）を
+//! ここで握り潰す（消費して COMBOBOX へ渡さない）。フィルタモード中はパス履歴の表示・選択が
+//! 意味を持たないため（#644）。
 
 use super::{KeyHandler, KeyboardStateProvider};
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_F4, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::MSG;
 
 pub struct FilterInputKeyHandler {
@@ -32,7 +36,7 @@ impl KeyHandler for FilterInputKeyHandler {
         message: &MSG,
         provider: &dyn KeyboardStateProvider,
     ) -> bool {
-        // Esc / Enter はアプリ側で処理する（解除 / リストへフォーカス）。それ以外は EDIT へ素通し。
+        // Esc / Enter はアプリ側で処理する（解除 / リストへフォーカス）。
         if vkey == VK_ESCAPE.0 || vkey == VK_RETURN.0 {
             provider.send_message(
                 self.main_hwnd,
@@ -42,6 +46,12 @@ impl KeyHandler for FilterInputKeyHandler {
             );
             return true;
         }
+        // F4 / ↑ / ↓ は COMBOBOX の履歴ドロップダウン起動・履歴走査キー。フィルタモードでは
+        // 無意味なので消費して COMBOBOX へ渡さない（ドロップダウンを開かせない, #644）。
+        if vkey == VK_F4.0 || vkey == VK_DOWN.0 || vkey == VK_UP.0 {
+            return true;
+        }
+        // それ以外は COMBOBOX の EDIT 部へ素通し（文字入力→CBN_EDITCHANGE）。
         false
     }
 }

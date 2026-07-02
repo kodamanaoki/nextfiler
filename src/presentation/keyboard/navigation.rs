@@ -38,11 +38,15 @@ impl KeyboardHandler {
     }
 
     fn handle_return_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
-        // 即時フィルタ入力欄（#642）での Enter は、フィルタを維持したままリストへフォーカスを移し
-        // 絞り込み結果をキー操作できるようにする（パスモードへは戻さない）。
-        if let Some(fi) = &state.ui.ui_components.filter_input {
+        // フィルタモード（#642 / Omnibar #644）で Omnibar にフォーカスがある時の Enter は、
+        // フィルタを維持したままリストへフォーカスを移し、絞り込み結果をキー操作できるように
+        // する（パスモードへは戻さない）。パスとして確定・ナビゲートしない。
+        if crate::presentation::windows::window_state::OmnibarController::is_active(state)
+            && let Some(ab) = &state.ui.ui_components.address_bar
+        {
+            let ab_hwnd = ab.get_handle();
             let focus_hwnd = unsafe { GetFocus() };
-            if fi.is_visible() && focus_hwnd == fi.get_handle() {
+            if focus_hwnd == ab_hwnd || unsafe { IsChild(ab_hwnd, focus_hwnd).as_bool() } {
                 if let Some(pane) = state
                     .ui
                     .pane_manager
@@ -677,9 +681,11 @@ impl KeyboardHandler {
     }
 
     fn handle_escape_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
-        // 即時フィルタモード中（#642）の Esc はフィルタ解除（パスモードへ戻る）。終了確認は出さない。
-        if crate::presentation::windows::window_state::FilterController::is_active(state) {
-            crate::presentation::windows::window_state::FilterController::deactivate(state, window);
+        // 即時フィルタモード中（#642 / Omnibar #644）の Esc はフィルタ解除（パスモードへ戻る）。終了確認は出さない。
+        if crate::presentation::windows::window_state::OmnibarController::is_active(state) {
+            crate::presentation::windows::window_state::OmnibarController::deactivate(
+                state, window,
+            );
             return Some(LRESULT(0));
         }
 

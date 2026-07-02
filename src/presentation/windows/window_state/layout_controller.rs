@@ -85,11 +85,6 @@ impl LayoutController {
             ab.apply_font(ui_font);
         }
 
-        // 即時フィルタ入力欄（#642）
-        if let Some(fi) = &state.ui.ui_components.filter_input {
-            fi.apply_font(ui_font);
-        }
-
         // Toolbar (includes DriveBar)
         if let Some(tb) = &state.ui.ui_components.toolbar {
             tb.set_font(ui_font);

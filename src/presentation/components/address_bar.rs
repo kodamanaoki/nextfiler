@@ -203,6 +203,47 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
         }
     }
 
+    fn set_cue_banner(&self, text: Option<&str>) {
+        unsafe {
+            // COMBOBOX 自体は EM_SETCUEBANNER を受けない。EDIT 子 HWND を取得して転送する。
+            use windows::Win32::UI::Controls::{COMBOBOXINFO, EM_SETCUEBANNER, GetComboBoxInfo};
+            let mut info = COMBOBOXINFO {
+                cbSize: std::mem::size_of::<COMBOBOXINFO>() as u32,
+                ..Default::default()
+            };
+            if GetComboBoxInfo(self.handle, &mut info).is_err() {
+                return;
+            }
+            let edit = info.hwndItem;
+            if edit.is_invalid() {
+                return;
+            }
+            let wide: Vec<u16> = text
+                .unwrap_or("")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            SendMessageW(
+                edit,
+                EM_SETCUEBANNER,
+                Some(WPARAM(0)),
+                Some(LPARAM(wide.as_ptr() as isize)),
+            );
+        }
+    }
+
+    fn close_dropdown(&self) {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::CB_SHOWDROPDOWN;
+            SendMessageW(
+                self.handle,
+                CB_SHOWDROPDOWN,
+                Some(WPARAM(0)), // FALSE = 閉じる
+                None,
+            );
+        }
+    }
+
     fn delete_word_backwards(&self) {
         unsafe {
             use windows::Win32::UI::WindowsAndMessaging::WM_USER;

@@ -11,8 +11,10 @@ use crate::presentation::keyboard::handlers::{
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
-use windows::Win32::UI::WindowsAndMessaging::{GWLP_USERDATA, GetDlgItem, MSG, WM_KEYDOWN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_DOWN, VK_UP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GWLP_USERDATA, GetDlgItem, MSG, WM_KEYDOWN, WM_SYSKEYDOWN,
+};
 
 /// フォーカスが当たっているコントロールの種別
 enum ActiveControl {
@@ -99,15 +101,9 @@ impl KeyEventFilter {
             return ActiveControl::TreeView;
         }
 
-        // FilterInput 判定（#642）。フィルタモード中の入力欄はアドレスバーと別系統で扱う。
-        if let Some(fi) = &state.ui.ui_components.filter_input {
-            let fi_hwnd = fi.get_handle();
-            if focus_hwnd == fi_hwnd || message.hwnd == fi_hwnd {
-                return ActiveControl::FilterInput;
-            }
-        }
-
-        // AddressBar 判定
+        // Omnibar（アドレスバー行の単一 COMBOBOX, #644）判定。フォーカスが Omnibar にあるとき、
+        // モードでハンドラを振り分ける: フィルタモードは FilterInput（Esc/Enter を横取り）、
+        // それ以外はパス編集の AddressBar。
         if let Some(ab) = &state.ui.ui_components.address_bar {
             let ab_hwnd = ab.get_handle();
             if focus_hwnd == ab_hwnd
@@ -117,6 +113,10 @@ impl KeyEventFilter {
                 || self.provider.is_child(ab_hwnd, focus_hwnd)
                 || self.provider.is_child(address_bar_hwnd, focus_hwnd)
             {
+                use crate::presentation::components::omnibar::OmnibarMode;
+                if state.ui.ui_components.omnibar_mode == OmnibarMode::Filter {
+                    return ActiveControl::FilterInput;
+                }
                 return ActiveControl::AddressBar;
             }
         }
@@ -130,7 +130,12 @@ impl KeyEventFilter {
     ///
     /// This function is unsafe because it handles Win32 messages and performs raw pointer operations.
     pub unsafe fn process_keydown(&self, message: &MSG) -> bool {
-        if message.message != WM_KEYDOWN {
+        // Alt 併用キーは WM_SYSKEYDOWN で届く。通常のキー処理は WM_KEYDOWN のみを扱うが、
+        // フィルタモードの Omnibar 上での履歴ドロップダウン起動キー（Alt+↓ / Alt+↑）だけは
+        // ここで消費し、COMBOBOX にドロップダウンを開かせない（#644）。Alt+F4 は Windows 標準の
+        // ウィンドウを閉じるショートカットなので抑止しない（既定処理へ委ねる）。
+        let is_syskey = message.message == WM_SYSKEYDOWN;
+        if message.message != WM_KEYDOWN && !is_syskey {
             return false;
         }
 
@@ -155,6 +160,22 @@ impl KeyEventFilter {
             return false;
         }
         let state = unsafe { &*state_ptr };
+
+        // Alt 併用キー（WM_SYSKEYDOWN）: フィルタモードの Omnibar 上でのドロップダウン起動キーだけ
+        // 消費する。それ以外（Alt メニュー・Alt+F4 の通常ウィンドウ処理など）は既定へ委ねる。
+        if is_syskey {
+            // Alt+↓ / Alt+↑ のみ抑止。Alt+F4（ウィンドウを閉じる標準ショートカット）は含めない。
+            let is_dropdown_key = vkey == VK_DOWN.0 || vkey == VK_UP.0;
+            if is_dropdown_key
+                && matches!(
+                    unsafe { self.determine_active_control(state, focus_hwnd, message) },
+                    ActiveControl::FilterInput
+                )
+            {
+                return true;
+            }
+            return false;
+        }
 
         // Ctrl キーの状態確認
         let ctrl_pressed = self.provider.get_key_state(VK_CONTROL.0 as i32) < 0;
