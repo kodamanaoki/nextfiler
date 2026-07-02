@@ -851,10 +851,20 @@ impl PaneController {
         }
 
         if pane_idx == state.ui.pane_manager.active_pane_index {
-            // 早期確定したアドレスバー表示も遷移先へ同期する（入力中でも force=true で確実に
-            // 更新, #557）。背景ペインのストリーミングでは active ペインの表示を乱さない。
             if is_first {
-                Self::refresh_address_drive_bar(state, true);
+                // ストリーミング初回バッチは apply_items_to_pane を経ないため、フィルタモードの
+                // 処理をここでも明示的に通す（#644）。別ディレクトリへのナビゲーションなら畳んで
+                // アドレスバーを新パスへ同期し、同一ディレクトリの refresh なら照合語を再適用する。
+                // フィルタ非アクティブ時のみ、早期確定したアドレスバー表示を遷移先へ同期する
+                // （入力中でも force=true で確実に更新, #557。背景ペインでは active 表示を乱さない）。
+                if crate::presentation::windows::window_state::OmnibarController::is_active(state) {
+                    crate::presentation::windows::window_state::OmnibarController::on_model_rebuilt(
+                        state,
+                        windows::Win32::Foundation::HWND(std::ptr::null_mut()),
+                    );
+                } else {
+                    Self::refresh_address_drive_bar(state, true);
+                }
             }
             Self::update_status_bar(state);
         }
