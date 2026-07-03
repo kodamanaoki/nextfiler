@@ -117,7 +117,14 @@ impl OmnibarController {
     // ===== コマンドパレット（#42 / OmnibarMode::Command）=====
 
     /// コマンドパレットを起動する。Omnibar を空にし、全コマンドを候補としてドロップダウンに出す。
-    pub fn activate_command(state: &mut WindowState, _window: HWND) {
+    pub fn activate_command(state: &mut WindowState, window: HWND) {
+        // フィルタが有効な状態（'/' フィルタ→Enter でリストへ戻り Filter モードのままの経路）から
+        // 遷移する場合は、先に前モードの cleanup を通す。これを怠ると Command 上書き後の
+        // deactivate_command() で `lv.set_filter(None)` が通らず、Path モードなのにリストが隠れ
+        // フィルタ状態で残る。
+        if Self::is_active(state) {
+            Self::deactivate(state, window);
+        }
         state.ui.ui_components.omnibar_mode = OmnibarMode::Command;
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.set_path("");
