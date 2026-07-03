@@ -66,7 +66,15 @@ impl SearchFileSystem {
             if item.file_type == FileType::ParentDir {
                 continue;
             }
-            if item.file_type == FileType::Directory {
+            // reparse point（directory junction / symlink / mount point）は再帰しない。
+            // LocalFileSystem は junction も FileType::Directory として返すため、属性で
+            // 判定しないと junction cycle（例: C:\Users\...\Application Data）や volume
+            // mount point へ入り、同じ実体の重複列挙や終了しない検索になる。
+            // 名前が一致すれば項目自体は結果に含める。
+            let is_reparse = item.attributes
+                & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
+                != 0;
+            if item.file_type == FileType::Directory && !is_reparse {
                 subdirs.push(item.path.clone());
             }
             if !self.term_lower.is_empty() && item.name.to_lowercase().contains(&self.term_lower) {
@@ -188,6 +196,34 @@ mod tests {
         let search_fs = make_search_fs(Path::new(r"C:\__nextfiler_no_such_dir__"), "a");
         let result = collect_directory(&search_fs, Path::new(""));
         assert!(matches!(result, Err(AppError::PathNotFound(_))));
+    }
+
+    #[test]
+    fn test_search_does_not_recurse_into_reparse_points() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join("real")).unwrap();
+        fs::write(base.join("real").join("target.txt"), b"x").unwrap();
+        // base\real への directory junction（reparse point）。再帰すると同じ実体を
+        // 二重に列挙してしまう。junction は mklink /J で作成する（管理者権限不要）。
+        let status = std::process::Command::new("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(base.join("junction"))
+            .arg(base.join("real"))
+            .status()
+            .unwrap();
+        if !status.success() {
+            // junction を作成できない環境ではテストをスキップする
+            return;
+        }
+
+        let search_fs = make_search_fs(base, "target");
+        let items = collect_directory(&search_fs, Path::new("")).unwrap();
+        // junction 配下は走査されず、real\target.txt の1件のみ
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].path, base.join("real").join("target.txt"));
     }
 
     #[test]
