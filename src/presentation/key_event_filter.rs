@@ -5,8 +5,9 @@
 use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::keyboard::handlers::{
     DefaultKeyboardStateProvider, KeyHandler, KeyboardStateProvider,
-    address_bar::AddressBarKeyHandler, filter_input::FilterInputKeyHandler,
-    global::GlobalKeyHandler, list_view::ListViewKeyHandler, tree_view::TreeViewKeyHandler,
+    address_bar::AddressBarKeyHandler, command_input::CommandInputKeyHandler,
+    filter_input::FilterInputKeyHandler, global::GlobalKeyHandler, list_view::ListViewKeyHandler,
+    tree_view::TreeViewKeyHandler,
 };
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
@@ -22,6 +23,7 @@ enum ActiveControl {
     TreeView,
     AddressBar,
     FilterInput,
+    CommandInput,
     Unknown,
 }
 
@@ -34,6 +36,7 @@ pub struct KeyEventFilter {
     tree_view_handler: TreeViewKeyHandler,
     address_bar_handler: AddressBarKeyHandler,
     filter_input_handler: FilterInputKeyHandler,
+    command_input_handler: CommandInputKeyHandler,
 }
 
 impl KeyEventFilter {
@@ -47,6 +50,7 @@ impl KeyEventFilter {
             tree_view_handler: TreeViewKeyHandler::new(main_hwnd),
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
             filter_input_handler: FilterInputKeyHandler::new(main_hwnd),
+            command_input_handler: CommandInputKeyHandler::new(main_hwnd),
         }
     }
 
@@ -60,6 +64,7 @@ impl KeyEventFilter {
             tree_view_handler: TreeViewKeyHandler::new(main_hwnd),
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
             filter_input_handler: FilterInputKeyHandler::new(main_hwnd),
+            command_input_handler: CommandInputKeyHandler::new(main_hwnd),
         }
     }
 
@@ -114,10 +119,11 @@ impl KeyEventFilter {
                 || self.provider.is_child(address_bar_hwnd, focus_hwnd)
             {
                 use crate::presentation::components::omnibar::OmnibarMode;
-                if state.ui.ui_components.omnibar_mode == OmnibarMode::Filter {
-                    return ActiveControl::FilterInput;
+                match state.ui.ui_components.omnibar_mode {
+                    OmnibarMode::Filter => return ActiveControl::FilterInput,
+                    OmnibarMode::Command => return ActiveControl::CommandInput,
+                    OmnibarMode::Path => return ActiveControl::AddressBar,
                 }
-                return ActiveControl::AddressBar;
             }
         }
 
@@ -212,6 +218,13 @@ impl KeyEventFilter {
                 self.provider.as_ref(),
             ),
             ActiveControl::FilterInput => self.filter_input_handler.handle(
+                vkey,
+                ctrl_pressed,
+                state,
+                message,
+                self.provider.as_ref(),
+            ),
+            ActiveControl::CommandInput => self.command_input_handler.handle(
                 vkey,
                 ctrl_pressed,
                 state,

@@ -1,9 +1,9 @@
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CB_DELETESTRING, CB_GETCOUNT, CB_GETITEMDATA, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_INSERTSTRING,
-    CB_SETEDITSEL, CB_SETITEMDATA, CBS_DROPDOWN, CreateWindowExW, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, SendMessageW, SetWindowTextW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT,
-    WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
+    CB_ADDSTRING, CB_DELETESTRING, CB_GETCOUNT, CB_GETCURSEL, CB_GETITEMDATA, CB_GETLBTEXT,
+    CB_GETLBTEXTLEN, CB_INSERTSTRING, CB_SETEDITSEL, CB_SETITEMDATA, CB_SHOWDROPDOWN, CBS_DROPDOWN,
+    CreateWindowExW, GetWindowTextLengthW, GetWindowTextW, HMENU, SendMessageW, SetWindowTextW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_SETFONT, WS_BORDER, WS_CHILD, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -234,13 +234,63 @@ impl crate::presentation::components::specs::AddressBarOperation for AddressBar 
 
     fn close_dropdown(&self) {
         unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::CB_SHOWDROPDOWN;
             SendMessageW(
                 self.handle,
                 CB_SHOWDROPDOWN,
                 Some(WPARAM(0)), // FALSE = 閉じる
                 None,
             );
+        }
+    }
+
+    fn clear_items(&self) {
+        unsafe {
+            // CB_RESETCONTENT は「リストボックスと EDIT の両方」を消す（MS 公式ドキュメント）。
+            // コマンドモードの候補再構築では入力中の EDIT テキストを保持したいので、EDIT に触れない
+            // CB_DELETESTRING で末尾から 1 項目ずつ削除する（itemdata の Box もここで解放する）。
+            let mut count = SendMessageW(self.handle, CB_GETCOUNT, None, None).0;
+            while count > 0 {
+                let i = count - 1;
+                let data =
+                    SendMessageW(self.handle, CB_GETITEMDATA, Some(WPARAM(i as usize)), None);
+                if data.0 > 0 {
+                    drop(Box::from_raw(data.0 as *mut String));
+                }
+                SendMessageW(self.handle, CB_DELETESTRING, Some(WPARAM(i as usize)), None);
+                count -= 1;
+            }
+        }
+    }
+
+    fn add_plain_item(&self, text: &str) {
+        unsafe {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            SendMessageW(
+                self.handle,
+                CB_ADDSTRING,
+                Some(WPARAM(0)),
+                Some(LPARAM(wide.as_ptr() as isize)),
+            );
+        }
+    }
+
+    fn show_dropdown(&self) {
+        unsafe {
+            SendMessageW(
+                self.handle,
+                CB_SHOWDROPDOWN,
+                Some(WPARAM(1)), // TRUE = 開く
+                None,
+            );
+        }
+    }
+
+    fn get_cur_sel(&self) -> Option<usize> {
+        let index = unsafe { SendMessageW(self.handle, CB_GETCURSEL, None, None) };
+        if index.0 < 0 {
+            None
+        } else {
+            Some(index.0 as usize)
         }
     }
 

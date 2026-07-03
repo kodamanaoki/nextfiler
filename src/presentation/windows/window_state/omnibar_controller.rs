@@ -18,9 +18,10 @@
 //! [#531]: 自動 refresh がアドレスバー入力中テキストを上書きする問題。
 
 use super::{PaneController, WindowState};
+use crate::presentation::components::command_catalog;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::specs::AddressBarOperation;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 pub struct OmnibarController;
 
@@ -28,6 +29,11 @@ impl OmnibarController {
     /// フィルタモードが有効か。
     pub fn is_active(state: &WindowState) -> bool {
         state.ui.ui_components.omnibar_mode == OmnibarMode::Filter
+    }
+
+    /// コマンドパレット（#42）モードが有効か。
+    pub fn is_command_active(state: &WindowState) -> bool {
+        state.ui.ui_components.omnibar_mode == OmnibarMode::Command
     }
 
     /// フィルタモードへ入る。Omnibar を空にし、cue banner を出してフォーカスする。
@@ -105,6 +111,146 @@ impl OmnibarController {
     pub fn dismiss_if_active(state: &mut WindowState, window: HWND) {
         if Self::is_active(state) {
             Self::deactivate(state, window);
+        }
+    }
+
+    // ===== コマンドパレット（#42 / OmnibarMode::Command）=====
+
+    /// コマンドパレットを起動する。Omnibar を空にし、全コマンドを候補としてドロップダウンに出す。
+    pub fn activate_command(state: &mut WindowState, _window: HWND) {
+        state.ui.ui_components.omnibar_mode = OmnibarMode::Command;
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.set_path("");
+            ab.set_cue_banner(Some(&crate::fl!("omnibar-command-placeholder")));
+            ab.set_focus();
+            ab.select_all();
+        }
+        // 空クエリ = 全コマンドを候補投入。
+        Self::populate_command_candidates(state, "");
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.show_dropdown();
+        }
+    }
+
+    /// コマンドモードで入力が変わったとき（`CBN_EDITCHANGE`）に呼ぶ。照合語でファジー絞り込みして
+    /// 候補ドロップダウンを更新する。
+    pub fn on_command_query_changed(state: &mut WindowState) {
+        let query = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .map(|ab| ab.get_path())
+            .unwrap_or_default();
+        Self::populate_command_candidates(state, query.trim());
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.show_dropdown();
+        }
+    }
+
+    /// 現在選択中（未選択なら先頭）のコマンドを実行する。コマンドモードを抜けてから
+    /// `WM_COMMAND(id)` をメインウィンドウへ送り、既存の CommandHandler へ合流させる。
+    pub fn execute_selected_command(state: &mut WindowState, window: HWND) {
+        let sel = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .and_then(|ab| ab.get_cur_sel())
+            .unwrap_or(0);
+        let id = state
+            .ui
+            .ui_components
+            .omnibar_command_results
+            .get(sel)
+            .copied();
+        // 先にモードを畳んでから実行する（実行がナビゲーション等を伴っても状態が整合するように）。
+        Self::deactivate_command(state, window);
+        if let Some(id) = id {
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SendMessageW(
+                    window,
+                    windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
+                    Some(WPARAM(id)),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
+    }
+
+    /// コマンドモードを抜けてパスモードへ戻す。候補リストを消して履歴を復元し、パスを書き戻す。
+    pub fn deactivate_command(state: &mut WindowState, _window: HWND) {
+        state.ui.ui_components.omnibar_mode = OmnibarMode::Path;
+        state.ui.ui_components.omnibar_command_results.clear();
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.set_cue_banner(None);
+        }
+        // 候補で差し替えたリストを片付け、履歴ドロップダウンを復元する。
+        Self::rebuild_history_items(state);
+        PaneController::refresh_address_drive_bar(state, true);
+        if let Some(lv) = Self::active_list_view(state) {
+            lv.set_focus();
+        }
+    }
+
+    /// コマンドモード中なら無条件でパスモードへ戻す（ナビゲーション等で取り残しを防ぐ用途）。
+    pub fn dismiss_command_if_active(state: &mut WindowState, window: HWND) {
+        if Self::is_command_active(state) {
+            Self::deactivate_command(state, window);
+        }
+    }
+
+    /// カタログをファジー絞り込みして COMBOBOX の候補リストを差し替え、`omnibar_command_results`
+    /// を表示順で同期する。
+    fn populate_command_candidates(state: &mut WindowState, query: &str) {
+        let mut scored: Vec<(i32, usize, String)> = command_catalog::COMMANDS
+            .iter()
+            .filter_map(|c| {
+                let name = crate::infrastructure::i18n::tr(c.name_key);
+                // 表示名（日本語含む）＋英語エイリアスの最大スコアで照合する。
+                let score = command_catalog::best_score(query, &name, c.aliases)?;
+                // 代表単語は「全コマンドで一意な語」のときだけ併記する（login/logout のように
+                // 重複する語は打っても唯一に絞れないため併記しない）。
+                let label = match command_catalog::representative(c) {
+                    Some(kw) => format!("{name}  —  {kw}"),
+                    None => name,
+                };
+                Some((score, c.id, label))
+            })
+            .collect();
+        // スコア降順。同点は元の並び（安定ソート）で維持。
+        scored.sort_by_key(|(score, _, _)| std::cmp::Reverse(*score));
+
+        state.ui.ui_components.omnibar_command_results =
+            scored.iter().map(|(_, id, _)| *id).collect();
+        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
+            ab.clear_items();
+            for (_, _, label) in &scored {
+                ab.add_plain_item(label);
+            }
+        }
+    }
+
+    /// 履歴ドロップダウン項目を作り直す（#42 コマンドモード終了時の復元、起動時の初期投入で共用）。
+    /// ナビゲーション履歴と登録フォルダーを、起動時と同じ手順で投入する。
+    pub fn rebuild_history_items(state: &WindowState) {
+        let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
+            return;
+        };
+        ab.clear_items();
+        let history = state
+            .services
+            .history_manager
+            .get_history()
+            .unwrap_or_default();
+        for h in history.into_iter().rev() {
+            let vp = crate::domain::virtual_path::VirtualPath::from_string(&h);
+            ab.add_history_display(&vp.address_bar_path(), &h);
+        }
+        let registered = state.services.registered_folder_manager.get();
+        for r in registered {
+            let vp = crate::domain::virtual_path::VirtualPath::from_string(&r.path);
+            ab.add_history_display(&vp.address_bar_path(), &r.path);
         }
     }
 

@@ -27,3 +27,6 @@ pub const KEY_Y: u16 = 0x59;
 pub const KEY_Z: u16 = 0x5A;
 /// `/`（VK_OEM_2）。即時フィルタモードの起動キー（#642）。
 pub const KEY_SLASH: u16 = 0xBF;
+/// `:`（VK_OEM_1）。コマンドパレット（Command モード）の起動キー（#42）。
+/// JIS では `:` キー、ANSI では同じ物理キーが `;`。どちらも修飾なし単独キーで押せる。
+pub const KEY_COLON: u16 = 0xBA;
