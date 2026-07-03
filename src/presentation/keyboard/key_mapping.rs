@@ -75,6 +75,7 @@ pub fn should_handle_in_list_view(
         || vkey == KEY_F4
         || vkey == KEY_BACKSLASH
         || vkey == KEY_SLASH
+        || vkey == KEY_COLON
         || vkey == VK_ESCAPE.0
     {
         return true;

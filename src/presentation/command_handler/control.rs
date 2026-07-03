@@ -6,7 +6,7 @@ use crate::presentation::windows::window_state::{
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CBN_DROPDOWN, CBN_EDITCHANGE, CBN_SELCHANGE, CBN_SETFOCUS,
+    CBN_DROPDOWN, CBN_EDITCHANGE, CBN_SELCHANGE, CBN_SELENDOK, CBN_SETFOCUS,
 };
 
 pub struct ControlEventHandler;
@@ -42,6 +42,27 @@ impl ControlEventHandler {
         if id == ID_ADDRESSBAR {
             // フィルタモード（#644）中は COMBOBOX の意味が「照合語入力」になる。
             let filter_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Filter;
+            // コマンドパレット（#42）中は COMBOBOX の意味が「コマンド照合語入力」になる。
+            let command_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Command;
+
+            // コマンドモード: 入力でコマンド候補を絞り込み、リスト確定（クリック/Enter-in-list）で実行。
+            if command_mode {
+                match code {
+                    CBN_EDITCHANGE => {
+                        OmnibarController::on_command_query_changed(state);
+                        return Some(LRESULT(0));
+                    }
+                    // リスト項目の確定（マウスクリック等）。矢印での選択変更（CBN_SELCHANGE）は
+                    // 実行せず素通しし、確定シグナルの CBN_SELENDOK でのみ実行する。
+                    CBN_SELENDOK => {
+                        OmnibarController::execute_selected_command(state, window);
+                        return Some(LRESULT(0));
+                    }
+                    // 選択変更・フォーカスは飲み込む（下の履歴ナビゲート経路に落とさない）。
+                    CBN_SELCHANGE | CBN_SETFOCUS => return Some(LRESULT(0)),
+                    _ => {}
+                }
+            }
 
             // 入力変更で表示中リストを絞り込む（COMBOBOX の EDIT 部変更は CBN_EDITCHANGE）。
             if filter_mode {
@@ -62,8 +83,8 @@ impl ControlEventHandler {
                 return Some(LRESULT(0));
             }
 
-            // 履歴選択によるナビゲートはパスモードのみ（フィルタ中はドロップダウン抑止済み）。
-            if code == CBN_SELCHANGE && !filter_mode {
+            // 履歴選択によるナビゲートはパスモードのみ（フィルタ/コマンド中は上で処理済み）。
+            if code == CBN_SELCHANGE && !filter_mode && !command_mode {
                 if let Some(ab) = &state.ui.ui_components.address_bar
                     && let Some(history) = ab.get_selected_history()
                 {

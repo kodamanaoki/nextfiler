@@ -4,7 +4,7 @@ use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
 use crate::presentation::components::specs::{
-    AddressBarOperation, DriveBarOperation, ListViewOperation, TreeViewOperation,
+    DriveBarOperation, ListViewOperation, TreeViewOperation,
 };
 use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
@@ -314,22 +314,12 @@ impl MainWindowInitializer {
         );
 
         if let Ok(ab) = address_bar {
-            // Populate history from history manager
-            let history = state
-                .services
-                .history_manager
-                .get_history()
-                .unwrap_or_default();
-            for h in history.into_iter().rev() {
-                let vp = crate::domain::virtual_path::VirtualPath::from_string(&h);
-                ab.add_history_display(&vp.address_bar_path(), &h);
-            }
-            let registered = state.services.registered_folder_manager.get();
-            for r in registered {
-                let vp = crate::domain::virtual_path::VirtualPath::from_string(&r.path);
-                ab.add_history_display(&vp.address_bar_path(), &r.path);
-            }
+            // 履歴・登録フォルダーの投入は OmnibarController に集約（#42: コマンドモード終了時の
+            // 復元と同じ手順を共用する）。
             state.ui.ui_components.address_bar = Some(ab);
+            crate::presentation::windows::window_state::OmnibarController::rebuild_history_items(
+                state,
+            );
         }
 
         // Initialize Panes (ListViews and TabControls)

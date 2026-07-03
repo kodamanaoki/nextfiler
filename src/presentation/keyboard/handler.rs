@@ -68,6 +68,16 @@ impl KeyboardHandler {
             return LRESULT(0);
         }
 
+        // 0b. コマンドパレット起動（':'）。list/tree フォーカス時のみここへ届く（#42 / Omnibar #644）。
+        if ctx.vkey == constants::KEY_COLON && !ctx.ctrl_pressed {
+            use crate::presentation::windows::window_state::OmnibarController;
+            if state.ui.search_state.is_searching {
+                SearchController::end_search(state, window);
+            }
+            OmnibarController::activate_command(state, window);
+            return LRESULT(0);
+        }
+
         // 1. 検索ハンドラー: マッチしなければ検索をキャンセル
         if let Some(res) =
             Self::handle_search(state, window, ctx.vkey, ctx.ctrl_pressed, ctx.shift_pressed)

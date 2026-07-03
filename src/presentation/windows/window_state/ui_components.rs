@@ -14,6 +14,10 @@ pub struct UIComponents {
     /// （ファイル操作完了・監視）ではフィルタを維持し、別ディレクトリへのナビゲーションでのみ
     /// 畳むための基準（#644）。
     pub omnibar_filter_origin: Option<String>,
+    /// コマンドパレット（#42）で現在ドロップダウンに並んでいるコマンドの ID 列（表示順）。
+    /// COMBOBOX のリスト位置（`CB_GETCURSEL`）からコマンド ID を引くために保持する。
+    /// itemdata ポインタの再解釈を避けるため、対応はこの並列 Vec で行う。
+    pub omnibar_command_results: Vec<usize>,
     pub toolbar: Option<Toolbar>,
     pub status_bar: Option<StatusBar>,
     pub cloud_status_icons: Option<CloudStatusIcons>,

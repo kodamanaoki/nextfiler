@@ -282,6 +282,19 @@ pub trait AddressBarOperation {
     /// 履歴ドロップダウンを閉じる（#644 フィルタモード中は履歴表示を抑止する）。
     /// デフォルトは何もしない。
     fn close_dropdown(&self) {}
+    /// リスト項目を全消去する（#42 コマンドモードで候補を差し替える際に使う）。
+    /// itemdata として保持する `Box<String>`（履歴の nav 値）があれば解放する。
+    /// デフォルトは何もしない。
+    fn clear_items(&self) {}
+    /// itemdata を持たない素のリスト項目を末尾に追加する（#42 コマンド候補）。
+    /// デフォルトは何もしない。
+    fn add_plain_item(&self, _text: &str) {}
+    /// ドロップダウンリストを開く（#42 コマンド候補の表示）。デフォルトは何もしない。
+    fn show_dropdown(&self) {}
+    /// 現在のリスト選択インデックス（未選択は `None`）。デフォルトは `None`。
+    fn get_cur_sel(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// DateTimePicker操作の抽象インターフェース

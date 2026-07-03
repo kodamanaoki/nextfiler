@@ -66,6 +66,7 @@ pub trait KeyHandler {
 }
 
 pub mod address_bar;
+pub mod command_input;
 pub mod filter_input;
 pub mod global;
 pub mod list_view;

@@ -75,6 +75,18 @@ pub fn current_language_code() -> Option<String> {
         .map(|l| l.language.to_string())
 }
 
+/// 実行時に決まるメッセージ ID（リテラルでない）を解決する。`fl!` マクロはリテラル ID しか
+/// 受けないため、カタログのように動的な ID を引く場合に使う。未初期化/未定義は ID をそのまま返す。
+pub fn tr(message_id: &str) -> String {
+    match LOADER.read() {
+        Ok(guard) => match guard.as_ref() {
+            Some(loader) => loader.get(message_id),
+            None => message_id.to_string(),
+        },
+        Err(_) => message_id.to_string(),
+    }
+}
+
 /// Helper macro to get localized string
 #[macro_export]
 macro_rules! fl {
