@@ -41,6 +41,7 @@ status-items = {$count} items
 status-items-filtered = {$visible} / {$total} items
 omnibar-filter-placeholder = Filter
 omnibar-command-placeholder = Command
+search-result-name = Search: {$term}
 
 # Command palette (#42) command display names
 cmd-file-open = Open

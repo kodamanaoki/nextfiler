@@ -128,6 +128,13 @@ impl VirtualPathDisplay for VirtualPath {
                     .collect();
                 format!("box://{}", parts.join("/"))
             }
+            Self::Search { base, query } => {
+                format!(
+                    "search://{}?q={}",
+                    base.to_canonical_url(),
+                    urlencoding::encode(&query.term)
+                )
+            }
         }
     }
 
@@ -215,6 +222,9 @@ impl VirtualPathDisplay for VirtualPath {
                 }
             }
             Self::Dropbox { url } => url.clone(),
+            // 検索ロケーションは正規 URL をそのまま表示する。アドレスバーで Enter
+            // したとき from_string で復元して同じ検索を再実行できる（round-trip 保証）。
+            Self::Search { .. } => self.to_canonical_url(),
         }
     }
 }

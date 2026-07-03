@@ -160,6 +160,27 @@ impl FileSystemRouter {
 
             VirtualPath::Physical(_) => Ok(self.local_fs.clone()),
 
+            VirtualPath::Search { base, query } => {
+                // 検索結果ロケーション（`search://{base}?q={term}`, #482）。
+                // base 配下を再帰走査する読み取り専用の疑似 FS を返す。クエリごとに
+                // 状態が異なるため毎回構築する。MVP はローカルフォルダー基底のみ対応。
+                match base.as_ref() {
+                    VirtualPath::Physical(p) if !p.to_string_lossy().contains("://") => {
+                        Ok(Arc::new(
+                            crate::infrastructure::search_filesystem::SearchFileSystem::new(
+                                self.local_fs.clone(),
+                                p.clone(),
+                                query.term.clone(),
+                            ),
+                        ))
+                    }
+                    other => Err(AppError::InvalidPath(format!(
+                        "search:// はローカルフォルダーのみ対応しています: {}",
+                        other.to_string_lossy()
+                    ))),
+                }
+            }
+
             VirtualPath::Archive {
                 archive_path,
                 internal_path,

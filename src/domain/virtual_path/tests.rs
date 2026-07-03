@@ -1967,3 +1967,115 @@ fn test_box_to_input_default_keeps_canonical_url() {
     assert!(bx.to_input_default().starts_with("box://"));
     assert_eq!(VirtualPath::from_string(&bx.to_input_default()), bx);
 }
+
+// ─────────────────────────────────────────────────────────────────────
+// Search（`search://`, #482）のテスト
+// ─────────────────────────────────────────────────────────────────────
+
+#[test]
+fn test_roundtrip_search_local_base() {
+    let vp = VirtualPath::Search {
+        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
+        query: super::SearchQuery {
+            term: "report".to_string(),
+        },
+    };
+    assert_eq!(
+        vp.to_canonical_url(),
+        "search://file:///C:/Users/foo?q=report"
+    );
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_roundtrip_search_term_with_space_and_multibyte() {
+    // 検索語のスペース・マルチバイト文字はパーセントエンコードされ往復できる
+    let vp = VirtualPath::Search {
+        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\My Docs"))),
+        query: super::SearchQuery {
+            term: "年次 報告".to_string(),
+        },
+    };
+    assert_eq!(VirtualPath::from_string(&vp.to_canonical_url()), vp);
+}
+
+#[test]
+fn test_from_string_search_native_base_path() {
+    // ユーザーがネイティブ表記の base を直接入力しても受け付ける
+    let vp = VirtualPath::from_string("search://C:\\Users\\foo?q=report");
+    assert_eq!(
+        vp,
+        VirtualPath::Search {
+            base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
+            query: super::SearchQuery {
+                term: "report".to_string(),
+            },
+        }
+    );
+}
+
+#[test]
+fn test_from_string_search_without_query() {
+    // クエリなしは空の検索語として扱う
+    let vp = VirtualPath::from_string("search://file:///C:/Users/foo");
+    assert_eq!(
+        vp,
+        VirtualPath::Search {
+            base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
+            query: super::SearchQuery {
+                term: String::new(),
+            },
+        }
+    );
+}
+
+#[test]
+fn test_search_parent_is_base() {
+    let base = VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"));
+    let vp = VirtualPath::Search {
+        base: Box::new(base.clone()),
+        query: super::SearchQuery {
+            term: "report".to_string(),
+        },
+    };
+    assert_eq!(vp.parent(), Some(base));
+}
+
+#[test]
+fn test_search_file_name_is_term() {
+    let vp = VirtualPath::Search {
+        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
+        query: super::SearchQuery {
+            term: "report".to_string(),
+        },
+    };
+    assert_eq!(vp.file_name().as_deref(), Some("report"));
+}
+
+#[test]
+fn test_search_normalize_normalizes_base() {
+    let vp = VirtualPath::from_string("search://C:/Users/foo/../bar?q=x");
+    let normalized = vp.normalize();
+    assert_eq!(
+        normalized,
+        VirtualPath::Search {
+            base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\bar"))),
+            query: super::SearchQuery {
+                term: "x".to_string(),
+            },
+        }
+    );
+}
+
+#[test]
+fn test_search_address_bar_path_roundtrips() {
+    // アドレスバー表示は正規 URL そのもの（Enter で同じ検索を再実行できる）
+    let vp = VirtualPath::Search {
+        base: Box::new(VirtualPath::Physical(PathBuf::from("C:\\Users\\foo"))),
+        query: super::SearchQuery {
+            term: "report".to_string(),
+        },
+    };
+    assert_eq!(vp.address_bar_path(), vp.to_canonical_url());
+    assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
+}
