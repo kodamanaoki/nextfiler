@@ -71,6 +71,7 @@ pub fn should_handle_in_list_view(
         || vkey == KEY_Q
         || vkey == KEY_Z
         || vkey == KEY_Y
+        || vkey == KEY_S
         || vkey == KEY_INSERT
         || vkey == KEY_F4
         || vkey == KEY_BACKSLASH
@@ -165,6 +166,13 @@ mod tests {
         // '/' は即時フィルタ（#642）起動キーとしてリスト/ツリーで横取りする。
         assert!(should_handle_in_list_view(KEY_SLASH, false, false, false));
         assert!(should_handle_in_tree_view(KEY_SLASH, false, false, false));
+    }
+
+    #[test]
+    fn test_should_handle_in_list_view_key_s() {
+        // 'S' は検索モード（#649）起動キーとしてリスト/ツリーで横取りする。
+        assert!(should_handle_in_list_view(KEY_S, false, true, false));
+        assert!(should_handle_in_tree_view(KEY_S, false, true, false));
     }
 
     #[test]

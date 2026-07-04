@@ -88,6 +88,15 @@ impl KeyboardHandler {
             PaneController::update_ui_state(state);
         }
 
+        // 1b. 検索モード起動（'S'）。list/tree フォーカス時のみここへ届く（#649 / Omnibar #644）。
+        //     S は英字なのでインクリメンタルサーチ（Ctrl+英字/検索中の文字追加）より後に判定し、
+        //     検索中の 's' 入力（照合語追加）を壊さない。
+        if ctx.vkey == constants::KEY_S && !ctx.ctrl_pressed && !ctx.shift_pressed {
+            use crate::presentation::windows::window_state::OmnibarController;
+            OmnibarController::activate_search(state, window);
+            return LRESULT(0);
+        }
+
         // 2. タブ操作 (Ctrl+Insert, Ctrl+F4, Ctrl+PageUp/Down)
         if let Some(res) =
             unsafe { super::tab_ops::handle(state, window, ctx.vkey, ctx.ctrl_pressed) }

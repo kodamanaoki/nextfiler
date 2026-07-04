@@ -44,6 +44,8 @@ impl ControlEventHandler {
             let filter_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Filter;
             // コマンドパレット（#42）中は COMBOBOX の意味が「コマンド照合語入力」になる。
             let command_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Command;
+            // 検索モード（#649）中は COMBOBOX の意味が「検索語入力」になる。
+            let search_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Search;
 
             // コマンドモード: 入力でコマンド候補を絞り込み、リスト確定（クリック/Enter-in-list）で実行。
             if command_mode {
@@ -79,12 +81,22 @@ impl ControlEventHandler {
                 }
             }
 
+            // 検索モード（#649）中も履歴ドロップダウンを抑止する（検索語入力とパス履歴の意味衝突を
+            // 避ける。フィルタと同じ理由）。入力は Enter 確定まで何もしない。
+            if search_mode
+                && code == CBN_DROPDOWN
+                && let Some(ab) = &state.ui.ui_components.address_bar
+            {
+                ab.close_dropdown();
+                return Some(LRESULT(0));
+            }
+
             if code == CBN_SETFOCUS {
                 return Some(LRESULT(0));
             }
 
-            // 履歴選択によるナビゲートはパスモードのみ（フィルタ/コマンド中は上で処理済み）。
-            if code == CBN_SELCHANGE && !filter_mode && !command_mode {
+            // 履歴選択によるナビゲートはパスモードのみ（フィルタ/コマンド/検索中は対象外）。
+            if code == CBN_SELCHANGE && !filter_mode && !command_mode && !search_mode {
                 if let Some(ab) = &state.ui.ui_components.address_bar
                     && let Some(history) = ab.get_selected_history()
                 {

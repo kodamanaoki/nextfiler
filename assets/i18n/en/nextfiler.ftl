@@ -41,6 +41,7 @@ status-items = {$count} items
 status-items-filtered = {$visible} / {$total} items
 omnibar-filter-placeholder = Filter
 omnibar-command-placeholder = Command
+omnibar-search-placeholder = Search
 search-result-name = Search: {$term}
 error-transfer-into-search = Cannot copy or move items into search results
 
@@ -60,6 +61,7 @@ cmd-register-folder = Toggle Registered Folder
 cmd-show-registered-folders = Registered Folders
 cmd-view-refresh = Refresh
 cmd-view-tree = Toggle Tree View
+cmd-search = Search
 cmd-settings-open = Settings
 cmd-smb-connect = SMB Connect
 cmd-smb-connections = SMB Connections

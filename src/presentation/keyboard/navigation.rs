@@ -52,6 +52,21 @@ impl KeyboardHandler {
             }
         }
 
+        // 検索モード（#649）で Omnibar にフォーカスがある時の Enter は、入力語で検索を実行する
+        // （search:// へナビゲート）。
+        if crate::presentation::windows::window_state::OmnibarController::is_search_active(state)
+            && let Some(ab) = &state.ui.ui_components.address_bar
+        {
+            let ab_hwnd = ab.get_handle();
+            let focus_hwnd = unsafe { GetFocus() };
+            if focus_hwnd == ab_hwnd || unsafe { IsChild(ab_hwnd, focus_hwnd).as_bool() } {
+                crate::presentation::windows::window_state::OmnibarController::execute_search(
+                    state, window,
+                );
+                return Some(LRESULT(0));
+            }
+        }
+
         // フィルタモード（#642 / Omnibar #644）で Omnibar にフォーカスがある時の Enter は、
         // フィルタを維持したままリストへフォーカスを移し、絞り込み結果をキー操作できるように
         // する（パスモードへは戻さない）。パスとして確定・ナビゲートしない。
@@ -698,6 +713,14 @@ impl KeyboardHandler {
         // コマンドパレット中（#42）の Esc はパレット解除（パスモードへ戻る）。終了確認は出さない。
         if crate::presentation::windows::window_state::OmnibarController::is_command_active(state) {
             crate::presentation::windows::window_state::OmnibarController::deactivate_command(
+                state, window,
+            );
+            return Some(LRESULT(0));
+        }
+
+        // 検索モード中（#649）の Esc は検索モード解除（パスモードへ戻る）。終了確認は出さない。
+        if crate::presentation::windows::window_state::OmnibarController::is_search_active(state) {
+            crate::presentation::windows::window_state::OmnibarController::deactivate_search(
                 state, window,
             );
             return Some(LRESULT(0));

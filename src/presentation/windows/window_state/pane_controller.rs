@@ -894,13 +894,15 @@ impl PaneController {
         let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
             return;
         };
-        // フィルタ/コマンドモード（Omnibar #644 / #42）中は COMBOBOX が照合語入力を保持している。
-        // 現在パスを書き込むと照合語を上書きしてしまうため（#531 と同型）、force に関わらず抑止する。
-        // Command も force=true の同期経路（streaming 初回バッチ等）でクエリが上書きされ得る。
+        // フィルタ/コマンド/検索モード（Omnibar #644 / #42 / #649）中は COMBOBOX が照合語入力を
+        // 保持している。現在パスを書き込むと照合語を上書きしてしまうため（#531 と同型）、force に
+        // 関わらず抑止する。Command も force=true の同期経路（streaming 初回バッチ等）でクエリが
+        // 上書きされ得る。
         if matches!(
             state.ui.ui_components.omnibar_mode,
             crate::presentation::components::omnibar::OmnibarMode::Filter
                 | crate::presentation::components::omnibar::OmnibarMode::Command
+                | crate::presentation::components::omnibar::OmnibarMode::Search
         ) {
             return;
         }

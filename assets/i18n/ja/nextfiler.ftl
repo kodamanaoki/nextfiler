@@ -41,6 +41,7 @@ status-items = {$count} 項目
 status-items-filtered = {$visible} / {$total} 項目
 omnibar-filter-placeholder = フィルタ
 omnibar-command-placeholder = コマンド
+omnibar-search-placeholder = 検索
 search-result-name = 検索: {$term}
 error-transfer-into-search = 検索結果へはコピー/移動できません
 
@@ -60,6 +61,7 @@ cmd-register-folder = 登録フォルダーの切替
 cmd-show-registered-folders = 登録フォルダーの一覧
 cmd-view-refresh = 更新
 cmd-view-tree = ツリー表示の切替
+cmd-search = 検索
 cmd-settings-open = 設定
 cmd-smb-connect = SMB 接続
 cmd-smb-connections = SMB 接続の一覧

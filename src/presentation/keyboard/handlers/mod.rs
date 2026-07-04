@@ -70,4 +70,5 @@ pub mod command_input;
 pub mod filter_input;
 pub mod global;
 pub mod list_view;
+pub mod search_input;
 pub mod tree_view;

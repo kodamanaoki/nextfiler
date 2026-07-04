@@ -7,7 +7,7 @@ use crate::presentation::keyboard::handlers::{
     DefaultKeyboardStateProvider, KeyHandler, KeyboardStateProvider,
     address_bar::AddressBarKeyHandler, command_input::CommandInputKeyHandler,
     filter_input::FilterInputKeyHandler, global::GlobalKeyHandler, list_view::ListViewKeyHandler,
-    tree_view::TreeViewKeyHandler,
+    search_input::SearchInputKeyHandler, tree_view::TreeViewKeyHandler,
 };
 use crate::presentation::windows::window_state::WindowState;
 use std::ptr::null_mut;
@@ -24,6 +24,7 @@ enum ActiveControl {
     AddressBar,
     FilterInput,
     CommandInput,
+    SearchInput,
     Unknown,
 }
 
@@ -37,6 +38,7 @@ pub struct KeyEventFilter {
     address_bar_handler: AddressBarKeyHandler,
     filter_input_handler: FilterInputKeyHandler,
     command_input_handler: CommandInputKeyHandler,
+    search_input_handler: SearchInputKeyHandler,
 }
 
 impl KeyEventFilter {
@@ -51,6 +53,7 @@ impl KeyEventFilter {
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
             filter_input_handler: FilterInputKeyHandler::new(main_hwnd),
             command_input_handler: CommandInputKeyHandler::new(main_hwnd),
+            search_input_handler: SearchInputKeyHandler::new(main_hwnd),
         }
     }
 
@@ -65,6 +68,7 @@ impl KeyEventFilter {
             address_bar_handler: AddressBarKeyHandler::new(main_hwnd),
             filter_input_handler: FilterInputKeyHandler::new(main_hwnd),
             command_input_handler: CommandInputKeyHandler::new(main_hwnd),
+            search_input_handler: SearchInputKeyHandler::new(main_hwnd),
         }
     }
 
@@ -122,6 +126,7 @@ impl KeyEventFilter {
                 match state.ui.ui_components.omnibar_mode {
                     OmnibarMode::Filter => return ActiveControl::FilterInput,
                     OmnibarMode::Command => return ActiveControl::CommandInput,
+                    OmnibarMode::Search => return ActiveControl::SearchInput,
                     OmnibarMode::Path => return ActiveControl::AddressBar,
                 }
             }
@@ -225,6 +230,13 @@ impl KeyEventFilter {
                 self.provider.as_ref(),
             ),
             ActiveControl::CommandInput => self.command_input_handler.handle(
+                vkey,
+                ctrl_pressed,
+                state,
+                message,
+                self.provider.as_ref(),
+            ),
+            ActiveControl::SearchInput => self.search_input_handler.handle(
                 vkey,
                 ctrl_pressed,
                 state,
