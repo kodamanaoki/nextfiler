@@ -44,6 +44,8 @@ impl ControlEventHandler {
             let filter_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Filter;
             // コマンドパレット（#42）中は COMBOBOX の意味が「コマンド照合語入力」になる。
             let command_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Command;
+            // 検索モード（#649）中は COMBOBOX の意味が「検索語入力」になる。
+            let search_mode = state.ui.ui_components.omnibar_mode == OmnibarMode::Search;
 
             // コマンドモード: 入力でコマンド候補を絞り込み、リスト確定（クリック/Enter-in-list）で実行。
             if command_mode {
@@ -65,26 +67,28 @@ impl ControlEventHandler {
             }
 
             // 入力変更で表示中リストを絞り込む（COMBOBOX の EDIT 部変更は CBN_EDITCHANGE）。
-            if filter_mode {
-                if code == CBN_EDITCHANGE {
-                    OmnibarController::on_query_changed(state);
-                    return Some(LRESULT(0));
-                }
-                // フィルタ中は履歴ドロップダウンを抑止する（パス履歴とモードの意味衝突を避ける）。
-                if code == CBN_DROPDOWN
-                    && let Some(ab) = &state.ui.ui_components.address_bar
-                {
-                    ab.close_dropdown();
-                    return Some(LRESULT(0));
-                }
+            // 検索モード（#649）の入力は Enter 確定まで何もしない。
+            if filter_mode && code == CBN_EDITCHANGE {
+                OmnibarController::on_query_changed(state);
+                return Some(LRESULT(0));
+            }
+
+            // フィルタ/検索中は履歴ドロップダウンを抑止する（照合語・検索語の入力とパス履歴の
+            // 意味衝突を避ける）。
+            if (filter_mode || search_mode)
+                && code == CBN_DROPDOWN
+                && let Some(ab) = &state.ui.ui_components.address_bar
+            {
+                ab.close_dropdown();
+                return Some(LRESULT(0));
             }
 
             if code == CBN_SETFOCUS {
                 return Some(LRESULT(0));
             }
 
-            // 履歴選択によるナビゲートはパスモードのみ（フィルタ/コマンド中は上で処理済み）。
-            if code == CBN_SELCHANGE && !filter_mode && !command_mode {
+            // 履歴選択によるナビゲートはパスモードのみ（フィルタ/コマンド/検索中は対象外）。
+            if code == CBN_SELCHANGE && !filter_mode && !command_mode && !search_mode {
                 if let Some(ab) = &state.ui.ui_components.address_bar
                     && let Some(history) = ab.get_selected_history()
                 {

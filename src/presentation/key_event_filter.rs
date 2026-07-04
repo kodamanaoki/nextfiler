@@ -120,7 +120,11 @@ impl KeyEventFilter {
             {
                 use crate::presentation::components::omnibar::OmnibarMode;
                 match state.ui.ui_components.omnibar_mode {
-                    OmnibarMode::Filter => return ActiveControl::FilterInput,
+                    // 検索モード（#649）のキー処理はフィルタと同一（Esc/Enter を横取りして
+                    // アプリ側処理へ、F4/↑/↓ は履歴走査を防ぐため握り潰し）なので共用する。
+                    OmnibarMode::Filter | OmnibarMode::Search => {
+                        return ActiveControl::FilterInput;
+                    }
                     OmnibarMode::Command => return ActiveControl::CommandInput,
                     OmnibarMode::Path => return ActiveControl::AddressBar,
                 }

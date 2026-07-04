@@ -22,6 +22,8 @@ pub const KEY_P: u16 = 0x50;
 pub const KEY_U: u16 = 0x55;
 pub const KEY_BACKSLASH: u16 = 0xDC;
 pub const KEY_F: u16 = 0x46;
+/// `S`。Omnibar 検索モード（Search モード）の起動キー（#649）。
+pub const KEY_S: u16 = 0x53;
 pub const KEY_Q: u16 = 0x51;
 pub const KEY_Y: u16 = 0x59;
 pub const KEY_Z: u16 = 0x5A;

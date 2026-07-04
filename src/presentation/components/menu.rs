@@ -17,6 +17,8 @@ pub const IDM_EDIT_UNDO: usize = 129;
 pub const IDM_EDIT_REDO: usize = 130;
 pub const IDM_VIEW_REFRESH: usize = 131;
 pub const IDM_VIEW_TREE: usize = 132;
+/// Omnibar 検索モード起動（#649）。メニューバーには載せず、コマンドパレット（#42）から呼ぶ。
+pub const IDM_OMNIBAR_SEARCH: usize = 133;
 pub const IDM_SETTINGS_OPEN: usize = 161;
 pub const IDM_NET_M365_LOGIN: usize = 151;
 pub const IDM_NET_M365_LOGOUT: usize = 152;

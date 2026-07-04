@@ -100,6 +100,11 @@ pub const COMMANDS: &[CommandEntry] = &[
         aliases: &["refresh", "reload", "update"],
     },
     CommandEntry {
+        id: menu::IDM_OMNIBAR_SEARCH,
+        name_key: "cmd-search",
+        aliases: &["search", "find"],
+    },
+    CommandEntry {
         id: menu::IDM_VIEW_TREE,
         name_key: "cmd-view-tree",
         aliases: &["tree", "treeview"],

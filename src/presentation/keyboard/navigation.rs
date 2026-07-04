@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetParent, IsChild};
+use windows::Win32::UI::WindowsAndMessaging::IsChild;
 
 impl KeyboardHandler {
     pub fn handle_navigation(
@@ -38,55 +38,55 @@ impl KeyboardHandler {
     }
 
     fn handle_return_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
-        // コマンドパレット（#42）で Omnibar にフォーカスがある時の Enter は、選択中コマンドを実行する。
-        if crate::presentation::windows::window_state::OmnibarController::is_command_active(state)
-            && let Some(ab) = &state.ui.ui_components.address_bar
-        {
-            let ab_hwnd = ab.get_handle();
-            let focus_hwnd = unsafe { GetFocus() };
-            if focus_hwnd == ab_hwnd || unsafe { IsChild(ab_hwnd, focus_hwnd).as_bool() } {
-                crate::presentation::windows::window_state::OmnibarController::execute_selected_command(
-                    state, window,
-                );
-                return Some(LRESULT(0));
-            }
-        }
+        use crate::presentation::components::omnibar::OmnibarMode;
+        use crate::presentation::windows::window_state::OmnibarController;
 
-        // フィルタモード（#642 / Omnibar #644）で Omnibar にフォーカスがある時の Enter は、
-        // フィルタを維持したままリストへフォーカスを移し、絞り込み結果をキー操作できるように
-        // する（パスモードへは戻さない）。パスとして確定・ナビゲートしない。
-        if crate::presentation::windows::window_state::OmnibarController::is_active(state)
-            && let Some(ab) = &state.ui.ui_components.address_bar
-        {
+        // Omnibar にフォーカスがあるか（全モード共通の判定。COMBOBOX の EDIT 部は子ウィンドウ）。
+        let omnibar_focused = if let Some(ab) = &state.ui.ui_components.address_bar {
             let ab_hwnd = ab.get_handle();
             let focus_hwnd = unsafe { GetFocus() };
-            if focus_hwnd == ab_hwnd || unsafe { IsChild(ab_hwnd, focus_hwnd).as_bool() } {
-                if let Some(pane) = state
-                    .ui
-                    .pane_manager
-                    .panes
-                    .get(state.ui.pane_manager.active_pane_index)
-                    && let Some(lv) = pane.active_tab().list_view.as_ref()
-                {
-                    lv.set_focus();
+            focus_hwnd == ab_hwnd || unsafe { IsChild(ab_hwnd, focus_hwnd).as_bool() }
+        } else {
+            false
+        };
+
+        // 非 Path モードで Omnibar にフォーカスがある時の Enter は、モード別の確定処理を行う
+        // （パスとして確定・ナビゲートしない）。
+        if omnibar_focused {
+            match state.ui.ui_components.omnibar_mode {
+                // コマンドパレット（#42）: 選択中コマンドを実行する。
+                OmnibarMode::Command => {
+                    OmnibarController::execute_selected_command(state, window);
+                    return Some(LRESULT(0));
                 }
-                return Some(LRESULT(0));
+                // 検索モード（#649）: 入力語で検索を実行する（search:// へナビゲート）。
+                OmnibarMode::Search => {
+                    OmnibarController::execute_search(state, window);
+                    return Some(LRESULT(0));
+                }
+                // フィルタモード（#642 / Omnibar #644）: フィルタを維持したままリストへ
+                // フォーカスを移し、絞り込み結果をキー操作できるようにする（パスモードへは戻さない）。
+                OmnibarMode::Filter => {
+                    if let Some(pane) = state
+                        .ui
+                        .pane_manager
+                        .panes
+                        .get(state.ui.pane_manager.active_pane_index)
+                        && let Some(lv) = pane.active_tab().list_view.as_ref()
+                    {
+                        lv.set_focus();
+                    }
+                    return Some(LRESULT(0));
+                }
+                // パス入力の確定は下の既存経路へ。
+                OmnibarMode::Path => {}
             }
         }
 
         let mut path_to_navigate = None;
 
-        if let Some(ab) = &state.ui.ui_components.address_bar {
-            let ab_hwnd = ab.get_handle();
-            let (focus_hwnd, _focus_parent) = unsafe {
-                let f = GetFocus();
-                (f, GetParent(f).unwrap_or_default())
-            };
-            let is_ab_child = unsafe { IsChild(ab_hwnd, focus_hwnd).as_bool() };
-
-            if ab_hwnd == focus_hwnd || is_ab_child {
-                path_to_navigate = Some(ab.get_path());
-            }
+        if omnibar_focused && let Some(ab) = &state.ui.ui_components.address_bar {
+            path_to_navigate = Some(ab.get_path());
         }
 
         if let Some(raw_path) = path_to_navigate {
@@ -698,6 +698,14 @@ impl KeyboardHandler {
         // コマンドパレット中（#42）の Esc はパレット解除（パスモードへ戻る）。終了確認は出さない。
         if crate::presentation::windows::window_state::OmnibarController::is_command_active(state) {
             crate::presentation::windows::window_state::OmnibarController::deactivate_command(
+                state, window,
+            );
+            return Some(LRESULT(0));
+        }
+
+        // 検索モード中（#649）の Esc は検索モード解除（パスモードへ戻る）。終了確認は出さない。
+        if crate::presentation::windows::window_state::OmnibarController::is_search_active(state) {
+            crate::presentation::windows::window_state::OmnibarController::deactivate_search(
                 state, window,
             );
             return Some(LRESULT(0));

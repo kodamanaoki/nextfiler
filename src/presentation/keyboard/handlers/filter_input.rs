@@ -9,6 +9,10 @@
 //! さらに、統一先が COMBOBOX なので `F4` / `↑` / `↓`（履歴ドロップダウンを開く/履歴を辿るキー）を
 //! ここで握り潰す（消費して COMBOBOX へ渡さない）。フィルタモード中はパス履歴の表示・選択が
 //! 意味を持たないため（#644）。
+//!
+//! 検索モード（#649 / Omnibar `Search` モード）も同じキー処理（Esc/Enter 転送＋履歴キー握り潰し）
+//! を必要とするため本ハンドラを共用する。Enter/Esc の実処理はモードで分岐する
+//! （`handle_return_key` / `handle_escape_key`）。
 
 use super::{KeyHandler, KeyboardStateProvider};
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;

@@ -34,6 +34,12 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_OMNIBAR_SEARCH {
+            use crate::presentation::windows::window_state::OmnibarController;
+            OmnibarController::activate_search(state, window);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_VIEW_TREE {
             state.ui.layout_state.show_tree_view = !state.ui.layout_state.show_tree_view;
             use crate::presentation::windows::main_window_layout::MainWindowLayout;

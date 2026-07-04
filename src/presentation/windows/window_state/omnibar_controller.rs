@@ -95,15 +95,21 @@ impl OmnibarController {
         // refresh のパス上書きガードは効かない）。
         state.ui.ui_components.omnibar_mode = OmnibarMode::Path;
         state.ui.ui_components.omnibar_filter_origin = None;
+        Self::restore_path_mode(state);
+        PaneController::update_status_bar(state);
+    }
+
+    /// 非 Path モードから Path モードへ戻るときの共通復帰処理。cue banner を消し、Omnibar へ
+    /// 現在パスを復元し、リストへフォーカスを戻す。呼び出し前に `omnibar_mode` を `Path` へ
+    /// 戻しておくこと（refresh のパス上書きガードを通すため）。
+    fn restore_path_mode(state: &mut WindowState) {
         if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
             ab.set_cue_banner(None);
         }
         PaneController::refresh_address_drive_bar(state, true);
-        // リストへフォーカスを戻す。
         if let Some(lv) = Self::active_list_view(state) {
             lv.set_focus();
         }
-        PaneController::update_status_bar(state);
     }
 
     /// フィルタモード中なら無条件でパスモードへ戻す（フィルタ解除済みのモデルに対して呼ぶ用途）。
@@ -189,15 +195,9 @@ impl OmnibarController {
     pub fn deactivate_command(state: &mut WindowState, _window: HWND) {
         state.ui.ui_components.omnibar_mode = OmnibarMode::Path;
         state.ui.ui_components.omnibar_command_results.clear();
-        if let Some(ab) = state.ui.ui_components.address_bar.as_ref() {
-            ab.set_cue_banner(None);
-        }
         // 候補で差し替えたリストを片付け、履歴ドロップダウンを復元する。
         Self::rebuild_history_items(state);
-        PaneController::refresh_address_drive_bar(state, true);
-        if let Some(lv) = Self::active_list_view(state) {
-            lv.set_focus();
-        }
+        Self::restore_path_mode(state);
     }
 
     /// コマンドモード中なら無条件でパスモードへ戻す（ナビゲーション等で取り残しを防ぐ用途）。
@@ -205,6 +205,76 @@ impl OmnibarController {
         if Self::is_command_active(state) {
             Self::deactivate_command(state, window);
         }
+    }
+
+    // ===== 検索（#649 / OmnibarMode::Search）=====
+
+    /// 検索モード（#649）が有効か。
+    pub fn is_search_active(state: &WindowState) -> bool {
+        state.ui.ui_components.omnibar_mode == OmnibarMode::Search
+    }
+
+    /// 検索モードを起動する。Omnibar を空にし、cue banner を出してフォーカスする。
+    /// 既に検索モードなら入力欄へフォーカスを戻すだけ（入力中の検索語を保持する）。
+    pub fn activate_search(state: &mut WindowState, window: HWND) {
+        // フィルタ/コマンドから遷移する場合は、先に前モードの cleanup を通す
+        // （activate_command と同じ理由: フィルタ解除やコマンド候補の片付けを飛ばさない）。
+        Self::dismiss_if_active(state, window);
+        Self::dismiss_command_if_active(state, window);
+        let already = Self::is_search_active(state);
+        state.ui.ui_components.omnibar_mode = OmnibarMode::Search;
+        // 同一ディレクトリ refresh で検索語を維持するための基準ディレクトリを記録する。
+        if !already {
+            state.ui.ui_components.omnibar_search_origin = Self::active_pane_canonical(state);
+        }
+        let Some(ab) = state.ui.ui_components.address_bar.as_ref() else {
+            return;
+        };
+        if !already {
+            ab.set_path("");
+            ab.set_cue_banner(Some(&crate::fl!("omnibar-search-placeholder")));
+            // 検索語入力中に履歴ドロップダウンが出ていれば閉じる（意味衝突の抑止）。
+            ab.close_dropdown();
+        }
+        ab.set_focus();
+        ab.select_all();
+    }
+
+    /// 入力中の検索語で検索を実行する（Enter 確定）。検索モードを畳んでから
+    /// `search://{現在フォルダー}?q={入力語}` へナビゲートする（#482 基盤へ合流）。
+    /// 入力が空白のみなら解除だけ行う。
+    pub fn execute_search(state: &mut WindowState, window: HWND) {
+        let term = state
+            .ui
+            .ui_components
+            .address_bar
+            .as_ref()
+            .map(|ab| ab.get_path())
+            .unwrap_or_default();
+        let term = term.trim();
+        if term.is_empty() {
+            Self::deactivate_search(state, window);
+            return;
+        }
+        let idx = state.ui.pane_manager.active_pane_index;
+        let target = state
+            .ui
+            .pane_manager
+            .panes
+            .get(idx)
+            .map(|p| search_target(p.get_current_path(), term));
+        // 先にモードを畳んでからナビゲートする（execute_selected_command と同方針）。
+        Self::deactivate_search(state, window);
+        if let Some(target) = target {
+            PaneController::navigate_to_path(state, window, idx, target, None);
+        }
+    }
+
+    /// 検索モードを抜けてパスモードへ戻す。Omnibar へ現在パスを復元し、リストへフォーカスを戻す。
+    pub fn deactivate_search(state: &mut WindowState, _window: HWND) {
+        state.ui.ui_components.omnibar_mode = OmnibarMode::Path;
+        state.ui.ui_components.omnibar_search_origin = None;
+        Self::restore_path_mode(state);
     }
 
     /// カタログをファジー絞り込みして COMBOBOX の候補リストを差し替え、`omnibar_command_results`
@@ -261,12 +331,22 @@ impl OmnibarController {
         }
     }
 
-    /// アクティブペインのモデルが再構築された直後に呼ぶ（#644）。フィルタモード中のとき、
-    /// 再構築が「同一ディレクトリの refresh（ファイル操作完了・ファイル監視）」なら照合語を
-    /// 未フィルタの新モデルへ再適用してフィルタを維持し、「別ディレクトリへのナビゲーション」なら
-    /// フィルタを畳む（#642 の transient 性）。判定は起動時に記録した基準ディレクトリと現在の
-    /// ディレクトリ（canonical URL）の一致で行う。
+    /// アクティブペインのモデルが再構築された直後に呼ぶ（#644）。フィルタ/検索モード中のとき、
+    /// 再構築が「同一ディレクトリの refresh（ファイル操作完了・ファイル監視）」なら入力
+    /// （フィルタは照合語を新モデルへ再適用、検索は入力中の検索語）を維持し、「別ディレクトリへの
+    /// ナビゲーション」ならモードを畳む（#642 の transient 性）。判定は起動時に記録した
+    /// 基準ディレクトリと現在のディレクトリ（canonical URL）の一致で行う。
     pub fn on_model_rebuilt(state: &mut WindowState, window: HWND) {
+        // 検索モード（#649）: 同一ディレクトリの refresh なら入力中の検索語を保持し、
+        // 別ディレクトリへのナビゲーション（ツリークリック等）ならモードを畳む。畳まないと
+        // refresh のパス上書きガードが効き続け、アドレスバーが凍結したままになる。
+        if Self::is_search_active(state) {
+            let current = Self::active_pane_canonical(state);
+            if !(current.is_some() && current == state.ui.ui_components.omnibar_search_origin) {
+                Self::deactivate_search(state, window);
+            }
+            return;
+        }
         if !Self::is_active(state) {
             return;
         }
@@ -302,5 +382,69 @@ impl OmnibarController {
             .active_tab()
             .list_view
             .as_deref()
+    }
+}
+
+/// 現在地と検索語から検索先の [`VirtualPath::Search`] を組み立てる（#649）。
+/// 現在地が既に検索結果（`search://`）なら base を引き継いで「同じ場所からの再検索」にする
+/// （`search://` の入れ子を防ぐ）。
+fn search_target(
+    current: &crate::domain::virtual_path::VirtualPath,
+    term: &str,
+) -> crate::domain::virtual_path::VirtualPath {
+    use crate::domain::virtual_path::{SearchQuery, VirtualPath};
+    let base = match current {
+        VirtualPath::Search { base, .. } => (**base).clone(),
+        other => other.clone(),
+    };
+    VirtualPath::Search {
+        base: Box::new(base),
+        query: SearchQuery {
+            term: term.to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::search_target;
+    use crate::domain::virtual_path::{SearchQuery, VirtualPath};
+    use std::path::PathBuf;
+
+    #[test]
+    fn search_target_uses_current_dir_as_base() {
+        let current = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
+        let target = search_target(&current, "report");
+        assert_eq!(
+            target,
+            VirtualPath::Search {
+                base: Box::new(current),
+                query: SearchQuery {
+                    term: "report".into()
+                },
+            }
+        );
+        assert_eq!(
+            target.to_canonical_url(),
+            "search://file:///C:/work?q=report"
+        );
+    }
+
+    #[test]
+    fn search_target_reuses_base_when_already_searching() {
+        // 検索結果の上から再検索しても search:// が入れ子にならず、base を引き継ぐ。
+        let base = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
+        let current = VirtualPath::Search {
+            base: Box::new(base.clone()),
+            query: SearchQuery { term: "old".into() },
+        };
+        let target = search_target(&current, "new");
+        assert_eq!(
+            target,
+            VirtualPath::Search {
+                base: Box::new(base),
+                query: SearchQuery { term: "new".into() },
+            }
+        );
     }
 }
