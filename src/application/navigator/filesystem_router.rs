@@ -162,20 +162,20 @@ impl FileSystemRouter {
 
             VirtualPath::Search { base, query } => {
                 // 検索結果ロケーション（`search://{base}?q={term}`, #482）。
-                // base 配下を再帰走査する読み取り専用の疑似 FS を返す。クエリごとに
-                // 状態が異なるため毎回構築する。MVP はローカルフォルダー基底のみ対応。
+                // base 配下を再帰走査する疑似 FS を返す。クエリごとに状態が異なるため
+                // 毎回構築する。MVP はローカルフォルダー基底のみ対応。
+                // is_absolute() は疑似ルート（`onedrive-root://` 等の `://` 入り Physical）と
+                // 相対パス（CWD 依存になる）の両方を弾く（pane_controller 等と同じイディオム）。
                 match base.as_ref() {
-                    VirtualPath::Physical(p) if !p.to_string_lossy().contains("://") => {
-                        Ok(Arc::new(
-                            crate::infrastructure::search_filesystem::SearchFileSystem::new(
-                                self.local_fs.clone(),
-                                p.clone(),
-                                query.term.clone(),
-                            ),
-                        ))
-                    }
+                    VirtualPath::Physical(p) if p.is_absolute() => Ok(Arc::new(
+                        crate::infrastructure::search_filesystem::SearchFileSystem::new(
+                            self.local_fs.clone(),
+                            p.clone(),
+                            query.term.clone(),
+                        ),
+                    )),
                     other => Err(AppError::InvalidPath(format!(
-                        "search:// はローカルフォルダーのみ対応しています: {}",
+                        "search:// supports only absolute local folders: {}",
                         other.to_string_lossy()
                     ))),
                 }

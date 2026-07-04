@@ -42,6 +42,7 @@ status-items-filtered = {$visible} / {$total} items
 omnibar-filter-placeholder = Filter
 omnibar-command-placeholder = Command
 search-result-name = Search: {$term}
+error-transfer-into-search = Cannot copy or move items into search results
 
 # Command palette (#42) command display names
 cmd-file-open = Open
