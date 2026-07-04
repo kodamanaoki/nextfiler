@@ -10,7 +10,7 @@
 
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::itemviews::item_list_view::{
-    ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_TREE_EXPANSION_CHANGED,
+    ILVN_BACKSPACE, ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_TREE_EXPANSION_CHANGED,
     ILVN_TREE_SELECTION_CHANGED, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::windows::window_state::tree_controller::{
@@ -57,6 +57,13 @@ pub unsafe fn handle(
         Some(LRESULT(0))
     } else if code == ILVN_DROP {
         handle_drop(state, window);
+        Some(LRESULT(0))
+    } else if code == ILVN_BACKSPACE {
+        // ツリーフォーカス時の BackSpace は現在パスの親へ移動する（#656）。ツリー選択は
+        // 選択ノードへナビゲートするため current_path は選択ノードと一致し、その親
+        // （例: クラウドサービスルート → cloud://）へ遡れる。リスト側と挙動を揃える。
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        PaneController::navigate_go_up(state, window, active_idx);
         Some(LRESULT(0))
     } else {
         None

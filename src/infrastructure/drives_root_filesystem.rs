@@ -89,6 +89,13 @@ impl FileSystem for DrivesRootFileSystem {
         path.to_string_lossy() == DRIVES_ROOT_PATH
     }
 
+    /// ドライブ文字順（C:→D:→…）の並びをそのまま表示する（#656）。名前ソートすると
+    /// ボリュームラベル（「ローカル ディスク (C:)」等）の文字列順で C/D が逆転するため、
+    /// `list_drives()` が返すドライブ文字順を保ち、ツリーのドライブノードと並びを揃える。
+    fn preserves_listing_order(&self) -> bool {
+        true
+    }
+
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
         Ok(vec![])
     }

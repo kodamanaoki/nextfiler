@@ -365,6 +365,11 @@ impl ItemModel for TreeItemModel {
         Some(roles)
     }
 
+    fn item_at(&self, index: usize) -> Option<&FileItem> {
+        let arena = self.arena_index(index)?;
+        Some(&self.nodes[arena].item)
+    }
+
     fn sort_role(&self) -> SortRole {
         self.sort
     }

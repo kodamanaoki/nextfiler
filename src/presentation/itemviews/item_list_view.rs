@@ -2277,6 +2277,23 @@ unsafe extern "system" fn wnd_proc(
                         {
                             state.selection.select_single(grabbed);
                         }
+                        // クラウドセクション（cloud://）のサービスルート（SharePoint 等）は実体を
+                        // 持たない合成項目のためドラッグを開始しない（#656）。ローカルドライブ
+                        // （drives://）は実ドライブなのでそのまま掴める。
+                        let is_synthetic_root = state_mut(hwnd).is_some_and(|s| {
+                            s.model
+                                .as_deref()
+                                .and_then(|m| m.item_at(grabbed))
+                                .is_some_and(|it| {
+                                    crate::infrastructure::cloud_root_filesystem::service_svg_id(
+                                        &it.path.to_string_lossy(),
+                                    )
+                                    .is_some()
+                                })
+                        });
+                        if is_synthetic_root {
+                            return LRESULT(0);
+                        }
                         // ローカルは CF_HDROP、非ローカル（クラウド/アーカイブ）は遅延レンダリングの
                         // 独自 IDataObject で OLE ドラッグ（外部/内部とも OS が振り分け, #597）。いずれも
                         // 作れない場合のみ手動内部 D&D へフォールバックする。
