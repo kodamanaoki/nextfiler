@@ -390,13 +390,15 @@ impl MainWindowInitializer {
         // 投入すると HWND=0 で破棄されてしまうため、WM_CREATE 内のここでは
         // `list_current` で同期取得して直接描画する。以降のナビゲーションは非同期。
         for pane_index in 0..state.ui.pane_manager.panes.len() {
-            let items = state.ui.pane_manager.panes[pane_index]
-                .active_tab()
-                .navigator
-                .list_current()
-                .unwrap_or_default();
-            // 初期同期表示は list_current（collect_directory）で未整列のため presorted=false。
-            let _ = PaneController::apply_items_to_pane(state, pane_index, items, None, false);
+            let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+            let items = tab.navigator.list_current().unwrap_or_default();
+            // 初期同期表示は list_current（collect_directory）で未整列のため通常は
+            // presorted=false（apply_items_to_pane 側で表示順ソート）。ただし固定配置の
+            // 合成リスティング（drives:// / cloud://, #656）は FS が既に意図した並びで返す
+            // ため、preserves_listing_order な FS のときは再ソートを抑止する（セッション
+            // 復元でこれらを表示中だと初回フレームだけ並びが崩れるのを防ぐ）。
+            let presorted = tab.navigator.get_current_fs().preserves_listing_order();
+            let _ = PaneController::apply_items_to_pane(state, pane_index, items, None, presorted);
         }
 
         // 初期選択のために同期をリクエスト

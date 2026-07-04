@@ -44,6 +44,7 @@ omnibar-command-placeholder = コマンド
 omnibar-search-placeholder = 検索
 search-result-name = 検索: {$term}
 error-transfer-into-search = 検索結果へはコピー/移動できません
+error-drive-not-transferable = ドライブはコピーまたは移動できません
 
 # コマンドパレット（#42）のコマンド表示名
 cmd-file-open = 開く

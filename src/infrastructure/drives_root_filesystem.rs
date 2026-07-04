@@ -57,14 +57,30 @@ impl DrivesRootFileSystem {
 
     /// ローカルドライブの一覧項目を構築する。名前はボリュームラベル付きシェル表示名。
     fn build_children(&self) -> Vec<FileItem> {
+        use windows::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE,
+        };
         let drives = self.local_fs.list_drives().unwrap_or_default();
-        drives
+        // 未準備のリムーバブル/リモートドライブ（メディア無し USB・CD、切断された
+        // マップドライブ）で drive_display_name が「ディスクを挿入してください」ダイアログを
+        // 出したり長時間ブロックしないよう、このスレッドのエラーモードを一時的に
+        // FAILCRITICALERRORS にする（未準備アクセスは即エラーで返る）。列挙後に元へ戻す。
+        let mut prev = THREAD_ERROR_MODE::default();
+        let restored =
+            unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut prev)).is_ok() };
+        let items: Vec<FileItem> = drives
             .into_iter()
             .map(|d| {
                 let name = drive_display_name(&d).unwrap_or_else(|| d.clone());
                 FileItem::new(name, PathBuf::from(d), FileType::Directory, 0, None, 0)
             })
-            .collect()
+            .collect();
+        if restored {
+            unsafe {
+                let _ = SetThreadErrorMode(prev, None);
+            }
+        }
+        items
     }
 }
 

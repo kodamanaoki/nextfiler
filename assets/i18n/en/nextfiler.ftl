@@ -44,6 +44,7 @@ omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search
 search-result-name = Search: {$term}
 error-transfer-into-search = Cannot copy or move items into search results
+error-drive-not-transferable = Drives cannot be copied or moved
 
 # Command palette (#42) command display names
 cmd-file-open = Open

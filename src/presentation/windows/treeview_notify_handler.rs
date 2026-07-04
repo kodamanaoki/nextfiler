@@ -59,11 +59,23 @@ pub unsafe fn handle(
         handle_drop(state, window);
         Some(LRESULT(0))
     } else if code == ILVN_BACKSPACE {
-        // ツリーフォーカス時の BackSpace は現在パスの親へ移動する（#656）。ツリー選択は
-        // 選択ノードへナビゲートするため current_path は選択ノードと一致し、その親
-        // （例: クラウドサービスルート → cloud://）へ遡れる。リスト側と挙動を揃える。
-        let active_idx = state.ui.pane_manager.active_pane_index;
-        PaneController::navigate_go_up(state, window, active_idx);
+        // ツリーフォーカス時の BackSpace はハイライト中の選択ノードの親へ移動する（#656）。
+        // current_path 基準ではなく選択ノード基準にすることで、未認証クラウドノード選択
+        // （ログイン確認だけで navigate しない）等で current_path と選択が乖離していても、
+        // ユーザーが見ているノードから正しく遡れる。親が無いトップノード（ホーム/ドライブ/
+        // ネットワーク/ごみ箱, cloud:// 見出し）では何もしない。
+        if let Some(selected) = TreeController::get_tree_selected_vpath(state)
+            && let Some(parent) = selected.parent()
+        {
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            PaneController::navigate_to_path(
+                state,
+                window,
+                active_idx,
+                parent,
+                selected.file_name(),
+            );
+        }
         Some(LRESULT(0))
     } else {
         None

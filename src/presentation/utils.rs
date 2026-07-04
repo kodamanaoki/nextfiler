@@ -27,6 +27,20 @@ pub fn display_path(vpath: &VirtualPath) -> String {
     section_display_name(vpath).unwrap_or_else(|| vpath.address_bar_path())
 }
 
+/// 実体（バイトストリーム）を持たない合成コンテナ項目のパスか（#656）。
+///
+/// クラウドセクションのサービスルート（SharePoint 等）、SharePoint サイトノード、
+/// OneDrive ログインプレースホルダーはいずれも `open_read` できず、ドラッグ元にできない
+/// （遅延レンダリング `IDataObject` に載せると空/エラードロップになる）。ドラッグ開始の
+/// 抑止判定に使う。実フォルダー（`gdrive://{id}` の実 ID・実 SharePoint URL 等）は含めない。
+pub fn is_synthetic_container_path(path: &str) -> bool {
+    crate::infrastructure::cloud_root_filesystem::service_svg_id(path).is_some()
+        || path
+            .starts_with(crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_SITE_PREFIX)
+        || path == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_PERSONAL_PATH
+        || path == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_BUSINESS_PATH
+}
+
 /// 「ドライブ」セクション見出し（`drives://`, #656）か。
 pub fn is_drives_root(vpath: &VirtualPath) -> bool {
     matches!(

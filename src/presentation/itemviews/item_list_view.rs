@@ -1124,9 +1124,9 @@ impl ItemListView {
                 }
                 Err(_) => -1,
             };
-        if idx >= 0
-            && let Some(state) = (unsafe { state_mut(self.handle) })
-        {
+        // 成功(iIcon)・失敗(-1)ともキャッシュする。SVG はビルド埋め込みで結果が変わらない
+        // ため、失敗リソースを毎回再ラスタライズしないよう -1 も記憶する。
+        if let Some(state) = unsafe { state_mut(self.handle) } {
             state.svg_icon_cache.insert(res_id, idx);
         }
         idx
@@ -2277,21 +2277,29 @@ unsafe extern "system" fn wnd_proc(
                         {
                             state.selection.select_single(grabbed);
                         }
-                        // クラウドセクション（cloud://）のサービスルート（SharePoint 等）は実体を
-                        // 持たない合成項目のためドラッグを開始しない（#656）。ローカルドライブ
-                        // （drives://）は実ドライブなのでそのまま掴める。
-                        let is_synthetic_root = state_mut(hwnd).is_some_and(|s| {
+                        // 転送ソースにできない項目はドラッグを開始しない（#656）:
+                        // - 実体（バイトストリーム）を持たない合成コンテナ（クラウドセクションの
+                        //   サービスルート・SharePoint サイトノード・OneDrive プレースホルダー）
+                        // - ドライブルート（C:\ 等。Explorer 同様コピー/移動不可）
+                        // 実フォルダー・ファイルは従来どおり掴める。
+                        let is_undraggable = state_mut(hwnd).is_some_and(|s| {
                             s.model
                                 .as_deref()
                                 .and_then(|m| m.item_at(grabbed))
                                 .is_some_and(|it| {
-                                    crate::infrastructure::cloud_root_filesystem::service_svg_id(
+                                    crate::presentation::utils::is_synthetic_container_path(
                                         &it.path.to_string_lossy(),
-                                    )
-                                    .is_some()
+                                    ) || (it.path.is_absolute() && it.path.parent().is_none())
                                 })
                         });
-                        if is_synthetic_root {
+                        if is_undraggable {
+                            // select_single で選択が変わっているため、行ハイライトを再描画してから
+                            // 抜ける（この分岐は begin_drag/handle_click と違い再描画を経ない）。
+                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                                Some(hwnd),
+                                None,
+                                false,
+                            );
                             return LRESULT(0);
                         }
                         // ローカルは CF_HDROP、非ローカル（クラウド/アーカイブ）は遅延レンダリングの
