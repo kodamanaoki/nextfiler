@@ -67,23 +67,15 @@ impl ControlEventHandler {
             }
 
             // 入力変更で表示中リストを絞り込む（COMBOBOX の EDIT 部変更は CBN_EDITCHANGE）。
-            if filter_mode {
-                if code == CBN_EDITCHANGE {
-                    OmnibarController::on_query_changed(state);
-                    return Some(LRESULT(0));
-                }
-                // フィルタ中は履歴ドロップダウンを抑止する（パス履歴とモードの意味衝突を避ける）。
-                if code == CBN_DROPDOWN
-                    && let Some(ab) = &state.ui.ui_components.address_bar
-                {
-                    ab.close_dropdown();
-                    return Some(LRESULT(0));
-                }
+            // 検索モード（#649）の入力は Enter 確定まで何もしない。
+            if filter_mode && code == CBN_EDITCHANGE {
+                OmnibarController::on_query_changed(state);
+                return Some(LRESULT(0));
             }
 
-            // 検索モード（#649）中も履歴ドロップダウンを抑止する（検索語入力とパス履歴の意味衝突を
-            // 避ける。フィルタと同じ理由）。入力は Enter 確定まで何もしない。
-            if search_mode
+            // フィルタ/検索中は履歴ドロップダウンを抑止する（照合語・検索語の入力とパス履歴の
+            // 意味衝突を避ける）。
+            if (filter_mode || search_mode)
                 && code == CBN_DROPDOWN
                 && let Some(ab) = &state.ui.ui_components.address_bar
             {
