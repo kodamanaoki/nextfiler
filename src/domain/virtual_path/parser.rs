@@ -105,6 +105,26 @@ impl VirtualPath {
             debug!("[VirtualPath::from_string] → shell://");
             return Self::Shell(rest.to_string());
         }
+        if let Some(rest) = path_str.strip_prefix("search://") {
+            debug!("[VirtualPath::from_string] → search://");
+            // 形式: search://{base}?q={term}
+            // base は任意の正規 URL / ネイティブパス（再帰的に from_string で復元）。
+            // base のセグメントはパーセントエンコード済みで生の `?` を含まないため、
+            // 最初の `?` が必ずクエリ境界になる。
+            let (base_str, query_str) = match rest.find('?') {
+                Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+                None => (rest, ""),
+            };
+            let term = query_str
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("q="))
+                .map(decode_segment)
+                .unwrap_or_default();
+            return Self::Search {
+                base: Box::new(Self::from_string(base_str)),
+                query: super::SearchQuery { term },
+            };
+        }
         if is_dropbox_url(path_str) {
             debug!("[VirtualPath::from_string] → Dropbox branch");
             return Self::Dropbox {

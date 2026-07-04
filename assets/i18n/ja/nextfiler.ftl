@@ -41,6 +41,8 @@ status-items = {$count} 項目
 status-items-filtered = {$visible} / {$total} 項目
 omnibar-filter-placeholder = フィルタ
 omnibar-command-placeholder = コマンド
+search-result-name = 検索: {$term}
+error-transfer-into-search = 検索結果へはコピー/移動できません
 
 # コマンドパレット（#42）のコマンド表示名
 cmd-file-open = 開く

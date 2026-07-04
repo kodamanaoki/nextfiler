@@ -353,6 +353,16 @@ impl FileOperationController {
         let target_info = if state.ui.pane_manager.panes.len() > 1 {
             let target_index = if active_index == 0 { 1 } else { 0 };
             let vp = state.ui.pane_manager.panes[target_index].get_current_path();
+            // 検索結果ロケーション（#482）は実体を持たないため宛先にできない。事前に拒否する
+            if vp.is_search() {
+                state.services.dialog_service.show_error_message(
+                    Some(window),
+                    &crate::fl!("error-title-default"),
+                    &crate::fl!("error-transfer-into-search"),
+                );
+                LayoutController::restore_focus(state);
+                return;
+            }
             let target_dir = match vp {
                 crate::domain::virtual_path::VirtualPath::SharePoint { url } => PathBuf::from(url),
                 _ => vp.to_path_buf(),
@@ -390,6 +400,16 @@ impl FileOperationController {
                 })
             {
                 let vp = crate::domain::virtual_path::VirtualPath::from_string(&dest_path_str);
+                // 検索結果ロケーション（#482）は宛先にできない
+                if vp.is_search() {
+                    ctx.dialog_service.show_error_message(
+                        Some(window),
+                        &crate::fl!("error-title-default"),
+                        &crate::fl!("error-transfer-into-search"),
+                    );
+                    LayoutController::restore_focus(state);
+                    return;
+                }
                 let dest_fs_result = state.ui.pane_manager.panes[active_index]
                     .active_tab_mut()
                     .navigator
@@ -1022,7 +1042,14 @@ impl FileOperationController {
                     // のようにパスと表示名が乖離する FS で誤った親（名前を id 扱い）になるため。
                     vpath_to_dir(&VirtualPath::from_string(&item.path.to_string_lossy()))
                 }
-                None => vpath_to_dir(pane.get_current_path()),
+                None => {
+                    // 検索結果ロケーション（#482）は実体を持たないため余白へのドロップは拒否
+                    // （フォルダ行への直接ドロップは実体パスなので許可される）
+                    if pane.get_current_path().is_search() {
+                        return None;
+                    }
+                    vpath_to_dir(pane.get_current_path())
+                }
             };
             return Some((target_dir, dest_fs));
         }

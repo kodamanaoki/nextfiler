@@ -21,6 +21,7 @@ pub mod lzh_provider;
 pub mod onedrive_filesystem;
 pub mod onedrive_root_filesystem;
 pub mod rar_provider;
+pub mod search_filesystem;
 pub mod sevenz_provider;
 pub mod sharepoint_filesystem;
 pub mod sharepoint_root_filesystem;

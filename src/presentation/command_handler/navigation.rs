@@ -47,6 +47,10 @@ impl NavigationHandler {
                                     .box_child(file_id, &item.name)
                                     .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
                             }
+                            // 検索結果（#482）の項目は base 直下とは限らない（任意の
+                            // サブフォルダー）。join(name) だと base\name に誤解決するため、
+                            // item.path が持つ実体の絶対パスへ直接ナビゲートする。
+                            VirtualPath::Search { .. } => VirtualPath::from_string(&path_cow),
                             _ => current.join(&item.name),
                         });
                     }

@@ -187,6 +187,8 @@ impl VirtualPathOps for VirtualPath {
                     }
                 }
             }
+            // 検索結果の親は検索を開始したフォルダー（base）
+            Self::Search { base, .. } => Some((**base).clone()),
         }
     }
 
@@ -242,6 +244,8 @@ impl VirtualPathOps for VirtualPath {
                     segments: new_segments,
                 }
             }
+            // 検索結果内の子は base 配下の実体を指す（検索は読み取り専用ビュー）
+            Self::Search { base, .. } => base.join(child),
         }
     }
 
@@ -310,6 +314,8 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
+            // タブ名等に使う名前は検索語（表示文言の整形は FS の get_display_name が担う）
+            Self::Search { query, .. } => Some(query.term.clone()),
         }
     }
 
@@ -401,6 +407,10 @@ impl VirtualPathOps for VirtualPath {
                     self.clone()
                 }
             }
+            Self::Search { base, query } => Self::Search {
+                base: Box::new(base.normalize()),
+                query: query.clone(),
+            },
         }
     }
 }

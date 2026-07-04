@@ -9,7 +9,7 @@ use windows::Win32::UI::Shell::{
     Common::ITEMIDLIST, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON,
     SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_SMALLICON, SHGetFileInfoW,
     SHGetStockIconInfo, SHParseDisplayName, SHSTOCKICONID, SHSTOCKICONINFO, SIID_DESKTOPPC,
-    SIID_MYNETWORK,
+    SIID_FIND, SIID_MYNETWORK,
 };
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::core::PCWSTR;
@@ -124,6 +124,8 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
             VirtualPath::Dropbox { .. } => load_svg_icon_or_stock(111, SIID_MYNETWORK),
             // アイコンリソース 112 は Phase 4 で追加する。未登録の間は SIID_MYNETWORK へフォールバックする。
             VirtualPath::Box { .. } => load_svg_icon_or_stock(112, SIID_MYNETWORK),
+            // 検索結果タブは検索のストックアイコン（虫めがね）
+            VirtualPath::Search { .. } => load_stock_icon_copy(SIID_FIND),
         }
     }
 }

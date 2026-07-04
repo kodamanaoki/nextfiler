@@ -9,6 +9,15 @@ pub use display::VirtualPathDisplay;
 pub use ops::VirtualPathOps;
 pub use url_normalizer::normalize_path_buf;
 
+/// 検索条件（`search://` URL のクエリ部）。
+/// URL ⇄ クエリ条件の往復変換を型で保証する（#482, Dolphin の DolphinQuery 相当）。
+/// MVP は名前の部分一致検索（`term`）のみ。将来 file_type / modified_since 等を追加する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchQuery {
+    /// 検索語（ファイル名の部分一致、大文字小文字を区別しない）
+    pub term: String,
+}
+
 /// 仮想パスを表す列挙型
 /// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う
 #[derive(Debug, Clone)]
@@ -52,6 +61,14 @@ pub enum VirtualPath {
     ///     ("12345".into(), "フォルダ1".into()),
     /// ]}
     Box { segments: Vec<(String, String)> },
+    /// 検索結果のロケーション（#482）。
+    /// base: 検索対象のルート（検索を開始したフォルダー）
+    /// query: 検索条件
+    /// 正規 URL 形式: `search://{base の正規 URL}?q={term}`
+    Search {
+        base: Box<VirtualPath>,
+        query: SearchQuery,
+    },
 }
 
 impl PartialEq for VirtualPath {
@@ -80,6 +97,16 @@ impl PartialEq for VirtualPath {
             (Self::Box { segments: a }, Self::Box { segments: b }) => {
                 a.iter().map(|(id, _)| id).eq(b.iter().map(|(id, _)| id))
             }
+            (
+                Self::Search {
+                    base: b1,
+                    query: q1,
+                },
+                Self::Search {
+                    base: b2,
+                    query: q2,
+                },
+            ) => b1 == b2 && q1 == q2,
             _ => false,
         }
     }
@@ -175,6 +202,11 @@ impl VirtualPath {
         matches!(self, Self::Box { .. })
     }
 
+    /// 検索結果ロケーション（`search://`）かどうか
+    pub fn is_search(&self) -> bool {
+        matches!(self, Self::Search { .. })
+    }
+
     /// SMB/UNCパス（\\server\share 形式）かどうかを返す
     pub fn is_smb(&self) -> bool {
         match self {
@@ -202,7 +234,8 @@ impl VirtualPath {
             | VirtualPath::OneDrive { .. }
             | VirtualPath::GoogleDrive { .. }
             | VirtualPath::Dropbox { .. }
-            | VirtualPath::Box { .. } => None,
+            | VirtualPath::Box { .. }
+            | VirtualPath::Search { .. } => None,
         }
     }
 
@@ -250,6 +283,8 @@ impl VirtualPath {
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_default(),
+            // FS 側で base とクエリを復元できるよう正規 URL を丸ごと渡す
+            VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
         }
     }
 
@@ -296,6 +331,7 @@ impl VirtualPath {
                 .last()
                 .map(|(id, _)| PathBuf::from(id))
                 .unwrap_or_else(|| PathBuf::from("0")),
+            VirtualPath::Search { .. } => PathBuf::from(self.to_canonical_url()),
         }
     }
 
