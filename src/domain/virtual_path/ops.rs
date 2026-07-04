@@ -20,13 +20,16 @@ impl VirtualPathOps for VirtualPath {
     fn parent(&self) -> Option<VirtualPath> {
         match self {
             Self::Physical(p) => {
-                if let Some(parent) = p.parent() {
+                // 疑似ルート（drives:// / cloud:// / onedrive-root:// 等）に親はない。
+                // PathBuf::parent() は "xxx://" を 1 コンポーネント扱いして Some("") を
+                // 返してしまうため、先にガードする（normalize と同じ判定イディオム）。
+                if p.to_string_lossy().contains("://") {
+                    None
+                } else if let Some(parent) = p.parent() {
                     Some(Self::Physical(parent.to_path_buf()))
                 } else if p.is_absolute() && p.components().next().is_some() {
-                    // ドライブ直下（C:\ 等）の親は「PC」
-                    Some(Self::Shell(
-                        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string(),
-                    ))
+                    // ドライブ直下（C:\ 等）の親は「ドライブ」セクション（#656）
+                    Some(Self::Physical(std::path::PathBuf::from("drives://")))
                 } else {
                     None
                 }

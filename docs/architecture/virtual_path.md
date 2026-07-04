@@ -226,7 +226,8 @@ SharePoint URL として誤解釈される。これを防ぐため共有リン�
 | パス | 戻り値 |
 |------|--------|
 | `Physical("C:\foo\bar")` | `Some(Physical("C:\foo"))` |
-| `Physical("C:\")` | `Some(Shell("::{20D04FE0...}"))` — PC フォルダへ |
+| `Physical("C:\")` | `Some(Physical("drives://"))` — 「ドライブ」セクションへ (#656) |
+| `Physical("drives://" 等の疑似ルート)` | `None` — `://` 入り Physical に親はない |
 | `Archive { internal: "folder/file.txt" }` | `Some(Archive { internal: "folder" })` |
 | `Archive { internal: "folder" }` | `Some(Archive { internal: "" })` — アーカイブルートへ |
 | `Archive { internal: "" }` | `Some(Physical("C:\"))` — 物理親フォルダへ |

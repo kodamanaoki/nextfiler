@@ -1,5 +1,6 @@
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
+use crate::domain::config::ConfigStore;
 use std::sync::{Arc, RwLock};
 
 /// アプリ全体で共有するクラウド `FileSystem` インスタンスの保管庫。
@@ -21,6 +22,10 @@ pub struct CloudFileSystems {
     /// 列挙するための登録フォルダー管理。起動時に 1 度だけ投入され、ルーターが
     /// `SharePointRootFileSystem` を生成する際に参照する。
     registered_folder_manager: RwLock<Option<Arc<RegisteredFolderManager>>>,
+    /// クラウドセクションの合成リスティング（#656）で有効サービスを判定するための
+    /// 設定ストア。起動時に 1 度だけ投入され、ルーターが `CloudRootFileSystem` を
+    /// 生成する際に参照する。
+    config_store: RwLock<Option<Arc<dyn ConfigStore>>>,
 }
 
 #[derive(Default)]
@@ -67,5 +72,15 @@ impl CloudFileSystems {
     /// SharePoint 合成リスティング用の登録フォルダー管理を投入する。
     pub fn set_registered_folder_manager(&self, mgr: Arc<RegisteredFolderManager>) {
         *self.registered_folder_manager.write().unwrap() = Some(mgr);
+    }
+
+    /// クラウドセクション合成リスティング用の設定ストアを返す（未投入なら `None`）。
+    pub fn config_store(&self) -> Option<Arc<dyn ConfigStore>> {
+        self.config_store.read().unwrap().clone()
+    }
+
+    /// クラウドセクション合成リスティング用の設定ストアを投入する。
+    pub fn set_config_store(&self, store: Arc<dyn ConfigStore>) {
+        *self.config_store.write().unwrap() = Some(store);
     }
 }

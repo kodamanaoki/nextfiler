@@ -931,6 +931,14 @@ impl PaneController {
                     .shell_fs
                     .get_display_name(&std::path::PathBuf::from(s))
                     .unwrap_or_else(|| path.address_bar_path())
+            } else if matches!(path, VirtualPath::Physical(p) if p.to_string_lossy() == "drives://")
+            {
+                // セクション疑似ルート（#656）。domain の address_bar_path は英語
+                // フォールバックのため、ここでローカライズ名に上書きする。
+                crate::fl!("tree-section-drives")
+            } else if matches!(path, VirtualPath::Physical(p) if p.to_string_lossy() == "cloud://")
+            {
+                crate::fl!("tree-section-cloud")
             } else {
                 path.address_bar_path()
             };
@@ -1902,10 +1910,13 @@ mod tests {
             "C:\\"
         );
 
-        // One more go_up leads to My Computer
+        // One more go_up leads to the Drives section (drives://, #656)
         let result = PaneController::go_up(&mut state, 0);
         assert!(result.is_ok(), "Second go_up should return Ok");
-        assert!(state.ui.pane_manager.panes[0].get_current_path().is_shell());
+        assert_eq!(
+            state.ui.pane_manager.panes[0].get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("drives://"))
+        );
     }
 
     #[test]

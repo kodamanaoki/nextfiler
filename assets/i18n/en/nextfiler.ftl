@@ -344,12 +344,13 @@ settings-bookmarks-btn-add = Add
 op-goto-title = Go to Location
 
 # Shell virtual folder fallback display names
-shell-users-files = User's Files
-shell-this-pc = This PC
 shell-network = Network
 shell-recycle-bin = Recycle Bin
 
 # Tree view node labels
+tree-home = Home
+tree-section-drives = Drives
+tree-section-cloud = Cloud Drives
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
 tree-google-drive = Google Drive

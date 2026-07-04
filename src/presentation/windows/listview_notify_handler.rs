@@ -239,6 +239,23 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
                 );
                 return;
             }
+            // クラウドセクションの合成リスティング（#656）。current が cloud:// のとき、
+            // 項目は各サービスのルート（疑似ルート/実 URL/ID ベース）。通常の join 経路
+            // では解決できないため from_string で直接ナビゲートし、未ログインサービスは
+            // ツリー選択時と同じログイン確認を出す。
+            let is_cloud_root = matches!(
+                state.ui.pane_manager.panes[active_idx]
+                    .active_tab()
+                    .navigator
+                    .get_current_path(),
+                VirtualPath::Physical(p)
+                    if p.to_string_lossy()
+                        == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH
+            );
+            if is_cloud_root {
+                handle_cloud_root_child_activated(state, window, &item.path.to_string_lossy());
+                return;
+            }
             let target_path = if item.path.to_string_lossy().starts_with("::{")
                 || item.path.is_absolute()
             {
@@ -331,6 +348,49 @@ fn handle_onedrive_root_child_activated(state: &mut WindowState, window: HWND, i
         return;
     }
     let target = VirtualPath::from_string(item_path);
+    PaneController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
+}
+
+/// クラウドセクション（`cloud://`）配下の項目ダブルクリック（#656）。
+/// 未ログインサービスはツリー選択時（`treeview_notify_handler`）と同じログイン確認を出し、
+/// それ以外は from_string で解決した各サービスルートへナビゲートする。
+fn handle_cloud_root_child_activated(state: &mut WindowState, window: HWND, item_path: &str) {
+    use crate::presentation::windows::treeview_notify_handler::{
+        LoginTarget, confirm_box_login_if_needed, confirm_dropbox_login_if_needed,
+        confirm_google_drive_login_if_needed, confirm_login_if_needed,
+    };
+
+    let active_idx = state.ui.pane_manager.active_pane_index;
+
+    // SharePoint 疑似ルートは未認証ならログイン確認、認証済みなら疑似 FS へナビゲート。
+    if item_path == crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH {
+        let is_authed = state
+            .services
+            .auth_service
+            .as_ref()
+            .and_then(|a| a.is_authenticated().ok())
+            .unwrap_or(false);
+        if !is_authed {
+            confirm_login_if_needed(state, window, LoginTarget::SharePointRoot);
+            return;
+        }
+    }
+
+    let target = VirtualPath::from_string(item_path);
+    // onedrive-root:// は疑似 FS がログイン状態を問わず列挙するため確認不要。
+    if matches!(target, VirtualPath::Dropbox { .. })
+        && confirm_dropbox_login_if_needed(state, window)
+    {
+        return;
+    }
+    if matches!(target, VirtualPath::GoogleDrive { .. })
+        && confirm_google_drive_login_if_needed(state, window)
+    {
+        return;
+    }
+    if matches!(target, VirtualPath::Box { .. }) && confirm_box_login_if_needed(state, window) {
+        return;
+    }
     PaneController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
 }
 

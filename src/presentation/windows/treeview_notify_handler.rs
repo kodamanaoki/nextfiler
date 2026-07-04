@@ -281,7 +281,7 @@ pub(crate) fn confirm_login_if_needed(
 
 /// Dropbox ルートで未ログインならログイン確認を表示し、確認時はログインフローを起動する。
 /// 未ログイン（ナビゲートすべきでない）なら `true` を返す。
-fn confirm_dropbox_login_if_needed(
+pub(crate) fn confirm_dropbox_login_if_needed(
     state: &mut WindowState,
     window: windows::Win32::Foundation::HWND,
 ) -> bool {
@@ -316,7 +316,7 @@ fn confirm_dropbox_login_if_needed(
 /// Google Drive ルートで未ログインならログイン確認を表示し、確認時はログインフローを起動する。
 /// 未ログイン（ナビゲートすべきでない）なら `true` を返す。展開時 (`populate_tree_children`) の
 /// 挙動と揃えるため、未ログイン判定は `cloud_fs.google_drive()` の有無で行う。
-fn confirm_google_drive_login_if_needed(
+pub(crate) fn confirm_google_drive_login_if_needed(
     state: &mut WindowState,
     window: windows::Win32::Foundation::HWND,
 ) -> bool {
@@ -346,7 +346,7 @@ fn confirm_google_drive_login_if_needed(
 /// Box ルートで未ログインならログイン確認を表示し、確認時はログインフローを起動する。
 /// 未ログイン（ナビゲートすべきでない）なら `true` を返す。展開時 (`populate_tree_children`) の
 /// 挙動と揃えるため、未ログイン判定は `cloud_fs.box_storage()` の有無で行う。
-fn confirm_box_login_if_needed(
+pub(crate) fn confirm_box_login_if_needed(
     state: &mut WindowState,
     window: windows::Win32::Foundation::HWND,
 ) -> bool {

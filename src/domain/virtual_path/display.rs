@@ -154,6 +154,14 @@ impl VirtualPathDisplay for VirtualPath {
                 if let Some(site_url) = s.strip_prefix("sharepoint-site://") {
                     return site_url.rsplit('/').next().unwrap_or(site_url).to_string();
                 }
+                // セクション疑似ルート（#656）。presentation 層がローカライズ名で
+                // 上書きするため、ここは英語フォールバックのみ返す。
+                if s == "drives://" {
+                    return "Drives".to_string();
+                }
+                if s == "cloud://" {
+                    return "Cloud Drives".to_string();
+                }
                 // ドライブルート "C:\" (len==3) は末尾 \ を保持する
                 if s.len() > 3 && s.ends_with('\\') {
                     s.trim_end_matches('\\').to_string()
