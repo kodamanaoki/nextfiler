@@ -91,102 +91,28 @@ impl MainWindowInitializer {
             .map(|repo| repo.load())
             .unwrap_or_default();
 
-        // SVG をカスタムアイコンとして追加する。
-        let load_cloud_icon = |res_id: u16| -> i32 {
-            match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(res_id, 16, 16)
-            {
-                Ok(h_icon) => {
-                    let idx = tv.add_custom_icon(h_icon);
-                    unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
-                    }
-                    idx
-                }
-                Err(_) => -1,
-            }
-        };
-        let mut cloud_children: Vec<RootSpec> = Vec::new();
-        if config.sharepoint_enabled() {
-            cloud_children.push(RootSpec {
-                item: FileItem::new(
-                    crate::fl!("tree-sharepoint"),
-                    std::path::PathBuf::from("sharepoint-root://"),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ),
-                vpath: VirtualPath::Physical(std::path::PathBuf::from("sharepoint-root://")),
-                icon: load_cloud_icon(107),
-                resolved: true,
-            });
-        }
-        if config.onedrive_enabled() {
-            cloud_children.push(RootSpec {
-                item: FileItem::new(
-                    crate::fl!("tree-onedrive"),
-                    std::path::PathBuf::from("onedrive-root://"),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ),
-                vpath: VirtualPath::Physical(std::path::PathBuf::from("onedrive-root://")),
-                icon: load_cloud_icon(108),
-                resolved: true,
-            });
-        }
-        if config.google_drive_enabled() {
-            cloud_children.push(RootSpec {
-                item: FileItem::new(
-                    crate::fl!("tree-google-drive"),
-                    std::path::PathBuf::from("gdrive://root"),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ),
-                vpath: VirtualPath::GoogleDrive {
-                    segments: vec![("root".into(), "Google Drive".into())],
-                },
-                icon: load_cloud_icon(109),
-                resolved: true,
-            });
-        }
-        if config.dropbox_enabled() {
-            cloud_children.push(RootSpec {
-                item: FileItem::new(
-                    crate::fl!("tree-dropbox"),
-                    std::path::PathBuf::from("https://www.dropbox.com/home"),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ),
-                vpath: VirtualPath::Dropbox {
-                    url: "https://www.dropbox.com/home".to_string(),
-                },
-                icon: load_cloud_icon(111),
-                resolved: true,
-            });
-        }
-        if config.box_enabled() {
-            cloud_children.push(RootSpec {
-                item: FileItem::new(
-                    crate::fl!("tree-box"),
-                    std::path::PathBuf::from("box://0"),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ),
-                vpath: VirtualPath::Box {
-                    segments: vec![("0".into(), "Box".into())],
-                },
-                icon: load_cloud_icon(112),
-                resolved: true,
-            });
-        }
+        // SVG をカスタムアイコンとして追加する（ビュー内キャッシュ付き。再構築で成長しない）。
+        let load_cloud_icon = |res_id: u16| -> i32 { tv.custom_icon_from_svg(res_id) };
+        // クラウドサービスの定義（ラベル/ルートパス/SVG/有効判定）は cloud:// の合成
+        // リスティングと共有の単一ソース（cloud_services）から引く。
+        let cloud_children: Vec<RootSpec> =
+            crate::infrastructure::cloud_root_filesystem::cloud_services()
+                .iter()
+                .filter(|svc| (svc.enabled)(&config))
+                .map(|svc| RootSpec {
+                    item: FileItem::new(
+                        (svc.label)(),
+                        std::path::PathBuf::from(svc.root_path),
+                        FileType::Directory,
+                        0,
+                        None,
+                        0,
+                    ),
+                    vpath: (svc.root_vpath)(),
+                    icon: load_cloud_icon(svc.svg_res_id),
+                    resolved: true,
+                })
+                .collect();
 
         // 3) クラウドドライブ — セクション見出し（cloud:// 疑似 FS）。
         //    全サービス無効ならセクション自体を表示しない（#639 と整合）。

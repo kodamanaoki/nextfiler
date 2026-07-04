@@ -320,14 +320,16 @@ impl OmnibarController {
             .history_manager
             .get_history()
             .unwrap_or_default();
+        // ホーム/セクションノード（#656）は固定ローカライズ名で表示する（英語フォールバック
+        // の address_bar_path を生で出さない）。
         for h in history.into_iter().rev() {
             let vp = crate::domain::virtual_path::VirtualPath::from_string(&h);
-            ab.add_history_display(&vp.address_bar_path(), &h);
+            ab.add_history_display(&crate::presentation::utils::display_path(&vp), &h);
         }
         let registered = state.services.registered_folder_manager.get();
         for r in registered {
             let vp = crate::domain::virtual_path::VirtualPath::from_string(&r.path);
-            ab.add_history_display(&vp.address_bar_path(), &r.path);
+            ab.add_history_display(&crate::presentation::utils::display_path(&vp), &r.path);
         }
     }
 

@@ -243,14 +243,11 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
             // 項目は各サービスのルート（疑似ルート/実 URL/ID ベース）。通常の join 経路
             // では解決できないため from_string で直接ナビゲートし、未ログインサービスは
             // ツリー選択時と同じログイン確認を出す。
-            let is_cloud_root = matches!(
+            let is_cloud_root = crate::presentation::utils::is_cloud_root(
                 state.ui.pane_manager.panes[active_idx]
                     .active_tab()
                     .navigator
                     .get_current_path(),
-                VirtualPath::Physical(p)
-                    if p.to_string_lossy()
-                        == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH
             );
             if is_cloud_root {
                 handle_cloud_root_child_activated(state, window, &item.path.to_string_lossy());

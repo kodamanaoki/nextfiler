@@ -1881,6 +1881,41 @@ fn test_section_pseudo_paths() {
     }
 }
 
+// #656: 各クラウドサービスのルートの parent() はセクション階層（ツリー）と一致する。
+#[test]
+fn test_service_root_parents_point_to_cloud_section() {
+    let cloud = VirtualPath::Physical(PathBuf::from("cloud://"));
+    assert_eq!(
+        VirtualPath::Physical(PathBuf::from("sharepoint-root://")).parent(),
+        Some(cloud.clone())
+    );
+    assert_eq!(
+        VirtualPath::Physical(PathBuf::from("onedrive-root://")).parent(),
+        Some(cloud.clone())
+    );
+    assert_eq!(
+        VirtualPath::Physical(PathBuf::from(
+            "sharepoint-site://contoso.sharepoint.com/sites/Team"
+        ))
+        .parent(),
+        Some(VirtualPath::Physical(PathBuf::from("sharepoint-root://")))
+    );
+    assert_eq!(
+        VirtualPath::GoogleDrive {
+            segments: vec![("root".into(), "Google Drive".into())],
+        }
+        .parent(),
+        Some(cloud.clone())
+    );
+    assert_eq!(
+        VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home".to_string(),
+        }
+        .parent(),
+        Some(cloud)
+    );
+}
+
 #[test]
 fn test_sharepoint_site_pseudo_path() {
     let site = VirtualPath::Physical(PathBuf::from(
@@ -1974,8 +2009,11 @@ fn test_box_parent_and_file_name() {
             segments: vec![("0".to_string(), "Box".to_string())]
         }
     );
-    // ルートからは親に行けない
-    assert!(parent.parent().is_none());
+    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+    assert_eq!(
+        parent.parent(),
+        Some(VirtualPath::Physical(PathBuf::from("cloud://")))
+    );
 }
 
 #[test]

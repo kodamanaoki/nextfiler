@@ -348,7 +348,17 @@ impl FileOperationController {
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
 
         let active_index = state.ui.pane_manager.active_pane_index;
-        let active_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+        // 「ドライブ」セクション（drives://, #656）の項目は実ローカルドライブ（絶対パス）
+        // なので、列挙専用の疑似 FS ではなくローカル FS をソースにする（疑似 FS は
+        // ルート以外の列挙を拒否するため、そのままだと転送の再帰列挙が失敗する）。
+        let active_fs = if crate::presentation::utils::is_drives_root(
+            state.ui.pane_manager.panes[active_index].get_current_path(),
+        ) && paths.iter().all(|p| p.is_absolute())
+        {
+            state.services.file_system.clone()
+        } else {
+            state.ui.pane_manager.panes[active_index].get_current_fs()
+        };
 
         let target_info = if state.ui.pane_manager.panes.len() > 1 {
             let target_index = if active_index == 0 { 1 } else { 0 };
@@ -857,8 +867,14 @@ impl FileOperationController {
     /// URL 形パス（`gdrive://…`）は `None`（呼び出し側は手動内部 D&D へフォールバックする）。
     pub fn drag_source_local_paths(state: &WindowState) -> Option<Vec<PathBuf>> {
         let active_index = state.ui.pane_manager.active_pane_index;
-        let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
-        if !is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref()) {
+        let pane = &state.ui.pane_manager.panes[active_index];
+        let src_fs = pane.get_current_fs();
+        // 「ドライブ」セクション（drives://, #656）の項目は実ローカルドライブ（絶対パス）
+        // なので、疑似 FS 表示中でも CF_HDROP のローカル経路で扱う。
+        let is_drives_section = crate::presentation::utils::is_drives_root(pane.get_current_path());
+        if !is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref())
+            && !is_drives_section
+        {
             return None;
         }
         let items = Self::get_selected_items(state);

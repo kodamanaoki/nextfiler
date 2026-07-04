@@ -177,21 +177,6 @@ impl TreeController {
                         }
                     }
 
-                    // 特別に「ドライブ」セクションの子供としてドライブ（C:\等）を探す
-                    // ケースを考慮（ツリー構築後に追加されたドライブ等、#656）
-                    let drives_vpath = VirtualPath::Physical(PathBuf::from("drives://"));
-                    if let Some(h_drives) =
-                        Self::find_tree_item_by_virtual_path(state, &drives_vpath)
-                    {
-                        Self::populate_tree_children(
-                            state,
-                            hwnd,
-                            h_drives,
-                            &drives_vpath.to_path_buf(),
-                        );
-                        async_load_triggered = true;
-                    }
-
                     // 非同期読み込み中のため、子はまだ挿入されていない。
                     // 読み込み完了後に handle_tree_children_loaded 経由でリトライされる。
                     match Self::find_tree_item_by_virtual_path(state, path) {

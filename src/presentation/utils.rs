@@ -21,6 +21,32 @@ pub fn section_display_name(vpath: &VirtualPath) -> Option<String> {
     }
 }
 
+/// 履歴ドロップダウン等でロケーションを表示する名前（#656）。
+/// ホーム/セクションノードは固定ローカライズ名、それ以外は `address_bar_path()`。
+pub fn display_path(vpath: &VirtualPath) -> String {
+    section_display_name(vpath).unwrap_or_else(|| vpath.address_bar_path())
+}
+
+/// 「ドライブ」セクション見出し（`drives://`, #656）か。
+pub fn is_drives_root(vpath: &VirtualPath) -> bool {
+    matches!(
+        vpath,
+        VirtualPath::Physical(p)
+            if p.to_string_lossy()
+                == crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH
+    )
+}
+
+/// 「クラウドドライブ」セクション見出し（`cloud://`, #656）か。
+pub fn is_cloud_root(vpath: &VirtualPath) -> bool {
+    matches!(
+        vpath,
+        VirtualPath::Physical(p)
+            if p.to_string_lossy()
+                == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH
+    )
+}
+
 /// 数値を3桁ごとにカンマ区切りでフォーマットする
 pub fn format_with_commas(n: u64) -> String {
     let mut s = n.to_string();

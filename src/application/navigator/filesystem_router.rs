@@ -555,8 +555,12 @@ mod tests {
         // local_fs そのものではなく疑似 FS が返り、ローカルドライブを列挙する。
         assert!(!Arc::ptr_eq(&result, &local));
         let items = collect_directory(result.as_ref(), Path::new("drives://")).unwrap();
-        let names: Vec<String> = items.iter().map(|i| i.name.clone()).collect();
-        assert_eq!(names, vec!["C:\\"]);
+        // 名前はボリュームラベル付きシェル表示名（環境依存）のためパスで検証する。
+        let paths: Vec<String> = items
+            .iter()
+            .map(|i| i.path.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(paths, vec!["C:\\"]);
     }
 
     #[test]

@@ -170,29 +170,11 @@ impl PaneController {
         Ok(())
     }
 
-    /// クラウドセクション（`cloud://`, #656）一覧の項目パス → サービス SVG リソース ID。
-    /// これらの疑似パス/ルート URL は `cloud://` の合成リスティングにのみ項目として現れる。
-    fn cloud_service_svg_id(path: &str) -> Option<u16> {
-        match path {
-            "sharepoint-root://" => Some(107),
-            "onedrive-root://" => Some(108),
-            "gdrive://root" => Some(109),
-            "https://www.dropbox.com/home" => Some(111),
-            "box://0" => Some(112),
-            _ => None,
-        }
-    }
-
     /// クラウドセクション（`cloud://`, #656）の一覧に各サービスの SVG アイコンを適用する。
     /// 疑似パスはロール解決だと汎用フォルダーアイコンに落ちるため、ツリーと同じ SVG を
     /// 行アイコンとして直接設定する（該当項目は `seed_roles_updater_for_pane` が解決対象から外す）。
     fn apply_cloud_section_icons(tab: &crate::presentation::windows::window_state::tab::Tab) {
-        if !matches!(
-            tab.navigator.get_current_path(),
-            VirtualPath::Physical(p)
-                if p.to_string_lossy()
-                    == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH
-        ) {
+        if !crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path()) {
             return;
         }
         let Some(lv) = &tab.list_view else {
@@ -200,26 +182,15 @@ impl PaneController {
         };
         let mut targets: Vec<(usize, u16)> = Vec::new();
         lv.for_each_item(&mut |_i, stable_id, item| {
-            if let Some(res_id) = Self::cloud_service_svg_id(&item.path.to_string_lossy()) {
+            if let Some(res_id) = crate::infrastructure::cloud_root_filesystem::service_svg_id(
+                &item.path.to_string_lossy(),
+            ) {
                 targets.push((stable_id, res_id));
             }
         });
-        let mut icon_cache: std::collections::HashMap<u16, i32> = std::collections::HashMap::new();
         for (stable_id, res_id) in targets {
-            let icon = *icon_cache.entry(res_id).or_insert_with(|| {
-                match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(
-                    res_id, 16, 16,
-                ) {
-                    Ok(h_icon) => {
-                        let idx = lv.add_custom_icon(h_icon);
-                        unsafe {
-                            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
-                        }
-                        idx
-                    }
-                    Err(_) => -1,
-                }
-            });
+            // 同一リソースはビュー内でキャッシュされ 1 回だけ登録される（成長しない）。
+            let icon = lv.custom_icon_from_svg(res_id);
             if icon >= 0 {
                 lv.apply_resolved_icon(stable_id, icon);
             }
@@ -244,17 +215,16 @@ impl PaneController {
         // クラウドセクション（cloud://, #656）の一覧か。該当項目は SVG アイコン適用済み
         // （apply_cloud_section_icons）のためロール解決対象から外す（フォルダーアイコンで
         // 上書きされるのを防ぐ）。
-        let is_cloud_section = matches!(
-            tab.navigator.get_current_path(),
-            VirtualPath::Physical(p)
-                if p.to_string_lossy()
-                    == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH
-        );
+        let is_cloud_section =
+            crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path());
         let mut role_items: Vec<crate::application::roles_updater::RoleItem> = Vec::new();
         if let Some(lv) = tab.list_view.as_ref() {
             lv.for_each_item(&mut |_i, stable_id, item| {
                 let path_str = item.path.to_string_lossy();
-                if is_cloud_section && Self::cloud_service_svg_id(&path_str).is_some() {
+                if is_cloud_section
+                    && crate::infrastructure::cloud_root_filesystem::service_svg_id(&path_str)
+                        .is_some()
+                {
                     return;
                 }
                 let is_virtual = path_str.starts_with("https://")
@@ -777,7 +747,12 @@ impl PaneController {
             let (canonical, display, current_path) = {
                 let nav = &state.ui.pane_manager.panes[pane_idx].active_tab().navigator;
                 let p = nav.get_current_path();
-                (p.to_canonical_url(), p.address_bar_path(), p.clone())
+                // 履歴表示名: ホーム/セクション（#656）は固定ローカライズ名を使う。
+                (
+                    p.to_canonical_url(),
+                    crate::presentation::utils::display_path(p),
+                    p.clone(),
+                )
             };
             let _ = state
                 .services

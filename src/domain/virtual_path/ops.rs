@@ -20,11 +20,23 @@ impl VirtualPathOps for VirtualPath {
     fn parent(&self) -> Option<VirtualPath> {
         match self {
             Self::Physical(p) => {
-                // 疑似ルート（drives:// / cloud:// / onedrive-root:// 等）に親はない。
-                // PathBuf::parent() は "xxx://" を 1 コンポーネント扱いして Some("") を
-                // 返してしまうため、先にガードする（normalize と同じ判定イディオム）。
+                // 疑似ルートはセクション階層（#656）に沿って親を返す。PathBuf::parent() は
+                // "xxx://" を 1 コンポーネント扱いして Some("") を返してしまうため、通常の
+                // パス処理に入る前にガードする（normalize と同じ判定イディオム）。
                 if p.to_string_lossy().contains("://") {
-                    None
+                    let s = p.to_string_lossy();
+                    // クラウドサービスのトップは「クラウドドライブ」セクションへ、
+                    // SharePoint サイトノードは SharePoint トップへ遡る（ツリー階層と一致）。
+                    if s == "sharepoint-root://" || s == "onedrive-root://" {
+                        Some(Self::Physical(std::path::PathBuf::from("cloud://")))
+                    } else if s.starts_with("sharepoint-site://") {
+                        Some(Self::Physical(std::path::PathBuf::from(
+                            "sharepoint-root://",
+                        )))
+                    } else {
+                        // セクション見出し自体（drives:// / cloud://）やプレースホルダーに親はない。
+                        None
+                    }
                 } else if let Some(parent) = p.parent() {
                     Some(Self::Physical(parent.to_path_buf()))
                 } else if p.is_absolute() && p.components().next().is_some() {
@@ -83,7 +95,8 @@ impl VirtualPathOps for VirtualPath {
             }
             Self::GoogleDrive { segments } => {
                 if segments.len() <= 1 {
-                    None
+                    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+                    Some(Self::Physical(std::path::PathBuf::from("cloud://")))
                 } else {
                     let mut parent_segments = segments.clone();
                     parent_segments.pop();
@@ -94,7 +107,8 @@ impl VirtualPathOps for VirtualPath {
             }
             Self::Box { segments } => {
                 if segments.len() <= 1 {
-                    None
+                    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+                    Some(Self::Physical(std::path::PathBuf::from("cloud://")))
                 } else {
                     let mut parent_segments = segments.clone();
                     parent_segments.pop();
@@ -123,7 +137,8 @@ impl VirtualPathOps for VirtualPath {
             Self::Dropbox { url } => {
                 const DROPBOX_HOME: &str = "https://www.dropbox.com/home";
                 if url == DROPBOX_HOME {
-                    return None;
+                    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+                    return Some(Self::Physical(std::path::PathBuf::from("cloud://")));
                 }
                 if let Some(pos) = url.rfind('/') {
                     let parent_url = &url[..pos];
