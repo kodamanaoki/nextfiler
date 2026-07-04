@@ -30,16 +30,7 @@ impl DrivesRootFileSystem {
         let drives = self.local_fs.list_drives().unwrap_or_default();
         drives
             .into_iter()
-            .map(|d| {
-                FileItem::new(
-                    d.clone(),
-                    PathBuf::from(d),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                )
-            })
+            .map(|d| FileItem::new(d.clone(), PathBuf::from(d), FileType::Directory, 0, None, 0))
             .collect()
     }
 }
