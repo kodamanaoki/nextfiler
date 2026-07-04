@@ -48,7 +48,7 @@ impl MainWindowInitializer {
 
         // 1) ホーム — UsersFiles シェルフォルダーを流用し、表示名は固定で「ホーム」（#656）。
         //    {59031a47-...} は UsersFiles の有効なシェル名前空間 CLSID。
-        let home_parsing = "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}";
+        let home_parsing = crate::presentation::utils::HOME_PARSING_NAME;
         specs.push(RootSpec {
             item: FileItem::new(
                 crate::fl!("tree-home"),
@@ -302,7 +302,9 @@ impl MainWindowInitializer {
             && let Some(&cloud_node) = root_handles.get(idx)
         {
             let items: Vec<FileItem> = cloud_children.iter().map(|s| s.item.clone()).collect();
-            let handles = tv.set_children(cloud_node, items);
+            // サービスの固定配置（SharePoint→OneDrive→GD→Dropbox→Box）を保つため
+            // 名前ソートしない固定順で取り付ける（#656）。
+            let handles = tv.set_children_ordered(cloud_node, items);
             for (node, spec) in handles.iter().zip(cloud_children.iter()) {
                 register(state, *node, spec);
             }

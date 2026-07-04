@@ -138,6 +138,9 @@ impl PaneController {
                     lv.ensure_visible(index_to_select);
                 }
 
+                // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
+                Self::apply_cloud_section_icons(tab);
+
                 if let SelectionStrategy::TempIndex(_) = strategy {
                     tab.temp_focused_index = None;
                 }
@@ -167,6 +170,62 @@ impl PaneController {
         Ok(())
     }
 
+    /// クラウドセクション（`cloud://`, #656）一覧の項目パス → サービス SVG リソース ID。
+    /// これらの疑似パス/ルート URL は `cloud://` の合成リスティングにのみ項目として現れる。
+    fn cloud_service_svg_id(path: &str) -> Option<u16> {
+        match path {
+            "sharepoint-root://" => Some(107),
+            "onedrive-root://" => Some(108),
+            "gdrive://root" => Some(109),
+            "https://www.dropbox.com/home" => Some(111),
+            "box://0" => Some(112),
+            _ => None,
+        }
+    }
+
+    /// クラウドセクション（`cloud://`, #656）の一覧に各サービスの SVG アイコンを適用する。
+    /// 疑似パスはロール解決だと汎用フォルダーアイコンに落ちるため、ツリーと同じ SVG を
+    /// 行アイコンとして直接設定する（該当項目は `seed_roles_updater_for_pane` が解決対象から外す）。
+    fn apply_cloud_section_icons(tab: &crate::presentation::windows::window_state::tab::Tab) {
+        if !matches!(
+            tab.navigator.get_current_path(),
+            VirtualPath::Physical(p)
+                if p.to_string_lossy()
+                    == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH
+        ) {
+            return;
+        }
+        let Some(lv) = &tab.list_view else {
+            return;
+        };
+        let mut targets: Vec<(usize, u16)> = Vec::new();
+        lv.for_each_item(&mut |_i, stable_id, item| {
+            if let Some(res_id) = Self::cloud_service_svg_id(&item.path.to_string_lossy()) {
+                targets.push((stable_id, res_id));
+            }
+        });
+        let mut icon_cache: std::collections::HashMap<u16, i32> = std::collections::HashMap::new();
+        for (stable_id, res_id) in targets {
+            let icon = *icon_cache.entry(res_id).or_insert_with(|| {
+                match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(
+                    res_id, 16, 16,
+                ) {
+                    Ok(h_icon) => {
+                        let idx = lv.add_custom_icon(h_icon);
+                        unsafe {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
+                        }
+                        idx
+                    }
+                    Err(_) => -1,
+                }
+            });
+            if icon >= 0 {
+                lv.apply_resolved_icon(stable_id, icon);
+            }
+        }
+    }
+
     /// 当該ペインのアクティブタブの items を `roles_updater` に登録し、
     /// ListView の現在の可視範囲を反映してロール解決ジョブを投入する。
     pub(crate) fn seed_roles_updater_for_pane(state: &mut WindowState, pane_index: usize) {
@@ -182,10 +241,22 @@ impl PaneController {
         // `for_each_item` が渡す stable_id を使う。
         // 単一ソース化 (#625): items はモデルから表示順に走査する。`for_each_item` は安定 ID を
         // 引数で渡すため、クロージャ内で `lv.stable_id` を呼ばずに済む（二重借用回避）。
+        // クラウドセクション（cloud://, #656）の一覧か。該当項目は SVG アイコン適用済み
+        // （apply_cloud_section_icons）のためロール解決対象から外す（フォルダーアイコンで
+        // 上書きされるのを防ぐ）。
+        let is_cloud_section = matches!(
+            tab.navigator.get_current_path(),
+            VirtualPath::Physical(p)
+                if p.to_string_lossy()
+                    == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH
+        );
         let mut role_items: Vec<crate::application::roles_updater::RoleItem> = Vec::new();
         if let Some(lv) = tab.list_view.as_ref() {
             lv.for_each_item(&mut |_i, stable_id, item| {
                 let path_str = item.path.to_string_lossy();
+                if is_cloud_section && Self::cloud_service_svg_id(&path_str).is_some() {
+                    return;
+                }
                 let is_virtual = path_str.starts_with("https://")
                     || path_str.starts_with("gdrive://")
                     || (item.path.is_relative() && !VirtualPath::is_shell_parsing_name(&path_str));
@@ -688,6 +759,8 @@ impl PaneController {
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
                 lv.set_model(Box::new(FileItemModel::new(items)));
+                // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
+                Self::apply_cloud_section_icons(tab);
             }
             return;
         }
@@ -924,24 +997,20 @@ impl PaneController {
 
             let path = pane.get_current_path();
 
-            // 表示名を取得
-            let display_name = if let VirtualPath::Shell(s) = path {
-                state
-                    .services
-                    .shell_fs
-                    .get_display_name(&std::path::PathBuf::from(s))
-                    .unwrap_or_else(|| path.address_bar_path())
-            } else if matches!(path, VirtualPath::Physical(p) if p.to_string_lossy() == "drives://")
-            {
-                // セクション疑似ルート（#656）。domain の address_bar_path は英語
-                // フォールバックのため、ここでローカライズ名に上書きする。
-                crate::fl!("tree-section-drives")
-            } else if matches!(path, VirtualPath::Physical(p) if p.to_string_lossy() == "cloud://")
-            {
-                crate::fl!("tree-section-cloud")
-            } else {
-                path.address_bar_path()
-            };
+            // 表示名を取得。ホーム/セクションノード（#656）はツリーと同じ固定ローカライズ名
+            // （domain の address_bar_path は英語フォールバックのためここで上書きする）。
+            let display_name =
+                if let Some(name) = crate::presentation::utils::section_display_name(path) {
+                    name
+                } else if let VirtualPath::Shell(s) = path {
+                    state
+                        .services
+                        .shell_fs
+                        .get_display_name(&std::path::PathBuf::from(s))
+                        .unwrap_or_else(|| path.address_bar_path())
+                } else {
+                    path.address_bar_path()
+                };
 
             ab.set_path(&display_name);
 

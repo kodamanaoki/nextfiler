@@ -304,6 +304,26 @@ impl TreeController {
     ) {
         // SharePoint 親ノードは登録済みサイトを同期的に展開する
         let path_str = path.to_string_lossy();
+        // セクション疑似ルート（#656）は対応する疑似 FS で列挙する。ローカル FS へ流すと
+        // 列挙エラー → 空 Vec の set_children でプリセット済みの子が全消去される。
+        if path_str == crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH {
+            let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(
+                crate::infrastructure::drives_root_filesystem::DrivesRootFileSystem::new(
+                    state.services.file_system.clone(),
+                ),
+            );
+            Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
+            return;
+        }
+        if path_str == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH {
+            let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(
+                crate::infrastructure::cloud_root_filesystem::CloudRootFileSystem::new(
+                    state.services.cloud_fs.config_store(),
+                ),
+            );
+            Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
+            return;
+        }
         if path_str == SHAREPOINT_ROOT_PATH {
             Self::populate_sharepoint_root_children(state, hwnd, h_item);
             return;

@@ -32,6 +32,9 @@ struct Node {
     expanded: bool,
     /// 子取得が完了済みか。`expandable && !loaded` のとき展開で遅延ロードが要る。
     loaded: bool,
+    /// 子を与えた順序のまま保つか（クラウドセクション等の固定配置, #656）。
+    /// `true` のノードの子は attach/append/update でも並べ替えない。
+    fixed_order: bool,
 }
 
 /// ツリーを可視ノードのフラットリストとして供給する `ItemModel`。
@@ -83,6 +86,7 @@ impl TreeItemModel {
             expandable,
             expanded: false,
             loaded: false,
+            fixed_order: false,
         });
         idx
     }
@@ -103,6 +107,9 @@ impl TreeItemModel {
     /// クラウドルートの固定配置）を保つ必要があるため。子（フォルダーの中身）のみソートする。
     fn sort_all(&mut self) {
         for i in 0..self.nodes.len() {
+            if self.nodes[i].fixed_order {
+                continue;
+            }
             let mut children = std::mem::take(&mut self.nodes[i].children);
             self.sort_order(&mut children);
             self.nodes[i].children = children;
@@ -156,9 +163,11 @@ impl TreeItemModel {
             .into_iter()
             .map(|item| self.push_node(item, level))
             .collect();
-        // 表示用の子リストはソート順で保持する。
+        // 表示用の子リストはソート順で保持する（固定順ノードは入力順のまま, #656）。
         let mut sorted = pushed.clone();
-        self.sort_order(&mut sorted);
+        if !self.nodes[node].fixed_order {
+            self.sort_order(&mut sorted);
+        }
         let n = &mut self.nodes[node];
         n.children = sorted;
         n.loaded = true;
@@ -237,6 +246,19 @@ impl TreeItemModel {
         self.attach_children(node, children)
     }
 
+    /// `node` に子を**与えた順序のまま**取り付け、以後もこのノードの子を並べ替えない（#656）。
+    /// クラウドセクション配下のサービス固定配置（SharePoint→OneDrive→GD→Dropbox→Box）用。
+    pub fn set_node_children_ordered(
+        &mut self,
+        node: usize,
+        children: Vec<FileItem>,
+    ) -> Vec<usize> {
+        if let Some(n) = self.nodes.get_mut(node) {
+            n.fixed_order = true;
+        }
+        self.attach_children(node, children)
+    }
+
     /// 展開済み・ロード済みの `parent` へ子 `item` を 1 件追加し、そのハンドルを返す。
     /// 既存の子は保持したまま表示順へソート挿入する（SharePoint サイト/ライブラリの動的追加用）。
     pub fn append_child(&mut self, parent: usize, item: FileItem) -> Option<usize> {
@@ -246,10 +268,12 @@ impl TreeItemModel {
         let n = &mut self.nodes[parent];
         n.children.push(idx);
         n.loaded = true;
-        // 表示順を保つため子をソートし直す。
-        let mut children = std::mem::take(&mut self.nodes[parent].children);
-        self.sort_order(&mut children);
-        self.nodes[parent].children = children;
+        // 表示順を保つため子をソートし直す（固定順ノードは末尾追加のまま, #656）。
+        if !self.nodes[parent].fixed_order {
+            let mut children = std::mem::take(&mut self.nodes[parent].children);
+            self.sort_order(&mut children);
+            self.nodes[parent].children = children;
+        }
         self.rebuild_visible();
         Some(idx)
     }
@@ -281,10 +305,12 @@ impl TreeItemModel {
             return;
         }
         self.nodes[child].item = item;
-        // 表示順を保つため親の子をソートし直す。
-        let mut children = std::mem::take(&mut self.nodes[parent].children);
-        self.sort_order(&mut children);
-        self.nodes[parent].children = children;
+        // 表示順を保つため親の子をソートし直す（固定順ノードは並び不変, #656）。
+        if !self.nodes[parent].fixed_order {
+            let mut children = std::mem::take(&mut self.nodes[parent].children);
+            self.sort_order(&mut children);
+            self.nodes[parent].children = children;
+        }
         self.rebuild_visible();
     }
 
@@ -449,6 +475,43 @@ mod tests {
         assert!(model.pending_load(0).is_none());
         // 子の level は親+1。
         assert_eq!(model.data(1).unwrap().level, 1);
+    }
+
+    // #656: 固定順ノードの子は与えた順序を保つ（名前ソートされない）。
+    #[test]
+    fn ordered_children_keep_insertion_order() {
+        let mut model = TreeItemModel::new(vec![dir("cloud")]);
+        model.set_expanded(0, true);
+        let node = model.pending_load(0).unwrap();
+        // 名前昇順（Box < Dropbox < ... < SharePoint）とは異なる固定順で与える。
+        model.set_node_children_ordered(
+            node,
+            vec![
+                dir("SharePoint"),
+                dir("OneDrive"),
+                dir("Google Drive"),
+                dir("Dropbox"),
+                dir("Box"),
+            ],
+        );
+        assert_eq!(
+            names(&model),
+            vec![
+                "cloud",
+                "SharePoint",
+                "OneDrive",
+                "Google Drive",
+                "Dropbox",
+                "Box"
+            ]
+        );
+        // 通常の set_node_children（ソートあり）で再取り付けしても固定順は維持される
+        // （非同期 populate 経路の set_children 合流を想定）。
+        model.set_node_children(node, vec![dir("SharePoint"), dir("OneDrive"), dir("Box")]);
+        assert_eq!(
+            names(&model),
+            vec!["cloud", "SharePoint", "OneDrive", "Box"]
+        );
     }
 
     #[test]

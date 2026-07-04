@@ -817,6 +817,34 @@ impl ItemListView {
         handles
     }
 
+    /// [`Self::set_children`] の固定順版（#656）。子を与えた順序のまま取り付け、
+    /// 以後もこのノードの子を並べ替えない（クラウドセクション配下の固定配置用）。
+    pub fn set_children_ordered(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            return Vec::new();
+        };
+        let prev_selected = current_selected_node(state);
+        let (handles, count) = {
+            let Some(model) = state.model.as_deref_mut() else {
+                return Vec::new();
+            };
+            let handles = match model.as_tree_mut() {
+                Some(tree) => tree.set_node_children_ordered(node, children),
+                None => {
+                    model.set_children(node, children);
+                    Vec::new()
+                }
+            };
+            (handles, model.count())
+        };
+        state.layouter.set_item_count(count);
+        state.selection.set_count(count);
+        restore_selection_to_node(state, prev_selected);
+        update_scrollbar(self.handle, state);
+        self.invalidate();
+        handles
+    }
+
     // ========================================================
     // ツリーモードの node ハンドル公開 API（#480 Phase G-3 実アプリ配線用）
     //
@@ -1752,6 +1780,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn apply_resolved_icon(&self, source_id: usize, icon: i32) {
         self.apply_resolved_icon(source_id, icon);
     }
+    fn add_custom_icon(&self, icon: HICON) -> i32 {
+        self.add_custom_icon(icon)
+    }
     fn apply_diff(&self, diff: ListDiff) -> Option<ListDiffApplied> {
         self.apply_diff(diff)
     }
@@ -1876,6 +1907,9 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     }
     fn set_children(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
         self.set_children(node, children)
+    }
+    fn set_children_ordered(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
+        self.set_children_ordered(node, children)
     }
     fn append_child(&self, parent: usize, item: FileItem) -> Option<usize> {
         self.append_child(parent, item)
