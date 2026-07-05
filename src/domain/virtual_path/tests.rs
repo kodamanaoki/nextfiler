@@ -1859,10 +1859,14 @@ fn test_sharepoint_root_pseudo_path() {
     assert_eq!(VirtualPath::from_string(&canonical), root);
 }
 
-// #656: セクション疑似ルート（drives:// / cloud://）の正規化・表示・round-trip。
+// #656/#657: セクション疑似ルート（pinned:// / drives:// / cloud://）の正規化・表示・round-trip。
 #[test]
 fn test_section_pseudo_paths() {
-    for (raw, display) in [("drives://", "Drives"), ("cloud://", "Cloud Drives")] {
+    for (raw, display) in [
+        ("pinned://", "Pinned"),
+        ("drives://", "Drives"),
+        ("cloud://", "Cloud Drives"),
+    ] {
         let root = VirtualPath::Physical(PathBuf::from(raw));
 
         // normalize は `//` を畳まず疑似パスを保持する。

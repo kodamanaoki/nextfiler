@@ -53,6 +53,29 @@ impl RegisteredFolder {
     }
 }
 
+/// `pinned_folders` を文字列配列（現行）と `{path=...}` テーブル配列（旧形式）の
+/// どちらからでも読み込む。旧形式は `path` を取り出して文字列配列へ吸収する（#657）。
+fn deserialize_pinned_folders<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Str(String),
+        Table { path: String },
+    }
+    let entries: Option<Vec<Entry>> = Option::deserialize(deserializer)?;
+    Ok(entries.map(|list| {
+        list.into_iter()
+            .map(|e| match e {
+                Entry::Str(s) => s,
+                Entry::Table { path } => path,
+            })
+            .collect()
+    }))
+}
+
 #[derive(Default, Serialize, Deserialize, Debug, Clone)]
 pub struct AppConfig {
     /// 設定スキーマのバージョン番号。
@@ -75,6 +98,23 @@ pub struct AppConfig {
     #[serde(rename = "box")]
     pub box_storage: Option<BoxConfig>,
     pub registered_folders: Option<Vec<RegisteredFolder>>,
+    /// 左ペイン「ピン留め」セクション（#657）のピン一覧。`registered_folders`（登録フォルダー
+    /// 機能）とは独立した別管理で、Explorer のクイックアクセスとも非連動。`VirtualPath` の
+    /// 正規 URL 文字列でパスを保持するため、クラウドパス（`gdrive://` 等）もピン留めできる。
+    ///
+    /// `None`（キー未存在）は「一度も初期化されていない」状態で、初回起動時に既定セット
+    /// （デスクトップ/ダウンロード/ドキュメント）を seed する。`Some([])`（空リスト）は
+    /// ユーザーが全ピンを解除した状態で、再 seed しない（両者を区別するため保存時は空でも
+    /// `Some([])` を書き出す）。
+    ///
+    /// ピンはラベルを持たない（表示名はパスから解決）ため、`registered_folders` の
+    /// `[[registered_folders]]` テーブル配列とは異なり、`pinned_folders = ["...", "..."]` の
+    /// 文字列配列 1 個で保存する。
+    ///
+    /// 読み込みは旧形式（`[[pinned_folders]]` の `{path=...}` テーブル配列）も許容し、
+    /// `path` を取り出して文字列配列へ吸収する（開発途上で形式を変えたため後方互換）。
+    #[serde(default, deserialize_with = "deserialize_pinned_folders")]
+    pub pinned_folders: Option<Vec<String>>,
     /// ZIP のエントリ名復号に使う Windows コードページ番号。
     ///
     /// ZIP 仕様は UTF-8 フラグ未設定時のファイル名エンコーディングを規定しておらず、
@@ -381,6 +421,73 @@ mod tests {
             .registered_folders
             .expect("registered_folders should be present");
         assert_eq!(folders[0].path, "D:\\data");
+    }
+
+    #[test]
+    fn test_pinned_folders_toml_roundtrip() {
+        // ピン留め（#657）が文字列配列として registered_folders と独立に TOML 往復できることを確認。
+        let config = AppConfig {
+            pinned_folders: Some(vec![
+                "file://C:/Users/foo/Desktop".to_string(),
+                "gdrive://root".to_string(),
+            ]),
+            ..Default::default()
+        };
+        let toml_str = toml::to_string(&config).expect("serialize");
+        // `pinned_folders = [...]` の文字列配列 1 個（[[pinned_folders]] テーブル配列ではない）。
+        assert!(
+            toml_str.contains("pinned_folders = ["),
+            "pinned_folders は文字列配列であるべき: {toml_str}"
+        );
+        let loaded = roundtrip(config);
+        let pins = loaded
+            .pinned_folders
+            .expect("pinned_folders should be present");
+        assert_eq!(
+            pins,
+            vec![
+                "file://C:/Users/foo/Desktop".to_string(),
+                "gdrive://root".to_string()
+            ]
+        );
+        // registered_folders とは別フィールドで、混線しない。
+        assert!(loaded.registered_folders.is_none());
+    }
+
+    #[test]
+    fn test_pinned_folders_reads_legacy_table_array() {
+        // 旧形式（[[pinned_folders]] の {path=...} テーブル配列）も path を吸収して読める。
+        let toml_str = r#"
+[window]
+x = 100
+y = 100
+width = 1024
+height = 768
+is_maximized = false
+is_dual_pane = false
+show_tree_view = true
+
+[[pinned_folders]]
+path = "file://C:/Users/foo/Desktop"
+
+[[pinned_folders]]
+path = "gdrive://root"
+label = "旧ラベル"
+"#;
+        let loaded: AppConfig = toml::from_str(toml_str).expect("legacy format should parse");
+        assert_eq!(
+            loaded.pinned_folders,
+            Some(vec![
+                "file://C:/Users/foo/Desktop".to_string(),
+                "gdrive://root".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn test_pinned_folders_default_is_none() {
+        // 既定（未初期化）は None。初回 seed 判定の基準になる。
+        assert!(AppConfig::default().pinned_folders.is_none());
     }
 
     #[test]

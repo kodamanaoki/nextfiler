@@ -170,6 +170,59 @@ impl PaneController {
         Ok(())
     }
 
+    /// アクティブペインでフォーカス中のディレクトリ項目を、ピン留め/登録フォルダー管理が
+    /// 保存・照合に使う正規 URL として返す（#657 レビュー）。
+    ///
+    /// - `pinned://` 一覧: `item.path` が実体ロケーション（ローカルは絶対パス、クラウドは
+    ///   正規 URL）なので、それを正規化して返す。カレント（疑似ルート）との `join` は
+    ///   `"pinned://\名前"` のようなゴミパスになるため使わない。
+    /// - Google Drive / Box 一覧: 項目は ID アドレス型。`join(&name)` は表示名を ID として
+    ///   連結してしまう（API が 404 を返す）ため、`item.path` の ID から child を作る
+    ///   （ダブルクリックのナビゲーションと同じ規則）。
+    /// - シェル/セクション疑似ルート（drives:// / cloud://）のカレント: 対象外（`None`）。
+    ///
+    /// フォーカスが無い・項目がディレクトリでない場合も `None`。
+    pub fn focused_dir_canonical_url(state: &WindowState, pane_index: usize) -> Option<String> {
+        use crate::presentation::utils;
+        let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+        let lv = tab.list_view.as_ref()?;
+        let index = lv.get_focused_item_index()?;
+        if index < 0 {
+            return None;
+        }
+        let item = lv.item_at(index as usize)?;
+        if item.file_type != crate::domain::FileType::Directory {
+            return None;
+        }
+        let current = state.ui.pane_manager.panes[pane_index].get_current_path();
+        if utils::is_pinned_root(current) {
+            return Some(VirtualPath::from_string(&item.path.to_string_lossy()).to_canonical_url());
+        }
+        if current.is_shell() || utils::is_drives_root(current) || utils::is_cloud_root(current) {
+            return None;
+        }
+        let child = match current {
+            VirtualPath::GoogleDrive { .. } => {
+                let file_id_cow = item.path.to_string_lossy();
+                let file_id = file_id_cow
+                    .strip_prefix("gdrive://")
+                    .unwrap_or(&file_id_cow);
+                current
+                    .google_drive_child(file_id, &item.name)
+                    .unwrap_or_else(|| VirtualPath::from_string(&file_id_cow))
+            }
+            VirtualPath::Box { .. } => {
+                let file_id_cow = item.path.to_string_lossy();
+                let file_id = file_id_cow.strip_prefix("box://").unwrap_or(&file_id_cow);
+                current
+                    .box_child(file_id, &item.name)
+                    .unwrap_or_else(|| VirtualPath::from_string(&file_id_cow))
+            }
+            _ => current.join(&item.name),
+        };
+        Some(child.to_canonical_url())
+    }
+
     /// クラウドセクション（`cloud://`, #656）の一覧に各サービスの SVG アイコンを適用する。
     /// 疑似パスはロール解決だと汎用フォルダーアイコンに落ちるため、ツリーと同じ SVG を
     /// 行アイコンとして直接設定する（該当項目は `seed_roles_updater_for_pane` が解決対象から外す）。

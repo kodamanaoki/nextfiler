@@ -1,9 +1,13 @@
 menu-file = ファイル(&F)
 menu-register-folder = 登録フォルダーに追加(&B)
 menu-unregister-folder = 登録フォルダーから削除(&B)
+menu-pin-add = ピン留めに追加(&P)
+menu-pin-remove = ピン留めを解除(&P)
 menu-show-registered-folders = 登録フォルダー一覧(&L)
 toast-folder-registered = 登録フォルダーに追加しました
 toast-folder-unregistered = 登録フォルダーから削除しました
+toast-pinned-added = ピン留めに追加しました
+toast-pinned-removed = ピン留めを解除しました
 toast-no-registered-folders = 登録フォルダーがありません
 toast-undo-nothing = これ以上取り消す操作はありません
 toast-redo-nothing = これ以上やり直す操作はありません
@@ -45,6 +49,7 @@ omnibar-search-placeholder = 検索
 search-result-name = 検索: {$term}
 error-transfer-into-search = 検索結果へはコピー/移動できません
 error-drive-not-transferable = ドライブはコピーまたは移動できません
+error-pinned-cloud-not-transferable = クラウドのピンはピン留め一覧から直接コピーまたは移動できません。フォルダーを開いてから操作してください
 
 # コマンドパレット（#42）のコマンド表示名
 cmd-file-open = 開く
@@ -350,6 +355,7 @@ shell-recycle-bin = ごみ箱
 
 # ツリービューノードのラベル
 tree-home = ホーム
+tree-section-pinned = ピン留め
 tree-section-drives = ドライブ
 tree-section-cloud = クラウドドライブ
 tree-sharepoint = SharePoint

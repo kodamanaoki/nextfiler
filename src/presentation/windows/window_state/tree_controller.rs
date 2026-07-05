@@ -33,12 +33,52 @@ impl TreeController {
         state: &WindowState,
         vpath: &VirtualPath,
     ) -> Option<NodeHandle> {
-        for (node, p) in &state.ui.tree_view_state.item_map {
-            if p == vpath {
-                return Some(*node);
-            }
+        let matches: Vec<NodeHandle> = state
+            .ui
+            .tree_view_state
+            .item_map
+            .iter()
+            .filter(|(_, p)| *p == vpath)
+            .map(|(node, _)| *node)
+            .collect();
+        if matches.len() <= 1 {
+            return matches.first().copied();
         }
-        None
+        // 同一フォルダーがピン留めセクションと実階層の両方に登録され得る（#657。既定ピンの
+        // デスクトップ等はホーム配下とも重複する）。HashMap の走査順に依存すると選択同期が
+        // 実行ごとに別ノードへ飛ぶため、次の順で決定化する:
+        // 1) 現在選択中のノードが一致するならそれを維持（ピンをクリックした直後の再同期で
+        //    選択がピンから実階層へ飛ばない）
+        // 2) ピン留めセクション配下でないノード（実階層側）を優先
+        // 3) 同格はハンドル最小
+        let tv = state.ui.tree_view_state.view.as_ref();
+        if let Some(tv) = tv
+            && let Some(selected) = tv.selected_node()
+            && matches.contains(&selected)
+        {
+            return Some(selected);
+        }
+        let pinned_root_vpath = VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH,
+        ));
+        let pinned_descendants: std::collections::HashSet<NodeHandle> = state
+            .ui
+            .tree_view_state
+            .item_map
+            .iter()
+            .find(|(_, p)| **p == pinned_root_vpath)
+            .map(|(node, _)| *node)
+            .zip(tv)
+            .map(|(root, tv)| Self::collect_descendant_tree_handles(tv.as_ref(), root))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        matches
+            .iter()
+            .copied()
+            .filter(|h| !pinned_descendants.contains(h))
+            .min()
+            .or_else(|| matches.into_iter().min())
     }
 
     /// 後方互換: PathBuf を VirtualPath に変換して検索する
@@ -304,6 +344,15 @@ impl TreeController {
             let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(
                 crate::infrastructure::cloud_root_filesystem::CloudRootFileSystem::new(
                     state.services.cloud_fs.config_store(),
+                ),
+            );
+            Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
+            return;
+        }
+        if path_str == crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH {
+            let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(
+                crate::infrastructure::pinned_root_filesystem::PinnedRootFileSystem::new(
+                    state.services.cloud_fs.pinned_folder_manager(),
                 ),
             );
             Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
@@ -1590,6 +1639,102 @@ impl TreeController {
                 Self::append_cloud_child(state, h_sp, &display_name, site_vpath, folder_icon);
             }
         }
+    }
+
+    /// 「ピン留め」セクション（`pinned://`, #657）へ 1 件のピンノードを差分追加する。
+    ///
+    /// `rebuild_tree_roots`（ツリー全体の再構築）を避け、ピンセクション配下にノードを 1 件
+    /// `append_child` するだけにすることで、他セクションの展開状態・現在の選択・スクロール
+    /// 位置を保つ（`append_child` は選択ノードを維持したまま再描画する）。セクションが未ロード
+    /// （未展開）のときは何もしない（次回展開時に `PinnedRootFileSystem` が読み込む）。同一ピンが
+    /// 既に配下にあれば多重追加しない。
+    pub fn add_pin_to_tree(state: &mut WindowState, pin_path: &str) {
+        let pinned_root = VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH,
+        ));
+        let Some(h_pinned) = Self::find_tree_item_by_virtual_path(state, &pinned_root) else {
+            return;
+        };
+        let vpath = VirtualPath::from_string(pin_path);
+        if let Some(tv) = &state.ui.tree_view_state.view {
+            if !tv.is_node_loaded(h_pinned) {
+                return;
+            }
+            let dup = tv
+                .node_children(h_pinned)
+                .into_iter()
+                .any(|c| state.ui.tree_view_state.item_map.get(&c) == Some(&vpath));
+            if dup {
+                return;
+            }
+            // サービスルートのピンはブランド SVG、ローカルは実フォルダーアイコン、クラウドの
+            // サブフォルダーは固定フォルダーアイコン（build_tree_roots のピン子構築と同じ規則）。
+            // 表示名/アイコンのシェル解決は実パスへアクセスするため、切断ドライブのピンで
+            // UI スレッドがブロックしないよう FAILCRITICALERRORS で包む（#657 レビュー）。
+            let (name, icon, resolved) =
+                crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+                    let name = crate::infrastructure::pinned_root_filesystem::pinned_display_name(
+                        pin_path,
+                    );
+                    let (icon, resolved) =
+                        match crate::infrastructure::cloud_root_filesystem::service_svg_id(pin_path)
+                        {
+                            Some(res_id) => (tv.custom_icon_from_svg(res_id), true),
+                            None if matches!(vpath, VirtualPath::Physical(_)) => (
+                                crate::presentation::icon_helper::get_file_icon_index(
+                                    &vpath.to_path_buf(),
+                                ),
+                                false,
+                            ),
+                            None => (
+                                crate::presentation::icon_helper::get_file_icon_index_virtual(
+                                    &FileType::Directory,
+                                    "",
+                                ),
+                                true,
+                            ),
+                        };
+                    (name, icon, resolved)
+                });
+            let item = FileItem::new(name, vpath.to_path_buf(), FileType::Directory, 0, None, 0);
+            if let Some(node) = tv.append_child(h_pinned, item) {
+                if icon >= 0 {
+                    tv.apply_resolved_icon_for_node(node, icon);
+                }
+                state.ui.tree_view_state.item_map.insert(node, vpath);
+                if resolved {
+                    state.ui.tree_view_state.resolved_role_handles.insert(node);
+                }
+            }
+        }
+    }
+
+    /// 「ピン留め」セクション（`pinned://`, #657）から `pin_path`（正規 URL）一致のピンノードを
+    /// 差分削除する。`add_pin_to_tree` と同じく `rebuild_tree_roots` を使わずツリー全体の
+    /// 展開状態・現在の選択を保つ（`remove_child` は選択ノードを維持したまま再描画する）。
+    pub fn remove_pin_from_tree(state: &mut WindowState, pin_path: &str) {
+        let pinned_root = VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH,
+        ));
+        let Some(h_pinned) = Self::find_tree_item_by_virtual_path(state, &pinned_root) else {
+            return;
+        };
+        let target = VirtualPath::from_string(pin_path);
+        let child = {
+            let Some(tv) = &state.ui.tree_view_state.view else {
+                return;
+            };
+            tv.node_children(h_pinned)
+                .into_iter()
+                .find(|c| state.ui.tree_view_state.item_map.get(c) == Some(&target))
+        };
+        let Some(child) = child else {
+            return;
+        };
+        // 子孫を含む bookkeeping ごと差分除去する（#549 の remove_tree_child に合流）。
+        // 展開済みピンの解除で子孫の item_map エントリや in-flight ロールジョブが
+        // 残らない（孤立ハンドルへの select/refresh を防ぐ #657 レビュー）。
+        Self::remove_tree_child(state, h_pinned, child);
     }
 
     /// OneDrive 親ノードの子要素を挿入する。

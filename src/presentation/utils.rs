@@ -13,6 +13,7 @@ pub fn section_display_name(vpath: &VirtualPath) -> Option<String> {
     match vpath {
         VirtualPath::Shell(s) if s == HOME_PARSING_NAME => Some(crate::fl!("tree-home")),
         VirtualPath::Physical(p) => match p.to_string_lossy().as_ref() {
+            "pinned://" => Some(crate::fl!("tree-section-pinned")),
             "drives://" => Some(crate::fl!("tree-section-drives")),
             "cloud://" => Some(crate::fl!("tree-section-cloud")),
             _ => None,
@@ -39,6 +40,16 @@ pub fn is_synthetic_container_path(path: &str) -> bool {
             .starts_with(crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_SITE_PREFIX)
         || path == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_PERSONAL_PATH
         || path == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_BUSINESS_PATH
+}
+
+/// 「ピン留め」セクション見出し（`pinned://`, #657）か。
+pub fn is_pinned_root(vpath: &VirtualPath) -> bool {
+    matches!(
+        vpath,
+        VirtualPath::Physical(p)
+            if p.to_string_lossy()
+                == crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH
+    )
 }
 
 /// 「ドライブ」セクション見出し（`drives://`, #656）か。

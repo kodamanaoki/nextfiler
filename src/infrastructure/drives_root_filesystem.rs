@@ -16,15 +16,19 @@ use std::sync::atomic::AtomicBool;
 /// `drives://` 疑似パス本体。
 pub const DRIVES_ROOT_PATH: &str = "drives://";
 
-/// ドライブのシェル表示名（例: 「ローカル ディスク (C:)」）を取得する。
-/// 旧「PC」ノードのシェル列挙と同じボリュームラベル付き表示にするため（#656）。
-/// 取得できない場合は None（呼び出し側で生ドライブ文字列へフォールバック）。
-fn drive_display_name(drive: &str) -> Option<String> {
+/// パスの Explorer 表示名（`SHGFI_DISPLAYNAME`）を取得する。
+/// ドライブはボリュームラベル付き（例: 「ローカル ディスク (C:)」#656）、特殊フォルダーは
+/// `desktop.ini` 準拠のローカライズ名（「デスクトップ」等 #657）を返す。
+/// 取得できない場合は None（呼び出し側で生パス文字列等へフォールバック）。
+///
+/// 実パスへアクセスするため、未準備メディア・切断ドライブでブロックし得る呼び出し元は
+/// [`with_fail_critical_errors`] で包むこと。
+pub(crate) fn shell_display_name(path: &str) -> Option<String> {
     use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
     use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW};
     use windows::core::PCWSTR;
     unsafe {
-        let path_hstring = windows::core::HSTRING::from(drive);
+        let path_hstring = windows::core::HSTRING::from(path);
         let mut shfi: SHFILEINFOW = std::mem::zeroed();
         let result = SHGetFileInfoW(
             PCWSTR(path_hstring.as_ptr()),
@@ -46,6 +50,25 @@ fn drive_display_name(drive: &str) -> Option<String> {
     }
 }
 
+/// このスレッドのエラーモードを一時的に `SEM_FAILCRITICALERRORS` にして `f` を実行する。
+/// 未準備のリムーバブル/リモートドライブ（メディア無し USB・CD、切断されたマップドライブ）
+/// へのシェル API アクセスが「ディスクを挿入してください」ダイアログを出したり長時間
+/// ブロックしないようにする（未準備アクセスは即エラーで返る）。実行後に元へ戻す。
+pub(crate) fn with_fail_critical_errors<T>(f: impl FnOnce() -> T) -> T {
+    use windows::Win32::System::Diagnostics::Debug::{
+        SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE,
+    };
+    let mut prev = THREAD_ERROR_MODE::default();
+    let restored = unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut prev)).is_ok() };
+    let result = f();
+    if restored {
+        unsafe {
+            let _ = SetThreadErrorMode(prev, None);
+        }
+    }
+    result
+}
+
 pub struct DrivesRootFileSystem {
     local_fs: Arc<dyn FileSystem>,
 }
@@ -56,31 +79,18 @@ impl DrivesRootFileSystem {
     }
 
     /// ローカルドライブの一覧項目を構築する。名前はボリュームラベル付きシェル表示名。
+    /// 未準備ドライブでのダイアログ/ブロック防止は [`with_fail_critical_errors`] に委譲する。
     fn build_children(&self) -> Vec<FileItem> {
-        use windows::Win32::System::Diagnostics::Debug::{
-            SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE,
-        };
         let drives = self.local_fs.list_drives().unwrap_or_default();
-        // 未準備のリムーバブル/リモートドライブ（メディア無し USB・CD、切断された
-        // マップドライブ）で drive_display_name が「ディスクを挿入してください」ダイアログを
-        // 出したり長時間ブロックしないよう、このスレッドのエラーモードを一時的に
-        // FAILCRITICALERRORS にする（未準備アクセスは即エラーで返る）。列挙後に元へ戻す。
-        let mut prev = THREAD_ERROR_MODE::default();
-        let restored =
-            unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, Some(&mut prev)).is_ok() };
-        let items: Vec<FileItem> = drives
-            .into_iter()
-            .map(|d| {
-                let name = drive_display_name(&d).unwrap_or_else(|| d.clone());
-                FileItem::new(name, PathBuf::from(d), FileType::Directory, 0, None, 0)
-            })
-            .collect();
-        if restored {
-            unsafe {
-                let _ = SetThreadErrorMode(prev, None);
-            }
-        }
-        items
+        with_fail_critical_errors(|| {
+            drives
+                .into_iter()
+                .map(|d| {
+                    let name = shell_display_name(&d).unwrap_or_else(|| d.clone());
+                    FileItem::new(name, PathBuf::from(d), FileType::Directory, 0, None, 0)
+                })
+                .collect()
+        })
     }
 }
 

@@ -34,6 +34,17 @@ impl FileExecuteController {
                     .map(|pane| pane.active_tab().navigator.get_current_path().clone());
 
                 if let Some(current_path) = current_path {
+                    // ピン留め一覧（pinned://, #657）は項目が各ピンの実体。疑似ルートは
+                    // Physical 化できないため、activation と同一の共有経路へ合流する
+                    // （サービスルートのピンはログイン確認も経る）。
+                    if crate::presentation::utils::is_pinned_root(&current_path) {
+                        crate::presentation::windows::listview_notify_handler::open_pinned_listing_item(
+                            state,
+                            window,
+                            &path.to_string_lossy(),
+                        );
+                        return;
+                    }
                     let virtual_path = match &current_path {
                         VirtualPath::GoogleDrive { .. } => {
                             let file_id_cow = path.to_string_lossy();

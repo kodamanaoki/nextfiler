@@ -1,3 +1,4 @@
+use crate::application::pinned_folder_manager::PinnedFolderManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
 use crate::domain::config::ConfigStore;
@@ -26,6 +27,9 @@ pub struct CloudFileSystems {
     /// 設定ストア。起動時に 1 度だけ投入され、ルーターが `CloudRootFileSystem` を
     /// 生成する際に参照する。
     config_store: RwLock<Option<Arc<dyn ConfigStore>>>,
+    /// 「ピン留め」セクションの合成リスティング（#657）でピン一覧を列挙するための管理。
+    /// 起動時に 1 度だけ投入され、ルーターが `PinnedRootFileSystem` を生成する際に参照する。
+    pinned_folder_manager: RwLock<Option<Arc<PinnedFolderManager>>>,
 }
 
 #[derive(Default)]
@@ -82,5 +86,15 @@ impl CloudFileSystems {
     /// クラウドセクション合成リスティング用の設定ストアを投入する。
     pub fn set_config_store(&self, store: Arc<dyn ConfigStore>) {
         *self.config_store.write().unwrap() = Some(store);
+    }
+
+    /// ピン留めセクション合成リスティング用のピン管理を返す（未投入なら `None`）。
+    pub fn pinned_folder_manager(&self) -> Option<Arc<PinnedFolderManager>> {
+        self.pinned_folder_manager.read().unwrap().clone()
+    }
+
+    /// ピン留めセクション合成リスティング用のピン管理を投入する。
+    pub fn set_pinned_folder_manager(&self, mgr: Arc<PinnedFolderManager>) {
+        *self.pinned_folder_manager.write().unwrap() = Some(mgr);
     }
 }

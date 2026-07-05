@@ -9,7 +9,7 @@ use windows::Win32::UI::Shell::{
     Common::ITEMIDLIST, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON,
     SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGSI_SMALLICON, SHGetFileInfoW,
     SHGetStockIconInfo, SHParseDisplayName, SHSTOCKICONID, SHSTOCKICONINFO, SIID_DESKTOPPC,
-    SIID_FIND, SIID_MYNETWORK,
+    SIID_FIND, SIID_FOLDER, SIID_MYNETWORK,
 };
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::core::PCWSTR;
@@ -57,6 +57,10 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                 }
                 if path_str == "cloud://" {
                     return load_svg_icon_or_stock(113, SIID_MYNETWORK);
+                }
+                if path_str == "pinned://" {
+                    // 「ピン留め」は専用の押しピン SVG（res 114、ツリー見出しと同一）。
+                    return load_svg_icon_or_stock(114, SIID_FOLDER);
                 }
                 let path_hstring = windows::core::HSTRING::from(path_str.as_ref());
                 // 実パスから本来のアイコンを取得する。

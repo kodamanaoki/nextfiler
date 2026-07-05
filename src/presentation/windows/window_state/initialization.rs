@@ -79,6 +79,17 @@ impl WindowState {
         // クラウドセクション（cloud://）の ListView 合成リスティング（#656）で有効
         // サービスを判定するため、設定ストアを共有ホルダーへ投入する。
         cloud_fs.set_config_store(config_store.clone());
+        // 「ピン留め」セクション（pinned://）の ListView/ツリー合成リスティング（#657）で
+        // ピン一覧を列挙するため、ピン管理を生成・初期化して共有ホルダーへ投入する。config に
+        // pinned_folders が無ければ既定セット（デスクトップ/ダウンロード/ドキュメント）を seed
+        // する（seed 結果は次回保存時に config へ書き出され、以後は再 seed しない）。
+        let pinned_folder_manager =
+            Arc::new(crate::application::pinned_folder_manager::PinnedFolderManager::new());
+        pinned_folder_manager.load_state_or_seed(
+            config.pinned_folders.as_deref(),
+            crate::infrastructure::pinned_root_filesystem::default_pinned_paths(),
+        );
+        cloud_fs.set_pinned_folder_manager(pinned_folder_manager);
 
         // ... (existing pane initialization logic)
         let start_path = config
