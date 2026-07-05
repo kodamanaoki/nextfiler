@@ -297,6 +297,11 @@ pub(crate) fn source_parent_dir(
     match focused {
         FocusedPane::TreeView => tree_selected
             .and_then(|vp| vp.parent())
+            // セクション疑似ルート（cloud:// 等, #656）が親になるルート級ノードは、
+            // 実 FS ディレクトリを戻し先にできないため現在ディレクトリへフォールバックする。
+            .filter(
+                |p| !matches!(p, VirtualPath::Physical(pb) if pb.to_string_lossy().contains("://")),
+            )
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| current_path.to_path_buf()),
         FocusedPane::ListView => current_path.to_path_buf(),

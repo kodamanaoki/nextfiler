@@ -40,8 +40,8 @@ use windows::Win32::Graphics::Gdi::{
     SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
-    HIMAGELIST, ILD_TRANSPARENT, ImageList_Destroy, ImageList_Duplicate, ImageList_GetIcon,
-    ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme,
+    HIMAGELIST, ILC_COLOR32, ILC_MASK, ILD_TRANSPARENT, ImageList_Create, ImageList_Destroy,
+    ImageList_GetIcon, ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -81,6 +81,11 @@ const CHECKBOX_SIZE: i32 = 13;
 const WHEEL_ROWS_PER_NOTCH: i32 = 3;
 
 /// `WM_LBUTTONDOWN` の wparam に入る修飾キーフラグ（`MK_CONTROL` / `MK_SHIFT`）。
+/// カスタムアイコン（クラウド SVG 等）の iIcon オフセット。この値以上の iIcon は
+/// システムイメージリストではなく `custom_image_list` の `iIcon - CUSTOM_ICON_BASE`
+/// 番目を指す。システムリストの実 index（数千程度）と衝突しない十分大きな値。
+const CUSTOM_ICON_BASE: i32 = 1 << 24;
+
 const MK_CONTROL_BIT: usize = 0x0008;
 const MK_SHIFT_BIT: usize = 0x0004;
 
@@ -338,11 +343,16 @@ struct ViewState {
     font: HFONT,
     /// システムイメージリスト（共有ハンドル。破棄してはいけない）。
     image_list: HIMAGELIST,
-    /// カスタムアイコン（クラウドルートの SVG 等）を追加するための複製イメージリスト。
-    /// `None` の間はシステムリストを直接描画に使う。[`ItemListView::add_custom_icon`] が初回に
-    /// システムリストを複製して所有し、以降の描画はこの複製（システムアイコンを内包する上位集合）を
-    /// 使う。`Drop` で破棄する。
+    /// カスタムアイコン（クラウドルートの SVG 等）専用の独立イメージリスト。
+    /// [`ItemListView::add_custom_icon`] が初回に生成して所有し、描画時は
+    /// [`CUSTOM_ICON_BASE`] 以上の iIcon だけをここから引く（それ以外はシステムリスト）。
+    /// システムリストの複製（スナップショット）だと、複製後にシェルへ新規登録された
+    /// アイコン index が範囲外になり空白描画になるため独立させている（#656 レビュー）。
+    /// `WM_DESTROY` で破棄する。
     custom_image_list: Option<HIMAGELIST>,
+    /// SVG リソース ID → 登録済みカスタム iIcon のキャッシュ。同じ SVG を再表示のたびに
+    /// ラスタライズ・追記してイメージリストが成長しないようにする（#656 レビュー）。
+    svg_icon_cache: HashMap<u16, i32>,
     /// 非同期に解決された実アイコン（**安定 ID（source index）** → iIcon, #548）。
     /// 列挙直後はモデルの仮アイコンで描画し、[roles_updater](crate::application::roles_updater)
     /// が解決した値をここへ上書き保持する。差分で表示 index がずれても安定 ID キーなので誤適用
@@ -577,6 +587,7 @@ impl ItemListView {
             font,
             image_list: icon_helper::get_system_image_list(true),
             custom_image_list: None,
+            svg_icon_cache: HashMap::new(),
             icon_overrides: HashMap::new(),
             scrolling: false,
             mode,
@@ -790,6 +801,16 @@ impl ItemListView {
     /// ハンドルで node→VirtualPath 対応を登録し、ロール解決ジョブを投入する。
     /// 件数変化に合わせてレイアウタ・選択・スクロールバーを更新し、再描画する。
     pub fn set_children(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
+        self.set_children_impl(node, children, false)
+    }
+
+    /// [`Self::set_children`] の固定順版（#656）。子を与えた順序のまま取り付け、
+    /// 以後もこのノードの子を並べ替えない（クラウドセクション配下の固定配置用）。
+    pub fn set_children_ordered(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
+        self.set_children_impl(node, children, true)
+    }
+
+    fn set_children_impl(&self, node: usize, children: Vec<FileItem>, ordered: bool) -> Vec<usize> {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return Vec::new();
         };
@@ -801,6 +822,7 @@ impl ItemListView {
             };
             // ツリーモデルならハンドルを受け取り、フラットモデルなら no-op。
             let handles = match model.as_tree_mut() {
+                Some(tree) if ordered => tree.set_node_children_ordered(node, children),
                 Some(tree) => tree.set_node_children(node, children),
                 None => {
                     model.set_children(node, children);
@@ -1053,9 +1075,13 @@ impl ItemListView {
         self.invalidate();
     }
 
-    /// カスタムアイコン（クラウドルートの SVG 等）を描画用イメージリストへ追加し、その iIcon を返す。
-    /// 初回呼び出しでシステムイメージリストを複製して所有し、以降の描画はその複製を使う
-    /// （ネイティブ TreeView の `add_icon_to_list` 相当）。複製に失敗した場合は -1 を返す。
+    /// カスタムアイコン（クラウドルートの SVG 等）を専用イメージリストへ追加し、
+    /// [`CUSTOM_ICON_BASE`] を加算した iIcon を返す（失敗時は -1）。
+    ///
+    /// システムイメージリストの複製（スナップショット）は使わない。複製後にシェルへ
+    /// 新規登録されたファイル種別アイコンの index が複製の範囲外になり、以後その種別の
+    /// 行アイコンが空白描画になるため、カスタム分だけを独立リストに保持し、描画時に
+    /// iIcon のオフセットでどちらのリストか判別する（#656 レビュー）。
     pub fn add_custom_icon(&self, icon: HICON) -> i32 {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return -1;
@@ -1063,15 +1089,47 @@ impl ItemListView {
         let list = match state.custom_image_list {
             Some(list) => list,
             None => {
-                let dup = unsafe { ImageList_Duplicate(state.image_list) };
-                if dup.0 == 0 {
+                let created =
+                    unsafe { ImageList_Create(ICON_SIZE, ICON_SIZE, ILC_COLOR32 | ILC_MASK, 8, 8) };
+                if created.0 == 0 {
                     return -1;
                 }
-                state.custom_image_list = Some(dup);
-                dup
+                state.custom_image_list = Some(created);
+                created
             }
         };
-        unsafe { ImageList_ReplaceIcon(list, -1, icon) }
+        let idx = unsafe { ImageList_ReplaceIcon(list, -1, icon) };
+        if idx < 0 { -1 } else { CUSTOM_ICON_BASE + idx }
+    }
+
+    /// SVG リソースをカスタムアイコンとして登録し、その iIcon を返す（#656）。
+    /// 同じリソースはビューごとに 1 回だけラスタライズ・登録し、以後はキャッシュを返す
+    /// （cloud:// の再表示やツリー再構築でイメージリストが際限なく成長しないように）。
+    /// 失敗時は -1。
+    pub fn custom_icon_from_svg(&self, res_id: u16) -> i32 {
+        if let Some(state) = (unsafe { state_mut(self.handle) })
+            && let Some(&idx) = state.svg_icon_cache.get(&res_id)
+        {
+            return idx;
+        }
+        let idx =
+            match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(res_id, 16, 16)
+            {
+                Ok(h_icon) => {
+                    let idx = self.add_custom_icon(h_icon);
+                    unsafe {
+                        let _ = DestroyIcon(h_icon);
+                    }
+                    idx
+                }
+                Err(_) => -1,
+            };
+        // 成功(iIcon)・失敗(-1)ともキャッシュする。SVG はビルド埋め込みで結果が変わらない
+        // ため、失敗リソースを毎回再ラスタライズしないよう -1 も記憶する。
+        if let Some(state) = unsafe { state_mut(self.handle) } {
+            state.svg_icon_cache.insert(res_id, idx);
+        }
+        idx
     }
 
     /// 現在可視（スクロール範囲内）なノードハンドル列。ロール解決の対象収集に使う
@@ -1752,6 +1810,9 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     fn apply_resolved_icon(&self, source_id: usize, icon: i32) {
         self.apply_resolved_icon(source_id, icon);
     }
+    fn custom_icon_from_svg(&self, res_id: u16) -> i32 {
+        self.custom_icon_from_svg(res_id)
+    }
     fn apply_diff(&self, diff: ListDiff) -> Option<ListDiffApplied> {
         self.apply_diff(diff)
     }
@@ -1877,6 +1938,9 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     fn set_children(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
         self.set_children(node, children)
     }
+    fn set_children_ordered(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
+        self.set_children_ordered(node, children)
+    }
     fn append_child(&self, parent: usize, item: FileItem) -> Option<usize> {
         self.append_child(parent, item)
     }
@@ -1921,6 +1985,9 @@ impl crate::presentation::components::specs::TreeViewOperation for ItemListView 
     }
     fn add_custom_icon(&self, icon: HICON) -> i32 {
         self.add_custom_icon(icon)
+    }
+    fn custom_icon_from_svg(&self, res_id: u16) -> i32 {
+        self.custom_icon_from_svg(res_id)
     }
     fn take_pending_expand(&self) -> Option<usize> {
         self.take_pending_expand()
@@ -2210,6 +2277,31 @@ unsafe extern "system" fn wnd_proc(
                         {
                             state.selection.select_single(grabbed);
                         }
+                        // 転送ソースにできない項目はドラッグを開始しない（#656）:
+                        // - 実体（バイトストリーム）を持たない合成コンテナ（クラウドセクションの
+                        //   サービスルート・SharePoint サイトノード・OneDrive プレースホルダー）
+                        // - ドライブルート（C:\ 等。Explorer 同様コピー/移動不可）
+                        // 実フォルダー・ファイルは従来どおり掴める。
+                        let is_undraggable = state_mut(hwnd).is_some_and(|s| {
+                            s.model
+                                .as_deref()
+                                .and_then(|m| m.item_at(grabbed))
+                                .is_some_and(|it| {
+                                    crate::presentation::utils::is_synthetic_container_path(
+                                        &it.path.to_string_lossy(),
+                                    ) || (it.path.is_absolute() && it.path.parent().is_none())
+                                })
+                        });
+                        if is_undraggable {
+                            // select_single で選択が変わっているため、行ハイライトを再描画してから
+                            // 抜ける（この分岐は begin_drag/handle_click と違い再描画を経ない）。
+                            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
+                                Some(hwnd),
+                                None,
+                                false,
+                            );
+                            return LRESULT(0);
+                        }
                         // ローカルは CF_HDROP、非ローカル（クラウド/アーカイブ）は遅延レンダリングの
                         // 独自 IDataObject で OLE ドラッグ（外部/内部とも OS が振り分け, #597）。いずれも
                         // 作れない場合のみ手動内部 D&D へフォールバックする。
@@ -2368,7 +2460,7 @@ unsafe extern "system" fn wnd_proc(
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let state = Box::from_raw(ptr);
                     let _ = DeleteObject(state.font.into());
-                    // image_list（システム共有）は破棄しない。複製した custom_image_list のみ破棄する。
+                    // image_list（システム共有）は破棄しない。自前生成の custom_image_list のみ破棄する。
                     if let Some(list) = state.custom_image_list {
                         let _ = ImageList_Destroy(Some(list));
                     }
@@ -4058,8 +4150,6 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
         return;
     };
     unsafe {
-        // カスタムアイコン（クラウドルート SVG 等）があればシステム上位集合の複製を使う。
-        let image_list = state.custom_image_list.unwrap_or(state.image_list);
         // 描画サイズは **ウィンドウ DPI 基準**（100% = 16px）に固定する。システムイメージリストの
         // アイコンはシステム DPI 依存（例: 150% で 24px）でウィンドウ DPI と不一致になり得るため、
         // `ImageList_GetIcon` で実 HICON を取り出し `DrawIconEx` でこの枠サイズへスケール描画して
@@ -4132,11 +4222,22 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     // ずれても正しいアイテムのアイコンを引く (#548)。ツリーは stable_id 既定が
                     // index 恒等で icon_overrides は空のため placeholder（data() 畳み込み済み）を使う。
                     let icon_key = model.stable_id(index).unwrap_or(index);
-                    let icon = ImageList_GetIcon(
-                        image_list,
-                        effective_icon(&state.icon_overrides, icon_key, roles.icon_index),
-                        ILD_TRANSPARENT,
-                    );
+                    let icon_index =
+                        effective_icon(&state.icon_overrides, icon_key, roles.icon_index);
+                    // CUSTOM_ICON_BASE 以上はカスタム（SVG）専用リスト、それ以外は
+                    // システムイメージリストから引く（複製スナップショットは使わない）。
+                    let icon = if icon_index >= CUSTOM_ICON_BASE {
+                        match state.custom_image_list {
+                            Some(list) => ImageList_GetIcon(
+                                list,
+                                icon_index - CUSTOM_ICON_BASE,
+                                ILD_TRANSPARENT,
+                            ),
+                            None => HICON::default(),
+                        }
+                    } else {
+                        ImageList_GetIcon(state.image_list, icon_index, ILD_TRANSPARENT)
+                    };
                     if !icon.is_invalid() {
                         let _ = DrawIconEx(
                             hdc, icon_x, icon_y, icon, icon_w, icon_h, 0, None, DI_NORMAL,

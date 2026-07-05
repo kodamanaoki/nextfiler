@@ -348,6 +348,21 @@ impl FileOperationController {
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
 
         let active_index = state.ui.pane_manager.active_pane_index;
+        // ドライブルート（C:\ 等）自体はコピー/移動できない（Explorer 準拠, #656）。
+        // 「ドライブ」セクション（drives://）の項目はドライブそのものなので、転送要求を
+        // 事前に拒否する（親のない絶対パス = ドライブ/UNC 共有ルート）。
+        if paths
+            .iter()
+            .any(|p| p.is_absolute() && p.parent().is_none())
+        {
+            state.services.dialog_service.show_error_message(
+                Some(window),
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-drive-not-transferable"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        }
         let active_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
 
         let target_info = if state.ui.pane_manager.panes.len() > 1 {

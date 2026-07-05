@@ -320,7 +320,10 @@ impl Navigator {
         // （100万件規模）で確定ソートが UI を数百ミリ秒ブロックしていた。ここで整列して
         // `PreparedListing.items` をソート済みで返し、UI 側は再整列を省く（`presorted`）。
         // ストリーミング表示は到着順のライブ表示のままで、完了時にこのソート済み全件へ差し替わる。
-        crate::application::item_model::sort_in_display_order(&mut items);
+        // 固定配置の合成リスティング（クラウドセクション cloud://, #656）は FS の並びを保つ。
+        if !req.fs.preserves_listing_order() {
+            crate::application::item_model::sort_in_display_order(&mut items);
+        }
 
         Ok(PreparedListing {
             path,

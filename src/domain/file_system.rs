@@ -126,6 +126,15 @@ pub trait FileSystem: Send + Sync {
     /// Check if path exists
     fn exists(&self, path: &Path) -> bool;
 
+    /// `list_directory` が返した並び順をそのまま表示すべきか（#656）。
+    ///
+    /// 既定は `false`（表示順ソートを適用）。クラウドセクション（`cloud://`）のような
+    /// 固定配置の合成リスティングだけが `true` を返し、呼び出し側は
+    /// `sort_in_display_order` を省略する。
+    fn preserves_listing_order(&self) -> bool {
+        false
+    }
+
     /// Get parent directory
     fn parent(&self, path: &Path) -> Option<PathBuf> {
         path.parent().map(|p| p.to_path_buf())

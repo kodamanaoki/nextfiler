@@ -138,6 +138,9 @@ impl PaneController {
                     lv.ensure_visible(index_to_select);
                 }
 
+                // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
+                Self::apply_cloud_section_icons(tab);
+
                 if let SelectionStrategy::TempIndex(_) = strategy {
                     tab.temp_focused_index = None;
                 }
@@ -167,6 +170,33 @@ impl PaneController {
         Ok(())
     }
 
+    /// クラウドセクション（`cloud://`, #656）の一覧に各サービスの SVG アイコンを適用する。
+    /// 疑似パスはロール解決だと汎用フォルダーアイコンに落ちるため、ツリーと同じ SVG を
+    /// 行アイコンとして直接設定する（該当項目は `seed_roles_updater_for_pane` が解決対象から外す）。
+    fn apply_cloud_section_icons(tab: &crate::presentation::windows::window_state::tab::Tab) {
+        if !crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path()) {
+            return;
+        }
+        let Some(lv) = &tab.list_view else {
+            return;
+        };
+        let mut targets: Vec<(usize, u16)> = Vec::new();
+        lv.for_each_item(&mut |_i, stable_id, item| {
+            if let Some(res_id) = crate::infrastructure::cloud_root_filesystem::service_svg_id(
+                &item.path.to_string_lossy(),
+            ) {
+                targets.push((stable_id, res_id));
+            }
+        });
+        for (stable_id, res_id) in targets {
+            // 同一リソースはビュー内でキャッシュされ 1 回だけ登録される（成長しない）。
+            let icon = lv.custom_icon_from_svg(res_id);
+            if icon >= 0 {
+                lv.apply_resolved_icon(stable_id, icon);
+            }
+        }
+    }
+
     /// 当該ペインのアクティブタブの items を `roles_updater` に登録し、
     /// ListView の現在の可視範囲を反映してロール解決ジョブを投入する。
     pub(crate) fn seed_roles_updater_for_pane(state: &mut WindowState, pane_index: usize) {
@@ -182,10 +212,21 @@ impl PaneController {
         // `for_each_item` が渡す stable_id を使う。
         // 単一ソース化 (#625): items はモデルから表示順に走査する。`for_each_item` は安定 ID を
         // 引数で渡すため、クロージャ内で `lv.stable_id` を呼ばずに済む（二重借用回避）。
+        // クラウドセクション（cloud://, #656）の一覧か。該当項目は SVG アイコン適用済み
+        // （apply_cloud_section_icons）のためロール解決対象から外す（フォルダーアイコンで
+        // 上書きされるのを防ぐ）。
+        let is_cloud_section =
+            crate::presentation::utils::is_cloud_root(tab.navigator.get_current_path());
         let mut role_items: Vec<crate::application::roles_updater::RoleItem> = Vec::new();
         if let Some(lv) = tab.list_view.as_ref() {
             lv.for_each_item(&mut |_i, stable_id, item| {
                 let path_str = item.path.to_string_lossy();
+                if is_cloud_section
+                    && crate::infrastructure::cloud_root_filesystem::service_svg_id(&path_str)
+                        .is_some()
+                {
+                    return;
+                }
                 let is_virtual = path_str.starts_with("https://")
                     || path_str.starts_with("gdrive://")
                     || (item.path.is_relative() && !VirtualPath::is_shell_parsing_name(&path_str));
@@ -688,6 +729,8 @@ impl PaneController {
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
                 lv.set_model(Box::new(FileItemModel::new(items)));
+                // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
+                Self::apply_cloud_section_icons(tab);
             }
             return;
         }
@@ -704,7 +747,12 @@ impl PaneController {
             let (canonical, display, current_path) = {
                 let nav = &state.ui.pane_manager.panes[pane_idx].active_tab().navigator;
                 let p = nav.get_current_path();
-                (p.to_canonical_url(), p.address_bar_path(), p.clone())
+                // 履歴表示名: ホーム/セクション（#656）は固定ローカライズ名を使う。
+                (
+                    p.to_canonical_url(),
+                    crate::presentation::utils::display_path(p),
+                    p.clone(),
+                )
             };
             let _ = state
                 .services
@@ -924,16 +972,20 @@ impl PaneController {
 
             let path = pane.get_current_path();
 
-            // 表示名を取得
-            let display_name = if let VirtualPath::Shell(s) = path {
-                state
-                    .services
-                    .shell_fs
-                    .get_display_name(&std::path::PathBuf::from(s))
-                    .unwrap_or_else(|| path.address_bar_path())
-            } else {
-                path.address_bar_path()
-            };
+            // 表示名を取得。ホーム/セクションノード（#656）はツリーと同じ固定ローカライズ名
+            // （domain の address_bar_path は英語フォールバックのためここで上書きする）。
+            let display_name =
+                if let Some(name) = crate::presentation::utils::section_display_name(path) {
+                    name
+                } else if let VirtualPath::Shell(s) = path {
+                    state
+                        .services
+                        .shell_fs
+                        .get_display_name(&std::path::PathBuf::from(s))
+                        .unwrap_or_else(|| path.address_bar_path())
+                } else {
+                    path.address_bar_path()
+                };
 
             ab.set_path(&display_name);
 
@@ -1902,10 +1954,13 @@ mod tests {
             "C:\\"
         );
 
-        // One more go_up leads to My Computer
+        // One more go_up leads to the Drives section (drives://, #656)
         let result = PaneController::go_up(&mut state, 0);
         assert!(result.is_ok(), "Second go_up should return Ok");
-        assert!(state.ui.pane_manager.panes[0].get_current_path().is_shell());
+        assert_eq!(
+            state.ui.pane_manager.panes[0].get_current_path(),
+            &VirtualPath::Physical(PathBuf::from("drives://"))
+        );
     }
 
     #[test]

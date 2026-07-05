@@ -10,7 +10,7 @@
 
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::itemviews::item_list_view::{
-    ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_TREE_EXPANSION_CHANGED,
+    ILVN_BACKSPACE, ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_TREE_EXPANSION_CHANGED,
     ILVN_TREE_SELECTION_CHANGED, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::windows::window_state::tree_controller::{
@@ -57,6 +57,25 @@ pub unsafe fn handle(
         Some(LRESULT(0))
     } else if code == ILVN_DROP {
         handle_drop(state, window);
+        Some(LRESULT(0))
+    } else if code == ILVN_BACKSPACE {
+        // ツリーフォーカス時の BackSpace はハイライト中の選択ノードの親へ移動する（#656）。
+        // current_path 基準ではなく選択ノード基準にすることで、未認証クラウドノード選択
+        // （ログイン確認だけで navigate しない）等で current_path と選択が乖離していても、
+        // ユーザーが見ているノードから正しく遡れる。親が無いトップノード（ホーム/ドライブ/
+        // ネットワーク/ごみ箱, cloud:// 見出し）では何もしない。
+        if let Some(selected) = TreeController::get_tree_selected_vpath(state)
+            && let Some(parent) = selected.parent()
+        {
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            PaneController::navigate_to_path(
+                state,
+                window,
+                active_idx,
+                parent,
+                selected.file_name(),
+            );
+        }
         Some(LRESULT(0))
     } else {
         None
@@ -281,7 +300,7 @@ pub(crate) fn confirm_login_if_needed(
 
 /// Dropbox ルートで未ログインならログイン確認を表示し、確認時はログインフローを起動する。
 /// 未ログイン（ナビゲートすべきでない）なら `true` を返す。
-fn confirm_dropbox_login_if_needed(
+pub(crate) fn confirm_dropbox_login_if_needed(
     state: &mut WindowState,
     window: windows::Win32::Foundation::HWND,
 ) -> bool {
@@ -316,7 +335,7 @@ fn confirm_dropbox_login_if_needed(
 /// Google Drive ルートで未ログインならログイン確認を表示し、確認時はログインフローを起動する。
 /// 未ログイン（ナビゲートすべきでない）なら `true` を返す。展開時 (`populate_tree_children`) の
 /// 挙動と揃えるため、未ログイン判定は `cloud_fs.google_drive()` の有無で行う。
-fn confirm_google_drive_login_if_needed(
+pub(crate) fn confirm_google_drive_login_if_needed(
     state: &mut WindowState,
     window: windows::Win32::Foundation::HWND,
 ) -> bool {
@@ -346,7 +365,7 @@ fn confirm_google_drive_login_if_needed(
 /// Box ルートで未ログインならログイン確認を表示し、確認時はログインフローを起動する。
 /// 未ログイン（ナビゲートすべきでない）なら `true` を返す。展開時 (`populate_tree_children`) の
 /// 挙動と揃えるため、未ログイン判定は `cloud_fs.box_storage()` の有無で行う。
-fn confirm_box_login_if_needed(
+pub(crate) fn confirm_box_login_if_needed(
     state: &mut WindowState,
     window: windows::Win32::Foundation::HWND,
 ) -> bool {

@@ -1650,22 +1650,20 @@ fn test_parent_archive_dot_internal_path() {
 
 #[test]
 fn test_parent_physical_drive_root() {
-    // C:\ の parent() は None ではなく Shell(PC フォルダ GUID) が返る
-    // → バックナビゲーションがドライブルートで止まらず PC フォルダへ遷移できることを保証
+    // C:\ の parent() は None ではなく「ドライブ」セクション（drives://, #656）が返る
+    // → バックナビゲーションがドライブルートで止まらずドライブ一覧へ遷移できることを保証
     let drive_root = VirtualPath::Physical(PathBuf::from("C:\\"));
     let parent = drive_root.parent();
     assert_eq!(
         parent,
-        Some(VirtualPath::Shell(
-            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string()
-        )),
-        "C:\\ の parent() は PC フォルダ (Shell GUID) を返す"
+        Some(VirtualPath::Physical(PathBuf::from("drives://"))),
+        "C:\\ の parent() は drives:// セクションを返す"
     );
-    // PC フォルダからは上に行けない（無限ループしない）
+    // drives:// からは上に行けない（無限ループしない）
     assert_eq!(
         parent.unwrap().parent(),
         None,
-        "Shell(PC GUID) の parent() は None"
+        "drives:// の parent() は None"
     );
 }
 
@@ -1861,6 +1859,63 @@ fn test_sharepoint_root_pseudo_path() {
     assert_eq!(VirtualPath::from_string(&canonical), root);
 }
 
+// #656: セクション疑似ルート（drives:// / cloud://）の正規化・表示・round-trip。
+#[test]
+fn test_section_pseudo_paths() {
+    for (raw, display) in [("drives://", "Drives"), ("cloud://", "Cloud Drives")] {
+        let root = VirtualPath::Physical(PathBuf::from(raw));
+
+        // normalize は `//` を畳まず疑似パスを保持する。
+        assert_eq!(root.normalize(), root);
+
+        // アドレスバーは英語フォールバック名（presentation 層で fl! 上書き）。
+        assert_eq!(root.address_bar_path(), display);
+
+        // to_canonical_url は file:// 化せず、from_string で復元できる（履歴 round-trip）。
+        let canonical = root.to_canonical_url();
+        assert_eq!(canonical, raw);
+        assert_eq!(VirtualPath::from_string(&canonical), root);
+
+        // 疑似ルートに親はない（PathBuf::parent() の Some("") に落ちない）。
+        assert_eq!(root.parent(), None);
+    }
+}
+
+// #656: 各クラウドサービスのルートの parent() はセクション階層（ツリー）と一致する。
+#[test]
+fn test_service_root_parents_point_to_cloud_section() {
+    let cloud = VirtualPath::Physical(PathBuf::from("cloud://"));
+    assert_eq!(
+        VirtualPath::Physical(PathBuf::from("sharepoint-root://")).parent(),
+        Some(cloud.clone())
+    );
+    assert_eq!(
+        VirtualPath::Physical(PathBuf::from("onedrive-root://")).parent(),
+        Some(cloud.clone())
+    );
+    assert_eq!(
+        VirtualPath::Physical(PathBuf::from(
+            "sharepoint-site://contoso.sharepoint.com/sites/Team"
+        ))
+        .parent(),
+        Some(VirtualPath::Physical(PathBuf::from("sharepoint-root://")))
+    );
+    assert_eq!(
+        VirtualPath::GoogleDrive {
+            segments: vec![("root".into(), "Google Drive".into())],
+        }
+        .parent(),
+        Some(cloud.clone())
+    );
+    assert_eq!(
+        VirtualPath::Dropbox {
+            url: "https://www.dropbox.com/home".to_string(),
+        }
+        .parent(),
+        Some(cloud)
+    );
+}
+
 #[test]
 fn test_sharepoint_site_pseudo_path() {
     let site = VirtualPath::Physical(PathBuf::from(
@@ -1954,8 +2009,11 @@ fn test_box_parent_and_file_name() {
             segments: vec![("0".to_string(), "Box".to_string())]
         }
     );
-    // ルートからは親に行けない
-    assert!(parent.parent().is_none());
+    // ルートの親は「クラウドドライブ」セクション（#656、ツリー階層と一致）
+    assert_eq!(
+        parent.parent(),
+        Some(VirtualPath::Physical(PathBuf::from("cloud://")))
+    );
 }
 
 #[test]

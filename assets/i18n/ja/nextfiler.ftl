@@ -44,6 +44,7 @@ omnibar-command-placeholder = コマンド
 omnibar-search-placeholder = 検索
 search-result-name = 検索: {$term}
 error-transfer-into-search = 検索結果へはコピー/移動できません
+error-drive-not-transferable = ドライブはコピーまたは移動できません
 
 # コマンドパレット（#42）のコマンド表示名
 cmd-file-open = 開く
@@ -344,12 +345,13 @@ settings-bookmarks-btn-add = 追加
 op-goto-title = 場所を指定して移動
 
 # シェル仮想フォルダーのフォールバック表示名
-shell-users-files = ユーザーのファイル
-shell-this-pc = PC
 shell-network = ネットワーク
 shell-recycle-bin = ごみ箱
 
 # ツリービューノードのラベル
+tree-home = ホーム
+tree-section-drives = ドライブ
+tree-section-cloud = クラウドドライブ
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
 tree-google-drive = Google Drive

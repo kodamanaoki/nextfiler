@@ -79,6 +79,12 @@ pub trait ListViewOperation {
     /// 非同期に解決された実アイコンを 1 行へ反映する（`WM_APP_ROLE_RESOLVED` 受信時）。
     /// `source_id` はモデルの安定 ID（差分で表示 index がずれても正しい行へ反映, #548）。
     fn apply_resolved_icon(&self, source_id: usize, icon: i32);
+    /// SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656）。同一リソースは
+    /// ビュー内でキャッシュされ 1 回だけ登録される。`apply_resolved_icon` でこの iIcon を
+    /// 行へ設定して使う。既定は未対応（-1）。
+    fn custom_icon_from_svg(&self, _res_id: u16) -> i32 {
+        -1
+    }
     /// 1 件のファイルシステム差分をモデル・選択・スクロール・解決アイコンへ反映する (#548)。
     /// フラットモデル以外や対象不在なら `None`。既定は no-op。
     fn apply_diff(&self, _diff: ListDiff) -> Option<ListDiffApplied> {
@@ -201,6 +207,11 @@ pub trait TreeViewOperation {
     fn root_nodes(&self) -> Vec<usize>;
     /// ノード `node` へ遅延取得した子を取り付け、取り付けた子ハンドル列（表示順）を返す。
     fn set_children(&self, node: usize, children: Vec<FileItem>) -> Vec<usize>;
+    /// `set_children` の固定順版（#656）。子を**与えた順序のまま**取り付け、以後もこのノードの
+    /// 子を並べ替えない（クラウドセクション配下のサービス固定配置用）。既定は `set_children` に委譲。
+    fn set_children_ordered(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
+        self.set_children(node, children)
+    }
     /// 展開済みノード `parent` へ子 `item` を 1 件追加し、そのハンドルを返す（既存子は保持）。
     fn append_child(&self, parent: usize, item: FileItem) -> Option<usize>;
     /// `parent` の子 `child` を取り除く（ツリー差分更新の REMOVED 用 #549）。除去できたら `true`。
@@ -234,6 +245,11 @@ pub trait TreeViewOperation {
     /// カスタムアイコン（クラウドルートの SVG 等）を描画用イメージリストへ追加し iIcon を返す。
     /// `apply_resolved_icon_for_node` でこの iIcon をノードへ設定して使う。失敗時は -1。
     fn add_custom_icon(&self, icon: HICON) -> i32;
+    /// SVG リソースをカスタムアイコンとして登録し iIcon を返す（#656）。同一リソースは
+    /// ビュー内でキャッシュされ 1 回だけ登録される（ツリー再構築で成長しない）。既定は -1。
+    fn custom_icon_from_svg(&self, _res_id: u16) -> i32 {
+        -1
+    }
     /// 展開され子取得待ちのノードハンドルを取り出す（`ILVN_EXPAND_NEEDED` 受信時）。
     fn take_pending_expand(&self) -> Option<usize>;
     /// 現在可視なノードハンドル列（ロール解決の対象収集に使う）。

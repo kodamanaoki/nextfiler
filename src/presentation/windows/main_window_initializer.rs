@@ -35,25 +35,109 @@ impl MainWindowInitializer {
         state.ui.tree_view_state.in_flight_expansions.clear();
         state.ui.tree_view_state.in_flight_role_jobs.clear();
 
-        // ルート 1 件分の仕様: 表示名・パス・VirtualPath・初期 iIcon・クラウド(SVG)か。
+        // ノード 1 件分の仕様: 表示名・パス・VirtualPath・初期 iIcon・
+        // アイコン確定済みでロール解決対象から外すか（SVG カスタム/疑似パス #477）。
         struct RootSpec {
             item: FileItem,
             vpath: VirtualPath,
             icon: i32,
-            is_cloud: bool,
+            resolved: bool,
         }
 
-        // シェルネームスペースのルート（各: parsing_name, フォールバック表示名）。
-        let shell_roots: [(&str, String); 4] = [
-            // {59031a47-...} は UsersFiles の有効なシェル名前空間 CLSID
-            (
-                "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}",
-                crate::fl!("shell-users-files"),
+        let mut specs: Vec<RootSpec> = Vec::new();
+
+        // 1) ホーム — UsersFiles シェルフォルダーを流用し、表示名は固定で「ホーム」（#656）。
+        //    {59031a47-...} は UsersFiles の有効なシェル名前空間 CLSID。
+        let home_parsing = crate::presentation::utils::HOME_PARSING_NAME;
+        specs.push(RootSpec {
+            item: FileItem::new(
+                crate::fl!("tree-home"),
+                std::path::PathBuf::from(home_parsing),
+                FileType::Directory,
+                0,
+                None,
+                0,
             ),
-            (
+            vpath: VirtualPath::Shell(home_parsing.to_string()),
+            icon: get_file_icon_index(std::path::Path::new(home_parsing)),
+            resolved: false,
+        });
+
+        // 2) ドライブ — セクション見出し（drives:// 疑似 FS）。旧「PC」ノードの置き換えで、
+        //    アイコンは PC シェルフォルダーのシステムアイコンを流用する。
+        let drives_idx = specs.len();
+        specs.push(RootSpec {
+            item: FileItem::new(
+                crate::fl!("tree-section-drives"),
+                std::path::PathBuf::from("drives://"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            vpath: VirtualPath::Physical(std::path::PathBuf::from("drives://")),
+            icon: get_file_icon_index(std::path::Path::new(
                 "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
-                crate::fl!("shell-this-pc"),
-            ),
+            )),
+            resolved: true,
+        });
+
+        // クラウドセクションの子。設定で有効化されたサービスのみ表示する（#639）。
+        // 認証状態は問わず、enabled なサービスは未ログインでも表示する。
+        let config = state
+            .services
+            .config_repository
+            .as_ref()
+            .map(|repo| repo.load())
+            .unwrap_or_default();
+
+        // SVG をカスタムアイコンとして追加する（ビュー内キャッシュ付き。再構築で成長しない）。
+        let load_cloud_icon = |res_id: u16| -> i32 { tv.custom_icon_from_svg(res_id) };
+        // クラウドサービスの定義（ラベル/ルートパス/SVG/有効判定）は cloud:// の合成
+        // リスティングと共有の単一ソース（cloud_services）から引く。
+        let cloud_children: Vec<RootSpec> =
+            crate::infrastructure::cloud_root_filesystem::cloud_services()
+                .iter()
+                .filter(|svc| (svc.enabled)(&config))
+                .map(|svc| RootSpec {
+                    item: FileItem::new(
+                        (svc.label)(),
+                        std::path::PathBuf::from(svc.root_path),
+                        FileType::Directory,
+                        0,
+                        None,
+                        0,
+                    ),
+                    vpath: (svc.root_vpath)(),
+                    icon: load_cloud_icon(svc.svg_res_id),
+                    resolved: true,
+                })
+                .collect();
+
+        // 3) クラウドドライブ — セクション見出し（cloud:// 疑似 FS）。
+        //    全サービス無効ならセクション自体を表示しない（#639 と整合）。
+        let cloud_idx = if cloud_children.is_empty() {
+            None
+        } else {
+            let idx = specs.len();
+            specs.push(RootSpec {
+                item: FileItem::new(
+                    crate::fl!("tree-section-cloud"),
+                    std::path::PathBuf::from("cloud://"),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: VirtualPath::Physical(std::path::PathBuf::from("cloud://")),
+                icon: load_cloud_icon(113),
+                resolved: true,
+            });
+            Some(idx)
+        };
+
+        // 4) ネットワーク / 5) ごみ箱 — 単独シェルノードのまま末尾配置。
+        let shell_tail_roots: [(&str, String); 2] = [
             (
                 "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}",
                 crate::fl!("shell-network"),
@@ -63,12 +147,7 @@ impl MainWindowInitializer {
                 crate::fl!("shell-recycle-bin"),
             ),
         ];
-
-        let this_pc_parsing = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
-        let mut specs: Vec<RootSpec> = Vec::new();
-        let mut this_pc_idx: Option<usize> = None;
-
-        for (parsing_name, fallback) in &shell_roots {
+        for (parsing_name, fallback) in &shell_tail_roots {
             let path = std::path::PathBuf::from(parsing_name);
             let display_name = state
                 .services
@@ -76,120 +155,11 @@ impl MainWindowInitializer {
                 .get_display_name(&path)
                 .unwrap_or_else(|| fallback.clone());
             let icon = get_file_icon_index(&path);
-            if *parsing_name == this_pc_parsing {
-                this_pc_idx = Some(specs.len());
-            }
             specs.push(RootSpec {
                 item: FileItem::new(display_name, path, FileType::Directory, 0, None, 0),
                 vpath: VirtualPath::Shell(parsing_name.to_string()),
                 icon,
-                is_cloud: false,
-            });
-        }
-
-        // クラウドルート。設定で有効化されたサービスのみ表示する（#639）。
-        // 認証状態は問わず、enabled なサービスは未ログインでも表示する。
-        // config 未設定（フィールド欠如）のサービスは有効扱い（既存ユーザーの後方互換）。
-        let config = state
-            .services
-            .config_repository
-            .as_ref()
-            .map(|repo| repo.load())
-            .unwrap_or_default();
-
-        // SVG をカスタムアイコンとして追加する。
-        let load_cloud_icon = |res_id: u16| -> i32 {
-            match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(res_id, 16, 16)
-            {
-                Ok(h_icon) => {
-                    let idx = tv.add_custom_icon(h_icon);
-                    unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
-                    }
-                    idx
-                }
-                Err(_) => -1,
-            }
-        };
-        if config.sharepoint_enabled() {
-            specs.push(RootSpec {
-                item: FileItem::new(
-                    crate::fl!("tree-sharepoint"),
-                    std::path::PathBuf::from("sharepoint-root://"),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ),
-                vpath: VirtualPath::Physical(std::path::PathBuf::from("sharepoint-root://")),
-                icon: load_cloud_icon(107),
-                is_cloud: true,
-            });
-        }
-        if config.onedrive_enabled() {
-            specs.push(RootSpec {
-                item: FileItem::new(
-                    crate::fl!("tree-onedrive"),
-                    std::path::PathBuf::from("onedrive-root://"),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ),
-                vpath: VirtualPath::Physical(std::path::PathBuf::from("onedrive-root://")),
-                icon: load_cloud_icon(108),
-                is_cloud: true,
-            });
-        }
-        if config.google_drive_enabled() {
-            specs.push(RootSpec {
-                item: FileItem::new(
-                    crate::fl!("tree-google-drive"),
-                    std::path::PathBuf::from("gdrive://root"),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ),
-                vpath: VirtualPath::GoogleDrive {
-                    segments: vec![("root".into(), "Google Drive".into())],
-                },
-                icon: load_cloud_icon(109),
-                is_cloud: true,
-            });
-        }
-        if config.dropbox_enabled() {
-            specs.push(RootSpec {
-                item: FileItem::new(
-                    crate::fl!("tree-dropbox"),
-                    std::path::PathBuf::from("https://www.dropbox.com/home"),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ),
-                vpath: VirtualPath::Dropbox {
-                    url: "https://www.dropbox.com/home".to_string(),
-                },
-                icon: load_cloud_icon(111),
-                is_cloud: true,
-            });
-        }
-        if config.box_enabled() {
-            specs.push(RootSpec {
-                item: FileItem::new(
-                    crate::fl!("tree-box"),
-                    std::path::PathBuf::from("box://0"),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                ),
-                vpath: VirtualPath::Box {
-                    segments: vec![("0".into(), "Box".into())],
-                },
-                icon: load_cloud_icon(112),
-                is_cloud: true,
+                resolved: false,
             });
         }
 
@@ -198,24 +168,28 @@ impl MainWindowInitializer {
         tv.set_model(Box::new(TreeItemModel::new(roots)));
         let root_handles = tv.root_nodes();
 
-        for (node, spec) in root_handles.iter().zip(specs.iter()) {
+        // ノード台帳登録の共通処理（ルート/セクション子で同一）。
+        let register = |state: &mut WindowState, node, spec: &RootSpec| {
             if spec.icon >= 0 {
-                tv.apply_resolved_icon_for_node(*node, spec.icon);
+                tv.apply_resolved_icon_for_node(node, spec.icon);
             }
             state
                 .ui
                 .tree_view_state
                 .item_map
-                .insert(*node, spec.vpath.clone());
-            // クラウドルートは SVG カスタムアイコン設定済みのためロール解決対象から外す (#477)。
-            if spec.is_cloud {
-                state.ui.tree_view_state.resolved_role_handles.insert(*node);
+                .insert(node, spec.vpath.clone());
+            // SVG カスタムアイコン設定済み・疑似パスのノードはロール解決対象から外す (#477)。
+            if spec.resolved {
+                state.ui.tree_view_state.resolved_role_handles.insert(node);
             }
+        };
+
+        for (node, spec) in root_handles.iter().zip(specs.iter()) {
+            register(state, *node, spec);
         }
 
-        // This PC の直下にドライブを展開済みで追加する。
-        if let Some(idx) = this_pc_idx
-            && let Some(&this_pc_node) = root_handles.get(idx)
+        // ドライブセクション直下にドライブを展開済みで追加する。
+        if let Some(&drives_node) = root_handles.get(drives_idx)
             && let Ok(drives) = state.services.file_system.list_drives()
         {
             let drive_items: Vec<FileItem> = drives
@@ -239,14 +213,28 @@ impl MainWindowInitializer {
                 .iter()
                 .map(|d| VirtualPath::Physical(std::path::PathBuf::from(d)))
                 .collect();
-            let handles = tv.set_children(this_pc_node, drive_items);
+            let handles = tv.set_children(drives_node, drive_items);
             for ((node, vpath), icon) in handles.iter().zip(drive_vpaths).zip(drive_icons) {
                 if icon >= 0 {
                     tv.apply_resolved_icon_for_node(*node, icon);
                 }
                 state.ui.tree_view_state.item_map.insert(*node, vpath);
             }
-            tv.expand_node(this_pc_node);
+            tv.expand_node(drives_node);
+        }
+
+        // クラウドセクション直下に有効サービスを展開済みで追加する。
+        if let Some(idx) = cloud_idx
+            && let Some(&cloud_node) = root_handles.get(idx)
+        {
+            let items: Vec<FileItem> = cloud_children.iter().map(|s| s.item.clone()).collect();
+            // サービスの固定配置（SharePoint→OneDrive→GD→Dropbox→Box）を保つため
+            // 名前ソートしない固定順で取り付ける（#656）。
+            let handles = tv.set_children_ordered(cloud_node, items);
+            for (node, spec) in handles.iter().zip(cloud_children.iter()) {
+                register(state, *node, spec);
+            }
+            tv.expand_node(cloud_node);
         }
     }
 
@@ -402,13 +390,15 @@ impl MainWindowInitializer {
         // 投入すると HWND=0 で破棄されてしまうため、WM_CREATE 内のここでは
         // `list_current` で同期取得して直接描画する。以降のナビゲーションは非同期。
         for pane_index in 0..state.ui.pane_manager.panes.len() {
-            let items = state.ui.pane_manager.panes[pane_index]
-                .active_tab()
-                .navigator
-                .list_current()
-                .unwrap_or_default();
-            // 初期同期表示は list_current（collect_directory）で未整列のため presorted=false。
-            let _ = PaneController::apply_items_to_pane(state, pane_index, items, None, false);
+            let tab = state.ui.pane_manager.panes[pane_index].active_tab();
+            let items = tab.navigator.list_current().unwrap_or_default();
+            // 初期同期表示は list_current（collect_directory）で未整列のため通常は
+            // presorted=false（apply_items_to_pane 側で表示順ソート）。ただし固定配置の
+            // 合成リスティング（drives:// / cloud://, #656）は FS が既に意図した並びで返す
+            // ため、preserves_listing_order な FS のときは再ソートを抑止する（セッション
+            // 復元でこれらを表示中だと初回フレームだけ並びが崩れるのを防ぐ）。
+            let presorted = tab.navigator.get_current_fs().preserves_listing_order();
+            let _ = PaneController::apply_items_to_pane(state, pane_index, items, None, presorted);
         }
 
         // 初期選択のために同期をリクエスト

@@ -47,6 +47,17 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
         match path {
             VirtualPath::Physical(p) => {
                 let path_str = p.to_string_lossy();
+                // セクション疑似ルート（#656）は実パス解決できずフォルダーアイコンに
+                // 落ちるため、ツリーのセクションノードと同じアイコンを使う。
+                if path_str == "drives://" {
+                    // 「ドライブ」は PC シェルフォルダーのアイコンを流用（ツリーと同一）。
+                    return get_tab_icon(&VirtualPath::Shell(
+                        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string(),
+                    ));
+                }
+                if path_str == "cloud://" {
+                    return load_svg_icon_or_stock(113, SIID_MYNETWORK);
+                }
                 let path_hstring = windows::core::HSTRING::from(path_str.as_ref());
                 // 実パスから本来のアイコンを取得する。
                 // ドライブルート (C:\) はドライブアイコン、通常フォルダーはフォルダーアイコンになる。

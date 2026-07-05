@@ -72,14 +72,8 @@ impl TreeController {
                 temp_path = parent;
             }
 
-            // ドライブ（物理パスのルート）の場合、「このPC」を親として追加する
-            if let VirtualPath::Physical(p) = &temp_path
-                && p.parent().is_none()
-            {
-                let pc_vpath =
-                    VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
-                paths_to_expand.push(pc_vpath);
-            }
+            // ドライブ（物理パスのルート）の親は parent() が「ドライブ」セクション
+            // （drives://, #656）を返すため、上の親辿りで自動的に含まれる。
 
             // SharePoint パスの場合は sharepoint-root:// と（通常サイトなら）サイトノードを親として追加する
             if matches!(current_vpath, VirtualPath::SharePoint { .. }) {
@@ -115,6 +109,25 @@ impl TreeController {
                 paths_to_expand.push(VirtualPath::Box {
                     segments: vec![("0".into(), "Box".into())],
                 });
+            }
+
+            // クラウド配下は「クラウドドライブ」セクション見出し（cloud://, #656）も
+            // 展開対象に含める（reverse 後に先頭＝最上位祖先になる）。
+            let is_cloud_path = matches!(
+                current_vpath,
+                VirtualPath::SharePoint { .. }
+                    | VirtualPath::OneDrive { .. }
+                    | VirtualPath::GoogleDrive { .. }
+                    | VirtualPath::Dropbox { .. }
+                    | VirtualPath::Box { .. }
+            ) || matches!(&current_vpath, VirtualPath::Physical(p) if {
+                let s = p.to_string_lossy();
+                s == SHAREPOINT_ROOT_PATH
+                    || s.starts_with(SHAREPOINT_SITE_PREFIX)
+                    || s == ONEDRIVE_ROOT_PATH
+            });
+            if is_cloud_path {
+                paths_to_expand.push(VirtualPath::Physical(PathBuf::from("cloud://")));
             }
 
             paths_to_expand.reverse();
@@ -162,14 +175,6 @@ impl TreeController {
                                 Self::populate_sharepoint_site_children(state, h_site, &site_url);
                             }
                         }
-                    }
-
-                    // 特別に「このPC」の子供としてドライブ（C:\等）を探すケースを考慮
-                    let pc_vpath =
-                        VirtualPath::Shell("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string());
-                    if let Some(h_pc) = Self::find_tree_item_by_virtual_path(state, &pc_vpath) {
-                        Self::populate_tree_children(state, hwnd, h_pc, &pc_vpath.to_path_buf());
-                        async_load_triggered = true;
                     }
 
                     // 非同期読み込み中のため、子はまだ挿入されていない。
@@ -284,6 +289,26 @@ impl TreeController {
     ) {
         // SharePoint 親ノードは登録済みサイトを同期的に展開する
         let path_str = path.to_string_lossy();
+        // セクション疑似ルート（#656）は対応する疑似 FS で列挙する。ローカル FS へ流すと
+        // 列挙エラー → 空 Vec の set_children でプリセット済みの子が全消去される。
+        if path_str == crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH {
+            let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(
+                crate::infrastructure::drives_root_filesystem::DrivesRootFileSystem::new(
+                    state.services.file_system.clone(),
+                ),
+            );
+            Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
+            return;
+        }
+        if path_str == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH {
+            let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(
+                crate::infrastructure::cloud_root_filesystem::CloudRootFileSystem::new(
+                    state.services.cloud_fs.config_store(),
+                ),
+            );
+            Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
+            return;
+        }
         if path_str == SHAREPOINT_ROOT_PATH {
             Self::populate_sharepoint_root_children(state, hwnd, h_item);
             return;

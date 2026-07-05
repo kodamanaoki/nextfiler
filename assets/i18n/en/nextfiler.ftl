@@ -44,6 +44,7 @@ omnibar-command-placeholder = Command
 omnibar-search-placeholder = Search
 search-result-name = Search: {$term}
 error-transfer-into-search = Cannot copy or move items into search results
+error-drive-not-transferable = Drives cannot be copied or moved
 
 # Command palette (#42) command display names
 cmd-file-open = Open
@@ -344,12 +345,13 @@ settings-bookmarks-btn-add = Add
 op-goto-title = Go to Location
 
 # Shell virtual folder fallback display names
-shell-users-files = User's Files
-shell-this-pc = This PC
 shell-network = Network
 shell-recycle-bin = Recycle Bin
 
 # Tree view node labels
+tree-home = Home
+tree-section-drives = Drives
+tree-section-cloud = Cloud Drives
 tree-sharepoint = SharePoint
 tree-onedrive = OneDrive
 tree-google-drive = Google Drive

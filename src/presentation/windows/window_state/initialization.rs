@@ -76,6 +76,9 @@ impl WindowState {
         // SharePoint トップ／サイトノードの ListView 合成リスティング（#609）で配下の
         // サイト/ライブラリを列挙するため、登録フォルダー管理を共有ホルダーへ投入する。
         cloud_fs.set_registered_folder_manager(registered_folder_manager.clone());
+        // クラウドセクション（cloud://）の ListView 合成リスティング（#656）で有効
+        // サービスを判定するため、設定ストアを共有ホルダーへ投入する。
+        cloud_fs.set_config_store(config_store.clone());
 
         // ... (existing pane initialization logic)
         let start_path = config

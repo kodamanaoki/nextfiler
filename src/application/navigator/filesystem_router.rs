@@ -158,6 +158,32 @@ impl FileSystemRouter {
                 ))
             }
 
+            VirtualPath::Physical(p)
+                if p.to_string_lossy()
+                    == crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH =>
+            {
+                // 「ドライブ」セクション見出し（`drives://`）はローカルドライブ一覧を
+                // 束ねる合成ビュー（#656）。ドライブ構成は随時変わり得るため毎回構築する。
+                Ok(Arc::new(
+                    crate::infrastructure::drives_root_filesystem::DrivesRootFileSystem::new(
+                        self.local_fs.clone(),
+                    ),
+                ))
+            }
+
+            VirtualPath::Physical(p)
+                if p.to_string_lossy()
+                    == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH =>
+            {
+                // 「クラウドドライブ」セクション見出し（`cloud://`）は有効クラウドサービスを
+                // 束ねる合成ビュー（#656）。有効/無効は設定で随時変わるため毎回構築する。
+                Ok(Arc::new(
+                    crate::infrastructure::cloud_root_filesystem::CloudRootFileSystem::new(
+                        self.cloud_fs.config_store(),
+                    ),
+                ))
+            }
+
             VirtualPath::Physical(_) => Ok(self.local_fs.clone()),
 
             VirtualPath::Search { base, query } => {
@@ -515,6 +541,39 @@ mod tests {
         let path = VirtualPath::Physical(PathBuf::from("C:\\Users"));
         let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
         assert!(Arc::ptr_eq(&result, &local));
+    }
+
+    // ─── セクション疑似ルート（#656） ─────────────────────────────────────
+
+    #[test]
+    fn drives_root_returns_pseudo_fs_listing_local_drives() {
+        use crate::domain::file_system::collect_directory;
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::Physical(PathBuf::from("drives://"));
+        let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
+        // local_fs そのものではなく疑似 FS が返り、ローカルドライブを列挙する。
+        assert!(!Arc::ptr_eq(&result, &local));
+        let items = collect_directory(result.as_ref(), Path::new("drives://")).unwrap();
+        // 名前はボリュームラベル付きシェル表示名（環境依存）のためパスで検証する。
+        let paths: Vec<String> = items
+            .iter()
+            .map(|i| i.path.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(paths, vec!["C:\\"]);
+    }
+
+    #[test]
+    fn cloud_root_returns_pseudo_fs_empty_without_config() {
+        use crate::domain::file_system::collect_directory;
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::Physical(PathBuf::from("cloud://"));
+        let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
+        assert!(!Arc::ptr_eq(&result, &local));
+        // ConfigStore 未投入＝既定設定（全サービス無効、#639）は空リスティング。
+        let items = collect_directory(result.as_ref(), Path::new("cloud://")).unwrap();
+        assert!(items.is_empty());
     }
 
     // ─── Shell ────────────────────────────────────────────────────────────

@@ -88,6 +88,13 @@ impl Tab {
     }
 
     pub fn get_name(&self) -> String {
+        // ホーム/セクションノード（#656）はツリーと同じ固定ローカライズ名を使う
+        // （シェルの表示名だとホームがユーザー名になり不一致になる）。
+        if let Some(name) =
+            crate::presentation::utils::section_display_name(self.navigator.get_current_path())
+        {
+            return name;
+        }
         self.navigator.get_display_name()
     }
 }
