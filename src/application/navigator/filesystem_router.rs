@@ -184,6 +184,19 @@ impl FileSystemRouter {
                 ))
             }
 
+            VirtualPath::Physical(p)
+                if p.to_string_lossy()
+                    == crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH =>
+            {
+                // 「ピン留め」セクション見出し（`pinned://`）はユーザーがピン留めした
+                // フォルダー一覧を束ねる合成ビュー（#657）。ピンは随時変わり得るため毎回構築する。
+                Ok(Arc::new(
+                    crate::infrastructure::pinned_root_filesystem::PinnedRootFileSystem::new(
+                        self.cloud_fs.pinned_folder_manager(),
+                    ),
+                ))
+            }
+
             VirtualPath::Physical(_) => Ok(self.local_fs.clone()),
 
             VirtualPath::Search { base, query } => {

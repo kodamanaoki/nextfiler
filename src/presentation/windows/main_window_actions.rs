@@ -64,6 +64,7 @@ impl MainWindowActions {
                 let mut has_selection = false;
                 let mut selected_is_dir = false;
                 let mut selected_is_registered = false;
+                let mut selected_is_pinned = false;
                 if let Some(lv) = &state.ui.pane_manager.panes[idx].active_tab().list_view
                     && let Some(index) = lv.get_focused_item_index()
                     && index >= 0
@@ -73,16 +74,24 @@ impl MainWindowActions {
                         && item.file_type == crate::domain::FileType::Directory
                     {
                         selected_is_dir = true;
-                        let item_path = state.ui.pane_manager.panes[idx]
-                            .get_current_path()
-                            .join(&item.name)
-                            .to_canonical_url();
+                        let current = state.ui.pane_manager.panes[idx].get_current_path();
+                        // ピン一覧表示中（pinned://）は item.path が既に正規 URL、それ以外は結合。
+                        let item_path = if crate::presentation::utils::is_pinned_root(current) {
+                            item.path.to_string_lossy().to_string()
+                        } else {
+                            current.join(&item.name).to_canonical_url()
+                        };
                         selected_is_registered = state
                             .services
                             .registered_folder_manager
                             .get()
                             .iter()
                             .any(|f| f.path == item_path);
+                        selected_is_pinned = state
+                            .services
+                            .cloud_fs
+                            .pinned_folder_manager()
+                            .is_some_and(|m| m.contains(&item_path));
                     }
                 }
 
@@ -120,14 +129,20 @@ impl MainWindowActions {
                                 &crate::fl!("menu-file-properties"),
                             );
                         if selected_is_dir && !is_in_recycle_bin {
-                            let label = if selected_is_registered {
+                            let reg_label = if selected_is_registered {
                                 crate::fl!("menu-unregister-folder")
                             } else {
                                 crate::fl!("menu-register-folder")
                             };
+                            let pin_label = if selected_is_pinned {
+                                crate::fl!("menu-pin-remove")
+                            } else {
+                                crate::fl!("menu-pin-add")
+                            };
                             builder
                                 .add_separator()
-                                .add_item(menu::IDM_TOGGLE_REGISTERED_FOLDER_ITEM, &label)
+                                .add_item(menu::IDM_TOGGLE_REGISTERED_FOLDER_ITEM, &reg_label)
+                                .add_item(menu::IDM_TOGGLE_PINNED_ITEM, &pin_label)
                         } else {
                             builder
                         }
@@ -157,23 +172,43 @@ impl MainWindowActions {
                 }
             }
 
-            // ツリービュー右クリック: クラウドルートノードなら「接続先の管理」を表示
+            // ツリービュー右クリック: ピンノードなら「ピン留めを解除」、クラウドルートなら
+            // 「接続先の管理」を表示する。
             if active_pane_idx.is_none()
                 && let Some(tv) = &state.ui.tree_view_state.view
                 && tv.get_handle() == hwnd_target
+                && let Some(node) = tv.selected_node()
+                && let Some(vpath) = state.ui.tree_view_state.item_map.get(&node).cloned()
             {
                 // ItemListView は右クリック (WM_RBUTTONDOWN) で既にカーソル下のノードを
                 // 単独選択しているため、選択ノードをそのまま対象にする。
                 let mut screen_pt = POINT::default();
                 let _ = GetCursorPos(&mut screen_pt);
-                if let Some(node) = tv.selected_node()
-                    && let Some(vpath) = state.ui.tree_view_state.item_map.get(&node)
-                    && is_cloud_root_vpath(vpath)
-                {
+
+                // ピンノード判定は vpath ではなく構造で行う（クラウドサービスルートを
+                // ピン留めした場合に vpath が衝突しても、pinned:// セクション直下かで区別する）。
+                let is_pin_node = tv.root_nodes().iter().any(|&r| {
+                    state
+                        .ui
+                        .tree_view_state
+                        .item_map
+                        .get(&r)
+                        .is_some_and(crate::presentation::utils::is_pinned_root)
+                        && tv.node_children(r).contains(&node)
+                });
+
+                let menu_item: Option<(usize, String)> = if is_pin_node {
+                    Some((menu::IDM_UNPIN, crate::fl!("menu-pin-remove")))
+                } else if is_cloud_root_vpath(&vpath) {
+                    Some((menu::IDM_CLOUD_MANAGE, crate::fl!("menu-cloud-manage")))
+                } else {
+                    None
+                };
+
+                if let Some((cmd_id, label)) = menu_item {
                     use crate::presentation::components::menu_builder::MenuBuilder;
                     if let Ok(builder) = MenuBuilder::new_popup() {
-                        let builder = builder
-                            .add_item(menu::IDM_CLOUD_MANAGE, &crate::fl!("menu-cloud-manage"));
+                        let builder = builder.add_item(cmd_id, &label);
                         if let Ok(cmd) = builder.show_popup(hwnd_target, screen_pt.x, screen_pt.y) {
                             let _ = DestroyMenu(builder.build());
                             if cmd != 0 {

@@ -239,6 +239,26 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
                 );
                 return;
             }
+            // ピン留めセクションの合成リスティング（#657）。current が pinned:// のとき、
+            // 項目は各ピンの実体（ローカル/クラウド）で `item.path` は正規 URL 文字列。
+            // 通常の join 経路では解決できないため from_string で直接ナビゲートする。
+            let is_pinned_root = crate::presentation::utils::is_pinned_root(
+                state.ui.pane_manager.panes[active_idx]
+                    .active_tab()
+                    .navigator
+                    .get_current_path(),
+            );
+            if is_pinned_root {
+                let target = VirtualPath::from_string(&item.path.to_string_lossy());
+                PaneController::navigate_to_path(
+                    state,
+                    window,
+                    active_idx,
+                    target,
+                    Some(String::new()),
+                );
+                return;
+            }
             // クラウドセクションの合成リスティング（#656）。current が cloud:// のとき、
             // 項目は各サービスのルート（疑似ルート/実 URL/ID ベース）。通常の join 経路
             // では解決できないため from_string で直接ナビゲートし、未ログインサービスは

@@ -101,6 +101,16 @@ impl FileOpsHandler {
             return Some(LRESULT(0));
         }
 
+        if id_val == menu::IDM_TOGGLE_PINNED_ITEM {
+            FileOperationController::handle_toggle_pinned_item(state, window);
+            return Some(LRESULT(0));
+        }
+
+        if id_val == menu::IDM_UNPIN {
+            FileOperationController::handle_unpin_tree_node(state, window);
+            return Some(LRESULT(0));
+        }
+
         if id_val == menu::IDM_EDIT_RESTORE {
             FileOperationController::handle_restore_items(state, window);
             return Some(LRESULT(0));

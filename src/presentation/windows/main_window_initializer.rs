@@ -63,6 +63,54 @@ impl MainWindowInitializer {
             resolved: false,
         });
 
+        // SVG をカスタムアイコンとして追加する（ビュー内キャッシュ付き。再構築で成長しない）。
+        // ピン留め見出し（114）・クラウド見出し/サービス（113/107-112）で共用する。
+        let load_cloud_icon = |res_id: u16| -> i32 { tv.custom_icon_from_svg(res_id) };
+
+        // 1.5) ピン留め — セクション見出し（pinned:// 疑似 FS, #657）。ホーム直下に配置。
+        //    ピンが 0 件でも見出しは常時表示する（Files.app の Favorites と同じ主要セクション扱い）。
+        //    配下は各ピンの実体（ローカル/クラウド）。サービスルートのピンはブランド SVG、
+        //    それ以外は通常フォルダーとしてロール解決（resolved=false）に委ねる。
+        let pinned_children: Vec<RootSpec> = state
+            .services
+            .cloud_fs
+            .pinned_folder_manager()
+            .map(|mgr| mgr.get())
+            .unwrap_or_default()
+            .iter()
+            .map(|folder| {
+                let vpath = VirtualPath::from_string(&folder.path);
+                let name =
+                    crate::infrastructure::pinned_root_filesystem::pinned_display_name(folder);
+                let (icon, resolved) =
+                    match crate::infrastructure::cloud_root_filesystem::service_svg_id(&folder.path)
+                    {
+                        Some(res_id) => (load_cloud_icon(res_id), true),
+                        None => (get_file_icon_index(&vpath.to_path_buf()), false),
+                    };
+                RootSpec {
+                    item: FileItem::new(name, vpath.to_path_buf(), FileType::Directory, 0, None, 0),
+                    vpath,
+                    icon,
+                    resolved,
+                }
+            })
+            .collect();
+        let pinned_idx = specs.len();
+        specs.push(RootSpec {
+            item: FileItem::new(
+                crate::fl!("tree-section-pinned"),
+                std::path::PathBuf::from("pinned://"),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            ),
+            vpath: VirtualPath::Physical(std::path::PathBuf::from("pinned://")),
+            icon: load_cloud_icon(114),
+            resolved: true,
+        });
+
         // 2) ドライブ — セクション見出し（drives:// 疑似 FS）。旧「PC」ノードの置き換えで、
         //    アイコンは PC シェルフォルダーのシステムアイコンを流用する。
         let drives_idx = specs.len();
@@ -91,8 +139,6 @@ impl MainWindowInitializer {
             .map(|repo| repo.load())
             .unwrap_or_default();
 
-        // SVG をカスタムアイコンとして追加する（ビュー内キャッシュ付き。再構築で成長しない）。
-        let load_cloud_icon = |res_id: u16| -> i32 { tv.custom_icon_from_svg(res_id) };
         // クラウドサービスの定義（ラベル/ルートパス/SVG/有効判定）は cloud:// の合成
         // リスティングと共有の単一ソース（cloud_services）から引く。
         let cloud_children: Vec<RootSpec> =
@@ -221,6 +267,19 @@ impl MainWindowInitializer {
                 state.ui.tree_view_state.item_map.insert(*node, vpath);
             }
             tv.expand_node(drives_node);
+        }
+
+        // ピン留めセクション直下にピンを config 順で展開済みで追加する（#657）。
+        // 名前ソートせず挿入順を保つ（set_children_ordered）。各ピンノードは通常フォルダーと
+        // 同じく展開・ナビゲート可能で、ロール解決対象（resolved=false のもの）はアイコンが
+        // 非同期解決される。
+        if let Some(&pinned_node) = root_handles.get(pinned_idx) {
+            let items: Vec<FileItem> = pinned_children.iter().map(|s| s.item.clone()).collect();
+            let handles = tv.set_children_ordered(pinned_node, items);
+            for (node, spec) in handles.iter().zip(pinned_children.iter()) {
+                register(state, *node, spec);
+            }
+            tv.expand_node(pinned_node);
         }
 
         // クラウドセクション直下に有効サービスを展開済みで追加する。

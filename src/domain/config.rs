@@ -75,6 +75,15 @@ pub struct AppConfig {
     #[serde(rename = "box")]
     pub box_storage: Option<BoxConfig>,
     pub registered_folders: Option<Vec<RegisteredFolder>>,
+    /// 左ペイン「ピン留め」セクション（#657）のピン一覧。`registered_folders`（登録フォルダー
+    /// 機能）とは独立した別管理で、Explorer のクイックアクセスとも非連動。`VirtualPath` の
+    /// 正規 URL 文字列でパスを保持するため、クラウドパス（`gdrive://` 等）もピン留めできる。
+    ///
+    /// `None`（キー未存在）は「一度も初期化されていない」状態で、初回起動時に既定セット
+    /// （デスクトップ/ダウンロード/ドキュメント）を seed する。`Some([])`（空リスト）は
+    /// ユーザーが全ピンを解除した状態で、再 seed しない（両者を区別するため保存時は空でも
+    /// `Some([])` を書き出す）。
+    pub pinned_folders: Option<Vec<RegisteredFolder>>,
     /// ZIP のエントリ名復号に使う Windows コードページ番号。
     ///
     /// ZIP 仕様は UTF-8 フラグ未設定時のファイル名エンコーディングを規定しておらず、
@@ -381,6 +390,36 @@ mod tests {
             .registered_folders
             .expect("registered_folders should be present");
         assert_eq!(folders[0].path, "D:\\data");
+    }
+
+    #[test]
+    fn test_pinned_folders_toml_roundtrip() {
+        // ピン留め（#657）が registered_folders と独立して TOML 往復できることを確認する。
+        let mut labeled = RegisteredFolder::new("gdrive://root".to_string());
+        labeled.label = Some("マイドライブ".to_string());
+        let config = AppConfig {
+            pinned_folders: Some(vec![
+                RegisteredFolder::new("C:\\Users\\foo\\Desktop".to_string()),
+                labeled,
+            ]),
+            ..Default::default()
+        };
+        let loaded = roundtrip(config);
+        let pins = loaded
+            .pinned_folders
+            .expect("pinned_folders should be present");
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins[0].path, "C:\\Users\\foo\\Desktop");
+        assert_eq!(pins[1].path, "gdrive://root");
+        assert_eq!(pins[1].label, Some("マイドライブ".to_string()));
+        // registered_folders とは別フィールドで、混線しない。
+        assert!(loaded.registered_folders.is_none());
+    }
+
+    #[test]
+    fn test_pinned_folders_default_is_none() {
+        // 既定（未初期化）は None。初回 seed 判定の基準になる。
+        assert!(AppConfig::default().pinned_folders.is_none());
     }
 
     #[test]

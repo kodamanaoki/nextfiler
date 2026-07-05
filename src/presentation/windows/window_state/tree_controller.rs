@@ -309,6 +309,15 @@ impl TreeController {
             Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
             return;
         }
+        if path_str == crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH {
+            let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(
+                crate::infrastructure::pinned_root_filesystem::PinnedRootFileSystem::new(
+                    state.services.cloud_fs.pinned_folder_manager(),
+                ),
+            );
+            Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
+            return;
+        }
         if path_str == SHAREPOINT_ROOT_PATH {
             Self::populate_sharepoint_root_children(state, hwnd, h_item);
             return;

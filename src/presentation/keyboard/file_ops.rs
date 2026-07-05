@@ -21,6 +21,9 @@ impl KeyboardHandler {
             KEY_M => {
                 FileOperationController::handle_transfer_to_registered_folder(state, window, true)
             }
+            // Shift+P: カレントフォルダーをピン留めにトグル（#657）。Q=登録フォルダーと対になる。
+            // ここで捕捉しないと素の P（圧縮）へフォールスルーしてしまうため、明示的に処理する。
+            KEY_P => FileOperationController::handle_toggle_pinned_folder(state, window),
             _ => return None,
         }
         Some(LRESULT(0))

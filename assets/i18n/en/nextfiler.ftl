@@ -1,9 +1,13 @@
 menu-file = File(&F)
 menu-register-folder = Add to Bookmarks(&B)
 menu-unregister-folder = Remove from Bookmarks(&B)
+menu-pin-add = Pin to Sidebar(&P)
+menu-pin-remove = Remove Pin(&P)
 menu-show-registered-folders = Bookmarks(&L)
 toast-folder-registered = Added to bookmarks
 toast-folder-unregistered = Removed from bookmarks
+toast-pinned-added = Pinned to sidebar
+toast-pinned-removed = Pin removed
 toast-no-registered-folders = No registered folders
 toast-undo-nothing = Nothing left to undo
 toast-redo-nothing = Nothing left to redo
@@ -350,6 +354,7 @@ shell-recycle-bin = Recycle Bin
 
 # Tree view node labels
 tree-home = Home
+tree-section-pinned = Pinned
 tree-section-drives = Drives
 tree-section-cloud = Cloud Drives
 tree-sharepoint = SharePoint

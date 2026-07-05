@@ -1,6 +1,7 @@
 mod context;
 mod folder_registration;
 mod operations;
+mod pin;
 
 use super::file_operation_logic::FileOperationLogic;
 use super::undo_controller::UndoController;

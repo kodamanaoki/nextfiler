@@ -261,6 +261,12 @@ impl LayoutController {
                 Some(folders)
             };
 
+            // Save pinned folders (#657)。空でも Some([]) を書き出して「全解除状態」を保持し、
+            // 次回起動で既定セットが再 seed されないようにする（None＝未初期化と区別する）。
+            if let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() {
+                config.pinned_folders = Some(mgr.to_vec());
+            }
+
             if let Err(e) = repo.save(&config) {
                 log::error!("Failed to save config: {:?}", e);
             }

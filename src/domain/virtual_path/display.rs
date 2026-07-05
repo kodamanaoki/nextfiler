@@ -156,6 +156,9 @@ impl VirtualPathDisplay for VirtualPath {
                 }
                 // セクション疑似ルート（#656）。presentation 層がローカライズ名で
                 // 上書きするため、ここは英語フォールバックのみ返す。
+                if s == "pinned://" {
+                    return "Pinned".to_string();
+                }
                 if s == "drives://" {
                     return "Drives".to_string();
                 }
