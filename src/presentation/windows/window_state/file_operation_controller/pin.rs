@@ -6,6 +6,7 @@
 
 use super::FileOperationController;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
+use crate::presentation::windows::window_state::pane_controller::PaneController;
 use crate::presentation::windows::window_state::state::WindowState;
 use crate::presentation::windows::window_state::tree_controller::TreeController;
 use windows::Win32::Foundation::HWND;
@@ -31,7 +32,9 @@ impl FileOperationController {
     pub fn handle_toggle_pinned_item(state: &mut WindowState, _window: HWND) {
         let active_idx = state.ui.pane_manager.active_pane_index;
 
-        let Some(path_str) = pinned_target_for_selection(state, active_idx) else {
+        // フォーカス項目の正規 URL（pinned:// 一覧・GD/Box 一覧の ID 対応, #657 レビュー）。
+        // メニューラベル判定（main_window_actions）と同一の導出で、表示と動作を一致させる。
+        let Some(path_str) = PaneController::focused_dir_canonical_url(state, active_idx) else {
             LayoutController::restore_focus(state);
             return;
         };
@@ -60,6 +63,7 @@ impl FileOperationController {
         if mgr.remove(&path_str) {
             persist_pins(state);
             TreeController::remove_pin_from_tree(state, &path_str);
+            refresh_pinned_listings(state);
             show_pin_toast(state, false);
         }
     }
@@ -83,7 +87,26 @@ impl FileOperationController {
         } else {
             TreeController::remove_pin_from_tree(state, &path_str);
         }
+        refresh_pinned_listings(state);
         show_pin_toast(state, added);
+    }
+}
+
+/// `pinned://` を表示中のペインを再列挙する（#657 レビュー）。
+///
+/// ピン一覧は疑似 FS の合成ビューでファイル監視が効かない（`pinned://` は絶対パスでないため
+/// watcher 登録対象外）ので、追加/解除のたびにツリーの差分更新と同時に ListView 側も
+/// 明示的に追従させる。
+fn refresh_pinned_listings(state: &mut WindowState) {
+    let targets: Vec<usize> = (0..state.ui.pane_manager.panes.len())
+        .filter(|&i| {
+            crate::presentation::utils::is_pinned_root(
+                state.ui.pane_manager.panes[i].get_current_path(),
+            )
+        })
+        .collect();
+    for i in targets {
+        let _ = PaneController::refresh_pane(state, i, None);
     }
 }
 
@@ -94,26 +117,6 @@ fn is_pinnable(vpath: &crate::domain::virtual_path::VirtualPath) -> bool {
         && !utils::is_pinned_root(vpath)
         && !utils::is_drives_root(vpath)
         && !utils::is_cloud_root(vpath)
-}
-
-/// 現在の選択（またはピン一覧表示中のピン）からトグル対象の正規 URL を求める。
-fn pinned_target_for_selection(state: &WindowState, active_idx: usize) -> Option<String> {
-    let tab = state.ui.pane_manager.panes[active_idx].active_tab();
-    let lv = tab.list_view.as_ref()?;
-    let index = lv.get_focused_item_index()?;
-    let item = lv.item_at(index as usize)?;
-    if item.file_type != crate::domain::FileType::Directory {
-        return None;
-    }
-    let current = state.ui.pane_manager.panes[active_idx].get_current_path();
-    // ピン一覧表示中（pinned://）は item.path が既に正規 URL。それ以外はカレント+名前を結合。
-    if crate::presentation::utils::is_pinned_root(current) {
-        return Some(item.path.to_string_lossy().to_string());
-    }
-    if !is_pinnable(current) {
-        return None;
-    }
-    Some(current.join(&item.name).to_canonical_url())
 }
 
 /// ピン一覧を config へ即保存する（クラッシュ耐性・登録フォルダーと同じ即時保存方針）。

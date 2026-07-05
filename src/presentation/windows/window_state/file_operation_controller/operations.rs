@@ -337,6 +337,28 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
+    /// アクティブペインを転送ソース FS として解決する（#657 レビュー）。
+    ///
+    /// `pinned://` 一覧の項目は実フォルダーへのピンで、ペインの現在 FS
+    /// （読み取り専用の `PinnedRootFileSystem`）をソースにすると `get_item` /
+    /// 再帰列挙が必ず失敗する。ローカルピン（全項目が絶対パス）はローカル FS へ
+    /// 付け替えて転送を機能させ、クラウドピンを含む場合は `None`（合成一覧から
+    /// 直接は転送できない）。通常のペインは現在 FS をそのまま返す。
+    fn transfer_source_fs(
+        state: &WindowState,
+        paths: &[PathBuf],
+    ) -> Option<std::sync::Arc<dyn crate::domain::FileSystem>> {
+        let active_index = state.ui.pane_manager.active_pane_index;
+        let current = state.ui.pane_manager.panes[active_index].get_current_path();
+        if crate::presentation::utils::is_pinned_root(current) {
+            if paths.iter().all(|p| p.is_absolute()) {
+                return Some(state.services.file_system.clone());
+            }
+            return None;
+        }
+        Some(state.ui.pane_manager.panes[active_index].get_current_fs())
+    }
+
     pub fn handle_transfer_paths(state: &mut WindowState, window: HWND, is_move: bool) {
         // 進捗ダイアログに実名を出すため、パスだけでなく表示名も取得する（#467）。
         let items = Self::get_selected_items(state);
@@ -363,7 +385,16 @@ impl FileOperationController {
             LayoutController::restore_focus(state);
             return;
         }
-        let active_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+        // pinned:// 一覧のローカルピンはローカル FS へ付け替え、クラウドピンは事前拒否（#657）。
+        let Some(active_fs) = Self::transfer_source_fs(state, &paths) else {
+            state.services.dialog_service.show_error_message(
+                Some(window),
+                &crate::fl!("error-title-default"),
+                &crate::fl!("error-pinned-cloud-not-transferable"),
+            );
+            LayoutController::restore_focus(state);
+            return;
+        };
 
         let target_info = if state.ui.pane_manager.panes.len() > 1 {
             let target_index = if active_index == 0 { 1 } else { 0 };
@@ -503,8 +534,12 @@ impl FileOperationController {
         }
         let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
-        let active_index = state.ui.pane_manager.active_pane_index;
-        let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
+        // pinned:// 一覧のローカルピンはローカル FS へ付け替える（#657）。クラウドピンは
+        // ソースにできないため黙って無視（Eligible 以外を黙殺する本ハンドラのポリシーに合わせる）。
+        let Some(src_fs) = Self::transfer_source_fs(state, &paths) else {
+            LayoutController::restore_focus(state);
+            return;
+        };
 
         let Some((target_dir, dest_fs)) =
             Self::resolve_drop_target(state, drop.target, drop.x, drop.y)
@@ -873,7 +908,15 @@ impl FileOperationController {
     pub fn drag_source_local_paths(state: &WindowState) -> Option<Vec<PathBuf>> {
         let active_index = state.ui.pane_manager.active_pane_index;
         let src_fs = state.ui.pane_manager.panes[active_index].get_current_fs();
-        if !is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref()) {
+        // pinned:// 一覧のローカルピンは実体の絶対パスを持つため、現在 FS（読み取り専用の
+        // 疑似 FS）ではなくローカル物理パスのソースとして扱う（#657 レビュー。クラウドピンは
+        // 下の絶対パス判定で弾かれ、手動内部 D&D 側でも transfer_source_fs が黙殺する）。
+        let is_pinned_listing = crate::presentation::utils::is_pinned_root(
+            state.ui.pane_manager.panes[active_index].get_current_path(),
+        );
+        if !is_pinned_listing
+            && !is_same_filesystem(src_fs.as_ref(), state.services.file_system.as_ref())
+        {
             return None;
         }
         let items = Self::get_selected_items(state);

@@ -56,10 +56,15 @@ pub fn default_pinned_paths() -> Vec<String> {
 /// ローカル実フォルダーは **シェル表示名**（Explorer と同じ表示。`desktop.ini` 由来の
 /// ローカライズ名「デスクトップ」「ダウンロード」等を含む）を優先する。取得できない
 /// （非ローカル or 解決不能）場合は正規 URL の末尾セグメントにフォールバックする。
+///
+/// シェル表示名は実パスへアクセスするため、切断ドライブ等でブロックし得る呼び出し元は
+/// [`drives_root_filesystem::with_fail_critical_errors`](crate::infrastructure::drives_root_filesystem::with_fail_critical_errors)
+/// で包むこと。
 pub fn pinned_display_name(path: &str) -> String {
     let vpath = VirtualPath::from_string(path);
     if let VirtualPath::Physical(p) = &vpath
-        && let Some(name) = shell_display_name(p)
+        && let Some(name) =
+            crate::infrastructure::drives_root_filesystem::shell_display_name(&p.to_string_lossy())
     {
         return name;
     }
@@ -71,35 +76,6 @@ pub fn pinned_display_name(path: &str) -> String {
         .unwrap_or(display)
 }
 
-/// ローカルパスの Explorer 表示名（`SHGFI_DISPLAYNAME`）を取得する。特殊フォルダーは
-/// `desktop.ini` 準拠のローカライズ名（「デスクトップ」等）を返す。取得不能／非実在は `None`。
-fn shell_display_name(path: &std::path::Path) -> Option<String> {
-    use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
-    use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW};
-    use windows::core::PCWSTR;
-    unsafe {
-        let path_hstring = windows::core::HSTRING::from(path.as_os_str());
-        let mut shfi: SHFILEINFOW = std::mem::zeroed();
-        let result = SHGetFileInfoW(
-            PCWSTR(path_hstring.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            Some(&mut shfi),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_DISPLAYNAME,
-        );
-        if result == 0 {
-            return None;
-        }
-        let len = shfi
-            .szDisplayName
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(shfi.szDisplayName.len());
-        let name = String::from_utf16_lossy(&shfi.szDisplayName[..len]);
-        if name.is_empty() { None } else { Some(name) }
-    }
-}
-
 pub struct PinnedRootFileSystem {
     manager: Option<Arc<PinnedFolderManager>>,
 }
@@ -109,24 +85,36 @@ impl PinnedRootFileSystem {
         Self { manager }
     }
 
-    /// ピン一覧項目を挿入順で構築する。`FileItem.path` は正規 URL 文字列。
+    /// ピン一覧項目を挿入順で構築する。
+    ///
+    /// ローカルピンの `FileItem.path` は**実体の絶対パス**（ダブルクリック/転送/ロール解決が
+    /// 通常のローカル項目と同じ経路で動く #657 レビュー）。クラウドピンは round-trip 可能な
+    /// 正規 URL 文字列を保持する（`to_path_buf()` は GD/Box で ID に潰れて情報を失うため）。
     fn build_children(&self) -> Vec<FileItem> {
         let Some(mgr) = &self.manager else {
             return Vec::new();
         };
-        mgr.get()
-            .iter()
-            .map(|path| {
-                FileItem::new(
-                    pinned_display_name(path),
-                    PathBuf::from(path),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                )
-            })
-            .collect()
+        // シェル表示名の解決が未準備/切断ドライブでダイアログやブロックにならないようにする。
+        crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+            mgr.get()
+                .iter()
+                .map(|path| {
+                    let vpath = VirtualPath::from_string(path);
+                    let item_path = match &vpath {
+                        VirtualPath::Physical(p) => p.clone(),
+                        _ => PathBuf::from(path),
+                    };
+                    FileItem::new(
+                        pinned_display_name(path),
+                        item_path,
+                        FileType::Directory,
+                        0,
+                        None,
+                        0,
+                    )
+                })
+                .collect()
+        })
     }
 }
 
@@ -220,6 +208,23 @@ mod tests {
             pinned_display_name("file://C:/no/such/dir/MyFolder"),
             "MyFolder"
         );
+    }
+
+    #[test]
+    fn test_local_pin_item_path_is_native() {
+        // 正規 URL（file://）で保存されたローカルピンの item.path は実体の絶対パスになる
+        // （通常のローカル項目と同じ経路でナビ/転送/ロール解決させるため #657）。
+        let mgr = Arc::new(PinnedFolderManager::new());
+        // 正規形（to_canonical_url が生成する形）で保存されたピン。
+        let canonical =
+            VirtualPath::Physical(PathBuf::from("C:\\Users\\foo\\Desktop")).to_canonical_url();
+        mgr.add(canonical);
+        mgr.add("gdrive://root".to_string());
+        let fs = PinnedRootFileSystem::new(Some(mgr));
+        let items = fs.build_children();
+        assert_eq!(items[0].path, PathBuf::from("C:\\Users\\foo\\Desktop"));
+        // クラウドピンは round-trip 可能な正規 URL のまま。
+        assert_eq!(items[1].path, PathBuf::from("gdrive://root"));
     }
 
     #[test]

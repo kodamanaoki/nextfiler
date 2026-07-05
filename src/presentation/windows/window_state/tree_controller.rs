@@ -33,12 +33,52 @@ impl TreeController {
         state: &WindowState,
         vpath: &VirtualPath,
     ) -> Option<NodeHandle> {
-        for (node, p) in &state.ui.tree_view_state.item_map {
-            if p == vpath {
-                return Some(*node);
-            }
+        let matches: Vec<NodeHandle> = state
+            .ui
+            .tree_view_state
+            .item_map
+            .iter()
+            .filter(|(_, p)| *p == vpath)
+            .map(|(node, _)| *node)
+            .collect();
+        if matches.len() <= 1 {
+            return matches.first().copied();
         }
-        None
+        // 同一フォルダーがピン留めセクションと実階層の両方に登録され得る（#657。既定ピンの
+        // デスクトップ等はホーム配下とも重複する）。HashMap の走査順に依存すると選択同期が
+        // 実行ごとに別ノードへ飛ぶため、次の順で決定化する:
+        // 1) 現在選択中のノードが一致するならそれを維持（ピンをクリックした直後の再同期で
+        //    選択がピンから実階層へ飛ばない）
+        // 2) ピン留めセクション配下でないノード（実階層側）を優先
+        // 3) 同格はハンドル最小
+        let tv = state.ui.tree_view_state.view.as_ref();
+        if let Some(tv) = tv
+            && let Some(selected) = tv.selected_node()
+            && matches.contains(&selected)
+        {
+            return Some(selected);
+        }
+        let pinned_root_vpath = VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH,
+        ));
+        let pinned_descendants: std::collections::HashSet<NodeHandle> = state
+            .ui
+            .tree_view_state
+            .item_map
+            .iter()
+            .find(|(_, p)| **p == pinned_root_vpath)
+            .map(|(node, _)| *node)
+            .zip(tv)
+            .map(|(root, tv)| Self::collect_descendant_tree_handles(tv.as_ref(), root))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        matches
+            .iter()
+            .copied()
+            .filter(|h| !pinned_descendants.contains(h))
+            .min()
+            .or_else(|| matches.into_iter().min())
     }
 
     /// 後方互換: PathBuf を VirtualPath に変換して検索する
@@ -1627,17 +1667,35 @@ impl TreeController {
             if dup {
                 return;
             }
-            let name = crate::infrastructure::pinned_root_filesystem::pinned_display_name(pin_path);
-            // サービスルートのピンはブランド SVG、それ以外は実フォルダーアイコン
-            // （build_tree_roots のピン子構築と同じ規則）。
-            let (icon, resolved) =
-                match crate::infrastructure::cloud_root_filesystem::service_svg_id(pin_path) {
-                    Some(res_id) => (tv.custom_icon_from_svg(res_id), true),
-                    None => (
-                        crate::presentation::icon_helper::get_file_icon_index(&vpath.to_path_buf()),
-                        false,
-                    ),
-                };
+            // サービスルートのピンはブランド SVG、ローカルは実フォルダーアイコン、クラウドの
+            // サブフォルダーは固定フォルダーアイコン（build_tree_roots のピン子構築と同じ規則）。
+            // 表示名/アイコンのシェル解決は実パスへアクセスするため、切断ドライブのピンで
+            // UI スレッドがブロックしないよう FAILCRITICALERRORS で包む（#657 レビュー）。
+            let (name, icon, resolved) =
+                crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+                    let name = crate::infrastructure::pinned_root_filesystem::pinned_display_name(
+                        pin_path,
+                    );
+                    let (icon, resolved) =
+                        match crate::infrastructure::cloud_root_filesystem::service_svg_id(pin_path)
+                        {
+                            Some(res_id) => (tv.custom_icon_from_svg(res_id), true),
+                            None if matches!(vpath, VirtualPath::Physical(_)) => (
+                                crate::presentation::icon_helper::get_file_icon_index(
+                                    &vpath.to_path_buf(),
+                                ),
+                                false,
+                            ),
+                            None => (
+                                crate::presentation::icon_helper::get_file_icon_index_virtual(
+                                    &FileType::Directory,
+                                    "",
+                                ),
+                                true,
+                            ),
+                        };
+                    (name, icon, resolved)
+                });
             let item = FileItem::new(name, vpath.to_path_buf(), FileType::Directory, 0, None, 0);
             if let Some(node) = tv.append_child(h_pinned, item) {
                 if icon >= 0 {
@@ -1673,15 +1731,10 @@ impl TreeController {
         let Some(child) = child else {
             return;
         };
-        if let Some(tv) = &state.ui.tree_view_state.view {
-            tv.remove_child(h_pinned, child);
-        }
-        state.ui.tree_view_state.item_map.remove(&child);
-        state
-            .ui
-            .tree_view_state
-            .resolved_role_handles
-            .remove(&child);
+        // 子孫を含む bookkeeping ごと差分除去する（#549 の remove_tree_child に合流）。
+        // 展開済みピンの解除で子孫の item_map エントリや in-flight ロールジョブが
+        // 残らない（孤立ハンドルへの select/refresh を防ぐ #657 レビュー）。
+        Self::remove_tree_child(state, h_pinned, child);
     }
 
     /// OneDrive 親ノードの子要素を挿入する。

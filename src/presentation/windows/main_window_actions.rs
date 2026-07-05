@@ -74,25 +74,25 @@ impl MainWindowActions {
                         && item.file_type == crate::domain::FileType::Directory
                     {
                         selected_is_dir = true;
-                        let current = state.ui.pane_manager.panes[idx].get_current_path();
-                        // ピン一覧表示中（pinned://）は item.path が既に正規 URL、それ以外は結合。
-                        let item_path = if crate::presentation::utils::is_pinned_root(current) {
-                            item.path.to_string_lossy().to_string()
-                        } else {
-                            current.join(&item.name).to_canonical_url()
-                        };
-                        selected_is_registered = state
-                            .services
-                            .registered_folder_manager
-                            .get()
-                            .iter()
-                            .any(|f| f.path == item_path);
-                        selected_is_pinned = state
-                            .services
-                            .cloud_fs
-                            .pinned_folder_manager()
-                            .is_some_and(|m| m.contains(&item_path));
                     }
+                }
+                // フォーカス項目の正規 URL（pinned:// 一覧・GD/Box 一覧の ID 対応, #657 レビュー）。
+                // トグルハンドラ（pin.rs / folder_registration.rs）と同一の導出で、
+                // メニューラベルと実際の動作を一致させる。
+                if selected_is_dir
+                    && let Some(item_path) = PaneController::focused_dir_canonical_url(state, idx)
+                {
+                    selected_is_registered = state
+                        .services
+                        .registered_folder_manager
+                        .get()
+                        .iter()
+                        .any(|f| f.path == item_path);
+                    selected_is_pinned = state
+                        .services
+                        .cloud_fs
+                        .pinned_folder_manager()
+                        .is_some_and(|m| m.contains(&item_path));
                 }
 
                 // ごみ箱内かどうかを確認

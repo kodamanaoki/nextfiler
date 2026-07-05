@@ -240,7 +240,7 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
                 return;
             }
             // ピン留めセクションの合成リスティング（#657）。current が pinned:// のとき、
-            // 項目は各ピンの実体（ローカル/クラウド）で `item.path` は正規 URL 文字列。
+            // 項目は各ピンの実体（ローカルは絶対パス、クラウドは正規 URL 文字列）。
             // 通常の join 経路では解決できないため from_string で直接ナビゲートする。
             let is_pinned_root = crate::presentation::utils::is_pinned_root(
                 state.ui.pane_manager.panes[active_idx]
@@ -249,7 +249,15 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
                     .get_current_path(),
             );
             if is_pinned_root {
-                let target = VirtualPath::from_string(&item.path.to_string_lossy());
+                let path_str = item.path.to_string_lossy().to_string();
+                // クラウドサービスルートのピンは cloud:// 一覧と同じ起動経路に合流し、
+                // 未ログイン時はログイン確認ダイアログを経る（#657 レビュー）。
+                if crate::infrastructure::cloud_root_filesystem::service_svg_id(&path_str).is_some()
+                {
+                    handle_cloud_root_child_activated(state, window, &path_str);
+                    return;
+                }
+                let target = VirtualPath::from_string(&path_str);
                 PaneController::navigate_to_path(
                     state,
                     window,

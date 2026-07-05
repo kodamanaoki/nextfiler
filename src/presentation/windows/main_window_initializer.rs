@@ -70,30 +70,57 @@ impl MainWindowInitializer {
         // 1.5) ピン留め — セクション見出し（pinned:// 疑似 FS, #657）。ホーム直下に配置。
         //    ピンが 0 件でも見出しは常時表示する（Files.app の Favorites と同じ主要セクション扱い）。
         //    配下は各ピンの実体（ローカル/クラウド）。サービスルートのピンはブランド SVG、
-        //    それ以外は通常フォルダーとしてロール解決（resolved=false）に委ねる。
-        let pinned_children: Vec<RootSpec> = state
-            .services
-            .cloud_fs
-            .pinned_folder_manager()
-            .map(|mgr| mgr.get())
-            .unwrap_or_default()
-            .iter()
-            .map(|path| {
-                let vpath = VirtualPath::from_string(path);
-                let name = crate::infrastructure::pinned_root_filesystem::pinned_display_name(path);
-                let (icon, resolved) =
-                    match crate::infrastructure::cloud_root_filesystem::service_svg_id(path) {
-                        Some(res_id) => (load_cloud_icon(res_id), true),
-                        None => (get_file_icon_index(&vpath.to_path_buf()), false),
-                    };
-                RootSpec {
-                    item: FileItem::new(name, vpath.to_path_buf(), FileType::Directory, 0, None, 0),
-                    vpath,
-                    icon,
-                    resolved,
-                }
-            })
-            .collect();
+        //    ローカルは通常フォルダーとしてロール解決（resolved=false）に委ね、クラウドの
+        //    サブフォルダーは実パス解決できないため固定フォルダーアイコンにする。
+        //    表示名/アイコンのシェル解決は実パスへアクセスするため、切断ドライブ・未準備
+        //    メディアのピンで UI スレッドがブロックしないよう FAILCRITICALERRORS で包む
+        //    （drives:// の列挙と同じガード, #657 レビュー）。
+        let pinned_children: Vec<RootSpec> =
+            crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+                state
+                    .services
+                    .cloud_fs
+                    .pinned_folder_manager()
+                    .map(|mgr| mgr.get())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|path| {
+                        let vpath = VirtualPath::from_string(path);
+                        let name =
+                            crate::infrastructure::pinned_root_filesystem::pinned_display_name(
+                                path,
+                            );
+                        let (icon, resolved) =
+                            match crate::infrastructure::cloud_root_filesystem::service_svg_id(path)
+                            {
+                                Some(res_id) => (load_cloud_icon(res_id), true),
+                                None if matches!(vpath, VirtualPath::Physical(_)) => {
+                                    (get_file_icon_index(&vpath.to_path_buf()), false)
+                                }
+                                None => (
+                                    crate::presentation::icon_helper::get_file_icon_index_virtual(
+                                        &FileType::Directory,
+                                        "",
+                                    ),
+                                    true,
+                                ),
+                            };
+                        RootSpec {
+                            item: FileItem::new(
+                                name,
+                                vpath.to_path_buf(),
+                                FileType::Directory,
+                                0,
+                                None,
+                                0,
+                            ),
+                            vpath,
+                            icon,
+                            resolved,
+                        }
+                    })
+                    .collect()
+            });
         let pinned_idx = specs.len();
         specs.push(RootSpec {
             item: FileItem::new(

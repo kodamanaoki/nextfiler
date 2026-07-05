@@ -49,6 +49,7 @@ omnibar-search-placeholder = Search
 search-result-name = Search: {$term}
 error-transfer-into-search = Cannot copy or move items into search results
 error-drive-not-transferable = Drives cannot be copied or moved
+error-pinned-cloud-not-transferable = Cloud pins cannot be copied or moved from the Pinned view. Open the folder and try again
 
 # Command palette (#42) command display names
 cmd-file-open = Open

@@ -46,25 +46,15 @@ impl FileOperationController {
     pub fn handle_toggle_registered_folder_item(state: &mut WindowState, _window: HWND) {
         let active_idx = state.ui.pane_manager.active_pane_index;
 
-        let item_path = {
-            let tab = state.ui.pane_manager.panes[active_idx].active_tab();
-            let Some(lv) = &tab.list_view else {
-                return;
-            };
-            let Some(index) = lv.get_focused_item_index() else {
-                return;
-            };
-            let Some(item) = lv.item_at(index as usize) else {
-                return;
-            };
-            if item.file_type != crate::domain::FileType::Directory {
-                return;
-            }
-            let current = state.ui.pane_manager.panes[active_idx].get_current_path();
-            if current.is_shell() {
-                return;
-            }
-            current.join(&item.name).to_canonical_url()
+        // フォーカス項目の正規 URL（#657 レビュー）。pinned:// 一覧では疑似ルートとの join が
+        // ゴミパスを登録してしまうため、メニューラベル判定（main_window_actions）と同一の
+        // 導出ヘルパーに合流して実体パスを取る（GD/Box 一覧の ID 対応も同時に得る）。
+        let Some(item_path) =
+            crate::presentation::windows::window_state::pane_controller::PaneController::focused_dir_canonical_url(
+                state, active_idx,
+            )
+        else {
+            return;
         };
 
         let already_registered = state
