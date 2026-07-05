@@ -29,6 +29,19 @@ impl NavigationHandler {
                 match item.file_type {
                     crate::domain::FileType::Directory => {
                         let current = active_pane.active_tab().navigator.get_current_path();
+                        // ピン留め一覧（pinned://, #657）は項目が各ピンの実体。疑似ルートとの
+                        // join はゴミパスになり、サービスルートのピンはログイン確認も要るため、
+                        // activation と同一の共有経路へ合流する。
+                        if crate::presentation::utils::is_pinned_root(current) {
+                            let path_str = item.path.to_string_lossy().to_string();
+                            if state.ui.search_state.is_searching {
+                                SearchController::end_search(state, window);
+                            }
+                            crate::presentation::windows::listview_notify_handler::open_pinned_listing_item(
+                                state, window, &path_str,
+                            );
+                            return Some(LRESULT(0));
+                        }
                         // Google Drive / Box は ID チェーン方式のため、子の box://{id} を親
                         // segments に表示名つきで連結する（join だと表示名を item_id として
                         // 積み、ナビゲーションに失敗する）。

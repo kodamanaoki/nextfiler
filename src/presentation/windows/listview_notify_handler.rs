@@ -249,22 +249,7 @@ fn handle_item_activated(state: &mut WindowState, window: HWND, pane_index: usiz
                     .get_current_path(),
             );
             if is_pinned_root {
-                let path_str = item.path.to_string_lossy().to_string();
-                // クラウドサービスルートのピンは cloud:// 一覧と同じ起動経路に合流し、
-                // 未ログイン時はログイン確認ダイアログを経る（#657 レビュー）。
-                if crate::infrastructure::cloud_root_filesystem::service_svg_id(&path_str).is_some()
-                {
-                    handle_cloud_root_child_activated(state, window, &path_str);
-                    return;
-                }
-                let target = VirtualPath::from_string(&path_str);
-                PaneController::navigate_to_path(
-                    state,
-                    window,
-                    active_idx,
-                    target,
-                    Some(String::new()),
-                );
+                open_pinned_listing_item(state, window, &item.path.to_string_lossy());
                 return;
             }
             // クラウドセクションの合成リスティング（#656）。current が cloud:// のとき、
@@ -379,6 +364,26 @@ fn handle_onedrive_root_child_activated(state: &mut WindowState, window: HWND, i
 /// クラウドセクション（`cloud://`）配下の項目ダブルクリック（#656）。
 /// 未ログインサービスはツリー選択時（`treeview_notify_handler`）と同じログイン確認を出し、
 /// それ以外は from_string で解決した各サービスルートへナビゲートする。
+/// `pinned://` 一覧の項目を開く（#657 レビュー）。ダブルクリック/Enter の activation、
+/// 右クリック「開く」(`IDM_FILE_OPEN`)、実行(`X`)、コマンドパレット Open が共有する単一経路。
+///
+/// ピン項目の `item.path` は実体ロケーション（ローカルは絶対パス、クラウドは正規 URL）で、
+/// カレント（疑似ルート `pinned://`）との `join` はゴミパスになる。サービスルートのピンは
+/// `cloud://` と同じ [`handle_cloud_root_child_activated`] に合流させて未ログイン時のログイン
+/// 確認を経由し、それ以外は `item.path` を実体へ復元してナビゲートする。
+///
+/// 呼び出し側はカレントが `pinned://`（[`utils::is_pinned_root`]）のときだけ呼ぶ。
+pub(crate) fn open_pinned_listing_item(state: &mut WindowState, window: HWND, item_path: &str) {
+    // クラウドサービスルートのピンは cloud:// 一覧と同じ起動経路（ログイン確認付き）へ。
+    if crate::infrastructure::cloud_root_filesystem::service_svg_id(item_path).is_some() {
+        handle_cloud_root_child_activated(state, window, item_path);
+        return;
+    }
+    let active_idx = state.ui.pane_manager.active_pane_index;
+    let target = VirtualPath::from_string(item_path);
+    PaneController::navigate_to_path(state, window, active_idx, target, Some(String::new()));
+}
+
 fn handle_cloud_root_child_activated(state: &mut WindowState, window: HWND, item_path: &str) {
     use crate::presentation::windows::treeview_notify_handler::{
         LoginTarget, confirm_box_login_if_needed, confirm_dropbox_login_if_needed,
