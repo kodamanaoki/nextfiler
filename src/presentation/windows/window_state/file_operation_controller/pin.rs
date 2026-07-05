@@ -1,12 +1,13 @@
 //! 「ピン留め」セクション（#657）の追加/解除ハンドラ。
 //!
 //! 登録フォルダー（[`folder_registration`](super::folder_registration)）と同型で、対象は
-//! `PinnedFolderManager`。追加/解除のたびに config へ即保存し、ツリーを再構築して即時反映する。
+//! `PinnedFolderManager`。追加/解除のたびに config へ即保存し、ピン留めセクションのノードだけ
+//! を差分追加/削除して即時反映する（ツリー全体の再構築は行わない＝展開状態・選択を保つ, #657）。
 
 use super::FileOperationController;
-use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
 use crate::presentation::windows::window_state::layout_controller::LayoutController;
 use crate::presentation::windows::window_state::state::WindowState;
+use crate::presentation::windows::window_state::tree_controller::TreeController;
 use windows::Win32::Foundation::HWND;
 
 impl FileOperationController {
@@ -58,25 +59,30 @@ impl FileOperationController {
         };
         if mgr.remove(&path_str) {
             persist_pins(state);
-            MainWindowInitializer::rebuild_tree_roots(state);
+            TreeController::remove_pin_from_tree(state, &path_str);
             show_pin_toast(state, false);
         }
     }
 
-    /// 指定パス（正規 URL）のピン留めをトグルし、config 保存・ツリー再構築・toast まで行う。
+    /// 指定パス（正規 URL）のピン留めをトグルし、config 保存・ツリー差分反映・toast まで行う。
     fn toggle_pin(state: &mut WindowState, path_str: String) {
         let Some(mgr) = state.services.cloud_fs.pinned_folder_manager() else {
             return;
         };
-        let added = if mgr.contains(&path_str) {
-            mgr.remove(&path_str);
-            false
+        let added = !mgr.contains(&path_str);
+        if added {
+            mgr.add(path_str.clone());
         } else {
-            mgr.add(path_str);
-            true
-        };
+            mgr.remove(&path_str);
+        }
         persist_pins(state);
-        MainWindowInitializer::rebuild_tree_roots(state);
+        // ツリー全体を再構築せず、ピン留めセクションのノードだけ差分更新する
+        // （現在の選択・他セクションの展開状態を保つ, #657）。
+        if added {
+            TreeController::add_pin_to_tree(state, &path_str);
+        } else {
+            TreeController::remove_pin_from_tree(state, &path_str);
+        }
         show_pin_toast(state, added);
     }
 }
