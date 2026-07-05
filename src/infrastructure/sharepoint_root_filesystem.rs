@@ -148,6 +148,15 @@ impl SharePointRootFileSystem {
             self.build_root_children()
         }
     }
+
+    /// 本 FS が管轄する疑似ノードパスか。`sharepoint-root://`（トップ）と
+    /// `sharepoint-site://{url}`（サイトノード）のみが正当で、列挙した子（実ライブラリの
+    /// SharePoint URL 等）は管轄外。再帰列挙する消費側が子を辿って無限再帰しないよう
+    /// list_directory / exists / get_item のガードに使う（#660）。
+    fn is_managed_path(path: &Path) -> bool {
+        let s = path.to_string_lossy();
+        s == SHAREPOINT_ROOT_PATH || s.starts_with(SHAREPOINT_SITE_PREFIX)
+    }
 }
 
 impl FileSystem for SharePointRootFileSystem {
@@ -157,12 +166,18 @@ impl FileSystem for SharePointRootFileSystem {
         sink: &mut dyn ListingSink,
         _cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
+        // 疑似ノード（root / site）以外は列挙不可。列挙した子（実ライブラリ URL）を消費側が
+        // 辿った場合、children_for のルートフォールバックが同じ一覧を返し続けて無限再帰する
+        // ため、エラーで確実に止める（drives:// 等と同じ #660）。
+        if !Self::is_managed_path(path) {
+            return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
+        }
         sink.push_batch(self.children_for(path));
         Ok(())
     }
 
-    fn exists(&self, _path: &Path) -> bool {
-        true
+    fn exists(&self, path: &Path) -> bool {
+        Self::is_managed_path(path)
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -181,6 +196,10 @@ impl FileSystem for SharePointRootFileSystem {
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        // 疑似ノード以外は本 FS の管轄外（list_directory と同じガード #660）。
+        if !Self::is_managed_path(path) {
+            return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
+        }
         let name = self
             .get_display_name(path)
             .unwrap_or_else(|| "SharePoint".to_string());
@@ -291,6 +310,24 @@ mod tests {
             VirtualPath::from_string(&items[0].path.to_string_lossy()),
             VirtualPath::SharePoint { .. }
         ));
+    }
+
+    #[test]
+    fn test_non_managed_path_is_error() {
+        // 列挙した子（実ライブラリの SharePoint URL）は管轄外として弾き、再帰を止める。
+        let fs = fs_with(&[(
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
+            None,
+        )]);
+        let library_url = Path::new("https://contoso.sharepoint.com/sites/Team/Shared Documents");
+        assert!(!fs.exists(library_url));
+        assert!(fs.get_item(library_url).is_err());
+        // 疑似ノード（root / site）は従来どおり Directory として通す。
+        assert!(fs.exists(Path::new(SHAREPOINT_ROOT_PATH)));
+        assert!(fs.exists(Path::new(
+            "sharepoint-site://contoso.sharepoint.com/sites/Team"
+        )));
+        assert!(fs.get_item(Path::new(SHAREPOINT_ROOT_PATH)).is_ok());
     }
 
     #[test]

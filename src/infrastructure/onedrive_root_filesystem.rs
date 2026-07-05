@@ -121,16 +121,22 @@ impl OneDriveRootFileSystem {
 impl FileSystem for OneDriveRootFileSystem {
     fn list_directory(
         &self,
-        _path: &Path,
+        path: &Path,
         sink: &mut dyn ListingSink,
         _cancel: Option<&AtomicBool>,
     ) -> Result<(), AppError> {
+        // 自ルート以外は列挙不可。再帰列挙する消費側（転送・外部ドラッグ）が誤って
+        // 本 FS で子（実 URL やプレースホルダー）を辿った場合、同じ一覧を返し続けると
+        // 無限再帰でスタックオーバーフローするため、エラーで確実に止める（drives:// 等と同じ #660）。
+        if path.to_string_lossy() != ONEDRIVE_ROOT_PATH {
+            return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
+        }
         sink.push_batch(self.build_children());
         Ok(())
     }
 
-    fn exists(&self, _path: &Path) -> bool {
-        true
+    fn exists(&self, path: &Path) -> bool {
+        path.to_string_lossy() == ONEDRIVE_ROOT_PATH
     }
 
     fn list_drives(&self) -> Result<Vec<String>, AppError> {
@@ -145,6 +151,10 @@ impl FileSystem for OneDriveRootFileSystem {
     }
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        // 自ルート以外は本 FS の管轄外（list_directory と同じガード #660）。
+        if path.to_string_lossy() != ONEDRIVE_ROOT_PATH {
+            return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
+        }
         Ok(FileItem::new(
             "OneDrive".to_string(),
             path.to_path_buf(),
@@ -153,5 +163,32 @@ impl FileSystem for OneDriveRootFileSystem {
             None,
             0,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::file_system::collect_directory;
+
+    #[test]
+    fn test_root_lists_personal_and_business_placeholders() {
+        // 認証サービス未投入なら Personal / Business ともプレースホルダーを列挙する。
+        let fs = OneDriveRootFileSystem::new(None, None);
+        let items = collect_directory(&fs, Path::new(ONEDRIVE_ROOT_PATH)).unwrap();
+        let paths: Vec<String> = items
+            .iter()
+            .map(|i| i.path.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(paths, vec![ONEDRIVE_PERSONAL_PATH, ONEDRIVE_BUSINESS_PATH]);
+    }
+
+    #[test]
+    fn test_non_root_path_is_error() {
+        // 配下パス（実 URL・プレースホルダー）は列挙・存在・get_item すべて弾いて再帰を止める。
+        let fs = OneDriveRootFileSystem::new(None, None);
+        assert!(!fs.exists(Path::new(ONEDRIVE_PERSONAL_PATH)));
+        assert!(fs.get_item(Path::new(ONEDRIVE_PERSONAL_PATH)).is_err());
+        assert!(collect_directory(&fs, Path::new("https://onedrive.live.com")).is_err());
     }
 }
