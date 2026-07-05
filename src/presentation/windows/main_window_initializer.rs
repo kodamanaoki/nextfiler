@@ -78,13 +78,11 @@ impl MainWindowInitializer {
             .map(|mgr| mgr.get())
             .unwrap_or_default()
             .iter()
-            .map(|folder| {
-                let vpath = VirtualPath::from_string(&folder.path);
-                let name =
-                    crate::infrastructure::pinned_root_filesystem::pinned_display_name(folder);
+            .map(|path| {
+                let vpath = VirtualPath::from_string(path);
+                let name = crate::infrastructure::pinned_root_filesystem::pinned_display_name(path);
                 let (icon, resolved) =
-                    match crate::infrastructure::cloud_root_filesystem::service_svg_id(&folder.path)
-                    {
+                    match crate::infrastructure::cloud_root_filesystem::service_svg_id(path) {
                         Some(res_id) => (load_cloud_icon(res_id), true),
                         None => (get_file_icon_index(&vpath.to_path_buf()), false),
                     };

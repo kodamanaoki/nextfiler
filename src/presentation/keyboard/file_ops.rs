@@ -21,9 +21,6 @@ impl KeyboardHandler {
             KEY_M => {
                 FileOperationController::handle_transfer_to_registered_folder(state, window, true)
             }
-            // Shift+P: カレントフォルダーをピン留めにトグル（#657）。Q=登録フォルダーと対になる。
-            // ここで捕捉しないと素の P（圧縮）へフォールスルーしてしまうため、明示的に処理する。
-            KEY_P => FileOperationController::handle_toggle_pinned_folder(state, window),
             _ => return None,
         }
         Some(LRESULT(0))
@@ -51,6 +48,8 @@ impl KeyboardHandler {
             KEY_R => FileOperationController::handle_rename_path(state, window),
             KEY_A => FilePropertiesController::handle_show_properties(state, active_idx, window),
             KEY_Q => FileOperationController::handle_toggle_registered_folder(state, window),
+            // `^`: カレントフォルダーをピン留めにトグル（#657）。Q=登録フォルダーと対。
+            KEY_CARET => FileOperationController::handle_toggle_pinned_folder(state, window),
             KEY_Z => UndoController::perform_undo(state, window),
             KEY_Y => UndoController::perform_redo(state, window),
             _ => return None,

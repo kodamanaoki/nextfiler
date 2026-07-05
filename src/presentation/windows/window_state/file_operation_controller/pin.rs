@@ -10,7 +10,7 @@ use crate::presentation::windows::window_state::state::WindowState;
 use windows::Win32::Foundation::HWND;
 
 impl FileOperationController {
-    /// `Shift+P`: アクティブペインのカレントフォルダーをピン留めにトグル追加/解除する。
+    /// `^`（VK_OEM_7）: アクティブペインのカレントフォルダーをピン留めにトグル追加/解除する。
     /// シェルパス・セクション疑似ルート（pinned:// 等）はピン留め対象外。
     pub fn handle_toggle_pinned_folder(state: &mut WindowState, _window: HWND) {
         let active_idx = state.ui.pane_manager.active_pane_index;
