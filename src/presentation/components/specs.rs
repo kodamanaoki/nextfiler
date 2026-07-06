@@ -332,6 +332,8 @@ pub trait DriveBarOperation {
     fn invalidate(&self);
     fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     fn add_drive(&self, drive: &str);
+    /// リスト項目を全消去する（デバイスホットプラグ時の再構築用 #661）。デフォルトは no-op。
+    fn clear_drives(&self) {}
     fn get_selected_drive(&self) -> Option<String>;
     fn select_drive_from_path(&self, path: &str);
     fn set_cur_sel(&self, index: usize);

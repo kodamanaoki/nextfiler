@@ -78,6 +78,17 @@ impl crate::presentation::components::specs::DriveBarOperation for DriveBar {
         }
     }
 
+    fn clear_drives(&self) {
+        unsafe {
+            SendMessageW(
+                self.handle,
+                windows::Win32::UI::WindowsAndMessaging::CB_RESETCONTENT,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+
     fn get_selected_drive(&self) -> Option<String> {
         unsafe {
             let index = SendMessageW(self.handle, CB_GETCURSEL, Some(WPARAM(0)), Some(LPARAM(0))).0;
