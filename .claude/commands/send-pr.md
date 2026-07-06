@@ -56,7 +56,7 @@ Closes #<issue番号>
 - [ ] cargo clippy -- -D warnings
 - [ ] cargo test
 
-🤖 Generated with [Claude Code](https://claude.ai/claude-code)
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
 ```
 
 3. PR URLをユーザーに報告する

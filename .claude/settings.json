@@ -1,14 +1,12 @@
 {
   "permissions": {
     "allow": [
-      "Bash(cd:*)",
       "Bash(cargo:*)",
       "Bash(git:*)",
       "Bash(gh:*)",
-      "Bash(grep:*)",
-      "Bash(find:*)",
-      "Bash(echo:*)",
-      "Bash(tasklist)",
+      "PowerShell(cargo:*)",
+      "PowerShell(git:*)",
+      "PowerShell(gh:*)",
       "WebFetch(domain:github.com)",
       "Read(//c/Users/kodam/.cargo/**)",
       "Bash(npx markdownlint-cli:*)"
@@ -17,7 +15,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|PowerShell",
         "hooks": [
           {
             "type": "command",

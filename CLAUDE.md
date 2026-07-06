@@ -22,7 +22,10 @@ All work must be Issue-based. **Direct commits or pushes to `main` are prohibite
 | --- | --- | --- |
 | `/start-issue <number>` | Start of task | Fetch Issue and create a work branch |
 | `/checkpoint` | At each code milestone | `cargo check` → local commit (no push) |
+| `/ci` | Before push / anytime | Run full CI checks locally (fmt/check/clippy/test) |
+| `/commit` | Manual commit | Create a local commit (no push) |
 | `/send-pr` | Task complete | Full CI (fmt/check/clippy/test) → push → open PR |
+| `/merge-pr` | After PR review | Squash-merge the PR and delete the branch |
 
 Branch naming: `claude/<issue-number>-<short-description>` (e.g. `claude/163-progress-fix`)
 
@@ -31,9 +34,11 @@ Branch naming: `claude/<issue-number>-<short-description>` (e.g. `claude/163-pro
 Nextfiler is a Windows-native file manager written in Rust using Win32 APIs directly (no UI frameworks like Slint or Tauri). It follows Clean Architecture with four layers:
 
 - **`src/domain/`** — Core models and traits: `FileSystem` trait, `FileItem`, `VirtualPath`, `AppError`, `Config`. No external dependencies.
-- **`src/application/`** — Use cases: `FileService` (async file ops), `AuthService` (OAuth), `Navigator`, `HistoryManager`. Depends only on domain traits.
-- **`src/infrastructure/`** — Concrete implementations: `local_filesystem/` (Win32 file ops), `sharepoint_filesystem.rs` (SharePoint client), `archive_filesystem.rs` + `*_provider.rs` (ZIP / RAR / 7z / tar / gz), `auth/` (DPAPI token storage + OAuth), `config_repository.rs`, `i18n.rs`.
+- **`src/application/`** — Use cases: `Navigator` (tab/pane navigation; owns `FileSystemRouter` and `CloudFileSystems`), `JobManager` (two-lane file-operation jobs + Undo/Redo), `AuthService` (OAuth), `HistoryManager`, `ItemModel` / `TreeItemModel` (owner-draw view models). Depends only on domain traits.
+- **`src/infrastructure/`** — Concrete implementations: `local_filesystem/` (Win32 file ops), cloud filesystems (`sharepoint` / `onedrive` / `google_drive` / `dropbox` / `box`), `smb_filesystem.rs`, `shell_filesystem.rs`, `search_filesystem.rs` (`search://`), pseudo-root filesystems backing tree sections (`drives_root` / `cloud_root` / `pinned_root` / `onedrive_root` / `sharepoint_root`), `archive_filesystem.rs` + `*_provider.rs` (see below), `directory_watcher.rs` (ReadDirectoryChangesW), `auth/` (DPAPI token storage + OAuth), `config_repository.rs` + `config_migration.rs`, `i18n.rs`.
 - **`src/presentation/`** — Win32 UI: `windows/` (main window + dialogs), `components/` (listview, treeview, tabs, address bar), `keyboard/` (key bindings and handlers), `command_handler/` (command dispatch).
+
+Detailed docs: `docs/architecture.md` and `docs/architecture/` (undo_redo, file_operation_jobs, directory_watcher, virtual_path, async_message_flow, error_handling). For adding a cloud storage provider, see `docs/development/cloud_storage_providers.md`.
 
 ## Archive File System Architecture
 
@@ -49,6 +54,7 @@ Infrastructure ┌─────┴──────────────�
                │  SevenZArchiveProvider (sevenz_provider.rs) │
                │  TarArchiveProvider   (tar_provider.rs)     │  ──► ArchiveFileSystem
                │  GzArchiveProvider    (gz_provider.rs)      │
+               │  + CAB / ISO / LZH / XZ / LZ4 / ZST         │
                └─────────────────────────────────────────────┘
 Application   FileSystemRouter ── holds all providers, selects by file extension
 ```
@@ -68,7 +74,7 @@ For adding a new archive format, see `docs/development/archive_providers.md`.
 - **Module structure:** Use `module.rs` + `module/` subdirectory pattern. Never use `mod.rs`.
 - **Win32 only:** All UI must use the `windows` crate for Win32 API calls directly.
 - **Async:** File operations are async via Tokio; the UI thread dispatches work and receives progress via custom window messages (`app_messages.rs`).
-- **Path abstraction:** `VirtualPath` unifies local paths and SharePoint URLs — use it instead of `std::path::PathBuf` for cross-filesystem compatibility.
+- **Path abstraction:** `VirtualPath` unifies local paths and cloud/pseudo URLs (`sharepoint://`, `gdrive://`, `drives://`, `search://`, etc.) — use it instead of `std::path::PathBuf` for cross-filesystem compatibility.
 - **Error handling:** Use `AppError` (in `src/domain/error.rs`) with `anyhow`/`thiserror`. Propagate with `?`.
 - **i18n:** All user-visible strings must go through the Fluent i18n system (`assets/i18n/en/nextfiler.ftl` and `ja/nextfiler.ftl`).
 
