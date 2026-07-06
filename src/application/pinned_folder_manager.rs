@@ -9,6 +9,7 @@
 //! `Vec<String>`（正規 URL の配列）。config.toml でも `pinned_folders = ["...", "..."]` の
 //! 配列 1 個にまとまる（登録フォルダーの `[[registered_folders]]` テーブル配列とは別形式）。
 
+use crate::domain::virtual_path::VirtualPath;
 use std::sync::Mutex;
 
 pub struct PinnedFolderManager {
@@ -61,10 +62,21 @@ impl PinnedFolderManager {
     }
 
     /// 設定から状態を読み込む。既存の内容を置き換える。
+    ///
+    /// config は手編集で生ネイティブパス（`C:\Users\foo`）など正規化の固定点でない
+    /// 文字列も入りうる（`from_string` は生パスも受理する, #663）。ここで各文字列を
+    /// `VirtualPath::from_string(s).to_canonical_url()` で正規 URL へ揃え、以後の解除
+    /// （`to_canonical_url()` 一致比較）が保存文字列と確実に一致するようにする。重複も
+    /// ここで排除（挿入順は保つ）。正規化結果は次回保存時に config へ書き戻される。
     pub fn load_state(&self, paths: &[String]) {
         let mut guard = self.paths.lock().unwrap_or_else(|e| e.into_inner());
         guard.clear();
-        guard.extend_from_slice(paths);
+        for s in paths {
+            let canonical = VirtualPath::from_string(s).to_canonical_url();
+            if !guard.iter().any(|p| p == &canonical) {
+                guard.push(canonical);
+            }
+        }
     }
 
     /// 設定（`config.pinned_folders`）から初期化する。
@@ -130,11 +142,52 @@ mod tests {
     fn test_load_state_replaces() {
         let m = PinnedFolderManager::new();
         m.add("C:\\old".to_string());
+        // load_state は正規 URL へ揃える（生パスは file:/// 化される, #663）。
         m.load_state(&["C:\\new1".to_string(), "C:\\new2".to_string()]);
         assert_eq!(
             m.get(),
-            vec!["C:\\new1".to_string(), "C:\\new2".to_string()]
+            vec!["file:///C:/new1".to_string(), "file:///C:/new2".to_string(),]
         );
+    }
+
+    #[test]
+    fn test_load_state_normalizes_raw_native_path() {
+        // config 手編集で入りうる生ネイティブパスは正規 URL へ正規化される（#663）。
+        let m = PinnedFolderManager::new();
+        m.load_state(&["C:\\Users\\foo".to_string()]);
+        assert_eq!(m.get(), vec!["file:///C:/Users/foo".to_string()]);
+    }
+
+    #[test]
+    fn test_load_state_dedups_raw_and_canonical() {
+        // 生パスと正規形が両方あっても正規化後に 1 件へ排除。挿入順は保つ（#663）。
+        // クラウドパスも from_string→to_canonical_url で固定点へ揃う（gdrive ルートは
+        // 表示名付き `gdrive://root:Google%20Drive` が正規形）。
+        let m = PinnedFolderManager::new();
+        m.load_state(&[
+            "C:\\Users\\foo".to_string(),
+            "gdrive://root:Google%20Drive".to_string(),
+            "file:///C:/Users/foo".to_string(),
+        ]);
+        assert_eq!(
+            m.get(),
+            vec![
+                "file:///C:/Users/foo".to_string(),
+                "gdrive://root:Google%20Drive".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_unpin_matches_after_load_normalization() {
+        // 生パスで保存されたピンを、ツリーノード由来の正規 URL で解除できる（#663 再現→解消）。
+        let m = PinnedFolderManager::new();
+        m.load_state(&["C:\\Users\\foo".to_string()]);
+        // ツリーノードは VirtualPath を to_canonical_url() した文字列で remove を呼ぶ。
+        let node_url = VirtualPath::from_string("C:\\Users\\foo").to_canonical_url();
+        assert!(m.contains(&node_url));
+        assert!(m.remove(&node_url));
+        assert!(m.get().is_empty());
     }
 
     #[test]
@@ -154,13 +207,13 @@ mod tests {
         assert!(!seeded2);
         assert!(m2.get().is_empty());
 
-        // Some(list) はそのまま読み込む。
+        // Some(list) はそのまま読み込む（load_state 経由で正規 URL へ揃う, #663）。
         let m3 = PinnedFolderManager::new();
         let seeded3 = m3.load_state_or_seed(
             Some(&["C:\\x".to_string()]),
             vec!["C:\\Desktop".to_string()],
         );
         assert!(!seeded3);
-        assert_eq!(m3.get(), vec!["C:\\x".to_string()]);
+        assert_eq!(m3.get(), vec!["file:///C:/x".to_string()]);
     }
 }
