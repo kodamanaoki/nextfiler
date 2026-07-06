@@ -4,10 +4,11 @@ use crate::presentation::windows::window_state::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, EnableMenuItem, GWLP_USERDATA, GetMenuState, MENU_ITEM_FLAGS, MF_BYCOMMAND,
-    MF_DISABLED, MF_ENABLED, MF_GRAYED, MF_STRING, ModifyMenuW, PostQuitMessage, SetWindowLongPtrW,
-    WA_ACTIVE, WA_CLICKACTIVE, WM_ACTIVATE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_ENDSESSION,
-    WM_INITMENUPOPUP, WM_NCCREATE, WM_NCDESTROY, WM_QUERYENDSESSION,
+    CREATESTRUCTW, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, EnableMenuItem, GWLP_USERDATA,
+    GetMenuState, MENU_ITEM_FLAGS, MF_BYCOMMAND, MF_DISABLED, MF_ENABLED, MF_GRAYED, MF_STRING,
+    ModifyMenuW, PostQuitMessage, SetWindowLongPtrW, WA_ACTIVE, WA_CLICKACTIVE, WM_ACTIVATE,
+    WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DEVICECHANGE, WM_ENDSESSION, WM_INITMENUPOPUP, WM_NCCREATE,
+    WM_NCDESTROY, WM_QUERYENDSESSION,
 };
 
 /// # Safety
@@ -383,6 +384,24 @@ pub unsafe fn handle(
         }
         WM_QUERYENDSESSION => Some(LRESULT(1)),
         WM_ENDSESSION => Some(LRESULT(0)),
+        WM_DEVICECHANGE => {
+            // ドライブ（ボリューム）の接続/取り外しはトップレベルウィンドウへ自動ブロードキャスト
+            // される（RegisterDeviceNotification 不要）。到着/取り外し完了のみを拾い、ツリーの
+            // 「ドライブ」セクションとドライブバーを現在の list_drives() へ再同期する（#661）。
+            // lparam のドライブレターは解釈せず list_drives() を真実に差分するため冪等・堅牢。
+            use crate::presentation::windows::window_state::{PaneController, TreeController};
+            let event = wparam.0 as u32;
+            if (event == DBT_DEVICEARRIVAL || event == DBT_DEVICEREMOVECOMPLETE)
+                && !state_ptr.is_null()
+            {
+                let state = unsafe { &mut *state_ptr };
+                TreeController::refresh_drives_section(state, hwnd);
+                PaneController::refresh_drive_bar_items(state);
+                Some(LRESULT(1))
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }

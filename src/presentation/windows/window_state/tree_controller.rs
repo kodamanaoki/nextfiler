@@ -262,6 +262,90 @@ impl TreeController {
         Self::reconcile_tree_watchers(state, hwnd);
     }
 
+    /// 「ドライブ」セクション（`drives://`, #656）の子を現在の `list_drives()` へ差分同期する。
+    ///
+    /// `build_tree_roots` は起動時にドライブを pre-set して当該セクションを loaded 済みにするため、
+    /// 以降 `is_node_loaded` ガードで再列挙されず、起動後に接続した USB 等が反映されない（#661）。
+    /// デバイス変更通知（`WM_DEVICECHANGE`）を受けてここで差分を取り、取り外されたドライブを除去・
+    /// 新規接続ドライブを追加する。展開中の既存ドライブ配下を畳まないよう全置換ではなく差分にする。
+    pub fn refresh_drives_section(state: &mut WindowState, hwnd: HWND) {
+        let drives_vpath = VirtualPath::Physical(PathBuf::from(
+            crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH,
+        ));
+        let Some(drives_node) = Self::find_tree_item_by_virtual_path(state, &drives_vpath) else {
+            return;
+        };
+        let Ok(drives) = state.services.file_system.list_drives() else {
+            return;
+        };
+
+        // 現在ツリーに在るドライブ子ノードを (表示名, ハンドル) で収集する。ドライブノードの
+        // 表示名は `list_drives()` の返り値そのもの（"C:\\"）なので desired と直接照合できる。
+        let existing: Vec<(String, NodeHandle)> = {
+            let Some(tv) = &state.ui.tree_view_state.view else {
+                return;
+            };
+            tv.node_children(drives_node)
+                .into_iter()
+                .filter_map(|c| tv.node_text(c).map(|t| (t, c)))
+                .collect()
+        };
+        let desired: std::collections::HashSet<&str> = drives.iter().map(|s| s.as_str()).collect();
+
+        let mut changed = false;
+
+        // 取り外されたドライブを除去する（子孫の bookkeeping / 監視も掃除される）。
+        for (name, node) in &existing {
+            if !desired.contains(name.as_str()) {
+                Self::remove_tree_child(state, drives_node, *node);
+                changed = true;
+            }
+        }
+
+        // 新規接続ドライブを末尾に追加する（既存名はスキップ）。
+        let existing_names: std::collections::HashSet<&str> =
+            existing.iter().map(|(n, _)| n.as_str()).collect();
+        let new_drives: Vec<String> = drives
+            .iter()
+            .filter(|d| !existing_names.contains(d.as_str()))
+            .cloned()
+            .collect();
+        for d in &new_drives {
+            Self::insert_drive_child(state, drives_node, d);
+            changed = true;
+        }
+
+        // 取り外しで消えた展開サブツリー配下の監視を張り替える。
+        if changed {
+            Self::reconcile_tree_watchers(state, hwnd);
+        }
+    }
+
+    /// ドライブ `drive`（"C:\\" 形式）を「ドライブ」セクション直下へ追加する。`build_tree_roots`
+    /// のドライブ投入と同じく、ドライブアイコンを同期解決して直接適用する（#661）。
+    fn insert_drive_child(state: &mut WindowState, drives_node: NodeHandle, drive: &str) {
+        let vpath = VirtualPath::Physical(PathBuf::from(drive));
+        let icon =
+            crate::presentation::icon_helper::get_file_icon_index(std::path::Path::new(drive));
+        let item = FileItem::new(
+            drive.to_string(),
+            PathBuf::from(drive),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return;
+        };
+        if let Some(node) = tv.append_child(drives_node, item) {
+            if icon >= 0 {
+                tv.apply_resolved_icon_for_node(node, icon);
+            }
+            state.ui.tree_view_state.item_map.insert(node, vpath);
+        }
+    }
+
     /// 指定された `(fs, path)` で `h_item` の子要素展開ジョブを Concurrent レーンに投入する。
     /// 5 種類のクラウド/ローカル展開パスから共通呼び出しできるよう、has_dummy 確認、
     /// 旧 in-flight ジョブのキャンセル、新ジョブ投入を集約する。

@@ -1054,6 +1054,40 @@ impl PaneController {
         }
     }
 
+    /// ドライブバー（コンボ）の項目を現在の `list_drives()` で作り直し、現在パスのドライブを
+    /// 選択し直す。`build_tree_roots` と同様にドライブバーも起動時静的投入のため、デバイス
+    /// ホットプラグ（#661）で `WM_DEVICECHANGE` を受けたときにここで再構築する。項目差し替え
+    /// 後の選択は `select_drive_from_path` に委ねる（`refresh_address_drive_bar` と同じ経路）。
+    pub fn refresh_drive_bar_items(state: &mut WindowState) {
+        let Ok(drives) = state.services.file_system.list_drives() else {
+            return;
+        };
+        let path = state.ui.pane_manager.panes[state.ui.pane_manager.active_pane_index]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .address_bar_path();
+        if let Some(tb) = &state.ui.ui_components.toolbar
+            && let Some(db) = tb.get_drive_bar()
+        {
+            db.clear_drives();
+            for d in &drives {
+                db.add_drive(d);
+            }
+            // 現在パスのドライブを選択し直す。
+            db.select_drive_from_path(&path);
+            // 現在パスがディスク配下でない（ホーム/セクション/クラウド等）場合や、選択中だった
+            // ドライブが取り外された場合、CB_RESETCONTENT で外れた選択が空表示のまま残る。
+            // 既定として C:（無ければ先頭）へ戻す（#661）。
+            if db.get_selected_drive().is_none() {
+                db.select_drive_from_path("C:\\");
+                if db.get_selected_drive().is_none() && !drives.is_empty() {
+                    db.set_cur_sel(0);
+                }
+            }
+        }
+    }
+
     pub fn update_status_bar(state: &mut WindowState) {
         if let Some(pane) = state
             .ui
