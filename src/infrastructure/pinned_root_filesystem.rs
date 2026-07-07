@@ -11,12 +11,10 @@
 //! 読み取り専用（`as_writable` / `as_compressible` は `None`）。
 
 use crate::application::pinned_folder_manager::PinnedFolderManager;
-use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileSystem, FileType, ListingSink};
+use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 /// `pinned://` 疑似パス本体。
 pub const PINNED_ROOT_PATH: &str = "pinned://";
@@ -76,96 +74,39 @@ pub fn pinned_display_name(path: &str) -> String {
         .unwrap_or(display)
 }
 
-pub struct PinnedRootFileSystem {
-    manager: Option<Arc<PinnedFolderManager>>,
-}
-
-impl PinnedRootFileSystem {
-    pub fn new(manager: Option<Arc<PinnedFolderManager>>) -> Self {
-        Self { manager }
-    }
-
-    /// ピン一覧項目を挿入順で構築する。
-    ///
-    /// ローカルピンの `FileItem.path` は**実体の絶対パス**（ダブルクリック/転送/ロール解決が
-    /// 通常のローカル項目と同じ経路で動く #657 レビュー）。クラウドピンは round-trip 可能な
-    /// 正規 URL 文字列を保持する（`to_path_buf()` は GD/Box で ID に潰れて情報を失うため）。
-    fn build_children(&self) -> Vec<FileItem> {
-        let Some(mgr) = &self.manager else {
-            return Vec::new();
-        };
-        // シェル表示名の解決が未準備/切断ドライブでダイアログやブロックにならないようにする。
-        crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
-            mgr.get()
-                .iter()
-                .map(|path| {
-                    let vpath = VirtualPath::from_string(path);
-                    let item_path = match &vpath {
-                        VirtualPath::Physical(p) => p.clone(),
-                        _ => PathBuf::from(path),
-                    };
-                    FileItem::new(
-                        pinned_display_name(path),
-                        item_path,
-                        FileType::Directory,
-                        0,
-                        None,
-                        0,
-                    )
-                })
-                .collect()
-        })
-    }
-}
-
-impl FileSystem for PinnedRootFileSystem {
-    fn list_directory(
-        &self,
-        path: &Path,
-        sink: &mut dyn ListingSink,
-        _cancel: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
-        // 自ルート以外は列挙不可。再帰列挙する消費側（転送・外部ドラッグ）が誤って
-        // 本 FS で子（ピンの実体パス）を辿った場合、同じ一覧を返し続けると無限再帰で
-        // スタックオーバーフローするため、エラーで確実に止める（drives:// / cloud:// と同じ）。
-        if path.to_string_lossy() != PINNED_ROOT_PATH {
-            return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
-        }
-        sink.push_batch(self.build_children());
-        Ok(())
-    }
-
-    fn exists(&self, path: &Path) -> bool {
-        path.to_string_lossy() == PINNED_ROOT_PATH
-    }
-
-    /// ピンの並びは挿入順（＝ツリーのピンノードの並び）を保つ。名前ソートしない。
-    fn preserves_listing_order(&self) -> bool {
-        true
-    }
-
-    fn list_drives(&self) -> Result<Vec<String>, AppError> {
-        Ok(vec![])
-    }
-
-    /// タブ名・各種表示で使う名前。アドレスバー表示と揃えてローカライズ名を返す。
-    fn get_display_name(&self, _path: &Path) -> Option<String> {
-        Some(crate::fl!("tree-section-pinned"))
-    }
-
-    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        if path.to_string_lossy() != PINNED_ROOT_PATH {
-            return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
-        }
-        Ok(FileItem::new(
-            crate::fl!("tree-section-pinned"),
-            path.to_path_buf(),
-            FileType::Directory,
-            0,
-            None,
-            0,
-        ))
-    }
+/// 「ピン留め」セクション（`pinned://`）直下の項目を挿入順で構築する（#657 / #664）。
+///
+/// ローカルピンの `FileItem.path` は**実体の絶対パス**（ダブルクリック/転送/ロール解決が
+/// 通常のローカル項目と同じ経路で動く #657 レビュー）。クラウドピンは round-trip 可能な
+/// 正規 URL 文字列を保持する（`to_path_buf()` は GD/Box で ID に潰れて情報を失うため）。
+/// 統合疑似 FS
+/// [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem) へ
+/// クロージャで注入される。
+pub fn build_pinned_children(manager: &Option<Arc<PinnedFolderManager>>) -> Vec<FileItem> {
+    let Some(mgr) = manager else {
+        return Vec::new();
+    };
+    // シェル表示名の解決が未準備/切断ドライブでダイアログやブロックにならないようにする。
+    crate::infrastructure::drives_root_filesystem::with_fail_critical_errors(|| {
+        mgr.get()
+            .iter()
+            .map(|path| {
+                let vpath = VirtualPath::from_string(path);
+                let item_path = match &vpath {
+                    VirtualPath::Physical(p) => p.clone(),
+                    _ => PathBuf::from(path),
+                };
+                FileItem::new(
+                    pinned_display_name(path),
+                    item_path,
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                )
+            })
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -181,8 +122,7 @@ mod tests {
 
     #[test]
     fn test_no_manager_lists_nothing() {
-        let fs = PinnedRootFileSystem::new(None);
-        assert!(fs.build_children().is_empty());
+        assert!(build_pinned_children(&None).is_empty());
     }
 
     #[test]
@@ -190,8 +130,7 @@ mod tests {
         let mgr = Arc::new(PinnedFolderManager::new());
         mgr.add("C:\\Users\\foo\\Desktop".to_string());
         mgr.add("gdrive://root".to_string());
-        let fs = PinnedRootFileSystem::new(Some(mgr));
-        let items = fs.build_children();
+        let items = build_pinned_children(&Some(mgr));
         assert_eq!(
             paths(&items),
             vec!["C:\\Users\\foo\\Desktop", "gdrive://root"]
@@ -220,17 +159,9 @@ mod tests {
             VirtualPath::Physical(PathBuf::from("C:\\Users\\foo\\Desktop")).to_canonical_url();
         mgr.add(canonical);
         mgr.add("gdrive://root".to_string());
-        let fs = PinnedRootFileSystem::new(Some(mgr));
-        let items = fs.build_children();
+        let items = build_pinned_children(&Some(mgr));
         assert_eq!(items[0].path, PathBuf::from("C:\\Users\\foo\\Desktop"));
         // クラウドピンは round-trip 可能な正規 URL のまま。
         assert_eq!(items[1].path, PathBuf::from("gdrive://root"));
-    }
-
-    #[test]
-    fn test_non_root_path_is_error() {
-        let fs = PinnedRootFileSystem::new(Some(Arc::new(PinnedFolderManager::new())));
-        assert!(!fs.exists(Path::new("C:\\somewhere")));
-        assert!(fs.get_item(Path::new("C:\\somewhere")).is_err());
     }
 }

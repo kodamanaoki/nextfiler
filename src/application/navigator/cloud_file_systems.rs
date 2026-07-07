@@ -24,11 +24,12 @@ pub struct CloudFileSystems {
     /// `SharePointRootFileSystem` を生成する際に参照する。
     registered_folder_manager: RwLock<Option<Arc<RegisteredFolderManager>>>,
     /// クラウドセクションの合成リスティング（#656）で有効サービスを判定するための
-    /// 設定ストア。起動時に 1 度だけ投入され、ルーターが `CloudRootFileSystem` を
-    /// 生成する際に参照する。
+    /// 設定ストア。起動時に 1 度だけ投入され、ルーターが `cloud://` セクション疑似 FS を
+    /// 生成する際（`section_spec`）に参照する。
     config_store: RwLock<Option<Arc<dyn ConfigStore>>>,
     /// 「ピン留め」セクションの合成リスティング（#657）でピン一覧を列挙するための管理。
-    /// 起動時に 1 度だけ投入され、ルーターが `PinnedRootFileSystem` を生成する際に参照する。
+    /// 起動時に 1 度だけ投入され、ルーターが `pinned://` セクション疑似 FS を生成する際
+    /// （`section_spec`）に参照する。
     pinned_folder_manager: RwLock<Option<Arc<PinnedFolderManager>>>,
 }
 

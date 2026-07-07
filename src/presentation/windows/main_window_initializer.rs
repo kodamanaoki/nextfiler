@@ -66,6 +66,21 @@ impl MainWindowInitializer {
         // SVG をカスタムアイコンとして追加する（ビュー内キャッシュ付き。再構築で成長しない）。
         // ピン留め見出し（114）・クラウド見出し/サービス（113/107-112）で共用する。
         let load_cloud_icon = |res_id: u16| -> i32 { tv.custom_icon_from_svg(res_id) };
+        // セクション見出しのアイコン索引を section_header_icon の単一ソースから解決する
+        // （タブアイコンと同じ対応表を共有 #664）。drives:// は PC シェルアイコンを流用する。
+        let header_icon = |path: &str| -> i32 {
+            use crate::presentation::icon_helper::SectionHeaderIcon;
+            match crate::presentation::icon_helper::section_header_icon(path) {
+                Some(SectionHeaderIcon::Svg { res_id, .. }) => tv.custom_icon_from_svg(res_id),
+                Some(SectionHeaderIcon::ShellFolder(parsing_name)) => {
+                    get_file_icon_index(std::path::Path::new(parsing_name))
+                }
+                None => crate::presentation::icon_helper::get_file_icon_index_virtual(
+                    &FileType::Directory,
+                    "",
+                ),
+            }
+        };
 
         // 1.5) ピン留め — セクション見出し（pinned:// 疑似 FS, #657）。ホーム直下に配置。
         //    ピンが 0 件でも見出しは常時表示する（Files.app の Favorites と同じ主要セクション扱い）。
@@ -132,7 +147,7 @@ impl MainWindowInitializer {
                 0,
             ),
             vpath: VirtualPath::Physical(std::path::PathBuf::from("pinned://")),
-            icon: load_cloud_icon(114),
+            icon: header_icon("pinned://"),
             resolved: true,
         });
 
@@ -149,9 +164,7 @@ impl MainWindowInitializer {
                 0,
             ),
             vpath: VirtualPath::Physical(std::path::PathBuf::from("drives://")),
-            icon: get_file_icon_index(std::path::Path::new(
-                "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
-            )),
+            icon: header_icon("drives://"),
             resolved: true,
         });
 
@@ -201,7 +214,7 @@ impl MainWindowInitializer {
                     0,
                 ),
                 vpath: VirtualPath::Physical(std::path::PathBuf::from("cloud://")),
-                icon: load_cloud_icon(113),
+                icon: header_icon("cloud://"),
                 resolved: true,
             });
             Some(idx)

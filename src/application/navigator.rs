@@ -2,12 +2,14 @@ mod cloud_file_systems;
 mod filesystem_router;
 mod navigation_history;
 mod path_resolver;
+mod section_spec;
 mod sharing_url_resolver;
 
 pub use cloud_file_systems::CloudFileSystems;
 pub use filesystem_router::FileSystemRouter;
 pub use navigation_history::NavigationHistory;
 pub use path_resolver::PathResolver;
+pub use section_spec::{SectionSpec, is_section_root, section_spec_for, section_specs};
 pub use sharing_url_resolver::SharingUrlResolver;
 
 use crate::application::auth_service::AuthService;

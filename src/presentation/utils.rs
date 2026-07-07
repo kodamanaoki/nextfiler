@@ -12,12 +12,12 @@ pub const HOME_PARSING_NAME: &str = "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}";
 pub fn section_display_name(vpath: &VirtualPath) -> Option<String> {
     match vpath {
         VirtualPath::Shell(s) if s == HOME_PARSING_NAME => Some(crate::fl!("tree-home")),
-        VirtualPath::Physical(p) => match p.to_string_lossy().as_ref() {
-            "pinned://" => Some(crate::fl!("tree-section-pinned")),
-            "drives://" => Some(crate::fl!("tree-section-drives")),
-            "cloud://" => Some(crate::fl!("tree-section-cloud")),
-            _ => None,
-        },
+        // セクション見出し（`pinned://` / `drives://` / `cloud://`）の表示名は
+        // section_spec レジストリを単一ソースとして引く（配線集約 #664）。
+        VirtualPath::Physical(p) => {
+            crate::application::navigator::section_spec_for(&p.to_string_lossy())
+                .map(|spec| (spec.display_name)())
+        }
         _ => None,
     }
 }
