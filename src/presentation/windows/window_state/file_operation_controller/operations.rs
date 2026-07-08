@@ -1019,19 +1019,12 @@ impl FileOperationController {
         Self::submit_delete(state, paths, names, src_fs, window);
     }
 
-    /// `WM_APP_VIRTUAL_MOVE_DELETE`（非同期転送完了からの元削除要求）のハンドラ。`lparam` は
-    /// `Box<VirtualMoveDeletePayload>` の生ポインタ（投函側が `Box::into_raw` で所有権を渡す）。
-    pub fn handle_virtual_move_delete(state: &mut WindowState, window: HWND, lparam: isize) {
-        if lparam == 0 {
-            return;
-        }
-        // SAFETY: lparam は投函側（EndOperation）の Box::into_raw による有効な非ヌルポインタ。
-        let payload = unsafe {
-            Box::from_raw(
-                lparam
-                    as *mut crate::presentation::itemviews::virtual_data_object::VirtualMoveDeletePayload,
-            )
-        };
+    /// `AppMessage::VirtualMoveDelete`（非同期転送完了からの元削除要求）のハンドラ。
+    pub fn handle_virtual_move_delete(
+        state: &mut WindowState,
+        window: HWND,
+        payload: crate::presentation::itemviews::virtual_data_object::VirtualMoveDeletePayload,
+    ) {
         Self::submit_virtual_move_delete(state, window, payload.fs, payload.items);
     }
 

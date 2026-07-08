@@ -13,22 +13,17 @@ use windows::Win32::Foundation::HWND;
 pub struct FileOperationController;
 
 impl FileOperationController {
-    pub fn handle_file_op_complete(state: &mut WindowState, window: HWND, payload_ptr: isize) {
-        if payload_ptr == 0 {
-            return;
-        }
-
-        // SAFETY: `payload_ptr` は非ゼロであること（直上の if 文で保証）。
-        // このポインタは `FileOperationWindowsNotifier::notify_complete` 内の
-        // `Box::into_raw(Box::new(CompletePayload))` で生成された。
-        // `WM_APP_FILE_OP_COMPLETE` は単一ウィンドウに配送されるため、所有権の移転はちょうど一度だけ行われる。
-        let payload = unsafe { recover_boxed_ptr::<CompletePayload>(payload_ptr) };
+    pub fn handle_file_op_complete(
+        state: &mut WindowState,
+        window: HWND,
+        payload: CompletePayload,
+    ) {
         let CompletePayload {
             job_id,
             op_type,
             result,
             transfer_undo,
-        } = *payload;
+        } = payload;
 
         // `ListDirectoryJob` / `TreeExpansionJob` / `RoleResolveJob` (Concurrent レーン) は
         // 専用経路 `WM_APP_LIST_DIR_COMPLETE` / `WM_APP_TREE_EXPAND_COMPLETE` /
@@ -108,16 +103,11 @@ impl FileOperationController {
         LayoutController::restore_focus(state);
     }
 
-    pub fn handle_file_op_progress(state: &mut WindowState, window: HWND, payload_ptr: isize) {
-        if payload_ptr == 0 {
-            return;
-        }
-
-        // SAFETY: `payload_ptr` は非ゼロであること（直上の if 文で保証）。
-        // このポインタは `FileOperationWindowsNotifier::notify_progress` 内の
-        // `Box::into_raw(Box::new(ProgressPayload))` で生成された。
-        // `WM_APP_FILE_OP_PROGRESS` は単一ウィンドウに配送されるため、所有権の移転はちょうど一度だけ行われる。
-        let payload = unsafe { recover_boxed_ptr::<ProgressPayload>(payload_ptr) };
+    pub fn handle_file_op_progress(
+        state: &mut WindowState,
+        window: HWND,
+        payload: ProgressPayload,
+    ) {
         let job_id = payload.job_id;
         let info = payload.info;
 
@@ -186,17 +176,6 @@ impl FileOperationController {
             base
         }
     }
-}
-
-/// Win32 メッセージ（LPARAM）経由で転送されたボックスポインタを所有権付きで回収する。
-///
-/// # Safety
-/// - `ptr` は `Box::into_raw(Box::new(T))` で生成された非ヌルポインタでなければならない。
-/// - 型パラメータ `T` は元の `Box` の型と一致しなければならない。
-/// - この関数を呼び出した後、`ptr` を再使用してはならない（所有権がムーブされる）。
-unsafe fn recover_boxed_ptr<T>(ptr: isize) -> Box<T> {
-    // SAFETY: 呼び出し元が上記 Safety 節の前提条件を満たすことを保証する。
-    unsafe { Box::from_raw(ptr as *mut T) }
 }
 
 #[cfg(test)]

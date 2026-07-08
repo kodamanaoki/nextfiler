@@ -46,34 +46,8 @@ fn zip_items(
         .collect()
 }
 
-// Custom message constants (values relative to WM_APP = 0x8000)
-const WM_APP: u32 = 0x8000;
-pub const WM_APP_FILE_OP_COMPLETE: u32 =
-    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_FILE_OP_COMPLETE;
-pub const WM_APP_FILE_OP_PROGRESS: u32 =
-    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_FILE_OP_PROGRESS;
-pub const WM_APP_FILE_OP_CANCEL: u32 =
-    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_FILE_OP_CANCEL;
-/// list view のディレクトリ列挙ジョブ完了通知。Concurrent レーン専用。
-/// ペイロードは `Box::into_raw(Box<ListDirCompletion>)` のポインタを `LPARAM` に載せる。
-pub const WM_APP_LIST_DIR_COMPLETE: u32 =
-    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_LIST_DIR_COMPLETE;
-/// list view のディレクトリ列挙ジョブの部分バッチ通知 (#533)。Concurrent レーン専用。
-/// ペイロードは `Box::into_raw(Box<ListDirPartial>)` のポインタを `LPARAM` に載せる。
-pub const WM_APP_LIST_DIR_PARTIAL: u32 =
-    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_LIST_DIR_PARTIAL;
-/// tree view の子要素展開ジョブ完了通知。Concurrent レーン専用。
-/// ペイロードは `Box::into_raw(Box<TreeExpansionCompletion>)` のポインタを `LPARAM` に載せる。
-pub const WM_APP_TREE_EXPAND_COMPLETE: u32 =
-    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_EXPAND_COMPLETE;
-/// 可視範囲ロール解決ジョブ完了通知。Concurrent レーン専用。
-/// ペイロードは `Box::into_raw(Box<RoleResolvedPayload>)` のポインタを `LPARAM` に載せる。
-pub const WM_APP_ROLE_RESOLVED: u32 =
-    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_ROLE_RESOLVED;
-/// 列ヘッダー再ソートの背景ジョブ完了通知（#540 Phase 2b 経路B）。Concurrent レーン専用。
-/// ペイロードは `Box::into_raw(Box<SortDoneCompletion>)` のポインタを `LPARAM` に載せる。
-pub const WM_APP_SORT_DONE: u32 =
-    WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_SORT_DONE;
+// UI スレッドへの通知メッセージは #685 で `AppMessage` enum + 単一 `WM_APP_DISPATCH` へ集約した。
+// 送信は `FileOperationWindowsNotifier` が `post_app_message` を通じて行う（本モジュールは値のみ提供）。
 /// copy/move 完了時に UI（Undo 基盤 #560）へ運ぶ「実際に作られた宛先」情報。
 ///
 /// `items` はトップレベル項目の `(src, dest)` 対。`clean` は全項目が完全コピーされ、かつ

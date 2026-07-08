@@ -1,5 +1,3 @@
-use crate::application::job_manager::WM_APP_FILE_OP_CANCEL;
-use crate::application::job_manager::WM_APP_FILE_OP_COMPLETE;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
@@ -66,6 +64,90 @@ pub unsafe fn handle(
         WM_APP_CLOSE_TAB, WM_APP_SYNC_TREE, WM_APP_TAB_SELECTED,
     };
     use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+
+    // #685: 集約後の単一ディスパッチ。移行済みメッセージはすべて WM_APP_DISPATCH で搬送され、
+    // ここで所有権を回収して単一 match で分岐する。未移行メッセージは以下の旧 if 連鎖に残る
+    // （段階移行のための共存。Stage 8 で旧経路を全撤去し match の `_ => {}` を封印する）。
+    use crate::presentation::windows::main_window::app_message::{
+        AppMessage, WM_APP_DISPATCH, from_lparam,
+    };
+    if msg == WM_APP_DISPATCH {
+        // 回収先行: null 判定より前に無条件で Box を回収し、box leak を構造的に防ぐ。
+        let app_msg = unsafe { from_lparam(lparam) };
+        match app_msg {
+            AppMessage::FileOpComplete(payload) => {
+                if !state_ptr.is_null() {
+                    FileOperationController::handle_file_op_complete(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        payload,
+                    );
+                }
+            }
+            AppMessage::FileOpProgress(payload) => {
+                if !state_ptr.is_null() {
+                    FileOperationController::handle_file_op_progress(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        payload,
+                    );
+                }
+            }
+            AppMessage::FileOpCancel { job_id } => {
+                if !state_ptr.is_null() {
+                    FileOperationController::handle_file_op_cancel(
+                        unsafe { &mut *state_ptr },
+                        job_id,
+                    );
+                }
+            }
+            AppMessage::ListDirComplete(completion) => {
+                if !state_ptr.is_null() {
+                    PaneController::handle_list_dir_complete(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        completion,
+                    );
+                }
+            }
+            AppMessage::ListDirPartial(partial) => {
+                if !state_ptr.is_null() {
+                    PaneController::handle_list_dir_partial(unsafe { &mut *state_ptr }, partial);
+                }
+            }
+            AppMessage::RoleResolved(payload) => {
+                if !state_ptr.is_null() {
+                    PaneController::handle_role_resolved(unsafe { &mut *state_ptr }, payload);
+                }
+            }
+            AppMessage::SortDone(completion) => {
+                if !state_ptr.is_null() {
+                    PaneController::handle_sort_done(unsafe { &mut *state_ptr }, completion);
+                }
+            }
+            AppMessage::TreeExpandComplete(completion) => {
+                if !state_ptr.is_null() {
+                    TreeController::handle_tree_expansion_complete(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        completion,
+                    );
+                }
+            }
+            AppMessage::VirtualMoveDelete(payload) => {
+                if !state_ptr.is_null() {
+                    FileOperationController::handle_virtual_move_delete(
+                        unsafe { &mut *state_ptr },
+                        hwnd,
+                        payload,
+                    );
+                }
+            }
+            // 以降のバリアントは Stage 3〜7 で移行予定。未移行分は下の旧 if 連鎖が処理する。
+            _ => {}
+        }
+        return Some(LRESULT(0));
+    }
 
     let wm_app_sp_login_success = WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS;
     let wm_app_sp_login_error = WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR;
@@ -654,83 +736,6 @@ pub unsafe fn handle(
             }
             return Some(LRESULT(0));
         }
-        crate::application::job_manager::WM_APP_LIST_DIR_COMPLETE => {
-            if !state_ptr.is_null() {
-                unsafe {
-                    PaneController::handle_list_dir_complete(&mut *state_ptr, hwnd, lparam.0);
-                }
-            }
-            return Some(LRESULT(0));
-        }
-        crate::application::job_manager::WM_APP_LIST_DIR_PARTIAL => {
-            if !state_ptr.is_null() {
-                unsafe {
-                    PaneController::handle_list_dir_partial(&mut *state_ptr, lparam.0);
-                }
-            }
-            return Some(LRESULT(0));
-        }
-        crate::application::job_manager::WM_APP_ROLE_RESOLVED => {
-            if !state_ptr.is_null() {
-                unsafe {
-                    PaneController::handle_role_resolved(&mut *state_ptr, lparam.0);
-                }
-            }
-            return Some(LRESULT(0));
-        }
-        crate::application::job_manager::WM_APP_SORT_DONE => {
-            if !state_ptr.is_null() {
-                unsafe {
-                    PaneController::handle_sort_done(&mut *state_ptr, lparam.0);
-                }
-            }
-            return Some(LRESULT(0));
-        }
-        WM_APP_FILE_OP_COMPLETE => {
-            if !state_ptr.is_null() {
-                unsafe {
-                    FileOperationController::handle_file_op_complete(
-                        &mut *state_ptr,
-                        hwnd,
-                        lparam.0,
-                    );
-                }
-            }
-            return Some(LRESULT(0));
-        }
-        crate::application::job_manager::WM_APP_FILE_OP_PROGRESS => {
-            if !state_ptr.is_null() {
-                unsafe {
-                    FileOperationController::handle_file_op_progress(
-                        &mut *state_ptr,
-                        hwnd,
-                        lparam.0,
-                    );
-                }
-            }
-            return Some(LRESULT(0));
-        }
-        WM_APP_FILE_OP_CANCEL => {
-            if !state_ptr.is_null() {
-                let id = crate::application::job_manager::JobId::from_raw(wparam.0 as u64);
-                unsafe {
-                    FileOperationController::handle_file_op_cancel(&mut *state_ptr, id);
-                }
-            }
-            return Some(LRESULT(0));
-        }
-        crate::presentation::itemviews::virtual_data_object::WM_APP_VIRTUAL_MOVE_DELETE => {
-            if !state_ptr.is_null() {
-                unsafe {
-                    FileOperationController::handle_virtual_move_delete(
-                        &mut *state_ptr,
-                        hwnd,
-                        lparam.0,
-                    );
-                }
-            }
-            return Some(LRESULT(0));
-        }
         _ => {}
     }
 
@@ -783,15 +788,6 @@ pub unsafe fn handle(
         if !state_ptr.is_null() {
             unsafe {
                 TreeController::submit_role_resolves_for_visible_tree_nodes(&mut *state_ptr);
-            }
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == crate::presentation::windows::main_window::WM_APP_TREE_EXPAND_COMPLETE {
-        if !state_ptr.is_null() {
-            unsafe {
-                TreeController::handle_tree_expansion_complete(&mut *state_ptr, hwnd, lparam.0);
             }
         }
         return Some(LRESULT(0));

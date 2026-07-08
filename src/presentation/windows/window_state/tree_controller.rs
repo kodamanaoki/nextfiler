@@ -658,24 +658,11 @@ impl TreeController {
     ///
     /// 挿入後、sync_tree_with_current_path が中断中であればリトライして
     /// 深い階層のノードまで展開・選択を完了させる。
-    ///
-    /// # Safety
-    /// `payload_ptr` は `Box::into_raw(Box<TreeExpansionCompletion>)` で生成された有効なポインタ
-    /// でなければならない。
-    pub unsafe fn handle_tree_expansion_complete(
+    pub fn handle_tree_expansion_complete(
         state: &mut WindowState,
         hwnd: HWND,
-        payload_ptr: isize,
+        completion: crate::application::job_manager::TreeExpansionCompletion,
     ) {
-        if payload_ptr == 0 {
-            return;
-        }
-        // ポインタから所有権を回収（notifier 側で PostMessageW に渡したものを解放）
-        let completion = unsafe {
-            *Box::from_raw(
-                payload_ptr as *mut crate::application::job_manager::TreeExpansionCompletion,
-            )
-        };
         // job_manager の h_item はオペークな isize 値。安定なノードハンドル（usize）へ戻す。
         let h_item: NodeHandle = completion.h_item as NodeHandle;
 

@@ -1,4 +1,4 @@
-use crate::application::job_manager::{JobId, WM_APP_FILE_OP_CANCEL};
+use crate::application::job_manager::JobId;
 use crate::domain::file_system::ProgressInfo;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::{
@@ -9,6 +9,7 @@ use crate::presentation::dialogs::layout_constants::{
     BASE_DPI, BUTTON_AREA_TOP_MARGIN, DIALOG_WIDTH,
 };
 use crate::presentation::dialogs::service::ProgressDialog;
+use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 use std::cell::RefCell;
 use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -16,8 +17,8 @@ use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::Controls::{PBM_SETPOS, PBM_SETRANGE32};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -117,13 +118,8 @@ fn create_cancel_button(window: HWND, y_base: i32, dpi: u32) -> HWND {
 }
 
 fn handle_cancel_click(item_text: HWND, parent: HWND, job_id: JobId) {
+    post_app_message(parent, AppMessage::FileOpCancel { job_id });
     unsafe {
-        let _ = PostMessageW(
-            Some(parent),
-            WM_APP_FILE_OP_CANCEL,
-            WPARAM(job_id.to_raw() as usize),
-            LPARAM(0),
-        );
         let text = crate::fl!("progress-dialog-cancelling");
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let _ = SetWindowTextW(item_text, PCWSTR(wide.as_ptr()));

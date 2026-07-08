@@ -1,3 +1,4 @@
+pub mod app_message;
 pub mod app_messages;
 pub mod input;
 pub mod layout;

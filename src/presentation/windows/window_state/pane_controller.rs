@@ -325,14 +325,10 @@ impl PaneController {
     /// 適用する。`view_id` でアクティブタブを照合し、`in_flight_sort == job_id` かつ世代一致のときだけ
     /// `order` を適用する。世代不一致（ソート中にファイル監視差分等でモデルが変化）なら破棄して
     /// 同期で再ソートする。古い/上書き済み（job_id 不一致）・タブ非アクティブ化は破棄。
-    pub fn handle_sort_done(state: &mut WindowState, payload_ptr: isize) {
-        if payload_ptr == 0 {
-            return;
-        }
-        // SAFETY: `payload_ptr` は `notify_sort_done` の `Box::into_raw(Box::new(SortDoneCompletion))`
-        // で生成した有効な非ヌルポインタ。`WM_APP_SORT_DONE` は単一ウィンドウへ配送され所有権移転は一度だけ。
-        let completion: Box<crate::application::job_manager::SortDoneCompletion> =
-            unsafe { Box::from_raw(payload_ptr as *mut _) };
+    pub fn handle_sort_done(
+        state: &mut WindowState,
+        completion: crate::application::job_manager::SortDoneCompletion,
+    ) {
         let crate::application::job_manager::SortDoneCompletion {
             job_id,
             view_id,
@@ -340,7 +336,7 @@ impl PaneController {
             role,
             descending,
             order,
-        } = *completion;
+        } = completion;
 
         // view_id が一致する「アクティブな」タブを探す。非アクティブ化していれば破棄
         // （ユーザーが他タブ/他フォルダーへ移った）。
@@ -411,22 +407,16 @@ impl PaneController {
     }
 
     /// `WM_APP_ROLE_RESOLVED` を受けて 1 アイテムのアイコンを更新する。
-    pub fn handle_role_resolved(state: &mut WindowState, payload_ptr: isize) {
-        if payload_ptr == 0 {
-            return;
-        }
-        // SAFETY: `payload_ptr` は `FileOperationWindowsNotifier::notify_role_resolved` 内の
-        // `Box::into_raw(Box::new(RoleResolvedPayload))` で生成された有効な非ヌルポインタ。
-        // `WM_APP_ROLE_RESOLVED` は単一ウィンドウへ配送されるため、所有権の移転は一度だけ。
-        let payload: Box<crate::application::job_manager::RoleResolvedPayload> = unsafe {
-            Box::from_raw(payload_ptr as *mut crate::application::job_manager::RoleResolvedPayload)
-        };
+    pub fn handle_role_resolved(
+        state: &mut WindowState,
+        payload: crate::application::job_manager::RoleResolvedPayload,
+    ) {
         let crate::application::job_manager::RoleResolvedPayload {
             view_id,
             index,
             kind,
             value,
-        } = *payload;
+        } = payload;
 
         // TreeView 用は roles_updater を介さず直接 spawn しているため、TREE_VIEW_ID なら
         // そのまま HTREEITEM のアイコン差し替えに転送する。LV 用は roles_updater 経由で
@@ -693,19 +683,12 @@ impl PaneController {
     /// `Tab.in_flight_listing == Some(job_id)` のタブを全ペイン/タブから特定し、
     /// 一致が無ければ古い結果として破棄する (タブ削除済み・別ジョブで上書き・キャンセル後通知)。
     /// 成功時のみ Navigator の状態をコミットし、active tab なら ListView を再描画する。
-    pub fn handle_list_dir_complete(state: &mut WindowState, window: HWND, payload_ptr: isize) {
-        if payload_ptr == 0 {
-            return;
-        }
-        // SAFETY: `payload_ptr` は非ゼロであること（直上の if 文で保証）。
-        // このポインタは `FileOperationWindowsNotifier::notify_list_complete` 内の
-        // `Box::into_raw(Box::new(ListDirCompletion))` で生成された。
-        // `WM_APP_LIST_DIR_COMPLETE` は単一ウィンドウに配送されるため、所有権の移転は
-        // ちょうど一度だけ行われる。
-        let payload: Box<crate::application::job_manager::ListDirCompletion> = unsafe {
-            Box::from_raw(payload_ptr as *mut crate::application::job_manager::ListDirCompletion)
-        };
-        let crate::application::job_manager::ListDirCompletion { job_id, result, .. } = *payload;
+    pub fn handle_list_dir_complete(
+        state: &mut WindowState,
+        window: HWND,
+        completion: crate::application::job_manager::ListDirCompletion,
+    ) {
+        let crate::application::job_manager::ListDirCompletion { job_id, result, .. } = completion;
 
         // 全 pane/tab を走査し、in_flight_listing == Some(job_id) のタブを特定する。
         let target = state
@@ -880,19 +863,13 @@ impl PaneController {
     /// のときのみ描画する（非可視タブは完了時に一括反映）。初回バッチでモデルを到着順の新規
     /// モデルへ差し替え（旧フォルダー表示をクリア）、以降は末尾へ append する。確定（最終ソート・
     /// 履歴・監視・フォーカス）は `handle_list_dir_complete` 側で行う。
-    pub fn handle_list_dir_partial(state: &mut WindowState, payload_ptr: isize) {
-        if payload_ptr == 0 {
-            return;
-        }
-        // SAFETY: `payload_ptr` は非ゼロ（直上で保証）。`FileOperationWindowsNotifier::
-        // notify_list_partial` 内の `Box::into_raw(Box::new(ListDirPartial))` で生成された
-        // 有効なポインタで、単一ウィンドウへの配送につき所有権移転はちょうど一度。
-        let payload: Box<crate::application::job_manager::ListDirPartial> = unsafe {
-            Box::from_raw(payload_ptr as *mut crate::application::job_manager::ListDirPartial)
-        };
+    pub fn handle_list_dir_partial(
+        state: &mut WindowState,
+        partial: crate::application::job_manager::ListDirPartial,
+    ) {
         let crate::application::job_manager::ListDirPartial {
             job_id, items, nav, ..
-        } = *payload;
+        } = partial;
 
         // in_flight_listing == job_id のタブを特定。古い/キャンセル済みは破棄。
         let target = state
