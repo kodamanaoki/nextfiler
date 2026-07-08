@@ -47,20 +47,19 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
         match path {
             VirtualPath::Physical(p) => {
                 let path_str = p.to_string_lossy();
-                // セクション疑似ルート（#656）は実パス解決できずフォルダーアイコンに
-                // 落ちるため、ツリーのセクションノードと同じアイコンを使う。
-                if path_str == "drives://" {
-                    // 「ドライブ」は PC シェルフォルダーのアイコンを流用（ツリーと同一）。
-                    return get_tab_icon(&VirtualPath::Shell(
-                        "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}".to_string(),
-                    ));
-                }
-                if path_str == "cloud://" {
-                    return load_svg_icon_or_stock(113, SIID_MYNETWORK);
-                }
-                if path_str == "pinned://" {
-                    // 「ピン留め」は専用の押しピン SVG（res 114、ツリー見出しと同一）。
-                    return load_svg_icon_or_stock(114, SIID_FOLDER);
+                // セクション疑似ルート（#656 / #657）は実パス解決できずフォルダーアイコンに
+                // 落ちるため、ツリーのセクション見出しと同じアイコンを使う。使用リソースは
+                // section_header_icon の単一ソースから引く（ツリー見出しと共有, #664）。
+                if let Some(icon) = section_header_icon(&path_str) {
+                    return match icon {
+                        SectionHeaderIcon::Svg { res_id, stock } => {
+                            load_svg_icon_or_stock(res_id, stock)
+                        }
+                        // 「ドライブ」は PC シェルフォルダーのアイコンを流用（ツリーと同一）。
+                        SectionHeaderIcon::ShellFolder(parsing_name) => {
+                            get_tab_icon(&VirtualPath::Shell(parsing_name.to_string()))
+                        }
+                    };
                 }
                 let path_hstring = windows::core::HSTRING::from(path_str.as_ref());
                 // 実パスから本来のアイコンを取得する。
@@ -148,6 +147,44 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
 fn load_svg_icon_or_stock(resource_id: u16, fallback: SHSTOCKICONID) -> HICON {
     crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(resource_id, 16, 16)
         .unwrap_or_else(|_| unsafe { load_stock_icon_copy(fallback) })
+}
+
+/// セクション見出し（`pinned://` / `drives://` / `cloud://`）のアイコン指定（#664）。
+///
+/// タブ（`HICON`）とツリー見出し（イメージリスト索引）で解決方法は異なるが、
+/// 「どのリソースを使うか」の対応はここへ集約し、両呼び出し元が
+/// [`section_header_icon`] から引く。
+pub enum SectionHeaderIcon {
+    /// カスタム SVG リソース（`res_id`）。取得不能時は `stock` ストックアイコンへ。
+    Svg { res_id: u16, stock: SHSTOCKICONID },
+    /// PC シェルフォルダー（parsing name）のシステムアイコンを流用する（ドライブ見出し）。
+    ShellFolder(&'static str),
+}
+
+/// パス文字列がセクション見出しなら、その見出しアイコン指定を返す（該当なしは `None`）。
+/// 表示名/ルート解決の単一ソース（`section_spec`）と対を成す、アイコンの単一ソース。
+pub fn section_header_icon(path_str: &str) -> Option<SectionHeaderIcon> {
+    use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+    use crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH;
+    use crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH;
+    if path_str == PINNED_ROOT_PATH {
+        // 「ピン留め」は専用の押しピン SVG（res 114）。
+        Some(SectionHeaderIcon::Svg {
+            res_id: 114,
+            stock: SIID_FOLDER,
+        })
+    } else if path_str == CLOUD_ROOT_PATH {
+        Some(SectionHeaderIcon::Svg {
+            res_id: 113,
+            stock: SIID_MYNETWORK,
+        })
+    } else if path_str == DRIVES_ROOT_PATH {
+        Some(SectionHeaderIcon::ShellFolder(
+            "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+        ))
+    } else {
+        None
+    }
 }
 
 /// `SHGetStockIconInfo` でストックアイコンを取得して返す。

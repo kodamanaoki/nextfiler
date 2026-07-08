@@ -9,12 +9,10 @@
 //! 読み取り専用（`as_writable` / `as_compressible` は `None`）。
 
 use crate::domain::config::{AppConfig, ConfigStore};
-use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileSystem, FileType, ListingSink};
+use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 /// `cloud://` 疑似パス本体。
 pub const CLOUD_ROOT_PATH: &str = "cloud://";
@@ -101,90 +99,32 @@ pub fn service_svg_id(path: &str) -> Option<u16> {
         .map(|s| s.svg_res_id)
 }
 
-pub struct CloudRootFileSystem {
-    config_store: Option<Arc<dyn ConfigStore>>,
-}
+/// 「クラウドドライブ」セクション（`cloud://`）直下の項目を構築する（#656 / #664）。
+///
+/// 設定で有効なクラウドサービスのルートを [`cloud_services`] の定義順（#639、
+/// 未設定は無効扱い）で列挙する。統合疑似 FS
+/// [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem) へ
+/// クロージャで注入される。
+pub fn build_cloud_children(config_store: &Option<Arc<dyn ConfigStore>>) -> Vec<FileItem> {
+    let config = config_store
+        .as_ref()
+        .map(|repo| repo.load())
+        .unwrap_or_default();
 
-impl CloudRootFileSystem {
-    pub fn new(config_store: Option<Arc<dyn ConfigStore>>) -> Self {
-        Self { config_store }
-    }
-
-    /// 有効なクラウドサービスのルート項目を [`cloud_services`] の定義順で構築する。
-    fn build_children(&self) -> Vec<FileItem> {
-        let config = self
-            .config_store
-            .as_ref()
-            .map(|repo| repo.load())
-            .unwrap_or_default();
-
-        cloud_services()
-            .iter()
-            .filter(|svc| (svc.enabled)(&config))
-            .map(|svc| {
-                FileItem::new(
-                    (svc.label)(),
-                    PathBuf::from(svc.root_path),
-                    FileType::Directory,
-                    0,
-                    None,
-                    0,
-                )
-            })
-            .collect()
-    }
-}
-
-impl FileSystem for CloudRootFileSystem {
-    fn list_directory(
-        &self,
-        path: &Path,
-        sink: &mut dyn ListingSink,
-        _cancel: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
-        // 自ルート以外は列挙不可。再帰列挙する消費側（転送・外部ドラッグ）が誤って
-        // 本 FS で子（sharepoint-root:// 等）を辿った場合、同じ一覧を返し続けると
-        // 無限再帰でスタックオーバーフローするため、エラーで確実に止める。
-        if path.to_string_lossy() != CLOUD_ROOT_PATH {
-            return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
-        }
-        sink.push_batch(self.build_children());
-        Ok(())
-    }
-
-    fn exists(&self, path: &Path) -> bool {
-        path.to_string_lossy() == CLOUD_ROOT_PATH
-    }
-
-    /// サービスの固定配置（SharePoint→OneDrive→GD→Dropbox→Box）を表示にも保つ。
-    /// ツリー側の `set_children_ordered` と同じ意図（#656）。
-    fn preserves_listing_order(&self) -> bool {
-        true
-    }
-
-    fn list_drives(&self) -> Result<Vec<String>, AppError> {
-        Ok(vec![])
-    }
-
-    /// タブ名・各種表示で使う名前。アドレスバー表示と揃えてローカライズ名を返す。
-    fn get_display_name(&self, _path: &Path) -> Option<String> {
-        Some(crate::fl!("tree-section-cloud"))
-    }
-
-    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        // 自ルート以外は本 FS の管轄外（list_directory と同じガード）。
-        if path.to_string_lossy() != CLOUD_ROOT_PATH {
-            return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
-        }
-        Ok(FileItem::new(
-            crate::fl!("tree-section-cloud"),
-            path.to_path_buf(),
-            FileType::Directory,
-            0,
-            None,
-            0,
-        ))
-    }
+    cloud_services()
+        .iter()
+        .filter(|svc| (svc.enabled)(&config))
+        .map(|svc| {
+            FileItem::new(
+                (svc.label)(),
+                PathBuf::from(svc.root_path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -213,8 +153,7 @@ mod tests {
     #[test]
     fn test_no_store_lists_nothing() {
         // ConfigStore 未投入＝既定設定（全サービス無効、#639）は空。
-        let fs = CloudRootFileSystem::new(None);
-        assert!(fs.build_children().is_empty());
+        assert!(build_cloud_children(&None).is_empty());
     }
 
     #[test]
@@ -230,14 +169,15 @@ mod tests {
             }),
             ..Default::default()
         };
-        let fs = CloudRootFileSystem::new(Some(Arc::new(FixedConfigStore(config))));
-        let items = fs.build_children();
+        let store: Option<Arc<dyn ConfigStore>> = Some(Arc::new(FixedConfigStore(config)));
+        let items = build_cloud_children(&store);
         assert_eq!(paths(&items), vec!["sharepoint-root://", "box://0"]);
     }
 
     #[test]
     fn test_all_disabled_is_empty() {
-        let fs = CloudRootFileSystem::new(Some(Arc::new(FixedConfigStore(AppConfig::default()))));
-        assert!(fs.build_children().is_empty());
+        let store: Option<Arc<dyn ConfigStore>> =
+            Some(Arc::new(FixedConfigStore(AppConfig::default())));
+        assert!(build_cloud_children(&store).is_empty());
     }
 }

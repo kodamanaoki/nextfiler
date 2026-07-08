@@ -158,43 +158,13 @@ impl FileSystemRouter {
                 ))
             }
 
-            VirtualPath::Physical(p)
-                if p.to_string_lossy()
-                    == crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH =>
-            {
-                // 「ドライブ」セクション見出し（`drives://`）はローカルドライブ一覧を
-                // 束ねる合成ビュー（#656）。ドライブ構成は随時変わり得るため毎回構築する。
-                Ok(Arc::new(
-                    crate::infrastructure::drives_root_filesystem::DrivesRootFileSystem::new(
-                        self.local_fs.clone(),
-                    ),
-                ))
-            }
-
-            VirtualPath::Physical(p)
-                if p.to_string_lossy()
-                    == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH =>
-            {
-                // 「クラウドドライブ」セクション見出し（`cloud://`）は有効クラウドサービスを
-                // 束ねる合成ビュー（#656）。有効/無効は設定で随時変わるため毎回構築する。
-                Ok(Arc::new(
-                    crate::infrastructure::cloud_root_filesystem::CloudRootFileSystem::new(
-                        self.cloud_fs.config_store(),
-                    ),
-                ))
-            }
-
-            VirtualPath::Physical(p)
-                if p.to_string_lossy()
-                    == crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH =>
-            {
-                // 「ピン留め」セクション見出し（`pinned://`）はユーザーがピン留めした
-                // フォルダー一覧を束ねる合成ビュー（#657）。ピンは随時変わり得るため毎回構築する。
-                Ok(Arc::new(
-                    crate::infrastructure::pinned_root_filesystem::PinnedRootFileSystem::new(
-                        self.cloud_fs.pinned_folder_manager(),
-                    ),
-                ))
+            VirtualPath::Physical(p) if super::is_section_root(&p.to_string_lossy()) => {
+                // 「ドライブ」「クラウドドライブ」「ピン留め」セクション見出しの合成ビュー
+                // （#656 / #657）。構成（ドライブ/有効サービス/ピン）は随時変わり得るため、
+                // レジストリの `make_fs` で毎回構築する（配線は section_spec に集約 #664）。
+                let spec = super::section_spec_for(&p.to_string_lossy())
+                    .expect("is_section_root guard guarantees a matching spec");
+                Ok((spec.make_fs)(&self.local_fs, &self.cloud_fs))
             }
 
             VirtualPath::Physical(_) => Ok(self.local_fs.clone()),

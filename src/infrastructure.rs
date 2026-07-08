@@ -25,6 +25,7 @@ pub mod onedrive_root_filesystem;
 pub mod pinned_root_filesystem;
 pub mod rar_provider;
 pub mod search_filesystem;
+pub mod section_root_filesystem;
 pub mod sevenz_provider;
 pub mod sharepoint_filesystem;
 pub mod sharepoint_root_filesystem;

@@ -413,32 +413,11 @@ impl TreeController {
     ) {
         // SharePoint 親ノードは登録済みサイトを同期的に展開する
         let path_str = path.to_string_lossy();
-        // セクション疑似ルート（#656）は対応する疑似 FS で列挙する。ローカル FS へ流すと
-        // 列挙エラー → 空 Vec の set_children でプリセット済みの子が全消去される。
-        if path_str == crate::infrastructure::drives_root_filesystem::DRIVES_ROOT_PATH {
-            let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(
-                crate::infrastructure::drives_root_filesystem::DrivesRootFileSystem::new(
-                    state.services.file_system.clone(),
-                ),
-            );
-            Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
-            return;
-        }
-        if path_str == crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH {
-            let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(
-                crate::infrastructure::cloud_root_filesystem::CloudRootFileSystem::new(
-                    state.services.cloud_fs.config_store(),
-                ),
-            );
-            Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
-            return;
-        }
-        if path_str == crate::infrastructure::pinned_root_filesystem::PINNED_ROOT_PATH {
-            let fs: Arc<dyn crate::domain::FileSystem> = Arc::new(
-                crate::infrastructure::pinned_root_filesystem::PinnedRootFileSystem::new(
-                    state.services.cloud_fs.pinned_folder_manager(),
-                ),
-            );
+        // セクション疑似ルート（#656 / #657）は対応する疑似 FS で列挙する。ローカル FS へ
+        // 流すと列挙エラー → 空 Vec の set_children でプリセット済みの子が全消去される。
+        // ルート解決と同じ section_spec レジストリから構築する（配線集約 #664）。
+        if let Some(spec) = crate::application::navigator::section_spec_for(&path_str) {
+            let fs = (spec.make_fs)(&state.services.file_system, &state.services.cloud_fs);
             Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
             return;
         }
@@ -1730,7 +1709,7 @@ impl TreeController {
     /// `rebuild_tree_roots`（ツリー全体の再構築）を避け、ピンセクション配下にノードを 1 件
     /// `append_child` するだけにすることで、他セクションの展開状態・現在の選択・スクロール
     /// 位置を保つ（`append_child` は選択ノードを維持したまま再描画する）。セクションが未ロード
-    /// （未展開）のときは何もしない（次回展開時に `PinnedRootFileSystem` が読み込む）。同一ピンが
+    /// （未展開）のときは何もしない（次回展開時に `pinned://` セクション疑似 FS が読み込む）。同一ピンが
     /// 既に配下にあれば多重追加しない。
     pub fn add_pin_to_tree(state: &mut WindowState, pin_path: &str) {
         let pinned_root = VirtualPath::Physical(PathBuf::from(
