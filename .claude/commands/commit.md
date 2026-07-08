@@ -7,7 +7,7 @@
 3. `git log --oneline -5` で最近のコミットメッセージスタイルを確認する
 4. 変更内容を分析してコミットメッセージを作成する（変更の「なぜ」を中心に、1〜2文で簡潔に）
 5. 関連するファイルをステージングに追加する（秘密情報を含むファイルは除外する）
-6. コミットを作成する（末尾に `Co-Authored-By: Claude Sonnet 4.6 <noreply@anthropic.com>` を追記する）
+6. コミットを作成する（末尾に `Co-Authored-By: Claude Opus 4.8 (1M context) <noreply@anthropic.com>` を追記する）
 7. `git status` でコミット成功を確認する
 
 コミットメッセージは必ず HEREDOC 形式で渡す。

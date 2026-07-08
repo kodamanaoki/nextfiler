@@ -20,11 +20,34 @@ All work must be Issue-based. **Direct commits or pushes to `main` are prohibite
 
 | Skill | When | What it does |
 | --- | --- | --- |
-| `/start-issue <number>` | Start of task | Fetch Issue and create a work branch |
+| `/start-issue <number>` | Start of task | Fetch Issue and create a work **worktree** (+ branch) |
 | `/checkpoint` | At each code milestone | `cargo check` → local commit (no push) |
 | `/send-pr` | Task complete | Full CI (fmt/check/clippy/test) → push → open PR |
+| `/merge-pr` | After review | Squash-merge → remove the work worktree |
+| `/worktrees` | Housekeeping | List worktrees / clean up stale ones |
 
 Branch naming: `claude/<issue-number>-<short-description>` (e.g. `claude/163-progress-fix`)
+
+### Parallel work (git worktrees)
+
+Multiple issues run concurrently, each in its own git worktree so separate
+Claude Code sessions never disturb each other's tree or build.
+
+```text
+C:/home/workspace/project/
+├── nextfiler/                 # main worktree — stays on `main` (hub for /merge-pr & review)
+└── nextfiler-wt/              # work worktrees, one per issue
+    ├── 664-section-spec/      # branch claude/664-section-spec
+    └── 670-ui-modernization/  # branch claude/670-ui-modernization
+```
+
+- One issue = one worktree = one session. Open a new session in the worktree
+  path reported by `/start-issue` and work there.
+- Never touch the main `nextfiler/` tree for feature work; keep it on `main`.
+- Each worktree has its **own `target/`**, so builds/tests run in parallel with
+  no cargo lock contention (do **not** set `CARGO_TARGET_DIR`). The cost is disk
+  and a cold first compile per worktree.
+- `main`-commit/push is blocked by a hook in every worktree (it is cwd-relative).
 
 ## Architecture
 

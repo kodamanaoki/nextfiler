@@ -34,29 +34,29 @@ git push -u origin <現在のブランチ名>
 1. `gh issue view <issue番号>` でIssueのタイトル・内容を確認する
 2. 以下の形式でPRを作成する：
 
-```bash
-gh pr create \
-  --title "<PRタイトル>" \
-  --body "..." \
-  --reviewer kodamanaoki
-```
+   ```bash
+   gh pr create \
+     --title "<PRタイトル>" \
+     --body "..." \
+     --reviewer kodamanaoki
+   ```
 
-PR本文のフォーマット：
+   PR本文のフォーマット：
 
-```
-## 概要
-<変更内容の要約を箇条書きで>
+   ```markdown
+   ## 概要
+   <変更内容の要約を箇条書きで>
 
-## 対応Issue
-Closes #<issue番号>
+   ## 対応Issue
+   Closes #<issue番号>
 
-## テスト
-- [ ] cargo fmt
-- [ ] cargo check
-- [ ] cargo clippy -- -D warnings
-- [ ] cargo test
+   ## テスト
+   - [ ] cargo fmt
+   - [ ] cargo check
+   - [ ] cargo clippy -- -D warnings
+   - [ ] cargo test
 
-🤖 Generated with [Claude Code](https://claude.ai/claude-code)
-```
+   🤖 Generated with [Claude Code](https://claude.com/claude-code)
+   ```
 
 3. PR URLをユーザーに報告する
