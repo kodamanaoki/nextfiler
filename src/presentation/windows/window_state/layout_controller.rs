@@ -12,6 +12,10 @@ pub struct LayoutController;
 impl LayoutController {
     /// 全コントロールに現在のテーマとフォントを適用する
     pub fn apply_theme_all(state: &mut WindowState, window: HWND) {
+        // システムのダーク/ライトとアクセントカラーを読み直してカラートークンを再構築する。
+        // WM_SETTINGCHANGE "ImmersiveColorSet" 経由で呼ばれるため、アクセント変更が再起動なしに反映される。
+        state.ui.theme_state.theme.refresh_colors();
+
         // アプリ全体のダークモード設定を更新しメニューのテーマをリフレッシュ
         {
             use crate::presentation::dark_mode::{self, app_mode};

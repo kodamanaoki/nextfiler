@@ -24,7 +24,7 @@ use crate::presentation::icon_helper;
 use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
 use crate::presentation::itemviews::layouter::{Column, ColumnSpec, LayoutMetrics, Layouter};
 use crate::presentation::itemviews::selection_manager::SelectionManager;
-use crate::presentation::theme::{Theme, ThemeMode};
+use crate::presentation::theme::{ColorTokens, Theme, ThemeMode};
 use crate::presentation::windows::window_state::{FileOperationController, WindowState};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -33,11 +33,11 @@ use std::sync::Once;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BACKGROUND_MODE, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreatePen, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawFocusRect, DrawTextW,
-    EndPaint, FillRect, FrameRect, HFONT, HGDIOBJ, HPEN, IntersectClipRect, PAINTSTRUCT, PS_SOLID,
-    Polygon, Polyline, SRCCOPY, ScreenToClient, SelectClipRgn, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    CreateCompatibleDC, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawFocusRect,
+    DrawTextW, EndPaint, FillRect, FillRgn, FrameRect, HFONT, HGDIOBJ, HPEN, IntersectClipRect,
+    PAINTSTRUCT, PS_SOLID, Polygon, Polyline, SRCCOPY, ScreenToClient, SelectClipRgn, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     HIMAGELIST, ILC_COLOR32, ILC_MASK, ILD_TRANSPARENT, ImageList_Create, ImageList_Destroy,
@@ -273,43 +273,30 @@ struct Palette {
     header_text: COLORREF,
     /// 区切り線（ヘッダー下辺・列境界）。
     grid: COLORREF,
-    /// 選択行のハイライト背景（フォーカスあり）。
+    /// 選択行のハイライト背景（フォーカスあり）。Explorer と同じく控えめなグレー面で、
+    /// 選択してもテキスト色は [`Palette::text`] のまま変えない。
     sel_bg: COLORREF,
-    /// 選択行のテキスト（フォーカスあり）。
-    sel_text: COLORREF,
-    /// 選択行のハイライト背景（フォーカスなし＝非アクティブペイン）。ネイティブ ListView が
-    /// フォーカスを失ったときに使う淡色相当。
+    /// 選択行のハイライト背景（フォーカスなし＝非アクティブペイン）。さらに淡い。
     sel_bg_inactive: COLORREF,
-    /// 選択行のテキスト（フォーカスなし）。淡色背景の上で読めるよう通常テキスト色を使う。
-    sel_text_inactive: COLORREF,
+    /// 選択行を縁取る枠線。グレー面だけでは境界が沈むため、Explorer と同様に薄く縁を描く。
+    sel_border: COLORREF,
+    /// アクセント色。ツリーの選択インジケーターとドロップ先ハイライトに使う。
+    accent: COLORREF,
 }
 
 impl Palette {
-    fn for_mode(is_dark: bool) -> Self {
-        if is_dark {
-            Self {
-                bg: COLORREF(0x00_1E_1E_1E),
-                text: COLORREF(0x00_E0_E0_E0),
-                header_bg: COLORREF(0x00_2D_2D_2D),
-                header_text: COLORREF(0x00_E0_E0_E0),
-                grid: COLORREF(0x00_3C_3C_3C),
-                sel_bg: COLORREF(0x00_78_4F_26), // RGB(38,79,120)
-                sel_text: COLORREF(0x00_FF_FF_FF),
-                sel_bg_inactive: COLORREF(0x00_4E_4E_4E), // RGB(78,78,78)
-                sel_text_inactive: COLORREF(0x00_E0_E0_E0),
-            }
-        } else {
-            Self {
-                bg: COLORREF(0x00_FF_FF_FF),
-                text: COLORREF(0x00_00_00_00),
-                header_bg: COLORREF(0x00_F0_F0_F0),
-                header_text: COLORREF(0x00_00_00_00),
-                grid: COLORREF(0x00_E0_E0_E0),
-                sel_bg: COLORREF(0x00_D7_78_00), // RGB(0,120,215)
-                sel_text: COLORREF(0x00_FF_FF_FF),
-                sel_bg_inactive: COLORREF(0x00_D9_D9_D9), // RGB(217,217,217)
-                sel_text_inactive: COLORREF(0x00_00_00_00),
-            }
+    /// カラートークンからリストビュー配色を導出する。
+    fn from_tokens(tokens: &ColorTokens) -> Self {
+        Self {
+            bg: tokens.layer_fill_default,
+            text: tokens.text_primary,
+            header_bg: tokens.solid_background_base,
+            header_text: tokens.text_primary,
+            grid: tokens.divider_stroke_default,
+            sel_bg: tokens.selection_fill,
+            sel_bg_inactive: tokens.selection_fill_inactive,
+            sel_border: tokens.control_stroke_default,
+            accent: tokens.accent_fill_default,
         }
     }
 }
@@ -583,7 +570,7 @@ impl ItemListView {
             viewport_height: 0,
             client_width: 0,
             dpi,
-            palette: Palette::for_mode(is_dark),
+            palette: Palette::from_tokens(theme.colors()),
             font,
             image_list: icon_helper::get_system_image_list(true),
             custom_image_list: None,
@@ -736,7 +723,7 @@ impl ItemListView {
         state.metrics = metrics;
         state.layouter = layouter;
         state.dpi = dpi;
-        state.palette = Palette::for_mode(is_dark);
+        state.palette = Palette::from_tokens(theme.colors());
         // ツリーモードは名前列をクライアント幅へ追従させる（DPI 変更で列幅が変わるため）。
         sync_tree_column_width(state);
 
@@ -3915,7 +3902,7 @@ fn draw_drop_highlight(
     width: i32,
     height: i32,
 ) {
-    let color = state.palette.sel_bg;
+    let color = state.palette.accent;
     let header_h = state.metrics.header_height;
     match state.drop_highlight {
         DropHighlight::None => {}
@@ -4159,15 +4146,13 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
         let (icon_w, icon_h) = (icon_size, icon_size);
         let total_width = state.layouter.total_columns_width();
         // フォーカスなし（非アクティブペイン）は淡色で選択を描き、アクティブと区別する。
-        let (sel_bg, sel_text) = if has_focus {
-            (state.palette.sel_bg, state.palette.sel_text)
+        let sel_bg = if has_focus {
+            state.palette.sel_bg
         } else {
-            (
-                state.palette.sel_bg_inactive,
-                state.palette.sel_text_inactive,
-            )
+            state.palette.sel_bg_inactive
         };
         let sel_brush = CreateSolidBrush(sel_bg);
+        let sel_border_brush = CreateSolidBrush(state.palette.sel_border);
         let (first, last) = state.layouter.visible_range();
 
         for index in first..last {
@@ -4181,7 +4166,8 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
             let row_h = row_rect.height;
             let selected = state.selection.is_selected(index);
 
-            // 選択ハイライト背景（フルロー.）。
+            // 選択ハイライト背景（フルロー）。Explorer と同じく控えめなグレー面 + 薄い枠線で、
+            // ツリー（ナビゲーション相当）ではさらに左端へアクセントのインジケーターを描く。
             if selected {
                 let bg = RECT {
                     left: 0,
@@ -4190,15 +4176,12 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     bottom: row_y + row_h,
                 };
                 FillRect(hdc, &bg, sel_brush);
+                let _ = FrameRect(hdc, &bg, sel_border_brush);
+                if state.mode == ViewMode::Tree {
+                    draw_selection_indicator(hdc, row_y, row_h, state.dpi, state.palette.accent);
+                }
             }
-            SetTextColor(
-                hdc,
-                if selected {
-                    sel_text
-                } else {
-                    state.palette.text
-                },
-            );
+            SetTextColor(hdc, state.palette.text);
 
             let mut x = 0;
             for spec in &state.metrics.columns {
@@ -4282,6 +4265,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
             }
         }
         let _ = DeleteObject(sel_brush.into());
+        let _ = DeleteObject(sel_border_brush.into());
     }
 }
 
@@ -4300,6 +4284,34 @@ fn checkbox_rect(state: &ViewState, col_x: i32, row_y: i32, row_h: i32, indent: 
 
 /// チェック時のレ点（✓）だけを GDI で描く。
 ///
+/// ツリーの選択行の左端へアクセントのインジケーター（角丸の細い縦棒）を描く。
+///
+/// Fluent では選択そのものは控えめなグレー面が担い、アクセントはこの棒だけに現れる
+/// （Explorer のナビゲーションペインと同じ）。行の塗りをアクセントにはしない。
+fn draw_selection_indicator(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    row_y: i32,
+    row_h: i32,
+    dpi: u32,
+    color: COLORREF,
+) {
+    let scale = |v: i32| (v * dpi as i32) / 96;
+    let width = scale(3).max(2);
+    let left = scale(2).max(1);
+    // 以下いずれも 96 DPI 換算。WinUI の NavigationView は行高 40 に対し 16（比率 0.4）だが、
+    // 本ビューの行高は 20 とその半分しかない。同じ比率だと 8 まで縮んで埋もれ、逆に絶対値 16 を
+    // そのまま使うと行高の 8 割を占めて棒に見えない。中間の 2/3（≒ 13）を採る。
+    let height = (row_h * 2 / 3).max(1);
+    let top = row_y + (row_h - height) / 2;
+    unsafe {
+        let rgn = CreateRoundRectRgn(left, top, left + width, top + height, width, width);
+        let brush = CreateSolidBrush(color);
+        let _ = FillRgn(hdc, rgn, brush);
+        let _ = DeleteObject(brush.into());
+        let _ = DeleteObject(rgn.into());
+    }
+}
+
 /// 現行ネイティブ ListView の state image と同じく、枠は描かず未チェック時は無表示。
 /// `rect` は名前列先頭のチェック領域（ヒットテストと共通の矩形）。
 fn draw_checkbox(

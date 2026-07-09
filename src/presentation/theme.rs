@@ -1,3 +1,7 @@
+pub mod color_tokens;
+
+pub use color_tokens::{AccentColors, ColorTokens};
+
 use windows::Win32::Foundation::{COLORREF, HWND};
 use windows::Win32::Graphics::Gdi::CreateFontIndirectW;
 use windows::Win32::System::Registry::{
@@ -29,32 +33,21 @@ pub struct TabColors {
 
 impl Default for TabColors {
     fn default() -> Self {
-        Self::light()
+        Self::from_tokens(&ColorTokens::default())
     }
 }
 
 impl TabColors {
-    pub fn light() -> Self {
+    /// カラートークンからタブ配色を導出する。
+    pub fn from_tokens(tokens: &ColorTokens) -> Self {
         Self {
-            tab_selected_bg: COLORREF(0x00FFFFFF),
-            tab_normal_bg: COLORREF(0x00F0F0F0),
-            tab_hover_bg: COLORREF(0x00E4E4E4),
-            tab_text_color: COLORREF(0x00000000),
-            tab_close_normal_color: COLORREF(0x00767676),
-            tab_close_hover_color: COLORREF(0x001C2BC4),
-            tab_separator_color: COLORREF(0x00C8C8C8),
-        }
-    }
-
-    pub fn dark() -> Self {
-        Self {
-            tab_selected_bg: COLORREF(0x001E1E1E),
-            tab_normal_bg: COLORREF(0x002D2D2D),
-            tab_hover_bg: COLORREF(0x003C3C3C),
-            tab_text_color: COLORREF(0x00E0E0E0),
-            tab_close_normal_color: COLORREF(0x009E9E9E),
-            tab_close_hover_color: COLORREF(0x00FFFFFF),
-            tab_separator_color: COLORREF(0x00555555),
+            tab_selected_bg: tokens.layer_fill_default,
+            tab_normal_bg: tokens.solid_background_base,
+            tab_hover_bg: tokens.subtle_fill_secondary,
+            tab_text_color: tokens.text_primary,
+            tab_close_normal_color: tokens.text_secondary,
+            tab_close_hover_color: tokens.system_fill_critical,
+            tab_separator_color: tokens.divider_stroke_default,
         }
     }
 }
@@ -81,16 +74,21 @@ pub struct Theme {
     pub font_family: Option<String>,
     pub font_size: Option<i32>,
     pub dpi: u32,
+    /// 現在のモードとシステムアクセントから組み立てた配色トークン。
+    /// システム設定の変更（ダーク/ライト・アクセント）は `WM_SETTINGCHANGE "ImmersiveColorSet"`
+    /// を受けた [`refresh_colors`](Self::refresh_colors) で反映する。
+    colors: ColorTokens,
 }
 
 impl Theme {
     pub fn new(config: &Option<crate::domain::config::ThemeConfig>) -> Self {
-        if let Some(c) = config {
+        let mut theme = if let Some(c) = config {
             Self {
                 mode: ThemeMode::from(c.mode.as_str()),
                 font_family: c.font_family.clone(),
                 font_size: c.font_size,
                 dpi: 96, // Default DPI
+                colors: ColorTokens::default(),
             }
         } else {
             Self {
@@ -98,8 +96,22 @@ impl Theme {
                 font_family: None,
                 font_size: None,
                 dpi: 96,
+                colors: ColorTokens::default(),
             }
-        }
+        };
+        theme.refresh_colors();
+        theme
+    }
+
+    /// 現在のモードとシステムアクセントからカラートークンを組み立て直す。
+    pub fn refresh_colors(&mut self) {
+        let is_dark = self.get_current_mode() == ThemeMode::Dark;
+        self.colors = ColorTokens::new(is_dark, color_tokens::system_accent());
+    }
+
+    /// 現在の配色トークン。アプリ内の描画色はすべてここから導出する。
+    pub fn colors(&self) -> &ColorTokens {
+        &self.colors
     }
 
     /// スケーリングされた値を計算する
@@ -177,10 +189,7 @@ impl Theme {
 
     /// 現在のテーマモードに応じたタブカラーを返す
     pub fn tab_colors(&self) -> TabColors {
-        match self.get_current_mode() {
-            ThemeMode::Dark => TabColors::dark(),
-            _ => TabColors::light(),
-        }
+        TabColors::from_tokens(&self.colors)
     }
 
     pub fn apply_dark_mode_to_window(&self, hwnd: HWND) {
