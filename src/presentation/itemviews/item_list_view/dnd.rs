@@ -1,0 +1,798 @@
+//! `ItemListView` の内部 D&D プロトコル（#587）と、ドラッグ中の自動スクロール・自動展開（#590）。
+//!
+//! ソース側（マウスキャプチャ保持・カーソル直下の対象ビュー追跡・ドロップ確定）と対象側
+//! （`ILVM_DRAG_OVER` / `ILVM_DRAG_LEAVE` 受信・ドロップ先ハイライト判定・端ホバー自動スクロール・
+//! フォルダ自動展開）の双方をここへ集約する。ローカルは `CF_HDROP`、非ローカルは遅延レンダリングの
+//! 独自 `IDataObject` で OLE ドラッグへ委ね（#597）、いずれも作れない場合だけ手動内部 D&D へ落ちる。
+//!
+//! ドラッグ進行フラグ・カーソルのプロセスグローバル（`DRAG_IN_PROGRESS` / `DRAG_CURSOR`）と、
+//! 外部 D&D 向けの入口（[`send_external_drag_over`](super::send_external_drag_over) 等）は親モジュール
+//! 側に残す。`wnd_proc` からは `pub(super)` の各ハンドラを呼ぶ。
+
+use super::*;
+
+/// `(x, y)` がドラッグ開始候補の行か判定し、対象の表示インデックスを返す。チェックボックス /
+/// 展開トグル glyph 上、`..`、行外は対象外（`None`）。
+pub(super) fn drag_candidate_index(state: &ViewState, x: i32, y: i32) -> Option<usize> {
+    let index = state.layouter.hit_test(x, y)?;
+    if state.mode == ViewMode::Tree {
+        if input::click_in_expander(state, index, x, y) {
+            return None;
+        }
+    } else if input::click_in_checkbox(state, index, x, y) {
+        return None;
+    }
+    let is_parent = state
+        .model
+        .as_deref()
+        .and_then(|m| m.data(index))
+        .is_some_and(|r| r.name == "..");
+    if is_parent { None } else { Some(index) }
+}
+
+/// 親（メインウィンドウ）の `WindowState` を `GWLP_USERDATA` 経由で取り出し、親 HWND と共に
+/// クロージャへ渡す。`drop_effect_for` と同じアクセス経路。
+fn with_window_state<R>(view: HWND, f: impl FnOnce(HWND, &mut WindowState) -> R) -> Option<R> {
+    unsafe {
+        let parent = GetParent(view).ok()?;
+        let state = (GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState).as_mut()?;
+        Some(f(parent, state))
+    }
+}
+
+/// Nextfiler → 外部ドラッグ（#589 / #597）を試みる。ローカルソースは `CF_HDROP` でシェル製
+/// `IDataObject`、非ローカル（クラウド/アーカイブ）は遅延レンダリングの独自 `IDataObject` で
+/// `DoDragDrop`（モーダル）を起動し、外部・内部いずれへのドロップも OS／登録済み `IDropTarget` に
+/// 振り分けさせる。外部 move 確定なら元を削除する（ローカル＝完全削除 / クラウド＝delete ジョブ）。
+/// OLE ドラッグを行ったなら `true`、何もできなければ `false`（呼び出し側は手動内部 D&D へ
+/// フォールバック）。
+pub(super) fn try_begin_external_drag(hwnd: HWND, right: bool) -> bool {
+    // ローカルソース: `CF_HDROP`（物理パス）でシェル製 IDataObject を起動（#589）。
+    if let Some(Some(paths)) = with_window_state(hwnd, |_p, state| {
+        FileOperationController::drag_source_local_paths(state)
+    }) {
+        let needs_delete =
+            crate::presentation::itemviews::drag_source::run_file_drag(hwnd, &paths, right);
+        if needs_delete {
+            FileOperationController::remove_moved_out_sources(&paths);
+        }
+        return true;
+    }
+
+    // 非ローカルソース（クラウド／アーカイブ・ファイルのみ）: 遅延レンダリングの独自 IDataObject を
+    // 起動（#597）。内部ペインへのドロップは ExternalDropTarget が自インスタンス由来と認識して
+    // クロス FS 転送へ合流する。
+    if let Some((main_hwnd, Some((fs, entries, items)))) =
+        with_window_state(hwnd, |parent, state| {
+            (
+                parent,
+                FileOperationController::drag_source_virtual_entries(state),
+            )
+        })
+    {
+        // move_sources（top-level）は外部 move 完了時の元削除対象。非同期転送なら EndOperation が
+        // WM_APP_VIRTUAL_MOVE_DELETE を投函し、同期フォールバックなら戻り値 true でここで投入する。
+        let fallback_fs = fs.clone();
+        let fallback_items = items.clone();
+        let moved_out = crate::presentation::itemviews::virtual_data_object::run_virtual_file_drag(
+            main_hwnd, fs, entries, items, right,
+        );
+        if moved_out {
+            with_window_state(hwnd, |parent, state| {
+                FileOperationController::submit_virtual_move_delete(
+                    state,
+                    parent,
+                    fallback_fs,
+                    fallback_items,
+                );
+            });
+        }
+        return true;
+    }
+
+    false
+}
+
+/// 右ボタンドラッグの保留中（`WM_RBUTTONDOWN` で立てた状態）に呼ばれ、閾値を超えていれば右ドラッグを
+/// 開始する（#590）。`SHDoDragDrop` は右ボタン解放で確定し、ドロップ先がコピー/移動/ショートカットの
+/// メニューを出す。非ローカルソースは右ドラッグ非対応のため何もしない（ドラッグ操作として無視）。
+pub(super) fn maybe_begin_right_drag(hwnd: HWND) {
+    let Some((start, grabbed)) = (unsafe { state_mut(hwnd) }).and_then(|s| s.rdrag) else {
+        return;
+    };
+    let mut cur = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut cur);
+    }
+    if !exceeds_drag_threshold(start, cur) {
+        return;
+    }
+    // 閾値超え: 保留解除・ペイロード確定・キャプチャ解放してから右ドラッグ開始（モーダル）。
+    if let Some(state) = unsafe { state_mut(hwnd) } {
+        state.rdrag = None;
+        if !state.selection.has_any_checked() {
+            state.selection.select_single(grabbed);
+        }
+    }
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+    let _ = try_begin_external_drag(hwnd, true);
+}
+
+/// スクリーン座標 `start`→`cur` の移動がシステムのドラッグ開始閾値（`SM_CXDRAG`/`SM_CYDRAG`）を
+/// 超えたか。
+fn exceeds_drag_threshold(start: POINT, cur: POINT) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
+    let cx = unsafe { GetSystemMetrics(SM_CXDRAG) }.max(1);
+    let cy = unsafe { GetSystemMetrics(SM_CYDRAG) }.max(1);
+    (cur.x - start.x).abs() >= cx || (cur.y - start.y).abs() >= cy
+}
+
+/// 内部 D&D を開始する。チェック集合が空なら掴んだ行 `grabbed` を単独選択してペイロードを固定
+/// （A 案: 既存の「チェック集合＝操作対象」語彙に沿いつつ未チェック行の単独ドラッグを成立させる）。
+/// マウスをキャプチャしドラッグ状態へ入る。
+pub(super) fn begin_drag(hwnd: HWND, grabbed: usize) {
+    {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        if !state.selection.has_any_checked() {
+            state.selection.select_single(grabbed);
+        }
+        state.dragging = true;
+        state.last_over_view = None;
+        state.drop_highlight = DropHighlight::None;
+    }
+    set_drag_in_progress(true);
+    unsafe {
+        SetCapture(hwnd);
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+    // ドキュメント推奨どおり、ドラッグ開始時点でカーソルを設定する（キャプチャ中は
+    // WM_SETCURSOR が来ないため、以後は WM_MOUSEMOVE で更新する）。開始直後は移動カーソルを
+    // 仮表示し、最初の WM_MOUSEMOVE で可否連動の正しいカーソルへ更新する。
+    apply_drag_cursor(hwnd, Some(DropEffectKind::Move));
+}
+
+/// ドラッグ中のマウス移動。カーソル直下のビューを判定し、ハイライト更新メッセージとカーソルを
+/// 更新する。`mk` は `WM_MOUSEMOVE` の wparam（修飾キービット）。
+pub(super) fn on_drag_move(hwnd: HWND, mk: usize) {
+    let ctrl = mk & MK_CONTROL_BIT != 0;
+    let shift = mk & MK_SHIFT_BIT != 0;
+    let mut screen = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut screen);
+    }
+    // カーソル直下のビュー（ドロップ可否に依らない）と、そこでの実ドロップ効果（可否連動）を求める。
+    // 効果が無効（None）のときはハイライトを出さず禁止カーソルにする。
+    let target = drop_view_at(screen);
+    let (effect, client): (Option<DropEffectKind>, Option<POINT>) = match target {
+        Some(t) => {
+            let mut c = screen;
+            unsafe {
+                let _ = ScreenToClient(t, &mut c);
+            }
+            (drop_effect_for(hwnd, t, c.x, c.y, ctrl, shift), Some(c))
+        }
+        None => (None, None),
+    };
+
+    // 対象ビュー（可否に依らずカーソル直下のビュー）が変わったら、旧対象のハイライト・自動スクロール／
+    // 展開タイマーを消す。
+    let prev = unsafe { state_mut(hwnd) }.and_then(|s| s.last_over_view);
+    if prev != target {
+        if let Some(p) = prev {
+            unsafe {
+                SendMessageW(p, ILVM_DRAG_LEAVE, None, None);
+            }
+        }
+        if let Some(state) = unsafe { state_mut(hwnd) } {
+            state.last_over_view = target;
+        }
+    }
+    // カーソルがビュー上にある限り、可否フラグ付き（wparam）で毎回ドラッグ位置を通知する。端の自動
+    // スクロールを可否に依らず継続させ、ハイライト・自動展開だけ可否で出し分ける（#590）。
+    if let (Some(t), Some(c)) = (target, client) {
+        let droppable = effect.is_some();
+        unsafe {
+            SendMessageW(
+                t,
+                ILVM_DRAG_OVER,
+                Some(WPARAM(droppable as usize)),
+                Some(LPARAM(pack_point(c.x, c.y))),
+            );
+        }
+    }
+
+    apply_drag_cursor(hwnd, effect);
+}
+
+/// ソースビューの親（メインウィンドウ）から `WindowState` を取り出し、対象ビュー上の座標での
+/// 実ドロップ効果を判定する（#587 可否連動カーソル）。`Some(Copy/Move)`＝投入可、`None`＝不可。
+/// `key_event_filter` と同じく `GWLP_USERDATA` 経由で `WindowState` を参照する。
+fn drop_effect_for(
+    source: HWND,
+    target: HWND,
+    x: i32,
+    y: i32,
+    ctrl: bool,
+    shift: bool,
+) -> Option<DropEffectKind> {
+    let parent = unsafe { GetParent(source) }.ok()?;
+    let state = unsafe { (GetWindowLongPtrW(parent, GWLP_USERDATA) as *mut WindowState).as_mut() }?;
+    FileOperationController::drop_effect_at(state, target, x, y, ctrl, shift)
+}
+
+/// ドロップ確定。確定情報を保存してドラッグ状態を畳み、ハイライト消去・カーソル復帰の後に
+/// 親へ `ILVN_DROP` を通知する。`mk` は `WM_LBUTTONUP` の wparam（修飾キービット）。
+pub(super) fn finish_drag(hwnd: HWND, mk: usize) {
+    let mut screen = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut screen);
+    }
+    let target = drop_view_at(screen);
+    let effect = drag_effect_from_modifiers(mk);
+    let prev = unsafe { state_mut(hwnd) }.and_then(|s| s.last_over_view);
+
+    // ReleaseCapture は `WM_CAPTURECHANGED`→`cancel_drag` を誘発するため、先に状態を畳む
+    // （`cancel_drag` は `dragging=false` で no-op になる）。
+    let mut notify = false;
+    if let Some(state) = unsafe { state_mut(hwnd) } {
+        if let Some(t) = target {
+            let mut c = screen;
+            unsafe {
+                let _ = ScreenToClient(t, &mut c);
+            }
+            state.pending_drop = Some(PendingDrop {
+                target: t,
+                x: c.x,
+                y: c.y,
+                effect,
+            });
+            notify = true;
+        }
+        state.dragging = false;
+        state.last_over_view = None;
+        state.drop_highlight = DropHighlight::None;
+    }
+    set_drag_in_progress(false);
+    set_global_drag_cursor(None);
+    if let Some(p) = prev {
+        unsafe {
+            SendMessageW(p, ILVM_DRAG_LEAVE, None, None);
+        }
+    }
+    set_default_cursor();
+    unsafe {
+        let _ = ReleaseCapture();
+    }
+    if notify {
+        notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_DROP);
+    }
+}
+
+/// ドラッグを中断する（キャプチャ喪失・Esc）。状態を畳み、ハイライト/カーソルを元へ戻す。
+/// `dragging` でなければ何もしない（`ReleaseCapture` 由来の再入で二重実行されても安全）。
+pub(super) fn cancel_drag(hwnd: HWND) {
+    let prev = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        if !state.dragging {
+            return;
+        }
+        let prev = state.last_over_view;
+        state.dragging = false;
+        state.last_over_view = None;
+        state.drop_highlight = DropHighlight::None;
+        prev
+    };
+    set_drag_in_progress(false);
+    set_global_drag_cursor(None);
+    if let Some(p) = prev {
+        unsafe {
+            SendMessageW(p, ILVM_DRAG_LEAVE, None, None);
+        }
+    }
+    set_default_cursor();
+    unsafe {
+        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// スクリーン座標直下のウィンドウが NextFiler のアイテムビューならその HWND を返す。
+fn drop_view_at(screen: POINT) -> Option<HWND> {
+    let hwnd = unsafe { WindowFromPoint(screen) };
+    if hwnd.0.is_null() || !is_item_list_view(hwnd) {
+        None
+    } else {
+        Some(hwnd)
+    }
+}
+
+/// `hwnd` が本ビューのウィンドウクラス（`NextFilerItemListView`）か。
+fn is_item_list_view(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    String::from_utf16_lossy(&buf[..len as usize]) == "NextFilerItemListView"
+}
+
+/// 修飾キービット（`MK_CONTROL`/`MK_SHIFT`）から D&D の操作種別を決める。`drop_effect_at` の
+/// カーソル可否判定と同じ優先順位（Ctrl+Shift＝ショートカット作成を最優先）にして、確定時と
+/// ドラッグ中表示の食い違いを防ぐ（#590）。
+fn drag_effect_from_modifiers(mk: usize) -> DropEffectKind {
+    let ctrl = mk & MK_CONTROL_BIT != 0;
+    let shift = mk & MK_SHIFT_BIT != 0;
+    if ctrl && shift {
+        DropEffectKind::Link
+    } else if ctrl {
+        DropEffectKind::Copy
+    } else if shift {
+        DropEffectKind::Move
+    } else {
+        DropEffectKind::Default
+    }
+}
+
+/// クライアント座標を `LPARAM`（`MAKELPARAM`）へ詰める。
+pub(super) fn pack_point(x: i32, y: i32) -> isize {
+    (((y as u16 as u32) << 16) | (x as u16 as u32)) as i32 as isize
+}
+
+/// 座標からこのビューのドロップ先ハイライトを決める。List はフォルダ行→`Row`、ファイル/余白→
+/// `View`（現在ディレクトリ）。Tree はノード行→`Row`、ノード外→`None`。
+fn compute_drop_highlight(state: &ViewState, x: i32, y: i32) -> DropHighlight {
+    match state.mode {
+        ViewMode::List => match list_folder_index_at(state, x, y) {
+            Some(i) => DropHighlight::Row(i),
+            None => DropHighlight::View,
+        },
+        ViewMode::Tree => match state.layouter.hit_test(x, y) {
+            Some(i) => DropHighlight::Row(i),
+            None => DropHighlight::None,
+        },
+    }
+}
+
+/// List のクライアント座標 `(x, y)` がフォルダ行なら表示インデックス（`..` 除外）。
+pub(super) fn list_folder_index_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
+    if state.mode != ViewMode::List {
+        return None;
+    }
+    let index = state.layouter.hit_test(x, y)?;
+    let roles = state.model.as_deref()?.data(index)?;
+    if roles.is_dir && roles.name != ".." {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+/// Tree のクライアント座標 `(x, y)` のノードハンドル。
+pub(super) fn tree_node_at(state: &ViewState, x: i32, y: i32) -> Option<usize> {
+    if state.mode != ViewMode::Tree {
+        return None;
+    }
+    let index = state.layouter.hit_test(x, y)?;
+    state
+        .model
+        .as_deref()
+        .and_then(|m| m.as_tree())
+        .and_then(|t| t.node_at_visible(index))
+}
+
+// ============================================================
+// ドラッグ中の自動スクロール・自動展開（#590）
+// ============================================================
+
+/// 対象ビューが `ILVM_DRAG_OVER` を受けたときの処理。ビュー端ホバーでの自動スクロールはドロップ
+/// 可否に依らず駆動し（`droppable=false` の余白でも端で止まらずスクロールできるようにする, #590）、
+/// ハイライトとツリーのフォルダ自動展開は `droppable` のときだけ行う。タイマー API は `ViewState`
+/// の借用を手放してから呼ぶ。
+pub(super) fn on_drag_over_target(hwnd: HWND, x: i32, y: i32, droppable: bool) {
+    let (start_scroll, stop_scroll, expand_changed, has_candidate) = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        let hl = if droppable {
+            compute_drop_highlight(state, x, y)
+        } else {
+            DropHighlight::None
+        };
+        if state.drop_highlight != hl {
+            state.drop_highlight = hl;
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        state.drag_over_pt = POINT { x, y };
+        state.drag_over_droppable = droppable;
+
+        // 端ホバーの自動スクロール方向。向きが変わった瞬間だけタイマーを張り直す（滞留中は
+        // 張り直さず連続発火させる）。可否に依らず評価する。
+        let prev_dir = state.autoscroll_dir;
+        let dir = edge_scroll_dir(state, y);
+        state.autoscroll_dir = dir;
+        let start_scroll = dir != 0 && dir != prev_dir;
+        let stop_scroll = dir == 0 && prev_dir != 0;
+
+        // ツリーのフォルダ自動展開候補（ドロップ可能なときだけ）。候補が変わったらタイマーをリセット。
+        let candidate = if droppable {
+            autoexpand_candidate(state, x, y)
+        } else {
+            None
+        };
+        let changed = candidate != state.autoexpand_node;
+        state.autoexpand_node = candidate;
+        (start_scroll, stop_scroll, changed, candidate.is_some())
+    };
+
+    unsafe {
+        if start_scroll {
+            SetTimer(
+                Some(hwnd),
+                AUTOSCROLL_TIMER_ID,
+                AUTOSCROLL_INTERVAL_MS,
+                None,
+            );
+        } else if stop_scroll {
+            let _ = KillTimer(Some(hwnd), AUTOSCROLL_TIMER_ID);
+        }
+        if has_candidate {
+            if expand_changed {
+                SetTimer(Some(hwnd), AUTOEXPAND_TIMER_ID, AUTOEXPAND_DELAY_MS, None);
+            }
+        } else {
+            let _ = KillTimer(Some(hwnd), AUTOEXPAND_TIMER_ID);
+        }
+    }
+}
+
+/// クライアント Y 座標がビューの上端／下端の帯にあれば自動スクロール方向（`-1`＝上 / `+1`＝下）を
+/// 返す。スクロール不要（内容が収まる）か帯の外なら `0`。帯幅は 1 行分。
+fn edge_scroll_dir(state: &ViewState, y: i32) -> i32 {
+    if state.layouter.max_scroll_offset() <= 0 {
+        return 0;
+    }
+    let header = state.metrics.header_height;
+    let edge = state.metrics.row_height.max(16);
+    let bottom = state.viewport_height;
+    if y >= header && y < header + edge {
+        -1
+    } else if y > bottom - edge && y <= bottom {
+        1
+    } else {
+        0
+    }
+}
+
+/// ツリーのクライアント座標 `(x, y)` が「折り畳み中で展開可能なフォルダ」行なら、その表示
+/// インデックスを返す（自動展開の対象）。List や展開済み／葉ノードは `None`。
+fn autoexpand_candidate(state: &ViewState, x: i32, y: i32) -> Option<usize> {
+    if state.mode != ViewMode::Tree {
+        return None;
+    }
+    let index = state.layouter.hit_test(x, y)?;
+    let roles = state.model.as_deref()?.data(index)?;
+    if roles.expandable && !roles.expanded {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+/// 自動スクロールタイマー発火。方向に応じて 1 行スクロールし、カーソル直下へハイライトと自動展開
+/// 対象を追従させる。
+pub(super) fn on_autoscroll_tick(hwnd: HWND) {
+    let (expand_changed, has_candidate) = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        if state.autoscroll_dir == 0 {
+            return;
+        }
+        let cmd = if state.autoscroll_dir < 0 {
+            SB_LINEUP.0 as u32
+        } else {
+            SB_LINEDOWN.0 as u32
+        };
+        handle_vscroll(hwnd, state, cmd);
+        // 内容が動いたので、固定のカーソル位置直下の行へハイライトと自動展開対象を更新する（ドロップ
+        // 可能なときだけ。不可の余白でスクロール中にハイライト・展開が起きるのを防ぐ）。スクロール中は
+        // カーソル直下の行が毎ティック変わるため、対象が変わったら自動展開タイマーを張り直して、
+        // カーソルから外れた古い行を展開してしまうのを防ぐ。
+        let pt = state.drag_over_pt;
+        let candidate = if state.drag_over_droppable {
+            state.drop_highlight = compute_drop_highlight(state, pt.x, pt.y);
+            autoexpand_candidate(state, pt.x, pt.y)
+        } else {
+            None
+        };
+        let changed = candidate != state.autoexpand_node;
+        state.autoexpand_node = candidate;
+        (changed, candidate.is_some())
+    };
+    unsafe {
+        if has_candidate {
+            if expand_changed {
+                SetTimer(Some(hwnd), AUTOEXPAND_TIMER_ID, AUTOEXPAND_DELAY_MS, None);
+            }
+        } else {
+            let _ = KillTimer(Some(hwnd), AUTOEXPAND_TIMER_ID);
+        }
+    }
+    // 自動スクロールも通常スクロールと同じ scroll activity として扱い、ロール解決の pause/resume
+    // （`ILVN_SCROLL_BEGIN`/`END`）に乗せる。80ms ごとに投入/キャンセルが走るのを防ぎ、停止後に
+    // `SCROLL_END_TIMER` 経由で再開させる（借用解放後）。
+    on_scroll_activity(hwnd);
+}
+
+/// 自動展開タイマー発火（一度きり）。対象がまだ折り畳みフォルダなら展開し、子の遅延ロード要求と
+/// ツリー監視の再追従を親へ通知する。
+pub(super) fn on_autoexpand_tick(hwnd: HWND) {
+    let _ = unsafe { KillTimer(Some(hwnd), AUTOEXPAND_TIMER_ID) };
+    let expanded = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        let Some(index) = state.autoexpand_node.take() else {
+            return;
+        };
+        let still = state
+            .model
+            .as_deref()
+            .and_then(|m| m.data(index))
+            .is_some_and(|r| r.expandable && !r.expanded);
+        if !still {
+            return;
+        }
+        input::on_tree_toggle(hwnd, state, index, false);
+        true
+    };
+    if expanded {
+        notify_expand_if_pending(hwnd);
+        notify_tree_expansion_changed_if_pending(hwnd);
+    }
+}
+
+/// ドロップ効果に対応するドラッグカーソルを適用し、ビューへ保持する。`effect` が `None` は
+/// ドロップ不可。`SetCursor(None)` はカーソルを消すため、必ず矢印へフォールバックする。
+fn apply_drag_cursor(hwnd: HWND, effect: Option<DropEffectKind>) {
+    let size = drag_cursor_size(hwnd);
+    let cursor =
+        drag_cursor_for(effect, size).or_else(|| unsafe { LoadCursorW(None, IDC_ARROW) }.ok());
+    let Some(cursor) = cursor else {
+        return;
+    };
+    unsafe {
+        SetCursor(Some(cursor));
+    }
+    set_global_drag_cursor(Some(cursor));
+}
+
+/// 既定の矢印カーソルへ戻す。
+fn set_default_cursor() {
+    let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.ok();
+    unsafe {
+        SetCursor(arrow);
+    }
+}
+
+// Windows 標準のドラッグカーソル（`ole32.dll` リソース）。Explorer と同一の見た目。
+// 2=Drag(移動: 矢印＋点線枠) / 3=Drag Copy(コピー: 矢印＋枠＋「＋」)。不可はストック IDC_NO を使う。
+const OLE_CURSOR_MOVE: u16 = 2;
+const OLE_CURSOR_COPY: u16 = 3;
+
+/// ドロップ効果に対応する D&D カーソル。Windows 標準（`ole32.dll`）の本物のドラッグカーソルを
+/// 使い、Explorer と同じ見た目にする。読み込めない場合のみ自作合成カーソル／ストックへフォールバック。
+///
+/// 移動のフォールバックに `IDC_ARROW` を使わないのは、ストックの矢印がドラッグ中に表示されない
+/// （通常ポインタと区別できず「消えた」ように見える）ため（#587）。
+fn drag_cursor_for(effect: Option<DropEffectKind>, size: i32) -> Option<HCURSOR> {
+    match effect {
+        // 不可: ole32 版は高 DPI でぼやける（高解像度リソースが無い）ため、DPI 対応で鮮明な
+        // ストック IDC_NO（見た目は同じ円スラッシュ）を使う。
+        None => unsafe { LoadCursorW(None, IDC_NO) }.ok(),
+        Some(DropEffectKind::Copy) => load_ole_cursor(OLE_CURSOR_COPY, size)
+            .or_else(|| badge_cursor(true))
+            .or_else(|| unsafe { LoadCursorW(None, IDC_ARROW) }.ok()),
+        Some(_) => load_ole_cursor(OLE_CURSOR_MOVE, size)
+            .or_else(|| badge_cursor(false))
+            .or_else(|| unsafe { LoadCursorW(None, IDC_ARROW) }.ok()),
+    }
+}
+
+/// ウィンドウの DPI に対応するカーソルの一辺（px）。標準カーソルと同じ大きさにする。
+fn drag_cursor_size(hwnd: HWND) -> i32 {
+    use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
+    use windows::Win32::UI::WindowsAndMessaging::SM_CXCURSOR;
+    let s = unsafe { GetSystemMetricsForDpi(SM_CXCURSOR, current_dpi(hwnd)) };
+    if s > 0 { s } else { 32 }
+}
+
+/// `ole32.dll` のドラッグカーソルリソースを `size` px で読み込む（OLE 初期化済みなら常駐）。失敗時 `None`。
+///
+/// `LoadImageW` に DPI 対応の明示サイズ（標準カーソルと同寸）を渡し、その解像度の最適リソースを
+/// 選ばせる。`LoadCursorW` や `LR_DEFAULTSIZE` は基準/別サイズになり高 DPI でぼやけたり大きすぎる
+/// ため使わない（#587）。`LR_SHARED` で共有ハンドル化（毎回呼んでもリーク無し）。
+fn load_ole_cursor(id: u16, size: i32) -> Option<HCURSOR> {
+    use windows::Win32::UI::WindowsAndMessaging::{IMAGE_CURSOR, LR_SHARED, LoadImageW};
+    unsafe {
+        let module =
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(w!("ole32.dll")).ok()?;
+        let h = LoadImageW(
+            Some(HINSTANCE(module.0)),
+            PCWSTR(id as usize as *const u16),
+            IMAGE_CURSOR,
+            size,
+            size,
+            LR_SHARED,
+        )
+        .ok()?;
+        Some(HCURSOR(h.0))
+    }
+}
+
+/// バッジ付きドラッグカーソルを取得する。`with_plus=true` はコピー（矢印＋枠＋「＋」）、`false` は
+/// 移動（矢印＋枠）。初回に合成してスレッドローカルにキャッシュする。失敗時は `None`。
+fn badge_cursor(with_plus: bool) -> Option<HCURSOR> {
+    let cache = if with_plus {
+        &COPY_CURSOR
+    } else {
+        &MOVE_CURSOR
+    };
+    cache.with(|cell| {
+        let cached = cell.get();
+        if cached != 0 {
+            return Some(HCURSOR(cached as *mut std::ffi::c_void));
+        }
+        let built = unsafe { build_badge_cursor(with_plus) };
+        if let Some(c) = built {
+            cell.set(c.0 as isize);
+        }
+        built
+    })
+}
+
+/// 標準矢印カーソルへ右下にバッジ（白地・黒枠、`with_plus` なら黒「＋」）を合成したドラッグ
+/// カーソルを生成する。コピー＝`with_plus=true`、移動＝`false`。
+///
+/// 現代の矢印カーソルは 32bit アルファ付き。`GetDIBits` はアルファを落として透明カーソルになる
+/// ため使わず、矢印のカラービットマップを `BitBlt` で 32bit DIB セクションへ**生コピー**して
+/// アルファを保持する。その DIB のメモリへバッジを直接書き込み、`CreateIconIndirect` でアルファ
+/// 付きカーソルを作る。ホットスポットは元矢印を継承。
+unsafe fn build_badge_cursor(with_plus: bool) -> Option<HCURSOR> {
+    use windows::Win32::Graphics::Gdi::{
+        BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+        GdiFlush, GetDC, GetObjectW, ReleaseDC,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, GetIconInfo, ICONINFO};
+
+    unsafe {
+        let arrow = LoadCursorW(None, IDC_ARROW).ok()?;
+        let mut ii = ICONINFO::default();
+        GetIconInfo(HICON(arrow.0), &mut ii).ok()?;
+        let cleanup = |ii: &ICONINFO| {
+            if !ii.hbmColor.is_invalid() {
+                let _ = DeleteObject(ii.hbmColor.into());
+            }
+            if !ii.hbmMask.is_invalid() {
+                let _ = DeleteObject(ii.hbmMask.into());
+            }
+        };
+        if ii.hbmColor.is_invalid() {
+            cleanup(&ii);
+            return None;
+        }
+
+        let mut bm = BITMAP::default();
+        if GetObjectW(
+            ii.hbmColor.into(),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut _),
+        ) == 0
+            || bm.bmWidth <= 0
+            || bm.bmHeight <= 0
+        {
+            cleanup(&ii);
+            return None;
+        }
+        let cx = bm.bmWidth;
+        let cy = bm.bmHeight;
+
+        let screen = GetDC(None);
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: cx,
+                biHeight: -cy, // トップダウン（row 0 = 最上段）
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0, // BI_RGB
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let dib = match CreateDIBSection(Some(screen), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(h) if !bits.is_null() => h,
+            _ => {
+                ReleaseDC(None, screen);
+                cleanup(&ii);
+                return None;
+            }
+        };
+
+        // 矢印カラービットマップを DIB へ生コピー（BitBlt は 32bit のアルファバイトも保持する）。
+        let src_dc = CreateCompatibleDC(Some(screen));
+        let dst_dc = CreateCompatibleDC(Some(screen));
+        let os = SelectObject(src_dc, ii.hbmColor.into());
+        let od = SelectObject(dst_dc, dib.into());
+        let _ = BitBlt(dst_dc, 0, 0, cx, cy, Some(src_dc), 0, 0, SRCCOPY);
+        let _ = GdiFlush(); // DIB メモリへの反映を確定させてから直接書き込む。
+        SelectObject(src_dc, os);
+        SelectObject(dst_dc, od);
+        let _ = DeleteDC(src_dc);
+        let _ = DeleteDC(dst_dc);
+
+        // バッジを ARGB（プリマルチプライ済み・不透明）でメモリへ直接書く。
+        // メモリ並びは BGRA。u32(LE) では 0xAARRGGBB。白=0xFFFFFFFF, 黒=0xFF000000。
+        let px = bits as *mut u32;
+        let idx = |x: i32, y: i32| (y * cx + x) as isize;
+        let bw = (cx * 5) / 8;
+        let bh = (cy * 5) / 8;
+        let bx0 = cx - bw;
+        let by0 = cy - bh;
+        let white: u32 = 0xFFFF_FFFF;
+        let black: u32 = 0xFF00_0000;
+        for y in by0..cy {
+            for x in bx0..cx {
+                let on_border = x == bx0 || x == cx - 1 || y == by0 || y == cy - 1;
+                *px.offset(idx(x, y)) = if on_border { black } else { white };
+            }
+        }
+        // コピーのみ黒い「＋」を描く。移動は枠のみ（記号なし）。
+        if with_plus {
+            let cxb = (bx0 + cx) / 2;
+            let cyb = (by0 + cy) / 2;
+            let arm = (bw / 4).max(2);
+            let th = (bw / 10).max(1);
+            for y in (cyb - arm)..(cyb + arm) {
+                for x in (cxb - th)..(cxb + th) {
+                    if x >= 0 && x < cx && y >= 0 && y < cy {
+                        *px.offset(idx(x, y)) = black;
+                    }
+                }
+            }
+            for y in (cyb - th)..(cyb + th) {
+                for x in (cxb - arm)..(cxb + arm) {
+                    if x >= 0 && x < cx && y >= 0 && y < cy {
+                        *px.offset(idx(x, y)) = black;
+                    }
+                }
+            }
+        }
+
+        let mask = CreateBitmap(cx, cy, 1, 1, None);
+        let info = ICONINFO {
+            fIcon: false.into(),
+            xHotspot: ii.xHotspot,
+            yHotspot: ii.yHotspot,
+            hbmMask: mask,
+            hbmColor: dib,
+        };
+        let cursor = CreateIconIndirect(&info).ok();
+
+        let _ = DeleteObject(dib.into());
+        if !mask.is_invalid() {
+            let _ = DeleteObject(mask.into());
+        }
+        ReleaseDC(None, screen);
+        cleanup(&ii);
+        cursor.map(|c| HCURSOR(c.0))
+    }
+}
