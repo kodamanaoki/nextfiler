@@ -4298,8 +4298,10 @@ fn draw_selection_indicator(
     let scale = |v: i32| (v * dpi as i32) / 96;
     let width = scale(3).max(2);
     let left = scale(2).max(1);
-    // 行高の半分程度。Explorer の縦棒も行の中央に短く出る。
-    let height = (row_h / 2).max(1);
+    // 以下いずれも 96 DPI 換算。WinUI の NavigationView は行高 40 に対し 16（比率 0.4）だが、
+    // 本ビューの行高は 20 とその半分しかない。同じ比率だと 8 まで縮んで埋もれ、逆に絶対値 16 を
+    // そのまま使うと行高の 8 割を占めて棒に見えない。中間の 2/3（≒ 13）を採る。
+    let height = (row_h * 2 / 3).max(1);
     let top = row_y + (row_h - height) / 2;
     unsafe {
         let rgn = CreateRoundRectRgn(left, top, left + width, top + height, width, width);
