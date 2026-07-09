@@ -1,6 +1,5 @@
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
-use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
 use crate::presentation::windows::window_state::{
     WindowState, file_operation_controller::FileOperationController,
     pane_controller::PaneController, tree_controller::TreeController,
@@ -16,14 +15,13 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 /// Win32 API と生ポインタを使用するため unsafe。
 unsafe fn handle_token_refresh_failed(
     hwnd: HWND,
-    lparam: LPARAM,
+    err: String,
     state_ptr: *mut WindowState,
     log_prefix: &str,
     timer_id: usize,
     clear_fs: impl FnOnce(&mut WindowState),
 ) -> LRESULT {
-    let err_box = unsafe { Box::from_raw(lparam.0 as *mut String) };
-    log::error!("{}: {}", log_prefix, *err_box);
+    log::error!("{}: {}", log_prefix, err);
 
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };
@@ -41,33 +39,12 @@ unsafe fn handle_token_refresh_failed(
 pub unsafe fn handle(
     hwnd: HWND,
     msg: u32,
-    wparam: WPARAM,
+    _wparam: WPARAM,
     lparam: LPARAM,
     state_ptr: *mut WindowState,
 ) -> Option<LRESULT> {
-    use crate::presentation::constants::msg::{
-        WM_APP_OFFSET_APPLY_THEME, WM_APP_OFFSET_AUTH_DIALOG_CLOSED, WM_APP_OFFSET_BOX_LOGIN_ERROR,
-        WM_APP_OFFSET_BOX_LOGIN_SUCCESS, WM_APP_OFFSET_BOX_TOKEN_REFRESH_FAILED,
-        WM_APP_OFFSET_BOX_TOKEN_REFRESHED, WM_APP_OFFSET_DROPBOX_LOGIN_ERROR,
-        WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS, WM_APP_OFFSET_DROPBOX_TOKEN_REFRESH_FAILED,
-        WM_APP_OFFSET_DROPBOX_TOKEN_REFRESHED, WM_APP_OFFSET_GD_LOGIN_ERROR,
-        WM_APP_OFFSET_GD_LOGIN_SUCCESS, WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED,
-        WM_APP_OFFSET_GD_TOKEN_REFRESHED, WM_APP_OFFSET_KEY_EVENT,
-        WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODB_TOKEN_REFRESHED,
-        WM_APP_OFFSET_ODP_LOGIN_ERROR, WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
-        WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED, WM_APP_OFFSET_ODP_TOKEN_REFRESHED,
-        WM_APP_OFFSET_SETTINGS_CHANGED, WM_APP_OFFSET_SP_LOGIN_ERROR,
-        WM_APP_OFFSET_SP_LOGIN_SUCCESS, WM_APP_OFFSET_TOKEN_REFRESH_FAILED,
-        WM_APP_OFFSET_TOKEN_REFRESHED,
-    };
-    use crate::presentation::windows::main_window::{
-        WM_APP_CLOSE_TAB, WM_APP_SYNC_TREE, WM_APP_TAB_SELECTED,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
-
-    // #685: 集約後の単一ディスパッチ。移行済みメッセージはすべて WM_APP_DISPATCH で搬送され、
-    // ここで所有権を回収して単一 match で分岐する。未移行メッセージは以下の旧 if 連鎖に残る
-    // （段階移行のための共存。Stage 8 で旧経路を全撤去し match の `_ => {}` を封印する）。
+    // #685: 集約後の単一ディスパッチ。全メッセージは WM_APP_DISPATCH で搬送され、ここで所有権を
+    // 回収して単一 match で分岐する。match の網羅性チェックが処理漏れをコンパイルエラー化する。
     use crate::presentation::windows::main_window::app_message::{
         AppMessage, WM_APP_DISPATCH, from_lparam,
     };
@@ -143,67 +120,240 @@ pub unsafe fn handle(
                     );
                 }
             }
-            // 以降のバリアントは Stage 3〜7 で移行予定。未移行分は下の旧 if 連鎖が処理する。
-            _ => {}
+            // --- ローカルフォルダー監視 (#536/#537) ---
+            AppMessage::FsChanged { pane_index } => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    // 表示フォルダー自身が外部削除/リネームで消えていれば最寄りの祖先へフォール
+                    // バックし、差分適用はスキップする (#552)。健在なら従来どおり差分適用へ進む。
+                    if !PaneController::handle_self_deletion(state, hwnd, pane_index) {
+                        PaneController::apply_fs_events(state, pane_index);
+                    }
+                }
+            }
+            AppMessage::TreeFsChanged => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        TreeController::handle_tree_fs_change(&mut *state_ptr, hwnd);
+                    }
+                }
+            }
+
+            // --- 認証ログイン成功 / 失敗 ---
+            AppMessage::SpLoginSuccess => on_sp_login_success(hwnd, state_ptr),
+            AppMessage::SpLoginError => on_login_error(
+                hwnd,
+                state_ptr,
+                &crate::fl!("error-sp-login-title"),
+                &crate::fl!("error-sp-login-message"),
+            ),
+            AppMessage::OdpLoginSuccess => on_odp_login_success(hwnd, state_ptr),
+            AppMessage::OdpLoginError => on_login_error(
+                hwnd,
+                state_ptr,
+                &crate::fl!("error-odp-login-title"),
+                &crate::fl!("error-odp-login-message"),
+            ),
+            AppMessage::GdLoginSuccess => on_gd_login_success(hwnd, state_ptr),
+            AppMessage::GdLoginError => on_login_error(
+                hwnd,
+                state_ptr,
+                &crate::fl!("error-gd-login-title"),
+                &crate::fl!("error-gd-login-message"),
+            ),
+            AppMessage::DropboxLoginSuccess => on_dropbox_login_success(hwnd, state_ptr),
+            AppMessage::DropboxLoginError => on_login_error(
+                hwnd,
+                state_ptr,
+                &crate::fl!("error-dropbox-login-title"),
+                &crate::fl!("error-dropbox-login-message"),
+            ),
+            AppMessage::BoxLoginSuccess => on_box_login_success(hwnd, state_ptr),
+            AppMessage::BoxLoginError => on_login_error(
+                hwnd,
+                state_ptr,
+                &crate::fl!("error-box-login-title"),
+                &crate::fl!("error-box-login-message"),
+            ),
+
+            // --- トークンリフレッシュ ---
+            AppMessage::TokenRefreshed => {
+                on_token_refreshed(state_ptr, "Token refreshed successfully in background")
+            }
+            AppMessage::TokenRefreshFailed(err) => {
+                // SharePoint と OneDrive for Business は認証を共有するため、両方クリア
+                unsafe {
+                    handle_token_refresh_failed(
+                        hwnd,
+                        err,
+                        state_ptr,
+                        "Background token refresh failed",
+                        crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
+                        |state| {
+                            state.services.cloud_fs.set_sharepoint(None);
+                            state.services.cloud_fs.set_onedrive_business(None);
+                        },
+                    );
+                }
+            }
+            AppMessage::OdbTokenRefreshed => on_token_refreshed(
+                state_ptr,
+                "OneDrive for Business token refreshed successfully in background",
+            ),
+            AppMessage::OdbTokenRefreshFailed(err) => unsafe {
+                handle_token_refresh_failed(
+                    hwnd,
+                    err,
+                    state_ptr,
+                    "OneDrive for Business background token refresh failed",
+                    crate::presentation::constants::timer::ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID,
+                    |state| {
+                        state.services.cloud_fs.set_onedrive_business(None);
+                    },
+                );
+            },
+            AppMessage::OdpTokenRefreshed => on_token_refreshed(
+                state_ptr,
+                "OneDrive Personal token refreshed successfully in background",
+            ),
+            AppMessage::OdpTokenRefreshFailed(err) => unsafe {
+                handle_token_refresh_failed(
+                    hwnd,
+                    err,
+                    state_ptr,
+                    "OneDrive Personal background token refresh failed",
+                    crate::presentation::constants::timer::ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
+                    |state| {
+                        state.services.cloud_fs.set_onedrive_personal(None);
+                    },
+                );
+            },
+            AppMessage::GdTokenRefreshed => on_token_refreshed(
+                state_ptr,
+                "Google Drive token refreshed successfully in background",
+            ),
+            AppMessage::GdTokenRefreshFailed(err) => unsafe {
+                handle_token_refresh_failed(
+                    hwnd,
+                    err,
+                    state_ptr,
+                    "Google Drive background token refresh failed",
+                    crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
+                    |state| {
+                        state.services.cloud_fs.set_google_drive(None);
+                    },
+                );
+            },
+            AppMessage::DropboxTokenRefreshed => on_token_refreshed(
+                state_ptr,
+                "Dropbox token refreshed successfully in background",
+            ),
+            AppMessage::DropboxTokenRefreshFailed(err) => unsafe {
+                handle_token_refresh_failed(
+                    hwnd,
+                    err,
+                    state_ptr,
+                    "Dropbox background token refresh failed",
+                    crate::presentation::constants::timer::DROPBOX_TOKEN_REFRESH_TIMER_ID,
+                    |state| {
+                        state.services.cloud_fs.set_dropbox(None);
+                    },
+                );
+            },
+            AppMessage::BoxTokenRefreshed => {
+                on_token_refreshed(state_ptr, "Box token refreshed successfully in background")
+            }
+            AppMessage::BoxTokenRefreshFailed(err) => unsafe {
+                handle_token_refresh_failed(
+                    hwnd,
+                    err,
+                    state_ptr,
+                    "Box background token refresh failed",
+                    crate::presentation::constants::timer::BOX_TOKEN_REFRESH_TIMER_ID,
+                    |state| {
+                        state.services.cloud_fs.set_box_storage(None);
+                    },
+                );
+            },
+
+            // --- 同期メッセージ (SendMessage) ---
+            AppMessage::KeyEvent { vkey } => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    unsafe {
+                        KeyboardHandler::handle_app_key_event(state, hwnd, vkey);
+                    }
+                }
+            }
+            AppMessage::CloseTab {
+                pane_index,
+                tab_index,
+            } => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        PaneController::close_tab(
+                            &mut *state_ptr,
+                            hwnd,
+                            pane_index,
+                            LPARAM(tab_index as isize),
+                        );
+                    }
+                }
+            }
+            AppMessage::TabSelected {
+                pane_index,
+                tab_index,
+            } => on_tab_selected(hwnd, state_ptr, pane_index, tab_index),
+
+            // --- 単発 ---
+            AppMessage::SyncTree => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        // 明示的なツリー同期要求: 同一 URL でも強制的に全 Panel を再同期する。
+                        PanelHost::reload(&mut *state_ptr, hwnd);
+                    }
+                }
+            }
+            AppMessage::ApplyTheme => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    use crate::presentation::windows::window_state::LayoutController;
+                    LayoutController::apply_theme_all(state, hwnd);
+                }
+            }
+            AppMessage::SettingsChanged => on_settings_changed(hwnd, state_ptr),
+            AppMessage::AuthDialogClosed => {
+                if !state_ptr.is_null() {
+                    let state = unsafe { &mut *state_ptr };
+                    use crate::presentation::windows::window_state::LayoutController;
+                    LayoutController::restore_active_pane_focus(state);
+                }
+            }
         }
         return Some(LRESULT(0));
     }
 
-    let wm_app_sp_login_success = WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS;
-    let wm_app_sp_login_error = WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR;
-    let wm_app_odp_login_success = WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS;
-    let wm_app_odp_login_error = WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR;
-    let wm_app_base = WM_APP_KEY_EVENT - WM_APP_OFFSET_KEY_EVENT;
-    let wm_app_token_refreshed = wm_app_base + WM_APP_OFFSET_TOKEN_REFRESHED;
-    let wm_app_token_refresh_failed = wm_app_base + WM_APP_OFFSET_TOKEN_REFRESH_FAILED;
-    let wm_app_odb_token_refreshed = wm_app_base + WM_APP_OFFSET_ODB_TOKEN_REFRESHED;
-    let wm_app_odb_token_refresh_failed = wm_app_base + WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED;
-    let wm_app_odp_token_refreshed = wm_app_base + WM_APP_OFFSET_ODP_TOKEN_REFRESHED;
-    let wm_app_odp_token_refresh_failed = wm_app_base + WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED;
-    let wm_app_gd_login_success = WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS;
-    let wm_app_gd_login_error = WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR;
-    let wm_app_gd_token_refreshed = wm_app_base + WM_APP_OFFSET_GD_TOKEN_REFRESHED;
-    let wm_app_gd_token_refresh_failed = wm_app_base + WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED;
-    let wm_app_dropbox_login_success = WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS;
-    let wm_app_dropbox_login_error = WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_ERROR;
-    let wm_app_dropbox_token_refreshed = wm_app_base + WM_APP_OFFSET_DROPBOX_TOKEN_REFRESHED;
-    let wm_app_dropbox_token_refresh_failed =
-        wm_app_base + WM_APP_OFFSET_DROPBOX_TOKEN_REFRESH_FAILED;
-    let wm_app_box_login_success = WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS;
-    let wm_app_box_login_error = WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR;
-    let wm_app_box_token_refreshed = wm_app_base + WM_APP_OFFSET_BOX_TOKEN_REFRESHED;
-    let wm_app_box_token_refresh_failed = wm_app_base + WM_APP_OFFSET_BOX_TOKEN_REFRESH_FAILED;
-    let wm_app_apply_theme = wm_app_base + WM_APP_OFFSET_APPLY_THEME;
-    let wm_app_auth_dialog_closed = wm_app_base + WM_APP_OFFSET_AUTH_DIALOG_CLOSED;
-    let wm_app_settings_changed = wm_app_base + WM_APP_OFFSET_SETTINGS_CHANGED;
+    /// ログイン失敗の共通処理: エラーダイアログ表示＋アクティブペインへフォーカス復帰。
+    fn on_login_error(hwnd: HWND, state_ptr: *mut WindowState, title: &str, message: &str) {
+        use crate::presentation::dialogs::dialog_helper::DialogHelper;
+        DialogHelper::show_error_message(hwnd, title, message);
+        if !state_ptr.is_null() {
+            let state = unsafe { &mut *state_ptr };
+            use crate::presentation::windows::window_state::LayoutController;
+            LayoutController::restore_active_pane_focus(state);
+        }
+    }
 
-    if msg == wm_app_token_refreshed {
-        log::info!("Token refreshed successfully in background");
+    /// トークンリフレッシュ成功の共通処理: ログ出力＋ステータスバー更新。
+    fn on_token_refreshed(state_ptr: *mut WindowState, log_msg: &str) {
+        log::info!("{}", log_msg);
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
             PaneController::update_status_bar(state);
         }
-        return Some(LRESULT(0));
     }
 
-    if msg == wm_app_token_refresh_failed {
-        // SharePoint と OneDrive for Business は認証を共有するため、両方クリア
-        return Some(unsafe {
-            handle_token_refresh_failed(
-                hwnd,
-                lparam,
-                state_ptr,
-                "Background token refresh failed",
-                crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
-                |state| {
-                    state.services.cloud_fs.set_sharepoint(None);
-                    state.services.cloud_fs.set_onedrive_business(None);
-                },
-            )
-        });
-    }
-
-    if msg == wm_app_sp_login_success {
+    fn on_sp_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
             let auth_opt = state.services.auth_service.clone();
@@ -315,25 +465,9 @@ pub unsafe fn handle(
                 );
             }
         }
-        return Some(LRESULT(0));
     }
 
-    if msg == wm_app_sp_login_error {
-        use crate::presentation::dialogs::dialog_helper::DialogHelper;
-        DialogHelper::show_error_message(
-            hwnd,
-            &crate::fl!("error-sp-login-title"),
-            &crate::fl!("error-sp-login-message"),
-        );
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            use crate::presentation::windows::window_state::LayoutController;
-            LayoutController::restore_active_pane_focus(state);
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_odp_login_success {
+    fn on_odp_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
             let auth_opt = state.services.onedrive_personal_auth_service.clone();
@@ -388,73 +522,9 @@ pub unsafe fn handle(
                 log::info!("OneDrive Personal token refresh timer started after login");
             }
         }
-        return Some(LRESULT(0));
     }
 
-    if msg == wm_app_odp_login_error {
-        use crate::presentation::dialogs::dialog_helper::DialogHelper;
-        DialogHelper::show_error_message(
-            hwnd,
-            &crate::fl!("error-odp-login-title"),
-            &crate::fl!("error-odp-login-message"),
-        );
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            use crate::presentation::windows::window_state::LayoutController;
-            LayoutController::restore_active_pane_focus(state);
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_odb_token_refreshed {
-        log::info!("OneDrive for Business token refreshed successfully in background");
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            PaneController::update_status_bar(state);
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_odb_token_refresh_failed {
-        return Some(unsafe {
-            handle_token_refresh_failed(
-                hwnd,
-                lparam,
-                state_ptr,
-                "OneDrive for Business background token refresh failed",
-                crate::presentation::constants::timer::ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID,
-                |state| {
-                    state.services.cloud_fs.set_onedrive_business(None);
-                },
-            )
-        });
-    }
-
-    if msg == wm_app_odp_token_refreshed {
-        log::info!("OneDrive Personal token refreshed successfully in background");
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            PaneController::update_status_bar(state);
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_odp_token_refresh_failed {
-        return Some(unsafe {
-            handle_token_refresh_failed(
-                hwnd,
-                lparam,
-                state_ptr,
-                "OneDrive Personal background token refresh failed",
-                crate::presentation::constants::timer::ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
-                |state| {
-                    state.services.cloud_fs.set_onedrive_personal(None);
-                },
-            )
-        });
-    }
-
-    if msg == wm_app_gd_login_success {
+    fn on_gd_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
             let auth_opt = state.services.google_drive_auth_service.clone();
@@ -506,49 +576,9 @@ pub unsafe fn handle(
                 log::info!("Google Drive token refresh timer started after login");
             }
         }
-        return Some(LRESULT(0));
     }
 
-    if msg == wm_app_gd_login_error {
-        use crate::presentation::dialogs::dialog_helper::DialogHelper;
-        DialogHelper::show_error_message(
-            hwnd,
-            &crate::fl!("error-gd-login-title"),
-            &crate::fl!("error-gd-login-message"),
-        );
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            use crate::presentation::windows::window_state::LayoutController;
-            LayoutController::restore_active_pane_focus(state);
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_gd_token_refreshed {
-        log::info!("Google Drive token refreshed successfully in background");
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            PaneController::update_status_bar(state);
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_gd_token_refresh_failed {
-        return Some(unsafe {
-            handle_token_refresh_failed(
-                hwnd,
-                lparam,
-                state_ptr,
-                "Google Drive background token refresh failed",
-                crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
-                |state| {
-                    state.services.cloud_fs.set_google_drive(None);
-                },
-            )
-        });
-    }
-
-    if msg == wm_app_dropbox_login_success {
+    fn on_dropbox_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
             let auth_opt = state.services.dropbox_auth_service.clone();
@@ -589,49 +619,9 @@ pub unsafe fn handle(
                 log::info!("Dropbox token refresh timer started after login");
             }
         }
-        return Some(LRESULT(0));
     }
 
-    if msg == wm_app_dropbox_login_error {
-        use crate::presentation::dialogs::dialog_helper::DialogHelper;
-        DialogHelper::show_error_message(
-            hwnd,
-            &crate::fl!("error-dropbox-login-title"),
-            &crate::fl!("error-dropbox-login-message"),
-        );
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            use crate::presentation::windows::window_state::LayoutController;
-            LayoutController::restore_active_pane_focus(state);
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_dropbox_token_refreshed {
-        log::info!("Dropbox token refreshed successfully in background");
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            PaneController::update_status_bar(state);
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_dropbox_token_refresh_failed {
-        return Some(unsafe {
-            handle_token_refresh_failed(
-                hwnd,
-                lparam,
-                state_ptr,
-                "Dropbox background token refresh failed",
-                crate::presentation::constants::timer::DROPBOX_TOKEN_REFRESH_TIMER_ID,
-                |state| {
-                    state.services.cloud_fs.set_dropbox(None);
-                },
-            )
-        });
-    }
-
-    if msg == wm_app_box_login_success {
+    fn on_box_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
             let auth_opt = state.services.box_auth_service.clone();
@@ -683,131 +673,15 @@ pub unsafe fn handle(
                 log::info!("Box token refresh timer started after login");
             }
         }
-        return Some(LRESULT(0));
     }
 
-    if msg == wm_app_box_login_error {
-        use crate::presentation::dialogs::dialog_helper::DialogHelper;
-        DialogHelper::show_error_message(
-            hwnd,
-            &crate::fl!("error-box-login-title"),
-            &crate::fl!("error-box-login-message"),
-        );
+    fn on_tab_selected(
+        hwnd: HWND,
+        state_ptr: *mut WindowState,
+        pane_idx: usize,
+        new_tab_index: usize,
+    ) {
         if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            use crate::presentation::windows::window_state::LayoutController;
-            LayoutController::restore_active_pane_focus(state);
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_box_token_refreshed {
-        log::info!("Box token refreshed successfully in background");
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            PaneController::update_status_bar(state);
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_box_token_refresh_failed {
-        return Some(unsafe {
-            handle_token_refresh_failed(
-                hwnd,
-                lparam,
-                state_ptr,
-                "Box background token refresh failed",
-                crate::presentation::constants::timer::BOX_TOKEN_REFRESH_TIMER_ID,
-                |state| {
-                    state.services.cloud_fs.set_box_storage(None);
-                },
-            )
-        });
-    }
-
-    match msg {
-        WM_APP_KEY_EVENT => {
-            if state_ptr.is_null() {
-                return None;
-            }
-            let state = unsafe { &mut *state_ptr };
-            unsafe {
-                KeyboardHandler::handle_app_key_event(state, hwnd, wparam, lparam);
-            }
-            return Some(LRESULT(0));
-        }
-        _ => {}
-    }
-
-    if msg == WM_APP_SYNC_TREE {
-        if !state_ptr.is_null() {
-            unsafe {
-                // 明示的なツリー同期要求: 同一 URL でも強制的に全 Panel を再同期する。
-                PanelHost::reload(&mut *state_ptr, hwnd);
-            }
-        }
-        return Some(LRESULT(0));
-    }
-
-    // ローカルフォルダー監視が外部変更を検知したときの通知。WPARAM に対象ペイン index が載る。
-    // 監視スレッドが蓄積した FsEvent をドレインしてリストへ差分適用する (#548)。Overflow や
-    // 適用不能ケースは `apply_fs_events` 内でフル再列挙 (#536) へフォールバックする。
-    let wm_app_fs_changed = WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_FS_CHANGED;
-    if msg == wm_app_fs_changed {
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            let pane_idx = wparam.0;
-            // 表示フォルダー自身が外部削除/リネームで消えていれば最寄りの祖先へフォールバックし、
-            // 差分適用はスキップする (#552)。健在なら従来どおり差分適用へ進む。
-            if PaneController::handle_self_deletion(state, hwnd, pane_idx) {
-                return Some(LRESULT(0));
-            }
-            PaneController::apply_fs_events(state, pane_idx);
-        }
-        return Some(LRESULT(0));
-    }
-
-    // ツリーの再帰監視 (#537) が外部変更を検知したときの通知。監視サービスが蓄積した「変更
-    // された親ディレクトリ」集合をドレインし、該当ツリーノードだけを再取得する。
-    let wm_app_tree_fs_changed =
-        WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_FS_CHANGED;
-    if msg == wm_app_tree_fs_changed {
-        if !state_ptr.is_null() {
-            unsafe {
-                TreeController::handle_tree_fs_change(&mut *state_ptr, hwnd);
-            }
-        }
-        return Some(LRESULT(0));
-    }
-
-    // TreeView の subclass が WM_VSCROLL/WM_HSCROLL/WM_MOUSEWHEEL/キー入力後に
-    // PostMessage する通知。可視 HTREEITEM 集合に対してロール解決ジョブを追加投入する (#477)。
-    let wm_app_tv_viewport_changed =
-        WM_APP + crate::presentation::constants::msg::WM_APP_OFFSET_TV_VIEWPORT_CHANGED;
-    if msg == wm_app_tv_viewport_changed {
-        if !state_ptr.is_null() {
-            unsafe {
-                TreeController::submit_role_resolves_for_visible_tree_nodes(&mut *state_ptr);
-            }
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == WM_APP_CLOSE_TAB {
-        if !state_ptr.is_null() {
-            let pane_idx = wparam.0;
-            let tab_identifier = lparam;
-            unsafe {
-                PaneController::close_tab(&mut *state_ptr, hwnd, pane_idx, tab_identifier);
-            }
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == WM_APP_TAB_SELECTED {
-        if !state_ptr.is_null() {
-            let pane_idx = wparam.0;
-            let new_tab_index = lparam.0 as usize;
             let state = unsafe { &mut *state_ptr };
 
             if let Some(pane) = state.ui.pane_manager.panes.get_mut(pane_idx) {
@@ -858,37 +732,18 @@ pub unsafe fn handle(
                 }
             }
         }
-        return Some(LRESULT(0));
     }
 
-    if msg == wm_app_apply_theme {
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            use crate::presentation::windows::window_state::LayoutController;
-            LayoutController::apply_theme_all(state, hwnd);
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_auth_dialog_closed {
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            use crate::presentation::windows::window_state::LayoutController;
-            LayoutController::restore_active_pane_focus(state);
-        }
-        return Some(LRESULT(0));
-    }
-
-    if msg == wm_app_settings_changed {
+    fn on_settings_changed(hwnd: HWND, state_ptr: *mut WindowState) {
         if state_ptr.is_null() {
-            return Some(LRESULT(0));
+            return;
         }
         let state = unsafe { &mut *state_ptr };
 
         let config = if let Some(repo) = &state.services.config_repository {
             repo.load()
         } else {
-            return Some(LRESULT(0));
+            return;
         };
 
         // クラウドの有効/無効が変わったときだけツリールートを再構築する（#639）。
@@ -1082,8 +937,6 @@ pub unsafe fn handle(
 
         // 設定変更を全 Panel へ通知する（Dolphin の Panel::readSettings 相当の足場）。
         PanelHost::refresh_settings(state, hwnd);
-
-        return Some(LRESULT(0));
     }
 
     None

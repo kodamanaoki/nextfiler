@@ -245,7 +245,7 @@ mod tests {
     use super::*;
     use crate::domain::archive_provider::ArchiveFileSystemFactory;
     use crate::presentation::keyboard::handlers::KeyboardStateProvider;
-    use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
+    use crate::presentation::windows::main_window::app_message::{AppMessage, WM_APP_DISPATCH};
     use crate::presentation::windows::window_state::WindowState;
     use crate::tests::mocks::MockListView;
     use std::collections::HashMap;
@@ -569,8 +569,11 @@ mod tests {
 
         let sent = inner.get_sent_messages();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].1, WM_APP_KEY_EVENT);
-        assert_eq!(sent[0].2.0, VK_TAB.0 as usize);
+        // #685: KEY_EVENT は WM_APP_DISPATCH で送られ、vkey は LPARAM の Box<AppMessage> に載る。
+        // 回収して検査する（テスト内で box を解放し、mock 側のリークも防ぐ）。
+        assert_eq!(sent[0].1, WM_APP_DISPATCH);
+        let msg = unsafe { *Box::from_raw(sent[0].3.0 as *mut AppMessage) };
+        assert!(matches!(msg, AppMessage::KeyEvent { vkey } if vkey == VK_TAB.0));
     }
 
     #[test]
@@ -612,9 +615,13 @@ mod tests {
         assert!(result); // Ctrl+F should be consumed
 
         let sent = inner.get_sent_messages();
-        assert!(
-            sent.iter()
-                .any(|m| m.1 == WM_APP_KEY_EVENT && m.2.0 == VK_F.0 as usize)
-        );
+        // #685: KEY_EVENT は WM_APP_DISPATCH で送られ、vkey は LPARAM の Box<AppMessage> に載る。
+        let found = sent.iter().any(|m| {
+            m.1 == WM_APP_DISPATCH && {
+                let msg = unsafe { *Box::from_raw(m.3.0 as *mut AppMessage) };
+                matches!(msg, AppMessage::KeyEvent { vkey } if vkey == VK_F.0)
+            }
+        });
+        assert!(found);
     }
 }

@@ -1147,15 +1147,22 @@ impl PaneController {
                 }
                 // 旧監視を停止してから新規装着する（生成失敗時は監視なしへフォールバック）。
                 *slot = None;
-                let msg = windows::Win32::UI::WindowsAndMessaging::WM_APP
-                    + crate::presentation::constants::msg::WM_APP_OFFSET_FS_CHANGED;
+                // HWND は Send でないため isize でキャプチャし、コールバック内で復元して
+                // AppMessage::FsChanged を post する（infra 層は WM_APP を知らない, #685）。
+                let hwnd_raw = window.0 as isize;
+                let on_fs_changed = move || {
+                    crate::presentation::windows::main_window::app_message::post_app_message(
+                        windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
+                        crate::presentation::windows::main_window::app_message::AppMessage::FsChanged {
+                            pane_index,
+                        },
+                    );
+                };
                 // リスト差分更新 (#548): 監視スレッドが FsEvent を蓄積する共有列を渡す。
                 let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                 match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
                     &path,
-                    window,
-                    msg,
-                    pane_index,
+                    Box::new(on_fs_changed),
                     Some(events.clone()),
                 ) {
                     Ok(watcher) => {
@@ -1164,7 +1171,16 @@ impl PaneController {
                         // 無いドライブルート等）は親監視なしへフォールバックする。
                         let parent_watcher = path.parent().and_then(|parent| {
                             crate::infrastructure::directory_watcher::DirectoryWatcher::new(
-                                parent, window, msg, pane_index, None,
+                                parent,
+                                Box::new(move || {
+                                    crate::presentation::windows::main_window::app_message::post_app_message(
+                                        windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
+                                        crate::presentation::windows::main_window::app_message::AppMessage::FsChanged {
+                                            pane_index,
+                                        },
+                                    );
+                                }),
+                                None,
                             )
                             .ok()
                         });

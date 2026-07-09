@@ -207,8 +207,7 @@ pub(crate) fn confirm_login_if_needed(
     target: LoginTarget,
 ) {
     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-    use crate::presentation::constants::msg::*;
-    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+    use crate::presentation::windows::main_window::app_message::AppMessage;
 
     let font = state.ui.theme_state.h_font.unwrap_or_default().0 as isize;
     let hwnd_raw = window.0 as isize;
@@ -236,8 +235,8 @@ pub(crate) fn confirm_login_if_needed(
                     font,
                     auth,
                     "SharePoint/OneDrive Business",
-                    WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-                    WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                    AppMessage::SpLoginSuccess,
+                    AppMessage::SpLoginError,
                 );
             }
         }
@@ -263,8 +262,8 @@ pub(crate) fn confirm_login_if_needed(
                     font,
                     auth,
                     "OneDrive Personal",
-                    WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
-                    WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
+                    AppMessage::OdpLoginSuccess,
+                    AppMessage::OdpLoginError,
                 );
             }
         }
@@ -290,8 +289,8 @@ pub(crate) fn confirm_login_if_needed(
                     font,
                     auth,
                     "SharePoint/OneDrive Business",
-                    WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-                    WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                    AppMessage::SpLoginSuccess,
+                    AppMessage::SpLoginError,
                 );
             }
         }
@@ -318,15 +317,14 @@ pub(crate) fn confirm_dropbox_login_if_needed(
     );
     if confirmed && let Some(auth) = state.services.dropbox_auth_service.clone() {
         use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-        use crate::presentation::constants::msg::*;
-        use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+        use crate::presentation::windows::main_window::app_message::AppMessage;
         AuthenticationOrchestrator::run_login(
             window.0 as isize,
             state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
             auth,
             "Dropbox",
-            WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
-            WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_ERROR,
+            AppMessage::DropboxLoginSuccess,
+            AppMessage::DropboxLoginError,
         );
     }
     true
@@ -348,15 +346,14 @@ pub(crate) fn confirm_google_drive_login_if_needed(
     );
     if confirmed && let Some(auth) = state.services.google_drive_auth_service.clone() {
         use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-        use crate::presentation::constants::msg::*;
-        use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+        use crate::presentation::windows::main_window::app_message::AppMessage;
         AuthenticationOrchestrator::run_login(
             window.0 as isize,
             state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
             auth,
             "Google Drive",
-            WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
-            WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+            AppMessage::GdLoginSuccess,
+            AppMessage::GdLoginError,
         );
     }
     true
@@ -377,15 +374,14 @@ pub(crate) fn confirm_box_login_if_needed(
     );
     if confirmed && let Some(auth) = state.services.box_auth_service.clone() {
         use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-        use crate::presentation::constants::msg::*;
-        use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+        use crate::presentation::windows::main_window::app_message::AppMessage;
         AuthenticationOrchestrator::run_login(
             window.0 as isize,
             state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
             auth,
             "Box",
-            WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
-            WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR,
+            AppMessage::BoxLoginSuccess,
+            AppMessage::BoxLoginError,
         );
     }
     true

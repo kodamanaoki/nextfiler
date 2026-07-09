@@ -112,18 +112,15 @@ impl NetworkHandler {
             }
 
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-            use crate::presentation::constants::msg::{
-                WM_APP_OFFSET_SP_LOGIN_ERROR, WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-            };
-            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+            use crate::presentation::windows::main_window::app_message::AppMessage;
 
             AuthenticationOrchestrator::run_login(
                 window.0 as isize,
                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                 auth,
                 "Microsoft 365",
-                WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-                WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                AppMessage::SpLoginSuccess,
+                AppMessage::SpLoginError,
             );
         }
     }
@@ -165,18 +162,15 @@ impl NetworkHandler {
             }
 
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-            use crate::presentation::constants::msg::{
-                WM_APP_OFFSET_ODP_LOGIN_ERROR, WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
-            };
-            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+            use crate::presentation::windows::main_window::app_message::AppMessage;
 
             AuthenticationOrchestrator::run_login(
                 window.0 as isize,
                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                 auth,
                 "OneDrive Personal",
-                WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
-                WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
+                AppMessage::OdpLoginSuccess,
+                AppMessage::OdpLoginError,
             );
         }
     }
@@ -286,18 +280,15 @@ impl NetworkHandler {
             }
 
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-            use crate::presentation::constants::msg::{
-                WM_APP_OFFSET_GD_LOGIN_ERROR, WM_APP_OFFSET_GD_LOGIN_SUCCESS,
-            };
-            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+            use crate::presentation::windows::main_window::app_message::AppMessage;
 
             AuthenticationOrchestrator::run_login(
                 window.0 as isize,
                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                 auth,
                 "Google Drive",
-                WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
-                WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                AppMessage::GdLoginSuccess,
+                AppMessage::GdLoginError,
             );
         }
     }
@@ -324,18 +315,15 @@ impl NetworkHandler {
             }
 
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-            use crate::presentation::constants::msg::{
-                WM_APP_OFFSET_DROPBOX_LOGIN_ERROR, WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
-            };
-            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+            use crate::presentation::windows::main_window::app_message::AppMessage;
 
             AuthenticationOrchestrator::run_login(
                 window.0 as isize,
                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                 auth,
                 "Dropbox",
-                WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
-                WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_ERROR,
+                AppMessage::DropboxLoginSuccess,
+                AppMessage::DropboxLoginError,
             );
         }
     }
@@ -405,18 +393,15 @@ impl NetworkHandler {
             }
 
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-            use crate::presentation::constants::msg::{
-                WM_APP_OFFSET_BOX_LOGIN_ERROR, WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
-            };
-            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+            use crate::presentation::windows::main_window::app_message::AppMessage;
 
             AuthenticationOrchestrator::run_login(
                 window.0 as isize,
                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                 auth,
                 "Box",
-                WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
-                WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR,
+                AppMessage::BoxLoginSuccess,
+                AppMessage::BoxLoginError,
             );
         }
     }

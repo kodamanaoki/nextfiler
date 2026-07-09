@@ -28,7 +28,6 @@ pub const WM_APP_DISPATCH: u32 = WM_APP;
 /// UI スレッドが処理する全アプリケーションメッセージ。1 バリアント = 1 通知種別で、
 /// ペイロードをバリアントに内包する。追加は本 enum へのバリアント追加のみで済み、
 /// `app_messages::handle` の `match` 網羅性チェックが処理漏れをコンパイルエラー化する。
-#[allow(dead_code)] // 段階移行中は未使用バリアントが残る（Stage 8 で除去）。
 pub enum AppMessage {
     // --- ジョブ / 通知（背景ワーカー → UI, PostMessageW, ペイロード内包）---
     FileOpComplete(CompletePayload),
@@ -87,7 +86,6 @@ pub enum AppMessage {
 ///
 /// 成功時はメッセージキューへ所有権が渡り、受信側 [`from_lparam`] が回収する。`PostMessageW` が
 /// 失敗した場合のみ、ここで `Box::from_raw` により所有権を回収してリークを防ぐ。戻り値は投函成功可否。
-#[allow(dead_code)]
 pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
     let ptr = Box::into_raw(Box::new(msg));
     // SAFETY: ptr は直前の Box::into_raw で得た有効な非ヌルポインタ。
@@ -106,7 +104,6 @@ pub fn post_app_message(hwnd: HWND, msg: AppMessage) -> bool {
 ///
 /// 同期配送のため受信 wnd_proc が単一の `from_lparam` で回収する。UI スレッド起点で宛先が
 /// 常に有効な同期メッセージ（KeyEvent / CloseTab / TabSelected）専用。
-#[allow(dead_code)]
 pub fn send_app_message(hwnd: HWND, msg: AppMessage) -> LRESULT {
     let ptr = Box::into_raw(Box::new(msg));
     // SAFETY: ptr は直前の Box::into_raw で得た有効な非ヌルポインタ。SendMessageW は同期配送のため
@@ -123,7 +120,6 @@ pub fn send_app_message(hwnd: HWND, msg: AppMessage) -> LRESULT {
 
 /// キーイベントを [`KeyboardStateProvider`] 抽象経由で送る。テスト時はモックの `send_message` が
 /// 記録できるよう、既存トレイトメソッドへ boxing して funnel する（同期・単一配送）。
-#[allow(dead_code)]
 pub fn send_key_event_via(provider: &dyn KeyboardStateProvider, hwnd: HWND, vkey: u16) -> LRESULT {
     let ptr = Box::into_raw(Box::new(AppMessage::KeyEvent { vkey }));
     provider.send_message(hwnd, WM_APP_DISPATCH, WPARAM(0), LPARAM(ptr as isize))
@@ -135,7 +131,6 @@ pub fn send_key_event_via(provider: &dyn KeyboardStateProvider, hwnd: HWND, vkey
 /// `lparam` は [`post_app_message`] / [`send_app_message`] / [`send_key_event_via`] が
 /// `Box::into_raw(Box<AppMessage>)` で載せた生ポインタでなければならない。呼び出しは搬送 1 件につき
 /// ちょうど 1 回（受信 `app_messages::handle` の冒頭）に限る。
-#[allow(dead_code)]
 pub unsafe fn from_lparam(lparam: LPARAM) -> AppMessage {
     *unsafe { Box::from_raw(lparam.0 as *mut AppMessage) }
 }

@@ -21,16 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-pub const WM_APP_KEY_EVENT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
-    + crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT;
-pub const WM_APP_SYNC_TREE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
-    + crate::presentation::constants::msg::WM_APP_OFFSET_SYNC_TREE;
-pub const WM_APP_CLOSE_TAB: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
-    + crate::presentation::constants::msg::WM_APP_OFFSET_CLOSE_TAB;
-pub const WM_APP_TAB_SELECTED: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
-    + crate::presentation::constants::msg::WM_APP_OFFSET_TAB_SELECTED;
-pub const WM_APP_TREE_EXPAND_COMPLETE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
-    + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_EXPAND_COMPLETE;
+use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 
 pub struct MainWindow {
     pub handle: HWND,
@@ -237,15 +228,7 @@ impl MainWindow {
             // WM_CREATE 内では AllowDarkModeForWindow がまだ false のためダークテーマが
             // 適用されないケースがある。PostMessage でキューに積むことで、メッセージループ
             // 開始後の最初のディスパッチで apply_theme_all が呼ばれることを保証する。
-            use crate::presentation::constants::msg::WM_APP_OFFSET_APPLY_THEME;
-            use windows::Win32::Foundation::{LPARAM, WPARAM};
-            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-            let _ = PostMessageW(
-                Some(handle),
-                WM_APP + WM_APP_OFFSET_APPLY_THEME,
-                WPARAM(0),
-                LPARAM(0),
-            );
+            post_app_message(handle, AppMessage::ApplyTheme);
 
             Ok(Self {
                 handle,
@@ -349,25 +332,15 @@ impl MainWindow {
                                         match auth_service.try_background_refresh() {
                                             Ok(true) => {
                                                 // リフレッシュ実行・成功
-                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                    Some(hwnd_clone),
-                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_TOKEN_REFRESHED,
-                                                    WPARAM(0),
-                                                    LPARAM(0),
-                                                );
+                                                post_app_message(hwnd_clone, AppMessage::TokenRefreshed);
                                             }
                                             Ok(false) => {
                                                 // リフレッシュ不要
                                             }
                                             Err(e) => {
-                                                // エラー発生時はエラー文字列のポインタをLPARAMで渡す（app_messagesで解放）
-                                                let err_str = e.to_string();
-                                                let err_box = Box::new(err_str);
-                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                    Some(hwnd_clone),
-                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_TOKEN_REFRESH_FAILED,
-                                                    WPARAM(0),
-                                                    LPARAM(Box::into_raw(err_box) as isize),
+                                                post_app_message(
+                                                    hwnd_clone,
+                                                    AppMessage::TokenRefreshFailed(e.to_string()),
                                                 );
                                             }
                                         }
@@ -385,22 +358,16 @@ impl MainWindow {
                                         );
                                         match auth_service.try_background_refresh() {
                                             Ok(true) => {
-                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                    Some(hwnd_clone),
-                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_ODB_TOKEN_REFRESHED,
-                                                    WPARAM(0),
-                                                    LPARAM(0),
+                                                post_app_message(
+                                                    hwnd_clone,
+                                                    AppMessage::OdbTokenRefreshed,
                                                 );
                                             }
                                             Ok(false) => {}
                                             Err(e) => {
-                                                let err_str = e.to_string();
-                                                let err_box = Box::new(err_str);
-                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                    Some(hwnd_clone),
-                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED,
-                                                    WPARAM(0),
-                                                    LPARAM(Box::into_raw(err_box) as isize),
+                                                post_app_message(
+                                                    hwnd_clone,
+                                                    AppMessage::OdbTokenRefreshFailed(e.to_string()),
                                                 );
                                             }
                                         }
@@ -418,22 +385,16 @@ impl MainWindow {
                                         );
                                         match auth_service.try_background_refresh() {
                                             Ok(true) => {
-                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                    Some(hwnd_clone),
-                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_ODP_TOKEN_REFRESHED,
-                                                    WPARAM(0),
-                                                    LPARAM(0),
+                                                post_app_message(
+                                                    hwnd_clone,
+                                                    AppMessage::OdpTokenRefreshed,
                                                 );
                                             }
                                             Ok(false) => {}
                                             Err(e) => {
-                                                let err_str = e.to_string();
-                                                let err_box = Box::new(err_str);
-                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                    Some(hwnd_clone),
-                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED,
-                                                    WPARAM(0),
-                                                    LPARAM(Box::into_raw(err_box) as isize),
+                                                post_app_message(
+                                                    hwnd_clone,
+                                                    AppMessage::OdpTokenRefreshFailed(e.to_string()),
                                                 );
                                             }
                                         }
@@ -451,22 +412,16 @@ impl MainWindow {
                                         );
                                         match auth_service.try_background_refresh() {
                                             Ok(true) => {
-                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                    Some(hwnd_clone),
-                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_GD_TOKEN_REFRESHED,
-                                                    WPARAM(0),
-                                                    LPARAM(0),
+                                                post_app_message(
+                                                    hwnd_clone,
+                                                    AppMessage::GdTokenRefreshed,
                                                 );
                                             }
                                             Ok(false) => {}
                                             Err(e) => {
-                                                let err_str = e.to_string();
-                                                let err_box = Box::new(err_str);
-                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                    Some(hwnd_clone),
-                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED,
-                                                    WPARAM(0),
-                                                    LPARAM(Box::into_raw(err_box) as isize),
+                                                post_app_message(
+                                                    hwnd_clone,
+                                                    AppMessage::GdTokenRefreshFailed(e.to_string()),
                                                 );
                                             }
                                         }
@@ -484,22 +439,18 @@ impl MainWindow {
                                         );
                                         match auth_service.try_background_refresh() {
                                             Ok(true) => {
-                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                    Some(hwnd_clone),
-                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_DROPBOX_TOKEN_REFRESHED,
-                                                    WPARAM(0),
-                                                    LPARAM(0),
+                                                post_app_message(
+                                                    hwnd_clone,
+                                                    AppMessage::DropboxTokenRefreshed,
                                                 );
                                             }
                                             Ok(false) => {}
                                             Err(e) => {
-                                                let err_str = e.to_string();
-                                                let err_box = Box::new(err_str);
-                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                    Some(hwnd_clone),
-                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_DROPBOX_TOKEN_REFRESH_FAILED,
-                                                    WPARAM(0),
-                                                    LPARAM(Box::into_raw(err_box) as isize),
+                                                post_app_message(
+                                                    hwnd_clone,
+                                                    AppMessage::DropboxTokenRefreshFailed(
+                                                        e.to_string(),
+                                                    ),
                                                 );
                                             }
                                         }
@@ -517,22 +468,16 @@ impl MainWindow {
                                         );
                                         match auth_service.try_background_refresh() {
                                             Ok(true) => {
-                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                    Some(hwnd_clone),
-                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_BOX_TOKEN_REFRESHED,
-                                                    WPARAM(0),
-                                                    LPARAM(0),
+                                                post_app_message(
+                                                    hwnd_clone,
+                                                    AppMessage::BoxTokenRefreshed,
                                                 );
                                             }
                                             Ok(false) => {}
                                             Err(e) => {
-                                                let err_str = e.to_string();
-                                                let err_box = Box::new(err_str);
-                                                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                                    Some(hwnd_clone),
-                                                    crate::presentation::windows::main_window::WM_APP_KEY_EVENT - crate::presentation::constants::msg::WM_APP_OFFSET_KEY_EVENT + crate::presentation::constants::msg::WM_APP_OFFSET_BOX_TOKEN_REFRESH_FAILED,
-                                                    WPARAM(0),
-                                                    LPARAM(Box::into_raw(err_box) as isize),
+                                                post_app_message(
+                                                    hwnd_clone,
+                                                    AppMessage::BoxTokenRefreshFailed(e.to_string()),
                                                 );
                                             }
                                         }

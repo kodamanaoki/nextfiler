@@ -2,13 +2,12 @@ use crate::presentation::components::menu;
 use crate::presentation::components::toolbar;
 use crate::presentation::dialogs::settings_dialog::SettingsDialog;
 use crate::presentation::panels::PanelHost;
-use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
+use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
 use crate::presentation::windows::window_state::{
     WindowState, layout_controller::LayoutController, pane_controller::PaneController,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
-use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
 pub struct ViewHandler;
 
@@ -64,14 +63,7 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
         if id_val == toolbar::ID_BTN_UP as usize {
-            unsafe {
-                SendMessageW(
-                    window,
-                    WM_APP_KEY_EVENT,
-                    Some(WPARAM(VK_BACK.0 as usize)),
-                    Some(LPARAM(0)),
-                );
-            }
+            send_app_message(window, AppMessage::KeyEvent { vkey: VK_BACK.0 });
             return Some(LRESULT(0));
         }
 

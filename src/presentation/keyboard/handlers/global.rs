@@ -1,7 +1,7 @@
 use super::{KeyHandler, KeyboardStateProvider};
 use crate::presentation::components::menu::IDM_CLOUD_MANAGE;
 use crate::presentation::keyboard::constants::KEY_Q;
-use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
+use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F4, VK_INSERT, VK_NEXT, VK_PRIOR, VK_TAB};
@@ -40,12 +40,7 @@ impl KeyHandler for GlobalKeyHandler {
 
         // Tab キーの処理
         if vkey == VK_TAB.0 {
-            provider.send_message(
-                self.main_hwnd,
-                WM_APP_KEY_EVENT,
-                WPARAM(vkey as usize),
-                LPARAM(0),
-            );
+            send_key_event_via(provider, self.main_hwnd, vkey);
             return true;
         }
 
@@ -58,12 +53,7 @@ impl KeyHandler for GlobalKeyHandler {
                 }
             }
             if active_list_views.contains(&message.hwnd) {
-                provider.send_message(
-                    self.main_hwnd,
-                    WM_APP_KEY_EVENT,
-                    WPARAM(vkey as usize),
-                    LPARAM(0),
-                );
+                send_key_event_via(provider, self.main_hwnd, vkey);
                 return true;
             }
         }
@@ -72,12 +62,7 @@ impl KeyHandler for GlobalKeyHandler {
         if ctrl_pressed
             && (vkey == VK_INSERT.0 || vkey == VK_F4.0 || vkey == VK_PRIOR.0 || vkey == VK_NEXT.0)
         {
-            provider.send_message(
-                self.main_hwnd,
-                WM_APP_KEY_EVENT,
-                WPARAM(vkey as usize),
-                LPARAM(0),
-            );
+            send_key_event_via(provider, self.main_hwnd, vkey);
             return true;
         }
 
