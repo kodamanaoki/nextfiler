@@ -61,7 +61,9 @@ C:/home/workspace/project/
 - Each worktree has its **own `target/`**, so builds/tests run in parallel with
   no cargo lock contention (do **not** set `CARGO_TARGET_DIR`). The cost is disk
   and a cold first compile per worktree.
-- `main`-commit/push is blocked by a hook in every worktree (it is cwd-relative).
+- `main`-commit/push is blocked by a `PreToolUse` hook defined in the user-level
+  `~/.claude/settings.json`. It is cwd-relative, so it applies in every worktree
+  (and every repo) based on the current branch.
 
 ## Architecture
 
