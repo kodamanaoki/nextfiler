@@ -1,7 +1,13 @@
-PRをSquash Mergeし、作業 worktree を撤去して後片付けします。
+PRをSquash Mergeし、mainを更新して、作業 worktree の撤去手順を案内します。
 
 このスキルは作業 worktree の中から実行されることを想定しています。
-撤去対象の worktree 内からは自分自身を削除できないため、途中でメイン worktree へ移動します。
+**worktree の撤去そのものはこのセッションでは行いません。** Windows では、あるディレクトリが
+プロセスのカレントディレクトリになっている間そのディレクトリを削除できません。作業 worktree を
+開いている VSCode ウィンドウ（拡張ホストと、そこから起動された Claude Code プロセス）が
+worktree ルートを cwd として掴んでいるため、シェルで `cd` しても解放されず、
+`git worktree remove` はファイルを消したあとルートディレクトリの削除で必ず失敗します。
+
+撤去はウィンドウを閉じたあと、メインの `nextfiler/` ウィンドウで `/worktrees clean` から行います。
 
 以下の手順を実行してください：
 
@@ -57,7 +63,7 @@ gh pr merge --squash
 
 失敗した場合は **即座に停止** し、エラー内容を報告する。
 
-## ステップ5: メイン worktree へ移動して更新
+## ステップ5: メイン worktree の main を更新
 
 ステップ2で記録したメイン worktree パスへ移動し、mainを更新する：
 
@@ -67,26 +73,27 @@ git checkout main
 git pull --ff-only
 ```
 
-以降のコマンドはメイン worktree 上（cwd がメイン）で実行する。作業 worktree の中から自分自身は削除できないため、この移動は必須。
+これはファイル削除を伴わないため、作業 worktree のセッションからでも安全に実行できる。
 
-## ステップ6: 作業 worktree の撤去
+## ステップ6: 撤去はしない
 
-ステップ1で記録した作業 worktree パス・ブランチ名を使う：
+**`git worktree remove` も `git branch -D` もこのセッションでは実行しない。**
 
-```bash
-git worktree remove <作業worktreeパス>
-git branch -D <作業ブランチ名>
-git worktree prune
-```
+- `git worktree remove` は上述のとおりルートディレクトリの削除で失敗し、空ディレクトリの残骸を残す。
+- `git branch -D <作業ブランチ名>` は、そのブランチが作業 worktree にチェックアウトされたままなので
+  `Cannot delete branch ... checked out at ...` で失敗する。
 
-- `git worktree remove` が未コミット変更で失敗する場合は、内容を確認のうえ問題なければ `--force` を付ける。
-- squash merge ではコミットが作り直されるため、作業ブランチは `--merged` 扱いにならず `git branch -d` は失敗する。`-D` を使う。
-- リモートブランチの削除は不要。このリポジトリは `delete_branch_on_merge: true` のため、マージ時にGitHubが自動削除する。`git ls-remote --heads origin <作業ブランチ名>` が空であることで確認できる。
+リモートブランチの削除は不要。このリポジトリは `delete_branch_on_merge: true` のため、マージ時にGitHubが自動削除する。
 
-## ステップ7: 完了報告
+## ステップ7: 完了報告と撤去手順の案内
 
 以下を報告する：
 
 - マージしたPR番号・タイトル
-- 撤去した worktree パスと削除したブランチ名
-- 現在のブランチ（main）の最新コミット
+- メイン worktree の main の最新コミット
+- **残っている作業 worktree のパスとブランチ名**
+
+そのうえで、次の 2 ステップを案内する：
+
+1. この VSCode ウィンドウ（作業 worktree）を閉じる。
+2. メインの `nextfiler/` ウィンドウで `/worktrees clean` を実行し、worktree とローカルブランチを撤去する。
