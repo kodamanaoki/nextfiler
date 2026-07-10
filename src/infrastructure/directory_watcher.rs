@@ -30,7 +30,6 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
     FILE_ACTION_RENAMED_NEW_NAME, FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS,
@@ -41,7 +40,6 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::core::PCWSTR;
 
 /// リスト差分更新（#548）の正規化済みファイルシステムイベント。監視ルート直下の **基底名**
@@ -91,8 +89,9 @@ unsafe impl Send for DirectoryWatcher {}
 unsafe impl Sync for DirectoryWatcher {}
 
 impl DirectoryWatcher {
-    /// `path` フォルダーの非再帰監視を開始する。変更検知時に `PostMessageW(hwnd, msg,
-    /// WPARAM(token), 0)` を送る。`token` は受信側が対象（ペイン等）を識別するための値。
+    /// `path` フォルダーの非再帰監視を開始する。変更検知時（デバウンス満了時）に `on_change`
+    /// コールバックを呼ぶ。`on_change` は presentation 側で `AppMessage` を構築して UI スレッドへ
+    /// post するクロージャを渡す想定（infra は WM_APP を知らない）。
     ///
     /// - `events`: `Some` のとき、変更を [`FsEvent`] へ正規化（rename ペアリング込み）して列へ
     ///   蓄積する（リスト差分更新 #548・ツリー差分更新 #549）。`None`（従来のフル再列挙 #536）
@@ -102,9 +101,7 @@ impl DirectoryWatcher {
     /// 呼び出し側は監視なしにフォールバックする。
     pub fn new(
         path: &Path,
-        hwnd: windows::Win32::Foundation::HWND,
-        msg: u32,
-        token: usize,
+        on_change: Box<dyn Fn() + Send + 'static>,
         events: Option<Arc<Mutex<Vec<FsEvent>>>>,
     ) -> windows::core::Result<Self> {
         let wide: Vec<u16> = path
@@ -141,10 +138,9 @@ impl DirectoryWatcher {
 
         let dir_raw = dir.0 as isize;
         let stop_raw = stop_event.0 as isize;
-        let hwnd_raw = hwnd.0 as isize;
 
         let thread = std::thread::spawn(move || {
-            watch_loop(dir_raw, stop_raw, hwnd_raw, msg, token, events);
+            watch_loop(dir_raw, stop_raw, on_change, events);
         });
 
         Ok(Self {
@@ -174,9 +170,7 @@ impl Drop for DirectoryWatcher {
 fn watch_loop(
     dir_raw: isize,
     stop_raw: isize,
-    hwnd_raw: isize,
-    msg: u32,
-    token: usize,
+    on_change: Box<dyn Fn() + Send + 'static>,
     events: Option<Arc<Mutex<Vec<FsEvent>>>>,
 ) {
     let dir = HANDLE(dir_raw as *mut _);
@@ -291,14 +285,7 @@ fn watch_loop(
                 {
                     g.push(FsEvent::Removed(old));
                 }
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(windows::Win32::Foundation::HWND(hwnd_raw as *mut _)),
-                        msg,
-                        WPARAM(token),
-                        LPARAM(0),
-                    );
-                }
+                on_change();
                 pending_change = false;
             }
         } else {
@@ -513,7 +500,6 @@ mod tests {
     fn drop_completes_promptly_when_watched_dir_deleted() {
         use std::sync::{Arc, Mutex};
         use std::time::Duration;
-        use windows::Win32::Foundation::HWND;
 
         let dir = tempfile::tempdir().unwrap();
         let watched = dir.path().join("watched");
@@ -521,14 +507,8 @@ mod tests {
         std::fs::write(watched.join("a.txt"), b"x").unwrap();
 
         let events = Arc::new(Mutex::new(Vec::new()));
-        let watcher = DirectoryWatcher::new(
-            &watched,
-            HWND(std::ptr::null_mut()),
-            0,
-            0,
-            Some(events.clone()),
-        )
-        .expect("watcher creation");
+        let watcher = DirectoryWatcher::new(&watched, Box::new(|| {}), Some(events.clone()))
+            .expect("watcher creation");
 
         // ワーカーが ReadDirectoryChangesW を発行するまで待つ。
         std::thread::sleep(Duration::from_millis(200));

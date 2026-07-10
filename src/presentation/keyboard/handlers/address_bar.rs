@@ -1,7 +1,7 @@
 use super::{KeyHandler, KeyboardStateProvider};
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::AddressBarOperation;
-use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
+use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use std::sync::Mutex;
 use windows::Win32::Foundation::HWND;
@@ -57,24 +57,14 @@ impl KeyHandler for AddressBarKeyHandler {
                 self.restore_nav_path_for_enter(state);
             }
             self.reset_mode();
-            provider.send_message(
-                self.main_hwnd,
-                WM_APP_KEY_EVENT,
-                message.wParam,
-                message.lParam,
-            );
+            send_key_event_via(provider, self.main_hwnd, message.wParam.0 as u16);
             return true;
         }
 
         // Escape: モード中であれば元テキストを復元してからメインウィンドウへ送る
         if vkey == VK_ESCAPE.0 {
             self.restore_and_reset(state);
-            provider.send_message(
-                self.main_hwnd,
-                WM_APP_KEY_EVENT,
-                message.wParam,
-                message.lParam,
-            );
+            send_key_event_via(provider, self.main_hwnd, message.wParam.0 as u16);
             return true;
         }
 

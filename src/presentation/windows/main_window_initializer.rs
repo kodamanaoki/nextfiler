@@ -499,11 +499,10 @@ impl MainWindowInitializer {
         }
 
         // 初期選択のために同期をリクエスト
-        unsafe {
-            use windows::Win32::Foundation::{LPARAM, WPARAM};
-            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
-            let _ = PostMessageW(Some(window), WM_APP + 2, WPARAM(0), LPARAM(0)); // WM_APP_SYNC_TREE = WM_APP + 2
-        }
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            window,
+            crate::presentation::windows::main_window::app_message::AppMessage::SyncTree,
+        );
 
         // Set focus to ListView by default
         if let Some(lv_ref) = &state.ui.pane_manager.panes[0].active_tab().list_view {

@@ -1,22 +1,16 @@
 use crate::application::job_manager::{
     FileOperationNotifier, JobId, ListDirCompletion, ListDirPartial, ListDirectoryNotifier,
     RoleResolvedNotifier, RoleResolvedPayload, SortDoneCompletion, SortDoneNotifier,
-    TransferUndoInfo, TreeExpansionCompletion, TreeExpansionNotifier, WM_APP_LIST_DIR_COMPLETE,
-    WM_APP_LIST_DIR_PARTIAL, WM_APP_ROLE_RESOLVED, WM_APP_SORT_DONE, WM_APP_TREE_EXPAND_COMPLETE,
+    TransferUndoInfo, TreeExpansionCompletion, TreeExpansionNotifier,
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::ProgressInfo;
+use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::Foundation::HWND;
 
-pub const WM_APP_FILE_OP_COMPLETE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
-    + crate::presentation::constants::msg::WM_APP_OFFSET_FILE_OP_COMPLETE;
-pub const WM_APP_FILE_OP_PROGRESS: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
-    + crate::presentation::constants::msg::WM_APP_OFFSET_FILE_OP_PROGRESS;
-
-/// `WM_APP_FILE_OP_PROGRESS` の `LPARAM` で転送される進捗ペイロード。
+/// `AppMessage::FileOpProgress` で転送される進捗ペイロード。
 ///
 /// どのジョブの進捗かを区別できるよう `JobId` を同梱する。
 pub struct ProgressPayload {
@@ -24,7 +18,7 @@ pub struct ProgressPayload {
     pub info: ProgressInfo,
 }
 
-/// `WM_APP_FILE_OP_COMPLETE` の `LPARAM` で転送される完了ペイロード。
+/// `AppMessage::FileOpComplete` で転送される完了ペイロード。
 ///
 /// 成功・キャンセル時も含め常にこのペイロードを転送し、`JobId` で完了したジョブを特定する。
 pub struct CompletePayload {
@@ -82,27 +76,12 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
             return;
         }
 
-        // Box::into_raw で所有権を LPARAM に転送する。
-        // 受信側（handle_file_op_progress）が Box::from_raw で回収する責任を持つ。
-        // PostMessageW が失敗した場合はここで所有権を回収して解放する。
-        let ptr = Box::into_raw(Box::new(ProgressPayload { job_id, info }));
-        // SAFETY: hwnd_val は非ゼロであることが保証されており、ptr は直前の
-        // Box::into_raw で生成した有効な非ヌルポインタである。
-        unsafe {
-            if PostMessageW(
-                Some(HWND(hwnd_val as *mut _)),
-                WM_APP_FILE_OP_PROGRESS,
-                WPARAM(0),
-                LPARAM(ptr as isize),
-            )
-            .is_err()
-            {
-                // SAFETY: ptr は直前の Box::into_raw から取得したもので、PostMessageW が
-                // 失敗したためメッセージキューへの転送は行われていない。
-                // ここで所有権を回収してリークを防ぐ。
-                drop(Box::from_raw(ptr));
-            }
-        }
+        // 型付き enum へ内包して単一 WM_APP_DISPATCH で搬送する。所有権移転・投函失敗時の
+        // 自己回収は post_app_message が一元的に担う（受信側 app_messages::handle が回収）。
+        post_app_message(
+            HWND(hwnd_val as *mut _),
+            AppMessage::FileOpProgress(ProgressPayload { job_id, info }),
+        );
     }
 
     fn notify_complete(
@@ -124,30 +103,15 @@ impl FileOperationNotifier for FileOperationWindowsNotifier {
         }
 
         // 成功・キャンセル・失敗いずれの場合も JobId を載せるため、常にペイロードを転送する。
-        // Box::into_raw で所有権を LPARAM に転送し、受信側が Box::from_raw で回収する。
-        let ptr = Box::into_raw(Box::new(CompletePayload {
-            job_id,
-            op_type,
-            result,
-            transfer_undo,
-        }));
-        // SAFETY: hwnd_val は非ゼロであることが保証されており、ptr は直前の
-        // Box::into_raw で生成した有効な非ヌルポインタである。
-        unsafe {
-            if PostMessageW(
-                Some(HWND(hwnd_val as *mut _)),
-                WM_APP_FILE_OP_COMPLETE,
-                WPARAM(0),
-                LPARAM(ptr as isize),
-            )
-            .is_err()
-            {
-                // SAFETY: ptr は直前の Box::into_raw から取得したもので、PostMessageW が
-                // 失敗したためメッセージキューへの転送は行われていない。
-                // ここで所有権を回収してリークを防ぐ。
-                drop(Box::from_raw(ptr));
-            }
-        }
+        post_app_message(
+            HWND(hwnd_val as *mut _),
+            AppMessage::FileOpComplete(CompletePayload {
+                job_id,
+                op_type,
+                result,
+                transfer_undo,
+            }),
+        );
     }
 }
 
@@ -157,27 +121,10 @@ impl ListDirectoryNotifier for FileOperationWindowsNotifier {
         if hwnd_val == 0 {
             return;
         }
-        let job_id_raw = completion.job_id.to_raw();
-        // Box::into_raw で所有権を LPARAM に転送する。受信側 (handle_list_dir_complete) が
-        // Box::from_raw で回収する責任を持つ。PostMessageW が失敗した場合はここで回収。
-        let ptr = Box::into_raw(Box::new(completion));
-        // SAFETY: hwnd_val は非ゼロであることが保証されており、ptr は直前の
-        // Box::into_raw で生成した有効な非ヌルポインタである。
-        unsafe {
-            if PostMessageW(
-                Some(HWND(hwnd_val as *mut _)),
-                WM_APP_LIST_DIR_COMPLETE,
-                WPARAM(job_id_raw as usize),
-                LPARAM(ptr as isize),
-            )
-            .is_err()
-            {
-                // SAFETY: ptr は直前の Box::into_raw から取得したもので、PostMessageW が
-                // 失敗したためメッセージキューへの転送は行われていない。
-                // ここで所有権を回収してリークを防ぐ。
-                drop(Box::from_raw(ptr));
-            }
-        }
+        post_app_message(
+            HWND(hwnd_val as *mut _),
+            AppMessage::ListDirComplete(completion),
+        );
     }
 
     fn notify_list_partial(&self, partial: ListDirPartial) {
@@ -185,26 +132,10 @@ impl ListDirectoryNotifier for FileOperationWindowsNotifier {
         if hwnd_val == 0 {
             return;
         }
-        let job_id_raw = partial.job_id.to_raw();
-        // Box::into_raw で所有権を LPARAM に転送する。受信側 (handle_list_dir_partial) が
-        // Box::from_raw で回収する責任を持つ。PostMessageW が失敗した場合はここで回収。
-        let ptr = Box::into_raw(Box::new(partial));
-        // SAFETY: hwnd_val は非ゼロであることが保証されており、ptr は直前の
-        // Box::into_raw で生成した有効な非ヌルポインタである。
-        unsafe {
-            if PostMessageW(
-                Some(HWND(hwnd_val as *mut _)),
-                WM_APP_LIST_DIR_PARTIAL,
-                WPARAM(job_id_raw as usize),
-                LPARAM(ptr as isize),
-            )
-            .is_err()
-            {
-                // SAFETY: ptr は直前の Box::into_raw から取得したもので、PostMessageW が
-                // 失敗したためメッセージキューへの転送は行われていない。所有権を回収しリークを防ぐ。
-                drop(Box::from_raw(ptr));
-            }
-        }
+        post_app_message(
+            HWND(hwnd_val as *mut _),
+            AppMessage::ListDirPartial(partial),
+        );
     }
 }
 
@@ -214,23 +145,7 @@ impl RoleResolvedNotifier for FileOperationWindowsNotifier {
         if hwnd_val == 0 {
             return;
         }
-        // Box::into_raw で所有権を LPARAM に転送する。受信側 (handle_role_resolved) が
-        // Box::from_raw で回収する責任を持つ。PostMessageW が失敗した場合はここで回収。
-        let ptr = Box::into_raw(Box::new(payload));
-        // SAFETY: hwnd_val は非ゼロであることが保証されており、ptr は直前の
-        // Box::into_raw で生成した有効な非ヌルポインタである。
-        unsafe {
-            if PostMessageW(
-                Some(HWND(hwnd_val as *mut _)),
-                WM_APP_ROLE_RESOLVED,
-                WPARAM(0),
-                LPARAM(ptr as isize),
-            )
-            .is_err()
-            {
-                drop(Box::from_raw(ptr));
-            }
-        }
+        post_app_message(HWND(hwnd_val as *mut _), AppMessage::RoleResolved(payload));
     }
 }
 
@@ -240,26 +155,7 @@ impl SortDoneNotifier for FileOperationWindowsNotifier {
         if hwnd_val == 0 {
             return;
         }
-        let job_id_raw = completion.job_id.to_raw();
-        // Box::into_raw で所有権を LPARAM に転送する。受信側 (handle_sort_done) が
-        // Box::from_raw で回収する責任を持つ。PostMessageW が失敗した場合はここで回収。
-        let ptr = Box::into_raw(Box::new(completion));
-        // SAFETY: hwnd_val は非ゼロであることが保証されており、ptr は直前の
-        // Box::into_raw で生成した有効な非ヌルポインタである。
-        unsafe {
-            if PostMessageW(
-                Some(HWND(hwnd_val as *mut _)),
-                WM_APP_SORT_DONE,
-                WPARAM(job_id_raw as usize),
-                LPARAM(ptr as isize),
-            )
-            .is_err()
-            {
-                // SAFETY: ptr は直前の Box::into_raw から取得したもので、PostMessageW が
-                // 失敗したためメッセージキューへの転送は行われていない。所有権を回収しリークを防ぐ。
-                drop(Box::from_raw(ptr));
-            }
-        }
+        post_app_message(HWND(hwnd_val as *mut _), AppMessage::SortDone(completion));
     }
 }
 
@@ -269,26 +165,9 @@ impl TreeExpansionNotifier for FileOperationWindowsNotifier {
         if hwnd_val == 0 {
             return;
         }
-        let job_id_raw = completion.job_id.to_raw();
-        // Box::into_raw で所有権を LPARAM に転送する。受信側 (handle_tree_expansion_complete) が
-        // Box::from_raw で回収する責任を持つ。PostMessageW が失敗した場合はここで回収。
-        let ptr = Box::into_raw(Box::new(completion));
-        // SAFETY: hwnd_val は非ゼロであることが保証されており、ptr は直前の
-        // Box::into_raw で生成した有効な非ヌルポインタである。
-        unsafe {
-            if PostMessageW(
-                Some(HWND(hwnd_val as *mut _)),
-                WM_APP_TREE_EXPAND_COMPLETE,
-                WPARAM(job_id_raw as usize),
-                LPARAM(ptr as isize),
-            )
-            .is_err()
-            {
-                // SAFETY: ptr は直前の Box::into_raw から取得したもので、PostMessageW が
-                // 失敗したためメッセージキューへの転送は行われていない。
-                // ここで所有権を回収してリークを防ぐ。
-                drop(Box::from_raw(ptr));
-            }
-        }
+        post_app_message(
+            HWND(hwnd_val as *mut _),
+            AppMessage::TreeExpandComplete(completion),
+        );
     }
 }

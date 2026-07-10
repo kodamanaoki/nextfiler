@@ -569,16 +569,10 @@ impl DialogHandler for DialogState {
             if let Err(e) = self.config_store.save(&config) {
                 log::error!("Failed to save config: {}", e);
             } else {
-                unsafe {
-                    let wm = windows::Win32::UI::WindowsAndMessaging::WM_APP
-                        + crate::presentation::constants::msg::WM_APP_OFFSET_SETTINGS_CHANGED;
-                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                        Some(self.parent_hwnd),
-                        wm,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
+                crate::presentation::windows::main_window::app_message::post_app_message(
+                    self.parent_hwnd,
+                    crate::presentation::windows::main_window::app_message::AppMessage::SettingsChanged,
+                );
             }
 
             DialogHelper::restore_parent_and_close(window);

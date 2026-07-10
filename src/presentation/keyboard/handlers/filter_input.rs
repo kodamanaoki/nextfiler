@@ -15,7 +15,7 @@
 //! （`handle_return_key` / `handle_escape_key`）。
 
 use super::{KeyHandler, KeyboardStateProvider};
-use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
+use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_F4, VK_RETURN, VK_UP};
@@ -42,12 +42,7 @@ impl KeyHandler for FilterInputKeyHandler {
     ) -> bool {
         // Esc / Enter はアプリ側で処理する（解除 / リストへフォーカス）。
         if vkey == VK_ESCAPE.0 || vkey == VK_RETURN.0 {
-            provider.send_message(
-                self.main_hwnd,
-                WM_APP_KEY_EVENT,
-                message.wParam,
-                message.lParam,
-            );
+            send_key_event_via(provider, self.main_hwnd, message.wParam.0 as u16);
             return true;
         }
         // F4 / ↑ / ↓ は COMBOBOX の履歴ドロップダウン起動・履歴走査キー。フィルタモードでは

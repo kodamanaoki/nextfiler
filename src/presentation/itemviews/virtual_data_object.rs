@@ -273,10 +273,6 @@ pub struct VirtualMoveDeletePayload {
     pub items: Vec<(PathBuf, String)>,
 }
 
-/// 非ローカル→外部 move 完了後の元削除要求メッセージ（#597）。
-pub const WM_APP_VIRTUAL_MOVE_DELETE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP
-    + crate::presentation::constants::msg::WM_APP_OFFSET_VIRTUAL_MOVE_DELETE;
-
 /// 非ローカルソースを外部へ供給する独自 `IDataObject`。`CFSTR_FILEDESCRIPTORW` と
 /// `CFSTR_FILECONTENTS` のみを生成し、ドラッグ画像等のヘルパー書き込み（`SetData`）は受理して
 /// 破棄する。`performed_effect` はドロップ先が `CFSTR_PERFORMEDDROPEFFECT` で通知した実効果
@@ -356,24 +352,16 @@ impl VirtualFileDataObject {
         {
             return;
         }
-        let payload = Box::new(VirtualMoveDeletePayload {
+        let payload = VirtualMoveDeletePayload {
             fs: self.fs.clone(),
             items: self.move_sources.clone(),
-        });
-        let ptr = Box::into_raw(payload);
-        unsafe {
-            if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                Some(HWND(self.main_hwnd as *mut _)),
-                WM_APP_VIRTUAL_MOVE_DELETE,
-                windows::Win32::Foundation::WPARAM(0),
-                windows::Win32::Foundation::LPARAM(ptr as isize),
-            )
-            .is_err()
-            {
-                // 投函失敗時はリークを防ぐため所有権を回収する。
-                drop(Box::from_raw(ptr));
-            }
-        }
+        };
+        crate::presentation::windows::main_window::app_message::post_app_message(
+            HWND(self.main_hwnd as *mut _),
+            crate::presentation::windows::main_window::app_message::AppMessage::VirtualMoveDelete(
+                payload,
+            ),
+        );
     }
 }
 

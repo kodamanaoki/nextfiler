@@ -4,7 +4,7 @@
 
 use super::constants;
 use crate::presentation::windows::window_state::{PaneController, SearchController, WindowState};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
 
 /// キーイベント処理に必要なコンテキスト情報をまとめた構造体
@@ -16,8 +16,7 @@ pub struct KeyEventContext {
 }
 
 impl KeyEventContext {
-    fn new(state: &WindowState, wparam: WPARAM) -> Self {
-        let vkey = wparam.0 as u16;
+    fn new(state: &WindowState, vkey: u16) -> Self {
         let ctrl_pressed = unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
         let shift_pressed = unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 };
         use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
@@ -49,10 +48,9 @@ impl KeyboardHandler {
     pub unsafe fn handle_app_key_event(
         state: &mut WindowState,
         window: HWND,
-        wparam: WPARAM,
-        _lparam: LPARAM,
+        vkey: u16,
     ) -> LRESULT {
-        let ctx = KeyEventContext::new(state, wparam);
+        let ctx = KeyEventContext::new(state, vkey);
         Self::dispatch(state, window, &ctx)
     }
 

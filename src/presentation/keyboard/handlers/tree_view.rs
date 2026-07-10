@@ -1,5 +1,5 @@
 use super::{KeyHandler, KeyboardStateProvider};
-use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
+use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::MSG;
@@ -54,12 +54,7 @@ impl KeyHandler for TreeViewKeyHandler {
             is_alpha,
             state.ui.search_state.is_searching,
         ) {
-            provider.send_message(
-                self.main_hwnd,
-                WM_APP_KEY_EVENT,
-                message.wParam,
-                message.lParam,
-            );
+            send_key_event_via(provider, self.main_hwnd, message.wParam.0 as u16);
             return true;
         }
         false

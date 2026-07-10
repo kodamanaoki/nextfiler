@@ -12,7 +12,7 @@
 //! テキスト入力ではないので候補の再絞り込みは起きない）。
 
 use super::{KeyHandler, KeyboardStateProvider};
-use crate::presentation::windows::main_window::WM_APP_KEY_EVENT;
+use crate::presentation::windows::main_window::app_message::send_key_event_via;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
@@ -39,12 +39,7 @@ impl KeyHandler for CommandInputKeyHandler {
     ) -> bool {
         // Esc（解除）/ Enter（実行）はアプリ側で処理する。
         if vkey == VK_ESCAPE.0 || vkey == VK_RETURN.0 {
-            provider.send_message(
-                self.main_hwnd,
-                WM_APP_KEY_EVENT,
-                message.wParam,
-                message.lParam,
-            );
+            send_key_event_via(provider, self.main_hwnd, message.wParam.0 as u16);
             return true;
         }
         // それ以外（文字入力・↑ / ↓ による候補選択）は COMBOBOX へ素通しする。

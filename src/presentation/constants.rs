@@ -55,66 +55,9 @@ pub mod id {
     pub const PROP_ARCHIVE: isize = 104;
 }
 
-pub mod msg {
-    // Message ID Offsets from WM_APP
-    pub const WM_APP_OFFSET_KEY_EVENT: u32 = 1;
-    pub const WM_APP_OFFSET_SYNC_TREE: u32 = 2;
-    pub const WM_APP_OFFSET_FILE_OP_COMPLETE: u32 = 3;
-    pub const WM_APP_OFFSET_CLOSE_TAB: u32 = 4;
-    pub const WM_APP_OFFSET_FILE_OP_PROGRESS: u32 = 5;
-    pub const WM_APP_OFFSET_FILE_OP_CANCEL: u32 = 6;
-    pub const WM_APP_OFFSET_SP_LOGIN_SUCCESS: u32 = 7;
-    pub const WM_APP_OFFSET_SP_LOGIN_ERROR: u32 = 8;
-    pub const WM_APP_OFFSET_TOKEN_REFRESHED: u32 = 9;
-    pub const WM_APP_OFFSET_TOKEN_REFRESH_FAILED: u32 = 10;
-    pub const WM_APP_OFFSET_ODB_LOGIN_SUCCESS: u32 = 11;
-    pub const WM_APP_OFFSET_ODB_LOGIN_ERROR: u32 = 12;
-    pub const WM_APP_OFFSET_ODP_LOGIN_SUCCESS: u32 = 13;
-    pub const WM_APP_OFFSET_ODP_LOGIN_ERROR: u32 = 14;
-    pub const WM_APP_OFFSET_ODB_TOKEN_REFRESHED: u32 = 15;
-    pub const WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED: u32 = 16;
-    pub const WM_APP_OFFSET_ODP_TOKEN_REFRESHED: u32 = 17;
-    pub const WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED: u32 = 18;
-    pub const WM_APP_OFFSET_TAB_SELECTED: u32 = 19;
-    pub const WM_APP_OFFSET_GD_LOGIN_SUCCESS: u32 = 24;
-    pub const WM_APP_OFFSET_GD_LOGIN_ERROR: u32 = 25;
-    pub const WM_APP_OFFSET_GD_TOKEN_REFRESHED: u32 = 26;
-    pub const WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED: u32 = 27;
-    pub const WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS: u32 = 28;
-    pub const WM_APP_OFFSET_DROPBOX_LOGIN_ERROR: u32 = 29;
-    pub const WM_APP_OFFSET_DROPBOX_TOKEN_REFRESHED: u32 = 30;
-    pub const WM_APP_OFFSET_DROPBOX_TOKEN_REFRESH_FAILED: u32 = 31;
-    pub const WM_APP_OFFSET_APPLY_THEME: u32 = 20;
-    pub const WM_APP_OFFSET_AUTH_DIALOG_CLOSED: u32 = 21;
-    pub const WM_APP_OFFSET_SETTINGS_CHANGED: u32 = 23;
-    pub const WM_APP_OFFSET_LIST_DIR_COMPLETE: u32 = 32;
-    pub const WM_APP_OFFSET_TREE_EXPAND_COMPLETE: u32 = 33;
-    /// 可視範囲ロール解決ジョブ（アイコン等）の完了通知。
-    pub const WM_APP_OFFSET_ROLE_RESOLVED: u32 = 34;
-    /// TreeView スクロール/ホイールで可視範囲が変化したことの通知。
-    /// 受信側は可視 HTREEITEM 集合に対してロール解決ジョブを再投入する。
-    pub const WM_APP_OFFSET_TV_VIEWPORT_CHANGED: u32 = 35;
-    /// ローカルフォルダーの外部変更を `DirectoryWatcher` が検知したことの通知 (#536)。
-    /// `WPARAM` に対象ペイン index を載せ、受信側は該当ペインをフル再列挙する。
-    pub const WM_APP_OFFSET_FS_CHANGED: u32 = 36;
-    /// ツリービューの再帰監視 (#537) が外部変更を検知したことの通知。受信側は監視サービスが
-    /// 蓄積した「変更された親ディレクトリ」集合をドレインし、該当ツリーノードを再取得する。
-    pub const WM_APP_OFFSET_TREE_FS_CHANGED: u32 = 37;
-    /// ディレクトリ列挙ジョブの部分バッチ通知 (#533)。巨大ディレクトリのスキャン途中で
-    /// 到着したバッチを逐次表示するために使う。ペイロードは `Box<ListDirPartial>` のポインタ。
-    pub const WM_APP_OFFSET_LIST_DIR_PARTIAL: u32 = 38;
-    /// 非ローカル→外部アプリへの move 完了後の元削除要求 (#597)。`IDataObjectAsyncCapability`
-    /// の非同期転送完了（`EndOperation`）がワーカースレッドから投函し、UI スレッドで元削除を
-    /// `submit_delete`（FS-aware・Undo 連携）へ流す。ペイロードは `Box<VirtualMoveDeletePayload>`。
-    pub const WM_APP_OFFSET_VIRTUAL_MOVE_DELETE: u32 = 39;
-    /// 列ヘッダー再ソートの背景ジョブ（#540 Phase 2b 経路B）の完了通知。Concurrent レーンの
-    /// `SortJob` が算出した新しい表示順を UI スレッドへ運ぶ。ペイロードは `Box<SortDoneCompletion>`。
-    pub const WM_APP_OFFSET_SORT_DONE: u32 = 40;
-    pub const WM_APP_OFFSET_BOX_LOGIN_SUCCESS: u32 = 41;
-    pub const WM_APP_OFFSET_BOX_LOGIN_ERROR: u32 = 42;
-    pub const WM_APP_OFFSET_BOX_TOKEN_REFRESHED: u32 = 43;
-    pub const WM_APP_OFFSET_BOX_TOKEN_REFRESH_FAILED: u32 = 44;
-}
+// WM_APP カスタムメッセージのオフセット定数群は #685 で全廃した。全メッセージは
+// `presentation::windows::main_window::app_message` の `AppMessage` enum + 単一 `WM_APP_DISPATCH`
+// へ集約され、値の組み立ては同モジュールに一元化されている。
 
 pub mod file_op {
     // JobManager の worker_loop が PostMessageW で送る操作種別

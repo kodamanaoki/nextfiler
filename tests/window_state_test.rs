@@ -77,16 +77,16 @@ fn test_handle_file_op_complete_success() {
     state.ui.processing_tasks_count = 1;
 
     // Simulate completion with success
-    let payload = Box::new(CompletePayload {
+    let payload = CompletePayload {
         job_id: JobId::from_raw(1),
         op_type: file_op::DELETE_ITEMS,
         result: Ok(()),
         transfer_undo: None,
-    });
+    };
     FileOperationController::handle_file_op_complete(
         &mut state,
         HWND(std::ptr::null_mut()),
-        Box::into_raw(payload) as isize,
+        payload,
     );
 
     assert_eq!(state.ui.processing_tasks_count, 0);
@@ -101,17 +101,17 @@ fn test_handle_file_op_complete_error() {
     // Simulate completion with error (AppError::Io)
     let error =
         nextfiler::domain::error::AppError::Io(std::io::Error::other("Something went wrong"));
-    let payload = Box::new(CompletePayload {
+    let payload = CompletePayload {
         job_id: JobId::from_raw(1),
         op_type: file_op::DELETE_ITEMS,
         result: Err(error),
         transfer_undo: None,
-    });
+    };
 
     FileOperationController::handle_file_op_complete(
         &mut state,
         HWND(std::ptr::null_mut()),
-        Box::into_raw(payload) as isize,
+        payload,
     );
 
     assert_eq!(state.ui.processing_tasks_count, 0);
@@ -164,7 +164,7 @@ fn test_handle_file_op_progress_creates_dialog() {
     let (mut state, _, _) = setup_window_state();
     assert!(state.ui.progress_dialog.is_none());
 
-    let payload = Box::new(ProgressPayload {
+    let payload = ProgressPayload {
         job_id: JobId::from_raw(1),
         info: nextfiler::domain::file_system::ProgressInfo {
             total_items: 10,
@@ -173,12 +173,12 @@ fn test_handle_file_op_progress_creates_dialog() {
             processed_bytes: 200,
             current_item_name: "file.txt".to_string(),
         },
-    });
+    };
 
     FileOperationController::handle_file_op_progress(
         &mut state,
         HWND(std::ptr::null_mut()),
-        Box::into_raw(payload) as isize,
+        payload,
     );
 
     assert!(state.ui.progress_dialog.is_some());

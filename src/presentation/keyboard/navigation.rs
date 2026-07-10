@@ -127,15 +127,14 @@ impl KeyboardHandler {
                 {
                     state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::constants::msg::*;
-                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         window.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "Google Drive",
-                        WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
-                        WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                        AppMessage::GdLoginSuccess,
+                        AppMessage::GdLoginError,
                     );
                 }
                 return Some(LRESULT(0));
@@ -151,15 +150,14 @@ impl KeyboardHandler {
                 {
                     state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::constants::msg::*;
-                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         window.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "Box",
-                        WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
-                        WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR,
+                        AppMessage::BoxLoginSuccess,
+                        AppMessage::BoxLoginError,
                     );
                 }
                 return Some(LRESULT(0));
@@ -202,15 +200,14 @@ impl KeyboardHandler {
                         {
                             state.ui.tree_view_state.pending_cloud_nav = Some(gd_target);
                             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                            use crate::presentation::constants::msg::*;
-                            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                            use crate::presentation::windows::main_window::app_message::AppMessage;
                             AuthenticationOrchestrator::run_login(
                                 window.0 as isize,
                                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                                 auth,
                                 "Google Drive",
-                                WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
-                                WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                                AppMessage::GdLoginSuccess,
+                                AppMessage::GdLoginError,
                             );
                         }
                         return Some(LRESULT(0));
@@ -261,15 +258,14 @@ impl KeyboardHandler {
                         {
                             state.ui.tree_view_state.pending_cloud_nav = Some(box_target);
                             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                            use crate::presentation::constants::msg::*;
-                            use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                            use crate::presentation::windows::main_window::app_message::AppMessage;
                             AuthenticationOrchestrator::run_login(
                                 window.0 as isize,
                                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                                 auth,
                                 "Box",
-                                WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
-                                WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR,
+                                AppMessage::BoxLoginSuccess,
+                                AppMessage::BoxLoginError,
                             );
                         }
                         return Some(LRESULT(0));

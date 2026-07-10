@@ -1,11 +1,12 @@
 use super::state::TabState;
+use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::PtInRect;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GWLP_ID, GetParent, GetWindowLongPtrW, SendMessageW,
+    DefWindowProcW, GWLP_ID, GetParent, GetWindowLongPtrW,
 };
 
 /// WM_MOUSEMOVE ハンドラ。ホバー状態を更新し、必要に応じて再描画する。
@@ -110,11 +111,12 @@ pub(crate) unsafe fn handle_lbutton_up(
                 if let Ok(parent) = GetParent(window) {
                     let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
                     let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
-                    let _ = SendMessageW(
+                    send_app_message(
                         parent,
-                        crate::presentation::windows::main_window::WM_APP_CLOSE_TAB,
-                        Some(WPARAM(pane_idx)),
-                        Some(LPARAM(pressed as isize)),
+                        AppMessage::CloseTab {
+                            pane_index: pane_idx,
+                            tab_index: pressed,
+                        },
                     );
                 }
             } else {
@@ -124,11 +126,12 @@ pub(crate) unsafe fn handle_lbutton_up(
                 if let Ok(parent) = GetParent(window) {
                     let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
                     let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
-                    let _ = SendMessageW(
+                    send_app_message(
                         parent,
-                        crate::presentation::windows::main_window::WM_APP_TAB_SELECTED,
-                        Some(WPARAM(pane_idx)),
-                        Some(LPARAM(pressed as isize)),
+                        AppMessage::TabSelected {
+                            pane_index: pane_idx,
+                            tab_index: pressed,
+                        },
                     );
                 }
             }
@@ -151,11 +154,12 @@ pub(crate) unsafe fn handle_mbutton_up(state: &TabState, window: HWND, lparam: L
         {
             let ctrl_id = GetWindowLongPtrW(window, GWLP_ID) as i32;
             let pane_idx = ctrl_id_to_pane_idx(ctrl_id);
-            let _ = SendMessageW(
+            send_app_message(
                 parent,
-                crate::presentation::windows::main_window::WM_APP_CLOSE_TAB,
-                Some(WPARAM(pane_idx)),
-                Some(LPARAM(idx as isize)),
+                AppMessage::CloseTab {
+                    pane_index: pane_idx,
+                    tab_index: idx,
+                },
             );
         }
         LRESULT(0)

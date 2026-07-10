@@ -453,15 +453,14 @@ impl TreeController {
                 {
                     state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Personal);
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::constants::msg::*;
-                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "OneDrive Personal",
-                        WM_APP + WM_APP_OFFSET_ODP_LOGIN_SUCCESS,
-                        WM_APP + WM_APP_OFFSET_ODP_LOGIN_ERROR,
+                        AppMessage::OdpLoginSuccess,
+                        AppMessage::OdpLoginError,
                     );
                 }
             }
@@ -485,15 +484,14 @@ impl TreeController {
                 if confirmed && let Some(auth) = state.services.auth_service.clone() {
                     state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Business);
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::constants::msg::*;
-                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "SharePoint/OneDrive Business",
-                        WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-                        WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                        AppMessage::SpLoginSuccess,
+                        AppMessage::SpLoginError,
                     );
                 }
             }
@@ -547,15 +545,14 @@ impl TreeController {
                     );
                 if confirmed && let Some(auth) = state.services.google_drive_auth_service.clone() {
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::constants::msg::*;
-                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "Google Drive",
-                        WM_APP + WM_APP_OFFSET_GD_LOGIN_SUCCESS,
-                        WM_APP + WM_APP_OFFSET_GD_LOGIN_ERROR,
+                        AppMessage::GdLoginSuccess,
+                        AppMessage::GdLoginError,
                     );
                 }
                 // ダミーをそのまま残す
@@ -587,15 +584,14 @@ impl TreeController {
                     );
                 if confirmed && let Some(auth) = state.services.dropbox_auth_service.clone() {
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::constants::msg::*;
-                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "Dropbox",
-                        WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS,
-                        WM_APP + WM_APP_OFFSET_DROPBOX_LOGIN_ERROR,
+                        AppMessage::DropboxLoginSuccess,
+                        AppMessage::DropboxLoginError,
                     );
                 }
                 return;
@@ -626,15 +622,14 @@ impl TreeController {
                     );
                 if confirmed && let Some(auth) = state.services.box_auth_service.clone() {
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::constants::msg::*;
-                    use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "Box",
-                        WM_APP + WM_APP_OFFSET_BOX_LOGIN_SUCCESS,
-                        WM_APP + WM_APP_OFFSET_BOX_LOGIN_ERROR,
+                        AppMessage::BoxLoginSuccess,
+                        AppMessage::BoxLoginError,
                     );
                 }
                 return;
@@ -658,24 +653,11 @@ impl TreeController {
     ///
     /// 挿入後、sync_tree_with_current_path が中断中であればリトライして
     /// 深い階層のノードまで展開・選択を完了させる。
-    ///
-    /// # Safety
-    /// `payload_ptr` は `Box::into_raw(Box<TreeExpansionCompletion>)` で生成された有効なポインタ
-    /// でなければならない。
-    pub unsafe fn handle_tree_expansion_complete(
+    pub fn handle_tree_expansion_complete(
         state: &mut WindowState,
         hwnd: HWND,
-        payload_ptr: isize,
+        completion: crate::application::job_manager::TreeExpansionCompletion,
     ) {
-        if payload_ptr == 0 {
-            return;
-        }
-        // ポインタから所有権を回収（notifier 側で PostMessageW に渡したものを解放）
-        let completion = unsafe {
-            *Box::from_raw(
-                payload_ptr as *mut crate::application::job_manager::TreeExpansionCompletion,
-            )
-        };
         // job_manager の h_item はオペークな isize 値。安定なノードハンドル（usize）へ戻す。
         let h_item: NodeHandle = completion.h_item as NodeHandle;
 
@@ -1083,8 +1065,9 @@ impl TreeController {
         // 新規に必要な監視を張る（非再帰・watcher ごとの専用 events 列、生成失敗は監視なしへ
         // フォールバック）。各 watcher の監視ルート = 親ディレクトリパスなので、events が運ぶ
         // 基底名はその直下の子の名前に直接対応する (#549)。
-        let msg = windows::Win32::UI::WindowsAndMessaging::WM_APP
-            + crate::presentation::constants::msg::WM_APP_OFFSET_TREE_FS_CHANGED;
+        // HWND は Send でないため isize でキャプチャし、コールバック内で復元して
+        // AppMessage::TreeFsChanged を post する（infra 層は WM_APP を知らない, #685）。
+        let hwnd_raw = window.0 as isize;
         for path in desired {
             if state.ui.tree_watch.watchers.contains_key(&path) {
                 continue;
@@ -1092,9 +1075,12 @@ impl TreeController {
             let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
                 &path,
-                window,
-                msg,
-                0,
+                Box::new(move || {
+                    crate::presentation::windows::main_window::app_message::post_app_message(
+                        windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
+                        crate::presentation::windows::main_window::app_message::AppMessage::TreeFsChanged,
+                    );
+                }),
                 Some(events.clone()),
             ) {
                 Ok(watcher) => {
@@ -1447,15 +1433,14 @@ impl TreeController {
             if confirmed && let Some(auth) = state.services.auth_service.clone() {
                 state.ui.tree_view_state.pending_sharepoint_root_expand = true;
                 use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                use crate::presentation::constants::msg::*;
-                use windows::Win32::UI::WindowsAndMessaging::WM_APP;
+                use crate::presentation::windows::main_window::app_message::AppMessage;
                 AuthenticationOrchestrator::run_login(
                     hwnd.0 as isize,
                     state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                     auth,
                     "SharePoint/OneDrive Business",
-                    WM_APP + WM_APP_OFFSET_SP_LOGIN_SUCCESS,
-                    WM_APP + WM_APP_OFFSET_SP_LOGIN_ERROR,
+                    AppMessage::SpLoginSuccess,
+                    AppMessage::SpLoginError,
                 );
             }
             return;
