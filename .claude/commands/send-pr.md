@@ -9,6 +9,19 @@ mainブランチの場合は **即座に停止** し、「作業ブランチで�
 
 ブランチ名から `claude/<issue番号>-<機能名>` のissue番号を抽出しておく。
 
+## ステップ1.5: origin/main の取り込み（リベース）
+
+CIの前に最新の `origin/main` を取り込む。main 側の変更と組み合わせた状態でCIを回すため、この順序は必須。
+
+```bash
+git fetch origin
+git rebase origin/main
+```
+
+- 作業 worktree ではローカルの `main` はメイン worktree が占有しており更新されない。必ず `origin/main` を使う（`git merge main` は不可）。
+- **競合が発生した場合は即座に停止** し、`git status` の競合ファイル一覧と各ファイルの競合箇所をユーザーに提示して指示を仰ぐ。**自動で解決してはならない。**
+  ユーザーが解決した後、`git rebase --continue` で再開する（中止する場合は `git rebase --abort`）。
+
 ## ステップ2: フルCIチェック
 
 以下を順番に実行する：
@@ -26,8 +39,11 @@ cargo test
 ## ステップ3: push
 
 ```bash
-git push -u origin <現在のブランチ名>
+git push --force-with-lease -u origin <現在のブランチ名>
 ```
+
+ステップ1.5のリベースで履歴が書き換わるため、push済みブランチへの再pushには `--force-with-lease` が必要。
+`--force` は使わない（リモートに想定外の更新がある場合に拒否させるため）。
 
 ## ステップ4: PR作成
 
