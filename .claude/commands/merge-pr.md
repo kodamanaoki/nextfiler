@@ -28,6 +28,9 @@ gh pr view --json number,title,state,mergeable,statusCheckRollup
 
 - PRが存在しない場合は停止し、「このブランチにはPRがありません。/send-pr を先に実行してください」と報告する。
 - PRが既にmerged/closedの場合は、マージはスキップしてステップ5（後片付け）へ進む。
+- `mergeable` が `UNKNOWN` の場合は、GitHub側がマージ可否を非同期に計算中。少し待ってから
+  `gh pr view --json mergeable -q .mergeable` で再取得する。数回試しても `UNKNOWN` のままなら
+  判定できない旨をユーザーに報告し、続行するか確認する。
 - `mergeable` が `CONFLICTING` の場合は **即座に停止** し、次を案内する：
 
   ```bash
@@ -44,8 +47,13 @@ gh pr view --json number,title,state,mergeable,statusCheckRollup
 ## ステップ4: Squash Merge
 
 ```bash
-gh pr merge --squash --delete-branch
+gh pr merge --squash
 ```
+
+`--delete-branch` は **付けない**。作業 worktree から実行すると `gh` がローカルの `main` を
+チェックアウトし直そうとし、`main` はメイン worktree が占有しているため
+`fatal: 'main' is already used by worktree at ...` で必ず失敗する。
+ブランチ削除はステップ6でリモート・ローカルとも明示的に行う。
 
 失敗した場合は **即座に停止** し、エラー内容を報告する。
 
@@ -56,7 +64,7 @@ gh pr merge --squash --delete-branch
 ```bash
 cd <メインworktreeパス>
 git checkout main
-git pull
+git pull --ff-only
 ```
 
 以降のコマンドはメイン worktree 上（cwd がメイン）で実行する。作業 worktree の中から自分自身は削除できないため、この移動は必須。
@@ -67,12 +75,14 @@ git pull
 
 ```bash
 git worktree remove <作業worktreeパス>
-git branch -d <作業ブランチ名>
+git branch -D <作業ブランチ名>
+git push origin --delete <作業ブランチ名>
 git worktree prune
 ```
 
 - `git worktree remove` が未コミット変更で失敗する場合は、内容を確認のうえ問題なければ `--force` を付ける。
-- `git branch -d` で削除できない場合（マージ済み扱いにならない場合）は `-D` を使う。
+- squash merge ではコミットが作り直されるため、作業ブランチは `--merged` 扱いにならず `git branch -d` は失敗する。`-D` を使う。
+- リモートブランチが既に削除済み（GitHubの自動削除設定など）の場合、`git push origin --delete` は失敗するが問題ない。`git ls-remote --heads origin <作業ブランチ名>` が空なら削除済み。
 
 ## ステップ7: 完了報告
 
