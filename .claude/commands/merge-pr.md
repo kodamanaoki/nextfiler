@@ -53,7 +53,7 @@ gh pr merge --squash
 `--delete-branch` は **付けない**。作業 worktree から実行すると `gh` がローカルの `main` を
 チェックアウトし直そうとし、`main` はメイン worktree が占有しているため
 `fatal: 'main' is already used by worktree at ...` で必ず失敗する。
-ブランチ削除はステップ6でリモート・ローカルとも明示的に行う。
+リモートブランチはGitHubがマージ時に自動削除する（`delete_branch_on_merge: true`）。ローカルブランチの削除はステップ6で行う。
 
 失敗した場合は **即座に停止** し、エラー内容を報告する。
 
@@ -76,13 +76,12 @@ git pull --ff-only
 ```bash
 git worktree remove <作業worktreeパス>
 git branch -D <作業ブランチ名>
-git push origin --delete <作業ブランチ名>
 git worktree prune
 ```
 
 - `git worktree remove` が未コミット変更で失敗する場合は、内容を確認のうえ問題なければ `--force` を付ける。
 - squash merge ではコミットが作り直されるため、作業ブランチは `--merged` 扱いにならず `git branch -d` は失敗する。`-D` を使う。
-- リモートブランチが既に削除済み（GitHubの自動削除設定など）の場合、`git push origin --delete` は失敗するが問題ない。`git ls-remote --heads origin <作業ブランチ名>` が空なら削除済み。
+- リモートブランチの削除は不要。このリポジトリは `delete_branch_on_merge: true` のため、マージ時にGitHubが自動削除する。`git ls-remote --heads origin <作業ブランチ名>` が空であることで確認できる。
 
 ## ステップ7: 完了報告
 
