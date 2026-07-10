@@ -23,11 +23,20 @@ git worktree list --porcelain
 ## ステップ3: PR状態確認
 
 ```bash
-gh pr view --json number,title,state,statusCheckRollup
+gh pr view --json number,title,state,mergeable,statusCheckRollup
 ```
 
 - PRが存在しない場合は停止し、「このブランチにはPRがありません。/send-pr を先に実行してください」と報告する。
 - PRが既にmerged/closedの場合は、マージはスキップしてステップ5（後片付け）へ進む。
+- `mergeable` が `CONFLICTING` の場合は **即座に停止** し、次を案内する：
+
+  ```bash
+  git fetch origin
+  git rebase origin/main
+  git push --force-with-lease
+  ```
+
+  競合が出た場合は自動で解決せず、競合ファイルをユーザーに提示して指示を仰ぐ。解決・push後に `/merge-pr` を再実行する。
 - `statusCheckRollup` のCIステータスを確認し、失敗しているチェックがある場合はその一覧をユーザーに提示する。
   - CIが失敗している場合は「CIが失敗しています。続行しますか？（使用量制限による失敗の場合はスキップ可）」とユーザーに確認を求める。
   - ユーザーが続行しない場合は停止する。
