@@ -23,10 +23,24 @@ All work must be Issue-based. **Direct commits or pushes to `main` are prohibite
 | `/start-issue <number>` | Start of task | Fetch Issue and create a work **worktree** (+ branch) |
 | `/checkpoint` | At each code milestone | `cargo check` → local commit (no push) |
 | `/send-pr` | Task complete | Full CI (fmt/check/clippy/test) → push → open PR |
-| `/merge-pr` | After review | Squash-merge → remove the work worktree |
-| `/worktrees` | Housekeeping | List worktrees / clean up stale ones |
+| `/merge-pr` | After review | Squash-merge → update `main` (worktree removal is delegated — see below) |
+| `/worktrees` | After `/merge-pr`, and for housekeeping | Remove the finished worktree / clean up stale ones |
 
 Branch naming: `claude/<issue-number>-<short-description>` (e.g. `claude/163-progress-fix`)
+
+### Finishing a task
+
+A worktree session cannot delete its own worktree: on Windows a directory that is a process's
+current directory cannot be removed, and the VSCode window holding the worktree open (extension
+host + the Claude Code process it spawned) keeps that lock no matter how the shell `cd`s away.
+`git worktree remove` therefore deletes the contents and then fails on the root directory,
+leaving an empty stub behind.
+
+So finishing a task takes three steps:
+
+1. `/merge-pr` in the worktree session — squash-merges the PR and updates `main`.
+2. Close that VSCode window.
+3. `/worktrees clean` in the main `nextfiler/` window — removes the worktree and its local branch.
 
 ### Parallel work (git worktrees)
 
@@ -35,7 +49,7 @@ Claude Code sessions never disturb each other's tree or build.
 
 ```text
 C:/home/workspace/project/
-├── nextfiler/                 # main worktree — stays on `main` (hub for /merge-pr & review)
+├── nextfiler/                 # main worktree — stays on `main` (hub for /worktrees & review)
 └── nextfiler-wt/              # work worktrees, one per issue
     ├── 664-section-spec/      # branch claude/664-section-spec
     └── 670-ui-modernization/  # branch claude/670-ui-modernization
