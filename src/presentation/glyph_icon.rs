@@ -137,16 +137,27 @@ fn icon_font(size_px: i32) -> HFONT {
     })
 }
 
-/// `codepoint` のグリフを `size_px` 四方・`color` 色の HICON として描画する。
+/// `codepoint` のグリフを `canvas_px` 四方・`color` 色の HICON として描画する。
 ///
-/// `size_px` は内部で推奨サイズ（16/20/24/32）へ丸める。呼び出し側は返った
-/// HICON の破棄（`DestroyIcon`）に責任を持つ。
-pub fn render_hicon(codepoint: u16, size_px: i32, color: COLORREF) -> Option<HICON> {
-    let size = round_size(size_px);
-    unsafe { render_hicon_inner(codepoint, size, color) }
+/// `canvas_px` は HICON のキャンバス寸法で、DPI 換算後のサイズをそのまま渡す
+/// （ボタンに対する相対サイズが DPI に追従する）。実際のグリフ描画フォントは
+/// 内部で推奨サイズ（16/20/24/32）へ丸め、キャンバス中央へ配置する。こうして
+/// キャンバス寸法（＝DPI 追従）とフォント描画寸法（＝滲み回避）を分離する。
+/// 呼び出し側は返った HICON の破棄（`DestroyIcon`）に責任を持つ。
+pub fn render_hicon(codepoint: u16, canvas_px: i32, color: COLORREF) -> Option<HICON> {
+    if canvas_px <= 0 {
+        return None;
+    }
+    let glyph_px = round_size(canvas_px);
+    unsafe { render_hicon_inner(codepoint, canvas_px, glyph_px, color) }
 }
 
-unsafe fn render_hicon_inner(codepoint: u16, size: i32, color: COLORREF) -> Option<HICON> {
+unsafe fn render_hicon_inner(
+    codepoint: u16,
+    canvas: i32,
+    glyph: i32,
+    color: COLORREF,
+) -> Option<HICON> {
     unsafe {
         let mem_dc = CreateCompatibleDC(None);
         if mem_dc.is_invalid() {
@@ -157,8 +168,8 @@ unsafe fn render_hicon_inner(codepoint: u16, size: i32, color: COLORREF) -> Opti
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: size,
-                biHeight: -size,
+                biWidth: canvas,
+                biHeight: -canvas,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -177,17 +188,18 @@ unsafe fn render_hicon_inner(codepoint: u16, size: i32, color: COLORREF) -> Opti
         };
 
         let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
-        let font = icon_font(size);
+        let font = icon_font(glyph);
         let old_font = SelectObject(mem_dc, HGDIOBJ(font.0));
 
         // 白グリフを黒地へグレースケール描画（被覆率がグレー階調として現れる）。
+        // DT_CENTER|DT_VCENTER でキャンバス（canvas）中央へグリフ（glyph）を配置。
         let _ = SetBkMode(mem_dc, TRANSPARENT);
         let _ = SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
         let mut rect = windows::Win32::Foundation::RECT {
             left: 0,
             top: 0,
-            right: size,
-            bottom: size,
+            right: canvas,
+            bottom: canvas,
         };
         let mut text = [codepoint, 0];
         DrawTextW(
@@ -198,7 +210,7 @@ unsafe fn render_hicon_inner(codepoint: u16, size: i32, color: COLORREF) -> Opti
         );
 
         // 被覆率をアルファに、RGB を指定色へ置換して BGRA を組み立てる。
-        let pixel_count = (size * size) as usize;
+        let pixel_count = (canvas * canvas) as usize;
         let px = std::slice::from_raw_parts_mut(bits as *mut u8, pixel_count * 4);
         let (r, g, b) = (
             (color.0 & 0xFF) as u8,
@@ -218,11 +230,11 @@ unsafe fn render_hicon_inner(codepoint: u16, size: i32, color: COLORREF) -> Opti
         SelectObject(mem_dc, old_bmp);
 
         // アルファチャネルで形状が決まるよう、AND マスクは全 0（不透明）。
-        let sz = size as u32;
+        let sz = canvas as u32;
         let mask_data = vec![0u8; (sz.div_ceil(16) * 2 * sz) as usize];
         let h_mask = windows::Win32::Graphics::Gdi::CreateBitmap(
-            size,
-            size,
+            canvas,
+            canvas,
             1,
             1,
             Some(mask_data.as_ptr() as *const _),
@@ -264,6 +276,11 @@ mod tests {
         assert_eq!(round_size(23), 24);
         assert_eq!(round_size(28), 24);
         assert_eq!(round_size(29), 32);
+        // 高 DPI のキャンバス寸法（200%→48px、300%→72px）はグリフフォントを
+        // 上限 32px へ丸める。キャンバス自体は DPI 換算サイズのまま確保され、
+        // グリフはその中央へ配置されるため（render_hicon）、滲みを避けつつ
+        // ボタンに対する相対サイズは DPI に追従する。
         assert_eq!(round_size(48), 32);
+        assert_eq!(round_size(72), 32);
     }
 }
