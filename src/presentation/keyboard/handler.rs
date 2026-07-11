@@ -123,7 +123,9 @@ impl KeyboardHandler {
         }
 
         // 4. ナビゲーション (Return, Space, Home, Tab, Esc, L, \)
-        if let Some(res) = Self::handle_navigation(state, window, ctx.vkey, ctx.shift_pressed) {
+        if let Some(res) =
+            Self::handle_navigation(state, window, ctx.vkey, ctx.shift_pressed, ctx.ctrl_pressed)
+        {
             return res;
         }
 

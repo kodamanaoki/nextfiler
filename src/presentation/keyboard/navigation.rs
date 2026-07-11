@@ -22,13 +22,17 @@ impl KeyboardHandler {
         window: HWND,
         vkey: u16,
         shift_pressed: bool,
+        ctrl_pressed: bool,
     ) -> Option<LRESULT> {
         match vkey {
             v if v == VK_RETURN.0 => Self::handle_return_key(state, window),
             v if v == VK_SPACE.0 => Self::handle_space_key(state),
             v if v == VK_HOME.0 => Self::handle_home_key(state),
             v if v == VK_END.0 => Self::handle_end_key(),
-            v if v == VK_BACK.0 => Self::handle_back_key(state, window),
+            // Ctrl 非押下時のみ親移動。アドレスバーの Ctrl+Backspace（単語削除）は
+            // 同期 KeyEvent(VK_BACK) としてここへ転送されるため、それを親移動に
+            // 誤解釈しないよう ctrl を除外する。
+            v if v == VK_BACK.0 && !ctrl_pressed => Self::handle_back_key(state, window),
             KEY_L if shift_pressed => Self::handle_shift_l_key(state, window),
             KEY_L => Self::handle_l_key(state, window),
             KEY_BACKSLASH => Self::handle_backslash_key(state, window),
