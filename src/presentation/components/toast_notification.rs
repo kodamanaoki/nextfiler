@@ -12,10 +12,9 @@ use std::sync::Once;
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BACKGROUND_MODE, BeginPaint, CreateFontW, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FONT_CHARSET,
-    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, FillRect, FrameRect,
-    PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BACKGROUND_MODE, BeginPaint, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
+    DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect, PAINTSTRUCT, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -25,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, ShowWindow, WM_DESTROY, WM_LBUTTONUP, WM_NCCREATE, WM_PAINT, WM_TIMER,
     WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::w;
 
 // ---- レイアウト定数 (96 DPI 基準の論理ピクセル値) ----
 const TOAST_WIDTH: i32 = 320;
@@ -372,25 +371,12 @@ fn paint_toast(hwnd: HWND, state: &ToastState) {
         SetBkMode(hdc, BACKGROUND_MODE(TRANSPARENT.0));
         SetTextColor(hdc, TEXT_COLOR);
 
-        // DPI スケール済みフォントを生成（9pt Segoe UI）
-        // フォント高さ: -(pt * dpi / 72) — 負値で文字セルではなく文字高さを指定
-        let font_height = -((9 * state.dpi as i32) / 72);
-        let family: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
-        let h_font = CreateFontW(
-            font_height,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            FONT_CHARSET(0),
-            FONT_OUTPUT_PRECISION(0),
-            FONT_CLIP_PRECISION(0),
-            FONT_QUALITY(1), // DEFAULT_QUALITY
-            0,
-            PCWSTR(family.as_ptr()),
+        // 補助情報トーストはタイプランプの Caption（Segoe UI Variable Small 12px）。
+        let h_font = crate::presentation::theme::typography::create_font(
+            crate::presentation::theme::TextStyle::Caption,
+            state.dpi,
+            None,
+            None,
         );
         let old_obj = SelectObject(hdc, h_font.into());
 

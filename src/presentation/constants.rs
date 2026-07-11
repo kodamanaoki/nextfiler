@@ -1,14 +1,15 @@
 pub const APP_NAME: &str = "NextFiler";
 
 pub mod layout {
+    // 4px グリッド整列（#673）。TOP/SIDE_MARGIN=2 は面の外周ヘアラインのため据え置き。
     pub const TOP_MARGIN: i32 = 2;
     pub const SIDE_MARGIN: i32 = 2;
     pub const ADDRESS_BAR_HEIGHT: i32 = 32;
-    pub const BRIDGE_MARGIN: i32 = 6;
-    pub const TOOLBAR_HEIGHT: i32 = 38;
-    pub const BOTTOM_MARGIN: i32 = 6;
-    pub const STATUS_BAR_HEIGHT: i32 = 30;
-    pub const TAB_CONTROL_HEIGHT: i32 = 30;
+    pub const BRIDGE_MARGIN: i32 = 8;
+    pub const TOOLBAR_HEIGHT: i32 = 40;
+    pub const BOTTOM_MARGIN: i32 = 8;
+    pub const STATUS_BAR_HEIGHT: i32 = 32;
+    pub const TAB_CONTROL_HEIGHT: i32 = 32;
     pub const SPLITTER_HIT_TEST_TOLERANCE: i32 = 5;
 
     pub const MIN_WINDOW_WIDTH: i32 = 640;

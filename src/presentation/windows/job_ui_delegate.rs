@@ -30,7 +30,7 @@ impl JobUiDelegate for Win32JobUiDelegate {
             return OverwriteChoice::Overwrite;
         }
         let parent = HWND(self.hwnd as *mut _);
-        // h_font に null を渡すとダイアログ側で既定フォント（Segoe UI 9pt）を生成する
+        // h_font に null を渡すとダイアログ側で既定フォント（Body 14px）を生成する
         self.dialog_service.show_overwrite_confirm_dialog(
             parent,
             file_name,

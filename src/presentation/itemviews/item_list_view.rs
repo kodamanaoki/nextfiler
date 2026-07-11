@@ -96,7 +96,7 @@ const MK_SHIFT_BIT: usize = 0x0004;
 const COL_NAME_WIDTH: i32 = 240;
 const COL_SIZE_WIDTH: i32 = 100;
 const COL_TYPE_WIDTH: i32 = 120;
-const COL_MODIFIED_WIDTH: i32 = 150;
+const COL_MODIFIED_WIDTH: i32 = 152;
 
 const CLASS_NAME: PCWSTR = w!("NextFilerItemListView");
 static CLASS_ONCE: Once = Once::new();
@@ -2064,33 +2064,20 @@ fn apply_window_dark_mode(hwnd: HWND, is_dark: bool) {
 
 /// テーマのフォント設定を指定 DPI でスケールして生成する。
 fn create_font(theme: &Theme, dpi: u32) -> Result<HFONT, windows::core::Error> {
-    use windows::Win32::Graphics::Gdi::{
-        CreateFontW, FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY,
-        FW_NORMAL,
-    };
+    use crate::presentation::theme::TextStyle;
 
-    let family = theme.font_family.as_deref().unwrap_or("Segoe UI");
-    let wide_family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
-    let size = theme.font_size.unwrap_or(11);
-    let height = -((size * dpi as i32) / 72);
-
-    unsafe {
-        Ok(CreateFontW(
-            height,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            FONT_CHARSET(0),
-            FONT_OUTPUT_PRECISION(0),
-            FONT_CLIP_PRECISION(0),
-            FONT_QUALITY(1), // DEFAULT_QUALITY
-            0,
-            PCWSTR(wide_family.as_ptr()),
-        ))
+    // リストビュー本文はタイプランプの Body（Segoe UI Variable Text 14px）。
+    // dpi は本ビュー固有の解決値のため theme.dpi ではなく引数を用いる。
+    let font = crate::presentation::theme::typography::create_font(
+        TextStyle::Body,
+        dpi,
+        theme.font_family.as_deref(),
+        theme.font_size,
+    );
+    if font.is_invalid() {
+        Err(windows::core::Error::from_thread())
+    } else {
+        Ok(font)
     }
 }
 

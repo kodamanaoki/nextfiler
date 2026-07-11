@@ -421,7 +421,7 @@ impl OverwriteConfirmDialog {
         let icon_size = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) };
         let dialog_height = calc_dialog_height(icon_size, show_all_buttons, &scale);
 
-        // h_font が null なら Segoe UI 9pt を生成して他のダイアログと統一する
+        // h_font が null なら既定ダイアログフォント（Body 14px）を生成して他のダイアログと統一する
         let initial_font = if h_font.0.is_null() {
             DialogHelper::create_dialog_font(dpi)
         } else {

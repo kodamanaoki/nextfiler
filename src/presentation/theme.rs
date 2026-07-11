@@ -1,6 +1,8 @@
 pub mod color_tokens;
+pub mod typography;
 
 pub use color_tokens::{AccentColors, ColorTokens};
+pub use typography::TextStyle;
 
 use windows::Win32::Foundation::{COLORREF, HWND};
 use windows::Win32::Graphics::Gdi::CreateFontIndirectW;
@@ -119,38 +121,24 @@ impl Theme {
         (value * self.dpi as i32) / 96
     }
 
-    /// 設定に基づいたフォントを作成する
+    /// 本文（Body）フォントを作成する。メインUI（リスト・ツリー・アドレスバー等）用。
     pub fn create_font(
         &self,
     ) -> Result<windows::Win32::Graphics::Gdi::HFONT, windows::core::Error> {
-        use windows::Win32::Graphics::Gdi::{CreateFontW, FW_NORMAL};
-
-        let family = self.font_family.as_deref().unwrap_or("Segoe UI");
-        let wide_family: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
-
-        // 11pt (default) -> height = -pt * dpi / 72.
-        let size = self.font_size.unwrap_or(11);
-
-        let height = -((size * self.dpi as i32) / 72);
-
-        unsafe {
-            Ok(CreateFontW(
-                height,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                windows::Win32::Graphics::Gdi::FONT_CHARSET(0),
-                windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
-                windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
-                windows::Win32::Graphics::Gdi::FONT_QUALITY(1), // DEFAULT_QUALITY
-                0,                                              // Default pitch and family
-                PCWSTR(wide_family.as_ptr()),
-            ))
+        let font = self.create_text_font(TextStyle::Body);
+        if font.is_invalid() {
+            Err(windows::core::Error::from_thread())
+        } else {
+            Ok(font)
         }
+    }
+
+    /// タイプランプの `style` に沿ったフォントを作成する。
+    /// ユーザー設定 `font_family` / `font_size` が指定されていればそれを尊重する。
+    ///
+    /// 呼び出し元は不要になったフォントを `DeleteObject` で解放する責任を持つ。
+    pub fn create_text_font(&self, style: TextStyle) -> windows::Win32::Graphics::Gdi::HFONT {
+        typography::create_font(style, self.dpi, self.font_family.as_deref(), self.font_size)
     }
 
     /// システムのメニューフォントを作成する (AddressBar, Toolbar等用)
