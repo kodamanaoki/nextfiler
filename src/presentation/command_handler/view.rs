@@ -2,12 +2,10 @@ use crate::presentation::components::menu;
 use crate::presentation::components::toolbar;
 use crate::presentation::dialogs::settings_dialog::SettingsDialog;
 use crate::presentation::panels::PanelHost;
-use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
 use crate::presentation::windows::window_state::{
     WindowState, layout_controller::LayoutController, pane_controller::PaneController,
 };
 use windows::Win32::Foundation::{HWND, LRESULT};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_BACK;
 
 pub struct ViewHandler;
 
@@ -63,7 +61,11 @@ impl ViewHandler {
             return Some(LRESULT(0));
         }
         if id_val == toolbar::ID_BTN_UP as usize {
-            send_app_message(window, AppMessage::KeyEvent { vkey: VK_BACK.0 });
+            // 親フォルダーへ移動（`..` 項目の起動と同じ経路）。従来は VK_BACK 相当の
+            // KeyEvent を送っていたが、キーボードハンドラは VK_BACK を処理しないため
+            // no-op だった。
+            let active_idx = state.ui.pane_manager.active_pane_index;
+            PaneController::navigate_go_up(state, window, active_idx);
             return Some(LRESULT(0));
         }
 
