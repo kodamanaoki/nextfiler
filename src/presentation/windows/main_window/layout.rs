@@ -95,13 +95,8 @@ pub unsafe fn handle(
                 }
             }
 
-            // 4. Update child window fonts
+            // 4. Update child window fonts（Toolbar アイコンも apply_theme_all で再生成される）
             LayoutController::apply_theme_all(state, hwnd);
-
-            // 5. Update Toolbar icons
-            if let Some(tb) = &mut state.ui.ui_components.toolbar {
-                let _ = tb.update_icons(dpi);
-            }
 
             // 5c. Update cloud status icons
             if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {

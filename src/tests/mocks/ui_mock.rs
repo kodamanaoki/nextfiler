@@ -8,7 +8,7 @@ use crate::presentation::components::view_factory::ViewFactory;
 use crate::presentation::theme::Theme;
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
@@ -400,7 +400,7 @@ impl ToolbarOperation for MockToolbar {
     }
     fn resize(&mut self, _: i32, _: i32, _: i32, _: i32) {}
     fn set_font(&self, _: HFONT) {}
-    fn update_icons(&mut self, _: u32) {}
+    fn update_icons(&mut self, _: u32, _: COLORREF) {}
 }
 
 pub struct MockViewFactory;

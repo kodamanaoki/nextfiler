@@ -4,6 +4,7 @@ pub mod constants;
 pub mod dark_mode;
 pub mod dialogs;
 pub mod error_notification;
+pub mod glyph_icon;
 pub mod icon_helper;
 pub mod image_loader;
 pub mod itemviews;

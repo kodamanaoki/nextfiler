@@ -12,7 +12,7 @@ use crate::presentation::windows::window_state::{LayoutController, PaneControlle
 use std::path::PathBuf;
 use windows::Win32::Foundation::{HWND, LRESULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
+    GetFocus, VK_BACK, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::IsChild;
 
@@ -22,12 +22,17 @@ impl KeyboardHandler {
         window: HWND,
         vkey: u16,
         shift_pressed: bool,
+        ctrl_pressed: bool,
     ) -> Option<LRESULT> {
         match vkey {
             v if v == VK_RETURN.0 => Self::handle_return_key(state, window),
             v if v == VK_SPACE.0 => Self::handle_space_key(state),
             v if v == VK_HOME.0 => Self::handle_home_key(state),
             v if v == VK_END.0 => Self::handle_end_key(),
+            // Ctrl 非押下時のみ親移動。アドレスバーの Ctrl+Backspace（単語削除）は
+            // 同期 KeyEvent(VK_BACK) としてここへ転送されるため、それを親移動に
+            // 誤解釈しないよう ctrl を除外する。
+            v if v == VK_BACK.0 && !ctrl_pressed => Self::handle_back_key(state, window),
             KEY_L if shift_pressed => Self::handle_shift_l_key(state, window),
             KEY_L => Self::handle_l_key(state, window),
             KEY_BACKSLASH => Self::handle_backslash_key(state, window),
@@ -35,6 +40,14 @@ impl KeyboardHandler {
             v if v == VK_ESCAPE.0 => Self::handle_escape_key(state, window),
             _ => None,
         }
+    }
+
+    /// Backspace: 親フォルダーへ移動する。物理キーは ListView が `ILVN_BACKSPACE`
+    /// として処理するため、ここへは主にツールバー「↑」ボタンが送る合成キーが届く。
+    fn handle_back_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        PaneController::navigate_go_up(state, window, active_idx);
+        Some(LRESULT(0))
     }
 
     fn handle_return_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {

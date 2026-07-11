@@ -1,12 +1,13 @@
 use crate::presentation::components::drive_bar::DriveBar;
 use crate::presentation::components::specs::DriveBarOperation;
-use crate::presentation::image_loader::ImageLoader;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use crate::presentation::glyph_icon::{self, glyph};
+use crate::presentation::theme::ColorTokens;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_SETIMAGE, BS_ICON, BS_PUSHBUTTON, CreateWindowExW, HICON, HMENU, IMAGE_ICON, SendMessageW,
     WINDOW_STYLE, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
 };
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
 pub const ID_BTN_COPY: i32 = 1001;
 pub const ID_BTN_MOVE: i32 = 1002;
@@ -15,27 +16,30 @@ pub const ID_BTN_RENAME: i32 = 1004;
 pub const ID_BTN_MKDIR: i32 = 1005;
 pub const ID_BTN_UP: i32 = 1006;
 
+/// ツールバー各ボタンに割り当てる Fluent グリフと窓 ID の対応。
+const BUTTON_GLYPHS: [(u16, i32); 6] = [
+    (glyph::COPY, ID_BTN_COPY),
+    (glyph::MOVE, ID_BTN_MOVE),
+    (glyph::DELETE, ID_BTN_DELETE),
+    (glyph::RENAME, ID_BTN_RENAME),
+    (glyph::NEW_FOLDER, ID_BTN_MKDIR),
+    (glyph::UP, ID_BTN_UP),
+];
+
 pub struct Toolbar {
     buttons: Vec<(HWND, i32)>,
     icons: Vec<HICON>,
     drive_bar: Option<DriveBar>,
     dpi: u32,
+    /// 現在のアイコン描画色（テーマの主要テキスト色）。
+    color: COLORREF,
 }
 
 impl Toolbar {
     pub fn new(parent: HWND, drive_bar_id: i32) -> Result<Self, windows::core::Error> {
         let mut buttons = Vec::new();
 
-        let items = [
-            (101, ID_BTN_COPY),
-            (102, ID_BTN_MOVE),
-            (103, ID_BTN_DELETE),
-            (104, ID_BTN_RENAME),
-            (105, ID_BTN_MKDIR),
-            (106, ID_BTN_UP),
-        ];
-
-        for (_res_id, id) in items {
+        for (_glyph, id) in BUTTON_GLYPHS {
             unsafe {
                 if let Ok(handle) = CreateWindowExW(
                     Default::default(),
@@ -61,21 +65,26 @@ impl Toolbar {
 
         let drive_bar = DriveBar::new(parent, drive_bar_id).ok();
 
+        let color = ColorTokens::default().text_primary;
         let mut slf = Self {
             buttons,
             icons: Vec::new(),
             drive_bar,
             dpi: 96,
+            color,
         };
 
-        // Initial icon load
-        let _ = slf.update_icons(96);
+        // Initial icon load（テーマ確定後 apply_theme_all で正しい色に再描画される）
+        slf.update_icons(96, color);
 
         Ok(slf)
     }
 
-    pub fn update_icons(&mut self, dpi: u32) -> Result<(), windows::core::Error> {
+    /// 各ボタンのアイコンを Fluent グリフから再描画する。DPI とテーマ色の
+    /// いずれが変わっても呼ぶ。
+    pub fn update_icons(&mut self, dpi: u32, color: COLORREF) {
         self.dpi = dpi;
+        self.color = color;
         // Destroy old icons
         for h_icon in self.icons.drain(..) {
             unsafe {
@@ -83,20 +92,10 @@ impl Toolbar {
             }
         }
 
-        let icon_size = (24.0 * dpi as f32 / 96.0) as u32;
+        let icon_size = (24.0 * dpi as f32 / 96.0).round() as i32;
 
-        let items = [
-            (101, ID_BTN_COPY),
-            (102, ID_BTN_MOVE),
-            (103, ID_BTN_DELETE),
-            (104, ID_BTN_RENAME),
-            (105, ID_BTN_MKDIR),
-            (106, ID_BTN_UP),
-        ];
-
-        for (res_id, id) in items {
-            if let Ok(h_icon) = ImageLoader::load_svg_as_hicon(res_id as u16, icon_size, icon_size)
-            {
+        for (codepoint, id) in BUTTON_GLYPHS {
+            if let Some(h_icon) = glyph_icon::render_hicon(codepoint, icon_size, color) {
                 if let Some((handle, _)) = self.buttons.iter().find(|(_, btn_id)| *btn_id == id) {
                     unsafe {
                         SendMessageW(
@@ -110,8 +109,28 @@ impl Toolbar {
                 self.icons.push(h_icon);
             }
         }
+    }
 
-        Ok(())
+    /// 各ボタンにダークモードのテーマを適用/解除する。ボタン面を暗くして、
+    /// テーマ色（ダーク時は白基調）のアイコンを視認可能にする。
+    pub fn apply_dark_mode(&self, is_dark: bool) {
+        use windows::Win32::Graphics::Gdi::InvalidateRect;
+        use windows::Win32::UI::Controls::SetWindowTheme;
+        for (handle, _) in &self.buttons {
+            crate::presentation::dark_mode::allow_dark_mode_for_window(*handle, is_dark);
+            unsafe {
+                let _ = SetWindowTheme(
+                    *handle,
+                    if is_dark {
+                        w!("DarkMode_Explorer")
+                    } else {
+                        PCWSTR::null()
+                    },
+                    PCWSTR::null(),
+                );
+                let _ = InvalidateRect(Some(*handle), None, true);
+            }
+        }
     }
 
     pub fn get_drive_bar(&self) -> Option<&DriveBar> {
@@ -189,8 +208,8 @@ impl super::specs::ToolbarOperation for Toolbar {
         self.set_font(font);
     }
 
-    fn update_icons(&mut self, dpi: u32) {
-        let _ = self.update_icons(dpi);
+    fn update_icons(&mut self, dpi: u32, color: COLORREF) {
+        self.update_icons(dpi, color);
     }
 }
 
