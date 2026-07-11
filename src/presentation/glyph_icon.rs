@@ -1,0 +1,269 @@
+//! Segoe Fluent Icons グリフを HICON へ描画するヘルパー。
+//!
+//! UI アイコンを SVG ラスタライズではなくフォントグリフとして描く。テキスト色を
+//! そのまま適用できるため、テーマ切替（[`ColorTokens`](crate::presentation::theme::ColorTokens)）
+//! と DPI スケールに追従する。全グリフ等幅・中央配置のためボタン内センタリングも容易。
+//!
+//! Windows 11 標準の `"Segoe Fluent Icons"` を優先し、未搭載環境（Windows 10）では
+//! コードポイント互換の `"Segoe MDL2 Assets"` へフォールバックする。
+//!
+//! GDI のテキスト描画はアルファチャンネルを書かないため、白グリフを黒地へグレースケール
+//! （ClearType ではなく `ANTIALIASED_QUALITY`）で描き、各ピクセルの被覆率をアルファに、
+//! RGB を指定色へ置換して 32bpp アイコンを合成する。
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use windows::Win32::Foundation::COLORREF;
+use windows::Win32::Graphics::Gdi::{
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC,
+    CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_DONTCARE,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL, GetDC, GetTextFaceW, HBITMAP, HFONT,
+    HGDIOBJ, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, HICON, ICONINFO};
+use windows::core::PCWSTR;
+
+/// ファイラーで使う Fluent グリフ（PUA コードポイント）。
+///
+/// Segoe Fluent Icons / Segoe MDL2 Assets 共通のコードポイント。
+pub mod glyph {
+    pub const COPY: u16 = 0xE8C8;
+    /// フォルダーへ移動。
+    pub const MOVE: u16 = 0xE8DE;
+    pub const DELETE: u16 = 0xE74D;
+    pub const RENAME: u16 = 0xE8AC;
+    /// 新規フォルダー作成。
+    pub const NEW_FOLDER: u16 = 0xE8F4;
+    pub const UP: u16 = 0xE74A;
+}
+
+/// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。
+const CRISP_SIZES: [i32; 4] = [16, 20, 24, 32];
+
+/// `px` を最も近い推奨サイズ（16/20/24/32）へ丸める。
+pub fn round_size(px: i32) -> i32 {
+    CRISP_SIZES
+        .iter()
+        .copied()
+        .min_by_key(|&s| (s - px).abs())
+        .unwrap_or(24)
+}
+
+thread_local! {
+    /// ピクセルサイズごとのアイコンフォント。破棄はプロセス終了に委ねる（数個で固定）。
+    static FONT_CACHE: RefCell<HashMap<i32, HFONT>> = RefCell::new(HashMap::new());
+    /// 利用可能なアイコンフォント面名（初回のみ判定）。
+    static ICON_FACE: RefCell<Option<&'static str>> = const { RefCell::new(None) };
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// `face` 面・指定高さのアイコンフォントを生成する。
+unsafe fn create_font(face: &str, height: i32) -> HFONT {
+    let face_w = wide(face);
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            FONT_OUTPUT_PRECISION(0),
+            FONT_CLIP_PRECISION(0),
+            ANTIALIASED_QUALITY,
+            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+            PCWSTR(face_w.as_ptr()),
+        )
+    }
+}
+
+/// 利用可能なアイコンフォント面を判定する。`"Segoe Fluent Icons"` が GDI により
+/// 別フォントへ差し替えられた場合は `"Segoe MDL2 Assets"` を採用する。
+fn detect_icon_face() -> &'static str {
+    const FLUENT: &str = "Segoe Fluent Icons";
+    const MDL2: &str = "Segoe MDL2 Assets";
+
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.is_invalid() {
+            return MDL2;
+        }
+        let font = create_font(FLUENT, -16);
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let mut name = [0u16; 64];
+        let n = GetTextFaceW(hdc, Some(&mut name)) as usize;
+        SelectObject(hdc, old);
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        ReleaseDC(None, hdc);
+
+        // n は終端 NUL を含む文字数。要求フォントがそのまま返れば搭載済み。
+        let end = n.saturating_sub(1).min(name.len());
+        if String::from_utf16_lossy(&name[..end]) == FLUENT {
+            FLUENT
+        } else {
+            MDL2
+        }
+    }
+}
+
+fn icon_face() -> &'static str {
+    ICON_FACE.with(|c| {
+        if let Some(f) = *c.borrow() {
+            return f;
+        }
+        let f = detect_icon_face();
+        *c.borrow_mut() = Some(f);
+        f
+    })
+}
+
+fn icon_font(size_px: i32) -> HFONT {
+    FONT_CACHE.with(|cache| {
+        if let Some(&f) = cache.borrow().get(&size_px) {
+            return f;
+        }
+        // 負の高さ = 文字セル高（≒ボタン内に収まる）をピクセル指定。
+        let font = unsafe { create_font(icon_face(), -size_px) };
+        cache.borrow_mut().insert(size_px, font);
+        font
+    })
+}
+
+/// `codepoint` のグリフを `size_px` 四方・`color` 色の HICON として描画する。
+///
+/// `size_px` は内部で推奨サイズ（16/20/24/32）へ丸める。呼び出し側は返った
+/// HICON の破棄（`DestroyIcon`）に責任を持つ。
+pub fn render_hicon(codepoint: u16, size_px: i32, color: COLORREF) -> Option<HICON> {
+    let size = round_size(size_px);
+    unsafe { render_hicon_inner(codepoint, size, color) }
+}
+
+unsafe fn render_hicon_inner(codepoint: u16, size: i32, color: COLORREF) -> Option<HICON> {
+    unsafe {
+        let mem_dc = CreateCompatibleDC(None);
+        if mem_dc.is_invalid() {
+            return None;
+        }
+
+        // トップダウン 32bpp DIB。ゼロ初期化 = 黒地・アルファ 0。
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size,
+                biHeight: -size,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let dib: HBITMAP = match dib {
+            Ok(h) if !h.is_invalid() && !bits.is_null() => h,
+            _ => {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            }
+        };
+
+        let old_bmp = SelectObject(mem_dc, HGDIOBJ(dib.0));
+        let font = icon_font(size);
+        let old_font = SelectObject(mem_dc, HGDIOBJ(font.0));
+
+        // 白グリフを黒地へグレースケール描画（被覆率がグレー階調として現れる）。
+        let _ = SetBkMode(mem_dc, TRANSPARENT);
+        let _ = SetTextColor(mem_dc, COLORREF(0x00FF_FFFF));
+        let mut rect = windows::Win32::Foundation::RECT {
+            left: 0,
+            top: 0,
+            right: size,
+            bottom: size,
+        };
+        let mut text = [codepoint, 0];
+        DrawTextW(
+            mem_dc,
+            &mut text,
+            &mut rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        // 被覆率をアルファに、RGB を指定色へ置換して BGRA を組み立てる。
+        let pixel_count = (size * size) as usize;
+        let px = std::slice::from_raw_parts_mut(bits as *mut u8, pixel_count * 4);
+        let (r, g, b) = (
+            (color.0 & 0xFF) as u8,
+            ((color.0 >> 8) & 0xFF) as u8,
+            ((color.0 >> 16) & 0xFF) as u8,
+        );
+        for chunk in px.chunks_exact_mut(4) {
+            // グレースケールのため全チャネル等値。いずれかを被覆率として採る。
+            let coverage = chunk[0];
+            chunk[0] = b;
+            chunk[1] = g;
+            chunk[2] = r;
+            chunk[3] = coverage;
+        }
+
+        SelectObject(mem_dc, old_font);
+        SelectObject(mem_dc, old_bmp);
+
+        // アルファチャネルで形状が決まるよう、AND マスクは全 0（不透明）。
+        let sz = size as u32;
+        let mask_data = vec![0u8; (sz.div_ceil(16) * 2 * sz) as usize];
+        let h_mask = windows::Win32::Graphics::Gdi::CreateBitmap(
+            size,
+            size,
+            1,
+            1,
+            Some(mask_data.as_ptr() as *const _),
+        );
+
+        let icon = if h_mask.is_invalid() {
+            None
+        } else {
+            let info = ICONINFO {
+                fIcon: true.into(),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: h_mask,
+                hbmColor: dib,
+            };
+            CreateIconIndirect(&info).ok()
+        };
+
+        if !h_mask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(h_mask.0));
+        }
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(mem_dc);
+
+        icon
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_size_snaps_to_nearest_crisp_value() {
+        assert_eq!(round_size(16), 16);
+        assert_eq!(round_size(18), 16);
+        assert_eq!(round_size(19), 20);
+        assert_eq!(round_size(22), 20);
+        assert_eq!(round_size(23), 24);
+        assert_eq!(round_size(28), 24);
+        assert_eq!(round_size(29), 32);
+        assert_eq!(round_size(48), 32);
+    }
+}

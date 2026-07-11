@@ -1,10 +1,6 @@
 // SVG Resources
-101 RCDATA "assets/icons/copy.svg"
-102 RCDATA "assets/icons/move.svg"
-103 RCDATA "assets/icons/delete.svg"
-104 RCDATA "assets/icons/rename.svg"
-105 RCDATA "assets/icons/mkdir.svg"
-106 RCDATA "assets/icons/up.svg"
+// 107-114 はクラウドサービスのブランドロゴ／セクション見出し用。ツールバー 6 個
+// （旧 101-106）は Segoe Fluent Icons グリフ描画（glyph_icon.rs）へ移行済み。
 107 RCDATA "assets/icons/sharepoint.svg"
 108 RCDATA "assets/icons/onedrive.svg"
 109 RCDATA "assets/icons/google_drive.svg"

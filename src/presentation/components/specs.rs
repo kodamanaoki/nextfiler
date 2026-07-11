@@ -2,7 +2,7 @@ use crate::application::item_model::{ItemModel, SortRole};
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
 use crate::presentation::theme::Theme;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
@@ -357,5 +357,5 @@ pub trait ToolbarOperation {
     fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation>;
     fn resize(&mut self, x: i32, y: i32, width: i32, height: i32);
     fn set_font(&self, font: HFONT);
-    fn update_icons(&mut self, dpi: u32);
+    fn update_icons(&mut self, dpi: u32, color: COLORREF);
 }

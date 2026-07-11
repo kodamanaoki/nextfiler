@@ -90,8 +90,16 @@ impl LayoutController {
         }
 
         // Toolbar (includes DriveBar)
-        if let Some(tb) = &state.ui.ui_components.toolbar {
+        // アイコンは Fluent グリフをテーマの主要テキスト色で描く。ここで再生成することで
+        // ライト/ダーク切替（WM_SETTINGCHANGE）と DPI 変更（WM_DPICHANGED）の双方に追従する。
+        let dpi = state.ui.theme_state.theme.dpi;
+        let icon_color = state.ui.theme_state.theme.colors().text_primary;
+        let is_dark = state.ui.theme_state.theme.get_current_mode()
+            == crate::presentation::theme::ThemeMode::Dark;
+        if let Some(tb) = &mut state.ui.ui_components.toolbar {
             tb.set_font(ui_font);
+            tb.apply_dark_mode(is_dark);
+            tb.update_icons(dpi, icon_color);
         }
     }
 

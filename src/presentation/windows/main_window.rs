@@ -165,15 +165,12 @@ impl MainWindow {
                             .create_system_menu_font()
                             .unwrap_or_default(),
                     );
-                    // Update Toolbar icons for detected DPI
-                    if let Some(tb) = &mut state.ui.ui_components.toolbar {
-                        let _ = tb.update_icons(dpi);
-                    }
                     // Update cloud status icons for detected DPI
                     if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
                         icons.on_dpi_change(dpi);
                     }
                 }
+                // Toolbar アイコンは apply_theme_all がテーマ色・DPI で再生成する。
                 LayoutController::apply_theme_all(state, handle);
 
                 // Re-trigger layout with the correct DPI applied
