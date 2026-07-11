@@ -49,8 +49,23 @@ impl LayoutController {
         }
         state.ui.theme_state.ui_font = state.ui.theme_state.theme.create_system_menu_font().ok();
 
+        // Caption フォント（ステータスバー等の補助情報用）の更新
+        if let Some(old_caption_font) = state.ui.theme_state.caption_font {
+            unsafe {
+                let _ = DeleteObject(old_caption_font.into());
+            }
+        }
+        state.ui.theme_state.caption_font = Some(
+            state
+                .ui
+                .theme_state
+                .theme
+                .create_text_font(crate::presentation::theme::TextStyle::Caption),
+        );
+
         let h_font = state.ui.theme_state.h_font.unwrap_or_default();
         let ui_font = state.ui.theme_state.ui_font.unwrap_or_default();
+        let caption_font = state.ui.theme_state.caption_font.unwrap_or_default();
 
         // Panes (ListViews and TabControls)
         for pane in state.ui.pane_manager.panes.iter_mut() {
@@ -70,7 +85,7 @@ impl LayoutController {
             tv.apply_theme(&state.ui.theme_state.theme, h_font);
         }
 
-        // StatusBar
+        // StatusBar（補助情報なのでタイプランプの Caption を用いる）
         if let Some(sb) = &state.ui.ui_components.status_bar {
             let hwnd = sb.get_handle();
             state.ui.theme_state.theme.apply_dark_mode_to_window(hwnd);
@@ -78,7 +93,7 @@ impl LayoutController {
                 let _ = SendMessageW(
                     hwnd,
                     WM_SETFONT,
-                    Some(WPARAM(ui_font.0 as usize)),
+                    Some(WPARAM(caption_font.0 as usize)),
                     Some(LPARAM(1)),
                 );
             }

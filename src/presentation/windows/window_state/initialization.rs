@@ -31,6 +31,11 @@ impl Drop for UIState {
                 let _ = DeleteObject(ui_font.into());
             }
         }
+        if let Some(caption_font) = self.theme_state.caption_font {
+            unsafe {
+                let _ = DeleteObject(caption_font.into());
+            }
+        }
     }
 }
 
