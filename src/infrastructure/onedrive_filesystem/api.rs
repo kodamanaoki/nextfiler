@@ -2,6 +2,7 @@ use super::OneDriveFileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType, ProgressInfo};
 use crate::infrastructure::graph_api_utils;
+use crate::infrastructure::graph_api_utils::{GraphItem, GraphMonitorResponse, GraphResponse};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -17,36 +18,10 @@ pub enum OneDriveType {
 }
 
 #[derive(Deserialize, Debug)]
-pub(super) struct GraphResponse<T> {
-    pub(super) value: Vec<T>,
-    #[serde(rename = "@odata.nextLink")]
-    pub(super) next_link: Option<String>,
-}
-
-#[derive(Deserialize, Debug)]
-pub(super) struct GraphItem {
-    pub(super) name: String,
-    pub(super) size: u64,
-    pub(super) folder: Option<serde_json::Value>,
-    #[serde(rename = "lastModifiedDateTime")]
-    pub(super) last_modified: String,
-    #[serde(rename = "webUrl")]
-    pub(super) web_url: Option<String>,
-}
-
-#[derive(Deserialize, Debug)]
 pub(super) struct GraphDriveItem {
     pub(super) id: String,
     #[serde(rename = "webUrl")]
     pub(super) web_url: Option<String>,
-}
-
-#[derive(Deserialize, Debug)]
-pub(super) struct GraphMonitorResponse {
-    #[serde(rename = "percentageComplete")]
-    pub(super) percentage_complete: Option<f64>,
-    pub(super) status: Option<String>,
-    pub(super) error: Option<serde_json::Value>,
 }
 
 impl OneDriveFileSystem {

@@ -2,6 +2,7 @@ use super::BoxFileSystem;
 use super::models::{BoxEntry, BoxFolderItems, BoxUploadResult, BoxUploadSession, ROOT_ID};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, ProgressInfo};
+use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -19,21 +20,14 @@ pub(super) async fn check_box_response(
     response: reqwest::Response,
     context: &str,
 ) -> Result<reqwest::Response, AppError> {
-    if !response.status().is_success() {
-        let status = response.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(AppError::Unauthorized);
-        }
-        let body = response
+    check_rest_response(response, |r, status| async move {
+        let body = r
             .text()
             .await
             .unwrap_or_else(|e| format!("(failed to read body: {})", e));
-        return Err(AppError::BoxError(format!(
-            "{}: HTTP {} - {}",
-            context, status, body
-        )));
-    }
-    Ok(response)
+        AppError::BoxError(format!("{}: HTTP {} - {}", context, status, body))
+    })
+    .await
 }
 
 /// 受け取ったパスから Box の item_id を取り出す。
@@ -44,16 +38,6 @@ pub(super) async fn check_box_response(
 pub(super) fn extract_file_id(path: &Path) -> String {
     let s = path.to_string_lossy();
     s.strip_prefix("box://").unwrap_or(&s).to_string()
-}
-
-/// 進捗ダイアログ用の表示名を返す。`names[i]` があればそれを、無ければ `fallback`
-/// （通常は item_id）を使う。Box は `box://{id}` パスから実名を復元できないため、
-/// 呼び出し元が引き回した実名を優先する（GD #467 と同方針）。
-fn display_name_at(names: Option<&[String]>, i: usize, fallback: &str) -> String {
-    names
-        .and_then(|n| n.get(i))
-        .cloned()
-        .unwrap_or_else(|| fallback.to_string())
 }
 
 // ─── 読み取り操作 ─────────────────────────────────────────────────────────────

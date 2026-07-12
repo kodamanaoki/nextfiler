@@ -16,7 +16,6 @@ use std::time::SystemTime;
 
 pub mod api;
 pub(crate) mod download;
-pub(crate) mod reader;
 pub(crate) mod upload;
 pub mod writer;
 

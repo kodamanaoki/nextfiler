@@ -5,6 +5,7 @@ use super::models::{
 };
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, ProgressInfo};
+use crate::infrastructure::cloud_primitives::check_rest_response;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -13,18 +14,11 @@ pub async fn check_dropbox_response(
     response: reqwest::Response,
     context: &str,
 ) -> Result<reqwest::Response, AppError> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    if status.as_u16() == 401 {
-        return Err(AppError::Unauthorized);
-    }
-    let body = response.text().await.unwrap_or_default();
-    Err(AppError::DropboxError(format!(
-        "{}: HTTP {} — {}",
-        context, status, body
-    )))
+    check_rest_response(response, |r, status| async move {
+        let body = r.text().await.unwrap_or_default();
+        AppError::DropboxError(format!("{}: HTTP {} — {}", context, status, body))
+    })
+    .await
 }
 
 impl DropboxFileSystem {

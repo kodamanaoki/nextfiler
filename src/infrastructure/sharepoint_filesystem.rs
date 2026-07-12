@@ -15,7 +15,6 @@ use std::time::SystemTime;
 
 pub mod api;
 pub mod models;
-pub mod reader;
 pub mod sharing;
 pub mod writer;
 
@@ -157,68 +156,24 @@ impl FileSystem for SharePointFileSystem {
             graph_api_utils::encode_item_path_for_api(&item_path)
         );
 
-        // Bounded channel: at most 4 in-flight chunks to cap memory usage while
-        // keeping the downloader one step ahead of the writer.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(4);
-        let client = self.client.clone();
+        let request = self.client.get(&url).bearer_auth(&token);
 
-        std::thread::spawn(move || {
-            // Each spawned thread gets its own single-threaded Tokio runtime so
-            // we never need to worry about whether a runtime is already active.
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    let _ = tx.send(Err(std::io::Error::other(format!(
-                        "Failed to build Tokio runtime for SharePoint download: {}",
-                        e
-                    ))));
-                    return;
-                }
-            };
-
-            rt.block_on(async move {
-                let mut response = match client.get(&url).bearer_auth(&token).send().await {
-                    Ok(r) if r.status().is_success() => r,
-                    Ok(r) => {
+        Ok(
+            crate::infrastructure::cloud_primitives::spawn_streaming_download(
+                request,
+                |r| async move {
+                    if r.status().is_success() {
+                        Ok(r)
+                    } else {
                         let err = r.text().await.unwrap_or_default();
-                        let _ = tx.send(Err(std::io::Error::other(format!(
+                        Err(std::io::Error::other(format!(
                             "Failed to download from SharePoint: {}",
                             err
-                        ))));
-                        return;
+                        )))
                     }
-                    Err(e) => {
-                        let _ = tx.send(Err(std::io::Error::other(e)));
-                        return;
-                    }
-                };
-
-                // Stream response body in network-sized chunks.  `chunk()` does
-                // not require the `stream` reqwest feature.
-                loop {
-                    match response.chunk().await {
-                        Ok(Some(bytes)) => {
-                            if tx.send(Ok(bytes.to_vec())).is_err() {
-                                // Reader was dropped; abort early.
-                                break;
-                            }
-                        }
-                        Ok(None) => break, // EOF
-                        Err(e) => {
-                            let _ = tx.send(Err(std::io::Error::other(e)));
-                            break;
-                        }
-                    }
-                }
-                // `tx` is dropped here, which closes the channel and signals EOF
-                // to the `SharePointStreamingReader`.
-            });
-        });
-
-        Ok(Box::new(reader::SharePointStreamingReader::new(rx)) as Box<dyn std::io::Read + Send>)
+                },
+            ),
+        )
     }
 
     fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
