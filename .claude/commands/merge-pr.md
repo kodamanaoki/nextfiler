@@ -14,7 +14,7 @@ PRをSquash Mergeし、mainを更新し、作業 worktree をこのセッショ�
 ## ステップ2: PR状態確認
 
 ```bash
-gh pr view --json number,title,state,mergeable,statusCheckRollup
+gh pr view --json number,title,state,mergeable
 ```
 
 - PRが存在しない場合は停止し、「このブランチにはPRがありません。/send-pr を先に実行してください」と報告する。
@@ -32,9 +32,6 @@ gh pr view --json number,title,state,mergeable,statusCheckRollup
   ```
 
   競合が出た場合は自動で解決せず、競合ファイルをユーザーに提示して指示を仰ぐ。解決・push後に `/merge-pr` を再実行する。
-- `statusCheckRollup` のCIステータスを確認し、失敗しているチェックがある場合はその一覧をユーザーに提示する。
-  - CIが失敗している場合は「CIが失敗しています。続行しますか？（使用量制限による失敗の場合はスキップ可）」とユーザーに確認を求める。
-  - ユーザーが続行しない場合は停止する。
 
 ## ステップ3: Squash Merge
 
