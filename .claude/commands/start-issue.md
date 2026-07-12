@@ -1,38 +1,47 @@
-GitHubのIssueを確認し、並行作業用の worktree を切り出します。
+GitHubのIssueを確認し、このセッションを作業用の worktree に入れて、そのまま作業を開始します。
 
 引数: Issue番号（例: `/start-issue 163`）
 
-各Issueは独立した worktree（`C:/home/workspace/project/nextfiler-wt/<番号>-<略称>`）で作業します。
-メインの `nextfiler/`（main常駐）や他セッションの作業ディレクトリには一切触れません。
+デスクトップアプリのネイティブ worktree 機能（`EnterWorktree`）を使い、**このセッションのまま** worktree に入って作業します。新しいウィンドウ・新しいセッションは不要です。worktree はハーネス管理の `.claude/worktrees/<番号>-<略称>` に作成され、独立した `target/` を持つため他セッションと並行してビルド・テストできます。
 
 以下の手順を実行してください：
 
-1. `gh issue view <番号>` でIssue内容を取得し、タイトル・概要・ラベルをユーザーに提示する
-2. Issue番号とタイトルから機能略称を決定する（英小文字・ハイフン区切り）
-3. 名前を決める：
-   - ブランチ名 = `claude/<issue番号>-<機能略称>`（例: `claude/163-progress-fix`）
-   - worktreeパス = `C:/home/workspace/project/nextfiler-wt/<issue番号>-<機能略称>`（例: `C:/home/workspace/project/nextfiler-wt/163-progress-fix`）
-4. `git fetch origin` で最新のリモート参照を取得する（現在のブランチはチェックアウトし直さない）
-5. worktree を作成する：
+## ステップ1: Issue確認
 
-   ```bash
-   git worktree add <worktreeパス> -b <ブランチ名> origin/main
-   ```
+`gh issue view <番号>` でIssue内容を取得し、タイトル・概要・ラベルをユーザーに提示する。
 
-   - 最新の `origin/main` から新ブランチを分岐する
-   - **現在の cwd・ブランチには触れない**ので、他セッションの作業を壊さない
+## ステップ2: worktree名を決定
 
-6. 作成した worktree パス・ブランチ名・作業内容の要約をユーザーに報告し、
-   **「この worktree を新しい VSCode ウィンドウで開き、そこで新しい Claude Code セッションを起動して作業してください」** と案内する。
-   あわせて、そのまま実行できる起動コマンドを提示する：
+Issue番号とタイトルから機能略称（英小文字・ハイフン区切り）を決め、worktree名を組み立てる：
 
-   ```bash
-   code <worktreeパス>
-   ```
+- worktree名 = `<issue番号>-<機能略称>`（例: `163-progress-fix`）
+- これを `EnterWorktree` の `name` に渡す。ハーネスが自動でブランチ `worktree-<issue番号>-<機能略称>`（例: `worktree-163-progress-fix`）を `origin/main` の最新から分岐し、`.claude/worktrees/<issue番号>-<機能略称>` に worktree を作成する。
+  - **ブランチ名の接頭辞 `worktree-` はハーネスが自動で付ける**。`name` にはブランチ名ではなく worktree名（接頭辞なし）を渡すこと。
 
-   （1タスク=1ウィンドウ=1セッション。メインの `nextfiler/` ウィンドウは main 常駐のまま触らない）
+## ステップ3: worktree に入る
+
+`EnterWorktree` ツールを `name: <issue番号>-<機能略称>` で呼ぶ。これでこのセッションの作業ディレクトリが worktree に切り替わり、以後の作業はすべてこの worktree 内で行われる。
+
+- `git worktree add` や `git fetch` は不要（`EnterWorktree` が最新の `origin/main` から分岐する）。
+- メインの `nextfiler/`（main常駐）や他セッションの作業には一切触れない。
+
+## ステップ4: 報告と rename 案内
+
+以下を報告する：
+
+- 入った worktree のパス（`.claude/worktrees/<番号>-<略称>`）とブランチ名（`worktree-<番号>-<略称>`）
+- Issueの作業内容の要約
+
+あわせて、セッションを識別しやすくするため **`/rename` の実行を案内する**。デスクトップアプリの自動セッション名にはIssue番号が含まれず区別が付きにくいため、そのまま貼り付けられる文字列を提示する：
+
+```
+/rename #<issue番号> <機能略称>
+```
+
+（例: `/rename #163 progress-fix`。`/rename` はユーザー自身がタイプする。ツールバーのセッションタイトルをクリックしても変更できる。なお `mcp__ccd_session_mgmt__set_session_title` は現在のセッション自身は変更できないため使わない。）
 
 補足：
 
-- worktree ごとに独立した `target/` を持つため、他セッションと並行してビルド・テストできる（ロック競合なし）。
-- worktree 一覧・残骸の掃除は `/worktrees` を使う。
+- このまま `/checkpoint` → `/send-pr` → `/merge-pr` と進める。**タスクは1セッションで完結する**（別ウィンドウは開かない）。
+- `/merge-pr` がマージ後に `ExitWorktree` で worktree を撤去し、このセッションを元のディレクトリへ戻す。
+- 中断で残った worktree の掃除は `/worktrees` を使う。
