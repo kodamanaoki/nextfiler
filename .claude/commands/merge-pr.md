@@ -18,7 +18,8 @@ gh pr view --json number,title,state,mergeable,statusCheckRollup
 ```
 
 - PRが存在しない場合は停止し、「このブランチにはPRがありません。/send-pr を先に実行してください」と報告する。
-- PRが既にmerged/closedの場合は、マージはスキップしてステップ4（撤去）へ進む。
+- PRの `state` が `MERGED` の場合は、マージをスキップしてステップ4（撤去）へ進む（作業内容は main に取り込まれているため撤去して安全）。
+- PRの `state` が `CLOSED`（未マージのままクローズ）の場合は **即座に停止** する。この worktree の作業コミットはどこにもマージされておらず、ステップ4の撤去（`ExitWorktree(remove, discard_changes:true)`）はそれを失わせる（リモートブランチが既に削除されていれば復元不能）。マージし直すのか、worktree を保存（`ExitWorktree(keep)`）するのか、撤去してよいのかをユーザーに確認し、指示を仰ぐ。**確認なしに撤去しない。**
 - `mergeable` が `UNKNOWN` の場合は、GitHub側がマージ可否を非同期に計算中。少し待ってから
   `gh pr view --json mergeable -q .mergeable` で再取得する。数回試しても `UNKNOWN` のままなら
   判定できない旨をユーザーに報告し、続行するか確認する。
