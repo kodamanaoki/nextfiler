@@ -373,7 +373,7 @@ impl KeyboardHandler {
         match SmbConnectionManager::connect(server, share, None) {
             Ok(()) => {
                 log::info!("SMB auto-connect succeeded: \\\\{}\\{}", server, share);
-                let result = crate::presentation::dialogs::smb_connect_dialog::SmbConnectResult {
+                let result = crate::application::smb_connection_service::SmbConnectResult {
                     server: server.to_string(),
                     share: share.to_string(),
                     credential: None,

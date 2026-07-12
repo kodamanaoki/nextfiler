@@ -32,9 +32,9 @@ impl FileOperationController {
         // (run_job が必ず notify_complete を呼ぶための無視ガード)。ここを抜くと、各読み取り系
         // ジョブの完了で全ペイン再列挙が走り、その結果さらに読み取り系ジョブが投入される
         // 無限ループに陥る (#477 で `ROLE_RESOLVE` の漏れにより発生したフリッカの原因)。
-        if op_type == crate::presentation::constants::file_op::LIST_DIR
-            || op_type == crate::presentation::constants::file_op::TREE_EXPAND
-            || op_type == crate::presentation::constants::file_op::ROLE_RESOLVE
+        if op_type == crate::application::job_manager::file_op::LIST_DIR
+            || op_type == crate::application::job_manager::file_op::TREE_EXPAND
+            || op_type == crate::application::job_manager::file_op::ROLE_RESOLVE
         {
             return;
         }
@@ -255,7 +255,7 @@ mod tests {
                 crate::application::job_manager::NoopRoleResolvedNotifier,
             ),
             sort_done_notifier: Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
-            role_resolver: Arc::new(crate::application::roles_updater::DefaultRoleResolver),
+            role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
             archive_factory: Box::new(
                 crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl,
             ),

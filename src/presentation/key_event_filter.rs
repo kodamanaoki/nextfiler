@@ -451,7 +451,7 @@ mod tests {
                     crate::application::job_manager::NoopSortDoneNotifier,
                 ),
                 role_resolver: std::sync::Arc::new(
-                    crate::application::roles_updater::DefaultRoleResolver,
+                    crate::infrastructure::system_icon::DefaultRoleResolver,
                 ),
                 archive_factory,
                 archive_providers: Vec::new(),

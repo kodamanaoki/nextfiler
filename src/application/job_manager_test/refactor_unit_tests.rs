@@ -79,7 +79,7 @@ fn test_create_dir_job_calls_fs() {
 
     assert_eq!(
         job.op_type(),
-        crate::presentation::constants::file_op::CREATE_DIR
+        crate::application::job_manager::file_op::CREATE_DIR
     );
     assert!(run_job(&job).is_ok());
     let calls = fs.get_calls();
@@ -103,7 +103,7 @@ fn test_create_file_job_uses_explicit_name() {
 
     assert_eq!(
         job.op_type(),
-        crate::presentation::constants::file_op::CREATE_FILE
+        crate::application::job_manager::file_op::CREATE_FILE
     );
     assert!(run_job(&job).is_ok());
     let calls = fs.get_calls();
@@ -128,7 +128,7 @@ fn test_job_unsupported_fs_returns_error() {
 
     assert_eq!(
         job.op_type(),
-        crate::presentation::constants::file_op::CREATE_DIR
+        crate::application::job_manager::file_op::CREATE_DIR
     );
     let result = run_job(&job);
     assert!(result.is_err());
@@ -174,7 +174,7 @@ fn test_concurrent_lane_runs_in_parallel() {
     }
     impl FileJob for BarrierJob {
         fn op_type(&self) -> usize {
-            crate::presentation::constants::file_op::CREATE_DIR
+            crate::application::job_manager::file_op::CREATE_DIR
         }
         fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
             self.barrier.wait();

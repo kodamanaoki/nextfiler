@@ -1,8 +1,8 @@
+use super::file_op;
 use crate::domain::FileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ProgressInfo, is_same_filesystem};
 use crate::domain::job_ui::{ConflictResolver, JobUiDelegate};
-use crate::presentation::constants::file_op;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;

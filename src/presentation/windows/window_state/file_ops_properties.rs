@@ -87,7 +87,7 @@ impl FilePropertiesController {
                 modified,
                 accessed,
                 active_fs,
-                Some(window),
+                Some(window.into()),
             );
         }
     }

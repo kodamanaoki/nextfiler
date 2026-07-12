@@ -13,11 +13,11 @@
 
 use super::WindowState;
 use super::pane_controller::PaneController;
+use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::domain::FileSystem;
 use crate::domain::file_system::is_same_filesystem;
 use crate::domain::virtual_path::VirtualPath;
-use crate::presentation::constants::file_op;
 use crate::presentation::windows::window_state::FocusedPane;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -607,7 +607,7 @@ impl UndoController {
     /// 履歴に記録すべき非可逆な変更系操作か（可逆系 create/rename/delete/duplicate は
     /// pending 経由で記録されるためここには含めない）。
     fn is_recordable_mutation(op_type: usize) -> bool {
-        use crate::presentation::constants::file_op as op;
+        use crate::application::job_manager::file_op as op;
         matches!(
             op_type,
             op::COPY_ITEMS
@@ -694,7 +694,7 @@ impl UndoController {
 
     /// レコードの逆操作を JobManager へ投入し、`Undo` 文脈で pending 登録する。
     fn submit_reverse(state: &mut WindowState, window: HWND, record: OperationRecord) {
-        let hwnd = Some(window);
+        let hwnd = Some(window.into());
         let job_id = Self::with_jm(state, |jm| match &record {
             OperationRecord::Rename {
                 fs,
@@ -755,7 +755,7 @@ impl UndoController {
 
     /// レコードの前向き操作を再適用し、`Redo` 文脈で pending 登録する。
     fn submit_forward(state: &mut WindowState, window: HWND, record: OperationRecord) {
-        let hwnd = Some(window);
+        let hwnd = Some(window.into());
         let job_id = Self::with_jm(state, |jm| match &record {
             OperationRecord::Rename {
                 fs,
@@ -1129,7 +1129,7 @@ mod tests {
 
     #[test]
     fn record_opaque_is_recordable_mutation() {
-        use crate::presentation::constants::file_op as op;
+        use crate::application::job_manager::file_op as op;
         assert!(UndoController::is_recordable_mutation(op::COPY_ITEMS));
         assert!(UndoController::is_recordable_mutation(op::MOVE_ITEMS));
         // 可逆系（pending 経由で記録）は Opaque 記録対象に含めない。

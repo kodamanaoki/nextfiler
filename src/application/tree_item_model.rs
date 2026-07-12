@@ -3,7 +3,7 @@
 //!
 //! ネイティブ TreeView の `HTREEITEM` ツリーに代わり、ノードをアリーナ（`Vec<Node>`）で保持し、
 //! 展開されているノードだけをプレオーダーで並べた可視リスト (`visible`) を別に持つ。
-//! ビュー（[`ItemListView`](crate::presentation::itemviews::item_list_view) のツリーモード）は
+//! ビュー（presentation 側 `ItemListView` のツリーモード）は
 //! 他のフラットリストと同じく `count` / `data(index)` だけでツリーを描画でき、`level` による
 //! インデントと `expandable` / `expanded` による展開トグルを `ItemRoles` から読む。
 //!
