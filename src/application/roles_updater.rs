@@ -94,34 +94,11 @@ pub enum RoleValue {
 /// ロール解決のバックエンド。
 ///
 /// `RoleResolveJob` から呼び出される純粋関数で、UI スレッドへの通知は別経路
-/// (`RoleResolvedNotifier`) を介して行う。
+/// (`RoleResolvedNotifier`) を介して行う。既定の Win32 バックエンド実装
+/// [`DefaultRoleResolver`](crate::infrastructure::system_icon::DefaultRoleResolver) は
+/// infrastructure 層に置く（本 trait を実装する具体は OS 機能への接続のため）。
 pub trait RoleResolver: Send + Sync {
     fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError>;
-}
-
-/// 既定の RoleResolver。`SHGetFileInfoW` を `presentation::icon_helper` 経由で呼ぶ。
-///
-/// 本来 application 層は presentation に依存すべきでないが、本実装はアイコン解決を
-/// `Win32` API に直接委ねるため例外的に presentation のヘルパを使う。将来 `RoleKind::Thumbnail`
-/// などを追加する際は infrastructure 側へ移動する余地を残す。
-pub struct DefaultRoleResolver;
-
-impl RoleResolver for DefaultRoleResolver {
-    fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError> {
-        match kind {
-            RoleKind::Icon => {
-                let idx = if item.is_virtual {
-                    crate::presentation::icon_helper::get_file_icon_index_virtual(
-                        &item.file_type,
-                        &item.name,
-                    )
-                } else {
-                    crate::presentation::icon_helper::get_file_icon_index(&item.path)
-                };
-                Ok(RoleValue::Icon(idx))
-            }
-        }
-    }
 }
 
 // ─── ViewportRolesUpdater ────────────────────────────────────────────────

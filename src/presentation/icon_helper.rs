@@ -1,9 +1,5 @@
-use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
-use std::path::Path;
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
-};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::UI::Controls::HIMAGELIST;
 use windows::Win32::UI::Shell::{
     Common::ITEMIDLIST, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON,
@@ -206,88 +202,7 @@ unsafe fn load_stock_icon_copy(siid: SHSTOCKICONID) -> HICON {
     }
 }
 
-/// クラウド FS (SharePoint/OneDrive) など実ファイルが存在しない場合のアイコン取得。
-///
-/// `SHGFI_USEFILEATTRIBUTES` フラグにより、ファイルシステムへのアクセスなしに
-/// ファイル名の拡張子とファイル属性だけからシステムイメージリストのインデックスを返す。
-pub fn get_file_icon_index_virtual(file_type: &FileType, name: &str) -> i32 {
-    unsafe {
-        let mut shfi: SHFILEINFOW = std::mem::zeroed();
-        let flags = SHGFI_SYSICONINDEX | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES;
-
-        let (path_hstring, attr) = if file_type.is_dir() {
-            (
-                windows::core::HSTRING::from("folder"),
-                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_DIRECTORY.0),
-            )
-        } else {
-            (
-                windows::core::HSTRING::from(name),
-                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_NORMAL.0),
-            )
-        };
-
-        SHGetFileInfoW(
-            PCWSTR(path_hstring.as_ptr()),
-            attr,
-            Some(&mut shfi),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            flags,
-        );
-
-        shfi.iIcon
-    }
-}
-
-/// 列挙直後の仮アイコン（フォルダ/ファイル）。可視範囲ロール解決完了までの
-/// プレースホルダとして `pane_controller` / `tree_controller` から使う。
-/// 起動時に 1 回だけ `SHGetFileInfoW(SHGFI_USEFILEATTRIBUTES)` を呼んで保持する。
-pub fn placeholder_icon_index(file_type: &FileType) -> i32 {
-    use std::sync::OnceLock;
-    static FOLDER: OnceLock<i32> = OnceLock::new();
-    static FILE: OnceLock<i32> = OnceLock::new();
-    if file_type.is_dir() {
-        *FOLDER.get_or_init(|| get_file_icon_index_virtual(&FileType::Directory, ""))
-    } else {
-        *FILE.get_or_init(|| get_file_icon_index_virtual(&FileType::File, ""))
-    }
-}
-
-pub fn get_file_icon_index(path: &Path) -> i32 {
-    unsafe {
-        let path_str = path.to_string_lossy().to_string();
-        let path_hstring = windows::core::HSTRING::from(&path_str);
-
-        if VirtualPath::is_shell_parsing_name(&path_str) {
-            // シェルパーシング名（::{GUID}）はファイルシステム上に存在しないため、
-            // SHParseDisplayName で PIDL を取得してから SHGFI_PIDL 経由でアイコンを取得する
-            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-            if SHParseDisplayName(PCWSTR(path_hstring.as_ptr()), None, &mut pidl, 0, None).is_ok()
-                && !pidl.is_null()
-            {
-                let mut shfi: SHFILEINFOW = std::mem::zeroed();
-                SHGetFileInfoW(
-                    PCWSTR(pidl as *const u16),
-                    FILE_FLAGS_AND_ATTRIBUTES(0),
-                    Some(&mut shfi),
-                    std::mem::size_of::<SHFILEINFOW>() as u32,
-                    SHGFI_PIDL | SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
-                );
-                windows::Win32::System::Com::CoTaskMemFree(Some(pidl as *const _));
-                return shfi.iIcon;
-            }
-            return 0;
-        }
-
-        let mut shfi: SHFILEINFOW = std::mem::zeroed();
-        SHGetFileInfoW(
-            PCWSTR(path_hstring.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            Some(&mut shfi),
-            std::mem::size_of::<SHFILEINFOW>() as u32,
-            SHGFI_SYSICONINDEX | SHGFI_SMALLICON,
-        );
-
-        shfi.iIcon
-    }
-}
+// アイコン索引解決（`get_file_icon_index` / `get_file_icon_index_virtual` /
+// `placeholder_icon_index`）は #694 で `infrastructure::system_icon` へ移設した。
+// application 層（`item_model` / ロール解決）も参照するため、UI 部品を持たず OS 機能への
+// 接続のみを担うこれらの関数は infrastructure が定義元となる。

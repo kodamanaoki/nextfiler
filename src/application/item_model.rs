@@ -630,7 +630,7 @@ pub fn file_item_roles(item: &FileItem, level: u16, expandable: bool, expanded: 
         size_text,
         type_text,
         modified_text,
-        icon_index: crate::presentation::icon_helper::placeholder_icon_index(&item.file_type),
+        icon_index: crate::infrastructure::system_icon::placeholder_icon_index(&item.file_type),
         is_dir: item.file_type.is_dir(),
         level,
         expandable,

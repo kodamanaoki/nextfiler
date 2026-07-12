@@ -25,7 +25,7 @@ impl MainWindowInitializer {
     /// 一括 `set_model` し、返ったノードハンドルへ VirtualPath・実アイコン・（クラウドは）
     /// カスタム SVG アイコンを割り当てる。クラウドルートはロール解決対象から外す (#477)。
     fn build_tree_roots(state: &mut WindowState, tv: &dyn TreeViewOperation) {
-        use crate::presentation::icon_helper::get_file_icon_index;
+        use crate::infrastructure::system_icon::get_file_icon_index;
 
         // 再構築（設定変更等）に備え、旧モデルに紐づくノードの台帳を掃除する。
         // `set_model` でアリーナ index が振り直されるため、古いハンドルを残すと
@@ -75,7 +75,7 @@ impl MainWindowInitializer {
                 Some(SectionHeaderIcon::ShellFolder(parsing_name)) => {
                     get_file_icon_index(std::path::Path::new(parsing_name))
                 }
-                None => crate::presentation::icon_helper::get_file_icon_index_virtual(
+                None => crate::infrastructure::system_icon::get_file_icon_index_virtual(
                     &FileType::Directory,
                     "",
                 ),
@@ -113,7 +113,7 @@ impl MainWindowInitializer {
                                     (get_file_icon_index(&vpath.to_path_buf()), false)
                                 }
                                 None => (
-                                    crate::presentation::icon_helper::get_file_icon_index_virtual(
+                                    crate::infrastructure::system_icon::get_file_icon_index_virtual(
                                         &FileType::Directory,
                                         "",
                                     ),

@@ -326,7 +326,7 @@ impl TreeController {
     fn insert_drive_child(state: &mut WindowState, drives_node: NodeHandle, drive: &str) {
         let vpath = VirtualPath::Physical(PathBuf::from(drive));
         let icon =
-            crate::presentation::icon_helper::get_file_icon_index(std::path::Path::new(drive));
+            crate::infrastructure::system_icon::get_file_icon_index(std::path::Path::new(drive));
         let item = FileItem::new(
             drive.to_string(),
             PathBuf::from(drive),
@@ -1530,7 +1530,7 @@ impl TreeController {
         }
 
         let folder_icon =
-            crate::presentation::icon_helper::get_file_icon_index_virtual(&FileType::Directory, "");
+            crate::infrastructure::system_icon::get_file_icon_index_virtual(&FileType::Directory, "");
         Self::clear_tree_subtree_state(state, h_item);
         Self::attach_cloud_children(state, h_item, items, folder_icon);
     }
@@ -1585,7 +1585,7 @@ impl TreeController {
         }
 
         let folder_icon =
-            crate::presentation::icon_helper::get_file_icon_index_virtual(&FileType::Directory, "");
+            crate::infrastructure::system_icon::get_file_icon_index_virtual(&FileType::Directory, "");
         Self::clear_tree_subtree_state(state, h_item);
         Self::attach_cloud_children(state, h_item, items, folder_icon);
     }
@@ -1643,7 +1643,7 @@ impl TreeController {
         let library_root_vpath = VirtualPath::from_string(&library_root_url);
 
         let folder_icon =
-            crate::presentation::icon_helper::get_file_icon_index_virtual(&FileType::Directory, "");
+            crate::infrastructure::system_icon::get_file_icon_index_virtual(&FileType::Directory, "");
         if !site_url.contains('/') {
             // デフォルトサイト: SP 直下にライブラリルートを追加
             if Self::find_tree_item_by_virtual_path(state, &library_root_vpath).is_some() {
@@ -1729,13 +1729,13 @@ impl TreeController {
                         {
                             Some(res_id) => (tv.custom_icon_from_svg(res_id), true),
                             None if matches!(vpath, VirtualPath::Physical(_)) => (
-                                crate::presentation::icon_helper::get_file_icon_index(
+                                crate::infrastructure::system_icon::get_file_icon_index(
                                     &vpath.to_path_buf(),
                                 ),
                                 false,
                             ),
                             None => (
-                                crate::presentation::icon_helper::get_file_icon_index_virtual(
+                                crate::infrastructure::system_icon::get_file_icon_index_virtual(
                                     &FileType::Directory,
                                     "",
                                 ),

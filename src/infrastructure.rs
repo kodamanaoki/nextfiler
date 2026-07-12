@@ -33,6 +33,7 @@ pub mod shell_filesystem;
 pub mod shortcut;
 pub mod smb_connection_repository;
 pub mod smb_filesystem;
+pub mod system_icon;
 pub mod tar_provider;
 pub(crate) mod transfer_utils;
 pub(crate) mod upload_config;
