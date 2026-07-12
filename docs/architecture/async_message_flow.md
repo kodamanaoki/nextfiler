@@ -51,7 +51,7 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 
 定数・enum・送受信ヘルパーはすべて
 [`src/presentation/windows/main_window/app_message.rs`](../../src/presentation/windows/main_window/app_message.rs)
-に集約されている。バリアント追加は本 enum への 1 行追加のみで、受信側の網羅性チェックが処理追加を強制する。
+に集約されている。通知種別の追加は「enum へのバリアント追加」と「受信側 `app_messages::handle` の `match` への対応処理追加」の 2 箇所で完結し、後者を忘れると `match` の網羅性チェックがコンパイルエラーとして検出するため、処理漏れが構造的に起きない。
 
 > **旧構造との差分:** #685 以前はオフセット定数を `constants.rs`、実値組み立てを 4 ファイルに分散して
 > いたが、現在は上記 1 ファイルへ集約された。`constants.rs` の旧オフセット定数群は全廃済み。
