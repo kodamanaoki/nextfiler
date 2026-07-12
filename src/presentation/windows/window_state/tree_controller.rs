@@ -2105,7 +2105,7 @@ mod tests {
                     crate::application::job_manager::NoopRoleResolvedNotifier,
                 ),
                 sort_done_notifier: Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
-                role_resolver: Arc::new(crate::application::roles_updater::DefaultRoleResolver),
+                role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,

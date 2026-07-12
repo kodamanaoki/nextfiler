@@ -1,28 +1,22 @@
 use super::CloudFileSystems;
+use super::scheme_provider::{ResolveContext, SchemeProvider, build_scheme_providers};
 use crate::application::auth_service::AuthService;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// パスの種別に応じて適切な `FileSystem` 実装を選択する。
-/// FileSystem の追加・削除はこのファイルだけで完結する。
+/// スキーム→FS の解決は登録制の [`SchemeProvider`] レジストリ（#691）へ委譲する。
+/// FileSystem の追加は provider 実装 1 つ + `build_scheme_providers` への登録で完結する。
 pub struct FileSystemRouter {
     local_fs: Arc<dyn FileSystem>,
-    shell_fs: Arc<dyn FileSystem>,
-    /// すべてのルーターで共有するクラウド FS インスタンスの保管庫。
-    /// 同一アカウントが全ペイン/タブで同一 `Arc` に解決されることを保証する。
+    /// テスト用インジェクション（`inject_*`）でスロットへ直接投入するために保持する。
+    #[cfg(test)]
     cloud_fs: Arc<CloudFileSystems>,
-    auth_service: Option<Arc<AuthService>>,
-    onedrive_business_auth_service: Option<Arc<AuthService>>,
-    onedrive_personal_auth_service: Option<Arc<AuthService>>,
-    google_drive_auth_service: Option<Arc<AuthService>>,
-    dropbox_auth_service: Option<Arc<AuthService>>,
-    box_auth_service: Option<Arc<AuthService>>,
-    providers: Vec<Arc<dyn ArchiveProvider>>,
-    archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
+    /// スキーム解決プロバイダー（先頭一致で評価）。
+    providers: Vec<Arc<dyn SchemeProvider>>,
 }
 
 impl FileSystemRouter {
@@ -40,8 +34,10 @@ impl FileSystemRouter {
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
-        Self {
-            local_fs,
+        #[cfg(test)]
+        let cloud_fs_for_inject = cloud_fs.clone();
+        let scheme_providers = build_scheme_providers(
+            local_fs.clone(),
             shell_fs,
             cloud_fs,
             auth_service,
@@ -50,8 +46,14 @@ impl FileSystemRouter {
             google_drive_auth_service,
             dropbox_auth_service,
             box_auth_service,
-            providers,
             archive_fs_factory,
+            providers,
+        );
+        Self {
+            local_fs,
+            #[cfg(test)]
+            cloud_fs: cloud_fs_for_inject,
+            providers: scheme_providers,
         }
     }
 
@@ -59,290 +61,28 @@ impl FileSystemRouter {
         self.local_fs.clone()
     }
 
-    /// アーカイブファイル（物理またはネスト）を開いて中身を扱う `FileSystem` を生成する。
-    /// `archive_file` が `Archive`（ネスト＝アーカイブ内アーカイブ）の場合は親アーカイブを
-    /// 再帰的に開き、内側アーカイブを一時ファイルへ展開してから provider に渡す。
-    fn open_archive_fs(
-        &mut self,
-        archive_file: &VirtualPath,
-    ) -> Result<Arc<dyn FileSystem>, AppError> {
-        match archive_file {
-            VirtualPath::Physical(p) => {
-                let provider = self.find_archive_provider(p)?;
-                Ok(self
-                    .archive_fs_factory
-                    .create(p.clone(), provider, Vec::new()))
-            }
-            VirtualPath::Archive {
-                archive_path,
-                internal_path,
-            } => {
-                // 親アーカイブの中身 FS を再帰的に取得し、内側アーカイブのバイトを読み出す。
-                let parent_fs = self.open_archive_fs(archive_path)?;
-                let mut reader = parent_fs.open_read(internal_path)?;
-                // Seek を要する provider のため、内側アーカイブを実体ファイルへ展開する。
-                // 拡張子で decoder を選ぶ tar/gz 系のため、元のファイル名を保持して
-                // 一時ディレクトリ内へ書き出す。
-                let file_name = internal_path.file_name().ok_or_else(|| {
-                    AppError::ArchiveError(format!(
-                        "内側アーカイブ名を取得できません: {}",
-                        internal_path.display()
-                    ))
-                })?;
-                let (temp_dir, file_path) = spill_to_temp(&mut reader, file_name)?;
-                // provider 選択は内側アーカイブのファイル名（拡張子）で判定する。
-                let provider = self.find_archive_provider(&file_path)?;
-                Ok(self
-                    .archive_fs_factory
-                    .create(file_path, provider, vec![temp_dir]))
-            }
-            other => Err(AppError::ArchiveError(format!(
-                "Not an archive path: {}",
-                other.to_string_lossy()
-            ))),
-        }
-    }
-
-    /// 拡張子に対応する `ArchiveProvider` を選択する。
-    fn find_archive_provider(&self, path: &Path) -> Result<Arc<dyn ArchiveProvider>, AppError> {
-        self.providers
-            .iter()
-            .find(|p| p.supports(path))
-            .cloned()
-            .ok_or_else(|| {
-                AppError::ArchiveError(format!("No provider found for archive: {}", path.display()))
-            })
-    }
-
     /// パスに対応する `FileSystem` 実装を返す。
-    /// アーカイブ FS の再利用判定のために `current_fs` と `current_path` を受け取る。
+    /// 登録された [`SchemeProvider`] を **先頭一致**で評価する。アーカイブ FS の再利用判定の
+    /// ために `current_fs` と `current_path` を [`ResolveContext`] として渡す。
     pub fn resolve(
         &mut self,
         path: &VirtualPath,
         current_fs: &Arc<dyn FileSystem>,
         current_path: &VirtualPath,
     ) -> Result<Arc<dyn FileSystem>, AppError> {
-        match path {
-            VirtualPath::Physical(p)
-                if p.to_string_lossy()
-                    == crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH =>
-            {
-                // OneDrive トップノード（`onedrive-root://`）は Personal / Business を束ねる
-                // 合成ビュー。読み取り専用の疑似 FS で配下のドライブルートを列挙する（#608）。
-                // 認証状態に依存せず常にプレースホルダーを含めて列挙するため、毎回構築する。
-                Ok(Arc::new(
-                    crate::infrastructure::onedrive_root_filesystem::OneDriveRootFileSystem::new(
-                        self.onedrive_personal_auth_service.clone(),
-                        self.onedrive_business_auth_service.clone(),
-                    ),
-                ))
-            }
-
-            VirtualPath::Physical(p)
-                if {
-                    let s = p.to_string_lossy();
-                    s == crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH
-                        || s.starts_with(
-                            crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_SITE_PREFIX,
-                        )
-                } =>
-            {
-                // SharePoint トップノード（`sharepoint-root://`）／サイトノード
-                // （`sharepoint-site://{url}`）は登録サイト/ライブラリを束ねる合成ビュー。
-                // 読み取り専用の疑似 FS で配下を列挙する（#609）。登録フォルダーは随時
-                // 変わり得るため毎回構築する。
-                Ok(Arc::new(
-                    crate::infrastructure::sharepoint_root_filesystem::SharePointRootFileSystem::new(
-                        self.cloud_fs.registered_folder_manager(),
-                    ),
-                ))
-            }
-
-            VirtualPath::Physical(p) if super::is_section_root(&p.to_string_lossy()) => {
-                // 「ドライブ」「クラウドドライブ」「ピン留め」セクション見出しの合成ビュー
-                // （#656 / #657）。構成（ドライブ/有効サービス/ピン）は随時変わり得るため、
-                // レジストリの `make_fs` で毎回構築する（配線は section_spec に集約 #664）。
-                let spec = super::section_spec_for(&p.to_string_lossy())
-                    .expect("is_section_root guard guarantees a matching spec");
-                Ok((spec.make_fs)(&self.local_fs, &self.cloud_fs))
-            }
-
-            VirtualPath::Physical(_) => Ok(self.local_fs.clone()),
-
-            VirtualPath::Search { base, query } => {
-                // 検索結果ロケーション（`search://{base}?q={term}`, #482）。
-                // base 配下を再帰走査する疑似 FS を返す。クエリごとに状態が異なるため
-                // 毎回構築する。MVP はローカルフォルダー基底のみ対応。
-                // is_absolute() は疑似ルート（`onedrive-root://` 等の `://` 入り Physical）と
-                // 相対パス（CWD 依存になる）の両方を弾く（pane_controller 等と同じイディオム）。
-                match base.as_ref() {
-                    VirtualPath::Physical(p) if p.is_absolute() => Ok(Arc::new(
-                        crate::infrastructure::search_filesystem::SearchFileSystem::new(
-                            self.local_fs.clone(),
-                            p.clone(),
-                            query.term.clone(),
-                        ),
-                    )),
-                    other => Err(AppError::InvalidPath(format!(
-                        "search:// supports only absolute local folders: {}",
-                        other.to_string_lossy()
-                    ))),
-                }
-            }
-
-            VirtualPath::Archive {
-                archive_path,
-                internal_path,
-            } => {
-                // 同じアーカイブ内を移動している場合は FS を再生成しない
-                let need_create_fs = !matches!(
-                    current_path,
-                    VirtualPath::Archive { archive_path: cur, .. } if cur == archive_path
-                );
-
-                let fs = if need_create_fs {
-                    self.open_archive_fs(archive_path)?
-                } else {
-                    current_fs.clone()
-                };
-
-                if !fs.exists(internal_path) {
-                    return Err(AppError::PathNotFound(format!(
-                        "Path does not exist in archive: {}",
-                        internal_path.display()
-                    )));
-                }
-                Ok(fs)
-            }
-
-            VirtualPath::Shell(s) => {
-                let p = PathBuf::from(s);
-                if !self.shell_fs.exists(&p) {
-                    return Err(AppError::PathNotFound(format!(
-                        "Shell path does not exist: {}",
-                        s
-                    )));
-                }
-                Ok(self.shell_fs.clone())
-            }
-
-            VirtualPath::SharePoint { .. } => {
-                if self.cloud_fs.sharepoint().is_none()
-                    && let Some(auth) = self.auth_service.as_ref()
-                    && auth.is_authenticated()?
-                {
-                    let sp_fs: Arc<dyn FileSystem> = Arc::new(
-                        crate::infrastructure::sharepoint_filesystem::SharePointFileSystem::new(
-                            auth.clone(),
-                        ),
-                    );
-                    self.cloud_fs.set_sharepoint(Some(sp_fs));
-                }
-
-                self.cloud_fs.sharepoint().ok_or_else(|| {
-                    AppError::SharePointError(
-                        "SharePoint is not configured or not logged in".to_string(),
-                    )
-                })
-            }
-
-            VirtualPath::GoogleDrive { .. } => {
-                if self.cloud_fs.google_drive().is_none()
-                    && let Some(auth) = self.google_drive_auth_service.as_ref()
-                    && auth.is_authenticated()?
-                {
-                    let gd_fs: Arc<dyn FileSystem> = Arc::new(
-                        crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem::new(
-                            auth.clone(),
-                        ),
-                    );
-                    self.cloud_fs.set_google_drive(Some(gd_fs));
-                }
-
-                self.cloud_fs.google_drive().ok_or_else(|| {
-                    AppError::GoogleDriveError(
-                        "Google Drive is not configured or not logged in".to_string(),
-                    )
-                })
-            }
-            VirtualPath::Dropbox { .. } => {
-                if self.cloud_fs.dropbox().is_none()
-                    && let Some(auth) = self.dropbox_auth_service.as_ref()
-                    && auth.is_authenticated()?
-                {
-                    let db_fs: Arc<dyn FileSystem> = Arc::new(
-                        crate::infrastructure::dropbox_filesystem::DropboxFileSystem::new(
-                            auth.clone(),
-                        ),
-                    );
-                    self.cloud_fs.set_dropbox(Some(db_fs));
-                }
-
-                self.cloud_fs.dropbox().ok_or_else(|| {
-                    AppError::DropboxError("Dropbox is not configured or not logged in".to_string())
-                })
-            }
-            VirtualPath::Box { .. } => {
-                if self.cloud_fs.box_storage().is_none()
-                    && let Some(auth) = self.box_auth_service.as_ref()
-                    && auth.is_authenticated()?
-                {
-                    let box_fs: Arc<dyn FileSystem> = Arc::new(
-                        crate::infrastructure::box_filesystem::BoxFileSystem::new(auth.clone()),
-                    );
-                    self.cloud_fs.set_box_storage(Some(box_fs));
-                }
-
-                self.cloud_fs.box_storage().ok_or_else(|| {
-                    AppError::BoxError("Box is not configured or not logged in".to_string())
-                })
-            }
-
-            VirtualPath::OneDrive { url } => {
-                // URL でビジネス / 個人を判別する
-                // 個人: onedrive.live.com, 1drv.ms（個人用短縮共有リンク）
-                // ビジネス: {tenant}-my.sharepoint.com
-                let is_personal = url.contains("onedrive.live.com") || url.contains("1drv.ms");
-
-                if is_personal {
-                    if self.cloud_fs.onedrive_personal().is_none()
-                        && let Some(auth) = self.onedrive_personal_auth_service.as_ref()
-                        && auth.is_authenticated()?
-                    {
-                        let odp_fs: Arc<dyn FileSystem> = Arc::new(
-                            crate::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
-                                auth.clone(),
-                                crate::infrastructure::onedrive_filesystem::OneDriveType::Personal,
-                            ),
-                        );
-                        self.cloud_fs.set_onedrive_personal(Some(odp_fs));
-                    }
-                    self.cloud_fs.onedrive_personal().ok_or_else(|| {
-                        AppError::OneDriveError(
-                            "OneDrive Personal is not configured or not logged in".to_string(),
-                        )
-                    })
-                } else {
-                    if self.cloud_fs.onedrive_business().is_none()
-                        && let Some(auth) = self.onedrive_business_auth_service.as_ref()
-                        && auth.is_authenticated()?
-                    {
-                        let odb_fs: Arc<dyn FileSystem> = Arc::new(
-                            crate::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
-                                auth.clone(),
-                                crate::infrastructure::onedrive_filesystem::OneDriveType::Business,
-                            ),
-                        );
-                        self.cloud_fs.set_onedrive_business(Some(odb_fs));
-                    }
-                    self.cloud_fs.onedrive_business().ok_or_else(|| {
-                        AppError::OneDriveError(
-                            "OneDrive for Business is not configured or not logged in".to_string(),
-                        )
-                    })
-                }
+        let ctx = ResolveContext {
+            current_fs,
+            current_path,
+        };
+        for provider in &self.providers {
+            if provider.supports(path) {
+                return provider.resolve(path, &ctx);
             }
         }
+        Err(AppError::InvalidPath(format!(
+            "No scheme provider for path: {}",
+            path.to_string_lossy()
+        )))
     }
 
     // ─── テスト用インジェクション ────────────────────────────────────────────
@@ -372,27 +112,6 @@ impl FileSystemRouter {
     }
 }
 
-/// 読み取りストリームの全バイトを、一時ディレクトリ内に `file_name` の名前で書き出し、
-/// `(ディレクトリ guard, 書き出したファイルパス)` を返す。
-///
-/// アーカイブ provider の多くは `Seek` 可能な実体ファイルを要求し、tar/gz 系は
-/// パスの拡張子から decoder を判定するため、元のファイル名（拡張子）を保持する必要がある。
-/// `tempfile::NamedTempFile` は名前にランダム文字列が混ざり拡張子を保持できないため、
-/// 一時ディレクトリを作りその中へ元の名前そのままで書き出す。
-fn spill_to_temp(
-    reader: &mut Box<dyn std::io::Read + Send>,
-    file_name: &std::ffi::OsStr,
-) -> Result<(tempfile::TempDir, PathBuf), AppError> {
-    let dir = tempfile::tempdir()
-        .map_err(|e| AppError::ArchiveError(format!("一時ディレクトリの作成に失敗: {e}")))?;
-    let file_path = dir.path().join(file_name);
-    let mut out = std::fs::File::create(&file_path)
-        .map_err(|e| AppError::ArchiveError(format!("一時ファイルの作成に失敗: {e}")))?;
-    std::io::copy(reader, &mut out)
-        .map_err(|e| AppError::ArchiveError(format!("内側アーカイブの展開に失敗: {e}")))?;
-    Ok((dir, file_path))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +120,7 @@ mod tests {
     };
     use crate::tests::mocks::archive_mock::{MockArchiveProvider, MockFactory};
     use crate::tests::mocks::file_system_mock::MockFileSystem;
+    use std::path::{Path, PathBuf};
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime};
 
@@ -557,6 +277,42 @@ mod tests {
         // ConfigStore 未投入＝既定設定（全サービス無効、#639）は空リスティング。
         let items = collect_directory(result.as_ref(), Path::new("cloud://")).unwrap();
         assert!(items.is_empty());
+    }
+
+    // ─── クラウド疑似ルート（#608 / #609） ────────────────────────────────
+    // これらは `Physical` の特殊文字列で、キャッチオールの Local より前に評価される
+    // （レジストリの先頭一致）。Local へフォールバックせず専用の疑似 FS が返ることを確認する。
+
+    #[test]
+    fn onedrive_root_returns_pseudo_fs_not_local() {
+        use crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH;
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        let path = VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH));
+        let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
+        // Local フォールバックではなく OneDrive ルート疑似 FS が返る。
+        assert!(!Arc::ptr_eq(&result, &local));
+    }
+
+    #[test]
+    fn sharepoint_root_returns_pseudo_fs_not_local() {
+        use crate::infrastructure::sharepoint_root_filesystem::{
+            SHAREPOINT_ROOT_PATH, SHAREPOINT_SITE_PREFIX,
+        };
+        let mut router = make_router(None);
+        let local = router.local_fs();
+        // トップノードとサイトノード（`sharepoint-site://{url}`）の両方を確認する。
+        for p in [
+            SHAREPOINT_ROOT_PATH.to_string(),
+            format!("{SHAREPOINT_SITE_PREFIX}https://contoso.sharepoint.com/sites/Team"),
+        ] {
+            let path = VirtualPath::Physical(PathBuf::from(&p));
+            let result = router.resolve(&path, &local, &dummy_physical()).unwrap();
+            assert!(
+                !Arc::ptr_eq(&result, &local),
+                "{p} は疑似 FS に解決されるべき"
+            );
+        }
     }
 
     // ─── Shell ────────────────────────────────────────────────────────────
