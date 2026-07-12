@@ -20,47 +20,46 @@ All work must be Issue-based. **Direct commits or pushes to `main` are prohibite
 
 | Skill | When | What it does |
 | --- | --- | --- |
-| `/start-issue <number>` | Start of task | Fetch Issue and create a work **worktree** (+ branch) |
+| `/start-issue <number>` | Start of task | Fetch Issue and `EnterWorktree` into a work worktree — this session continues there |
 | `/checkpoint` | At each code milestone | `cargo check` → local commit (no push) |
 | `/send-pr` | Task complete | Full CI (fmt/check/clippy/test) → push → open PR |
-| `/merge-pr` | After review | Squash-merge → update `main` (worktree removal is delegated — see below) |
-| `/worktrees` | After `/merge-pr`, and for housekeeping | Remove the finished worktree / clean up stale ones |
+| `/merge-pr` | After review | Squash-merge → `ExitWorktree` (remove) → update `main` — all in the same session |
+| `/worktrees` | Housekeeping | Clean up stale/leftover worktrees only |
 
-Branch naming: `claude/<issue-number>-<short-description>` (e.g. `claude/163-progress-fix`)
+Worktree naming: pass `<issue-number>-<short-description>` as the `EnterWorktree` name (e.g. `163-progress-fix`); the harness creates it under `.claude/worktrees/` on branch `worktree-<issue-number>-<short-description>` (e.g. `worktree-163-progress-fix`), branched from the latest `origin/main`.
 
 ### Finishing a task
 
-A worktree session cannot delete its own worktree: on Windows a directory that is a process's
-current directory cannot be removed, and the VSCode window holding the worktree open (extension
-host + the Claude Code process it spawned) keeps that lock no matter how the shell `cd`s away.
-`git worktree remove` therefore deletes the contents and then fails on the root directory,
-leaving an empty stub behind.
+The whole task runs in one session. `/merge-pr` squash-merges the PR, then `ExitWorktree`
+returns this session to the original directory (`nextfiler/`, on `main`) and removes the worktree
+and its branch. The harness restores the working directory *before* deleting, so removal succeeds
+even on Windows — there is no VSCode-style lock on the current directory. `/merge-pr` then
+fast-forwards `main`.
 
-So finishing a task takes three steps:
+No separate window and no follow-up `/worktrees clean` are needed. `/worktrees` only cleans up
+worktrees left behind by a crashed session or a `keep`-exit.
 
-1. `/merge-pr` in the worktree session — squash-merges the PR and updates `main`.
-2. Close that VSCode window.
-3. `/worktrees clean` in the main `nextfiler/` window — removes the worktree and its local branch.
+### Parallel work (worktrees)
 
-### Parallel work (git worktrees)
-
-Multiple issues run concurrently, each in its own git worktree so separate
-Claude Code sessions never disturb each other's tree or build.
+Multiple issues run concurrently, each in its own session and its own harness-managed worktree, so
+separate Claude Code sessions never disturb each other's tree or build.
 
 ```text
-C:/home/workspace/project/
-├── nextfiler/                 # main worktree — stays on `main` (hub for /worktrees & review)
-└── nextfiler-wt/              # work worktrees, one per issue
-    ├── 664-section-spec/      # branch claude/664-section-spec
-    └── 670-ui-modernization/  # branch claude/670-ui-modernization
+nextfiler/                          # main worktree — stays on `main`; launch point for new sessions
+└── .claude/worktrees/              # work worktrees, one per issue (git-excluded, harness-managed)
+    ├── 664-section-spec/           # branch worktree-664-section-spec
+    └── 670-ui-modernization/       # branch worktree-670-ui-modernization
 ```
 
-- One issue = one worktree = one session. Open a new session in the worktree
-  path reported by `/start-issue` and work there.
-- Never touch the main `nextfiler/` tree for feature work; keep it on `main`.
+- One issue = one worktree = one session. `/start-issue` runs `EnterWorktree` and this same
+  session works inside the worktree; `/merge-pr` runs `ExitWorktree` to leave and remove it.
+- Start each new session in `nextfiler/` (on `main`); it stays on `main` and never holds feature
+  work directly. To run issues in parallel, open a separate session per issue.
 - Each worktree has its **own `target/`**, so builds/tests run in parallel with
   no cargo lock contention (do **not** set `CARGO_TARGET_DIR`). The cost is disk
   and a cold first compile per worktree.
+- `.claude/worktrees/` is git-excluded (via `.git/info/exclude`), so worktrees never appear in
+  `main`'s `git status`.
 - `main`-commit/push is blocked by a `PreToolUse` hook defined in the user-level
   `~/.claude/settings.json`. It is cwd-relative, so it applies in every worktree
   (and every repo) based on the current branch.

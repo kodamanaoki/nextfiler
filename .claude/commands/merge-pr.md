@@ -1,39 +1,25 @@
-PRをSquash Mergeし、mainを更新して、作業 worktree の撤去手順を案内します。
+PRをSquash Mergeし、mainを更新し、作業 worktree をこのセッションのまま撤去します。
 
-このスキルは作業 worktree の中から実行されることを想定しています。
-**worktree の撤去そのものはこのセッションでは行いません。** Windows では、あるディレクトリが
-プロセスのカレントディレクトリになっている間そのディレクトリを削除できません。作業 worktree を
-開いている VSCode ウィンドウ（拡張ホストと、そこから起動された Claude Code プロセス）が
-worktree ルートを cwd として掴んでいるため、シェルで `cd` しても解放されず、
-`git worktree remove` はファイルを消したあとルートディレクトリの削除で必ず失敗します。
-
-撤去はウィンドウを閉じたあと、メインの `nextfiler/` ウィンドウで `/worktrees clean` から行います。
+このスキルは作業 worktree の中（`EnterWorktree` で入ったセッション）から実行されることを想定しています。デスクトップアプリの `ExitWorktree` は、削除前にセッションの作業ディレクトリを元の場所へ戻してから worktree を消すため、**このセッション内でマージから撤去まで完結**できます（VSCode 運用時のようなディレクトリロックは起きません）。
 
 以下の手順を実行してください：
 
 ## ステップ1: ブランチ確認
 
 `git rev-parse --abbrev-ref HEAD` で現在のブランチを確認する。
-mainブランチの場合は **即座に停止** し、「作業ブランチ（worktree）で実行してください」と報告する。
+`main` ブランチの場合は **即座に停止** し、「作業 worktree（`EnterWorktree` で入ったセッション）で実行してください」と報告する。
 
-現在のブランチ名と、現在の worktree パス（`git rev-parse --show-toplevel`）を記録しておく。
+作業 worktree のブランチ名は `worktree-<番号>-<略称>` の形。記録しておく。
 
-## ステップ2: メイン worktree パスの取得
-
-```bash
-git worktree list --porcelain
-```
-
-最初の `worktree ...` エントリがメイン worktree（`nextfiler/`、main常駐）。そのパスを記録する。
-
-## ステップ3: PR状態確認
+## ステップ2: PR状態確認
 
 ```bash
 gh pr view --json number,title,state,mergeable,statusCheckRollup
 ```
 
 - PRが存在しない場合は停止し、「このブランチにはPRがありません。/send-pr を先に実行してください」と報告する。
-- PRが既にmerged/closedの場合は、マージはスキップしてステップ5（後片付け）へ進む。
+- PRの `state` が `MERGED` の場合は、マージをスキップしてステップ4（撤去）へ進む（作業内容は main に取り込まれているため撤去して安全）。
+- PRの `state` が `CLOSED`（未マージのままクローズ）の場合は **即座に停止** する。この worktree の作業コミットはどこにもマージされておらず、ステップ4の撤去（`ExitWorktree(remove, discard_changes:true)`）はそれを失わせる（リモートブランチが既に削除されていれば復元不能）。マージし直すのか、worktree を保存（`ExitWorktree(keep)`）するのか、撤去してよいのかをユーザーに確認し、指示を仰ぐ。**確認なしに撤去しない。**
 - `mergeable` が `UNKNOWN` の場合は、GitHub側がマージ可否を非同期に計算中。少し待ってから
   `gh pr view --json mergeable -q .mergeable` で再取得する。数回試しても `UNKNOWN` のままなら
   判定できない旨をユーザーに報告し、続行するか確認する。
@@ -50,50 +36,44 @@ gh pr view --json number,title,state,mergeable,statusCheckRollup
   - CIが失敗している場合は「CIが失敗しています。続行しますか？（使用量制限による失敗の場合はスキップ可）」とユーザーに確認を求める。
   - ユーザーが続行しない場合は停止する。
 
-## ステップ4: Squash Merge
+## ステップ3: Squash Merge
 
 ```bash
 gh pr merge --squash
 ```
 
 `--delete-branch` は **付けない**。作業 worktree から実行すると `gh` がローカルの `main` を
-チェックアウトし直そうとし、`main` はメイン worktree が占有しているため
+チェックアウトし直そうとし、`main` はメイン worktree（`nextfiler/`）が占有しているため
 `fatal: 'main' is already used by worktree at ...` で必ず失敗する。
-リモートブランチはGitHubがマージ時に自動削除する（`delete_branch_on_merge: true`）。ローカルブランチの削除はステップ6で行う。
+リモートブランチはGitHubがマージ時に自動削除する（`delete_branch_on_merge: true`）。ローカルブランチはステップ4の `ExitWorktree` が削除する。
 
 失敗した場合は **即座に停止** し、エラー内容を報告する。
 
-## ステップ5: メイン worktree の main を更新
+## ステップ4: worktree を撤去（同一セッションで）
 
-ステップ2で記録したメイン worktree パスへ移動し、mainを更新する：
+`ExitWorktree` ツールを `action: "remove"`、`discard_changes: true` で呼ぶ。
+
+- これでセッションの作業ディレクトリが**元のディレクトリ（メインの `nextfiler/`、main常駐）へ戻り**、そのうえで worktree ディレクトリとローカルブランチ `worktree-<番号>-<略称>` が削除される。
+- `discard_changes: true` が必要な理由: squash merge はコミットを作り直すため、作業ブランチのコミットは `main` 上に存在せず「元ブランチに無いコミット」と判定される。既にマージ済みなので破棄して問題ない。もし想定外の未コミット変更が理由で拒否された場合は、内容を確認しユーザーに諮ってから再実行する。
+- リモートブランチの削除は不要（マージ時にGitHubが自動削除）。
+
+## ステップ5: mainを更新
+
+`ExitWorktree` で `nextfiler/`（main）に戻っているので、mainを最新化する：
 
 ```bash
-cd <メインworktreeパス>
 git checkout main
 git pull --ff-only
 ```
 
-これはファイル削除を伴わないため、作業 worktree のセッションからでも安全に実行できる。
+これはファイル削除を伴わないため安全。
 
-## ステップ6: 撤去はしない
-
-**`git worktree remove` も `git branch -D` もこのセッションでは実行しない。**
-
-- `git worktree remove` は上述のとおりルートディレクトリの削除で失敗し、空ディレクトリの残骸を残す。
-- `git branch -D <作業ブランチ名>` は、そのブランチが作業 worktree にチェックアウトされたままなので
-  `Cannot delete branch ... checked out at ...` で失敗する。
-
-リモートブランチの削除は不要。このリポジトリは `delete_branch_on_merge: true` のため、マージ時にGitHubが自動削除する。
-
-## ステップ7: 完了報告と撤去手順の案内
+## ステップ6: 完了報告
 
 以下を報告する：
 
 - マージしたPR番号・タイトル
-- メイン worktree の main の最新コミット
-- **残っている作業 worktree のパスとブランチ名**
+- 更新後の main の最新コミット
+- 撤去した worktree のパス（`.claude/worktrees/<番号>-<略称>`）とブランチ名
 
-そのうえで、次の 2 ステップを案内する：
-
-1. この VSCode ウィンドウ（作業 worktree）を閉じる。
-2. メインの `nextfiler/` ウィンドウで `/worktrees clean` を実行し、worktree とローカルブランチを撤去する。
+**別ウィンドウを閉じる操作や `/worktrees clean` は不要**（このセッションで撤去まで完了している）。
