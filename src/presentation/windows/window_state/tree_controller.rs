@@ -1029,31 +1029,40 @@ impl TreeController {
     /// 非再帰（`bWatchSubtree=FALSE`）で監視し、その直下の作成/削除/リネームを検知する。
     /// 不要になった監視（折りたたみ・別ルート移動）は `Drop` で停止し、新たに展開された
     /// ノードには監視を張る。`sync_tree_with_current_path`（URL 追従）と展開完了から呼ぶ。
+    /// 現在のツリー状態から「張るべきローカルディレクトリ監視の対象パス集合」を算出する
+    /// （[`Self::reconcile_tree_watchers`] の判定ロジックの純粋関数版, #701）。
+    ///
+    /// 対象は「可視ツリー上に存在し（全祖先が展開済み）かつ展開中」の実ローカルディレクトリのみ。
+    /// 親を折りたたむとモデルは子孫の expanded フラグを保持したまま不可視化するため、
+    /// `is_node_expanded` だけでは折りたたんだサブツリー配下の監視が残る。`is_node_visible` で
+    /// 可視ツリー上に限定して不要監視を除く。疑似 Physical パス（`sharepoint-root://` 等）は
+    /// `is_absolute()==false` で、クラウド `VirtualPath` は Physical でないため除外される。
+    /// ビュー無しのときは空集合。
+    fn desired_tree_watch_paths(state: &WindowState) -> std::collections::HashSet<PathBuf> {
+        let Some(tv) = &state.ui.tree_view_state.view else {
+            return std::collections::HashSet::new();
+        };
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .iter()
+            .filter(|(node, vpath)| {
+                matches!(vpath, VirtualPath::Physical(p) if p.is_absolute())
+                    && tv.is_node_visible(**node)
+                    && tv.is_node_expanded(**node)
+            })
+            .filter_map(|(_, vpath)| vpath.as_physical_path().cloned())
+            .collect()
+    }
+
     pub fn reconcile_tree_watchers(state: &mut WindowState, window: HWND) {
         // 望ましい監視対象パスを収集する。ビュー無しなら全停止。
-        let desired: std::collections::HashSet<PathBuf> = {
-            let Some(tv) = &state.ui.tree_view_state.view else {
-                state.ui.tree_watch.watchers.clear();
-                return;
-            };
-            state
-                .ui
-                .tree_view_state
-                .item_map
-                .iter()
-                .filter(|(node, vpath)| {
-                    // 「可視ツリー上に存在し（全祖先が展開済み）かつ展開中」の実ローカル
-                    // ディレクトリのみ。親を折りたたむとモデルは子孫の expanded フラグを保持した
-                    // まま不可視化するため、is_node_expanded だけでは折りたたんだサブツリー配下の
-                    // 監視が残る。is_node_visible で可視ツリー上に限定して不要監視を停止する。
-                    // 疑似 Physical パス（sharepoint-root:// 等）は is_absolute=false で除外。
-                    matches!(vpath, VirtualPath::Physical(p) if p.is_absolute())
-                        && tv.is_node_visible(**node)
-                        && tv.is_node_expanded(**node)
-                })
-                .filter_map(|(_, vpath)| vpath.as_physical_path().cloned())
-                .collect()
-        };
+        if state.ui.tree_view_state.view.is_none() {
+            state.ui.tree_watch.watchers.clear();
+            return;
+        }
+        let desired = Self::desired_tree_watch_paths(state);
 
         // 不要になった監視を停止（Drop でスレッド終了）。
         state
@@ -1961,5 +1970,579 @@ impl TreeController {
         let tv = state.ui.tree_view_state.view.as_ref()?;
         let node = tv.selected_node()?;
         state.ui.tree_view_state.item_map.get(&node).cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! ツリー監視差分適用（#549 の `apply_tree_fs_events_for_dir`）と、監視対象集合の算出
+    //! （`desired_tree_watch_paths`, #701 で抽出）を検証する。
+    //!
+    //! ステートフルな [`MockTreeView`](crate::tests::mocks::MockTreeView)（実データ構造
+    //! `TreeItemModel` 裏打ち）と [`MockFileSystem`] を組み合わせ、HWND / 実 watcher に依存せず
+    //! 差分適用ロジックを end-to-end で回す。`job_manager` は `None`（非同期ロール解決は投入
+    //! されず素通り）。
+    use super::*;
+    use crate::domain::archive_provider::ArchiveFileSystemFactory;
+    use crate::domain::file_system::{FileItem, FileType};
+    use crate::domain::virtual_path::VirtualPath;
+    use crate::infrastructure::directory_watcher::FsEvent;
+    use crate::presentation::components::pane::Pane;
+    use crate::presentation::theme::Theme;
+    use crate::presentation::windows::window_state::UIState;
+    use crate::presentation::windows::window_state::layout_state::LayoutState;
+    use crate::presentation::windows::window_state::pane_manager::PaneManager;
+    use crate::presentation::windows::window_state::search_state::SearchState;
+    use crate::presentation::windows::window_state::state::WindowServices;
+    use crate::presentation::windows::window_state::theme_state::ThemeState;
+    use crate::presentation::windows::window_state::tree_view_state::TreeViewState;
+    use crate::presentation::windows::window_state::ui_components::UIComponents;
+    use crate::tests::mocks::{
+        CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
+        MockTreeView, MockViewFactory,
+    };
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    /// ディレクトリの `FileItem`（表示名 = パス末尾コンポーネント）。
+    fn dir_item(path: &str) -> FileItem {
+        FileItem::new(
+            leaf_name(path),
+            PathBuf::from(path),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        )
+    }
+
+    fn leaf_name(path: &str) -> String {
+        Path::new(path)
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string())
+    }
+
+    /// pane_controller のテストヘルパーに倣った最小 `WindowState`。ツリービューは未設定
+    /// （`view = None`）。`job_manager` は `None`。返す `Arc<MockFileSystem>` は `services` /
+    /// `pane` と同一インスタンスなので、`mark_as_dir` などで `get_item` 応答を制御できる。
+    fn create_test_state() -> (WindowState, Arc<MockFileSystem>) {
+        let fs = Arc::new(MockFileSystem::new(vec![]));
+        let history_manager = Arc::new(crate::application::history_manager::HistoryManager::new());
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        let dialog_service = Arc::new(MockDialogService::new());
+        let view_factory = Arc::new(MockViewFactory);
+        let archive_factory = Box::new(MockFactory {});
+        let cloud_fs = Arc::new(crate::application::navigator::CloudFileSystems::new());
+
+        let pane = Pane::new(
+            VirtualPath::from_physical(PathBuf::from("C:\\")),
+            fs.clone(),
+            fs.clone(),
+            cloud_fs.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            archive_factory.clone_box(),
+            Vec::new(),
+        );
+
+        let state = WindowState {
+            ui: UIState {
+                pane_manager: PaneManager::new(pane),
+                tree_view_state: TreeViewState::default(),
+                layout_state: LayoutState::default(),
+                ui_components: UIComponents::default(),
+                theme_state: ThemeState::new(Theme::new(&None)),
+                search_state: SearchState::default(),
+                processing_tasks_count: 0,
+                progress_dialog: None,
+                progress_dialog_job: None,
+                progress_dialog_shown: false,
+                current_op_label: None,
+                pending_op_labels: Default::default(),
+                last_focused_hwnd: None,
+                toast_manager: None,
+                roles_updater: crate::application::roles_updater::ViewportRolesUpdater::new(),
+                panels: Vec::new(),
+                dir_watchers: Vec::new(),
+                tree_watch: Default::default(),
+                undo: Default::default(),
+            },
+            services: WindowServices {
+                job_manager: None,
+                auth_service: None,
+                onedrive_business_auth_service: None,
+                onedrive_personal_auth_service: None,
+                google_drive_auth_service: None,
+                history_manager,
+                registered_folder_manager: Arc::new(
+                    crate::application::registered_folder_manager::RegisteredFolderManager::new(),
+                ),
+                config_repository: None,
+                file_system: fs.clone(),
+                shell_fs: fs.clone(),
+                cloud_fs,
+                dropbox_auth_service: None,
+                box_auth_service: None,
+                file_operation_notifier: notifier,
+                list_directory_notifier: Arc::new(
+                    crate::application::job_manager::NoopListDirectoryNotifier,
+                ),
+                tree_expansion_notifier: Arc::new(
+                    crate::application::job_manager::NoopTreeExpansionNotifier,
+                ),
+                role_resolved_notifier: Arc::new(
+                    crate::application::job_manager::NoopRoleResolvedNotifier,
+                ),
+                sort_done_notifier: Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+                role_resolver: Arc::new(crate::application::roles_updater::DefaultRoleResolver),
+                archive_factory,
+                archive_providers: Vec::new(),
+                dialog_service,
+                view_factory,
+            },
+        };
+        (state, fs)
+    }
+
+    /// `roots`（`(item_map に登録する VirtualPath, ツリーへ積む FileItem)` 列）でツリービューを
+    /// 据え、各ルートの node→VirtualPath を登録する。ルートハンドルは入力順で返る。
+    fn install_view(
+        state: &mut WindowState,
+        roots: Vec<(VirtualPath, FileItem)>,
+    ) -> Vec<NodeHandle> {
+        let items: Vec<FileItem> = roots.iter().map(|(_, it)| it.clone()).collect();
+        let view = Box::new(MockTreeView::new(items));
+        let handles = view.root_nodes();
+        for ((vpath, _), &h) in roots.iter().zip(&handles) {
+            state.ui.tree_view_state.item_map.insert(h, vpath.clone());
+        }
+        state.ui.tree_view_state.view = Some(view);
+        handles
+    }
+
+    /// `parent` を展開し `children` を取り付け（＝ロード済みにし）、各子の node→VirtualPath を
+    /// 登録する。取り付けた子ハンドルを入力順で返す。
+    fn expand_and_load(
+        state: &mut WindowState,
+        parent: NodeHandle,
+        children: Vec<FileItem>,
+    ) -> Vec<NodeHandle> {
+        let handles = {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.expand_node(parent);
+            tv.set_children(parent, children.clone())
+        };
+        for (&h, item) in handles.iter().zip(&children) {
+            let vp = VirtualPath::from_string(&item.path.to_string_lossy());
+            state.ui.tree_view_state.item_map.insert(h, vp);
+        }
+        handles
+    }
+
+    /// `C:\p` を展開・ロード済みルートにし、`child_items` を子として取り付けた状態を用意する。
+    /// 返り値: `(state, fs, parent ハンドル, 子ハンドル列)`。
+    fn parent_with_children(
+        child_items: Vec<FileItem>,
+    ) -> (
+        WindowState,
+        Arc<MockFileSystem>,
+        NodeHandle,
+        Vec<NodeHandle>,
+    ) {
+        let (mut state, fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string("C:\\p"), dir_item("C:\\p"))],
+        );
+        let parent = roots[0];
+        let kids = expand_and_load(&mut state, parent, child_items);
+        (state, fs, parent, kids)
+    }
+
+    /// `parent` 直下の表示順の子表示名を返す。
+    fn child_names(state: &WindowState, parent: NodeHandle) -> Vec<String> {
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        tv.node_children(parent)
+            .into_iter()
+            .filter_map(|c| tv.node_text(c))
+            .collect()
+    }
+
+    fn apply(state: &mut WindowState, dir: &str, events: Vec<FsEvent>) -> (bool, Vec<PathBuf>) {
+        let mut refreshed = Vec::new();
+        let changed = TreeController::apply_tree_fs_events_for_dir(
+            state,
+            Path::new(dir),
+            events,
+            &mut refreshed,
+        );
+        (changed, refreshed)
+    }
+
+    // ---- apply_tree_fs_events_for_dir: Added -------------------------------
+
+    #[test]
+    fn added_new_directory_is_inserted() {
+        let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        fs.mark_as_dir(PathBuf::from("C:\\p\\b"));
+
+        let (changed, refreshed) = apply(&mut state, "C:\\p", vec![FsEvent::Added("b".into())]);
+
+        assert!(changed);
+        assert!(
+            refreshed.is_empty(),
+            "差分適用のみ。フォールバック refresh は起きない"
+        );
+        assert_eq!(child_names(&state, parent), vec!["a", "b"]);
+        // 挿入子の node→VirtualPath が登録される。
+        let inserted = TreeController::find_tree_child_by_name(&state, parent, "b").unwrap();
+        assert_eq!(
+            state.ui.tree_view_state.item_map.get(&inserted),
+            Some(&VirtualPath::from_string("C:\\p\\b"))
+        );
+    }
+
+    #[test]
+    fn added_file_is_ignored() {
+        let (mut state, _fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        // "f.txt" は mark_as_dir しない → get_item はファイル扱い → ツリー非表示。
+        let (changed, refreshed) = apply(&mut state, "C:\\p", vec![FsEvent::Added("f.txt".into())]);
+
+        assert!(!changed);
+        assert!(refreshed.is_empty());
+        assert_eq!(child_names(&state, parent), vec!["a"]);
+    }
+
+    #[test]
+    fn added_existing_directory_is_not_duplicated() {
+        let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        fs.mark_as_dir(PathBuf::from("C:\\p\\a"));
+
+        let (changed, _) = apply(&mut state, "C:\\p", vec![FsEvent::Added("a".into())]);
+
+        assert!(!changed);
+        assert_eq!(child_names(&state, parent), vec!["a"]);
+    }
+
+    #[test]
+    fn added_stat_failure_falls_back_to_refresh() {
+        let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        // get_item を失敗させる（直後に消えた等）。refresh の collect_directory も失敗し空になる。
+        fs.set_should_fail(true);
+
+        let (changed, refreshed) = apply(&mut state, "C:\\p", vec![FsEvent::Added("b".into())]);
+
+        assert!(changed);
+        assert_eq!(refreshed, vec![PathBuf::from("C:\\p")]);
+        assert!(child_names(&state, parent).is_empty());
+    }
+
+    // ---- apply_tree_fs_events_for_dir: Removed -----------------------------
+
+    #[test]
+    fn removed_existing_directory_is_dropped() {
+        let (mut state, _fs, parent, kids) =
+            parent_with_children(vec![dir_item("C:\\p\\a"), dir_item("C:\\p\\b")]);
+        let removed_handle = kids[0]; // "a"（入力順ハンドル）
+
+        let (changed, refreshed) = apply(&mut state, "C:\\p", vec![FsEvent::Removed("a".into())]);
+
+        assert!(changed);
+        assert!(refreshed.is_empty());
+        assert_eq!(child_names(&state, parent), vec!["b"]);
+        // 除去された子の bookkeeping が掃除される。
+        assert!(
+            !state
+                .ui
+                .tree_view_state
+                .item_map
+                .contains_key(&removed_handle)
+        );
+    }
+
+    #[test]
+    fn removed_unknown_name_is_noop() {
+        let (mut state, _fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+
+        let (changed, _) = apply(&mut state, "C:\\p", vec![FsEvent::Removed("zzz".into())]);
+
+        assert!(!changed);
+        assert_eq!(child_names(&state, parent), vec!["a"]);
+    }
+
+    // ---- apply_tree_fs_events_for_dir: Renamed -----------------------------
+
+    #[test]
+    fn renamed_unloaded_directory_is_updated_in_place() {
+        let (mut state, fs, parent, kids) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        let child = kids[0];
+        fs.mark_as_dir(PathBuf::from("C:\\p\\b"));
+
+        let (changed, refreshed) = apply(
+            &mut state,
+            "C:\\p",
+            vec![FsEvent::Renamed {
+                old_name: "a".into(),
+                new_name: "b".into(),
+            }],
+        );
+
+        assert!(changed);
+        assert!(
+            refreshed.is_empty(),
+            "未ロードなので差分 update。refresh は起きない"
+        );
+        assert_eq!(child_names(&state, parent), vec!["b"]);
+        // ハンドルは不変・item_map は新パスへ更新。
+        assert_eq!(
+            state.ui.tree_view_state.item_map.get(&child),
+            Some(&VirtualPath::from_string("C:\\p\\b"))
+        );
+    }
+
+    #[test]
+    fn renamed_loaded_subtree_falls_back_to_refresh() {
+        let (mut state, fs, parent, kids) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        let child = kids[0];
+        // 子 "a" をロード済み（孫あり）にする → リネームはフォールバック refresh になる。
+        expand_and_load(&mut state, child, vec![dir_item("C:\\p\\a\\g")]);
+        // refresh 後の再列挙で "b" を返す。
+        fs.set_directory_listing(PathBuf::from("C:\\p"), vec![dir_item("C:\\p\\b")]);
+
+        let (changed, refreshed) = apply(
+            &mut state,
+            "C:\\p",
+            vec![FsEvent::Renamed {
+                old_name: "a".into(),
+                new_name: "b".into(),
+            }],
+        );
+
+        assert!(changed);
+        assert_eq!(refreshed, vec![PathBuf::from("C:\\p")]);
+        assert_eq!(child_names(&state, parent), vec!["b"]);
+    }
+
+    #[test]
+    fn renamed_directory_to_file_removes_node() {
+        let (mut state, _fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        // "b" は mark_as_dir しない → 新名はファイル → 旧ディレクトリノードを外す。
+
+        let (changed, refreshed) = apply(
+            &mut state,
+            "C:\\p",
+            vec![FsEvent::Renamed {
+                old_name: "a".into(),
+                new_name: "b".into(),
+            }],
+        );
+
+        assert!(changed);
+        assert!(refreshed.is_empty());
+        assert!(child_names(&state, parent).is_empty());
+    }
+
+    #[test]
+    fn renamed_from_untracked_to_directory_inserts_node() {
+        let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        // 旧名 "x" はツリーに無い（元々ファイル/未表示）。新名 "b" はディレクトリ → 追加。
+        fs.mark_as_dir(PathBuf::from("C:\\p\\b"));
+
+        let (changed, _) = apply(
+            &mut state,
+            "C:\\p",
+            vec![FsEvent::Renamed {
+                old_name: "x".into(),
+                new_name: "b".into(),
+            }],
+        );
+
+        assert!(changed);
+        assert_eq!(child_names(&state, parent), vec!["a", "b"]);
+    }
+
+    // ---- apply_tree_fs_events_for_dir: Overflow / Modified / ガード ---------
+
+    #[test]
+    fn overflow_falls_back_to_refresh() {
+        let (mut state, fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        fs.set_directory_listing(PathBuf::from("C:\\p"), vec![dir_item("C:\\p\\c")]);
+
+        let (changed, refreshed) = apply(&mut state, "C:\\p", vec![FsEvent::Overflow]);
+
+        assert!(changed);
+        assert_eq!(refreshed, vec![PathBuf::from("C:\\p")]);
+        assert_eq!(child_names(&state, parent), vec!["c"]);
+    }
+
+    #[test]
+    fn modified_event_is_ignored() {
+        let (mut state, _fs, parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+
+        let (changed, refreshed) = apply(&mut state, "C:\\p", vec![FsEvent::Modified("a".into())]);
+
+        assert!(!changed);
+        assert!(refreshed.is_empty());
+        assert_eq!(child_names(&state, parent), vec!["a"]);
+    }
+
+    #[test]
+    fn unexpanded_parent_is_noop() {
+        // 親をロード済みにするが展開しない → ready=false で何もしない。
+        let (mut state, fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string("C:\\p"), dir_item("C:\\p"))],
+        );
+        let parent = roots[0];
+        // set_children でロード済みにするが expand しない。
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.set_children(parent, vec![dir_item("C:\\p\\a")]);
+        }
+        fs.mark_as_dir(PathBuf::from("C:\\p\\b"));
+
+        let (changed, refreshed) = apply(&mut state, "C:\\p", vec![FsEvent::Added("b".into())]);
+
+        assert!(!changed);
+        assert!(refreshed.is_empty());
+        assert_eq!(child_names(&state, parent), vec!["a"]);
+    }
+
+    #[test]
+    fn unknown_directory_is_noop() {
+        let (mut state, fs, _parent, _) = parent_with_children(vec![dir_item("C:\\p\\a")]);
+        fs.mark_as_dir(PathBuf::from("C:\\other\\b"));
+
+        // item_map に無いディレクトリ → 親ノードが見つからず false。
+        let (changed, refreshed) = apply(&mut state, "C:\\other", vec![FsEvent::Added("b".into())]);
+
+        assert!(!changed);
+        assert!(refreshed.is_empty());
+    }
+
+    #[test]
+    fn multiple_events_apply_in_one_batch() {
+        let (mut state, fs, parent, _) =
+            parent_with_children(vec![dir_item("C:\\p\\a"), dir_item("C:\\p\\keep")]);
+        fs.mark_as_dir(PathBuf::from("C:\\p\\b"));
+
+        let (changed, refreshed) = apply(
+            &mut state,
+            "C:\\p",
+            vec![
+                FsEvent::Added("b".into()),
+                FsEvent::Removed("a".into()),
+                FsEvent::Modified("keep".into()),
+            ],
+        );
+
+        assert!(changed);
+        assert!(refreshed.is_empty());
+        assert_eq!(child_names(&state, parent), vec!["b", "keep"]);
+    }
+
+    // ---- desired_tree_watch_paths -----------------------------------------
+
+    #[test]
+    fn desired_includes_expanded_visible_local_dir() {
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string("C:\\p"), dir_item("C:\\p"))],
+        );
+        expand_and_load(&mut state, roots[0], vec![dir_item("C:\\p\\a")]);
+
+        let desired = TreeController::desired_tree_watch_paths(&state);
+        assert!(desired.contains(&PathBuf::from("C:\\p")));
+    }
+
+    #[test]
+    fn desired_excludes_collapsed_node() {
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string("C:\\p"), dir_item("C:\\p"))],
+        );
+        // ロード済みだが折りたたみ（未展開）→ 監視対象外。
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.set_children(roots[0], vec![dir_item("C:\\p\\a")]);
+        }
+
+        let desired = TreeController::desired_tree_watch_paths(&state);
+        assert!(desired.is_empty());
+    }
+
+    #[test]
+    fn desired_excludes_pseudo_and_cloud_roots() {
+        let (mut state, _fs) = create_test_state();
+        // 疑似 Physical（sharepoint-root://, is_absolute=false）とクラウド（GoogleDrive）は
+        // 展開・可視でも監視対象にしない。実絶対パスの "C:\\p" のみ対象。
+        let gd = VirtualPath::GoogleDrive {
+            segments: vec![("root".into(), "Google Drive".into())],
+        };
+        let gd_item = FileItem::new(
+            "Google Drive".into(),
+            gd.to_path_buf(),
+            FileType::Directory,
+            0,
+            None,
+            0,
+        );
+        let roots = install_view(
+            &mut state,
+            vec![
+                (VirtualPath::from_string("C:\\p"), dir_item("C:\\p")),
+                (
+                    VirtualPath::from_string(SHAREPOINT_ROOT_PATH),
+                    dir_item("sharepoint"),
+                ),
+                (gd, gd_item),
+            ],
+        );
+        for &r in &roots {
+            expand_and_load_marker(&mut state, r);
+        }
+
+        let desired = TreeController::desired_tree_watch_paths(&state);
+        assert_eq!(
+            desired,
+            std::collections::HashSet::from([PathBuf::from("C:\\p")])
+        );
+    }
+
+    #[test]
+    fn desired_excludes_invisible_descendant() {
+        let (mut state, _fs) = create_test_state();
+        let roots = install_view(
+            &mut state,
+            vec![(VirtualPath::from_string("C:\\p"), dir_item("C:\\p"))],
+        );
+        let parent = roots[0];
+        let kids = expand_and_load(&mut state, parent, vec![dir_item("C:\\p\\a")]);
+        // 子 a を展開・ロード（可視・展開中）。
+        expand_and_load(&mut state, kids[0], vec![dir_item("C:\\p\\a\\g")]);
+        // 親を折りたたむ → a は expanded フラグを保持したまま不可視になる。
+        {
+            let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+            tv.collapse_node(parent);
+        }
+
+        let desired = TreeController::desired_tree_watch_paths(&state);
+        // 親は折りたたみ（未展開）で対象外、子 a は不可視で対象外 → 空。
+        assert!(desired.is_empty());
+    }
+
+    /// ノードを展開しロード済みにする（子は 1 件のダミー）。監視対象集合テスト用。
+    fn expand_and_load_marker(state: &mut WindowState, node: NodeHandle) {
+        let tv = state.ui.tree_view_state.view.as_ref().unwrap();
+        tv.expand_node(node);
+        tv.set_children(node, vec![dir_item("child")]);
     }
 }

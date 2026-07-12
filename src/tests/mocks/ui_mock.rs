@@ -6,6 +6,7 @@ use crate::presentation::components::specs::{
 };
 use crate::presentation::components::view_factory::ViewFactory;
 use crate::presentation::theme::Theme;
+use std::cell::RefCell;
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT};
@@ -268,9 +269,33 @@ impl TabControlOperation for MockTabControl {
     }
 }
 
+/// 実データ構造 [`TreeItemModel`](crate::application::tree_item_model::TreeItemModel) を
+/// 裏打ちにしたステートフルなツリービューモック。Win32 非依存の同モデルへ委譲するため、
+/// `set_children` / `append_child` / `remove_child` / `update_child` / `is_node_loaded` /
+/// `is_node_expanded` / `is_node_visible` などが本物のツリー意味論どおりに動く
+/// （`tree_controller` の監視差分適用テスト #701 用）。
+///
+/// 選択は可視 index 経由の実ビューと違い、ノードハンドルを直接保持する
+/// （差分適用テストで `select_node` → `selected_node` が往復すれば十分なため）。
 pub struct MockTreeView {
     pub handle: HWND,
+    pub model: RefCell<crate::application::tree_item_model::TreeItemModel>,
+    pub selected: RefCell<Option<usize>>,
 }
+
+impl MockTreeView {
+    /// ルート群を与えてモックを生成する。各ルートはディレクトリなら展開可能・未ロード。
+    pub fn new(roots: Vec<FileItem>) -> Self {
+        Self {
+            handle: HWND(null_mut()),
+            model: RefCell::new(crate::application::tree_item_model::TreeItemModel::new(
+                roots,
+            )),
+            selected: RefCell::new(None),
+        }
+    }
+}
+
 impl TreeViewOperation for MockTreeView {
     fn get_handle(&self) -> HWND {
         self.handle
@@ -281,41 +306,58 @@ impl TreeViewOperation for MockTreeView {
     fn set_visible(&self, _: bool) {}
     fn set_model(&self, _: Box<dyn ItemModel>) {}
     fn root_nodes(&self) -> Vec<usize> {
-        Vec::new()
+        self.model.borrow().root_nodes()
     }
-    fn set_children(&self, _: usize, _: Vec<crate::domain::file_system::FileItem>) -> Vec<usize> {
-        Vec::new()
+    fn set_children(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
+        self.model.borrow_mut().set_node_children(node, children)
     }
-    fn append_child(&self, _: usize, _: crate::domain::file_system::FileItem) -> Option<usize> {
-        None
+    fn set_children_ordered(&self, node: usize, children: Vec<FileItem>) -> Vec<usize> {
+        self.model
+            .borrow_mut()
+            .set_node_children_ordered(node, children)
     }
-    fn remove_child(&self, _: usize, _: usize) -> bool {
-        false
+    fn append_child(&self, parent: usize, item: FileItem) -> Option<usize> {
+        self.model.borrow_mut().append_child(parent, item)
     }
-    fn update_child(&self, _: usize, _: usize, _: crate::domain::file_system::FileItem) {}
-    fn node_children(&self, _: usize) -> Vec<usize> {
-        Vec::new()
+    fn remove_child(&self, parent: usize, child: usize) -> bool {
+        self.model.borrow_mut().remove_child(parent, child)
     }
-    fn node_text(&self, _: usize) -> Option<String> {
-        None
+    fn update_child(&self, parent: usize, child: usize, item: FileItem) {
+        self.model.borrow_mut().update_child(parent, child, item)
     }
-    fn is_node_loaded(&self, _: usize) -> bool {
-        false
+    fn node_children(&self, node: usize) -> Vec<usize> {
+        self.model.borrow().node_children(node)
     }
-    fn is_node_expanded(&self, _: usize) -> bool {
-        false
+    fn node_text(&self, node: usize) -> Option<String> {
+        self.model.borrow().node_text(node)
     }
-    fn is_node_visible(&self, _: usize) -> bool {
-        false
+    fn is_node_loaded(&self, node: usize) -> bool {
+        self.model.borrow().is_node_loaded(node)
     }
-    fn reset_node_children(&self, _: usize) {}
-    fn expand_node(&self, _: usize) {}
-    fn collapse_node(&self, _: usize) {}
-    fn select_node(&self, _: usize) {}
+    fn is_node_expanded(&self, node: usize) -> bool {
+        self.model.borrow().is_node_expanded(node)
+    }
+    fn is_node_visible(&self, node: usize) -> bool {
+        self.model.borrow().visible_index_of(node).is_some()
+    }
+    fn reset_node_children(&self, node: usize) {
+        self.model.borrow_mut().reset_node_children(node)
+    }
+    fn expand_node(&self, node: usize) {
+        self.model.borrow_mut().set_node_expanded(node, true)
+    }
+    fn collapse_node(&self, node: usize) {
+        self.model.borrow_mut().set_node_expanded(node, false)
+    }
+    fn select_node(&self, node: usize) {
+        *self.selected.borrow_mut() = Some(node);
+    }
     fn selected_node(&self) -> Option<usize> {
-        None
+        *self.selected.borrow()
     }
-    fn apply_resolved_icon_for_node(&self, _: usize, _: i32) {}
+    fn apply_resolved_icon_for_node(&self, node: usize, icon: i32) {
+        self.model.borrow_mut().set_node_icon(node, icon)
+    }
     fn add_custom_icon(&self, _: HICON) -> i32 {
         -1
     }
@@ -323,7 +365,10 @@ impl TreeViewOperation for MockTreeView {
         None
     }
     fn visible_nodes(&self) -> Vec<usize> {
-        Vec::new()
+        let model = self.model.borrow();
+        (0..model.count())
+            .filter_map(|i| model.node_at_visible(i))
+            .collect()
     }
     fn apply_theme(&self, _: &Theme, _: HFONT) {}
 }
