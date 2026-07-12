@@ -11,6 +11,9 @@ use sha1::{Digest as _, Sha1};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+#[cfg(test)]
+mod tests;
+
 // ─── プロバイダー固有トレイト ─────────────────────────────────────────────────
 
 /// チャンク 1 件のアップロードを担うプロバイダー固有のストラテジー。
