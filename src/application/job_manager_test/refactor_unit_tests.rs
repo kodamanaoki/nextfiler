@@ -217,3 +217,209 @@ fn test_concurrent_lane_runs_in_parallel() {
     assert_eq!(manager.job_status(id1), None);
     assert_eq!(manager.job_status(id2), None);
 }
+
+#[test]
+fn test_exclusive_lane_runs_serially_in_fifo_order() {
+    use crate::tests::mocks::CapturingFileOperationNotifier;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Exclusive レーンのジョブが「同時に 2 件以上実行されない（単一ワーカー）」かつ
+    // 「投入順に実行される（FIFO）」ことを検証する。並列性テスト
+    // (test_concurrent_lane_runs_in_parallel) と対になる直列性の検証。
+    // worker_loop を per-job spawn へ並列化すると、各ジョブの保持時間中に実行が
+    // 重なって max_concurrent > 1 となり、本テストが失敗する。
+    struct SerialJob {
+        index: usize,
+        active: Arc<AtomicUsize>,
+        max_concurrent: Arc<AtomicUsize>,
+        order: Arc<Mutex<Vec<usize>>>,
+        completed: Arc<AtomicUsize>,
+    }
+    impl FileJob for SerialJob {
+        fn op_type(&self) -> usize {
+            crate::application::job_manager::file_op::CREATE_DIR
+        }
+        fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
+            // 実行順を投入順（FIFO）の検証用に記録する。
+            self.order.lock().unwrap().push(self.index);
+            // 現在の同時実行数を測る。直列なら常に 1。
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(current, Ordering::SeqCst);
+            // 並列化された場合に実行が重なるよう保持時間を設ける。
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            self.completed.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn lane(&self) -> JobLane {
+            JobLane::Exclusive
+        }
+    }
+
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let manager = JobManager::new(notifier);
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let completed = Arc::new(AtomicUsize::new(0));
+
+    const N: usize = 5;
+    for index in 0..N {
+        manager.submit(Box::new(SerialJob {
+            index,
+            active: active.clone(),
+            max_concurrent: max_concurrent.clone(),
+            order: order.clone(),
+            completed: completed.clone(),
+        }));
+    }
+
+    // 全ジョブが完了するまで待つ。
+    let mut waited = 0;
+    while completed.load(Ordering::SeqCst) < N && waited < 5000 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        waited += 1;
+    }
+
+    assert_eq!(
+        completed.load(Ordering::SeqCst),
+        N,
+        "全 Exclusive ジョブが完了するべき"
+    );
+    assert_eq!(
+        max_concurrent.load(Ordering::SeqCst),
+        1,
+        "Exclusive レーンは同時に 2 件以上実行してはならない（単一ワーカー直列）"
+    );
+    assert_eq!(
+        *order.lock().unwrap(),
+        (0..N).collect::<Vec<_>>(),
+        "Exclusive レーンは投入順（FIFO）に実行するべき"
+    );
+}
+
+#[test]
+fn test_exclusive_queued_job_cancelled_before_run() {
+    use crate::tests::mocks::CapturingFileOperationNotifier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // submit がキャンセルトークンを採番し registry に登録するため、キュー待機中の
+    // ジョブも request_cancel でキャンセルできることを検証する。
+    // 先行ジョブ A が単一ワーカーを占有している間に後続ジョブ B を投入し、B が
+    // キューで待機中にキャンセルする。B の execute 本体は実行されず（worker_loop が
+    // 実行前のトークンで Cancelled 打ち切り）、B の完了は OperationCancelled になる。
+
+    // A: gate が開くまで worker を占有し続けるジョブ。
+    struct GateJob {
+        started: Arc<AtomicBool>,
+        gate: Arc<AtomicBool>,
+        executed: Arc<AtomicBool>,
+    }
+    impl FileJob for GateJob {
+        fn op_type(&self) -> usize {
+            crate::application::job_manager::file_op::CREATE_DIR
+        }
+        fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
+            self.executed.store(true, Ordering::SeqCst);
+            self.started.store(true, Ordering::SeqCst);
+            // gate が開く（テストが B を投入・キャンセルする）まで worker を占有する。
+            let mut waited = 0;
+            while !self.gate.load(Ordering::SeqCst) && waited < 5000 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                waited += 1;
+            }
+            Ok(())
+        }
+        fn lane(&self) -> JobLane {
+            JobLane::Exclusive
+        }
+    }
+
+    // B: 実行されたら executed を立てるジョブ（キャンセルされれば立たない）。
+    struct MarkerJob {
+        executed: Arc<AtomicBool>,
+    }
+    impl FileJob for MarkerJob {
+        fn op_type(&self) -> usize {
+            crate::application::job_manager::file_op::CREATE_FILE
+        }
+        fn execute(&self, _ctx: &JobContext) -> Result<(), AppError> {
+            self.executed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn lane(&self) -> JobLane {
+            JobLane::Exclusive
+        }
+    }
+
+    let notifier = Arc::new(CapturingFileOperationNotifier::new());
+    let completions = notifier.completions.clone();
+    let manager = JobManager::new(notifier);
+
+    let a_started = Arc::new(AtomicBool::new(false));
+    let a_gate = Arc::new(AtomicBool::new(false));
+    let a_executed = Arc::new(AtomicBool::new(false));
+    let b_executed = Arc::new(AtomicBool::new(false));
+
+    // A を投入し、worker が A の実行を開始するまで待つ。
+    let id_a = manager.submit(Box::new(GateJob {
+        started: a_started.clone(),
+        gate: a_gate.clone(),
+        executed: a_executed.clone(),
+    }));
+    let mut waited = 0;
+    while !a_started.load(Ordering::SeqCst) && waited < 5000 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        waited += 1;
+    }
+    assert!(
+        a_started.load(Ordering::SeqCst),
+        "先行ジョブ A が実行開始し worker を占有しているべき"
+    );
+
+    // B を投入。A が worker を占有中のため B はキューで待機する。
+    let id_b = manager.submit(Box::new(MarkerJob {
+        executed: b_executed.clone(),
+    }));
+
+    // submit が registry に登録したため、待機中の B は Queued として観測できる。
+    assert_eq!(
+        manager.job_status(id_b),
+        Some(JobStatus::Queued),
+        "worker 占有中に投入した B は registry に Queued として登録されるべき"
+    );
+
+    // キュー待機中の B をキャンセルし、A を解放する。
+    manager.request_cancel(id_b);
+    a_gate.store(true, Ordering::SeqCst);
+
+    // A・B の完了通知が揃うまで待つ。
+    let mut waited = 0;
+    while completions.lock().unwrap().len() < 2 && waited < 5000 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        waited += 1;
+    }
+
+    assert!(a_executed.load(Ordering::SeqCst), "A は実行されるべき");
+    assert!(
+        !b_executed.load(Ordering::SeqCst),
+        "キュー待機中にキャンセルされた B の本体は実行されないべき"
+    );
+
+    // B の完了は OperationCancelled として通知されるべき（op_type で B を識別する）。
+    let logs = completions.lock().unwrap();
+    let b_completion = logs
+        .iter()
+        .find(|(op_type, _)| *op_type == crate::application::job_manager::file_op::CREATE_FILE);
+    assert!(
+        matches!(b_completion, Some((_, Err(_)))),
+        "キャンセルされた B の完了はエラー（OperationCancelled）で通知されるべき: {:?}",
+        *logs
+    );
+    drop(logs);
+
+    // 完了したジョブは registry から削除される（#450）。
+    assert_eq!(manager.job_status(id_a), None);
+    assert_eq!(manager.job_status(id_b), None);
+}
