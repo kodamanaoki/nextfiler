@@ -452,15 +452,14 @@ impl TreeController {
                     && let Some(auth) = state.services.onedrive_personal_auth_service.clone()
                 {
                     state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Personal);
+                    use crate::domain::auth::ServiceType;
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "OneDrive Personal",
-                        AppMessage::OdpLoginSuccess,
-                        AppMessage::OdpLoginError,
+                        ServiceType::OneDrivePersonal,
                     );
                 }
             }
@@ -483,15 +482,14 @@ impl TreeController {
                     );
                 if confirmed && let Some(auth) = state.services.auth_service.clone() {
                     state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Business);
+                    use crate::domain::auth::ServiceType;
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "SharePoint/OneDrive Business",
-                        AppMessage::SpLoginSuccess,
-                        AppMessage::SpLoginError,
+                        ServiceType::SharePoint,
                     );
                 }
             }
@@ -544,15 +542,14 @@ impl TreeController {
                         "Google Drive",
                     );
                 if confirmed && let Some(auth) = state.services.google_drive_auth_service.clone() {
+                    use crate::domain::auth::ServiceType;
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "Google Drive",
-                        AppMessage::GdLoginSuccess,
-                        AppMessage::GdLoginError,
+                        ServiceType::GoogleDrive,
                     );
                 }
                 // ダミーをそのまま残す
@@ -583,15 +580,14 @@ impl TreeController {
                         hwnd, "Dropbox",
                     );
                 if confirmed && let Some(auth) = state.services.dropbox_auth_service.clone() {
+                    use crate::domain::auth::ServiceType;
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "Dropbox",
-                        AppMessage::DropboxLoginSuccess,
-                        AppMessage::DropboxLoginError,
+                        ServiceType::Dropbox,
                     );
                 }
                 return;
@@ -621,15 +617,14 @@ impl TreeController {
                         hwnd, "Box",
                     );
                 if confirmed && let Some(auth) = state.services.box_auth_service.clone() {
+                    use crate::domain::auth::ServiceType;
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "Box",
-                        AppMessage::BoxLoginSuccess,
-                        AppMessage::BoxLoginError,
+                        ServiceType::Box,
                     );
                 }
                 return;
@@ -1441,15 +1436,14 @@ impl TreeController {
             Self::collapse_to_unloaded(state, h_item);
             if confirmed && let Some(auth) = state.services.auth_service.clone() {
                 state.ui.tree_view_state.pending_sharepoint_root_expand = true;
+                use crate::domain::auth::ServiceType;
                 use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                use crate::presentation::windows::main_window::app_message::AppMessage;
                 AuthenticationOrchestrator::run_login(
                     hwnd.0 as isize,
                     state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                     auth,
                     "SharePoint/OneDrive Business",
-                    AppMessage::SpLoginSuccess,
-                    AppMessage::SpLoginError,
+                    ServiceType::SharePoint,
                 );
             }
             return;
@@ -2105,7 +2099,7 @@ mod tests {
                     crate::application::job_manager::NoopRoleResolvedNotifier,
                 ),
                 sort_done_notifier: Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
-                role_resolver: Arc::new(crate::application::roles_updater::DefaultRoleResolver),
+                role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,

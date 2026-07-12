@@ -111,16 +111,15 @@ impl NetworkHandler {
                 return;
             }
 
+            use crate::domain::auth::ServiceType;
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-            use crate::presentation::windows::main_window::app_message::AppMessage;
 
             AuthenticationOrchestrator::run_login(
                 window.0 as isize,
                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                 auth,
                 "Microsoft 365",
-                AppMessage::SpLoginSuccess,
-                AppMessage::SpLoginError,
+                ServiceType::SharePoint,
             );
         }
     }
@@ -161,16 +160,15 @@ impl NetworkHandler {
                 return;
             }
 
+            use crate::domain::auth::ServiceType;
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-            use crate::presentation::windows::main_window::app_message::AppMessage;
 
             AuthenticationOrchestrator::run_login(
                 window.0 as isize,
                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                 auth,
                 "OneDrive Personal",
-                AppMessage::OdpLoginSuccess,
-                AppMessage::OdpLoginError,
+                ServiceType::OneDrivePersonal,
             );
         }
     }
@@ -279,16 +277,15 @@ impl NetworkHandler {
                 return;
             }
 
+            use crate::domain::auth::ServiceType;
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-            use crate::presentation::windows::main_window::app_message::AppMessage;
 
             AuthenticationOrchestrator::run_login(
                 window.0 as isize,
                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                 auth,
                 "Google Drive",
-                AppMessage::GdLoginSuccess,
-                AppMessage::GdLoginError,
+                ServiceType::GoogleDrive,
             );
         }
     }
@@ -314,16 +311,15 @@ impl NetworkHandler {
                 return;
             }
 
+            use crate::domain::auth::ServiceType;
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-            use crate::presentation::windows::main_window::app_message::AppMessage;
 
             AuthenticationOrchestrator::run_login(
                 window.0 as isize,
                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                 auth,
                 "Dropbox",
-                AppMessage::DropboxLoginSuccess,
-                AppMessage::DropboxLoginError,
+                ServiceType::Dropbox,
             );
         }
     }
@@ -392,16 +388,15 @@ impl NetworkHandler {
                 return;
             }
 
+            use crate::domain::auth::ServiceType;
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-            use crate::presentation::windows::main_window::app_message::AppMessage;
 
             AuthenticationOrchestrator::run_login(
                 window.0 as isize,
                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                 auth,
                 "Box",
-                AppMessage::BoxLoginSuccess,
-                AppMessage::BoxLoginError,
+                ServiceType::Box,
             );
         }
     }

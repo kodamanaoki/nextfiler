@@ -245,11 +245,9 @@ error-mutex-poison-nav-history = ナビゲーション履歴の共有データ(M
 
 # SharePoint login error dialogs
 error-sp-login-title = SharePointログインエラー
-error-sp-login-message = SharePointへのログインに失敗しました。もう一度お試しください。
 
 # OneDrive login error dialogs
 error-odp-login-title = OneDrive (個人) ログインエラー
-error-odp-login-message = OneDrive (個人) へのログインに失敗しました。もう一度お試しください。
 
 # OneDrive Personal status bar
 status-odp-connected = OneDrive (個人): {$user}
@@ -257,7 +255,6 @@ status-odp-connected-anonymous = OneDrive (個人): 接続済み
 
 # Google Drive ログインエラーダイアログ
 error-gd-login-title = Google Drive ログインエラー
-error-gd-login-message = Google Drive へのログインに失敗しました。もう一度お試しください。
 
 # Google Drive ステータスバー
 status-gd-connected = Google Drive: {$user}
@@ -265,7 +262,6 @@ status-gd-connected-anonymous = Google Drive: 接続済み
 
 # Dropbox ログインエラーダイアログ
 error-dropbox-login-title = Dropbox ログインエラー
-error-dropbox-login-message = Dropbox へのログインに失敗しました。もう一度お試しください。
 
 # Dropbox ステータスバー
 status-dropbox-connected = Dropbox: {$user}
@@ -273,7 +269,6 @@ status-dropbox-connected-anonymous = Dropbox: 接続済み
 
 # Box ログインエラーダイアログ
 error-box-login-title = Box ログインエラー
-error-box-login-message = Box へのログインに失敗しました。もう一度お試しください。
 
 # Box ステータスバー
 status-box-connected = Box: {$user}

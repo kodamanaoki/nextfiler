@@ -4,9 +4,11 @@ pub mod input;
 pub mod layout;
 pub mod lifecycle;
 
+use crate::application::auth_service::AuthService;
 use crate::application::history_manager::HistoryManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
+use crate::domain::auth::ServiceType;
 use crate::domain::config::ConfigStore;
 use crate::presentation::windows::window_state::{
     LayoutController, PaneController, SearchController, WindowState,
@@ -22,6 +24,37 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
+
+/// WM_TIMER のタイマー ID からトークン更新対象のサービス種別と `AuthService` を導出する (#687)。
+/// 6 サービスの近似コピーだったバックグラウンド更新分岐を、この 1 本のテーブルへ集約する。
+/// 対象外のタイマー ID、または当該サービスが未ログイン（`None`）なら `None` を返す。
+fn token_refresh_target(
+    state: &WindowState,
+    timer_id: usize,
+) -> Option<(ServiceType, Arc<AuthService>)> {
+    use crate::presentation::constants::timer::*;
+    let (service, auth) = match timer_id {
+        TOKEN_REFRESH_TIMER_ID => (ServiceType::SharePoint, &state.services.auth_service),
+        ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID => (
+            ServiceType::OneDriveBusiness,
+            &state.services.onedrive_business_auth_service,
+        ),
+        ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID => (
+            ServiceType::OneDrivePersonal,
+            &state.services.onedrive_personal_auth_service,
+        ),
+        GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID => (
+            ServiceType::GoogleDrive,
+            &state.services.google_drive_auth_service,
+        ),
+        DROPBOX_TOKEN_REFRESH_TIMER_ID => {
+            (ServiceType::Dropbox, &state.services.dropbox_auth_service)
+        }
+        BOX_TOKEN_REFRESH_TIMER_ID => (ServiceType::Box, &state.services.box_auth_service),
+        _ => return None,
+    };
+    auth.clone().map(|a| (service, a))
+}
 
 pub struct MainWindow {
     pub handle: HWND,
@@ -316,170 +349,31 @@ impl MainWindow {
                                 let state = &mut *state_ptr;
                                 SearchController::end_search(state, hwnd);
                                 PaneController::update_ui_state(state);
-                            } else if timer_id
-                                == crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID
+                            } else if let Some((service, auth_service)) =
+                                token_refresh_target(&*state_ptr, timer_id)
                             {
-                                let state = &*state_ptr;
-                                if let Some(auth_service) = state.services.auth_service.clone() {
-                                    let hwnd_val = hwnd.0 as isize;
-                                    std::thread::spawn(move || {
-                                        let hwnd_clone = windows::Win32::Foundation::HWND(
-                                            hwnd_val as *mut std::ffi::c_void,
-                                        );
-                                        match auth_service.try_background_refresh() {
-                                            Ok(true) => {
-                                                // リフレッシュ実行・成功
-                                                post_app_message(hwnd_clone, AppMessage::TokenRefreshed);
-                                            }
-                                            Ok(false) => {
-                                                // リフレッシュ不要
-                                            }
-                                            Err(e) => {
-                                                post_app_message(
-                                                    hwnd_clone,
-                                                    AppMessage::TokenRefreshFailed(e.to_string()),
-                                                );
-                                            }
+                                // 6 サービスのバックグラウンドトークン更新分岐を 1 本のテーブルへ集約 (#687)。
+                                let hwnd_val = hwnd.0 as isize;
+                                std::thread::spawn(move || {
+                                    let hwnd_clone = windows::Win32::Foundation::HWND(
+                                        hwnd_val as *mut std::ffi::c_void,
+                                    );
+                                    match auth_service.try_background_refresh() {
+                                        Ok(true) => {
+                                            post_app_message(
+                                                hwnd_clone,
+                                                AppMessage::TokenRefreshed(service),
+                                            );
                                         }
-                                    });
-                                }
-                            } else if timer_id
-                                == crate::presentation::constants::timer::ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID
-                            {
-                                let state = &*state_ptr;
-                                if let Some(auth_service) = state.services.onedrive_business_auth_service.clone() {
-                                    let hwnd_val = hwnd.0 as isize;
-                                    std::thread::spawn(move || {
-                                        let hwnd_clone = windows::Win32::Foundation::HWND(
-                                            hwnd_val as *mut std::ffi::c_void,
-                                        );
-                                        match auth_service.try_background_refresh() {
-                                            Ok(true) => {
-                                                post_app_message(
-                                                    hwnd_clone,
-                                                    AppMessage::OdbTokenRefreshed,
-                                                );
-                                            }
-                                            Ok(false) => {}
-                                            Err(e) => {
-                                                post_app_message(
-                                                    hwnd_clone,
-                                                    AppMessage::OdbTokenRefreshFailed(e.to_string()),
-                                                );
-                                            }
+                                        Ok(false) => {}
+                                        Err(e) => {
+                                            post_app_message(
+                                                hwnd_clone,
+                                                AppMessage::TokenRefreshFailed(service, e),
+                                            );
                                         }
-                                    });
-                                }
-                            } else if timer_id
-                                == crate::presentation::constants::timer::ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID
-                            {
-                                let state = &*state_ptr;
-                                if let Some(auth_service) = state.services.onedrive_personal_auth_service.clone() {
-                                    let hwnd_val = hwnd.0 as isize;
-                                    std::thread::spawn(move || {
-                                        let hwnd_clone = windows::Win32::Foundation::HWND(
-                                            hwnd_val as *mut std::ffi::c_void,
-                                        );
-                                        match auth_service.try_background_refresh() {
-                                            Ok(true) => {
-                                                post_app_message(
-                                                    hwnd_clone,
-                                                    AppMessage::OdpTokenRefreshed,
-                                                );
-                                            }
-                                            Ok(false) => {}
-                                            Err(e) => {
-                                                post_app_message(
-                                                    hwnd_clone,
-                                                    AppMessage::OdpTokenRefreshFailed(e.to_string()),
-                                                );
-                                            }
-                                        }
-                                    });
-                                }
-                            } else if timer_id
-                                == crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID
-                            {
-                                let state = &*state_ptr;
-                                if let Some(auth_service) = state.services.google_drive_auth_service.clone() {
-                                    let hwnd_val = hwnd.0 as isize;
-                                    std::thread::spawn(move || {
-                                        let hwnd_clone = windows::Win32::Foundation::HWND(
-                                            hwnd_val as *mut std::ffi::c_void,
-                                        );
-                                        match auth_service.try_background_refresh() {
-                                            Ok(true) => {
-                                                post_app_message(
-                                                    hwnd_clone,
-                                                    AppMessage::GdTokenRefreshed,
-                                                );
-                                            }
-                                            Ok(false) => {}
-                                            Err(e) => {
-                                                post_app_message(
-                                                    hwnd_clone,
-                                                    AppMessage::GdTokenRefreshFailed(e.to_string()),
-                                                );
-                                            }
-                                        }
-                                    });
-                                }
-                            } else if timer_id
-                                == crate::presentation::constants::timer::DROPBOX_TOKEN_REFRESH_TIMER_ID
-                            {
-                                let state = &*state_ptr;
-                                if let Some(auth_service) = state.services.dropbox_auth_service.clone() {
-                                    let hwnd_val = hwnd.0 as isize;
-                                    std::thread::spawn(move || {
-                                        let hwnd_clone = windows::Win32::Foundation::HWND(
-                                            hwnd_val as *mut std::ffi::c_void,
-                                        );
-                                        match auth_service.try_background_refresh() {
-                                            Ok(true) => {
-                                                post_app_message(
-                                                    hwnd_clone,
-                                                    AppMessage::DropboxTokenRefreshed,
-                                                );
-                                            }
-                                            Ok(false) => {}
-                                            Err(e) => {
-                                                post_app_message(
-                                                    hwnd_clone,
-                                                    AppMessage::DropboxTokenRefreshFailed(
-                                                        e.to_string(),
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                    });
-                                }
-                            } else if timer_id
-                                == crate::presentation::constants::timer::BOX_TOKEN_REFRESH_TIMER_ID
-                            {
-                                let state = &*state_ptr;
-                                if let Some(auth_service) = state.services.box_auth_service.clone() {
-                                    let hwnd_val = hwnd.0 as isize;
-                                    std::thread::spawn(move || {
-                                        let hwnd_clone = windows::Win32::Foundation::HWND(
-                                            hwnd_val as *mut std::ffi::c_void,
-                                        );
-                                        match auth_service.try_background_refresh() {
-                                            Ok(true) => {
-                                                post_app_message(
-                                                    hwnd_clone,
-                                                    AppMessage::BoxTokenRefreshed,
-                                                );
-                                            }
-                                            Ok(false) => {}
-                                            Err(e) => {
-                                                post_app_message(
-                                                    hwnd_clone,
-                                                    AppMessage::BoxTokenRefreshFailed(e.to_string()),
-                                                );
-                                            }
-                                        }
-                                    });
-                                }
+                                    }
+                                });
                             } else if timer_id
                                 == crate::presentation::constants::timer::FOLDER_EXISTENCE_TIMER_ID
                             {

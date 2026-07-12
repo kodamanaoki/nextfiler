@@ -71,17 +71,10 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `VirtualMoveDelete` | `VirtualMoveDeletePayload` | Post | 仮想データオブジェクトの move 後削除（外部D&D） |
 | `FsChanged` | `{ pane_index }` | Post | ローカルフォルダーの外部変更検知（リストビュー、#536） |
 | `TreeFsChanged` | — | Post | ツリー再帰監視の外部変更検知（#537） |
-| `SpLoginSuccess` / `SpLoginError` | — | Post | SharePoint ログイン成功 / 失敗 |
-| `OdpLoginSuccess` / `OdpLoginError` | — | Post | OneDrive Personal ログイン成功 / 失敗 |
-| `GdLoginSuccess` / `GdLoginError` | — | Post | Google Drive ログイン成功 / 失敗 |
-| `DropboxLoginSuccess` / `DropboxLoginError` | — | Post | Dropbox ログイン成功 / 失敗 |
-| `BoxLoginSuccess` / `BoxLoginError` | — | Post | Box ログイン成功 / 失敗 |
-| `TokenRefreshed` / `TokenRefreshFailed` | 失敗時 `String` | Post | SharePoint トークンリフレッシュ成功 / 失敗 |
-| `OdbTokenRefreshed` / `OdbTokenRefreshFailed` | 失敗時 `String` | Post | OneDrive for Business トークンリフレッシュ成功 / 失敗 |
-| `OdpTokenRefreshed` / `OdpTokenRefreshFailed` | 失敗時 `String` | Post | OneDrive Personal トークンリフレッシュ成功 / 失敗 |
-| `GdTokenRefreshed` / `GdTokenRefreshFailed` | 失敗時 `String` | Post | Google Drive トークンリフレッシュ成功 / 失敗 |
-| `DropboxTokenRefreshed` / `DropboxTokenRefreshFailed` | 失敗時 `String` | Post | Dropbox トークンリフレッシュ成功 / 失敗 |
-| `BoxTokenRefreshed` / `BoxTokenRefreshFailed` | 失敗時 `String` | Post | Box トークンリフレッシュ成功 / 失敗 |
+| `LoginSuccess` | `ServiceType` | Post | クラウドログイン成功（全サービス共通、#687） |
+| `LoginError` | `(ServiceType, AppError)` | Post | クラウドログイン失敗（実エラーを内包し `ErrorPresenter` で表示、#687） |
+| `TokenRefreshed` | `ServiceType` | Post | バックグラウンドトークンリフレッシュ成功（全サービス共通、#687） |
+| `TokenRefreshFailed` | `(ServiceType, AppError)` | Post | バックグラウンドトークンリフレッシュ失敗（全サービス共通、#687） |
 | `KeyEvent` | `{ vkey }` | Send | グローバルキーハンドラーからのキーイベント中継 |
 | `CloseTab` | `{ pane_index, tab_index }` | Send | タブクローズ要求 |
 | `TabSelected` | `{ pane_index, tab_index }` | Send | タブ選択イベント |
@@ -90,8 +83,12 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 | `SettingsChanged` | — | Post | 設定変更の反映通知 |
 | `AuthDialogClosed` | — | Post | 認証ダイアログクローズ通知 |
 
-> ODB（OneDrive for Business）のログインは SharePoint と同一テナントの共有 `AuthService` を用いるため、
-> 専用のログインバリアントを持たない（トークンリフレッシュのみ `Odb*` が独立、#612）。
+> 認証系はサービス種別を `ServiceType` ペイロードで表現し、ログイン成功/失敗・トークン更新成功/失敗の
+> 4 バリアントへ集約している（#687）。受信側はサービス種別で処理を振り分け、タイマー ID・クリア対象 FS・
+> ログイン成功時のツリー展開/ナビゲーションを導出する。ODB（OneDrive for Business）のログインは
+> SharePoint と同一テナントの共有 `AuthService` を用いるため `LoginSuccess(OneDriveBusiness)` は流れず、
+> `LoginSuccess(SharePoint)` が SP と ODB の両方を有効化する。トークンリフレッシュのみ
+> `ServiceType::OneDriveBusiness` が独立タイマーで動く（#612）。
 
 ### 独立メッセージ（集約対象外）
 
@@ -173,11 +170,11 @@ sequenceDiagram
     DLG->>DLG: ダイアログを閉じる
     OA->>OA: thread::join() で結果を受け取る
     alt 成功
-        OA-->>UI: post_app_message(AppMessage::SpLoginSuccess / GdLoginSuccess / …)
+        OA-->>UI: post_app_message(AppMessage::LoginSuccess(service))
         UI->>UI: FS初期化・タイマー開始（SetTimer）
     else 失敗
-        OA-->>UI: post_app_message(AppMessage::SpLoginError / GdLoginError / …)
-        UI->>UI: DialogHelper::show_error_message()
+        OA-->>UI: post_app_message(AppMessage::LoginError(service, err))
+        UI->>UI: ErrorPresenter::show_error()
     end
     OA-->>UI: post_app_message(AppMessage::AuthDialogClosed)
     UI->>UI: LayoutController::restore_active_pane_focus()
@@ -202,11 +199,11 @@ sequenceDiagram
     UI->>T: std::thread::spawn()<br/>AuthService::try_background_refresh()
     T->>T: トークン有効期限チェック・リフレッシュ
     alt 成功
-        T-->>UI: post_app_message(AppMessage::TokenRefreshed / GdTokenRefreshed / …)
+        T-->>UI: post_app_message(AppMessage::TokenRefreshed(service))
         UI->>UI: PaneController::update_status_bar()
     else 失敗
-        T-->>UI: post_app_message(AppMessage::TokenRefreshFailed(String) / …)
-        UI->>UI: handle_token_refresh_failed()<br/>→ KillTimer()<br/>→ エラー表示<br/>→ FS を無効化（fs = None）
+        T-->>UI: post_app_message(AppMessage::TokenRefreshFailed(service, err))
+        UI->>UI: handle_token_refresh_failed()<br/>→ KillTimer()<br/>→ FS を無効化（fs = None）
     else リフレッシュ不要
         T->>T: （何もしない）
     end
