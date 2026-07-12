@@ -2161,8 +2161,6 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(state) = state_mut(hwnd) {
                     handle_vscroll(hwnd, state, (wparam.0 & 0xFFFF) as u32);
                 }
-                // スクロールでカーソル直下の行が変わったら hover を追従させる（#731 レビュー P2）。
-                refresh_hover_after_scroll(hwnd);
                 on_scroll_activity(hwnd);
                 LRESULT(0)
             }
@@ -2175,8 +2173,6 @@ unsafe extern "system" fn wnd_proc(
                     state.layouter.set_scroll_offset(new_offset);
                     sync_scroll_pos(hwnd, state);
                 }
-                // スクロールでカーソル直下の行が変わったら hover を追従させる（#731 レビュー P2）。
-                refresh_hover_after_scroll(hwnd);
                 on_scroll_activity(hwnd);
                 LRESULT(0)
             }
@@ -2623,24 +2619,25 @@ fn invalidate_row(hwnd: HWND, state: &ViewState, index: usize) {
     }
 }
 
-/// hover 行を追跡し、変化した行だけ部分再描画する（#731）。カーソルがビューを離れたときに
-/// hover を消せるよう、未購読なら `WM_MOUSELEAVE` を `TrackMouseEvent` で購読する。
-fn on_hover_move(hwnd: HWND, x: i32, y: i32) {
-    let Some(state) = (unsafe { state_mut(hwnd) }) else {
+/// カーソルがビューを離れたら `WM_MOUSELEAVE` を受け取れるよう `TrackMouseEvent` を購読する
+/// （未購読時のみ）。hover を確実に消すための前提（#731）。
+fn ensure_mouse_leave_tracked(hwnd: HWND, state: &mut ViewState) {
+    if state.mouse_tracking {
         return;
-    };
-    if !state.mouse_tracking {
-        let mut tme = TRACKMOUSEEVENT {
-            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
-            hwndTrack: hwnd,
-            dwHoverTime: 0,
-        };
-        if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-            state.mouse_tracking = true;
-        }
     }
-    let hot = state.layouter.hit_test(x, y);
+    let mut tme = TRACKMOUSEEVENT {
+        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+        state.mouse_tracking = true;
+    }
+}
+
+/// hover 行を `hot` へ更新し、変化した行（旧・新）だけ部分再描画する（#731）。同一なら何もしない。
+fn apply_hot(hwnd: HWND, state: &mut ViewState, hot: Option<usize>) {
     if hot == state.hot_index {
         return;
     }
@@ -2653,10 +2650,8 @@ fn on_hover_move(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-/// スクロールでカーソル直下の行が変わったときに hover を追従させる（#731 レビュー P2）。
-/// ホイール／スクロールバー操作はカーソルを動かさないため `WM_MOUSEMOVE` が届かず、
-/// hover 背景がスクロール前の行に取り残される。現在のカーソル位置から hit-test し直す。
-fn refresh_hover_after_scroll(hwnd: HWND) {
+/// 現在のカーソル位置がビュー内なら直下の行インデックスを、ビュー外なら `None` を返す（#731）。
+fn cursor_hot_index(hwnd: HWND, state: &ViewState) -> Option<usize> {
     let mut pt = POINT::default();
     let inside = unsafe {
         if GetCursorPos(&mut pt).is_err() || ScreenToClient(hwnd, &mut pt).0 == 0 {
@@ -2667,19 +2662,29 @@ fn refresh_hover_after_scroll(hwnd: HWND) {
             pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
         }
     };
-    if inside {
-        // カーソルがビュー内: 直下の行へ hover を更新（同一行なら on_hover_move が早期 return）。
-        on_hover_move(hwnd, pt.x, pt.y);
-    } else if let Some(state) = unsafe { state_mut(hwnd) }
-        && let Some(old) = state.hot_index.take()
-    {
-        // カーソルがビュー外: hover をクリアする。
-        invalidate_row(hwnd, state, old);
-    }
+    inside
+        .then(|| state.layouter.hit_test(pt.x, pt.y))
+        .flatten()
+}
+
+/// マウス移動（`WM_MOUSEMOVE`）で hover 行を追跡する（#731）。カーソルがビューを離れたときに
+/// hover を消せるよう、`WM_MOUSELEAVE` を購読しておく。
+fn on_hover_move(hwnd: HWND, x: i32, y: i32) {
+    let Some(state) = (unsafe { state_mut(hwnd) }) else {
+        return;
+    };
+    ensure_mouse_leave_tracked(hwnd, state);
+    let hot = state.layouter.hit_test(x, y);
+    apply_hot(hwnd, state, hot);
 }
 
 /// レイアウタの現在位置をスクロールバーへ反映し、再描画する。
-fn sync_scroll_pos(hwnd: HWND, state: &ViewState) {
+///
+/// スクロールはカーソルを動かさないため `WM_MOUSEMOVE` が届かず、放置すると hover 背景が
+/// スクロール前の行に取り残される。`sync_scroll_pos` を通る全経路（ホイール／スクロールバー／
+/// PageDown・矢印移動の `ensure_visible`／`select_node` 等）で hover をカーソル直下へ追従させる
+/// ため、ここで一元的に hit-test し直す。カーソルがビュー外なら hover をクリアする（#731 レビュー）。
+fn sync_scroll_pos(hwnd: HWND, state: &mut ViewState) {
     let si = SCROLLINFO {
         cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
         fMask: SIF_POS,
@@ -2688,6 +2693,13 @@ fn sync_scroll_pos(hwnd: HWND, state: &ViewState) {
     };
     unsafe {
         SetScrollInfo(hwnd, SB_VERT, &si, true);
+    }
+    let hot = cursor_hot_index(hwnd, state);
+    if hot.is_some() {
+        ensure_mouse_leave_tracked(hwnd, state);
+    }
+    apply_hot(hwnd, state, hot);
+    unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
     }
 }
