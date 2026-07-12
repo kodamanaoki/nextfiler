@@ -40,6 +40,23 @@ const fn composite(argb: u32, base_rgb: u32) -> COLORREF {
     to_colorref(composite_rgb(argb, base_rgb))
 }
 
+/// アクセントを明度最大（HSV の V=100%）へ正規化し、白地へ `alpha`（0..=255）で薄めた
+/// 「アクセントの淡色」を返す。Explorer ライトテーマのリスト選択 #CCE8FF / hover #E5F3FF は、
+/// 既定アクセント #0078D4 に対しこの式（alpha 20% / 10%）で ±1/255 に一致する（#731 実測）。
+const fn accent_wash(accent_rgb: u32, alpha: u32) -> u32 {
+    let r = (accent_rgb >> 16) & 0xFF;
+    let g = (accent_rgb >> 8) & 0xFF;
+    let b = accent_rgb & 0xFF;
+    let max = if r > g { r } else { g };
+    let max = if max > b { max } else { b };
+    if max == 0 {
+        // 黒アクセント（実際には設定不可）は無彩色へ退避。
+        return composite_rgb((alpha << 24) | 0x808080, 0xFFFFFF);
+    }
+    let scaled = ((r * 255 / max) << 16) | ((g * 255 / max) << 8) | (b * 255 / max);
+    composite_rgb((alpha << 24) | scaled, 0xFFFFFF)
+}
+
 // ============================================================
 // アクセントカラー
 // ============================================================
@@ -136,6 +153,28 @@ const DIVIDER_STROKE_DARK: u32 = 0x15FFFFFF;
 const SYSTEM_FILL_CRITICAL_LIGHT: u32 = 0xC42B1C;
 const SYSTEM_FILL_CRITICAL_DARK: u32 = 0xFF99A4;
 
+// ---- Explorer 実測値（Issue #731, Win11 build 26200 の詳細ビューをピクセル実測）----
+//
+// Explorer のリスト選択表現は**テーマ非対称**: ライトはアクセント淡色、ダークは無彩色グレー。
+// ライトの選択/hover は [`accent_wash`] でアクセントから導出する（既定アクセントで実測値と
+// ±1/255 一致）。ダークの塗りはアクセントに依存しない固定値。
+// 選択枠だけは両テーマともアクセント由来（ライト=accent / ダーク=light2）。
+
+/// リスト選択（アクティブ）のライト塗りの合成率（20% ≒ Explorer 実測 #CCE8FF）。
+const LIST_SELECTION_WASH_ALPHA: u32 = 51;
+/// リスト hover のライト塗りの合成率（10% ≒ Explorer 実測 #E5F3FF）。
+const LIST_HOVER_WASH_ALPHA: u32 = 26;
+/// リスト選択（アクティブ）のダーク塗り。
+const LIST_SELECTION_FILL_DARK: u32 = 0x505050;
+/// リスト選択（非アクティブペイン）。
+const LIST_SELECTION_INACTIVE_LIGHT: u32 = 0xD9D9D9;
+const LIST_SELECTION_INACTIVE_DARK: u32 = 0x333333;
+/// リスト hover のダーク塗り。
+const LIST_HOVER_FILL_DARK: u32 = 0x4D4D4D;
+/// キーボードフォーカス行の 1px 実線枠。
+const FOCUS_STROKE_LIGHT: u32 = 0x000000;
+const FOCUS_STROKE_DARK: u32 = 0xC3C3C3;
+
 // ============================================================
 // ColorTokens
 // ============================================================
@@ -168,12 +207,24 @@ pub struct ColorTokens {
     /// リスト項目の**選択インジケーター**に使う。行全体の塗りには使わない。
     /// ライトは `AccentDark1`、ダークは `AccentLight2`。
     pub accent_fill_default: COLORREF,
-    /// 選択行の背景。`SubtleFillColorSecondary` をコンテンツレイヤー上へ合成した控えめなグレー。
-    /// WinUI の `ListViewItemBackgroundSelected` 相当で、文字色は [`text_primary`](Self::text_primary)
-    /// のまま変えない。
+    /// リスト選択行（アクティブペイン）の背景。Explorer 実測（#731）: ライトはアクセント淡色
+    /// （既定アクセントで ≈#CCE8FF、アクセント変更に追従）、ダークは無彩色 #505050。
+    /// 文字色は [`text_primary`](Self::text_primary) のまま変えない。
     pub selection_fill: COLORREF,
-    /// フォーカスなし（非アクティブペイン）の選択行の背景。`SubtleFillColorTertiary` 相当でより淡い。
+    /// リスト選択行（非アクティブペイン）の背景。ライト #D9D9D9 / ダーク #333333（Explorer 実測）。
     pub selection_fill_inactive: COLORREF,
+    /// リスト選択行（アクティブペイン）の 1px 枠線。Explorer 実測: ライト=accent / ダーク=light2。
+    pub selection_stroke: COLORREF,
+    /// リスト hover 行の背景。ライトはアクセント淡色（≈#E5F3FF）/ ダーク #4D4D4D（Explorer 実測）。
+    pub list_hover_fill: COLORREF,
+    /// キーボードフォーカス行（カレント行）の 1px 実線枠。ライト黒 / ダーク #C3C3C3（Explorer 実測）。
+    pub focus_stroke: COLORREF,
+    /// ツリー（ナビゲーション相当）の選択・hover 背景。WinUI NavigationView 準拠の
+    /// `SubtleFillColorSecondary` をコンテンツレイヤー上へ合成した控えめなグレー。
+    /// Explorer のナビペインも同系の subtle 表現＋アクセントインジケーターのため現行を維持する。
+    pub tree_selection_fill: COLORREF,
+    /// フォーカスなし（非アクティブペイン）のツリー選択行の背景。`SubtleFillColorTertiary` 相当。
+    pub tree_selection_fill_inactive: COLORREF,
     /// 取得済みのシステムアクセント 7 色。派生色が必要な後続コンポーネント向け。
     pub accent: AccentColors,
 }
@@ -258,8 +309,34 @@ impl ColorTokens {
                 SYSTEM_FILL_CRITICAL_LIGHT
             }),
             accent_fill_default: to_colorref(accent_fill_rgb),
-            // 選択行はコンテンツレイヤーの上に載るため、subtle fill の下地もレイヤー色にする。
-            selection_fill: composite(
+            // リスト選択・hover は Explorer 実測（#731）: ライトはアクセント淡色、ダークは無彩色。
+            selection_fill: to_colorref(if is_dark {
+                LIST_SELECTION_FILL_DARK
+            } else {
+                accent_wash(accent.accent, LIST_SELECTION_WASH_ALPHA)
+            }),
+            selection_fill_inactive: to_colorref(if is_dark {
+                LIST_SELECTION_INACTIVE_DARK
+            } else {
+                LIST_SELECTION_INACTIVE_LIGHT
+            }),
+            selection_stroke: to_colorref(if is_dark {
+                accent.light2
+            } else {
+                accent.accent
+            }),
+            list_hover_fill: to_colorref(if is_dark {
+                LIST_HOVER_FILL_DARK
+            } else {
+                accent_wash(accent.accent, LIST_HOVER_WASH_ALPHA)
+            }),
+            focus_stroke: to_colorref(if is_dark {
+                FOCUS_STROKE_DARK
+            } else {
+                FOCUS_STROKE_LIGHT
+            }),
+            // ツリー選択はコンテンツレイヤーの上に載るため、subtle fill の下地もレイヤー色にする。
+            tree_selection_fill: composite(
                 if is_dark {
                     SUBTLE_SECONDARY_DARK
                 } else {
@@ -267,7 +344,7 @@ impl ColorTokens {
                 },
                 layer_rgb,
             ),
-            selection_fill_inactive: composite(
+            tree_selection_fill_inactive: composite(
                 if is_dark {
                     SUBTLE_TERTIARY_DARK
                 } else {
@@ -327,14 +404,59 @@ mod tests {
     }
 
     #[test]
-    fn selection_fill_stays_close_to_the_layer_it_sits_on() {
-        // 選択行は「控えめなグレー面」であって、アクセント塗りではない。レイヤー背景から
+    fn list_selection_matches_explorer_measurements() {
+        // Explorer 実測（#731, build 26200, 既定アクセント #0078D4）:
+        // 選択 #CCE8FF / hover #E5F3FF / 非アクティブ #D9D9D9 / 枠 #0078D4。
+        // アクセント淡色の導出値は実測と ±1/255（G チャンネルのみ）で一致する。
+        let light = ColorTokens::new(false, AccentColors::DEFAULT);
+        assert_eq!(light.selection_fill, to_colorref(0xCCE9FF));
+        assert_eq!(light.list_hover_fill, to_colorref(0xE5F4FF));
+        assert_eq!(light.selection_fill_inactive, to_colorref(0xD9D9D9));
+        assert_eq!(
+            light.selection_stroke,
+            to_colorref(AccentColors::DEFAULT.accent)
+        );
+        assert_eq!(light.focus_stroke, to_colorref(0x000000));
+
+        // ダークの塗りは無彩色固定、枠のみアクセント（light2）由来。
+        let dark = ColorTokens::new(true, AccentColors::DEFAULT);
+        assert_eq!(dark.selection_fill, to_colorref(0x505050));
+        assert_eq!(dark.list_hover_fill, to_colorref(0x4D4D4D));
+        assert_eq!(dark.selection_fill_inactive, to_colorref(0x333333));
+        assert_eq!(
+            dark.selection_stroke,
+            to_colorref(AccentColors::DEFAULT.light2)
+        );
+        assert_eq!(dark.focus_stroke, to_colorref(0xC3C3C3));
+    }
+
+    #[test]
+    fn light_selection_follows_accent_but_dark_fill_stays_neutral() {
+        let custom = AccentColors {
+            accent: 0xC30052,
+            light2: 0xFF6FB6,
+            ..AccentColors::DEFAULT
+        };
+        let light = ColorTokens::new(false, custom);
+        let light_default = ColorTokens::new(false, AccentColors::DEFAULT);
+        assert_ne!(light.selection_fill, light_default.selection_fill);
+        assert_ne!(light.list_hover_fill, light_default.list_hover_fill);
+        assert_eq!(light.selection_stroke, to_colorref(0xC30052));
+
+        let dark = ColorTokens::new(true, custom);
+        assert_eq!(dark.selection_fill, to_colorref(0x505050));
+        assert_eq!(dark.selection_stroke, to_colorref(0xFF6FB6));
+    }
+
+    #[test]
+    fn tree_selection_stays_close_to_the_layer_it_sits_on() {
+        // ツリー選択は「控えめなグレー面」であって、アクセント塗りではない。レイヤー背景から
         // わずかに持ち上がるだけで、アクセントとは無関係であることを固定する。
         for is_dark in [false, true] {
             let t = ColorTokens::new(is_dark, AccentColors::DEFAULT);
-            assert_ne!(t.selection_fill, t.accent_fill_default);
-            assert_ne!(t.selection_fill, t.layer_fill_default);
-            assert_ne!(t.selection_fill, t.selection_fill_inactive);
+            assert_ne!(t.tree_selection_fill, t.accent_fill_default);
+            assert_ne!(t.tree_selection_fill, t.layer_fill_default);
+            assert_ne!(t.tree_selection_fill, t.tree_selection_fill_inactive);
         }
     }
 }

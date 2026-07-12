@@ -34,20 +34,20 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POI
 use windows::Win32::Graphics::Gdi::{
     BACKGROUND_MODE, BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap,
     CreateCompatibleDC, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawFocusRect,
-    DrawTextW, EndPaint, FillRect, FillRgn, FrameRect, HFONT, HGDIOBJ, HPEN, IntersectClipRect,
-    PAINTSTRUCT, PS_SOLID, Polygon, Polyline, SRCCOPY, ScreenToClient, SelectClipRgn, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FillRect, FillRgn, FrameRect, HFONT, HGDIOBJ, HPEN, IntersectClipRect, PAINTSTRUCT, PS_SOLID,
+    Polygon, Polyline, SRCCOPY, ScreenToClient, SelectClipRgn, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     HIMAGELIST, ILC_COLOR32, ILC_MASK, ILD_TRANSPARENT, ImageList_Create, ImageList_Destroy,
-    ImageList_GetIcon, ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme,
+    ImageList_GetIcon, ImageList_ReplaceIcon, NMHDR, SetScrollInfo, SetWindowTheme, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    DragDetect, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_SPACE, VK_UP,
+    DragDetect, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE,
+    TRACKMOUSEEVENT, TrackMouseEvent, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
+    VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon,
@@ -277,13 +277,21 @@ struct Palette {
     header_text: COLORREF,
     /// 区切り線（ヘッダー下辺・列境界）。
     grid: COLORREF,
-    /// 選択行のハイライト背景（フォーカスあり）。Explorer と同じく控えめなグレー面で、
-    /// 選択してもテキスト色は [`Palette::text`] のまま変えない。
+    /// リスト選択行のハイライト背景（フォーカスあり）。Explorer 実測のアクセント淡色（ライト）/
+    /// 無彩色グレー（ダーク）で、選択してもテキスト色は [`Palette::text`] のまま変えない（#731）。
     sel_bg: COLORREF,
-    /// 選択行のハイライト背景（フォーカスなし＝非アクティブペイン）。さらに淡い。
+    /// リスト選択行のハイライト背景（フォーカスなし＝非アクティブペイン）。無彩色グレー。
     sel_bg_inactive: COLORREF,
-    /// 選択行を縁取る枠線。グレー面だけでは境界が沈むため、Explorer と同様に薄く縁を描く。
-    sel_border: COLORREF,
+    /// リスト選択行（フォーカスあり）を縁取る 1px 枠線。Explorer 実測のアクセント由来色。
+    sel_stroke: COLORREF,
+    /// リスト hover 行の背景（#731）。
+    hover_bg: COLORREF,
+    /// ツリー選択・hover 行の背景（フォーカスあり）。WinUI NavigationView 準拠の subtle グレー。
+    tree_sel_bg: COLORREF,
+    /// ツリー選択行の背景（フォーカスなし）。さらに淡い。
+    tree_sel_bg_inactive: COLORREF,
+    /// キーボードフォーカス行（カレント行）の 1px 実線枠（#731）。
+    focus_stroke: COLORREF,
     /// アクセント色。ツリーの選択インジケーターとドロップ先ハイライトに使う。
     accent: COLORREF,
 }
@@ -299,7 +307,11 @@ impl Palette {
             grid: tokens.divider_stroke_default,
             sel_bg: tokens.selection_fill,
             sel_bg_inactive: tokens.selection_fill_inactive,
-            sel_border: tokens.control_stroke_default,
+            sel_stroke: tokens.selection_stroke,
+            hover_bg: tokens.list_hover_fill,
+            tree_sel_bg: tokens.tree_selection_fill,
+            tree_sel_bg_inactive: tokens.tree_selection_fill_inactive,
+            focus_stroke: tokens.focus_stroke,
             accent: tokens.accent_fill_default,
         }
     }
@@ -402,6 +414,11 @@ struct ViewState {
     /// 失わないよう、フィルタ中は「フィルタが無いものとした全選択」を安定 ID で保持し、解除時に
     /// 全件へ復元する。フィルタ無効時は `None`。
     filter_sel_backup: Option<FilterSelBackup>,
+    /// hover 中（カーソル直下）の行（#731）。`WM_MOUSEMOVE` で更新し、`WM_MOUSELEAVE` で消す。
+    /// 非選択行にだけ hover 背景を描く。
+    hot_index: Option<usize>,
+    /// `TrackMouseEvent(TME_LEAVE)` を購読済みか。`WM_MOUSELEAVE` 受信で解除される（#731）。
+    mouse_tracking: bool,
 }
 
 /// 即時フィルタ中の選択状態を安定 ID で保持するバックアップ（#642）。
@@ -597,6 +614,8 @@ impl ItemListView {
             pending_sort: None,
             requested_sort: None,
             filter_sel_backup: None,
+            hot_index: None,
+            mouse_tracking: false,
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -659,6 +678,8 @@ impl ItemListView {
         state.requested_sort = None;
         // 新規一覧では即時フィルタの選択バックアップも破棄する（#642）。
         state.filter_sel_backup = None;
+        // 旧一覧の hover 行は無効（次の WM_MOUSEMOVE で追従し直す）。
+        state.hot_index = None;
         state.selection.reset();
         state.selection.set_count(count);
         // List モードは現行 ListView と同じく一覧反映時に先頭行へ選択・フォーカスを作る
@@ -2177,8 +2198,22 @@ unsafe extern "system" fn wnd_proc(
                     dnd::maybe_begin_right_drag(hwnd);
                     LRESULT(0)
                 } else {
+                    // hover 行の追跡（#731）。
+                    let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+                    on_hover_move(hwnd, x, y);
                     DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
+            }
+            WM_MOUSELEAVE => {
+                // カーソルがビューを離れたら hover を消す（#731）。
+                if let Some(state) = state_mut(hwnd) {
+                    state.mouse_tracking = false;
+                    if let Some(old) = state.hot_index.take() {
+                        invalidate_row(hwnd, state, old);
+                    }
+                }
+                LRESULT(0)
             }
             WM_LBUTTONUP => {
                 if state_mut(hwnd).is_some_and(|s| s.dragging) {
@@ -2581,6 +2616,36 @@ fn invalidate_row(hwnd: HWND, state: &ViewState, index: usize) {
     };
     unsafe {
         let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), Some(&invalid), false);
+    }
+}
+
+/// hover 行を追跡し、変化した行だけ部分再描画する（#731）。カーソルがビューを離れたときに
+/// hover を消せるよう、未購読なら `WM_MOUSELEAVE` を `TrackMouseEvent` で購読する。
+fn on_hover_move(hwnd: HWND, x: i32, y: i32) {
+    let Some(state) = (unsafe { state_mut(hwnd) }) else {
+        return;
+    };
+    if !state.mouse_tracking {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+            state.mouse_tracking = true;
+        }
+    }
+    let hot = state.layouter.hit_test(x, y);
+    if hot == state.hot_index {
+        return;
+    }
+    let old = std::mem::replace(&mut state.hot_index, hot);
+    if let Some(old) = old {
+        invalidate_row(hwnd, state, old);
+    }
+    if let Some(new) = hot {
+        invalidate_row(hwnd, state, new);
     }
 }
 

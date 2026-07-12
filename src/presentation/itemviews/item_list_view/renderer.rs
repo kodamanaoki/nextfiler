@@ -261,14 +261,26 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
         let icon_size = ICON_SIZE * state.dpi as i32 / 96;
         let (icon_w, icon_h) = (icon_size, icon_size);
         let total_width = state.layouter.total_columns_width();
+        // 選択・hover の配色（#731）: リストは Explorer 実測（ライト=アクセント淡色/ダーク=無彩色
+        // ＋アクティブ選択のみアクセント 1px 枠）、ツリーは WinUI NavigationView 準拠の subtle
+        // グレー（選択と hover は同じ面色で、選択はアクセントインジケーターで区別する）。
         // フォーカスなし（非アクティブペイン）は淡色で選択を描き、アクティブと区別する。
-        let sel_bg = if has_focus {
-            state.palette.sel_bg
+        let is_tree = state.mode == ViewMode::Tree;
+        let sel_bg = match (is_tree, has_focus) {
+            (true, true) => state.palette.tree_sel_bg,
+            (true, false) => state.palette.tree_sel_bg_inactive,
+            (false, true) => state.palette.sel_bg,
+            (false, false) => state.palette.sel_bg_inactive,
+        };
+        let hover_bg = if is_tree {
+            state.palette.tree_sel_bg
         } else {
-            state.palette.sel_bg_inactive
+            state.palette.hover_bg
         };
         let sel_brush = CreateSolidBrush(sel_bg);
-        let sel_border_brush = CreateSolidBrush(state.palette.sel_border);
+        let hover_brush = CreateSolidBrush(hover_bg);
+        let sel_stroke_brush = CreateSolidBrush(state.palette.sel_stroke);
+        let focus_brush = CreateSolidBrush(state.palette.focus_stroke);
         let (first, last) = state.layouter.visible_range();
 
         for index in first..last {
@@ -282,20 +294,24 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
             let row_h = row_rect.height;
             let selected = state.selection.is_selected(index);
 
-            // 選択ハイライト背景（フルロー）。Explorer と同じく控えめなグレー面 + 薄い枠線で、
-            // ツリー（ナビゲーション相当）ではさらに左端へアクセントのインジケーターを描く。
+            // 選択・hover のハイライト背景（フルロー, #731）。リストの選択は Explorer 準拠で
+            // アクティブ時のみアクセント 1px 枠を重ね、ツリー（ナビゲーション相当）は枠なしで
+            // 左端へアクセントのインジケーターを描く。hover は枠なしの面のみ（選択が優先）。
+            let bg = RECT {
+                left: 0,
+                top: row_y,
+                right: total_width,
+                bottom: row_y + row_h,
+            };
             if selected {
-                let bg = RECT {
-                    left: 0,
-                    top: row_y,
-                    right: total_width,
-                    bottom: row_y + row_h,
-                };
                 FillRect(hdc, &bg, sel_brush);
-                let _ = FrameRect(hdc, &bg, sel_border_brush);
-                if state.mode == ViewMode::Tree {
+                if is_tree {
                     draw_selection_indicator(hdc, row_y, row_h, state.dpi, state.palette.accent);
+                } else if has_focus {
+                    let _ = FrameRect(hdc, &bg, sel_stroke_brush);
                 }
+            } else if !state.dragging && state.hot_index == Some(index) {
+                FillRect(hdc, &bg, hover_brush);
             }
             SetTextColor(hdc, state.palette.text);
 
@@ -368,8 +384,9 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                 x += spec.width;
             }
 
-            // フォーカス枠（点線）を行全体に。XOR 描画なので背景の上から重ねる。
-            // ネイティブ LV と同じく、ビューがフォーカスを持つときだけ描く。
+            // キーボードフォーカス行（カレント行）の 1px 実線枠（ライト黒 / ダーク #C3C3C3）を
+            // 行全体に。選択枠と同じ矩形へ後描きするため、重なったときはフォーカス枠が勝つ
+            // （Explorer と同じ合成, #731）。ネイティブ LV 同様、ビューがフォーカスを持つときだけ描く。
             if has_focus && state.selection.current() == Some(index) {
                 let focus = RECT {
                     left: 0,
@@ -377,11 +394,13 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     right: total_width,
                     bottom: row_y + row_h,
                 };
-                let _ = DrawFocusRect(hdc, &focus);
+                let _ = FrameRect(hdc, &focus, focus_brush);
             }
         }
         let _ = DeleteObject(sel_brush.into());
-        let _ = DeleteObject(sel_border_brush.into());
+        let _ = DeleteObject(hover_brush.into());
+        let _ = DeleteObject(sel_stroke_brush.into());
+        let _ = DeleteObject(focus_brush.into());
     }
 }
 
