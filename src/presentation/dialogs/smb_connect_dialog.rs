@@ -77,13 +77,7 @@ const ALL_CONTROL_IDS: [i32; 14] = [
     ID_CANCEL_BTN,
 ];
 
-/// ダイアログの結果。
-pub struct SmbConnectResult {
-    pub server: String,
-    pub share: String,
-    pub credential: Option<SmbCredential>,
-    pub save_credentials: bool,
-}
+pub use crate::application::smb_connection_service::SmbConnectResult;
 
 struct DialogState {
     result: Option<SmbConnectResult>,

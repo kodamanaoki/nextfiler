@@ -580,6 +580,17 @@ impl FileItemModel {
     }
 }
 
+/// 数値を3桁ごとにカンマ区切りでフォーマットする。
+fn format_with_commas(n: u64) -> String {
+    let mut s = n.to_string();
+    let mut i = s.len() as isize - 3;
+    while i > 0 {
+        s.insert(i as usize, ',');
+        i -= 3;
+    }
+    s
+}
+
 /// `FileItem` を表示ロール `ItemRoles` に整形する。フラットリスト・ツリー双方の
 /// モデルから共用する。`level`/`expandable`/`expanded` はツリー表示時のみ意味を持ち、
 /// フラットリストでは `0` / `is_dir` / `false` を渡す。
@@ -589,7 +600,7 @@ pub fn file_item_roles(item: &FileItem, level: u16, expandable: bool, expanded: 
     let size_text = if item.file_type.is_dir() {
         format!(" {}", crate::fl!("file-size-dir"))
     } else {
-        crate::presentation::utils::format_with_commas(item.size)
+        format_with_commas(item.size)
     };
 
     let type_text = if item.file_type == FileType::ParentDir {
@@ -939,7 +950,7 @@ mod tests {
         // 新しいサイズが表示ロールへ反映されている。
         assert_eq!(
             model.data(1).unwrap().size_text,
-            crate::presentation::utils::format_with_commas(999)
+            format_with_commas(999)
         );
     }
 

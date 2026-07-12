@@ -3,7 +3,15 @@ use crate::infrastructure::smb_connection_repository::SmbConnectionRepository;
 use crate::infrastructure::smb_filesystem::{
     SmbConnectionConfig, SmbConnectionManager, SmbCredential,
 };
-use crate::presentation::dialogs::smb_connect_dialog::SmbConnectResult;
+
+/// SMB 接続ダイアログの結果。presentation 層のダイアログが入力を収集して本型を組み立て、
+/// `SmbConnectionService` へ渡す（application 層は presentation に依存しないため定義をこちらに置く）。
+pub struct SmbConnectResult {
+    pub server: String,
+    pub share: String,
+    pub credential: Option<SmbCredential>,
+    pub save_credentials: bool,
+}
 
 // ── 依存性注入用 trait ────────────────────────────────────────────────────────
 
