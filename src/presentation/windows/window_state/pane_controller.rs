@@ -1113,6 +1113,9 @@ impl PaneController {
     /// 監視中だった旧フォルダーは `Drop` で停止させる。非ローカル（クラウド/アーカイブ/Shell）
     /// なら監視を解除する。同一パスへの再装着は no-op（refresh での無駄な張り替えを防ぐ）。
     pub fn reattach_watcher(state: &mut WindowState, window: HWND, pane_index: usize) {
+        // 監視は FileSystem のケイパビリティ経由で張る (#693)。Win32 watcher へ直接依存せず、
+        // `as_watchable()` が返す実装（ローカルは ReadDirectoryChangesW ラッパー）に委ねる。
+        let fs = state.services.file_system.clone();
         let new_path = state
             .ui
             .pane_manager
@@ -1160,29 +1163,32 @@ impl PaneController {
                 };
                 // リスト差分更新 (#548): 監視スレッドが FsEvent を蓄積する共有列を渡す。
                 let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-                match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
-                    &path,
-                    Box::new(on_fs_changed),
-                    Some(events.clone()),
-                ) {
-                    Ok(watcher) => {
+                // 監視非対応 FS（`as_watchable()==None`）はここに到達しない（表示は常にローカル
+                // Physical）。到達しても監視なしへフォールバックする。
+                let watch_result = fs
+                    .as_watchable()
+                    .map(|w| w.watch(&path, Box::new(on_fs_changed), Some(events.clone())));
+                match watch_result {
+                    Some(Ok(watcher)) => {
                         // 親ディレクトリにも監視を張り、表示フォルダー自身の削除/リネームでも通知が
                         // 飛ぶようにする (#552)。`events=None` で「変化あり」通知のみ。生成失敗（親が
                         // 無いドライブルート等）は親監視なしへフォールバックする。
                         let parent_watcher = path.parent().and_then(|parent| {
-                            crate::infrastructure::directory_watcher::DirectoryWatcher::new(
-                                parent,
-                                Box::new(move || {
-                                    crate::presentation::windows::main_window::app_message::post_app_message(
-                                        windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
-                                        crate::presentation::windows::main_window::app_message::AppMessage::FsChanged {
-                                            pane_index,
-                                        },
-                                    );
-                                }),
-                                None,
-                            )
-                            .ok()
+                            fs.as_watchable().and_then(|w| {
+                                w.watch(
+                                    parent,
+                                    Box::new(move || {
+                                        crate::presentation::windows::main_window::app_message::post_app_message(
+                                            windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
+                                            crate::presentation::windows::main_window::app_message::AppMessage::FsChanged {
+                                                pane_index,
+                                            },
+                                        );
+                                    }),
+                                    None,
+                                )
+                                .ok()
+                            })
                         });
                         *slot = Some(
                             crate::presentation::windows::window_state::state::ActiveDirWatcher {
@@ -1193,8 +1199,11 @@ impl PaneController {
                             },
                         );
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         log::warn!("Failed to watch directory {:?}: {}", path, e);
+                    }
+                    None => {
+                        log::warn!("File system is not watchable for {:?}", path);
                     }
                 }
             }
@@ -1292,7 +1301,7 @@ impl PaneController {
     /// Overflow（バッファ溢れ）や監視先とアクティブタブの不一致、stat 不能な場合はフル再列挙
     /// （[`refresh_pane`](Self::refresh_pane)）へフォールバックして #536 の経路を温存する。
     pub fn apply_fs_events(state: &mut WindowState, pane_index: usize) {
-        use crate::infrastructure::directory_watcher::FsEvent;
+        use crate::domain::watcher::FsEvent;
 
         // 列挙ジョブが in-flight の間（ストリーミング表示中・refresh 中）は差分を適用しない (#533)。
         // この間の表示 model は遷移先の部分列挙で `append_items` により未ソート（到着順）であり、
@@ -1802,9 +1811,9 @@ impl SelectionStrategy {
 /// リネームが無い／focused が対象でない場合は `None` を返し、既存の index 復元動作に委ねる。
 fn rename_follow_target(
     focused: Option<&str>,
-    events: &[crate::infrastructure::directory_watcher::FsEvent],
+    events: &[crate::domain::watcher::FsEvent],
 ) -> Option<String> {
-    use crate::infrastructure::directory_watcher::FsEvent;
+    use crate::domain::watcher::FsEvent;
     let mut cur = focused?.to_string();
     let mut renamed = false;
     for ev in events {
@@ -2073,7 +2082,7 @@ mod tests {
     }
 
     // ---- rename_follow_target (#546) ----
-    use crate::infrastructure::directory_watcher::FsEvent;
+    use crate::domain::watcher::FsEvent;
 
     fn renamed(old: &str, new: &str) -> FsEvent {
         FsEvent::Renamed {

@@ -4,8 +4,8 @@ use crate::application::job_manager::TreeExpansionProducer;
 use crate::domain::FileSystem;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
+use crate::domain::watcher::FsEvent;
 use crate::infrastructure::async_utils::block_on_async;
-use crate::infrastructure::directory_watcher::FsEvent;
 use crate::infrastructure::onedrive_filesystem::{OneDriveFileSystem, OneDriveType};
 use crate::presentation::components::specs::TreeViewOperation;
 use std::path::{Path, PathBuf};
@@ -1072,22 +1072,28 @@ impl TreeController {
         // HWND は Send でないため isize でキャプチャし、コールバック内で復元して
         // AppMessage::TreeFsChanged を post する（infra 層は WM_APP を知らない, #685）。
         let hwnd_raw = window.0 as isize;
+        // 監視は FileSystem のケイパビリティ経由で張る (#693)。監視対象は常にローカル Physical で
+        // `as_watchable()` は Some を返す。非対応 FS なら監視なしへフォールバックする。
+        let fs = state.services.file_system.clone();
         for path in desired {
             if state.ui.tree_watch.watchers.contains_key(&path) {
                 continue;
             }
             let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-            match crate::infrastructure::directory_watcher::DirectoryWatcher::new(
-                &path,
-                Box::new(move || {
-                    crate::presentation::windows::main_window::app_message::post_app_message(
-                        windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
-                        crate::presentation::windows::main_window::app_message::AppMessage::TreeFsChanged,
-                    );
-                }),
-                Some(events.clone()),
-            ) {
-                Ok(watcher) => {
+            let watch_result = fs.as_watchable().map(|w| {
+                w.watch(
+                    &path,
+                    Box::new(move || {
+                        crate::presentation::windows::main_window::app_message::post_app_message(
+                            windows::Win32::Foundation::HWND(hwnd_raw as *mut _),
+                            crate::presentation::windows::main_window::app_message::AppMessage::TreeFsChanged,
+                        );
+                    }),
+                    Some(events.clone()),
+                )
+            });
+            match watch_result {
+                Some(Ok(watcher)) => {
                     state.ui.tree_watch.watchers.insert(
                         path,
                         crate::presentation::windows::window_state::state::TreeNodeWatcher {
@@ -1096,8 +1102,11 @@ impl TreeController {
                         },
                     );
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     log::warn!("Failed to watch tree node {:?}: {}", path, e);
+                }
+                None => {
+                    log::warn!("File system is not watchable for tree node {:?}", path);
                 }
             }
         }
@@ -1986,7 +1995,7 @@ mod tests {
     use crate::domain::archive_provider::ArchiveFileSystemFactory;
     use crate::domain::file_system::{FileItem, FileType};
     use crate::domain::virtual_path::VirtualPath;
-    use crate::infrastructure::directory_watcher::FsEvent;
+    use crate::domain::watcher::FsEvent;
     use crate::presentation::components::pane::Pane;
     use crate::presentation::theme::Theme;
     use crate::presentation::windows::window_state::UIState;

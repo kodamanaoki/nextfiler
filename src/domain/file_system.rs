@@ -211,6 +211,14 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
+    /// フォルダーの外部変更を監視できる FS を返す（#693）。監視の受け皿（ケイパビリティ）で、
+    /// presentation はこれ経由で監視を張る（Win32 watcher への直接依存を排除）。既定 `None`
+    /// （監視不可＝呼び出し側は監視なしへフォールバック）。ローカル FS のみ Some を返し、
+    /// クラウドは将来 delta/longpoll 実装をここに差し込める。
+    fn as_watchable(&self) -> Option<&dyn crate::domain::watcher::WatchableFileSystem> {
+        None
+    }
+
     /// VirtualPath を補完して返す。デフォルトはそのまま返す。
     /// Google Drive など、パスに親情報が必要な FS がオーバーライドする。
     fn resolve_virtual_path(&self, path: VirtualPath) -> VirtualPath {

@@ -13,6 +13,7 @@ pub mod archive_provider;
 pub mod onedrive_models;
 pub mod sharepoint_models;
 pub mod virtual_path;
+pub mod watcher;
 
 pub use archive_provider::{ArchiveEntry, ArchiveFileSystemFactory, ArchiveProvider};
 

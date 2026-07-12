@@ -729,3 +729,60 @@ fn test_update_timestamps_nonexistent_file_returns_error() {
         "update_timestamps on nonexistent file should return an error"
     );
 }
+
+/// `as_watchable()` ケイパビリティ経路 (#693) の end-to-end 検証。GUI（pane/tree controller）が
+/// 使うのと同じ `file_system.as_watchable().watch(...)` 経路を実ローカルフォルダーに対して駆動し、
+/// 外部でのファイル作成が正規化済み [`FsEvent::Added`] として共有バッファへ届き、`on_change`
+/// コールバック（GUI では UI へ通知を post する）が発火することを確認する。
+#[test]
+fn as_watchable_watch_detects_real_file_creation() {
+    use crate::domain::watcher::FsEvent;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let temp_dir = TempDir::new().expect("Failed to create temp dir");
+    let watched = temp_dir.path().to_path_buf();
+
+    let fs = LocalFileSystem::new();
+    // GUI と同じ入口: FileSystem のケイパビリティとして watchable を取得する。
+    let watchable = fs
+        .as_watchable()
+        .expect("LocalFileSystem must expose the watchable capability");
+
+    let notified = Arc::new(AtomicBool::new(false));
+    let events: Arc<Mutex<Vec<FsEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let notified_cb = notified.clone();
+    let _watch = watchable
+        .watch(
+            &watched,
+            Box::new(move || notified_cb.store(true, Ordering::SeqCst)),
+            Some(events.clone()),
+        )
+        .expect("watch() should start on a real directory");
+
+    // ワーカーが ReadDirectoryChangesW を発行するまで少し待ってから外部変更を起こす。
+    std::thread::sleep(Duration::from_millis(200));
+    File::create(watched.join("created.txt")).expect("create file");
+
+    // デバウンス満了 + 通知までポーリングで待つ（最大 5 秒）。
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if notified.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    assert!(
+        notified.load(Ordering::SeqCst),
+        "on_change callback should fire after an external file creation"
+    );
+    let collected = events.lock().unwrap();
+    assert!(
+        collected
+            .iter()
+            .any(|e| matches!(e, FsEvent::Added(name) if name == "created.txt")),
+        "shared buffer should contain Added(created.txt); got {collected:?}"
+    );
+}
