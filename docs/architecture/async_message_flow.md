@@ -1,7 +1,8 @@
 # 非同期メッセージフロー
 
 UIスレッド（Win32ウィンドウプロシージャ）とバックグラウンドスレッド間の通信は、  
-Win32カスタムウィンドウメッセージ（`WM_APP_*`）を介して行われる。
+Win32カスタムウィンドウメッセージを介して行われる。全メッセージは **#685** で単一の
+`WM_APP_DISPATCH` + 型付き [`AppMessage`] enum へ一元化された（旧 `WM_APP + offset` 個別ID方式は全廃）。
 
 ## 概要
 
@@ -30,52 +31,74 @@ UIスレッドから操作を開始する際も即座に戻り、結果はメッ
 
 ---
 
-## WM_APP_* メッセージ一覧
+## AppMessage による集約（#685）
 
-メッセージ値は `WM_APP (0x8000)` + オフセット。  
-定数定義: [`src/presentation/constants.rs`](../../src/presentation/constants.rs)
+### 搬送規約
 
-| オフセット定数 | 値 | 用途 |
-|---|---|---|
-| `WM_APP_OFFSET_KEY_EVENT` | 1 | グローバルキーハンドラーからのキーイベント中継 |
-| `WM_APP_OFFSET_SYNC_TREE` | 2 | ツリービュー同期・リフレッシュ要求 |
-| `WM_APP_OFFSET_FILE_OP_COMPLETE` | 3 | ファイル操作完了通知 |
-| `WM_APP_OFFSET_CLOSE_TAB` | 4 | タブクローズ要求 |
-| `WM_APP_OFFSET_FILE_OP_PROGRESS` | 5 | ファイル操作進捗通知 |
-| `WM_APP_OFFSET_FILE_OP_CANCEL` | 6 | ファイル操作キャンセル要求 |
-| `WM_APP_OFFSET_SP_LOGIN_SUCCESS` | 7 | SharePoint ログイン成功 |
-| `WM_APP_OFFSET_SP_LOGIN_ERROR` | 8 | SharePoint ログイン失敗 |
-| `WM_APP_OFFSET_TOKEN_REFRESHED` | 9 | SharePoint トークンリフレッシュ成功 |
-| `WM_APP_OFFSET_TOKEN_REFRESH_FAILED` | 10 | SharePoint トークンリフレッシュ失敗 |
-| `WM_APP_OFFSET_ODB_LOGIN_SUCCESS` | 11 | OneDrive for Business ログイン成功 |
-| `WM_APP_OFFSET_ODB_LOGIN_ERROR` | 12 | OneDrive for Business ログイン失敗 |
-| `WM_APP_OFFSET_ODP_LOGIN_SUCCESS` | 13 | OneDrive Personal ログイン成功 |
-| `WM_APP_OFFSET_ODP_LOGIN_ERROR` | 14 | OneDrive Personal ログイン失敗 |
-| `WM_APP_OFFSET_ODB_TOKEN_REFRESHED` | 15 | OneDrive Business トークンリフレッシュ成功 |
-| `WM_APP_OFFSET_ODB_TOKEN_REFRESH_FAILED` | 16 | OneDrive Business トークンリフレッシュ失敗 |
-| `WM_APP_OFFSET_ODP_TOKEN_REFRESHED` | 17 | OneDrive Personal トークンリフレッシュ成功 |
-| `WM_APP_OFFSET_ODP_TOKEN_REFRESH_FAILED` | 18 | OneDrive Personal トークンリフレッシュ失敗 |
-| `WM_APP_OFFSET_TAB_SELECTED` | 19 | タブ選択イベント |
-| `WM_APP_OFFSET_APPLY_THEME` | 20 | テーマ適用処理 |
-| `WM_APP_OFFSET_AUTH_DIALOG_CLOSED` | 21 | 認証ダイアログクローズ通知 |
-| `WM_APP_OFFSET_SETTINGS_CHANGED` | 23 | 設定変更の反映通知 |
-| `WM_APP_OFFSET_GD_LOGIN_SUCCESS` | 24 | Google Drive ログイン成功 |
-| `WM_APP_OFFSET_GD_LOGIN_ERROR` | 25 | Google Drive ログイン失敗 |
-| `WM_APP_OFFSET_GD_TOKEN_REFRESHED` | 26 | Google Drive トークンリフレッシュ成功 |
-| `WM_APP_OFFSET_GD_TOKEN_REFRESH_FAILED` | 27 | Google Drive トークンリフレッシュ失敗 |
-| `WM_APP_OFFSET_DROPBOX_LOGIN_SUCCESS` | 28 | Dropbox ログイン成功 |
-| `WM_APP_OFFSET_DROPBOX_LOGIN_ERROR` | 29 | Dropbox ログイン失敗 |
-| `WM_APP_OFFSET_DROPBOX_TOKEN_REFRESHED` | 30 | Dropbox トークンリフレッシュ成功 |
-| `WM_APP_OFFSET_DROPBOX_TOKEN_REFRESH_FAILED` | 31 | Dropbox トークンリフレッシュ失敗 |
-| `WM_APP_OFFSET_LIST_DIR_COMPLETE` | 32 | ディレクトリ列挙ジョブ完了 |
-| `WM_APP_OFFSET_TREE_EXPAND_COMPLETE` | 33 | ツリー子要素の非同期読み込み完了 |
-| `WM_APP_OFFSET_ROLE_RESOLVED` | 34 | 可視範囲ロール（アイコン等）解決ジョブ完了 |
-| `WM_APP_OFFSET_TV_VIEWPORT_CHANGED` | 35 | TreeView 可視範囲変化（ロール再解決トリガ） |
-| `WM_APP_OFFSET_FS_CHANGED` | 36 | ローカルフォルダーの外部変更検知（リストビュー、#536） |
-| `WM_APP_OFFSET_TREE_FS_CHANGED` | 37 | ツリー再帰監視の外部変更検知（#537） |
-| `WM_APP_OFFSET_LIST_DIR_PARTIAL` | 38 | ディレクトリ列挙の部分バッチ（逐次表示、#533） |
+- **メッセージ ID は `WM_APP_DISPATCH`（= `WM_APP`, `0x8000`）の 1 本のみ。**
+  通知の種別はメッセージ ID ではなく `AppMessage` の**バリアント**で表す。
+- `LPARAM` は常に `Box::into_raw(Box<AppMessage>)` の生ポインタ、`WPARAM` は未使用（`0`）。
+- 送信は用途で 3 経路：
+  - [`post_app_message`] … `PostMessageW`（非同期）。背景スレッド → UI の通知全般。
+  - [`send_app_message`] … `SendMessageW`（同期）。UIスレッド起点で宛先が常に有効な
+    `KeyEvent` / `CloseTab` / `TabSelected` 専用。
+  - [`send_key_event_via`] … `KeyboardStateProvider` 抽象経由でキーイベントを同期送信（テスト可能化）。
+- 受信は `app_messages::handle` が [`from_lparam`] で所有権をちょうど 1 回だけ回収し、
+  単一 `match` で分岐する。`match` の網羅性チェックが処理漏れをコンパイルエラー化する。
 
-> オフセット 22 は欠番（過去に使用していた `TREE_CHILDREN_LOADED` を廃止済み）。
+搬送物が単一型 `Box<AppMessage>` に揃うため、投函失敗時の自己回収（リーク防止）が monomorphic な
+1 本で済み、旧方式にあったキャスト型消去の危険が消える。
+
+定数・enum・送受信ヘルパーはすべて
+[`src/presentation/windows/main_window/app_message.rs`](../../src/presentation/windows/main_window/app_message.rs)
+に集約されている。バリアント追加は本 enum への 1 行追加のみで、受信側の網羅性チェックが処理追加を強制する。
+
+> **旧構造との差分:** #685 以前はオフセット定数を `constants.rs`、実値組み立てを 4 ファイルに分散して
+> いたが、現在は上記 1 ファイルへ集約された。`constants.rs` の旧オフセット定数群は全廃済み。
+
+### AppMessage バリアント一覧
+
+| バリアント | 内包ペイロード | 送信 | 用途 |
+|---|---|---|---|
+| `FileOpComplete` | `CompletePayload` | Post | ファイル操作完了通知 |
+| `FileOpProgress` | `ProgressPayload` | Post | ファイル操作進捗通知 |
+| `FileOpCancel` | `{ job_id }` | Post | ファイル操作キャンセル要求 |
+| `ListDirComplete` | `ListDirCompletion` | Post | ディレクトリ列挙ジョブ完了 |
+| `ListDirPartial` | `ListDirPartial` | Post | ディレクトリ列挙の部分バッチ（逐次表示、#533） |
+| `RoleResolved` | `RoleResolvedPayload` | Post | 可視範囲ロール（アイコン等）解決ジョブ完了 |
+| `SortDone` | `SortDoneCompletion` | Post | 非同期ソート完了（#540） |
+| `TreeExpandComplete` | `TreeExpansionCompletion` | Post | ツリー子要素の非同期読み込み完了 |
+| `VirtualMoveDelete` | `VirtualMoveDeletePayload` | Post | 仮想データオブジェクトの move 後削除（外部D&D） |
+| `FsChanged` | `{ pane_index }` | Post | ローカルフォルダーの外部変更検知（リストビュー、#536） |
+| `TreeFsChanged` | — | Post | ツリー再帰監視の外部変更検知（#537） |
+| `SpLoginSuccess` / `SpLoginError` | — | Post | SharePoint ログイン成功 / 失敗 |
+| `OdpLoginSuccess` / `OdpLoginError` | — | Post | OneDrive Personal ログイン成功 / 失敗 |
+| `GdLoginSuccess` / `GdLoginError` | — | Post | Google Drive ログイン成功 / 失敗 |
+| `DropboxLoginSuccess` / `DropboxLoginError` | — | Post | Dropbox ログイン成功 / 失敗 |
+| `BoxLoginSuccess` / `BoxLoginError` | — | Post | Box ログイン成功 / 失敗 |
+| `TokenRefreshed` / `TokenRefreshFailed` | 失敗時 `String` | Post | SharePoint トークンリフレッシュ成功 / 失敗 |
+| `OdbTokenRefreshed` / `OdbTokenRefreshFailed` | 失敗時 `String` | Post | OneDrive for Business トークンリフレッシュ成功 / 失敗 |
+| `OdpTokenRefreshed` / `OdpTokenRefreshFailed` | 失敗時 `String` | Post | OneDrive Personal トークンリフレッシュ成功 / 失敗 |
+| `GdTokenRefreshed` / `GdTokenRefreshFailed` | 失敗時 `String` | Post | Google Drive トークンリフレッシュ成功 / 失敗 |
+| `DropboxTokenRefreshed` / `DropboxTokenRefreshFailed` | 失敗時 `String` | Post | Dropbox トークンリフレッシュ成功 / 失敗 |
+| `BoxTokenRefreshed` / `BoxTokenRefreshFailed` | 失敗時 `String` | Post | Box トークンリフレッシュ成功 / 失敗 |
+| `KeyEvent` | `{ vkey }` | Send | グローバルキーハンドラーからのキーイベント中継 |
+| `CloseTab` | `{ pane_index, tab_index }` | Send | タブクローズ要求 |
+| `TabSelected` | `{ pane_index, tab_index }` | Send | タブ選択イベント |
+| `SyncTree` | — | Post | ツリービュー同期・リフレッシュ要求 |
+| `ApplyTheme` | — | Post | テーマ適用処理 |
+| `SettingsChanged` | — | Post | 設定変更の反映通知 |
+| `AuthDialogClosed` | — | Post | 認証ダイアログクローズ通知 |
+
+> ODB（OneDrive for Business）のログインは SharePoint と同一テナントの共有 `AuthService` を用いるため、
+> 専用のログインバリアントを持たない（トークンリフレッシュのみ `Odb*` が独立、#612）。
+
+### 独立メッセージ（集約対象外）
+
+`AuthWaitDialog` は自前のモーダルウィンドウを持ち、`WM_APP_DISPATCH` とは別系統の
+`WM_APP_AUTHORIZATION_COMPLETE`（= `WM_APP + 99`）で認証完了を受け取る。宛先ウィンドウが
+メインウィンドウではないため集約対象外。定義:
+[`src/presentation/dialogs/auth_dialog.rs`](../../src/presentation/dialogs/auth_dialog.rs)
 
 ---
 
@@ -92,11 +115,11 @@ sequenceDiagram
     UI->>FS: request_copy_items() / request_delete_items() など<br/>（Exclusive=channel / Concurrent=spawn）
     loop ファイルごと
         FS->>Notifier: notify_progress(JobId, ProgressInfo)
-        Notifier-->>UI: PostMessageW(WM_APP_FILE_OP_PROGRESS)<br/>LPARAM = Box::into_raw(ProgressPayload{JobId, info})
+        Notifier-->>UI: post_app_message(AppMessage::FileOpProgress(ProgressPayload{JobId, info}))
         UI->>UI: FileOperationController::handle_file_op_progress()<br/>→ JobId でダイアログを振り分け → set_progress()
     end
     FS->>Notifier: notify_complete(JobId, op_type, result)
-    Notifier-->>UI: PostMessageW(WM_APP_FILE_OP_COMPLETE)<br/>LPARAM = Box::into_raw(CompletePayload{JobId, op_type, result})
+    Notifier-->>UI: post_app_message(AppMessage::FileOpComplete(CompletePayload{JobId, op_type, result}))
     UI->>UI: FileOperationController::handle_file_op_complete()<br/>→ 当該ジョブのダイアログを閉じる<br/>→ 全ペーンをリフレッシュ
 ```
 
@@ -106,8 +129,8 @@ sequenceDiagram
   - 通知: [`src/presentation/windows/file_operation_notifier.rs`](../../src/presentation/windows/file_operation_notifier.rs)
   - 受信: [`src/presentation/windows/window_state/file_operation_controller.rs`](../../src/presentation/windows/window_state/file_operation_controller.rs)
 
-- **キャンセル:** 進捗ダイアログのキャンセルボタンが `WM_APP_FILE_OP_CANCEL`（`WPARAM = JobId`）を
-  `PostMessage` すると、`FileOperationController::handle_file_op_cancel()` → `JobManager::request_cancel(JobId)`
+- **キャンセル:** 進捗ダイアログのキャンセルボタンが `AppMessage::FileOpCancel { job_id }` を
+  `post_app_message` すると、`FileOperationController::handle_file_op_cancel()` → `JobManager::request_cancel(JobId)`
   が当該ジョブのキャンセルトークンをセットし、実行中／キュー待機中のジョブが中断する。
 
 ---
@@ -122,18 +145,18 @@ sequenceDiagram
     UI->>UI: TVN_ITEMEXPANDING 通知受信
     UI->>T: std::thread::spawn()<br/>fs.list_directory() を実行
     T->>T: ディレクトリスキャン
-    T-->>UI: PostMessageW(WM_APP_TREE_EXPAND_COMPLETE)<br/>LPARAM = Box::into_raw(展開結果ペイロード)
+    T-->>UI: post_app_message(AppMessage::TreeExpandComplete(TreeExpansionCompletion))
     UI->>UI: TreeController が子要素を挿入<br/>→ sync_tree_with_current_path() でリトライ（必要時）
 ```
 
 - **関連ファイル:**
   - ディスパッチ・受信: [`src/presentation/windows/window_state/tree_controller.rs`](../../src/presentation/windows/window_state/tree_controller.rs)
 
-- **注意:** `LPARAM` で渡したポインタは受信側で `Box::from_raw()` して所有権を回収する。
+- **注意:** ペイロードは `AppMessage` バリアントへ内包され、受信側 `from_lparam` が所有権を回収する。
 
 ---
 
-### 3. 認証ログイン（SharePoint / OneDrive）
+### 3. 認証ログイン（SharePoint / OneDrive / Google Drive / Dropbox / Box）
 
 ```mermaid
 sequenceDiagram
@@ -146,17 +169,17 @@ sequenceDiagram
     OA->>DLG: AuthWaitDialog::show()（ブロッキング）
     OA->>IA: std::thread::spawn()<br/>AuthService::start_login()
     IA->>IA: OAuthフロー（ブラウザ起動・コールバック待機）
-    IA-->>DLG: PostMessageW(WM_APP_AUTHORIZATION_COMPLETE)
+    IA-->>DLG: PostMessageW(WM_APP_AUTHORIZATION_COMPLETE)  %% 集約対象外の独立メッセージ
     DLG->>DLG: ダイアログを閉じる
     OA->>OA: thread::join() で結果を受け取る
     alt 成功
-        OA-->>UI: PostMessageW(SP_LOGIN_SUCCESS / ODB_LOGIN_SUCCESS / ODP_LOGIN_SUCCESS)
+        OA-->>UI: post_app_message(AppMessage::SpLoginSuccess / GdLoginSuccess / …)
         UI->>UI: FS初期化・タイマー開始（SetTimer）
     else 失敗
-        OA-->>UI: PostMessageW(SP_LOGIN_ERROR / ODB_LOGIN_ERROR / ODP_LOGIN_ERROR)
+        OA-->>UI: post_app_message(AppMessage::SpLoginError / GdLoginError / …)
         UI->>UI: DialogHelper::show_error_message()
     end
-    OA-->>UI: PostMessageW(WM_APP_AUTH_DIALOG_CLOSED)
+    OA-->>UI: post_app_message(AppMessage::AuthDialogClosed)
     UI->>UI: LayoutController::restore_active_pane_focus()
 ```
 
@@ -179,10 +202,10 @@ sequenceDiagram
     UI->>T: std::thread::spawn()<br/>AuthService::try_background_refresh()
     T->>T: トークン有効期限チェック・リフレッシュ
     alt 成功
-        T-->>UI: PostMessageW(TOKEN_REFRESHED)
+        T-->>UI: post_app_message(AppMessage::TokenRefreshed / GdTokenRefreshed / …)
         UI->>UI: PaneController::update_status_bar()
     else 失敗
-        T-->>UI: PostMessageW(TOKEN_REFRESH_FAILED)<br/>LPARAM = Box::into_raw(AppError)
+        T-->>UI: post_app_message(AppMessage::TokenRefreshFailed(String) / …)
         UI->>UI: handle_token_refresh_failed()<br/>→ KillTimer()<br/>→ エラー表示<br/>→ FS を無効化（fs = None）
     else リフレッシュ不要
         T->>T: （何もしない）
@@ -205,7 +228,7 @@ wnd_proc()
   ├── lifecycle::handle()    WM_CREATE, WM_DESTROY, WM_CLOSE など
   ├── input::handle()        WM_COMMAND, WM_NOTIFY など
   ├── layout::handle()       WM_SIZE, WM_PAINT など
-  └── app_messages::handle() WM_APP_* すべて
+  └── app_messages::handle() WM_APP_DISPATCH（from_lparam で回収 → 単一 match で全 AppMessage を分岐）
 ```
 
 **参照:** [`src/presentation/windows/main_window/app_messages.rs`](../../src/presentation/windows/main_window/app_messages.rs)
@@ -214,20 +237,28 @@ wnd_proc()
 
 ## ポインタ転送によるデータ受け渡し
 
-`LPARAM`（`isize`）経由でヒープデータを転送する際は以下のパターンを使う。
+`LPARAM`（`isize`）経由でヒープデータを転送する低レベルパターンは、#685 で
+[`app_message.rs`](../../src/presentation/windows/main_window/app_message.rs) の送受信ヘルパーへ集約された。
+呼び出し側は生ポインタを直接扱わず、`AppMessage` 値を渡すだけでよい。
 
 ```rust
-// 送信側（バックグラウンドスレッド）
-let data = Box::new(payload);
-let ptr = Box::into_raw(data);  // 所有権を手放す
-PostMessageW(Some(hwnd), WM_APP_*, WPARAM(0), LPARAM(ptr as isize));
+// 送信側（バックグラウンドスレッド）: Box 化とポインタ転送はヘルパー内部で行われる
+post_app_message(hwnd, AppMessage::FileOpProgress(payload));  // PostMessageW（非同期）
+// send_app_message(hwnd, AppMessage::KeyEvent { vkey });     // SendMessageW（同期）
 
-// 受信側（UIスレッド）
-let data = unsafe { Box::from_raw(lparam.0 as *mut PayloadType) };
-// ここから data の所有権が UIスレッドに戻る
+// ヘルパー内部（送信）
+let ptr = Box::into_raw(Box::new(msg));  // 所有権を手放す
+PostMessageW(Some(hwnd), WM_APP_DISPATCH, WPARAM(0), LPARAM(ptr as isize));
+// 投函失敗時のみ Box::from_raw で自己回収しリークを防ぐ
+
+// 受信側（UIスレッド, app_messages::handle 冒頭で 1 回だけ）
+let app_msg = unsafe { from_lparam(lparam) };  // *Box::from_raw で所有権を回収
+match app_msg { /* バリアントごとに分岐 */ }
 ```
 
-`Box::into_raw()` と `Box::from_raw()` が必ずペアになることで、メモリリークとダブルフリーを防ぐ。
+`Box::into_raw()`（送信ヘルパー）と `Box::from_raw()`（`from_lparam`）が搬送 1 件につき必ずペアに
+なることで、メモリリークとダブルフリーを防ぐ。搬送物が単一型 `Box<AppMessage>` に揃うため、
+この回収は monomorphic な 1 経路で完結する。
 
 ---
 
@@ -239,8 +270,19 @@ let data = unsafe { Box::from_raw(lparam.0 as *mut PayloadType) };
 ```
 KeyEventFilter（低レベルキーボードフック）
   └── GlobalKeyHandler::handle()
-        └── SendMessageW(hwnd, WM_APP_KEY_EVENT, key, modifier)
-              └── app_messages::handle() → KeyboardHandler::handle_app_key_event()
+        └── send_key_event_via(provider, hwnd, vkey)
+              └── SendMessageW(hwnd, WM_APP_DISPATCH, …, Box<AppMessage::KeyEvent { vkey }>)
+                    └── app_messages::handle() → KeyboardHandler::handle_app_key_event()
 ```
 
+`send_key_event_via` は `KeyboardStateProvider` 抽象経由で送るため、テスト時はモックの
+`send_message` が送信を記録できる。UIスレッド起点の同期メッセージ（`CloseTab` / `TabSelected`）は
+[`send_app_message`] を直接使う。
+
 **参照:** [`src/presentation/keyboard/handlers/global.rs`](../../src/presentation/keyboard/handlers/global.rs)
+
+[`AppMessage`]: ../../src/presentation/windows/main_window/app_message.rs
+[`post_app_message`]: ../../src/presentation/windows/main_window/app_message.rs
+[`send_app_message`]: ../../src/presentation/windows/main_window/app_message.rs
+[`send_key_event_via`]: ../../src/presentation/windows/main_window/app_message.rs
+[`from_lparam`]: ../../src/presentation/windows/main_window/app_message.rs
