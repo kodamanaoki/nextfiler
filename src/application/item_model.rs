@@ -1069,7 +1069,7 @@ mod tests {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         }
 
-        let items = vec![
+        let items = [
             item("..", FileType::ParentDir, 0, 0),
             item("Zebra.TXT", FileType::File, 30, 100),
             item("apple.txt", FileType::File, 10, 300),
