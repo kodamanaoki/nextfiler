@@ -206,8 +206,8 @@ pub(crate) fn confirm_login_if_needed(
     window: windows::Win32::Foundation::HWND,
     target: LoginTarget,
 ) {
+    use crate::domain::auth::ServiceType;
     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-    use crate::presentation::windows::main_window::app_message::AppMessage;
 
     let font = state.ui.theme_state.h_font.unwrap_or_default().0 as isize;
     let hwnd_raw = window.0 as isize;
@@ -235,8 +235,7 @@ pub(crate) fn confirm_login_if_needed(
                     font,
                     auth,
                     "SharePoint/OneDrive Business",
-                    AppMessage::SpLoginSuccess,
-                    AppMessage::SpLoginError,
+                    ServiceType::SharePoint,
                 );
             }
         }
@@ -262,8 +261,7 @@ pub(crate) fn confirm_login_if_needed(
                     font,
                     auth,
                     "OneDrive Personal",
-                    AppMessage::OdpLoginSuccess,
-                    AppMessage::OdpLoginError,
+                    ServiceType::OneDrivePersonal,
                 );
             }
         }
@@ -289,8 +287,7 @@ pub(crate) fn confirm_login_if_needed(
                     font,
                     auth,
                     "SharePoint/OneDrive Business",
-                    AppMessage::SpLoginSuccess,
-                    AppMessage::SpLoginError,
+                    ServiceType::SharePoint,
                 );
             }
         }
@@ -316,15 +313,14 @@ pub(crate) fn confirm_dropbox_login_if_needed(
         window, "Dropbox",
     );
     if confirmed && let Some(auth) = state.services.dropbox_auth_service.clone() {
+        use crate::domain::auth::ServiceType;
         use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-        use crate::presentation::windows::main_window::app_message::AppMessage;
         AuthenticationOrchestrator::run_login(
             window.0 as isize,
             state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
             auth,
             "Dropbox",
-            AppMessage::DropboxLoginSuccess,
-            AppMessage::DropboxLoginError,
+            ServiceType::Dropbox,
         );
     }
     true
@@ -345,15 +341,14 @@ pub(crate) fn confirm_google_drive_login_if_needed(
         "Google Drive",
     );
     if confirmed && let Some(auth) = state.services.google_drive_auth_service.clone() {
+        use crate::domain::auth::ServiceType;
         use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-        use crate::presentation::windows::main_window::app_message::AppMessage;
         AuthenticationOrchestrator::run_login(
             window.0 as isize,
             state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
             auth,
             "Google Drive",
-            AppMessage::GdLoginSuccess,
-            AppMessage::GdLoginError,
+            ServiceType::GoogleDrive,
         );
     }
     true
@@ -373,15 +368,14 @@ pub(crate) fn confirm_box_login_if_needed(
         window, "Box",
     );
     if confirmed && let Some(auth) = state.services.box_auth_service.clone() {
+        use crate::domain::auth::ServiceType;
         use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-        use crate::presentation::windows::main_window::app_message::AppMessage;
         AuthenticationOrchestrator::run_login(
             window.0 as isize,
             state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
             auth,
             "Box",
-            AppMessage::BoxLoginSuccess,
-            AppMessage::BoxLoginError,
+            ServiceType::Box,
         );
     }
     true

@@ -1,3 +1,5 @@
+use crate::domain::auth::ServiceType;
+use crate::domain::error::AppError;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{
@@ -6,27 +8,73 @@ use crate::presentation::windows::window_state::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
-/// トークンリフレッシュ失敗時の共通処理。
-/// `log_prefix`: ログに出力するサービス名プレフィックス
-/// `timer_id`: 停止するタイマーの ID
-/// `clear_fs`: サービスの fs フィールドをクリアするクロージャ
+/// サービス種別のログ表示名。
+fn service_log_label(service: ServiceType) -> &'static str {
+    match service {
+        ServiceType::SharePoint => "SharePoint",
+        ServiceType::OneDriveBusiness => "OneDrive for Business",
+        ServiceType::OneDrivePersonal => "OneDrive Personal",
+        ServiceType::GoogleDrive => "Google Drive",
+        ServiceType::Dropbox => "Dropbox",
+        ServiceType::Box => "Box",
+    }
+}
+
+/// サービス種別に対応するバックグラウンドトークン更新タイマーの ID。
+fn service_refresh_timer_id(service: ServiceType) -> usize {
+    use crate::presentation::constants::timer::*;
+    match service {
+        ServiceType::SharePoint => TOKEN_REFRESH_TIMER_ID,
+        ServiceType::OneDriveBusiness => ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID,
+        ServiceType::OneDrivePersonal => ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
+        ServiceType::GoogleDrive => GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
+        ServiceType::Dropbox => DROPBOX_TOKEN_REFRESH_TIMER_ID,
+        ServiceType::Box => BOX_TOKEN_REFRESH_TIMER_ID,
+    }
+}
+
+/// サービス種別に対応するクラウド FS ハンドルをクリアする。
+/// SharePoint と OneDrive for Business は認証を共有するため、SharePoint 失敗時は両方クリアする。
+fn clear_service_fs(state: &mut WindowState, service: ServiceType) {
+    let cloud_fs = &state.services.cloud_fs;
+    match service {
+        ServiceType::SharePoint => {
+            cloud_fs.set_sharepoint(None);
+            cloud_fs.set_onedrive_business(None);
+        }
+        ServiceType::OneDriveBusiness => cloud_fs.set_onedrive_business(None),
+        ServiceType::OneDrivePersonal => cloud_fs.set_onedrive_personal(None),
+        ServiceType::GoogleDrive => cloud_fs.set_google_drive(None),
+        ServiceType::Dropbox => cloud_fs.set_dropbox(None),
+        ServiceType::Box => cloud_fs.set_box_storage(None),
+    }
+}
+
+/// トークンリフレッシュ失敗時の共通処理。サービス種別からタイマー ID と FS クリア対象を導出する。
 ///
 /// # Safety
 /// Win32 API と生ポインタを使用するため unsafe。
 unsafe fn handle_token_refresh_failed(
     hwnd: HWND,
-    err: String,
     state_ptr: *mut WindowState,
-    log_prefix: &str,
-    timer_id: usize,
-    clear_fs: impl FnOnce(&mut WindowState),
+    service: ServiceType,
+    err: &AppError,
 ) -> LRESULT {
-    log::error!("{}: {}", log_prefix, err);
+    log::error!(
+        "{} background token refresh failed: {}",
+        service_log_label(service),
+        err
+    );
 
     if !state_ptr.is_null() {
         let state = unsafe { &mut *state_ptr };
-        clear_fs(state);
-        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), timer_id) };
+        clear_service_fs(state, service);
+        let _ = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::KillTimer(
+                Some(hwnd),
+                service_refresh_timer_id(service),
+            )
+        };
         // アイコンはクラウド接続状態が変わると update_state() で自動的に消える
         PaneController::update_status_bar(state);
     }
@@ -139,141 +187,12 @@ pub unsafe fn handle(
                 }
             }
 
-            // --- 認証ログイン成功 / 失敗 ---
-            AppMessage::SpLoginSuccess => on_sp_login_success(hwnd, state_ptr),
-            AppMessage::SpLoginError => on_login_error(
-                hwnd,
-                state_ptr,
-                &crate::fl!("error-sp-login-title"),
-                &crate::fl!("error-sp-login-message"),
-            ),
-            AppMessage::OdpLoginSuccess => on_odp_login_success(hwnd, state_ptr),
-            AppMessage::OdpLoginError => on_login_error(
-                hwnd,
-                state_ptr,
-                &crate::fl!("error-odp-login-title"),
-                &crate::fl!("error-odp-login-message"),
-            ),
-            AppMessage::GdLoginSuccess => on_gd_login_success(hwnd, state_ptr),
-            AppMessage::GdLoginError => on_login_error(
-                hwnd,
-                state_ptr,
-                &crate::fl!("error-gd-login-title"),
-                &crate::fl!("error-gd-login-message"),
-            ),
-            AppMessage::DropboxLoginSuccess => on_dropbox_login_success(hwnd, state_ptr),
-            AppMessage::DropboxLoginError => on_login_error(
-                hwnd,
-                state_ptr,
-                &crate::fl!("error-dropbox-login-title"),
-                &crate::fl!("error-dropbox-login-message"),
-            ),
-            AppMessage::BoxLoginSuccess => on_box_login_success(hwnd, state_ptr),
-            AppMessage::BoxLoginError => on_login_error(
-                hwnd,
-                state_ptr,
-                &crate::fl!("error-box-login-title"),
-                &crate::fl!("error-box-login-message"),
-            ),
-
-            // --- トークンリフレッシュ ---
-            AppMessage::TokenRefreshed => {
-                on_token_refreshed(state_ptr, "Token refreshed successfully in background")
-            }
-            AppMessage::TokenRefreshFailed(err) => {
-                // SharePoint と OneDrive for Business は認証を共有するため、両方クリア
-                unsafe {
-                    handle_token_refresh_failed(
-                        hwnd,
-                        err,
-                        state_ptr,
-                        "Background token refresh failed",
-                        crate::presentation::constants::timer::TOKEN_REFRESH_TIMER_ID,
-                        |state| {
-                            state.services.cloud_fs.set_sharepoint(None);
-                            state.services.cloud_fs.set_onedrive_business(None);
-                        },
-                    );
-                }
-            }
-            AppMessage::OdbTokenRefreshed => on_token_refreshed(
-                state_ptr,
-                "OneDrive for Business token refreshed successfully in background",
-            ),
-            AppMessage::OdbTokenRefreshFailed(err) => unsafe {
-                handle_token_refresh_failed(
-                    hwnd,
-                    err,
-                    state_ptr,
-                    "OneDrive for Business background token refresh failed",
-                    crate::presentation::constants::timer::ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID,
-                    |state| {
-                        state.services.cloud_fs.set_onedrive_business(None);
-                    },
-                );
-            },
-            AppMessage::OdpTokenRefreshed => on_token_refreshed(
-                state_ptr,
-                "OneDrive Personal token refreshed successfully in background",
-            ),
-            AppMessage::OdpTokenRefreshFailed(err) => unsafe {
-                handle_token_refresh_failed(
-                    hwnd,
-                    err,
-                    state_ptr,
-                    "OneDrive Personal background token refresh failed",
-                    crate::presentation::constants::timer::ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
-                    |state| {
-                        state.services.cloud_fs.set_onedrive_personal(None);
-                    },
-                );
-            },
-            AppMessage::GdTokenRefreshed => on_token_refreshed(
-                state_ptr,
-                "Google Drive token refreshed successfully in background",
-            ),
-            AppMessage::GdTokenRefreshFailed(err) => unsafe {
-                handle_token_refresh_failed(
-                    hwnd,
-                    err,
-                    state_ptr,
-                    "Google Drive background token refresh failed",
-                    crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
-                    |state| {
-                        state.services.cloud_fs.set_google_drive(None);
-                    },
-                );
-            },
-            AppMessage::DropboxTokenRefreshed => on_token_refreshed(
-                state_ptr,
-                "Dropbox token refreshed successfully in background",
-            ),
-            AppMessage::DropboxTokenRefreshFailed(err) => unsafe {
-                handle_token_refresh_failed(
-                    hwnd,
-                    err,
-                    state_ptr,
-                    "Dropbox background token refresh failed",
-                    crate::presentation::constants::timer::DROPBOX_TOKEN_REFRESH_TIMER_ID,
-                    |state| {
-                        state.services.cloud_fs.set_dropbox(None);
-                    },
-                );
-            },
-            AppMessage::BoxTokenRefreshed => {
-                on_token_refreshed(state_ptr, "Box token refreshed successfully in background")
-            }
-            AppMessage::BoxTokenRefreshFailed(err) => unsafe {
-                handle_token_refresh_failed(
-                    hwnd,
-                    err,
-                    state_ptr,
-                    "Box background token refresh failed",
-                    crate::presentation::constants::timer::BOX_TOKEN_REFRESH_TIMER_ID,
-                    |state| {
-                        state.services.cloud_fs.set_box_storage(None);
-                    },
-                );
+            // --- 認証（#687: ServiceType 駆動の共通処理へ集約）---
+            AppMessage::LoginSuccess(service) => on_login_success(hwnd, state_ptr, service),
+            AppMessage::LoginError(service, err) => on_login_error(hwnd, state_ptr, service, &err),
+            AppMessage::TokenRefreshed(service) => on_token_refreshed(state_ptr, service),
+            AppMessage::TokenRefreshFailed(service, err) => unsafe {
+                handle_token_refresh_failed(hwnd, state_ptr, service, &err);
             },
 
             // --- 同期メッセージ (SendMessage) ---
@@ -333,20 +252,63 @@ pub unsafe fn handle(
         return Some(LRESULT(0));
     }
 
-    /// ログイン失敗の共通処理: エラーダイアログ表示＋アクティブペインへフォーカス復帰。
-    fn on_login_error(hwnd: HWND, state_ptr: *mut WindowState, title: &str, message: &str) {
-        use crate::presentation::dialogs::dialog_helper::DialogHelper;
-        DialogHelper::show_error_message(hwnd, title, message);
+    /// ログイン成功の共通ディスパッチ: サービス種別ごとの成功ハンドラへ振り分ける。
+    /// 各サービスはツリー展開/ナビゲーションの内容が本質的に異なるため、関数は分離のまま呼び分ける。
+    /// OneDrive for Business は SharePoint ログインに内包されるため、単独の LoginSuccess は届かない。
+    fn on_login_success(hwnd: HWND, state_ptr: *mut WindowState, service: ServiceType) {
+        match service {
+            ServiceType::SharePoint => on_sp_login_success(hwnd, state_ptr),
+            ServiceType::OneDrivePersonal => on_odp_login_success(hwnd, state_ptr),
+            ServiceType::GoogleDrive => on_gd_login_success(hwnd, state_ptr),
+            ServiceType::Dropbox => on_dropbox_login_success(hwnd, state_ptr),
+            ServiceType::Box => on_box_login_success(hwnd, state_ptr),
+            ServiceType::OneDriveBusiness => {
+                log::warn!(
+                    "LoginSuccess(OneDriveBusiness) is unexpected; SharePoint login covers Business"
+                );
+            }
+        }
+    }
+
+    /// ログイン失敗の共通処理: 実 `AppError` を `ErrorPresenter` 経由で表示し、
+    /// サービス別タイトルを添える。表示後はアクティブペインへフォーカス復帰する。
+    fn on_login_error(
+        hwnd: HWND,
+        state_ptr: *mut WindowState,
+        service: ServiceType,
+        err: &AppError,
+    ) {
+        // fl! はコンパイル時にキーリテラルを要求するため、サービス種別で分岐してタイトルを解決する。
+        let title = match service {
+            ServiceType::SharePoint | ServiceType::OneDriveBusiness => {
+                crate::fl!("error-sp-login-title")
+            }
+            ServiceType::OneDrivePersonal => crate::fl!("error-odp-login-title"),
+            ServiceType::GoogleDrive => crate::fl!("error-gd-login-title"),
+            ServiceType::Dropbox => crate::fl!("error-dropbox-login-title"),
+            ServiceType::Box => crate::fl!("error-box-login-title"),
+        };
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
+            crate::presentation::error_notification::ErrorPresenter::show_error(
+                state.services.dialog_service.as_ref(),
+                Some(hwnd),
+                &title,
+                err,
+            );
             use crate::presentation::windows::window_state::LayoutController;
             LayoutController::restore_active_pane_focus(state);
+        } else {
+            log::error!("{}: {}", title, err);
         }
     }
 
     /// トークンリフレッシュ成功の共通処理: ログ出力＋ステータスバー更新。
-    fn on_token_refreshed(state_ptr: *mut WindowState, log_msg: &str) {
-        log::info!("{}", log_msg);
+    fn on_token_refreshed(state_ptr: *mut WindowState, service: ServiceType) {
+        log::info!(
+            "{} token refreshed successfully in background",
+            service_log_label(service)
+        );
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
             PaneController::update_status_bar(state);

@@ -66,7 +66,7 @@ pub const BOX_SCOPES: &[&str] = &["root_readwrite"];
 pub const DEFAULT_SCOPES: &[&str] = MICROSOFT_BUSINESS_SCOPES;
 
 /// 認証サービスの種別
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ServiceType {
     #[default]
     SharePoint,

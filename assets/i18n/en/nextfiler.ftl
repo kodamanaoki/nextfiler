@@ -245,11 +245,9 @@ error-mutex-poison-nav-history = Navigation history shared data (Mutex) is poiso
 
 # SharePoint login error dialogs
 error-sp-login-title = SharePoint Login Error
-error-sp-login-message = Failed to login to SharePoint. Please try again.
 
 # OneDrive login error dialogs
 error-odp-login-title = OneDrive Personal Login Error
-error-odp-login-message = Failed to login to OneDrive Personal. Please try again.
 
 # OneDrive Personal status bar
 status-odp-connected = OneDrive (Personal): {$user}
@@ -257,7 +255,6 @@ status-odp-connected-anonymous = OneDrive (Personal): Connected
 
 # Google Drive login error dialogs
 error-gd-login-title = Google Drive Login Error
-error-gd-login-message = Failed to login to Google Drive. Please try again.
 
 # Google Drive status bar
 status-gd-connected = Google Drive: {$user}
@@ -265,7 +262,6 @@ status-gd-connected-anonymous = Google Drive: Connected
 
 # Dropbox login error dialogs
 error-dropbox-login-title = Dropbox Login Error
-error-dropbox-login-message = Failed to login to Dropbox. Please try again.
 
 # Dropbox status bar
 status-dropbox-connected = Dropbox: {$user}
@@ -273,7 +269,6 @@ status-dropbox-connected-anonymous = Dropbox: Connected
 
 # Box login error dialogs
 error-box-login-title = Box Login Error
-error-box-login-message = Failed to login to Box. Please try again.
 
 # Box status bar
 status-box-connected = Box: {$user}

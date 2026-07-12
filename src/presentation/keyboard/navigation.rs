@@ -139,15 +139,14 @@ impl KeyboardHandler {
                     && let Some(auth) = state.services.google_drive_auth_service.clone()
                 {
                     state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
+                    use crate::domain::auth::ServiceType;
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         window.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "Google Drive",
-                        AppMessage::GdLoginSuccess,
-                        AppMessage::GdLoginError,
+                        ServiceType::GoogleDrive,
                     );
                 }
                 return Some(LRESULT(0));
@@ -162,15 +161,14 @@ impl KeyboardHandler {
                     && let Some(auth) = state.services.box_auth_service.clone()
                 {
                     state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
+                    use crate::domain::auth::ServiceType;
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    use crate::presentation::windows::main_window::app_message::AppMessage;
                     AuthenticationOrchestrator::run_login(
                         window.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
                         "Box",
-                        AppMessage::BoxLoginSuccess,
-                        AppMessage::BoxLoginError,
+                        ServiceType::Box,
                     );
                 }
                 return Some(LRESULT(0));
@@ -212,15 +210,14 @@ impl KeyboardHandler {
                             && let Some(auth) = state.services.google_drive_auth_service.clone()
                         {
                             state.ui.tree_view_state.pending_cloud_nav = Some(gd_target);
+                            use crate::domain::auth::ServiceType;
                             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                            use crate::presentation::windows::main_window::app_message::AppMessage;
                             AuthenticationOrchestrator::run_login(
                                 window.0 as isize,
                                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                                 auth,
                                 "Google Drive",
-                                AppMessage::GdLoginSuccess,
-                                AppMessage::GdLoginError,
+                                ServiceType::GoogleDrive,
                             );
                         }
                         return Some(LRESULT(0));
@@ -270,15 +267,14 @@ impl KeyboardHandler {
                             && let Some(auth) = state.services.box_auth_service.clone()
                         {
                             state.ui.tree_view_state.pending_cloud_nav = Some(box_target);
+                            use crate::domain::auth::ServiceType;
                             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                            use crate::presentation::windows::main_window::app_message::AppMessage;
                             AuthenticationOrchestrator::run_login(
                                 window.0 as isize,
                                 state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                                 auth,
                                 "Box",
-                                AppMessage::BoxLoginSuccess,
-                                AppMessage::BoxLoginError,
+                                ServiceType::Box,
                             );
                         }
                         return Some(LRESULT(0));

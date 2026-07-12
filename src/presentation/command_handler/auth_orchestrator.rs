@@ -1,5 +1,5 @@
 use crate::application::auth_service::AuthService;
-use crate::domain::auth::AuthToken;
+use crate::domain::auth::{AuthToken, ServiceType};
 use crate::domain::error::AppError;
 use crate::presentation::windows::main_window::app_message::{AppMessage, post_app_message};
 use std::sync::Arc;
@@ -11,8 +11,8 @@ pub struct AuthenticationOrchestrator;
 impl AuthenticationOrchestrator {
     /// 認証フロー（ダイアログ表示・スレッド管理・結果通知）を実行する。
     ///
-    /// - `success`: 認証成功時に親ウィンドウへ送る [`AppMessage`]
-    /// - `error`: 認証失敗時に送る [`AppMessage`]
+    /// - `service`: 対象サービス種別。成功時は [`AppMessage::LoginSuccess`]、失敗時は実際の
+    ///   [`AppError`] を内包した [`AppMessage::LoginError`] を親ウィンドウへ送る (#687)。
     ///
     /// キャンセル/タイムアウト時は常に [`AppMessage::AuthDialogClosed`] を送る。
     pub fn run_login(
@@ -20,8 +20,7 @@ impl AuthenticationOrchestrator {
         h_font_raw: isize,
         auth: Arc<AuthService>,
         log_name: &'static str,
-        success: AppMessage,
-        error: AppMessage,
+        service: ServiceType,
     ) {
         let rt_handle = tokio::runtime::Handle::current();
 
@@ -72,11 +71,17 @@ impl AuthenticationOrchestrator {
                     }) {
                         Ok(token) => {
                             log::info!("{} login success: {:?}", log_name, token.user_email);
-                            post_app_message(HWND(hwnd_raw as _), success);
+                            post_app_message(
+                                HWND(hwnd_raw as _),
+                                AppMessage::LoginSuccess(service),
+                            );
                         }
                         Err(e) => {
                             log::error!("{} login failed: {}", log_name, e);
-                            post_app_message(HWND(hwnd_raw as _), error);
+                            post_app_message(
+                                HWND(hwnd_raw as _),
+                                AppMessage::LoginError(service, e),
+                            );
                         }
                     }
                 }

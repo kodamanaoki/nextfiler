@@ -14,6 +14,8 @@ use crate::application::job_manager::{
     JobId, ListDirCompletion, ListDirPartial, RoleResolvedPayload, SortDoneCompletion,
     TreeExpansionCompletion,
 };
+use crate::domain::auth::ServiceType;
+use crate::domain::error::AppError;
 use crate::presentation::itemviews::virtual_data_object::VirtualMoveDeletePayload;
 use crate::presentation::keyboard::handlers::KeyboardStateProvider;
 use crate::presentation::windows::file_operation_notifier::{CompletePayload, ProgressPayload};
@@ -44,31 +46,13 @@ pub enum AppMessage {
     FsChanged { pane_index: usize },
     TreeFsChanged,
 
-    // --- 認証ログイン成功 / 失敗（背景 → UI, PostMessageW, ペイロード無し）---
-    SpLoginSuccess,
-    SpLoginError,
-    OdpLoginSuccess,
-    OdpLoginError,
-    GdLoginSuccess,
-    GdLoginError,
-    DropboxLoginSuccess,
-    DropboxLoginError,
-    BoxLoginSuccess,
-    BoxLoginError,
-
-    // --- トークンリフレッシュ（背景タイマー → UI, PostMessageW。失敗はエラー文字列を内包）---
-    TokenRefreshed,
-    TokenRefreshFailed(String),
-    OdbTokenRefreshed,
-    OdbTokenRefreshFailed(String),
-    OdpTokenRefreshed,
-    OdpTokenRefreshFailed(String),
-    GdTokenRefreshed,
-    GdTokenRefreshFailed(String),
-    DropboxTokenRefreshed,
-    DropboxTokenRefreshFailed(String),
-    BoxTokenRefreshed,
-    BoxTokenRefreshFailed(String),
+    // --- 認証（背景 → UI, PostMessageW）。サービス種別 `ServiceType` をペイロードに内包し、
+    //     ログイン成功/失敗・トークン更新成功/失敗の 4 系統を 1 バリアントずつで扱う (#687)。
+    //     従来はサービスごとに個別バリアント（計 22 個）へコピー展開していた。---
+    LoginSuccess(ServiceType),
+    LoginError(ServiceType, AppError),
+    TokenRefreshed(ServiceType),
+    TokenRefreshFailed(ServiceType, AppError),
 
     // --- 同期メッセージ（SendMessageW）---
     KeyEvent { vkey: u16 },
