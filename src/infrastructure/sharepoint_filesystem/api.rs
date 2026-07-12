@@ -1,10 +1,10 @@
 use super::SharePointFileSystem;
-use super::models::{GraphItem, GraphMonitorResponse, GraphResponse};
 use super::sharing;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::graph_api_utils;
+use crate::infrastructure::graph_api_utils::{GraphItem, GraphMonitorResponse, GraphResponse};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
@@ -561,7 +561,7 @@ pub(super) async fn list_directory_async(
             ));
         }
 
-        next_url = json.odata_next_link;
+        next_url = json.next_link;
     }
 
     Ok(items)

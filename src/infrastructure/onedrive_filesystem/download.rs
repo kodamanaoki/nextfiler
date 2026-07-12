@@ -1,6 +1,8 @@
-use super::{OneDriveFileSystem, reader::OneDriveStreamingReader};
+use super::OneDriveFileSystem;
 use crate::domain::error::AppError;
+use crate::infrastructure::cloud_primitives::spawn_streaming_download;
 use crate::infrastructure::graph_api_utils;
+use std::io;
 use std::path::Path;
 
 /// #57: ストリーミングダウンロード（バックグラウンドスレッド方式）
@@ -21,60 +23,20 @@ pub(super) fn open_read(
         )
     };
 
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, std::io::Error>>(4);
-    let client = fs.client.clone();
+    let request = fs.client.get(&url).bearer_auth(&token);
 
-    std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                let _ = tx.send(Err(std::io::Error::other(format!(
-                    "Failed to build Tokio runtime for OneDrive download: {}",
-                    e
-                ))));
-                return;
-            }
-        };
-
-        rt.block_on(async move {
-            let mut response = match client.get(&url).bearer_auth(&token).send().await {
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => {
-                    let err = r
-                        .text()
-                        .await
-                        .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
-                    let _ = tx.send(Err(std::io::Error::other(format!(
-                        "Failed to download from OneDrive: {}",
-                        err
-                    ))));
-                    return;
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(std::io::Error::other(e)));
-                    return;
-                }
-            };
-
-            loop {
-                match response.chunk().await {
-                    Ok(Some(bytes)) => {
-                        if tx.send(Ok(bytes.to_vec())).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        let _ = tx.send(Err(std::io::Error::other(e)));
-                        break;
-                    }
-                }
-            }
-        });
-    });
-
-    Ok(Box::new(OneDriveStreamingReader::new(rx)) as Box<dyn std::io::Read + Send>)
+    Ok(spawn_streaming_download(request, |r| async move {
+        if r.status().is_success() {
+            Ok(r)
+        } else {
+            let err = r
+                .text()
+                .await
+                .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
+            Err(io::Error::other(format!(
+                "Failed to download from OneDrive: {}",
+                err
+            )))
+        }
+    }))
 }

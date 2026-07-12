@@ -3,6 +3,37 @@
 //! パーセントエンコードや URL 組み立てロジックをここに集約する。
 
 use crate::domain::error::AppError;
+use serde::Deserialize;
+
+/// Graph API のコレクション応答（`value` 配列 + `@odata.nextLink` ページング）。
+/// OneDrive / SharePoint 双方が使うため単一定義に集約する。
+#[derive(Deserialize, Debug)]
+pub(crate) struct GraphResponse<T> {
+    pub(crate) value: Vec<T>,
+    #[serde(rename = "@odata.nextLink")]
+    pub(crate) next_link: Option<String>,
+}
+
+/// Graph API の driveItem（一覧・メタデータ取得で使う共通フィールド）。
+#[derive(Deserialize, Debug)]
+pub(crate) struct GraphItem {
+    pub(crate) name: String,
+    pub(crate) size: u64,
+    pub(crate) folder: Option<serde_json::Value>,
+    #[serde(rename = "lastModifiedDateTime")]
+    pub(crate) last_modified: String,
+    #[serde(rename = "webUrl")]
+    pub(crate) web_url: Option<String>,
+}
+
+/// 非同期 copy 等の進捗モニター応答。
+#[derive(Deserialize, Debug)]
+pub(crate) struct GraphMonitorResponse {
+    #[serde(rename = "percentageComplete")]
+    pub(crate) percentage_complete: Option<f64>,
+    pub(crate) status: Option<String>,
+    pub(crate) error: Option<serde_json::Value>,
+}
 
 /// Graph API URL の `/drives/{id}/root:/{path}` 等で使う item_path を
 /// パーセントエンコードする。パスセグメントを `/` で分割し、各セグメントを

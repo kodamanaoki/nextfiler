@@ -4,6 +4,7 @@ pub mod auth;
 pub mod box_filesystem;
 pub mod cab_provider;
 pub(crate) mod chunk_uploader;
+pub mod cloud_primitives;
 pub mod cloud_root_filesystem;
 pub mod com_scope;
 pub mod config_migration;
