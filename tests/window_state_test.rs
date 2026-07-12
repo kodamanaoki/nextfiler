@@ -1,9 +1,9 @@
 use nextfiler::application::history_manager::HistoryManager;
+use nextfiler::application::job_manager::file_op;
 use nextfiler::application::job_manager::{JobId, JobManager};
 use nextfiler::application::registered_folder_manager::RegisteredFolderManager;
 use nextfiler::domain::archive_provider::ArchiveFileSystemFactory;
 use nextfiler::domain::config::AppConfig;
-use nextfiler::application::job_manager::file_op;
 use nextfiler::presentation::windows::file_operation_notifier::{CompletePayload, ProgressPayload};
 use nextfiler::presentation::windows::window_state::{
     FileOperationController, PaneController, WindowState,

@@ -146,11 +146,10 @@ impl FileOperationController {
             paths: paths.clone(),
             names: names.clone(),
         };
-        let job_id = state
-            .services
-            .job_manager
-            .as_ref()
-            .and_then(|jm| jm.request_delete_items(paths, names, active_fs, Some(window.into())));
+        let job_id =
+            state.services.job_manager.as_ref().and_then(|jm| {
+                jm.request_delete_items(paths, names, active_fs, Some(window.into()))
+            });
         if let Some(id) = job_id {
             state.ui.processing_tasks_count += 1;
             if let Some(label) = label {
@@ -1298,7 +1297,13 @@ impl FileOperationController {
                 },
             };
             Self::with_job_manager_recorded(state, Some(record), |fs| {
-                fs.request_duplicate_item(path, dest_dir, new_name, ctx.active_fs, Some(window.into()))
+                fs.request_duplicate_item(
+                    path,
+                    dest_dir,
+                    new_name,
+                    ctx.active_fs,
+                    Some(window.into()),
+                )
             });
         }
         LayoutController::restore_focus(state);

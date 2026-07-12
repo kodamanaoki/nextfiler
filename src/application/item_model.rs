@@ -948,10 +948,7 @@ mod tests {
         assert_eq!(moved, Some((1, 1)));
         assert_eq!(names(&model), vec!["a", "b"]);
         // 新しいサイズが表示ロールへ反映されている。
-        assert_eq!(
-            model.data(1).unwrap().size_text,
-            format_with_commas(999)
-        );
+        assert_eq!(model.data(1).unwrap().size_text, format_with_commas(999));
     }
 
     #[test]

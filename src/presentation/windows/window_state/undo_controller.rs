@@ -13,11 +13,11 @@
 
 use super::WindowState;
 use super::pane_controller::PaneController;
+use crate::application::job_manager::file_op;
 use crate::application::job_manager::{JobId, JobManager, TransferUndoInfo};
 use crate::domain::FileSystem;
 use crate::domain::file_system::is_same_filesystem;
 use crate::domain::virtual_path::VirtualPath;
-use crate::application::job_manager::file_op;
 use crate::presentation::windows::window_state::FocusedPane;
 use std::collections::HashMap;
 use std::path::PathBuf;
