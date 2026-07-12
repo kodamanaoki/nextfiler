@@ -50,12 +50,7 @@ fn setup_window_state() -> (WindowState, Arc<MockFileSystem>, Arc<MockDialogServ
         Arc::new(nextfiler::application::job_manager::NoopTreeExpansionNotifier),
         Arc::new(nextfiler::application::job_manager::NoopRoleResolvedNotifier),
         Arc::new(nextfiler::application::job_manager::NoopSortDoneNotifier),
-        None, // auth_service
-        None, // onedrive_business_auth_service
-        None, // onedrive_personal_auth_service
-        None, // google_drive_auth_service
-        None, // dropbox_auth_service
-        None, // box_auth_service
+        std::sync::Arc::new(nextfiler::application::auth_services::AuthServices::new()),
         None, // onedrive_business_fs
         None, // onedrive_personal_fs
         None, // google_drive_fs
@@ -196,12 +191,7 @@ fn test_close_last_tab_dual_pane_left() {
         fs.clone(),
         fs.clone(),
         std::sync::Arc::new(nextfiler::application::navigator::CloudFileSystems::new()),
-        None, // auth_service
-        None, // onedrive_business_auth_service
-        None, // onedrive_personal_auth_service
-        None, // google_drive_auth_service
-        None, // dropbox_auth_service
-        None, // box_auth_service
+        std::sync::Arc::new(nextfiler::application::auth_services::AuthServices::new()),
         factory.clone_box(),
         providers.clone(),
     );
@@ -241,12 +231,7 @@ fn test_close_last_tab_dual_pane_right() {
         fs.clone(),
         fs.clone(),
         std::sync::Arc::new(nextfiler::application::navigator::CloudFileSystems::new()),
-        None, // auth_service
-        None, // onedrive_business_auth_service
-        None, // onedrive_personal_auth_service
-        None, // google_drive_auth_service
-        None, // dropbox_auth_service
-        None, // box_auth_service
+        std::sync::Arc::new(nextfiler::application::auth_services::AuthServices::new()),
         factory.clone_box(),
         providers.clone(),
     );

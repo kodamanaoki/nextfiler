@@ -1,4 +1,5 @@
 use crate::application::smb_connection_service::SmbConnectionService;
+use crate::domain::auth::ServiceType;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
 use crate::presentation::components::menu;
 use crate::presentation::dialogs::cloud_connections_dialog::CloudConnectionsDialog;
@@ -84,7 +85,7 @@ impl NetworkHandler {
     }
 
     fn handle_m365_login(window: HWND, state: &mut WindowState) {
-        if let Some(auth) = state.services.auth_service.clone() {
+        if let Some(auth) = state.services.auth_services.get(ServiceType::SharePoint) {
             if auth.is_authenticated().unwrap_or_else(|e| {
                 log::error!("is_authenticated failed: {e}");
                 false
@@ -111,7 +112,6 @@ impl NetworkHandler {
                 return;
             }
 
-            use crate::domain::auth::ServiceType;
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
 
             AuthenticationOrchestrator::run_login(
@@ -125,7 +125,7 @@ impl NetworkHandler {
     }
 
     fn handle_m365_logout(_window: HWND, state: &mut WindowState) {
-        if let Some(ref auth) = state.services.auth_service {
+        if let Some(auth) = state.services.auth_services.get(ServiceType::SharePoint) {
             if let Err(e) = auth.logout() {
                 log::error!("Microsoft 365 logout failed: {}", e);
             }
@@ -151,7 +151,11 @@ impl NetworkHandler {
     }
 
     fn handle_odp_login(window: HWND, state: &mut WindowState) {
-        if let Some(auth) = state.services.onedrive_personal_auth_service.clone() {
+        if let Some(auth) = state
+            .services
+            .auth_services
+            .get(ServiceType::OneDrivePersonal)
+        {
             if auth.is_authenticated().unwrap_or_else(|e| {
                 log::error!("is_authenticated failed: {e}");
                 false
@@ -160,7 +164,6 @@ impl NetworkHandler {
                 return;
             }
 
-            use crate::domain::auth::ServiceType;
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
 
             AuthenticationOrchestrator::run_login(
@@ -234,7 +237,11 @@ impl NetworkHandler {
     }
 
     fn handle_odp_logout(window: HWND, state: &mut WindowState) {
-        if let Some(ref auth) = state.services.onedrive_personal_auth_service {
+        if let Some(auth) = state
+            .services
+            .auth_services
+            .get(ServiceType::OneDrivePersonal)
+        {
             if let Err(e) = auth.logout() {
                 log::error!("OneDrive Personal logout failed: {}", e);
             }
@@ -258,7 +265,7 @@ impl NetworkHandler {
     }
 
     fn handle_gd_login(window: HWND, state: &mut WindowState) {
-        if let Some(auth) = state.services.google_drive_auth_service.clone() {
+        if let Some(auth) = state.services.auth_services.get(ServiceType::GoogleDrive) {
             if auth.is_authenticated().unwrap_or_else(|e| {
                 log::error!("is_authenticated failed: {e}");
                 false
@@ -277,7 +284,6 @@ impl NetworkHandler {
                 return;
             }
 
-            use crate::domain::auth::ServiceType;
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
 
             AuthenticationOrchestrator::run_login(
@@ -302,7 +308,7 @@ impl NetworkHandler {
     }
 
     fn handle_dropbox_login(window: HWND, state: &mut WindowState) {
-        if let Some(auth) = state.services.dropbox_auth_service.clone() {
+        if let Some(auth) = state.services.auth_services.get(ServiceType::Dropbox) {
             if auth.is_authenticated().unwrap_or_else(|e| {
                 log::error!("is_authenticated failed: {e}");
                 false
@@ -311,7 +317,6 @@ impl NetworkHandler {
                 return;
             }
 
-            use crate::domain::auth::ServiceType;
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
 
             AuthenticationOrchestrator::run_login(
@@ -325,7 +330,7 @@ impl NetworkHandler {
     }
 
     fn handle_dropbox_logout(window: HWND, state: &mut WindowState) {
-        if let Some(ref auth) = state.services.dropbox_auth_service {
+        if let Some(auth) = state.services.auth_services.get(ServiceType::Dropbox) {
             if let Err(e) = auth.logout() {
                 log::error!("Dropbox logout failed: {}", e);
             }
@@ -345,7 +350,7 @@ impl NetworkHandler {
     }
 
     fn handle_gd_logout(window: HWND, state: &mut WindowState) {
-        if let Some(ref auth) = state.services.google_drive_auth_service {
+        if let Some(auth) = state.services.auth_services.get(ServiceType::GoogleDrive) {
             if let Err(e) = auth.logout() {
                 log::error!("Google Drive logout failed: {}", e);
             }
@@ -369,7 +374,7 @@ impl NetworkHandler {
     }
 
     fn handle_box_login(window: HWND, state: &mut WindowState) {
-        if let Some(auth) = state.services.box_auth_service.clone() {
+        if let Some(auth) = state.services.auth_services.get(ServiceType::Box) {
             if auth.is_authenticated().unwrap_or_else(|e| {
                 log::error!("is_authenticated failed: {e}");
                 false
@@ -388,7 +393,6 @@ impl NetworkHandler {
                 return;
             }
 
-            use crate::domain::auth::ServiceType;
             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
 
             AuthenticationOrchestrator::run_login(
@@ -402,7 +406,7 @@ impl NetworkHandler {
     }
 
     fn handle_box_logout(window: HWND, state: &mut WindowState) {
-        if let Some(ref auth) = state.services.box_auth_service {
+        if let Some(auth) = state.services.auth_services.get(ServiceType::Box) {
             if let Err(e) = auth.logout() {
                 log::error!("Box logout failed: {}", e);
             }

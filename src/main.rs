@@ -1,7 +1,9 @@
 use nextfiler::application::auth_service::AuthService;
+use nextfiler::application::auth_services::AuthServices;
 use nextfiler::application::history_manager::HistoryManager;
 use nextfiler::application::registered_folder_manager::RegisteredFolderManager;
 use nextfiler::domain::archive_provider::ArchiveProvider;
+use nextfiler::domain::auth::ServiceType;
 use nextfiler::domain::config::ConfigStore;
 use nextfiler::infrastructure;
 use nextfiler::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl;
@@ -27,6 +29,20 @@ use nextfiler::presentation::windows::main_window::MainWindow;
 use std::sync::Arc;
 
 mod logging;
+
+/// `OAuthTokenProvider` + `DpapiTokenStorage` + `AuthConfig` の 3 点セットで
+/// `AuthService` を構築する。5 系統のクラウド認証で共通の生成手順を 1 箇所に集約する
+/// （`AuthConfig` の組み立てと GD/Box の secret 移行は各サービス固有なので呼び出し側に残す）。
+fn make_auth_service(
+    storage_key: &str,
+    config: nextfiler::domain::auth::AuthConfig,
+) -> Arc<AuthService> {
+    Arc::new(AuthService::new(
+        Arc::new(OAuthTokenProvider::new()),
+        Arc::new(DpapiTokenStorage::with_key(storage_key)),
+        config,
+    ))
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -116,20 +132,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 両サービスは同一の Azure AD テナントで認証できるため、単一の AuthService を共有する
     let ms_business_config =
         nextfiler::domain::auth::AuthConfig::from_microsoft_business_config(&config.sharepoint);
-    let ms_business_auth_service = Arc::new(AuthService::new(
-        Arc::new(OAuthTokenProvider::new()),
-        Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_MICROSOFT_BUSINESS)),
-        ms_business_config,
-    ));
+    let ms_business_auth_service =
+        make_auth_service(STORAGE_KEY_MICROSOFT_BUSINESS, ms_business_config);
 
     // Initialize OneDrive Personal Authentication (MSA は別テナント・別スコープのため独立)
     let odp_auth_config =
         nextfiler::domain::auth::AuthConfig::from_onedrive_personal_config(&config.onedrive);
-    let odp_auth_service = Arc::new(AuthService::new(
-        Arc::new(OAuthTokenProvider::new()),
-        Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_ONEDRIVE_PERSONAL)),
-        odp_auth_config,
-    ));
+    let odp_auth_service = make_auth_service(STORAGE_KEY_ONEDRIVE_PERSONAL, odp_auth_config);
 
     // Initialize Google Drive Authentication (Bring-your-own credentials)
     // client_id は config.toml、client_secret は DPAPI ストアから解決する。
@@ -159,19 +168,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let gd_auth_config =
         nextfiler::domain::auth::AuthConfig::for_google_drive(gd_client_id, gd_client_secret);
-    let gd_auth_service = Arc::new(AuthService::new(
-        Arc::new(OAuthTokenProvider::new()),
-        Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_GOOGLE_DRIVE)),
-        gd_auth_config,
-    ));
+    let gd_auth_service = make_auth_service(STORAGE_KEY_GOOGLE_DRIVE, gd_auth_config);
 
     // Initialize Dropbox Authentication
     let db_auth_config = nextfiler::domain::auth::AuthConfig::from_dropbox_config(&config.dropbox);
-    let db_auth_service = Arc::new(AuthService::new(
-        Arc::new(OAuthTokenProvider::new()),
-        Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_DROPBOX)),
-        db_auth_config,
-    ));
+    let db_auth_service = make_auth_service(STORAGE_KEY_DROPBOX, db_auth_config);
 
     // Initialize Box Authentication (Bring-your-own credentials)
     // Google Drive と同じく client_id は config.toml、client_secret は DPAPI ストアから
@@ -201,69 +202,85 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let box_auth_config =
         nextfiler::domain::auth::AuthConfig::for_box(box_client_id, box_client_secret);
-    let box_auth_service = Arc::new(AuthService::new(
-        Arc::new(OAuthTokenProvider::new()),
-        Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_BOX)),
-        box_auth_config,
-    ));
+    let box_auth_service = make_auth_service(STORAGE_KEY_BOX, box_auth_config);
+
+    // 全サービスの AuthService を ServiceType レジストリへ束ねる。以降、各層のコンストラクタは
+    // このレジストリ 1 つを共有する（旧: 6 個の AuthService 引数を全層でバケツリレー）。
+    // SharePoint と OneDrive for Business は同一インスタンスを 2 キーで共有登録する。
+    let mut auth_services = AuthServices::new();
+    auth_services.insert(ServiceType::SharePoint, ms_business_auth_service.clone());
+    auth_services.insert(ServiceType::OneDriveBusiness, ms_business_auth_service);
+    auth_services.insert(ServiceType::OneDrivePersonal, odp_auth_service);
+    auth_services.insert(ServiceType::GoogleDrive, gd_auth_service);
+    auth_services.insert(ServiceType::Dropbox, db_auth_service);
+    auth_services.insert(ServiceType::Box, box_auth_service);
+    let auth_services = Arc::new(auth_services);
 
     // Try to restore sessions
+    // 各サービスの AuthService はレジストリから ServiceType で引く。
     // Microsoft Business 認証が復元できた場合は SharePoint と OneDrive Business の両方を有効化
+    // する（1 認証インスタンスから 2 つの FS を生成する非対称性のため、ここはループ化しない）。
     let mut sharepoint_fs = None;
     let mut onedrive_business_fs = None;
-    if let Ok(true) = ms_business_auth_service.try_restore_session() {
+    if let Some(ms_business_auth) = auth_services.get(ServiceType::SharePoint)
+        && let Ok(true) = ms_business_auth.try_restore_session()
+    {
         log::info!(
             "Microsoft Business (SharePoint + OneDrive for Business) authentication session restored"
         );
         sharepoint_fs = Some(Arc::new(
             nextfiler::infrastructure::sharepoint_filesystem::SharePointFileSystem::new(
-                ms_business_auth_service.clone(),
+                ms_business_auth.clone(),
             ),
         ) as Arc<dyn nextfiler::domain::FileSystem>);
         onedrive_business_fs = Some(Arc::new(
             nextfiler::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
-                ms_business_auth_service.clone(),
+                ms_business_auth,
                 nextfiler::infrastructure::onedrive_filesystem::OneDriveType::Business,
             ),
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
     let mut onedrive_personal_fs = None;
-    if let Ok(true) = odp_auth_service.try_restore_session() {
+    if let Some(odp_auth) = auth_services.get(ServiceType::OneDrivePersonal)
+        && let Ok(true) = odp_auth.try_restore_session()
+    {
         log::info!("OneDrive Personal authentication session restored");
         onedrive_personal_fs = Some(Arc::new(
             nextfiler::infrastructure::onedrive_filesystem::OneDriveFileSystem::new(
-                odp_auth_service.clone(),
+                odp_auth,
                 nextfiler::infrastructure::onedrive_filesystem::OneDriveType::Personal,
             ),
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
     let mut google_drive_fs = None;
-    if let Ok(true) = gd_auth_service.try_restore_session() {
+    if let Some(gd_auth) = auth_services.get(ServiceType::GoogleDrive)
+        && let Ok(true) = gd_auth.try_restore_session()
+    {
         log::info!("Google Drive authentication session restored");
         google_drive_fs = Some(Arc::new(
-            nextfiler::infrastructure::google_drive_filesystem::GoogleDriveFileSystem::new(
-                gd_auth_service.clone(),
-            ),
+            nextfiler::infrastructure::google_drive_filesystem::GoogleDriveFileSystem::new(gd_auth),
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
     let mut dropbox_fs = None;
-    if let Ok(true) = db_auth_service.try_restore_session() {
+    if let Some(db_auth) = auth_services.get(ServiceType::Dropbox)
+        && let Ok(true) = db_auth.try_restore_session()
+    {
         log::info!("Dropbox authentication session restored");
         dropbox_fs = Some(Arc::new(
-            nextfiler::infrastructure::dropbox_filesystem::DropboxFileSystem::new(
-                db_auth_service.clone(),
-            ),
+            nextfiler::infrastructure::dropbox_filesystem::DropboxFileSystem::new(db_auth),
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
     let mut box_fs = None;
-    if let Ok(true) = box_auth_service.try_restore_session() {
+    if let Some(box_auth) = auth_services.get(ServiceType::Box)
+        && let Ok(true) = box_auth.try_restore_session()
+    {
         log::info!("Box authentication session restored");
         box_fs = Some(Arc::new(
-            nextfiler::infrastructure::box_filesystem::BoxFileSystem::new(box_auth_service.clone()),
+            nextfiler::infrastructure::box_filesystem::BoxFileSystem::new(box_auth),
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
@@ -276,13 +293,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config_store,
         factory,
         providers,
-        ms_business_auth_service.clone(),
+        auth_services,
         sharepoint_fs,
-        ms_business_auth_service, // SharePoint と同一インスタンスを共有
-        odp_auth_service,
-        gd_auth_service,
-        db_auth_service,
-        box_auth_service,
         onedrive_business_fs,
         onedrive_personal_fs,
         google_drive_fs,

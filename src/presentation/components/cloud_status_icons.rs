@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, WINDOW_STYLE, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::domain::auth::ServiceType;
 use crate::presentation::image_loader::ImageLoader;
 use crate::presentation::windows::window_state::WindowServices;
 
@@ -82,11 +83,26 @@ impl CloudStatusIcons {
     /// 接続状態に応じてアイコン位置・ツールチップを更新し再描画をトリガーする。
     pub fn update_state(&mut self, services: &WindowServices) {
         let connected = [
-            is_connected(services.auth_service.as_deref()),
-            is_connected(services.onedrive_personal_auth_service.as_deref()),
-            is_connected(services.google_drive_auth_service.as_deref()),
-            is_connected(services.dropbox_auth_service.as_deref()),
-            is_connected(services.box_auth_service.as_deref()),
+            is_connected(
+                services
+                    .auth_services
+                    .get(ServiceType::SharePoint)
+                    .as_deref(),
+            ),
+            is_connected(
+                services
+                    .auth_services
+                    .get(ServiceType::OneDrivePersonal)
+                    .as_deref(),
+            ),
+            is_connected(
+                services
+                    .auth_services
+                    .get(ServiceType::GoogleDrive)
+                    .as_deref(),
+            ),
+            is_connected(services.auth_services.get(ServiceType::Dropbox).as_deref()),
+            is_connected(services.auth_services.get(ServiceType::Box).as_deref()),
         ];
 
         let part_rect = unsafe { get_part_rect(self.status_bar, 1) };
@@ -161,27 +177,36 @@ impl CloudStatusIcons {
     fn update_tooltips(&mut self, services: &WindowServices) {
         let texts = [
             build_tooltip_text(
-                services.auth_service.as_deref(),
+                services
+                    .auth_services
+                    .get(ServiceType::SharePoint)
+                    .as_deref(),
                 |user| crate::fl!("status-m365-connected", user = user),
                 || crate::fl!("status-m365-connected-anonymous"),
             ),
             build_tooltip_text(
-                services.onedrive_personal_auth_service.as_deref(),
+                services
+                    .auth_services
+                    .get(ServiceType::OneDrivePersonal)
+                    .as_deref(),
                 |user| crate::fl!("status-odp-connected", user = user),
                 || crate::fl!("status-odp-connected-anonymous"),
             ),
             build_tooltip_text(
-                services.google_drive_auth_service.as_deref(),
+                services
+                    .auth_services
+                    .get(ServiceType::GoogleDrive)
+                    .as_deref(),
                 |user| crate::fl!("status-gd-connected", user = user),
                 || crate::fl!("status-gd-connected-anonymous"),
             ),
             build_tooltip_text(
-                services.dropbox_auth_service.as_deref(),
+                services.auth_services.get(ServiceType::Dropbox).as_deref(),
                 |user| crate::fl!("status-dropbox-connected", user = user),
                 || crate::fl!("status-dropbox-connected-anonymous"),
             ),
             build_tooltip_text(
-                services.box_auth_service.as_deref(),
+                services.auth_services.get(ServiceType::Box).as_deref(),
                 |user| crate::fl!("status-box-connected", user = user),
                 || crate::fl!("status-box-connected-anonymous"),
             ),

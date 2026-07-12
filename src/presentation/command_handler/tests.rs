@@ -50,12 +50,7 @@ impl TestSetup {
             Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
             Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
             Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
-            None, // auth_service
-            None, // onedrive_business_auth_service
-            None, // onedrive_personal_auth_service
-            None, // google_drive_auth_service
-            None, // dropbox_auth_service
-            None, // box_auth_service
+            Arc::new(crate::application::auth_services::AuthServices::new()),
             None, // onedrive_business_fs
             None, // onedrive_personal_fs
             None, // google_drive_fs

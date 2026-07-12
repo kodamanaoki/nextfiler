@@ -1,4 +1,4 @@
-use crate::application::auth_service::AuthService;
+use crate::application::auth_services::AuthServices;
 use crate::application::navigator::CloudFileSystems;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
@@ -16,29 +16,18 @@ pub struct Pane {
     pub fs: Arc<dyn FileSystem>,
     pub shell_fs: Arc<dyn FileSystem>,
     pub cloud_fs: Arc<CloudFileSystems>,
-    pub auth_service: Option<Arc<AuthService>>,
-    pub onedrive_business_auth_service: Option<Arc<AuthService>>,
-    pub onedrive_personal_auth_service: Option<Arc<AuthService>>,
-    pub google_drive_auth_service: Option<Arc<AuthService>>,
-    pub dropbox_auth_service: Option<Arc<AuthService>>,
-    pub box_auth_service: Option<Arc<AuthService>>,
+    pub auth_services: Arc<AuthServices>,
     pub archive_factory: Arc<dyn ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 }
 
 impl Pane {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         start_path: VirtualPath,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         cloud_fs: Arc<CloudFileSystems>,
-        auth_service: Option<Arc<AuthService>>,
-        onedrive_business_auth_service: Option<Arc<AuthService>>,
-        onedrive_personal_auth_service: Option<Arc<AuthService>>,
-        google_drive_auth_service: Option<Arc<AuthService>>,
-        dropbox_auth_service: Option<Arc<AuthService>>,
-        box_auth_service: Option<Arc<AuthService>>,
+        auth_services: Arc<AuthServices>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -47,12 +36,7 @@ impl Pane {
             fs.clone(),
             shell_fs.clone(),
             cloud_fs.clone(),
-            auth_service.clone(),
-            onedrive_business_auth_service.clone(),
-            onedrive_personal_auth_service.clone(),
-            google_drive_auth_service.clone(),
-            dropbox_auth_service.clone(),
-            box_auth_service.clone(),
+            auth_services.clone(),
             factory.clone_box(),
             providers.clone(),
         );
@@ -63,12 +47,7 @@ impl Pane {
             fs,
             shell_fs,
             cloud_fs,
-            auth_service,
-            onedrive_business_auth_service,
-            onedrive_personal_auth_service,
-            google_drive_auth_service,
-            dropbox_auth_service,
-            box_auth_service,
+            auth_services,
             archive_factory: Arc::from(factory),
             archive_providers: providers,
         }
@@ -160,12 +139,7 @@ impl Pane {
             self.fs.clone(),
             self.shell_fs.clone(),
             self.cloud_fs.clone(),
-            self.auth_service.clone(),
-            self.onedrive_business_auth_service.clone(),
-            self.onedrive_personal_auth_service.clone(),
-            self.google_drive_auth_service.clone(),
-            self.dropbox_auth_service.clone(),
-            self.box_auth_service.clone(),
+            self.auth_services.clone(),
             self.archive_factory.clone_box(),
             self.archive_providers.clone(),
         );
@@ -242,6 +216,7 @@ mod tests {
         let fs = Arc::new(MockFileSystem::new(vec![]));
         let shell_fs = Arc::new(MockFileSystem::new(vec![]));
         let cloud_fs = Arc::new(CloudFileSystems::new());
+        let auth_services = Arc::new(AuthServices::new());
         let factory = Box::new(MockFactory);
         let providers = vec![Arc::new(MockArchiveProvider) as Arc<dyn ArchiveProvider>];
         Pane::new(
@@ -249,12 +224,7 @@ mod tests {
             fs,
             shell_fs,
             cloud_fs,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            auth_services,
             factory,
             providers,
         )

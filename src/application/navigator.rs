@@ -13,7 +13,7 @@ pub use path_resolver::PathResolver;
 pub use section_spec::{SectionSpec, is_section_root, section_spec_for, section_specs};
 pub use sharing_url_resolver::SharingUrlResolver;
 
-use crate::application::auth_service::AuthService;
+use crate::application::auth_services::AuthServices;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{ListingSink, collect_directory};
@@ -101,17 +101,11 @@ pub struct Navigator {
 }
 
 impl Navigator {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         local_fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         cloud_fs: Arc<CloudFileSystems>,
-        auth_service: Option<Arc<AuthService>>,
-        onedrive_business_auth_service: Option<Arc<AuthService>>,
-        onedrive_personal_auth_service: Option<Arc<AuthService>>,
-        google_drive_auth_service: Option<Arc<AuthService>>,
-        dropbox_auth_service: Option<Arc<AuthService>>,
-        box_auth_service: Option<Arc<AuthService>>,
+        auth_services: Arc<AuthServices>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
         start_path: VirtualPath,
@@ -121,12 +115,7 @@ impl Navigator {
             local_fs.clone(),
             shell_fs,
             cloud_fs,
-            auth_service,
-            onedrive_business_auth_service,
-            onedrive_personal_auth_service,
-            google_drive_auth_service,
-            dropbox_auth_service,
-            box_auth_service,
+            auth_services,
             archive_fs_factory,
             providers,
         );
@@ -496,12 +485,7 @@ mod tests {
             fs.clone(),
             fs,
             Arc::new(CloudFileSystems::new()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            Arc::new(AuthServices::new()),
             Box::new(MockFactory),
             providers,
             VirtualPath::from_physical(PathBuf::from(start_path)),
@@ -941,12 +925,7 @@ mod tests {
             local_fs,
             shell_fs,
             Arc::new(CloudFileSystems::new()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            Arc::new(AuthServices::new()),
             Box::new(MockFactory),
             vec![],
             VirtualPath::from_physical(PathBuf::from("C:\\")),
@@ -966,12 +945,7 @@ mod tests {
             local_fs,
             shell_fs,
             Arc::new(CloudFileSystems::new()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            Arc::new(AuthServices::new()),
             Box::new(MockFactory),
             vec![],
             VirtualPath::from_physical(PathBuf::from("C:\\")),

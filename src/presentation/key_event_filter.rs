@@ -388,12 +388,7 @@ mod tests {
             local_fs.clone(),
             local_fs.clone(),
             cloud_fs.clone(),
-            None, // auth_service
-            None, // onedrive_business_auth_service
-            None, // onedrive_personal_auth_service
-            None, // google_drive_auth_service
-            None, // dropbox_auth_service
-            None, // box_auth_service
+            Arc::new(crate::application::auth_services::AuthServices::new()),
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -423,10 +418,7 @@ mod tests {
             },
             services: WindowServices {
                 job_manager: None,
-                auth_service: None,
-                onedrive_business_auth_service: None,
-                onedrive_personal_auth_service: None,
-                google_drive_auth_service: None,
+                auth_services: Arc::new(crate::application::auth_services::AuthServices::new()),
                 history_manager,
                 registered_folder_manager: Arc::new(
                     crate::application::registered_folder_manager::RegisteredFolderManager::new(),
@@ -435,8 +427,6 @@ mod tests {
                 file_system: local_fs.clone(),
                 shell_fs: local_fs.clone(),
                 cloud_fs,
-                dropbox_auth_service: None,
-                box_auth_service: None,
                 file_operation_notifier: notifier,
                 list_directory_notifier: std::sync::Arc::new(
                     crate::application::job_manager::NoopListDirectoryNotifier,

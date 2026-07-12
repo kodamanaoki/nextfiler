@@ -1,4 +1,4 @@
-use crate::application::auth_service::AuthService;
+use crate::application::auth_services::AuthServices;
 use crate::application::job_manager::JobId;
 use crate::application::navigator::{CloudFileSystems, Navigator};
 use crate::application::roles_updater::ViewId;
@@ -40,18 +40,12 @@ fn next_lv_view_id() -> ViewId {
 }
 
 impl Tab {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         start_path: VirtualPath,
         fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         cloud_fs: Arc<CloudFileSystems>,
-        auth_service: Option<Arc<AuthService>>,
-        onedrive_business_auth_service: Option<Arc<AuthService>>,
-        onedrive_personal_auth_service: Option<Arc<AuthService>>,
-        google_drive_auth_service: Option<Arc<AuthService>>,
-        dropbox_auth_service: Option<Arc<AuthService>>,
-        box_auth_service: Option<Arc<AuthService>>,
+        auth_services: Arc<AuthServices>,
         factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -59,12 +53,7 @@ impl Tab {
             fs,
             shell_fs,
             cloud_fs,
-            auth_service,
-            onedrive_business_auth_service,
-            onedrive_personal_auth_service,
-            google_drive_auth_service,
-            dropbox_auth_service,
-            box_auth_service,
+            auth_services,
             factory,
             providers,
             start_path,

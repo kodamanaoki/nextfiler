@@ -2,6 +2,7 @@ use super::WindowState;
 use super::tree_view_state::NodeHandle;
 use crate::application::job_manager::TreeExpansionProducer;
 use crate::domain::FileSystem;
+use crate::domain::auth::ServiceType;
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
 use crate::domain::watcher::FsEvent;
@@ -438,7 +439,8 @@ impl TreeController {
         if path_str == ONEDRIVE_PERSONAL_PATH {
             let is_authed = state
                 .services
-                .onedrive_personal_auth_service
+                .auth_services
+                .get(ServiceType::OneDrivePersonal)
                 .as_ref()
                 .and_then(|a| a.is_authenticated().ok())
                 .unwrap_or(false);
@@ -449,10 +451,12 @@ impl TreeController {
                         "OneDrive Personal",
                     );
                 if confirmed
-                    && let Some(auth) = state.services.onedrive_personal_auth_service.clone()
+                    && let Some(auth) = state
+                        .services
+                        .auth_services
+                        .get(ServiceType::OneDrivePersonal)
                 {
                     state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Personal);
-                    use crate::domain::auth::ServiceType;
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
@@ -470,7 +474,8 @@ impl TreeController {
         if path_str == ONEDRIVE_BUSINESS_PATH {
             let is_authed = state
                 .services
-                .onedrive_business_auth_service
+                .auth_services
+                .get(ServiceType::OneDriveBusiness)
                 .as_ref()
                 .and_then(|a| a.is_authenticated().ok())
                 .unwrap_or(false);
@@ -480,9 +485,13 @@ impl TreeController {
                         hwnd,
                         "OneDrive Business",
                     );
-                if confirmed && let Some(auth) = state.services.auth_service.clone() {
+                if confirmed
+                    && let Some(auth) = state
+                        .services
+                        .auth_services
+                        .get(ServiceType::OneDriveBusiness)
+                {
                     state.ui.tree_view_state.pending_onedrive_nav = Some(crate::presentation::windows::window_state::tree_view_state::OneDrivePending::Business);
-                    use crate::domain::auth::ServiceType;
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
@@ -541,8 +550,9 @@ impl TreeController {
                         hwnd,
                         "Google Drive",
                     );
-                if confirmed && let Some(auth) = state.services.google_drive_auth_service.clone() {
-                    use crate::domain::auth::ServiceType;
+                if confirmed
+                    && let Some(auth) = state.services.auth_services.get(ServiceType::GoogleDrive)
+                {
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
@@ -579,8 +589,9 @@ impl TreeController {
                     crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
                         hwnd, "Dropbox",
                     );
-                if confirmed && let Some(auth) = state.services.dropbox_auth_service.clone() {
-                    use crate::domain::auth::ServiceType;
+                if confirmed
+                    && let Some(auth) = state.services.auth_services.get(ServiceType::Dropbox)
+                {
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
@@ -616,8 +627,8 @@ impl TreeController {
                     crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
                         hwnd, "Box",
                     );
-                if confirmed && let Some(auth) = state.services.box_auth_service.clone() {
-                    use crate::domain::auth::ServiceType;
+                if confirmed && let Some(auth) = state.services.auth_services.get(ServiceType::Box)
+                {
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                     AuthenticationOrchestrator::run_login(
                         hwnd.0 as isize,
@@ -1432,7 +1443,8 @@ impl TreeController {
         // 未認証なら登録済みサイトの有無に関わらずログインを促す
         let is_authed = state
             .services
-            .auth_service
+            .auth_services
+            .get(ServiceType::SharePoint)
             .as_ref()
             .and_then(|a| a.is_authenticated().ok())
             .unwrap_or(false);
@@ -1443,9 +1455,10 @@ impl TreeController {
                     "SharePoint",
                 );
             Self::collapse_to_unloaded(state, h_item);
-            if confirmed && let Some(auth) = state.services.auth_service.clone() {
+            if confirmed
+                && let Some(auth) = state.services.auth_services.get(ServiceType::SharePoint)
+            {
                 state.ui.tree_view_state.pending_sharepoint_root_expand = true;
-                use crate::domain::auth::ServiceType;
                 use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                 AuthenticationOrchestrator::run_login(
                     hwnd.0 as isize,
@@ -1822,8 +1835,14 @@ impl TreeController {
             return;
         }
 
-        let personal_auth = state.services.onedrive_personal_auth_service.clone();
-        let business_auth = state.services.onedrive_business_auth_service.clone();
+        let personal_auth = state
+            .services
+            .auth_services
+            .get(ServiceType::OneDrivePersonal);
+        let business_auth = state
+            .services
+            .auth_services
+            .get(ServiceType::OneDriveBusiness);
 
         let producer: TreeExpansionProducer = Box::new(move |_token| {
             let mut items: Vec<FileItem> = Vec::new();
@@ -2049,12 +2068,7 @@ mod tests {
             fs.clone(),
             fs.clone(),
             cloud_fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            Arc::new(crate::application::auth_services::AuthServices::new()),
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -2083,10 +2097,7 @@ mod tests {
             },
             services: WindowServices {
                 job_manager: None,
-                auth_service: None,
-                onedrive_business_auth_service: None,
-                onedrive_personal_auth_service: None,
-                google_drive_auth_service: None,
+                auth_services: Arc::new(crate::application::auth_services::AuthServices::new()),
                 history_manager,
                 registered_folder_manager: Arc::new(
                     crate::application::registered_folder_manager::RegisteredFolderManager::new(),
@@ -2095,8 +2106,6 @@ mod tests {
                 file_system: fs.clone(),
                 shell_fs: fs.clone(),
                 cloud_fs,
-                dropbox_auth_service: None,
-                box_auth_service: None,
                 file_operation_notifier: notifier,
                 list_directory_notifier: Arc::new(
                     crate::application::job_manager::NoopListDirectoryNotifier,

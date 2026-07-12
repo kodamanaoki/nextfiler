@@ -14,8 +14,10 @@
 
 use super::{CloudFileSystems, is_section_root, section_spec_for};
 use crate::application::auth_service::AuthService;
+use crate::application::auth_services::AuthServices;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
+use crate::domain::auth::ServiceType;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::box_filesystem::BoxFileSystem;
@@ -393,25 +395,22 @@ impl SchemeProvider for CloudSchemeProvider {
 /// 評価は **先頭一致**。疑似ルート（`Physical` の特殊文字列）を先に、任意の `Physical` を
 /// 受ける [`LocalSchemeProvider`] を **末尾**に置く。非 `Physical` バリアント（Search /
 /// Archive / Shell / クラウド）は互いに衝突しないため順序は自由。
-#[allow(clippy::too_many_arguments)]
+///
+/// 各クラウドの `AuthService` は [`AuthServices`] レジストリから [`ServiceType`] で引く
+/// （旧: 6 個の `Option<Arc<AuthService>>` 引数）。
 pub(super) fn build_scheme_providers(
     local_fs: Arc<dyn FileSystem>,
     shell_fs: Arc<dyn FileSystem>,
     cloud_fs: Arc<CloudFileSystems>,
-    auth_service: Option<Arc<AuthService>>,
-    onedrive_business_auth_service: Option<Arc<AuthService>>,
-    onedrive_personal_auth_service: Option<Arc<AuthService>>,
-    google_drive_auth_service: Option<Arc<AuthService>>,
-    dropbox_auth_service: Option<Arc<AuthService>>,
-    box_auth_service: Option<Arc<AuthService>>,
+    auth_services: Arc<AuthServices>,
     archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
     archive_providers: Vec<Arc<dyn ArchiveProvider>>,
 ) -> Vec<Arc<dyn SchemeProvider>> {
     vec![
         // ── 疑似ルート（Physical の特殊文字列）。Local より前で先取りする ──
         Arc::new(OneDriveRootSchemeProvider {
-            onedrive_personal_auth_service: onedrive_personal_auth_service.clone(),
-            onedrive_business_auth_service: onedrive_business_auth_service.clone(),
+            onedrive_personal_auth_service: auth_services.get(ServiceType::OneDrivePersonal),
+            onedrive_business_auth_service: auth_services.get(ServiceType::OneDriveBusiness),
         }),
         Arc::new(SharePointRootSchemeProvider {
             cloud_fs: cloud_fs.clone(),
@@ -433,7 +432,7 @@ pub(super) fn build_scheme_providers(
         Arc::new(CloudSchemeProvider {
             matches: Box::new(|p| matches!(p, VirtualPath::SharePoint { .. })),
             cloud_fs: cloud_fs.clone(),
-            auth_service,
+            auth_service: auth_services.get(ServiceType::SharePoint),
             get_slot: Box::new(|c| c.sharepoint()),
             set_slot: Box::new(|c, fs| c.set_sharepoint(fs)),
             make_fs: Box::new(|auth| Arc::new(SharePointFileSystem::new(auth))),
@@ -446,7 +445,7 @@ pub(super) fn build_scheme_providers(
         Arc::new(CloudSchemeProvider {
             matches: Box::new(|p| matches!(p, VirtualPath::GoogleDrive { .. })),
             cloud_fs: cloud_fs.clone(),
-            auth_service: google_drive_auth_service,
+            auth_service: auth_services.get(ServiceType::GoogleDrive),
             get_slot: Box::new(|c| c.google_drive()),
             set_slot: Box::new(|c, fs| c.set_google_drive(fs)),
             make_fs: Box::new(|auth| Arc::new(GoogleDriveFileSystem::new(auth))),
@@ -459,7 +458,7 @@ pub(super) fn build_scheme_providers(
         Arc::new(CloudSchemeProvider {
             matches: Box::new(|p| matches!(p, VirtualPath::Dropbox { .. })),
             cloud_fs: cloud_fs.clone(),
-            auth_service: dropbox_auth_service,
+            auth_service: auth_services.get(ServiceType::Dropbox),
             get_slot: Box::new(|c| c.dropbox()),
             set_slot: Box::new(|c, fs| c.set_dropbox(fs)),
             make_fs: Box::new(|auth| Arc::new(DropboxFileSystem::new(auth))),
@@ -470,7 +469,7 @@ pub(super) fn build_scheme_providers(
         Arc::new(CloudSchemeProvider {
             matches: Box::new(|p| matches!(p, VirtualPath::Box { .. })),
             cloud_fs: cloud_fs.clone(),
-            auth_service: box_auth_service,
+            auth_service: auth_services.get(ServiceType::Box),
             get_slot: Box::new(|c| c.box_storage()),
             set_slot: Box::new(|c, fs| c.set_box_storage(fs)),
             make_fs: Box::new(|auth| Arc::new(BoxFileSystem::new(auth))),
@@ -484,7 +483,7 @@ pub(super) fn build_scheme_providers(
                 |p| matches!(p, VirtualPath::OneDrive { url } if is_personal_onedrive_url(url)),
             ),
             cloud_fs: cloud_fs.clone(),
-            auth_service: onedrive_personal_auth_service,
+            auth_service: auth_services.get(ServiceType::OneDrivePersonal),
             get_slot: Box::new(|c| c.onedrive_personal()),
             set_slot: Box::new(|c, fs| c.set_onedrive_personal(fs)),
             make_fs: Box::new(|auth| {
@@ -501,7 +500,7 @@ pub(super) fn build_scheme_providers(
                 |p| matches!(p, VirtualPath::OneDrive { url } if !is_personal_onedrive_url(url)),
             ),
             cloud_fs,
-            auth_service: onedrive_business_auth_service,
+            auth_service: auth_services.get(ServiceType::OneDriveBusiness),
             get_slot: Box::new(|c| c.onedrive_business()),
             set_slot: Box::new(|c, fs| c.set_onedrive_business(fs)),
             make_fs: Box::new(|auth| {
