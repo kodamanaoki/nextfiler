@@ -2,6 +2,7 @@ mod cloud_file_systems;
 mod filesystem_router;
 mod navigation_history;
 mod path_resolver;
+mod scheme_provider;
 mod section_spec;
 mod sharing_url_resolver;
 
