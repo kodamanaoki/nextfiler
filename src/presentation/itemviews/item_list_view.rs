@@ -2161,6 +2161,8 @@ unsafe extern "system" fn wnd_proc(
                 if let Some(state) = state_mut(hwnd) {
                     handle_vscroll(hwnd, state, (wparam.0 & 0xFFFF) as u32);
                 }
+                // スクロールでカーソル直下の行が変わったら hover を追従させる（#731 レビュー P2）。
+                refresh_hover_after_scroll(hwnd);
                 on_scroll_activity(hwnd);
                 LRESULT(0)
             }
@@ -2173,6 +2175,8 @@ unsafe extern "system" fn wnd_proc(
                     state.layouter.set_scroll_offset(new_offset);
                     sync_scroll_pos(hwnd, state);
                 }
+                // スクロールでカーソル直下の行が変わったら hover を追従させる（#731 レビュー P2）。
+                refresh_hover_after_scroll(hwnd);
                 on_scroll_activity(hwnd);
                 LRESULT(0)
             }
@@ -2646,6 +2650,31 @@ fn on_hover_move(hwnd: HWND, x: i32, y: i32) {
     }
     if let Some(new) = hot {
         invalidate_row(hwnd, state, new);
+    }
+}
+
+/// スクロールでカーソル直下の行が変わったときに hover を追従させる（#731 レビュー P2）。
+/// ホイール／スクロールバー操作はカーソルを動かさないため `WM_MOUSEMOVE` が届かず、
+/// hover 背景がスクロール前の行に取り残される。現在のカーソル位置から hit-test し直す。
+fn refresh_hover_after_scroll(hwnd: HWND) {
+    let mut pt = POINT::default();
+    let inside = unsafe {
+        if GetCursorPos(&mut pt).is_err() || ScreenToClient(hwnd, &mut pt).0 == 0 {
+            false
+        } else {
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+        }
+    };
+    if inside {
+        // カーソルがビュー内: 直下の行へ hover を更新（同一行なら on_hover_move が早期 return）。
+        on_hover_move(hwnd, pt.x, pt.y);
+    } else if let Some(state) = unsafe { state_mut(hwnd) }
+        && let Some(old) = state.hot_index.take()
+    {
+        // カーソルがビュー外: hover をクリアする。
+        invalidate_row(hwnd, state, old);
     }
 }
 
