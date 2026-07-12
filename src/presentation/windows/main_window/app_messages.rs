@@ -318,7 +318,7 @@ pub unsafe fn handle(
     fn on_sp_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
-            let auth_opt = state.services.auth_service.clone();
+            let auth_opt = state.services.auth_services.get(ServiceType::SharePoint);
             if let Some(auth) = auth_opt {
                 use crate::infrastructure::onedrive_filesystem::{
                     OneDriveFileSystem, OneDriveType,
@@ -352,7 +352,7 @@ pub unsafe fn handle(
                 use crate::presentation::windows::window_state::tree_view_state::OneDrivePending;
                 if let Some(OneDrivePending::Business) =
                     state.ui.tree_view_state.pending_onedrive_nav.take()
-                    && let Some(auth) = state.services.auth_service.clone()
+                    && let Some(auth) = state.services.auth_services.get(ServiceType::SharePoint)
                 {
                     use crate::infrastructure::onedrive_filesystem::{
                         OneDriveFileSystem, OneDriveType,
@@ -432,7 +432,10 @@ pub unsafe fn handle(
     fn on_odp_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
-            let auth_opt = state.services.onedrive_personal_auth_service.clone();
+            let auth_opt = state
+                .services
+                .auth_services
+                .get(ServiceType::OneDrivePersonal);
             if let Some(auth) = auth_opt {
                 use crate::infrastructure::onedrive_filesystem::{
                     OneDriveFileSystem, OneDriveType,
@@ -489,7 +492,7 @@ pub unsafe fn handle(
     fn on_gd_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
-            let auth_opt = state.services.google_drive_auth_service.clone();
+            let auth_opt = state.services.auth_services.get(ServiceType::GoogleDrive);
             if let Some(auth) = auth_opt {
                 use crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem;
                 use std::sync::Arc;
@@ -543,7 +546,7 @@ pub unsafe fn handle(
     fn on_dropbox_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
-            let auth_opt = state.services.dropbox_auth_service.clone();
+            let auth_opt = state.services.auth_services.get(ServiceType::Dropbox);
             if let Some(auth) = auth_opt {
                 use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
                 use std::sync::Arc;
@@ -586,7 +589,7 @@ pub unsafe fn handle(
     fn on_box_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
-            let auth_opt = state.services.box_auth_service.clone();
+            let auth_opt = state.services.auth_services.get(ServiceType::Box);
             if let Some(auth) = auth_opt {
                 use crate::infrastructure::box_filesystem::BoxFileSystem;
                 use std::sync::Arc;
@@ -819,7 +822,7 @@ pub unsafe fn handle(
         // Google Drive 認証情報（BYO）の即時反映。
         // client_id は config.toml、client_secret は DPAPI ストアから読み直し、
         // 実行中の AuthService の設定を差し替える（再起動不要）。
-        if let Some(gd_auth) = state.services.google_drive_auth_service.clone() {
+        if let Some(gd_auth) = state.services.auth_services.get(ServiceType::GoogleDrive) {
             let client_id = config
                 .google_drive
                 .as_ref()
@@ -862,7 +865,7 @@ pub unsafe fn handle(
         }
 
         // Box も同様に実行中の AuthService の設定を差し替える（再起動不要）。
-        if let Some(box_auth) = state.services.box_auth_service.clone() {
+        if let Some(box_auth) = state.services.auth_services.get(ServiceType::Box) {
             let client_id = config
                 .box_storage
                 .as_ref()

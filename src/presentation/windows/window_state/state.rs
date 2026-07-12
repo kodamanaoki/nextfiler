@@ -4,7 +4,7 @@ use super::search_state::SearchState;
 use super::theme_state::ThemeState;
 use super::tree_view_state::TreeViewState;
 use super::ui_components::UIComponents;
-use crate::application::auth_service::AuthService;
+use crate::application::auth_services::AuthServices;
 use crate::application::history_manager::HistoryManager;
 use crate::application::job_manager::{
     FileOperationNotifier, JobId, JobManager, ListDirectoryNotifier, RoleResolvedNotifier,
@@ -28,12 +28,11 @@ pub enum FocusedPane {
 
 pub struct WindowServices {
     pub job_manager: Option<JobManager>,
-    pub auth_service: Option<Arc<AuthService>>,
-    pub onedrive_business_auth_service: Option<Arc<AuthService>>,
-    pub onedrive_personal_auth_service: Option<Arc<AuthService>>,
-    pub google_drive_auth_service: Option<Arc<AuthService>>,
-    pub dropbox_auth_service: Option<Arc<AuthService>>,
-    pub box_auth_service: Option<Arc<AuthService>>,
+    /// 全サービスの `AuthService` を `ServiceType` で引くレジストリ（旧: 6 個の
+    /// `Option<Arc<AuthService>>` フィールド）。起動時に構築後は不変で、全ペイン/タブの
+    /// ルーターと同一の `Arc<AuthServices>` を共有する。SharePoint と OneDriveBusiness は
+    /// 同一インスタンスを 2 キーで共有登録している。
+    pub auth_services: Arc<AuthServices>,
     pub history_manager: Arc<HistoryManager>,
     pub registered_folder_manager: Arc<RegisteredFolderManager>,
     pub config_repository: Option<Arc<dyn ConfigStore>>,

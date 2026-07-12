@@ -5,6 +5,7 @@ use super::state::{UIState, WindowServices, WindowState};
 use super::theme_state::ThemeState;
 use super::tree_view_state::TreeViewState;
 use super::ui_components::UIComponents;
+use crate::application::auth_services::AuthServices;
 use crate::application::history_manager::HistoryManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
@@ -56,12 +57,7 @@ impl WindowState {
         tree_expansion_notifier: Arc<dyn crate::application::job_manager::TreeExpansionNotifier>,
         role_resolved_notifier: Arc<dyn crate::application::job_manager::RoleResolvedNotifier>,
         sort_done_notifier: Arc<dyn crate::application::job_manager::SortDoneNotifier>,
-        auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
-        onedrive_business_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
-        onedrive_personal_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
-        google_drive_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
-        dropbox_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
-        box_auth_service: Option<Arc<crate::application::auth_service::AuthService>>,
+        auth_services: Arc<AuthServices>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
         google_drive_fs: Option<Arc<dyn FileSystem>>,
@@ -113,12 +109,7 @@ impl WindowState {
                 fs.clone(),
                 shell_fs.clone(),
                 cloud_fs.clone(),
-                auth_service.clone(),
-                onedrive_business_auth_service.clone(),
-                onedrive_personal_auth_service.clone(),
-                google_drive_auth_service.clone(),
-                dropbox_auth_service.clone(),
-                box_auth_service.clone(),
+                auth_services.clone(),
                 factory.clone_box(),
                 providers.clone(),
             );
@@ -139,12 +130,7 @@ impl WindowState {
                 fs.clone(),
                 shell_fs.clone(),
                 cloud_fs.clone(),
-                auth_service.clone(),
-                onedrive_business_auth_service.clone(),
-                onedrive_personal_auth_service.clone(),
-                google_drive_auth_service.clone(),
-                dropbox_auth_service.clone(),
-                box_auth_service.clone(),
+                auth_services.clone(),
                 factory.clone_box(),
                 providers.clone(),
             )
@@ -169,12 +155,7 @@ impl WindowState {
                     fs.clone(),
                     shell_fs.clone(),
                     cloud_fs.clone(),
-                    auth_service.clone(),
-                    onedrive_business_auth_service.clone(),
-                    onedrive_personal_auth_service.clone(),
-                    google_drive_auth_service.clone(),
-                    dropbox_auth_service.clone(),
-                    box_auth_service.clone(),
+                    auth_services.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 );
@@ -193,12 +174,7 @@ impl WindowState {
                     fs.clone(),
                     shell_fs.clone(),
                     cloud_fs.clone(),
-                    auth_service.clone(),
-                    onedrive_business_auth_service.clone(),
-                    onedrive_personal_auth_service.clone(),
-                    google_drive_auth_service.clone(),
-                    dropbox_auth_service.clone(),
-                    box_auth_service.clone(),
+                    auth_services.clone(),
                     factory.clone_box(),
                     providers.clone(),
                 )
@@ -253,12 +229,7 @@ impl WindowState {
 
         let services = WindowServices {
             job_manager: None,
-            auth_service,
-            onedrive_business_auth_service,
-            onedrive_personal_auth_service,
-            google_drive_auth_service,
-            dropbox_auth_service,
-            box_auth_service,
+            auth_services,
             history_manager,
             registered_folder_manager,
             config_repository: Some(config_store),

@@ -8,6 +8,7 @@
 //! - `ILVN_GOT_FOCUS`（`NM_SETFOCUS` 相当）: 最後にフォーカスしたペインをツリーとして記録。
 //! - `ILVN_VIEWPORT_CHANGED`（スクロール/リサイズ）: 可視ノードのアイコンをロール解決ジョブで投入。
 
+use crate::domain::auth::ServiceType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::itemviews::item_list_view::{
     ILVN_BACKSPACE, ILVN_DROP, ILVN_EXPAND_NEEDED, ILVN_GOT_FOCUS, ILVN_TREE_EXPANSION_CHANGED,
@@ -131,7 +132,8 @@ fn handle_selection_changed(state: &mut WindowState, window: windows::Win32::Fou
         if s == "sharepoint-root://" || s.starts_with("sharepoint-site://") {
             let is_authed = state
                 .services
-                .auth_service
+                .auth_services
+                .get(ServiceType::SharePoint)
                 .as_ref()
                 .and_then(|a| a.is_authenticated().ok())
                 .unwrap_or(false);
@@ -206,7 +208,6 @@ pub(crate) fn confirm_login_if_needed(
     window: windows::Win32::Foundation::HWND,
     target: LoginTarget,
 ) {
-    use crate::domain::auth::ServiceType;
     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
 
     let font = state.ui.theme_state.h_font.unwrap_or_default().0 as isize;
@@ -216,7 +217,8 @@ pub(crate) fn confirm_login_if_needed(
         LoginTarget::SharePointRoot => {
             let is_authed = state
                 .services
-                .auth_service
+                .auth_services
+                .get(ServiceType::SharePoint)
                 .as_ref()
                 .and_then(|a| a.is_authenticated().ok())
                 .unwrap_or(false);
@@ -228,7 +230,9 @@ pub(crate) fn confirm_login_if_needed(
                     window,
                     "SharePoint",
                 );
-            if confirmed && let Some(auth) = state.services.auth_service.clone() {
+            if confirmed
+                && let Some(auth) = state.services.auth_services.get(ServiceType::SharePoint)
+            {
                 state.ui.tree_view_state.pending_sharepoint_root_expand = true;
                 AuthenticationOrchestrator::run_login(
                     hwnd_raw,
@@ -242,7 +246,8 @@ pub(crate) fn confirm_login_if_needed(
         LoginTarget::OneDrivePersonal => {
             let is_authed = state
                 .services
-                .onedrive_personal_auth_service
+                .auth_services
+                .get(ServiceType::OneDrivePersonal)
                 .as_ref()
                 .and_then(|a| a.is_authenticated().ok())
                 .unwrap_or(false);
@@ -254,7 +259,12 @@ pub(crate) fn confirm_login_if_needed(
                     window,
                     "OneDrive Personal",
                 );
-            if confirmed && let Some(auth) = state.services.onedrive_personal_auth_service.clone() {
+            if confirmed
+                && let Some(auth) = state
+                    .services
+                    .auth_services
+                    .get(ServiceType::OneDrivePersonal)
+            {
                 state.ui.tree_view_state.pending_onedrive_nav = Some(OneDrivePending::Personal);
                 AuthenticationOrchestrator::run_login(
                     hwnd_raw,
@@ -268,7 +278,8 @@ pub(crate) fn confirm_login_if_needed(
         LoginTarget::OneDriveBusiness => {
             let is_authed = state
                 .services
-                .onedrive_business_auth_service
+                .auth_services
+                .get(ServiceType::OneDriveBusiness)
                 .as_ref()
                 .and_then(|a| a.is_authenticated().ok())
                 .unwrap_or(false);
@@ -280,7 +291,12 @@ pub(crate) fn confirm_login_if_needed(
                     window,
                     "OneDrive Business",
                 );
-            if confirmed && let Some(auth) = state.services.auth_service.clone() {
+            if confirmed
+                && let Some(auth) = state
+                    .services
+                    .auth_services
+                    .get(ServiceType::OneDriveBusiness)
+            {
                 state.ui.tree_view_state.pending_onedrive_nav = Some(OneDrivePending::Business);
                 AuthenticationOrchestrator::run_login(
                     hwnd_raw,
@@ -302,7 +318,8 @@ pub(crate) fn confirm_dropbox_login_if_needed(
 ) -> bool {
     let is_authed = state
         .services
-        .dropbox_auth_service
+        .auth_services
+        .get(ServiceType::Dropbox)
         .as_ref()
         .and_then(|a| a.is_authenticated().ok())
         .unwrap_or(false);
@@ -312,8 +329,7 @@ pub(crate) fn confirm_dropbox_login_if_needed(
     let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
         window, "Dropbox",
     );
-    if confirmed && let Some(auth) = state.services.dropbox_auth_service.clone() {
-        use crate::domain::auth::ServiceType;
+    if confirmed && let Some(auth) = state.services.auth_services.get(ServiceType::Dropbox) {
         use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
         AuthenticationOrchestrator::run_login(
             window.0 as isize,
@@ -340,8 +356,7 @@ pub(crate) fn confirm_google_drive_login_if_needed(
         window,
         "Google Drive",
     );
-    if confirmed && let Some(auth) = state.services.google_drive_auth_service.clone() {
-        use crate::domain::auth::ServiceType;
+    if confirmed && let Some(auth) = state.services.auth_services.get(ServiceType::GoogleDrive) {
         use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
         AuthenticationOrchestrator::run_login(
             window.0 as isize,
@@ -367,8 +382,7 @@ pub(crate) fn confirm_box_login_if_needed(
     let confirmed = crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
         window, "Box",
     );
-    if confirmed && let Some(auth) = state.services.box_auth_service.clone() {
-        use crate::domain::auth::ServiceType;
+    if confirmed && let Some(auth) = state.services.auth_services.get(ServiceType::Box) {
         use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
         AuthenticationOrchestrator::run_login(
             window.0 as isize,

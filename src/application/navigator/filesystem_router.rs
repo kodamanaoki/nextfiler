@@ -1,6 +1,6 @@
 use super::CloudFileSystems;
 use super::scheme_provider::{ResolveContext, SchemeProvider, build_scheme_providers};
-use crate::application::auth_service::AuthService;
+use crate::application::auth_services::AuthServices;
 use crate::domain::FileSystem;
 use crate::domain::archive_provider::{ArchiveFileSystemFactory, ArchiveProvider};
 use crate::domain::error::AppError;
@@ -20,17 +20,11 @@ pub struct FileSystemRouter {
 }
 
 impl FileSystemRouter {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         local_fs: Arc<dyn FileSystem>,
         shell_fs: Arc<dyn FileSystem>,
         cloud_fs: Arc<CloudFileSystems>,
-        auth_service: Option<Arc<AuthService>>,
-        onedrive_business_auth_service: Option<Arc<AuthService>>,
-        onedrive_personal_auth_service: Option<Arc<AuthService>>,
-        google_drive_auth_service: Option<Arc<AuthService>>,
-        dropbox_auth_service: Option<Arc<AuthService>>,
-        box_auth_service: Option<Arc<AuthService>>,
+        auth_services: Arc<AuthServices>,
         archive_fs_factory: Box<dyn ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn ArchiveProvider>>,
     ) -> Self {
@@ -40,12 +34,7 @@ impl FileSystemRouter {
             local_fs.clone(),
             shell_fs,
             cloud_fs,
-            auth_service,
-            onedrive_business_auth_service,
-            onedrive_personal_auth_service,
-            google_drive_auth_service,
-            dropbox_auth_service,
-            box_auth_service,
+            auth_services,
             archive_fs_factory,
             providers,
         );
@@ -115,6 +104,7 @@ impl FileSystemRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::auth_service::AuthService;
     use crate::domain::auth::{
         AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage,
     };
@@ -220,12 +210,7 @@ mod tests {
             local_fs,
             shell_fs,
             cloud_fs,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            Arc::new(AuthServices::new()),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         )
@@ -328,12 +313,7 @@ mod tests {
             local_fs.clone(),
             shell_fs.clone(),
             Arc::new(super::CloudFileSystems::new()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            Arc::new(AuthServices::new()),
             Box::new(MockFactory),
             vec![Arc::new(MockArchiveProvider)],
         );
@@ -367,12 +347,7 @@ mod tests {
             local_fs.clone(),
             Arc::new(MockFileSystem::new(vec![])),
             Arc::new(super::CloudFileSystems::new()),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            Arc::new(AuthServices::new()),
             Box::new(TrackingFactory {
                 create_count: create_count.clone(),
             }),
@@ -459,16 +434,13 @@ mod tests {
     fn sharepoint_unauthenticated_returns_error() {
         let local_fs = Arc::new(MockFileSystem::new(vec![]));
         let shell_fs = Arc::new(MockFileSystem::new(vec![]));
+        let mut auth_services = AuthServices::new();
+        auth_services.insert(ServiceType::SharePoint, make_auth_service(false)); // 未ログイン
         let mut router = FileSystemRouter::new(
             local_fs.clone(),
             shell_fs,
             Arc::new(super::CloudFileSystems::new()),
-            Some(make_auth_service(false)), // 未ログイン
-            None,
-            None,
-            None,
-            None,
-            None,
+            Arc::new(auth_services),
             Box::new(MockFactory),
             vec![],
         );
@@ -584,12 +556,7 @@ mod tests {
                 Arc::new(MockFileSystem::new(vec!["C:\\"])),
                 Arc::new(MockFileSystem::new(vec![])),
                 cloud_fs.clone(),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
+                Arc::new(AuthServices::new()),
                 Box::new(MockFactory),
                 vec![Arc::new(MockArchiveProvider)],
             )

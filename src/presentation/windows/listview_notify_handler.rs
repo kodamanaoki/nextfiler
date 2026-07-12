@@ -396,7 +396,8 @@ fn handle_cloud_root_child_activated(state: &mut WindowState, window: HWND, item
     if item_path == crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH {
         let is_authed = state
             .services
-            .auth_service
+            .auth_services
+            .get(crate::domain::auth::ServiceType::SharePoint)
             .as_ref()
             .and_then(|a| a.is_authenticated().ok())
             .unwrap_or(false);

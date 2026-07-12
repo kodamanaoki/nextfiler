@@ -1,6 +1,7 @@
 use super::KeyboardHandler;
 use super::constants::*;
 use crate::application::smb_connection_service::SmbConnectionService;
+use crate::domain::auth::ServiceType;
 use crate::domain::file_system::FileType;
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::smb_filesystem::SmbConnectionManager;
@@ -133,13 +134,16 @@ impl KeyboardHandler {
             // Google Drive: 未ログイン時はログイン確認ダイアログを表示する
             if matches!(virtual_path, VirtualPath::GoogleDrive { .. })
                 && state.services.cloud_fs.google_drive().is_none()
-                && state.services.google_drive_auth_service.is_some()
+                && state
+                    .services
+                    .auth_services
+                    .get(ServiceType::GoogleDrive)
+                    .is_some()
             {
                 if DialogHelper::show_login_confirm(window, "Google Drive")
-                    && let Some(auth) = state.services.google_drive_auth_service.clone()
+                    && let Some(auth) = state.services.auth_services.get(ServiceType::GoogleDrive)
                 {
                     state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
-                    use crate::domain::auth::ServiceType;
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                     AuthenticationOrchestrator::run_login(
                         window.0 as isize,
@@ -155,13 +159,12 @@ impl KeyboardHandler {
             // Box: 未ログイン時はログイン確認ダイアログを表示する
             if matches!(virtual_path, VirtualPath::Box { .. })
                 && state.services.cloud_fs.box_storage().is_none()
-                && state.services.box_auth_service.is_some()
+                && state.services.auth_services.get(ServiceType::Box).is_some()
             {
                 if DialogHelper::show_login_confirm(window, "Box")
-                    && let Some(auth) = state.services.box_auth_service.clone()
+                    && let Some(auth) = state.services.auth_services.get(ServiceType::Box)
                 {
                     state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
-                    use crate::domain::auth::ServiceType;
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                     AuthenticationOrchestrator::run_login(
                         window.0 as isize,
@@ -176,7 +179,11 @@ impl KeyboardHandler {
 
             // 表示形式 "Google Drive/..." → GD VirtualPath に変換（ログイン済み・未済共通）
             let virtual_path = if matches!(virtual_path, VirtualPath::Physical(_))
-                && state.services.google_drive_auth_service.is_some()
+                && state
+                    .services
+                    .auth_services
+                    .get(ServiceType::GoogleDrive)
+                    .is_some()
             {
                 let gd_root = VirtualPath::GoogleDrive {
                     segments: vec![("root".into(), "Google Drive".into())],
@@ -207,10 +214,10 @@ impl KeyboardHandler {
                     };
                     if state.services.cloud_fs.google_drive().is_none() {
                         if DialogHelper::show_login_confirm(window, "Google Drive")
-                            && let Some(auth) = state.services.google_drive_auth_service.clone()
+                            && let Some(auth) =
+                                state.services.auth_services.get(ServiceType::GoogleDrive)
                         {
                             state.ui.tree_view_state.pending_cloud_nav = Some(gd_target);
-                            use crate::domain::auth::ServiceType;
                             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                             AuthenticationOrchestrator::run_login(
                                 window.0 as isize,
@@ -233,7 +240,7 @@ impl KeyboardHandler {
             // 表示形式 "Box/..." → Box VirtualPath に変換（GD と同方針。アドレスバーには
             // address_bar_path() の人間可読パスが出るため、未変更 Enter でも解決できる必要がある）。
             let virtual_path = if matches!(virtual_path, VirtualPath::Physical(_))
-                && state.services.box_auth_service.is_some()
+                && state.services.auth_services.get(ServiceType::Box).is_some()
             {
                 let box_root = VirtualPath::Box {
                     segments: vec![("0".into(), "Box".into())],
@@ -264,10 +271,9 @@ impl KeyboardHandler {
                     };
                     if state.services.cloud_fs.box_storage().is_none() {
                         if DialogHelper::show_login_confirm(window, "Box")
-                            && let Some(auth) = state.services.box_auth_service.clone()
+                            && let Some(auth) = state.services.auth_services.get(ServiceType::Box)
                         {
                             state.ui.tree_view_state.pending_cloud_nav = Some(box_target);
-                            use crate::domain::auth::ServiceType;
                             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                             AuthenticationOrchestrator::run_login(
                                 window.0 as isize,

@@ -1,3 +1,4 @@
+use crate::domain::auth::ServiceType;
 use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
 use crate::presentation::windows::window_state::{
     WindowState, layout_controller::LayoutController,
@@ -49,7 +50,7 @@ pub unsafe fn handle(
             if !state_ptr.is_null() {
                 let state = unsafe { &*state_ptr };
                 // Microsoft 365 (SharePoint + OneDrive for Business 統合)
-                if let Some(auth) = &state.services.auth_service {
+                if let Some(auth) = state.services.auth_services.get(ServiceType::SharePoint) {
                     let is_auth = auth.is_authenticated().unwrap_or_else(|e| {
                         log::error!("is_authenticated failed: {e}");
                         false
@@ -92,7 +93,11 @@ pub unsafe fn handle(
                 }
 
                 // OneDrive Personal
-                if let Some(odp_auth) = &state.services.onedrive_personal_auth_service {
+                if let Some(odp_auth) = state
+                    .services
+                    .auth_services
+                    .get(ServiceType::OneDrivePersonal)
+                {
                     let is_odp_auth = odp_auth.is_authenticated().unwrap_or_else(|e| {
                         log::error!("is_authenticated failed: {e}");
                         false
@@ -134,7 +139,7 @@ pub unsafe fn handle(
                 }
 
                 // Google Drive
-                if let Some(gd_auth) = &state.services.google_drive_auth_service {
+                if let Some(gd_auth) = state.services.auth_services.get(ServiceType::GoogleDrive) {
                     let is_gd_auth = gd_auth.is_authenticated().unwrap_or_else(|e| {
                         log::error!("is_authenticated failed: {e}");
                         false
@@ -176,7 +181,7 @@ pub unsafe fn handle(
                 }
 
                 // Dropbox
-                if let Some(dropbox_auth) = &state.services.dropbox_auth_service {
+                if let Some(dropbox_auth) = state.services.auth_services.get(ServiceType::Dropbox) {
                     let is_dropbox_auth = dropbox_auth.is_authenticated().unwrap_or_else(|e| {
                         log::error!("is_authenticated failed: {e}");
                         false
@@ -218,7 +223,7 @@ pub unsafe fn handle(
                 }
 
                 // Box
-                if let Some(box_auth) = &state.services.box_auth_service {
+                if let Some(box_auth) = state.services.auth_services.get(ServiceType::Box) {
                     let is_box_auth = box_auth.is_authenticated().unwrap_or_else(|e| {
                         log::error!("is_authenticated failed: {e}");
                         false
@@ -325,12 +330,17 @@ pub unsafe fn handle(
                 }
 
                 // セッション復元などで既に認証済みの場合、トークンリフレッシュタイマーを起動
-                if state.services.auth_service.as_ref().is_some_and(|a| {
-                    a.is_authenticated().unwrap_or_else(|e| {
-                        log::error!("is_authenticated failed: {e}");
-                        false
+                if state
+                    .services
+                    .auth_services
+                    .get(ServiceType::SharePoint)
+                    .is_some_and(|a| {
+                        a.is_authenticated().unwrap_or_else(|e| {
+                            log::error!("is_authenticated failed: {e}");
+                            false
+                        })
                     })
-                }) {
+                {
                     let interval = crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL
                         .as_millis() as u32;
                     let _ = unsafe {

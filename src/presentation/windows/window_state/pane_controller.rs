@@ -1534,14 +1534,7 @@ impl PaneController {
                 let fs = state.services.file_system.clone();
                 let shell_fs = state.services.shell_fs.clone();
                 let cloud_fs = state.services.cloud_fs.clone();
-                let auth_service = state.services.auth_service.clone();
-                let onedrive_business_auth_service =
-                    state.services.onedrive_business_auth_service.clone();
-                let onedrive_personal_auth_service =
-                    state.services.onedrive_personal_auth_service.clone();
-                let google_drive_auth_service = state.services.google_drive_auth_service.clone();
-                let dropbox_auth_service = state.services.dropbox_auth_service.clone();
-                let box_auth_service = state.services.box_auth_service.clone();
+                let auth_services = state.services.auth_services.clone();
                 let factory = state.services.archive_factory.clone_box();
                 let providers = state.services.archive_providers.clone();
                 let mut pane = crate::presentation::components::pane::Pane::new(
@@ -1549,12 +1542,7 @@ impl PaneController {
                     fs,
                     shell_fs,
                     cloud_fs,
-                    auth_service,
-                    onedrive_business_auth_service,
-                    onedrive_personal_auth_service,
-                    google_drive_auth_service,
-                    dropbox_auth_service,
-                    box_auth_service,
+                    auth_services,
                     factory,
                     providers,
                 );
@@ -1876,12 +1864,7 @@ mod tests {
             fs.clone(),
             fs.clone(),
             cloud_fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            None, // dropbox_auth_service
-            None, // box_auth_service
+            Arc::new(crate::application::auth_services::AuthServices::new()),
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -1910,10 +1893,7 @@ mod tests {
             },
             services: WindowServices {
                 job_manager: None,
-                auth_service: None,
-                onedrive_business_auth_service: None,
-                onedrive_personal_auth_service: None,
-                google_drive_auth_service: None,
+                auth_services: Arc::new(crate::application::auth_services::AuthServices::new()),
                 history_manager,
                 registered_folder_manager: Arc::new(
                     crate::application::registered_folder_manager::RegisteredFolderManager::new(),
@@ -1922,8 +1902,6 @@ mod tests {
                 file_system: fs.clone(),
                 shell_fs: fs,
                 cloud_fs: cloud_fs.clone(),
-                dropbox_auth_service: None,
-                box_auth_service: None,
                 file_operation_notifier: notifier,
                 list_directory_notifier: Arc::new(
                     crate::application::job_manager::NoopListDirectoryNotifier,
@@ -1964,12 +1942,7 @@ mod tests {
             fs.clone(),
             fs.clone(),
             cloud_fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            None, // dropbox_auth_service
-            None, // box_auth_service
+            Arc::new(crate::application::auth_services::AuthServices::new()),
             archive_factory.clone_box(),
             Vec::new(),
         );
@@ -1998,10 +1971,7 @@ mod tests {
             },
             services: WindowServices {
                 job_manager: None,
-                auth_service: None,
-                onedrive_business_auth_service: None,
-                onedrive_personal_auth_service: None,
-                google_drive_auth_service: None,
+                auth_services: Arc::new(crate::application::auth_services::AuthServices::new()),
                 history_manager,
                 registered_folder_manager: Arc::new(
                     crate::application::registered_folder_manager::RegisteredFolderManager::new(),
@@ -2010,8 +1980,6 @@ mod tests {
                 file_system: fs.clone(),
                 shell_fs: fs,
                 cloud_fs: cloud_fs.clone(),
-                dropbox_auth_service: None,
-                box_auth_service: None,
                 file_operation_notifier: notifier,
                 list_directory_notifier: Arc::new(
                     crate::application::job_manager::NoopListDirectoryNotifier,

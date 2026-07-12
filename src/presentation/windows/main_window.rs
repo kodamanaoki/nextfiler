@@ -5,6 +5,7 @@ pub mod layout;
 pub mod lifecycle;
 
 use crate::application::auth_service::AuthService;
+use crate::application::auth_services::AuthServices;
 use crate::application::history_manager::HistoryManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
@@ -33,27 +34,20 @@ fn token_refresh_target(
     timer_id: usize,
 ) -> Option<(ServiceType, Arc<AuthService>)> {
     use crate::presentation::constants::timer::*;
-    let (service, auth) = match timer_id {
-        TOKEN_REFRESH_TIMER_ID => (ServiceType::SharePoint, &state.services.auth_service),
-        ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID => (
-            ServiceType::OneDriveBusiness,
-            &state.services.onedrive_business_auth_service,
-        ),
-        ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID => (
-            ServiceType::OneDrivePersonal,
-            &state.services.onedrive_personal_auth_service,
-        ),
-        GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID => (
-            ServiceType::GoogleDrive,
-            &state.services.google_drive_auth_service,
-        ),
-        DROPBOX_TOKEN_REFRESH_TIMER_ID => {
-            (ServiceType::Dropbox, &state.services.dropbox_auth_service)
-        }
-        BOX_TOKEN_REFRESH_TIMER_ID => (ServiceType::Box, &state.services.box_auth_service),
+    let service = match timer_id {
+        TOKEN_REFRESH_TIMER_ID => ServiceType::SharePoint,
+        ONEDRIVE_BUSINESS_TOKEN_REFRESH_TIMER_ID => ServiceType::OneDriveBusiness,
+        ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID => ServiceType::OneDrivePersonal,
+        GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID => ServiceType::GoogleDrive,
+        DROPBOX_TOKEN_REFRESH_TIMER_ID => ServiceType::Dropbox,
+        BOX_TOKEN_REFRESH_TIMER_ID => ServiceType::Box,
         _ => return None,
     };
-    auth.clone().map(|a| (service, a))
+    state
+        .services
+        .auth_services
+        .get(service)
+        .map(|a| (service, a))
 }
 
 pub struct MainWindow {
@@ -74,13 +68,8 @@ impl MainWindow {
         config_store: Arc<dyn ConfigStore>,
         factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
         providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
-        auth_service: Arc<crate::application::auth_service::AuthService>,
+        auth_services: Arc<AuthServices>,
         sharepoint_fs: Option<Arc<dyn FileSystem>>,
-        onedrive_business_auth_service: Arc<crate::application::auth_service::AuthService>,
-        onedrive_personal_auth_service: Arc<crate::application::auth_service::AuthService>,
-        google_drive_auth_service: Arc<crate::application::auth_service::AuthService>,
-        dropbox_auth_service: Arc<crate::application::auth_service::AuthService>,
-        box_auth_service: Arc<crate::application::auth_service::AuthService>,
         onedrive_business_fs: Option<Arc<dyn FileSystem>>,
         onedrive_personal_fs: Option<Arc<dyn FileSystem>>,
         google_drive_fs: Option<Arc<dyn FileSystem>>,
@@ -147,12 +136,7 @@ impl MainWindow {
                 notifier.clone(),
                 notifier.clone(),
                 notifier.clone(),
-                Some(auth_service),
-                Some(onedrive_business_auth_service),
-                Some(onedrive_personal_auth_service),
-                Some(google_drive_auth_service),
-                Some(dropbox_auth_service),
-                Some(box_auth_service),
+                auth_services,
                 onedrive_business_fs,
                 onedrive_personal_fs,
                 google_drive_fs,

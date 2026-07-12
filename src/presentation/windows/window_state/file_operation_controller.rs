@@ -228,10 +228,7 @@ mod tests {
         let cloud_fs = Arc::new(crate::application::navigator::CloudFileSystems::new());
         let services = WindowServices {
             job_manager: None,
-            auth_service: None,
-            onedrive_business_auth_service: None,
-            onedrive_personal_auth_service: None,
-            google_drive_auth_service: None,
+            auth_services: Arc::new(crate::application::auth_services::AuthServices::new()),
             history_manager: history_manager.clone(),
             registered_folder_manager: Arc::new(
                 crate::application::registered_folder_manager::RegisteredFolderManager::new(),
@@ -240,8 +237,6 @@ mod tests {
             file_system: file_system.clone(),
             shell_fs: file_system.clone(),
             cloud_fs: cloud_fs.clone(),
-            dropbox_auth_service: None,
-            box_auth_service: None,
             file_operation_notifier: Arc::new(
                 crate::tests::mocks::service_mock::CapturingFileOperationNotifier::new(),
             ),
@@ -269,12 +264,7 @@ mod tests {
             file_system.clone(),
             file_system.clone(),
             cloud_fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            None, // dropbox_auth_service
-            None, // box_auth_service
+            Arc::new(crate::application::auth_services::AuthServices::new()),
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );
@@ -425,12 +415,7 @@ mod tests {
             state.services.file_system.clone(),
             state.services.file_system.clone(),
             state.services.cloud_fs.clone(),
-            None,
-            None,
-            None,
-            None,
-            None, // dropbox_auth_service
-            None, // box_auth_service
+            state.services.auth_services.clone(),
             Box::new(crate::infrastructure::archive_filesystem::ArchiveFileSystemFactoryImpl),
             vec![],
         );

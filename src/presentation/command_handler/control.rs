@@ -1,3 +1,4 @@
+use crate::domain::auth::ServiceType;
 use crate::presentation::components::omnibar::OmnibarMode;
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
 use crate::presentation::windows::window_state::{
@@ -100,14 +101,18 @@ impl ControlEventHandler {
                         vpath,
                         crate::domain::virtual_path::VirtualPath::GoogleDrive { .. }
                     ) && state.services.cloud_fs.google_drive().is_none()
-                        && state.services.google_drive_auth_service.is_some()
+                        && state
+                            .services
+                            .auth_services
+                            .get(ServiceType::GoogleDrive)
+                            .is_some()
                     {
                         use crate::presentation::dialogs::dialog_helper::DialogHelper;
                         if DialogHelper::show_login_confirm(window, "Google Drive")
-                            && let Some(auth) = state.services.google_drive_auth_service.clone()
+                            && let Some(auth) =
+                                state.services.auth_services.get(ServiceType::GoogleDrive)
                         {
                             state.ui.tree_view_state.pending_cloud_nav = Some(vpath);
-                            use crate::domain::auth::ServiceType;
                             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                             AuthenticationOrchestrator::run_login(
                                 window.0 as isize,
@@ -123,14 +128,13 @@ impl ControlEventHandler {
                     // Box: 未ログイン時はログイン確認ダイアログを表示する
                     if matches!(vpath, crate::domain::virtual_path::VirtualPath::Box { .. })
                         && state.services.cloud_fs.box_storage().is_none()
-                        && state.services.box_auth_service.is_some()
+                        && state.services.auth_services.get(ServiceType::Box).is_some()
                     {
                         use crate::presentation::dialogs::dialog_helper::DialogHelper;
                         if DialogHelper::show_login_confirm(window, "Box")
-                            && let Some(auth) = state.services.box_auth_service.clone()
+                            && let Some(auth) = state.services.auth_services.get(ServiceType::Box)
                         {
                             state.ui.tree_view_state.pending_cloud_nav = Some(vpath);
-                            use crate::domain::auth::ServiceType;
                             use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
                             AuthenticationOrchestrator::run_login(
                                 window.0 as isize,
