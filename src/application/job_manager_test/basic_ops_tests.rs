@@ -27,7 +27,7 @@ fn test_request_create_dir() {
     assert_eq!(completions.len(), 1);
     assert_eq!(
         completions[0].0,
-        crate::presentation::constants::file_op::CREATE_DIR
+        crate::application::job_manager::file_op::CREATE_DIR
     );
     assert!(completions[0].1.is_ok());
 }
@@ -56,7 +56,7 @@ fn test_request_create_dir_nested() {
     assert_eq!(completions.len(), 1);
     assert_eq!(
         completions[0].0,
-        crate::presentation::constants::file_op::CREATE_DIR
+        crate::application::job_manager::file_op::CREATE_DIR
     );
     assert!(completions[0].1.is_ok());
 }
@@ -94,7 +94,7 @@ fn test_request_create_file() {
     assert_eq!(completions.len(), 1);
     assert_eq!(
         completions[0].0,
-        crate::presentation::constants::file_op::CREATE_FILE
+        crate::application::job_manager::file_op::CREATE_FILE
     );
     assert!(completions[0].1.is_ok());
 }
@@ -125,7 +125,7 @@ fn test_request_delete_items() {
     assert_eq!(completions.len(), 1);
     assert_eq!(
         completions[0].0,
-        crate::presentation::constants::file_op::DELETE_ITEMS
+        crate::application::job_manager::file_op::DELETE_ITEMS
     );
     assert!(completions[0].1.is_ok());
 }
@@ -164,7 +164,7 @@ fn test_request_copy_items() {
     assert_eq!(completions.len(), 1);
     assert_eq!(
         completions[0].0,
-        crate::presentation::constants::file_op::COPY_ITEMS
+        crate::application::job_manager::file_op::COPY_ITEMS
     );
     assert!(completions[0].1.is_ok());
 }
@@ -203,7 +203,7 @@ fn test_request_move_items() {
     assert_eq!(completions.len(), 1);
     assert_eq!(
         completions[0].0,
-        crate::presentation::constants::file_op::MOVE_ITEMS
+        crate::application::job_manager::file_op::MOVE_ITEMS
     );
     assert!(completions[0].1.is_ok());
 }
@@ -235,7 +235,7 @@ fn test_request_rename() {
     assert_eq!(completions.len(), 1);
     assert_eq!(
         completions[0].0,
-        crate::presentation::constants::file_op::RENAME
+        crate::application::job_manager::file_op::RENAME
     );
     assert!(completions[0].1.is_ok());
 }
@@ -267,7 +267,7 @@ fn test_request_change_attributes() {
     assert_eq!(completions.len(), 1);
     assert_eq!(
         completions[0].0,
-        crate::presentation::constants::file_op::CHANGE_ATTRIBUTES
+        crate::application::job_manager::file_op::CHANGE_ATTRIBUTES
     );
     assert!(completions[0].1.is_ok());
 }
@@ -306,7 +306,7 @@ fn test_request_duplicate_item() {
     assert_eq!(completions.len(), 1);
     assert_eq!(
         completions[0].0,
-        crate::presentation::constants::file_op::DUPLICATE_ITEM
+        crate::application::job_manager::file_op::DUPLICATE_ITEM
     );
     assert!(completions[0].1.is_ok());
 }
@@ -338,7 +338,7 @@ fn test_request_compress_items() {
     assert_eq!(completions.len(), 1);
     assert_eq!(
         completions[0].0,
-        crate::presentation::constants::file_op::COMPRESS_ITEMS
+        crate::application::job_manager::file_op::COMPRESS_ITEMS
     );
     assert!(completions[0].1.is_ok());
 }
@@ -370,7 +370,7 @@ fn test_request_extract_items() {
     assert_eq!(completions.len(), 1);
     assert_eq!(
         completions[0].0,
-        crate::presentation::constants::file_op::EXTRACT_ITEMS
+        crate::application::job_manager::file_op::EXTRACT_ITEMS
     );
     assert!(completions[0].1.is_ok());
 }
@@ -600,19 +600,19 @@ fn test_error_notification_op_types_for_critical_ops() {
 
     assert_eq!(
         completions[0].0,
-        crate::presentation::constants::file_op::RENAME
+        crate::application::job_manager::file_op::RENAME
     );
     assert!(completions[0].1.is_err());
 
     assert_eq!(
         completions[1].0,
-        crate::presentation::constants::file_op::COPY_ITEMS
+        crate::application::job_manager::file_op::COPY_ITEMS
     );
     assert!(completions[1].1.is_err());
 
     assert_eq!(
         completions[2].0,
-        crate::presentation::constants::file_op::MOVE_ITEMS
+        crate::application::job_manager::file_op::MOVE_ITEMS
     );
     assert!(completions[2].1.is_err());
 }
@@ -628,7 +628,7 @@ fn test_cancellation_behavior() {
     }
     impl FileJob for SpinJob {
         fn op_type(&self) -> usize {
-            crate::presentation::constants::file_op::DELETE_ITEMS
+            crate::application::job_manager::file_op::DELETE_ITEMS
         }
         fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
             self.started.store(true, Ordering::SeqCst);

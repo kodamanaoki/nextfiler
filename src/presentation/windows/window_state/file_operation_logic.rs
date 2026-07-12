@@ -4,7 +4,7 @@ pub struct FileOperationLogic;
 
 impl FileOperationLogic {
     pub fn get_operation_name(op_type: usize) -> String {
-        use crate::presentation::constants::file_op as op;
+        use crate::application::job_manager::file_op as op;
         match op_type {
             op::CREATE_DIR => crate::fl!("toolbar-mkdir"),
             op::CREATE_FILE => crate::fl!("op-create-file"),
@@ -81,7 +81,7 @@ impl FileOperationLogic {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::presentation::constants::file_op as op;
+    use crate::application::job_manager::file_op as op;
 
     #[test]
     fn test_get_operation_name() {

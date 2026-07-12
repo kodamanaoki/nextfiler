@@ -60,32 +60,7 @@ pub mod id {
 // `presentation::windows::main_window::app_message` の `AppMessage` enum + 単一 `WM_APP_DISPATCH`
 // へ集約され、値の組み立ては同モジュールに一元化されている。
 
-pub mod file_op {
-    // JobManager の worker_loop が PostMessageW で送る操作種別
-    pub const CREATE_DIR: usize = 1;
-    pub const CREATE_FILE: usize = 2;
-    pub const RENAME: usize = 4;
-    pub const CHANGE_ATTRIBUTES: usize = 5;
-    pub const DELETE_ITEMS: usize = 6;
-    pub const COPY_ITEMS: usize = 7;
-    pub const MOVE_ITEMS: usize = 8;
-    pub const DUPLICATE_ITEM: usize = 9;
-    pub const COMPRESS_ITEMS: usize = 10;
-    pub const EXTRACT_ITEMS: usize = 11;
-    pub const UPDATE_TIMESTAMPS: usize = 12;
-    // list view のディレクトリ列挙ジョブ（Concurrent レーン）
-    pub const LIST_DIR: usize = 13;
-    // tree view の子要素展開ジョブ（Concurrent レーン）
-    pub const TREE_EXPAND: usize = 14;
-    // 可視範囲ロール解決ジョブ（Concurrent レーン）
-    pub const ROLE_RESOLVE: usize = 15;
-    // ごみ箱からの復元ジョブ（Undo の delete 逆操作。#541）
-    pub const RESTORE_ITEMS: usize = 16;
-    // ショートカット（.lnk）作成ジョブ（右ドラッグ／Ctrl+Shift D&D。#590）
-    pub const CREATE_SHORTCUTS: usize = 17;
-    // 列ヘッダー再ソートの背景ジョブ（#540 Phase 2b 経路B。Concurrent レーン）
-    pub const SORT: usize = 18;
-}
+// 操作種別定数（`file_op`）は #694 で定義元の `application::job_manager::file_op` へ移設した。
 
 pub mod time {
     use std::time::Duration;

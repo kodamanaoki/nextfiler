@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::thread;
 use std::time::SystemTime;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+
+use crate::infrastructure::com_scope::ComScope;
 
 mod jobs;
 pub use jobs::{
@@ -21,6 +21,42 @@ pub use jobs::{
     RenameJob, RestoreItemsJob, RoleResolveJob, SortJob, TreeExpansionJob, TreeExpansionProducer,
     UpdateTimestampsJob,
 };
+
+/// ウィンドウハンドルの application 境界表現。presentation 層の `HWND`（windows crate 型）を
+/// そのまま受け取ると application が Win32 に依存するため、入口でこの newtype に変換して渡す
+/// （変換は presentation 側の `From<HWND>` 実装が担う）。内部では即 `isize` として各ジョブへ運ぶ。
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct WindowHandle(pub isize);
+
+/// ジョブ完了通知 (`notify_complete`) に載せる操作種別。`JobManager` の各ジョブが自身の
+/// 種別を返し、UI（presentation）側は受信時にこの値で分岐する。定義元は種別を発行する
+/// application 側に置く。
+pub mod file_op {
+    // JobManager の各ジョブが完了通知で送る操作種別
+    pub const CREATE_DIR: usize = 1;
+    pub const CREATE_FILE: usize = 2;
+    pub const RENAME: usize = 4;
+    pub const CHANGE_ATTRIBUTES: usize = 5;
+    pub const DELETE_ITEMS: usize = 6;
+    pub const COPY_ITEMS: usize = 7;
+    pub const MOVE_ITEMS: usize = 8;
+    pub const DUPLICATE_ITEM: usize = 9;
+    pub const COMPRESS_ITEMS: usize = 10;
+    pub const EXTRACT_ITEMS: usize = 11;
+    pub const UPDATE_TIMESTAMPS: usize = 12;
+    // list view のディレクトリ列挙ジョブ（Concurrent レーン）
+    pub const LIST_DIR: usize = 13;
+    // tree view の子要素展開ジョブ（Concurrent レーン）
+    pub const TREE_EXPAND: usize = 14;
+    // 可視範囲ロール解決ジョブ（Concurrent レーン）
+    pub const ROLE_RESOLVE: usize = 15;
+    // ごみ箱からの復元ジョブ（Undo の delete 逆操作。#541）
+    pub const RESTORE_ITEMS: usize = 16;
+    // ショートカット（.lnk）作成ジョブ（右ドラッグ／Ctrl+Shift D&D。#590）
+    pub const CREATE_SHORTCUTS: usize = 17;
+    // 列ヘッダー再ソートの背景ジョブ（#540 Phase 2b 経路B。Concurrent レーン）
+    pub const SORT: usize = 18;
+}
 
 /// `srcs` と `names`（同順の表示名）を `(パス, 表示名, 出所 FS)` の項目列に組み立てる。
 /// 現状の呼び出し元は全項目が同一 FS のため `src_fs` を各項目に複製して付与する。
@@ -198,33 +234,6 @@ pub struct SortDoneCompletion {
 pub struct NoopSortDoneNotifier;
 impl SortDoneNotifier for NoopSortDoneNotifier {
     fn notify_sort_done(&self, _completion: SortDoneCompletion) {}
-}
-
-/// COM の初期化とクリーンアップを RAII で管理する構造体。
-///
-/// `CoInitializeEx` が `S_OK` または `S_FALSE`（同一スレッドで既に初期化済み）を返した
-/// 場合のみ Drop 時に `CoUninitialize` を呼び出す。
-/// `RPC_E_CHANGED_MODE` 等の失敗時は `CoUninitialize` を呼ばないため、
-/// COM 初期化カウントの不整合が生じない。
-struct ComScope {
-    initialized: bool,
-}
-
-impl ComScope {
-    fn new() -> Self {
-        let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-        Self { initialized }
-    }
-}
-
-impl Drop for ComScope {
-    fn drop(&mut self) {
-        if self.initialized {
-            unsafe {
-                CoUninitialize();
-            }
-        }
-    }
 }
 
 type CancellationTokenStore =
@@ -436,12 +445,12 @@ impl JobManager {
         &self,
         target_path: PathBuf,
         fs: Arc<dyn FileSystem>,
-        hwnd: Option<HWND>,
+        hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(CreateDirJob {
             path: target_path,
             fs,
-            hwnd: hwnd.map(|h| h.0 as isize),
+            hwnd: hwnd.map(|h| h.0),
         })))
     }
 
@@ -474,13 +483,13 @@ impl JobManager {
         target: PathBuf,
         new_name: String,
         fs: Arc<dyn FileSystem>,
-        hwnd: Option<HWND>,
+        hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(RenameJob {
             target,
             new_name,
             fs,
-            hwnd: hwnd.map(|h| h.0 as isize),
+            hwnd: hwnd.map(|h| h.0),
         })))
     }
 
@@ -502,7 +511,7 @@ impl JobManager {
         paths: Vec<PathBuf>,
         names: Vec<String>,
         fs: Arc<dyn FileSystem>,
-        hwnd: Option<HWND>,
+        hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
         if paths.is_empty() {
             return None;
@@ -511,7 +520,7 @@ impl JobManager {
             paths,
             names,
             fs,
-            hwnd: hwnd.map(|h| h.0 as isize),
+            hwnd: hwnd.map(|h| h.0),
         })))
     }
 
@@ -520,7 +529,7 @@ impl JobManager {
         &self,
         paths: Vec<PathBuf>,
         fs: Arc<dyn FileSystem>,
-        hwnd: Option<HWND>,
+        hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
         if paths.is_empty() {
             return None;
@@ -528,7 +537,7 @@ impl JobManager {
         Some(self.submit(Box::new(RestoreItemsJob {
             paths,
             fs,
-            hwnd: hwnd.map(|h| h.0 as isize),
+            hwnd: hwnd.map(|h| h.0),
         })))
     }
 
@@ -539,7 +548,7 @@ impl JobManager {
         src_fs: Arc<dyn FileSystem>,
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
-        hwnd: Option<HWND>,
+        hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
         if srcs.is_empty() {
             return None;
@@ -550,7 +559,7 @@ impl JobManager {
             items,
             dest: dst,
             dest_fs,
-            hwnd: hwnd.map(|h| h.0 as isize),
+            hwnd: hwnd.map(|h| h.0),
         })))
     }
 
@@ -561,7 +570,7 @@ impl JobManager {
         src_fs: Arc<dyn FileSystem>,
         dst: PathBuf,
         dest_fs: Arc<dyn FileSystem>,
-        hwnd: Option<HWND>,
+        hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
         if srcs.is_empty() {
             return None;
@@ -572,7 +581,7 @@ impl JobManager {
             items,
             dest: dst,
             dest_fs,
-            hwnd: hwnd.map(|h| h.0 as isize),
+            hwnd: hwnd.map(|h| h.0),
         })))
     }
 
@@ -582,14 +591,14 @@ impl JobManager {
         dest_dir: PathBuf,
         new_name: String,
         fs: Arc<dyn FileSystem>,
-        hwnd: Option<HWND>,
+        hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(DuplicateJob {
             source,
             dest_dir,
             new_name,
             fs,
-            hwnd: hwnd.map(|h| h.0 as isize),
+            hwnd: hwnd.map(|h| h.0),
         })))
     }
 
@@ -631,7 +640,7 @@ impl JobManager {
         modified: Option<SystemTime>,
         accessed: Option<SystemTime>,
         fs: Arc<dyn FileSystem>,
-        hwnd: Option<HWND>,
+        hwnd: Option<WindowHandle>,
     ) -> Option<JobId> {
         Some(self.submit(Box::new(UpdateTimestampsJob {
             path,
@@ -639,7 +648,7 @@ impl JobManager {
             modified,
             accessed,
             fs,
-            hwnd: hwnd.map(|h| h.0 as isize),
+            hwnd: hwnd.map(|h| h.0),
         })))
     }
 

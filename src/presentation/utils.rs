@@ -1,6 +1,17 @@
 //! プレゼンテーション層のユーティリティ
 
+use crate::application::job_manager::WindowHandle;
 use crate::domain::virtual_path::VirtualPath;
+use windows::Win32::Foundation::HWND;
+
+/// Win32 の `HWND` を application 境界の [`WindowHandle`] へ変換する。JobManager の
+/// `request_*` にウィンドウを渡す際、presentation 側でこの変換を通して windows crate 型を
+/// application へ露出させない（#694）。
+impl From<HWND> for WindowHandle {
+    fn from(hwnd: HWND) -> Self {
+        WindowHandle(hwnd.0 as isize)
+    }
+}
 
 /// ホームノードに流用する UsersFiles シェルフォルダーの parsing name（#656）。
 pub const HOME_PARSING_NAME: &str = "::{59031a47-3f72-44a7-89c5-5595fe6b30ee}";
