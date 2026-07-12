@@ -4,8 +4,10 @@ use crate::domain::file_system::{
     NativeTrackedTransfer, ProgressInfo, ShellActionFileSystem, TransferDest, TrashedItem,
     WritableFileSystem,
 };
+use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 pub mod archive;
@@ -100,6 +102,35 @@ impl FileSystem for LocalFileSystem {
 
     fn as_native_tracked_delete(&self) -> Option<&dyn NativeTrackedDelete> {
         Some(self)
+    }
+
+    fn as_watchable(&self) -> Option<&dyn WatchableFileSystem> {
+        Some(self)
+    }
+}
+
+impl WatchableFileSystem for LocalFileSystem {
+    /// ローカルフォルダーの非再帰監視を `ReadDirectoryChangesW`（[`DirectoryWatcher`]）で開始し、
+    /// 稼働ハンドルを [`DirectoryWatch`] として返す（#693）。監視ハンドルを開けない
+    /// （実体のないパス・アクセス不可）場合は Win32 エラーを [`AppError::Io`] へマップして返し、
+    /// 呼び出し側は監視なしへフォールバックする。
+    ///
+    /// [`DirectoryWatcher`]: crate::infrastructure::directory_watcher::DirectoryWatcher
+    fn watch(
+        &self,
+        path: &Path,
+        on_change: Box<dyn Fn() + Send + 'static>,
+        events: Option<Arc<Mutex<Vec<FsEvent>>>>,
+    ) -> Result<Box<dyn DirectoryWatch>, AppError> {
+        let watcher = crate::infrastructure::directory_watcher::DirectoryWatcher::new(
+            path, on_change, events,
+        )
+        .map_err(|e| {
+            AppError::Io(std::io::Error::other(format!(
+                "failed to watch directory {path:?}: {e}"
+            )))
+        })?;
+        Ok(Box::new(watcher))
     }
 }
 

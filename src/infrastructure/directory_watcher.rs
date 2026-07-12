@@ -25,6 +25,7 @@
 //!
 //! [`VirtualPath::Physical`]: crate::domain::virtual_path::VirtualPath::Physical
 
+use crate::domain::watcher::{DirectoryWatch, FsEvent};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -41,25 +42,6 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 use windows::core::PCWSTR;
-
-/// リスト差分更新（#548）の正規化済みファイルシステムイベント。監視ルート直下の **基底名**
-/// （非再帰監視なので相対名 = 直下の子の名前）を運ぶ。`Renamed` は監視スレッド側で
-/// `FILE_ACTION_RENAMED_OLD_NAME` + `RENAMED_NEW_NAME` をペアリングして 1 件に合成したもの。
-/// `Overflow` は `ReadDirectoryChangesW` のバッファ溢れ（情報欠落）で、受信側はフル再列挙へ
-/// フォールバックする。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum FsEvent {
-    /// エントリ追加。
-    Added(String),
-    /// エントリ削除。
-    Removed(String),
-    /// 既存エントリの内容変更（サイズ / 更新日時 / 属性）。
-    Modified(String),
-    /// リネーム（OLD/NEW ペアを 1 件に合成）。
-    Renamed { old_name: String, new_name: String },
-    /// バッファ溢れ。差分適用不能としてフル再列挙へフォールバックさせる。
-    Overflow,
-}
 
 /// 変更検知後、追加の変更をまとめるデバウンス窓（ミリ秒）。窓内に変更が続けば延長し、
 /// 落ち着いてから 1 回だけ通知する。大量変更（一括コピー/削除）や overflow を 1 回の
@@ -87,6 +69,9 @@ pub struct DirectoryWatcher {
 // スレッド安全。スレッドは生成時にハンドルの所有権を受け取り、内部で完結して解放する。
 unsafe impl Send for DirectoryWatcher {}
 unsafe impl Sync for DirectoryWatcher {}
+
+// 稼働ハンドルとしてケイパビリティ抽象へ接続する（#693）。停止処理は `Drop` が担う。
+impl DirectoryWatch for DirectoryWatcher {}
 
 impl DirectoryWatcher {
     /// `path` フォルダーの非再帰監視を開始する。変更検知時（デバウンス満了時）に `on_change`

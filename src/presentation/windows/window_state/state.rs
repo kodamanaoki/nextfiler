@@ -120,16 +120,15 @@ pub struct UIState {
 /// （refresh 等）を無駄に張り替えないための判定に使う。
 pub struct ActiveDirWatcher {
     pub path: std::path::PathBuf,
-    pub watcher: crate::infrastructure::directory_watcher::DirectoryWatcher,
+    pub watcher: Box<dyn crate::domain::watcher::DirectoryWatch>,
     /// 監視スレッドが蓄積する正規化済みファイルシステムイベント列 (#548)。`WM_APP_FS_CHANGED`
     /// 受信時に受信側がドレインし、リストへ差分適用する（Overflow ならフル再列挙へフォールバック）。
-    pub events:
-        std::sync::Arc<std::sync::Mutex<Vec<crate::infrastructure::directory_watcher::FsEvent>>>,
+    pub events: std::sync::Arc<std::sync::Mutex<Vec<crate::domain::watcher::FsEvent>>>,
     /// 表示フォルダーの **親ディレクトリ** の監視 (#552)。self-watcher は自分自身の削除/リネームを
     /// 報告しないため、親も監視して「変化あり」通知だけを飛ばす（`events=None`）。受信側は通知時に
     /// 表示フォルダーの存在を確認し、消えていれば最寄りの祖先へフォールバックする。親が無い
     /// （ドライブルート）場合や生成失敗時は `None`。
-    pub parent_watcher: Option<crate::infrastructure::directory_watcher::DirectoryWatcher>,
+    pub parent_watcher: Option<Box<dyn crate::domain::watcher::DirectoryWatch>>,
 }
 
 /// ツリーに張る非再帰監視群 (#537 / #549)。展開中のローカルディレクトリごとに watcher を持ち、
@@ -145,11 +144,10 @@ pub struct TreeWatch {
 /// 監視ルート = 親ディレクトリパスなので、`events` の各 [`FsEvent`] が運ぶ基底名はその直下の
 /// 子の名前に直接対応する。
 pub struct TreeNodeWatcher {
-    pub watcher: crate::infrastructure::directory_watcher::DirectoryWatcher,
+    pub watcher: Box<dyn crate::domain::watcher::DirectoryWatch>,
     /// 監視スレッドが蓄積する正規化済みファイルシステムイベント列 (#549)。`WM_APP_TREE_FS_CHANGED`
     /// 受信時に受信側がドレインし、子ノードへ差分適用する（Overflow ならフル再列挙へフォールバック）。
-    pub events:
-        std::sync::Arc<std::sync::Mutex<Vec<crate::infrastructure::directory_watcher::FsEvent>>>,
+    pub events: std::sync::Arc<std::sync::Mutex<Vec<crate::domain::watcher::FsEvent>>>,
 }
 
 pub struct WindowState {
