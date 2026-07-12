@@ -408,13 +408,16 @@ fn test_exclusive_queued_job_cancelled_before_run() {
     );
 
     // B の完了は OperationCancelled として通知されるべき（op_type で B を識別する）。
+    // エラー種別まで検証する: notifier は文字列で保持するため、Display 文字列を
+    // `AppError::OperationCancelled` のものと突き合わせる（他のエラーへの退行を捕捉）。
     let logs = completions.lock().unwrap();
     let b_completion = logs
         .iter()
         .find(|(op_type, _)| *op_type == crate::application::job_manager::file_op::CREATE_FILE);
-    assert!(
-        matches!(b_completion, Some((_, Err(_)))),
-        "キャンセルされた B の完了はエラー（OperationCancelled）で通知されるべき: {:?}",
+    assert_eq!(
+        b_completion.map(|(_, res)| res.clone()),
+        Some(Err(AppError::OperationCancelled.to_string())),
+        "キャンセルされた B の完了は OperationCancelled で通知されるべき: {:?}",
         *logs
     );
     drop(logs);
