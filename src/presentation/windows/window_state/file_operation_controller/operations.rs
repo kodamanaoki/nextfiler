@@ -1446,8 +1446,9 @@ impl FileOperationController {
             && let Err(e) = shell_fs.restore_items(&paths, Some(window.0 as isize))
         {
             let title = crate::fl!("error-title-with-op", opname = "restore");
-            crate::presentation::error_notification::ErrorPresenter::show_error(
+            crate::presentation::error_notification::ErrorPresenter::notify(
                 state.services.dialog_service.as_ref(),
+                state.ui.toast_manager.as_mut(),
                 Some(window),
                 &title,
                 &e,

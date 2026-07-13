@@ -641,10 +641,11 @@ impl PaneController {
         }
     }
 
-    fn show_navigation_error(state: &WindowState, window: HWND, error: &AppError) {
+    fn show_navigation_error(state: &mut WindowState, window: HWND, error: &AppError) {
         let title = crate::fl!("error-title-default");
-        crate::presentation::error_notification::ErrorPresenter::show_error(
+        crate::presentation::error_notification::ErrorPresenter::notify(
             state.services.dialog_service.as_ref(),
+            state.ui.toast_manager.as_mut(),
             Some(window),
             &title,
             error,
@@ -730,8 +731,9 @@ impl PaneController {
                     return;
                 }
                 let title = crate::fl!("error-title-default");
-                crate::presentation::error_notification::ErrorPresenter::show_error(
+                crate::presentation::error_notification::ErrorPresenter::notify(
                     state.services.dialog_service.as_ref(),
+                    state.ui.toast_manager.as_mut(),
                     Some(window),
                     &title,
                     &e,

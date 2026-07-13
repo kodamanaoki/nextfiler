@@ -290,8 +290,9 @@ pub unsafe fn handle(
         };
         if !state_ptr.is_null() {
             let state = unsafe { &mut *state_ptr };
-            crate::presentation::error_notification::ErrorPresenter::show_error(
+            crate::presentation::error_notification::ErrorPresenter::notify(
                 state.services.dialog_service.as_ref(),
+                state.ui.toast_manager.as_mut(),
                 Some(hwnd),
                 &title,
                 err,

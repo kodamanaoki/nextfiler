@@ -87,6 +87,28 @@ pub fn tr(message_id: &str) -> String {
     }
 }
 
+/// 実行時に決まるメッセージ ID を、名前付き引数を差し込んで解決する。`fl!` マクロはキーも引数名も
+/// コンパイル時リテラルを要求するため、`AppError` のようにバリアント→(キー, 引数) の写像を単一の
+/// データ源（`AppError::message_key()` / `AppError::message_args()`）へ集約したいケースで使う。
+/// 引数が空なら `tr` と同じく引数無し解決にフォールバックする。未初期化/lock 失敗時は ID を返す。
+pub fn tr_args(message_id: &str, args: &[(&str, String)]) -> String {
+    match LOADER.read() {
+        Ok(guard) => match guard.as_ref() {
+            Some(loader) => {
+                if args.is_empty() {
+                    loader.get(message_id)
+                } else {
+                    let map: std::collections::HashMap<&str, String> =
+                        args.iter().map(|(k, v)| (*k, v.clone())).collect();
+                    loader.get_args(message_id, map)
+                }
+            }
+            None => message_id.to_string(),
+        },
+        Err(_) => message_id.to_string(),
+    }
+}
+
 /// Helper macro to get localized string
 #[macro_export]
 macro_rules! fl {
