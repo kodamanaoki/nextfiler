@@ -1,500 +1,473 @@
-use crate::application::auth_service::AuthService;
+//! OneDrive（個人用 / Business）の [`GraphProvider`] 実装。
+//!
+//! Graph 双子の汎用 body は [`crate::infrastructure::graph_filesystem`] に集約され、
+//! ここは OneDrive 固有の差分（`/me/drive` ルート・3系統のパス分解・1drv.ms 共有
+//! リンク・`items/{id}` 正規化）だけを担う。`OneDriveFileSystem` は
+//! `GraphFileSystem<OneDriveProvider>` の型エイリアスで、既存の呼び出し元は不変。
+
 use crate::domain::error::AppError;
-use crate::domain::file_system::{
-    FileItem, FileSystem, ListingSink, ProgressInfo, WritableFileSystem,
-};
-use crate::infrastructure::async_utils::block_on_async;
+use crate::domain::file_system::{FileItem, FileType};
 use crate::infrastructure::graph_api_utils;
-use crate::infrastructure::transfer_utils::{
-    build_target_path, check_cancellation, notify_progress,
-};
-use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
+use crate::infrastructure::graph_api_utils::{GraphItem, GraphResponse};
+use crate::infrastructure::graph_filesystem::{GraphFileSystem, GraphProvider};
+use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
-
-pub mod api;
-pub(crate) mod download;
-pub(crate) mod upload;
-pub mod writer;
 
 #[cfg(test)]
 #[path = "onedrive_filesystem/tests.rs"]
 mod tests;
 
-pub use api::OneDriveType;
-
-pub struct OneDriveFileSystem {
-    auth_service: Arc<AuthService>,
-    client: reqwest::Client,
-    pub drive_type: OneDriveType,
-    base_url: String,
-    /// 共有リンク URL → 正規 webUrl のキャッシュ（BackSpace ナビゲーション用）
-    sharing_url_cache: std::sync::RwLock<std::collections::HashMap<String, String>>,
+/// OneDrive の種別（個人用 / Business 用）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OneDriveType {
+    /// 個人用 OneDrive (onedrive.live.com)
+    Personal,
+    /// OneDrive for Business (-my.sharepoint.com/personal/...)
+    Business,
 }
 
-impl OneDriveFileSystem {
-    pub fn new(auth_service: Arc<AuthService>, drive_type: OneDriveType) -> Self {
-        Self {
-            auth_service,
-            client: crate::infrastructure::http_client::new_client(),
-            drive_type,
-            base_url: "https://graph.microsoft.com/v1.0".to_string(),
-            sharing_url_cache: std::sync::RwLock::new(std::collections::HashMap::new()),
+/// OneDrive の [`GraphProvider`]。種別を保持する。
+pub struct OneDriveProvider {
+    pub drive_type: OneDriveType,
+}
+
+/// OneDrive のパス解決コンテキスト。`parse_onedrive_path` の結果に相当し、
+/// `items/{id}` 形式は canonical パスへ正規化済み。
+pub struct OneDriveCtx {
+    url_prefix: String,
+    item_path: String,
+}
+
+/// `OneDriveFileSystem` は Graph 双子汎用 body を OneDrive で単特殊化したもの。
+pub type OneDriveFileSystem = GraphFileSystem<OneDriveProvider>;
+
+#[derive(Deserialize, Debug)]
+struct GraphDriveItem {
+    id: String,
+    #[serde(rename = "webUrl")]
+    web_url: Option<String>,
+}
+
+/// OneDrive URL を `(url_prefix, item_path)` に分解する。
+fn parse_onedrive_path_impl(path: &Path) -> (String, String) {
+    let url_str = path.to_string_lossy();
+    if let Ok(parsed) = url::Url::parse(url_str.as_ref()) {
+        let host = parsed.host_str().unwrap_or("").to_string();
+        let segments: Vec<String> = parsed
+            .path_segments()
+            .map(|segs| {
+                segs.map(|s| {
+                    urlencoding::decode(s)
+                        .map(|c| c.into_owned())
+                        .unwrap_or_else(|_| s.to_string())
+                })
+                .filter(|s| !s.is_empty())
+                .collect()
+            })
+            .unwrap_or_default();
+
+        if host.contains("-my.sharepoint.com")
+            && segments.first().map(|s| s.as_str()) == Some("personal")
+        {
+            // Business OneDrive: /personal/{username}/{library}/{item...}
+            // segments[2] はドキュメントライブラリ名（"Documents"）でドライブルートに相当する。
+            // Graph API では /me/drive/root がこのライブラリルートに対応するため、
+            // url_prefix にライブラリ名まで含め、item_path はライブラリ以降のパスのみとする。
+            let url_prefix = if segments.len() >= 3 {
+                format!("https://{}/personal/{}/{}", host, segments[1], segments[2])
+            } else if segments.len() >= 2 {
+                format!("https://{}/personal/{}", host, segments[1])
+            } else {
+                format!("https://{}", host)
+            };
+            let item_path = if segments.len() > 3 {
+                segments[3..].join("/")
+            } else {
+                String::new()
+            };
+            (url_prefix, item_path)
+        } else if host.contains("-my.sharepoint.com") {
+            // ポータル URL (例: https://tenant-my.sharepoint.com/my) の場合、
+            // /my はブラウザのポータルパスであり実際のフォルダではないためルートとして扱う。
+            let portal_segments = ["my", "_layouts", "_api"];
+            let item_path = if segments
+                .first()
+                .map(|s| portal_segments.contains(&s.as_str()))
+                .unwrap_or(false)
+            {
+                segments[1..].join("/")
+            } else {
+                segments.join("/")
+            };
+            (format!("https://{}", host), item_path)
+        } else {
+            // Consumer OneDrive (onedrive.live.com)
+            // ブラウザの ?id= から展開されたパスは /personal/{user_id}/{items...} の形式になる。
+            // personal/{user_id} はドライブコンテナを表すため item_path から除外する。
+            let item_path = if segments.first().map(|s| s.as_str()) == Some("personal")
+                && segments.len() >= 2
+            {
+                segments[2..].join("/")
+            } else {
+                segments.join("/")
+            };
+            (format!("https://{}", host), item_path)
         }
+    } else {
+        (String::new(), String::new())
     }
+}
 
-    /// テスト用にベース URL を差し替える
-    pub fn with_base_url(mut self, url: &str) -> Self {
-        self.base_url = url.to_string();
-        self
+/// 共有リンクかどうかを判定する。
+fn is_sharing_url_impl(url_str: &str) -> bool {
+    // 個人用 OneDrive 短縮共有リンク（例: https://1drv.ms/f/c/...）
+    if url_str.contains("1drv.ms") {
+        return true;
     }
+    // OneDrive for Business 共有リンク: /:X:/g/ のセグメントを含む (例: /:f:/g/, /:fl:/g/)
+    url_str.contains("/:") && url_str.contains(":/g/")
+}
 
-    fn get_token(&self) -> Result<String, AppError> {
-        self.auth_service.get_access_token()
+/// 共有リンクを Graph API の shares エンドポイント用に base64url エンコードする。
+fn encode_sharing_url(url: &str) -> String {
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(url.as_bytes());
+    let encoded = encoded
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string();
+    format!("u!{}", encoded)
+}
+
+// ─── OneDrive 固有の具象メソッド ─────────────────────────────────────────
+
+impl GraphFileSystem<OneDriveProvider> {
+    /// 認証サービスと種別から OneDrive FS を構築する。
+    pub fn new(
+        auth_service: Arc<crate::application::auth_service::AuthService>,
+        drive_type: OneDriveType,
+    ) -> Self {
+        GraphFileSystem::with_provider(auth_service, OneDriveProvider { drive_type })
     }
 
     /// OneDrive URL を `(url_prefix, item_path)` に分解する。
-    fn parse_onedrive_path(path: &Path) -> (String, String) {
-        let url_str = path.to_string_lossy();
-        if let Ok(parsed) = url::Url::parse(url_str.as_ref()) {
-            let host = parsed.host_str().unwrap_or("").to_string();
-            let segments: Vec<String> = parsed
-                .path_segments()
-                .map(|segs| {
-                    segs.map(|s| {
-                        urlencoding::decode(s)
-                            .map(|c| c.into_owned())
-                            .unwrap_or_else(|_| s.to_string())
-                    })
-                    .filter(|s| !s.is_empty())
-                    .collect()
-                })
-                .unwrap_or_default();
+    pub fn parse_onedrive_path(path: &Path) -> (String, String) {
+        parse_onedrive_path_impl(path)
+    }
 
-            if host.contains("-my.sharepoint.com")
-                && segments.first().map(|s| s.as_str()) == Some("personal")
-            {
-                // Business OneDrive: /personal/{username}/{library}/{item...}
-                // segments[2] はドキュメントライブラリ名（"Documents"）でドライブルートに相当する。
-                // Graph API では /me/drive/root がこのライブラリルートに対応するため、
-                // url_prefix にライブラリ名まで含め、item_path はライブラリ以降のパスのみとする。
-                let url_prefix = if segments.len() >= 3 {
-                    format!("https://{}/personal/{}/{}", host, segments[1], segments[2])
-                } else if segments.len() >= 2 {
-                    format!("https://{}/personal/{}", host, segments[1])
-                } else {
-                    format!("https://{}", host)
-                };
-                let item_path = if segments.len() > 3 {
-                    segments[3..].join("/")
-                } else {
-                    String::new()
-                };
-                (url_prefix, item_path)
-            } else if host.contains("-my.sharepoint.com") {
-                // ポータル URL (例: https://tenant-my.sharepoint.com/my) の場合、
-                // /my はブラウザのポータルパスであり実際のフォルダではないためルートとして扱う。
-                let portal_segments = ["my", "_layouts", "_api"];
-                let item_path = if segments
-                    .first()
-                    .map(|s| portal_segments.contains(&s.as_str()))
-                    .unwrap_or(false)
-                {
-                    segments[1..].join("/")
-                } else {
-                    segments.join("/")
-                };
-                (format!("https://{}", host), item_path)
-            } else {
-                // Consumer OneDrive (onedrive.live.com)
-                // ブラウザの ?id= から展開されたパスは /personal/{user_id}/{items...} の形式になる。
-                // personal/{user_id} はドライブコンテナを表すため item_path から除外する。
-                let item_path = if segments.first().map(|s| s.as_str()) == Some("personal")
-                    && segments.len() >= 2
-                {
-                    segments[2..].join("/")
-                } else {
-                    segments.join("/")
-                };
-                (format!("https://{}", host), item_path)
-            }
-        } else {
-            (String::new(), String::new())
+    /// ドライブルートの webUrl を取得する（Business OneDrive のツリーノード URL 解決用）。
+    /// `GET /me/drive/root` → `webUrl` フィールドを返す。
+    pub async fn get_drive_root_url(&self) -> Result<String, AppError> {
+        #[derive(Deserialize)]
+        struct DriveRoot {
+            #[serde(rename = "webUrl")]
+            web_url: String,
         }
+
+        let token = self.get_token()?;
+        let url = format!("{}/me/drive/root", self.base_url);
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+        let response = graph_api_utils::check_graph_response(
+            response,
+            "Graph API error",
+            AppError::OneDriveError,
+        )
+        .await?;
+        let root: DriveRoot = response
+            .json()
+            .await
+            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+        Ok(root.web_url)
     }
 
-    /// 共有リンクかどうかを判定する。
-    fn is_sharing_url(url_str: &str) -> bool {
-        // 個人用 OneDrive 短縮共有リンク（例: https://1drv.ms/f/c/...）
-        if url_str.contains("1drv.ms") {
-            return true;
+    /// Graph API アイテム ID から OneDrive の正規 item_path (デコード済み) を解決する。
+    ///
+    /// `parentReference.path` の形式: "/drive/root:/Documents/Temp" または "/drive/root:" (ルート直下)
+    /// → "Documents/Temp" または "FolderName" を返す。
+    async fn resolve_item_id_to_canonical_path(&self, item_id: &str) -> Result<String, AppError> {
+        #[derive(serde::Deserialize)]
+        struct ItemMeta {
+            name: String,
+            #[serde(rename = "parentReference")]
+            parent_reference: Option<ParentRef>,
         }
-        // OneDrive for Business 共有リンク: /:X:/g/ のセグメントを含む (例: /:f:/g/, /:fl:/g/)
-        url_str.contains("/:") && url_str.contains(":/g/")
-    }
-}
-
-// ─── #53: FileSystem トレイト骨格 / #54-57: 各メソッド実装 ────────────────
-
-impl FileSystem for OneDriveFileSystem {
-    /// #54: ディレクトリ一覧取得（ページネーション対応）
-    fn list_directory(
-        &self,
-        path: &Path,
-        sink: &mut dyn ListingSink,
-        _cancel: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
-        let items = block_on_async(self.list_directory_async(path))??;
-        sink.push_batch(items);
-        Ok(())
-    }
-
-    /// #56: アイテム存在確認（404 = 存在しない）
-    fn exists(&self, path: &Path) -> bool {
-        block_on_async(self.exists_async(path))
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or(false)
-    }
-
-    fn list_drives(&self) -> Result<Vec<String>, AppError> {
-        Ok(vec![])
-    }
-
-    /// 共有リンクを正規 URL に解決する。
-    /// `list_sharing_url_async` で取得した webUrl をキャッシュから返す。
-    fn resolve_canonical_path(&self, path: &Path) -> Option<PathBuf> {
-        let url_str = path.to_string_lossy();
-        if !Self::is_sharing_url(url_str.as_ref()) {
-            return None;
+        #[derive(serde::Deserialize)]
+        struct ParentRef {
+            path: Option<String>,
         }
-        self.sharing_url_cache
-            .read()
-            .ok()
-            .and_then(|cache| cache.get(url_str.as_ref()).map(PathBuf::from))
-    }
 
-    /// #55: アイテムメタデータ取得
-    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        block_on_async(self.get_item_async(path))?
-    }
+        let token = self.get_token()?;
+        let url = format!("{}/me/drive/items/{}", self.base_url, item_id);
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+        let response = graph_api_utils::check_graph_response(
+            response,
+            "Graph API error",
+            AppError::OneDriveError,
+        )
+        .await?;
 
-    /// #57: ストリーミングダウンロード（バックグラウンドスレッド方式）
-    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-        download::open_read(self, path)
-    }
+        let meta: ItemMeta = response
+            .json()
+            .await
+            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
-    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
-        Some(self)
-    }
-}
-
-// ─── #58-64: WritableFileSystem 実装 ─────────────────────────────────────
-
-impl WritableFileSystem for OneDriveFileSystem {
-    // ─── #59 ──────────────────────────────────────────────────────────────
-    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
-        let name = parent_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
+        // "/drive/root:/Documents/Temp" → "Documents/Temp"
+        // "/drive/root:" → "" (ルート直下)
+        let parent_path = meta
+            .parent_reference
+            .and_then(|r| r.path)
+            .unwrap_or_default();
+        let relative_parent = parent_path
+            .strip_prefix("/drive/root:")
+            .unwrap_or("")
+            .trim_start_matches('/')
             .to_string();
-        let parent_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
-        block_on_async(self.create_dir_async(parent_dir, &name))?
-            .map(|()| parent_path.to_path_buf())
-    }
 
-    // ─── #60 ──────────────────────────────────────────────────────────────
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
-        block_on_async(self.create_file_async(parent_path, base_name))?
-    }
+        // パーセントデコードしてデコード済み item_path を返す
+        let decoded_parent = urlencoding::decode(&relative_parent)
+            .map(|s| s.into_owned())
+            .unwrap_or(relative_parent);
+        let decoded_name = urlencoding::decode(&meta.name)
+            .map(|s| s.into_owned())
+            .unwrap_or(meta.name);
 
-    // ─── #58 ──────────────────────────────────────────────────────────────
-    fn open_write(
-        &self,
-        path: &Path,
-        size_hint: Option<u64>,
-        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-        cancellation_token: Option<Arc<AtomicBool>>,
-    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
-        let (_, item_path) = Self::parse_onedrive_path(path);
-
-        if item_path.is_empty() {
-            return Err(AppError::OneDriveError(
-                "Cannot write file content to drive root".to_string(),
-            ));
+        if decoded_parent.is_empty() {
+            Ok(decoded_name)
+        } else {
+            Ok(format!("{}/{}", decoded_parent, decoded_name))
         }
+    }
 
-        let content_url = format!(
-            "{}/me/drive/root:/{}:/content",
-            self.base_url,
-            graph_api_utils::encode_item_path_for_api(&item_path)
-        );
+    /// 共有リンクを解決してフォルダ内容を一覧する。
+    async fn list_sharing_url_async(&self, sharing_url: &str) -> Result<Vec<FileItem>, AppError> {
+        let share_id = encode_sharing_url(sharing_url);
+        let token = self.get_token()?;
 
-        // 4 MB 以下はシンプル PUT、それ以外（またはサイズ不明）はアップロードセッション
-        let use_session = size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
+        // 共有アイテムのメタデータ（webUrl 等）を取得する
+        let item_url = format!("{}/shares/{}/driveItem", self.base_url, share_id);
+        let response = self
+            .client
+            .get(&item_url)
+            .bearer_auth(&token)
+            .send()
+            .await
+            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+        let response = graph_api_utils::check_graph_response(
+            response,
+            "Graph API error",
+            AppError::OneDriveError,
+        )
+        .await?;
 
-        if !use_session {
-            // トークンは同期的に取得し、バックグラウンドタスクへ渡す。
-            // これにより Write トレイト実装内での block_on_async が不要になる。
-            let access_token = self
-                .auth_service
-                .get_access_token()
-                .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+        let shared_item: GraphDriveItem = response
+            .json()
+            .await
+            .map_err(|e| AppError::OneDriveError(e.to_string()))?;
 
-            let (bytes_tx, bytes_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
-            let (result_tx, result_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
+        let item_id = shared_item.id;
 
-            let task_future = upload::background_simple_put_task(
-                bytes_rx,
-                result_tx,
-                self.client.clone(),
-                access_token,
-                content_url,
-            );
+        // webUrl から url_prefix と item_path を導出してナビゲーション用パスを構築する
+        let folder_web_url = shared_item
+            .web_url
+            .ok_or_else(|| AppError::OneDriveError("Shared item has no webUrl".to_string()))?;
 
-            let owned_runtime = match tokio::runtime::Handle::try_current() {
-                Ok(handle) => {
-                    handle.spawn(task_future);
-                    None
+        // 個人用 OneDrive (1drv.ms) の場合:
+        // webUrl は様々な形式（?id={resid} 等）になりうるため、アイテム ID から正規パスを解決する。
+        // /shares/{id}/driveItem/children は consumer OneDrive では空リストを返す場合があるため、
+        // /me/drive/items/{id}/children を使用する。
+        let (canonical_url, children_url) = if sharing_url.contains("1drv.ms") {
+            let canonical = match self.resolve_item_id_to_canonical_path(&item_id).await {
+                Ok(path) => {
+                    // path = "Documents/SomeFolder" (ドライブルート相対)
+                    graph_api_utils::build_graph_url("https://onedrive.live.com", &path)
                 }
                 Err(_) => {
-                    let rt = tokio::runtime::Builder::new_multi_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
-                    rt.spawn(task_future);
-                    Some(rt)
+                    // フォールバック: items/{id} 形式（BackSpace は機能しないが一覧は表示される）
+                    format!("https://onedrive.live.com/items/{}", item_id)
                 }
             };
-
-            return Ok(Box::new(writer::OneDriveWriter {
-                mode: writer::OneDriveUploadMode::SimplePut {
-                    buffer: Vec::new(),
-                    tx: Some(bytes_tx),
-                    result_rx: Some(result_rx),
-                    _runtime: owned_runtime,
-                },
-            }));
-        }
-
-        let upload_url = block_on_async(async {
-            upload::create_upload_session(&self.client, &self.auth_service, &content_url)
-                .await
-                .map_err(AppError::Io)
-        })
-        .and_then(|r| r)?;
-
-        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
-        let (result_tx, result_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
-        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
-
-        let client = self.client.clone();
-        let task_future = upload::background_upload_task(
-            rx,
-            result_tx,
-            ack_tx,
-            client,
-            upload_url,
-            size_hint,
-            progress_callback,
-            cancellation_token,
-        );
-
-        let owned_runtime = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle.spawn(task_future);
-                None
-            }
-            Err(_) => {
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
-                rt.spawn(task_future);
-                Some(rt)
-            }
+            let children = format!("{}/me/drive/items/{}/children", self.base_url, item_id);
+            (canonical, children)
+        } else {
+            let children = format!("{}/shares/{}/driveItem/children", self.base_url, share_id);
+            (folder_web_url, children)
         };
 
-        Ok(Box::new(writer::OneDriveWriter {
-            mode: writer::OneDriveUploadMode::UploadSession {
-                chunk_buf: Vec::new(),
-                tx: Some(tx),
-                ack_rx,
-                result_rx,
-                _runtime: owned_runtime,
-            },
-        }))
-    }
+        // 共有リンク → 正規 URL のマッピングをキャッシュする（BackSpace ナビゲーション用）
+        if let Ok(mut cache) = self.sharing_url_cache.write() {
+            cache.insert(sharing_url.to_string(), canonical_url.clone());
+        }
 
-    // ─── #61 ──────────────────────────────────────────────────────────────
-    fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
-        block_on_async(self.rename_async(target, new_name))?
-    }
+        let (url_prefix, item_path) = {
+            let p = PathBuf::from(&canonical_url);
+            parse_onedrive_path_impl(&p)
+        };
 
-    // ─── #62 ──────────────────────────────────────────────────────────────
-    fn delete_items(
-        &self,
-        paths: &[PathBuf],
-        // OneDrive は paths から file_name() で実名を導けるため names は使わない（#467）
-        _names: Option<&[String]>,
-        _owner: Option<isize>,
-        _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        block_on_async(async {
-            let token = self.get_token()?;
+        let mut items = Vec::new();
 
-            for path in paths {
-                let (_, item_path) = Self::parse_onedrive_path(path);
-                let url = if item_path.is_empty() {
-                    format!("{}/me/drive/root", self.base_url)
+        // 親ディレクトリ (..) エントリを追加する
+        let parent_item_path = match item_path.rfind('/') {
+            Some(pos) => item_path[..pos].to_string(),
+            None => String::new(),
+        };
+        let parent_url = graph_api_utils::build_graph_url(&url_prefix, &parent_item_path);
+        items.push(FileItem::new(
+            "..".to_string(),
+            PathBuf::from(parent_url),
+            FileType::ParentDir,
+            0,
+            None,
+            0,
+        ));
+
+        // 子アイテムを取得する
+        let mut next_url: Option<String> = Some(children_url);
+        while let Some(url) = next_url.take() {
+            let response = self
+                .client
+                .get(&url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+            let response = graph_api_utils::check_graph_response(
+                response,
+                "Graph API error",
+                AppError::OneDriveError,
+            )
+            .await?;
+
+            let json: GraphResponse<GraphItem> = response
+                .json()
+                .await
+                .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+
+            for gi in json.value {
+                let file_type = if gi.folder.is_some() {
+                    FileType::Directory
                 } else {
-                    format!(
-                        "{}/me/drive/root:/{}",
-                        self.base_url,
-                        graph_api_utils::encode_item_path_for_api(&item_path)
-                    )
+                    FileType::File
                 };
 
-                let response = self
-                    .client
-                    .delete(&url)
-                    .bearer_auth(token.clone())
-                    .send()
-                    .await
-                    .map_err(|e| AppError::OneDriveError(e.to_string()))?;
+                let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
+                    .ok()
+                    .map(SystemTime::from);
 
-                if !response.status().is_success() {
-                    let err_body = response.text().await.unwrap_or_default();
-                    log::error!("Failed to delete {}: {}", path.display(), err_body);
-                }
+                // webUrl があればそれをパスとして使用し、なければ親パスから構築する
+                let child_path = if let Some(web_url) = gi.web_url {
+                    PathBuf::from(web_url)
+                } else {
+                    let new_item_path = format!("{}/{}", item_path, gi.name);
+                    PathBuf::from(graph_api_utils::build_graph_url(
+                        &url_prefix,
+                        &new_item_path,
+                    ))
+                };
+
+                items.push(FileItem::new(
+                    gi.name,
+                    child_path,
+                    file_type,
+                    gi.size,
+                    last_modified,
+                    0,
+                ));
             }
-            Ok(())
-        })?
+
+            next_url = json.next_link;
+        }
+
+        Ok(items)
+    }
+}
+
+// ─── GraphProvider 実装 ──────────────────────────────────────────────────
+
+impl GraphProvider for OneDriveProvider {
+    type Ctx = OneDriveCtx;
+
+    const SERVICE_NAME: &'static str = "OneDrive";
+
+    fn make_error(msg: String) -> AppError {
+        AppError::OneDriveError(msg)
     }
 
-    // ─── #63 ──────────────────────────────────────────────────────────────
-    fn copy_items(
+    fn should_refresh_on_unauthorized() -> bool {
+        false
+    }
+
+    fn is_sharing_url(url: &str) -> bool {
+        is_sharing_url_impl(url)
+    }
+
+    // trait は `block_on_async` の Send 制約のため `-> impl Future + Send` で宣言する。
+    // impl 側は `async fn` で書けば Send は自動検証され、記述も簡潔になる。
+    async fn resolve_context(
         &self,
-        srcs: &[PathBuf],
-        _names: Option<&[String]>,
-        dest: &Path,
-        _owner: Option<isize>,
-        conflict: &mut crate::domain::job_ui::ConflictResolver,
-        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        use crate::domain::job_ui::ConflictResolution;
+        fs: &GraphFileSystem<Self>,
+        path: &Path,
+    ) -> Result<Self::Ctx, AppError> {
+        let (url_prefix, item_path) = parse_onedrive_path_impl(path);
 
-        let total = srcs.len();
+        // items/{id} 形式: viewid ベースのアクセス。
+        // アイテム ID から正規パスを解決し、通常のパスベース処理へ移行する。
+        if let Some(item_id) = item_path.strip_prefix("items/") {
+            let canonical = fs.resolve_item_id_to_canonical_path(item_id).await?;
+            return Ok(OneDriveCtx {
+                url_prefix: "https://onedrive.live.com".to_string(),
+                item_path: canonical,
+            });
+        }
 
-        block_on_async(async {
-            for (i, src) in srcs.iter().enumerate() {
-                check_cancellation(cancellation_token)?;
-
-                let item_name = src
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-
-                let target_path = build_target_path(dest, &item_name);
-
-                if self.exists_async(&target_path).await.unwrap_or(false) {
-                    match conflict.resolve(&item_name) {
-                        ConflictResolution::Overwrite => {}
-                        ConflictResolution::Skip => continue,
-                        ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
-                    }
-                }
-
-                self.copy_item_async(
-                    src,
-                    dest,
-                    None,
-                    progress_callback,
-                    cancellation_token,
-                    total,
-                    i,
-                )
-                .await?;
-            }
-            Ok(())
-        })?
+        Ok(OneDriveCtx {
+            url_prefix,
+            item_path,
+        })
     }
 
-    // ─── #64 ──────────────────────────────────────────────────────────────
-    fn move_items(
-        &self,
-        srcs: &[PathBuf],
-        _names: Option<&[String]>,
-        dest: &Path,
-        _owner: Option<isize>,
-        conflict: &mut crate::domain::job_ui::ConflictResolver,
-        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
-        use crate::domain::job_ui::ConflictResolution;
-
-        let total = srcs.len();
-
-        block_on_async(async {
-            for (i, src) in srcs.iter().enumerate() {
-                check_cancellation(cancellation_token)?;
-
-                let item_name = src
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-
-                let target_path = build_target_path(dest, &item_name);
-
-                if self.exists_async(&target_path).await.unwrap_or(false) {
-                    match conflict.resolve(&item_name) {
-                        ConflictResolution::Overwrite => {}
-                        ConflictResolution::Skip => continue,
-                        ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
-                    }
-                }
-
-                notify_progress(progress_callback, total, i, 1, 0, item_name.clone());
-
-                self.move_item_async(src, dest).await?;
-
-                notify_progress(progress_callback, total, i + 1, 1, 1, item_name);
-            }
-            Ok(())
-        })?
+    fn item_path(ctx: &Self::Ctx) -> &str {
+        &ctx.item_path
     }
 
-    fn duplicate_item(
-        &self,
-        src: &Path,
-        // 階層パスのため複製先は `src.parent()` から導出する（`dest_dir` は不要）。
-        _dest_dir: &Path,
-        new_name: &str,
-        _owner: Option<isize>,
-    ) -> Result<(), AppError> {
-        let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
-        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name), None, None, 1, 0))?
+    fn content_root(fs: &GraphFileSystem<Self>, _ctx: &Self::Ctx) -> String {
+        format!("{}/me/drive", fs.base_url)
     }
 
-    fn update_timestamps(
-        &self,
-        _path: &Path,
-        _created: Option<SystemTime>,
-        _modified: Option<SystemTime>,
-        _accessed: Option<SystemTime>,
-        _owner: Option<isize>,
-    ) -> Result<(), AppError> {
-        Err(AppError::Unsupported)
+    fn build_result_path(ctx: &Self::Ctx, item_path: &str) -> PathBuf {
+        PathBuf::from(graph_api_utils::build_graph_url(&ctx.url_prefix, item_path))
     }
 
-    fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
-        Err(AppError::Unsupported)
+    async fn dest_parent_reference(
+        fs: &GraphFileSystem<Self>,
+        _src_ctx: &Self::Ctx,
+        dest_ctx: &Self::Ctx,
+    ) -> Result<serde_json::Value, AppError> {
+        let content_root = Self::content_root(fs, dest_ctx);
+        let dest_id = fs
+            .resolve_item_id(&content_root, &dest_ctx.item_path)
+            .await?;
+        Ok(serde_json::json!({ "parentReference": { "id": dest_id } }))
+    }
+
+    async fn list_sharing_url(
+        fs: &GraphFileSystem<Self>,
+        url: &str,
+    ) -> Result<Vec<FileItem>, AppError> {
+        fs.list_sharing_url_async(url).await
     }
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 /// 4 MB 以下のファイルを一括 PUT でアップロードする。
-pub(super) async fn do_simple_put(
+pub(crate) async fn do_simple_put(
     client: &reqwest::Client,
     token: &str,
     url: &str,
@@ -25,7 +25,7 @@ pub(super) async fn do_simple_put(
             .await
             .unwrap_or_else(|e| format!("(failed to read response body: {})", e));
         return Err(std::io::Error::other(format!(
-            "Failed to upload to OneDrive: {}",
+            "Failed to upload to Graph drive: {}",
             err
         )));
     }
@@ -33,7 +33,7 @@ pub(super) async fn do_simple_put(
 }
 
 /// Graph API のレジュームアップロードセッションを作成して uploadUrl を返す。
-pub(super) async fn create_upload_session(
+pub(crate) async fn create_upload_session(
     client: &reqwest::Client,
     auth_service: &AuthService,
     content_url: &str,
@@ -84,7 +84,7 @@ pub(super) async fn create_upload_session(
 
 /// バックグラウンドで 4 MB 以下のファイルを一括 PUT するタスク。
 /// `rx` から受信したバイト列を `do_simple_put` で送信し、結果を `result_tx` で返す。
-pub(super) async fn background_simple_put_task(
+pub(crate) async fn background_simple_put_task(
     rx: tokio::sync::oneshot::Receiver<Vec<u8>>,
     result_tx: std::sync::mpsc::Sender<std::io::Result<()>>,
     client: reqwest::Client,
@@ -100,7 +100,7 @@ pub(super) async fn background_simple_put_task(
 
 /// バックグラウンドで Graph API のアップロードセッションへチャンクを送信するタスク。
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn background_upload_task(
+pub(crate) async fn background_upload_task(
     rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
     result_tx: std::sync::mpsc::Sender<std::io::Result<()>>,
     ack_tx: std::sync::mpsc::Sender<()>,
