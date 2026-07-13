@@ -197,20 +197,6 @@ pub trait FileSystem: Send + Sync {
         None
     }
 
-    /// ネイティブ転送（OS レベルの copy/move）で「実際に作られた宛先」と上書き有無を
-    /// 捕捉できる FS を返す。Undo 基盤（#560）が逆操作対象の宛先を正確に知るために使う。
-    /// 既定 `None`（捕捉不可＝そのコピー/移動は Undo 対象外）。ローカル FS のみ Some を返す。
-    fn as_native_tracked_transfer(&self) -> Option<&dyn NativeTrackedTransfer> {
-        None
-    }
-
-    /// 削除時に「ごみ箱内に作られた新パス」を捕捉できる FS を返す。Delete の Undo
-    /// （ごみ箱からの復元, #563）が復元対象のシェルパスを知るために使う。既定 `None`
-    /// （捕捉不可＝その削除は Undo 対象外）。ごみ箱を持つローカル FS のみ Some を返す。
-    fn as_native_tracked_delete(&self) -> Option<&dyn NativeTrackedDelete> {
-        None
-    }
-
     /// フォルダーの外部変更を監視できる FS を返す（#693）。監視の受け皿（ケイパビリティ）で、
     /// presentation はこれ経由で監視を張る（Win32 watcher への直接依存を排除）。既定 `None`
     /// （監視不可＝呼び出し側は監視なしへフォールバック）。ローカル FS のみ Some を返し、
@@ -231,6 +217,10 @@ pub trait FileSystem: Send + Sync {
 /// `src` は出所のトップレベルパス、`dest` は OS が実際に作成した宛先パス
 /// （競合で自動リネームされた場合はリネーム後の実パス）。`overwrote` は既存ファイルを
 /// 上書きしたか（上書きが起きた操作は逆操作で旧内容を失うため Undo 対象外。#576）。
+///
+/// [`WritableFileSystem::copy_items`] / [`move_items`](WritableFileSystem::move_items) が
+/// トップレベル項目ごとに返す。実宛先を捕捉できない FS（クラウド等）は空 `Vec` を返し、
+/// 呼び出し側はそれを非可逆（Undo 対象外）として扱う。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferDest {
     pub src: PathBuf,
@@ -238,55 +228,14 @@ pub struct TransferDest {
     pub overwrote: bool,
 }
 
-/// ネイティブ転送の実宛先を捕捉できる FS の能力（#560）。
-///
-/// `copy_items` / `move_items` と同じ操作を行いつつ、トップレベル項目ごとに実際の宛先と
-/// 上書き有無（[`TransferDest`]）を返す。Undo 基盤がこの結果から逆操作（宛先の削除/戻し）を
-/// 構築する。競合（同名宛先）は OS のネイティブ確認（置換/スキップ/比較）とフォルダーマージに
-/// 委ねる（Explorer 準拠, #576）。引数の意味は [`WritableFileSystem::copy_items`] と同じ。
-pub trait NativeTrackedTransfer: Send + Sync {
-    fn copy_items_tracked(
-        &self,
-        srcs: &[PathBuf],
-        names: Option<&[String]>,
-        dest: &Path,
-        owner: Option<isize>,
-        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<Vec<TransferDest>, AppError>;
-
-    fn move_items_tracked(
-        &self,
-        srcs: &[PathBuf],
-        names: Option<&[String]>,
-        dest: &Path,
-        owner: Option<isize>,
-        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<Vec<TransferDest>, AppError>;
-}
-
-/// 削除時にごみ箱内の新パスを捕捉できる FS の能力（#563）。
-///
-/// `delete_items` と同じ削除を行いつつ、トップレベル項目ごとに `(元パス, ごみ箱内パス)` を
-/// 返す。Delete の Undo 基盤がこの結果からごみ箱内シェルパスへ `restore_items`（undelete
-/// verb）を実行する。元パスでは復元できない（消えているため）ので、捕捉したごみ箱内パスが
-/// 復元の鍵になる。引数の意味は [`WritableFileSystem::delete_items`] と同じ。
-pub trait NativeTrackedDelete: Send + Sync {
-    fn delete_items_tracked(
-        &self,
-        paths: &[PathBuf],
-        names: Option<&[String]>,
-        owner: Option<isize>,
-        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<Vec<TrashedItem>, AppError>;
-}
-
 /// 削除でごみ箱に送られたトップレベル項目 1 件の捕捉結果（#563）。
 ///
 /// `src` は削除した元パス（Redo の再削除・進捗表示に使う）、`trash` は OS がごみ箱内に
 /// 作成したシェルパス（Undo の復元に使う。`restore_items` が再パースできる形式）。
+///
+/// [`WritableFileSystem::delete_items`] がトップレベル項目ごとに返す。ごみ箱内パスを
+/// 捕捉できない FS（クラウド等）は空 `Vec` を返し、呼び出し側はそれを非可逆
+/// （Undo 対象外）として扱う。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashedItem {
     pub src: PathBuf,
@@ -365,6 +314,10 @@ pub trait WritableFileSystem: Send + Sync {
     /// 出す名前として使う。階層パスの FS は `paths` から `file_name()` で実名を導けるため無視
     /// してよいが、Google Drive はフラットな `gdrive://{id}` パスから実名を復元できないため、
     /// 選択時点で保持していた実名をここで受け取り進捗に表示する（#467）。
+    ///
+    /// 削除したトップレベル項目ごとに `(元パス, ごみ箱内パス)`（[`TrashedItem`]）を返す。ごみ箱内
+    /// パスは Delete の Undo（復元）の鍵になる（#563）。ごみ箱内パスを捕捉できない FS（恒久削除・
+    /// クラウド等）は空 `Vec` を返し、呼び出し側はその削除を非可逆（Undo 対象外）として扱う。
     fn delete_items(
         &self,
         paths: &[PathBuf],
@@ -372,7 +325,7 @@ pub trait WritableFileSystem: Send + Sync {
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError>;
+    ) -> Result<Vec<TrashedItem>, AppError>;
 
     /// batch copy
     ///
@@ -382,6 +335,11 @@ pub trait WritableFileSystem: Send + Sync {
     /// `ConflictResolver` を注入することで、「すべて上書き/スキップ」状態をジョブ横断で共有する。
     ///
     /// `names` は `srcs` と同順の表示名。意味は [`delete_items`](Self::delete_items) と同じ（#467）。
+    ///
+    /// コピーしたトップレベル項目ごとに実宛先と上書き有無（[`TransferDest`]）を返す。Undo 基盤が
+    /// この結果から逆操作（宛先の削除）を構築する（#560）。競合（同名宛先）は OS のネイティブ確認
+    /// （置換/スキップ/比較）とフォルダーマージに委ねる（Explorer 準拠, #576）。実宛先を捕捉できない
+    /// FS（クラウド等）は空 `Vec` を返し、呼び出し側はそのコピーを非可逆（Undo 対象外）として扱う。
     #[allow(clippy::too_many_arguments)]
     fn copy_items(
         &self,
@@ -392,11 +350,11 @@ pub trait WritableFileSystem: Send + Sync {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError>;
+    ) -> Result<Vec<TransferDest>, AppError>;
 
     /// batch move
     ///
-    /// 引数の意味は [`copy_items`](Self::copy_items) と同じ。
+    /// 引数・戻り値の意味は [`copy_items`](Self::copy_items) と同じ。
     #[allow(clippy::too_many_arguments)]
     fn move_items(
         &self,
@@ -407,7 +365,7 @@ pub trait WritableFileSystem: Send + Sync {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError>;
+    ) -> Result<Vec<TransferDest>, AppError>;
 
     /// duplicate item
     ///

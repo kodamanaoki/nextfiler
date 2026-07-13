@@ -1,8 +1,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CompressibleFileSystem, FileItem, FileSystem, ListingSink, NativeTrackedDelete,
-    NativeTrackedTransfer, ProgressInfo, ShellActionFileSystem, TransferDest, TrashedItem,
-    WritableFileSystem,
+    CompressibleFileSystem, FileItem, FileSystem, ListingSink, ProgressInfo, ShellActionFileSystem,
+    TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::watcher::{DirectoryWatch, FsEvent, WatchableFileSystem};
 use std::path::{Path, PathBuf};
@@ -96,14 +95,6 @@ impl FileSystem for LocalFileSystem {
         Some(self)
     }
 
-    fn as_native_tracked_transfer(&self) -> Option<&dyn NativeTrackedTransfer> {
-        Some(self)
-    }
-
-    fn as_native_tracked_delete(&self) -> Option<&dyn NativeTrackedDelete> {
-        Some(self)
-    }
-
     fn as_watchable(&self) -> Option<&dyn WatchableFileSystem> {
         Some(self)
     }
@@ -152,47 +143,6 @@ impl ShellActionFileSystem for LocalFileSystem {
     }
 }
 
-impl NativeTrackedTransfer for LocalFileSystem {
-    fn copy_items_tracked(
-        &self,
-        srcs: &[PathBuf],
-        // ローカル FS は paths から file_name() で実名を導けるため names は使わない（#467）
-        _names: Option<&[String]>,
-        dest: &Path,
-        owner: Option<isize>,
-        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        cancellation_token: Option<&AtomicBool>,
-    ) -> Result<Vec<TransferDest>, AppError> {
-        transfer::copy_items_tracked(srcs, dest, owner, progress_callback, cancellation_token)
-    }
-
-    fn move_items_tracked(
-        &self,
-        srcs: &[PathBuf],
-        _names: Option<&[String]>,
-        dest: &Path,
-        owner: Option<isize>,
-        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        cancellation_token: Option<&AtomicBool>,
-    ) -> Result<Vec<TransferDest>, AppError> {
-        transfer::move_items_tracked(srcs, dest, owner, progress_callback, cancellation_token)
-    }
-}
-
-impl NativeTrackedDelete for LocalFileSystem {
-    fn delete_items_tracked(
-        &self,
-        paths: &[PathBuf],
-        // ローカル FS は paths から file_name() で実名を導けるため names は使わない（#467）
-        _names: Option<&[String]>,
-        owner: Option<isize>,
-        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
-        cancellation_token: Option<&AtomicBool>,
-    ) -> Result<Vec<TrashedItem>, AppError> {
-        crud::delete_items_tracked(paths, owner, progress_callback, cancellation_token)
-    }
-}
-
 impl WritableFileSystem for LocalFileSystem {
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         crud::set_attributes(path, attributes)
@@ -218,7 +168,7 @@ impl WritableFileSystem for LocalFileSystem {
         owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TrashedItem>, AppError> {
         delete_items_with_logging(paths, owner, progress_callback, cancellation_token)
     }
 
@@ -232,7 +182,7 @@ impl WritableFileSystem for LocalFileSystem {
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
         copy_items_with_logging(srcs, dest, owner, progress_callback, cancellation_token)
     }
 
@@ -245,7 +195,7 @@ impl WritableFileSystem for LocalFileSystem {
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
         move_items_with_logging(srcs, dest, owner, progress_callback, cancellation_token)
     }
 
@@ -336,12 +286,12 @@ fn delete_items_with_logging(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), AppError> {
+) -> Result<Vec<TrashedItem>, AppError> {
     log::info!("LocalFileSystem::delete_items: paths={:?}", paths);
     match crud::delete_items(paths, owner, progress_callback, cancellation_token) {
-        Ok(_) => {
+        Ok(trashed) => {
             log::info!("LocalFileSystem::delete_items: Success");
-            Ok(())
+            Ok(trashed)
         }
         Err(e) => {
             log::error!("LocalFileSystem::delete_items: Failed - {}", e);
@@ -356,16 +306,16 @@ fn copy_items_with_logging(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), AppError> {
+) -> Result<Vec<TransferDest>, AppError> {
     log::info!(
         "LocalFileSystem::copy_items: srcs={:?}, dest={:?}",
         srcs,
         dest
     );
     match transfer::copy_items(srcs, dest, owner, progress_callback, cancellation_token) {
-        Ok(_) => {
+        Ok(dests) => {
             log::info!("LocalFileSystem::copy_items: Success");
-            Ok(())
+            Ok(dests)
         }
         Err(e) => {
             log::error!("LocalFileSystem::copy_items: Failed - {}", e);
@@ -380,16 +330,16 @@ fn move_items_with_logging(
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), AppError> {
+) -> Result<Vec<TransferDest>, AppError> {
     log::info!(
         "LocalFileSystem::move_items: srcs={:?}, dest={:?}",
         srcs,
         dest
     );
     match transfer::move_items(srcs, dest, owner, progress_callback, cancellation_token) {
-        Ok(_) => {
+        Ok(dests) => {
             log::info!("LocalFileSystem::move_items: Success");
-            Ok(())
+            Ok(dests)
         }
         Err(e) => {
             log::error!("LocalFileSystem::move_items: Failed - {}", e);

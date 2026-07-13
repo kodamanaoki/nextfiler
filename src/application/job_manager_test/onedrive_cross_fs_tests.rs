@@ -1,7 +1,8 @@
 use super::super::cross_fs_copy_items;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CompressibleFileSystem, FileItem, FileSystem, ProgressInfo, WritableFileSystem,
+    CompressibleFileSystem, FileItem, FileSystem, ProgressInfo, TransferDest, TrashedItem,
+    WritableFileSystem,
 };
 use crate::domain::job_ui::ConflictResolver;
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
@@ -62,7 +63,7 @@ impl WritableFileSystem for OdMockFs {
         owner: Option<isize>,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TrashedItem>, AppError> {
         self.0.delete_items(paths, names, owner, progress, cancel)
     }
     fn copy_items(
@@ -74,7 +75,7 @@ impl WritableFileSystem for OdMockFs {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
         self.0
             .copy_items(srcs, names, dest, owner, conflict, progress, cancel)
     }
@@ -87,7 +88,7 @@ impl WritableFileSystem for OdMockFs {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
         self.0
             .move_items(srcs, names, dest, owner, conflict, progress, cancel)
     }
@@ -272,7 +273,7 @@ fn test_onedrive_to_sharepoint_copy() {
             o: Option<isize>,
             p: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             c: Option<&std::sync::atomic::AtomicBool>,
-        ) -> Result<(), AppError> {
+        ) -> Result<Vec<TrashedItem>, AppError> {
             self.0.delete_items(paths, names, o, p, c)
         }
         fn copy_items(
@@ -284,7 +285,7 @@ fn test_onedrive_to_sharepoint_copy() {
             conflict: &mut crate::domain::job_ui::ConflictResolver,
             p: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             c: Option<&std::sync::atomic::AtomicBool>,
-        ) -> Result<(), AppError> {
+        ) -> Result<Vec<TransferDest>, AppError> {
             self.0.copy_items(srcs, names, dest, o, conflict, p, c)
         }
         fn move_items(
@@ -296,7 +297,7 @@ fn test_onedrive_to_sharepoint_copy() {
             conflict: &mut crate::domain::job_ui::ConflictResolver,
             p: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
             c: Option<&std::sync::atomic::AtomicBool>,
-        ) -> Result<(), AppError> {
+        ) -> Result<Vec<TransferDest>, AppError> {
             self.0.move_items(srcs, names, dest, o, conflict, p, c)
         }
         fn duplicate_item(

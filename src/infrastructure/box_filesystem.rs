@@ -1,7 +1,7 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, ListingSink, ProgressInfo, WritableFileSystem,
+    FileItem, FileSystem, ListingSink, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
@@ -161,13 +161,15 @@ impl WritableFileSystem for BoxFileSystem {
         _owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        // クラウドはごみ箱内パスを捕捉できないため空 Vec を返す（Undo 対象外）。
         block_on_async(self.delete_items_async(
             paths,
             names,
             progress_callback,
             cancellation_token,
-        ))?
+        ))??;
+        Ok(Vec::new())
     }
 
     fn copy_items(
@@ -179,14 +181,16 @@ impl WritableFileSystem for BoxFileSystem {
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
+        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
         block_on_async(self.copy_items_async(
             srcs,
             names,
             dest,
             progress_callback,
             cancellation_token,
-        ))?
+        ))??;
+        Ok(Vec::new())
     }
 
     fn move_items(
@@ -198,14 +202,16 @@ impl WritableFileSystem for BoxFileSystem {
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
+        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
         block_on_async(self.move_items_async(
             srcs,
             names,
             dest,
             progress_callback,
             cancellation_token,
-        ))?
+        ))??;
+        Ok(Vec::new())
     }
 
     fn duplicate_item(

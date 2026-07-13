@@ -127,9 +127,10 @@ Delete も同様に `TransferUndoInfo.clean`（全トップレベル項目のご
 
 copy/move ジョブは実行中に `TransferUndoAccumulator`（`jobs.rs`）で実宛先と上書き有無を集約する。
 
-- ネイティブ転送（OS / サーバーサイドの `copy_items`/`move_items`）は `NativeTrackedTransfer` が
-  `PostCopyItem`/`PostMoveItem` の `psinewlycreated`（実宛先）を捕捉し、事前存在スナップショットと
-  突き合わせて上書きを判定する（`add_native`）。
+- ネイティブ転送（OS / サーバーサイドの `copy_items`/`move_items`）は、`PostCopyItem`/`PostMoveItem`
+  の `psinewlycreated`（実宛先）を捕捉し、事前存在スナップショットと突き合わせて上書きを判定し、
+  トップレベル項目ごとの `TransferDest` を返す（`add_native`）。実宛先を捕捉できない FS（クラウド等）は
+  空 `Vec` を返し、件数不一致から非可逆（`clean = false`）と判定される。
 - ストリーミング経路（クラウド等）は `cross_fs_copy_items` の `ItemOutcome` から宛先を得る
   （`add_streaming`）。`Copied` 以外は `clean = false`。
 - 上書きは `TransferDest.overwrote`（ネイティブ）と `ConflictResolver::overwrote()`（ストリーミング）で

@@ -24,8 +24,8 @@
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, NativeTrackedDelete,
-    NativeTrackedTransfer, ShellActionFileSystem, VecSink, WritableFileSystem,
+    CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, ShellActionFileSystem,
+    VecSink, WritableFileSystem,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -179,14 +179,6 @@ impl FileSystem for SearchFileSystem {
 
     fn as_shell_actionable(&self) -> Option<&dyn ShellActionFileSystem> {
         self.base_fs.as_shell_actionable()
-    }
-
-    fn as_native_tracked_transfer(&self) -> Option<&dyn NativeTrackedTransfer> {
-        self.base_fs.as_native_tracked_transfer()
-    }
-
-    fn as_native_tracked_delete(&self) -> Option<&dyn NativeTrackedDelete> {
-        self.base_fs.as_native_tracked_delete()
     }
 
     fn as_compressible(&self) -> Option<&dyn CompressibleFileSystem> {
@@ -358,7 +350,6 @@ mod tests {
         let search_fs = make_search_fs(temp.path(), "a");
         // 実体パスへの削除/リネーム等が動くよう base（ローカル）の能力を委譲する
         assert!(search_fs.as_writable().is_some());
-        assert!(search_fs.as_native_tracked_delete().is_some());
         // 圧縮は宛先が検索 URL になるため非対応のまま
         assert!(search_fs.as_compressible().is_none());
     }

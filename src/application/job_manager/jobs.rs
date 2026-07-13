@@ -50,10 +50,6 @@ impl TransferUndoAccumulator {
         }
     }
 
-    fn mark_unclean(&mut self) {
-        self.clean = false;
-    }
-
     /// ネイティブ捕捉の結果（実宛先・上書き有無）を取り込む。上書きが起きた項目は逆操作で
     /// 旧内容を失うため非可逆扱い（clean=false）にする（#576）。
     fn add_native(&mut self, paths: &[PathBuf], dests: Vec<TransferDest>) {
@@ -316,29 +312,11 @@ impl FileJob for DeleteJob {
     }
 
     fn execute(&self, ctx: &JobContext) -> Result<(), AppError> {
-        // ごみ箱内の新パスを捕捉できる FS（ローカル）は tracked 経由で削除し、Undo 基盤（#563）
-        // 向けに `(元パス, ごみ箱内パス)` を `transfer_undo` へ載せる。全件捕捉できたときのみ可逆。
-        if let Some(tracked) = self.fs.as_native_tracked_delete() {
-            let trashed = tracked.delete_items_tracked(
-                &self.paths,
-                Some(&self.names),
-                self.hwnd,
-                Some(ctx.progress),
-                Some(ctx.cancellation_token),
-            )?;
-            let clean = trashed.len() == self.paths.len();
-            let items = trashed.into_iter().map(|t| (t.src, t.trash)).collect();
-            *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
-                items,
-                clean,
-                // delete は上書き・move 出所残存いずれも無い（#544）。
-                overwrote: false,
-                move_source_retained: false,
-            });
-            return Ok(());
-        }
-        // 捕捉非対応の FS（クラウド等）は従来削除（Undo 対象外）。
-        self.fs
+        // `delete_items` は削除したトップレベル項目ごとに `(元パス, ごみ箱内パス)` を返す。ごみ箱内
+        // パスを捕捉できるローカル FS は全件を返し（可逆）、捕捉非対応の FS（クラウド等）は空 Vec を
+        // 返す（非可逆）。捕捉件数が全件に満たなければ非可逆として Undo 基盤（#563）へ載せる。
+        let trashed = self
+            .fs
             .as_writable()
             .map(|w| {
                 w.delete_items(
@@ -349,7 +327,17 @@ impl FileJob for DeleteJob {
                     Some(ctx.cancellation_token),
                 )
             })
-            .unwrap_or_else(|| Err(unsupported_write_err()))
+            .unwrap_or_else(|| Err(unsupported_write_err()))?;
+        let clean = trashed.len() == self.paths.len();
+        let items = trashed.into_iter().map(|t| (t.src, t.trash)).collect();
+        *ctx.transfer_undo.borrow_mut() = Some(TransferUndoInfo {
+            items,
+            clean,
+            // delete は上書き・move 出所残存いずれも無い（#544）。
+            overwrote: false,
+            move_source_retained: false,
+        });
+        Ok(())
     }
 }
 
@@ -406,35 +394,24 @@ impl FileJob for CopyJob {
             for (src_fs, pairs) in groups {
                 let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
                 if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
-                    if let Some(tracked) = src_fs.as_native_tracked_transfer() {
-                        // 同一インスタンスのローカル FS: 実宛先と上書き有無を捕捉して Undo 可能にする。
-                        let dests = tracked.copy_items_tracked(
-                            &paths,
-                            Some(&names),
-                            &self.dest,
-                            self.hwnd,
-                            Some(ctx.progress),
-                            Some(ctx.cancellation_token),
-                        )?;
-                        undo.add_native(&paths, dests);
-                    } else {
-                        // ネイティブ転送対応だが捕捉非対応（クラウド同一インスタンス）。Undo 対象外。
-                        src_fs
-                            .as_writable()
-                            .map(|w| {
-                                w.copy_items(
-                                    &paths,
-                                    Some(&names),
-                                    &self.dest,
-                                    self.hwnd,
-                                    &mut conflict,
-                                    Some(ctx.progress),
-                                    Some(ctx.cancellation_token),
-                                )
-                            })
-                            .unwrap_or_else(|| Err(unsupported_write_err()))?;
-                        undo.mark_unclean();
-                    }
+                    // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
+                    // 返し（Undo 可能）、クラウド等は空 Vec を返す（捕捉非対応＝Undo 対象外）。
+                    // `add_native` が件数不一致・上書きを非可逆と判定する。
+                    let dests = src_fs
+                        .as_writable()
+                        .map(|w| {
+                            w.copy_items(
+                                &paths,
+                                Some(&names),
+                                &self.dest,
+                                self.hwnd,
+                                &mut conflict,
+                                Some(ctx.progress),
+                                Some(ctx.cancellation_token),
+                            )
+                        })
+                        .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                    undo.add_native(&paths, dests);
                 } else {
                     // 異なる FS 間、またはネイティブ転送非対応の同一 FS はストリーミングでコピー。
                     // 名前は cross_fs 側が FileItem から取得するため不要。
@@ -487,35 +464,24 @@ impl FileJob for MoveJob {
             for (src_fs, pairs) in groups {
                 if use_native_transfer(src_fs.as_ref(), self.dest_fs.as_ref()) {
                     let (paths, names): (Vec<PathBuf>, Vec<String>) = pairs.into_iter().unzip();
-                    if let Some(tracked) = src_fs.as_native_tracked_transfer() {
-                        // 同一インスタンスのローカル FS: 実宛先と上書き有無を捕捉して Undo 可能にする。
-                        let dests = tracked.move_items_tracked(
-                            &paths,
-                            Some(&names),
-                            &self.dest,
-                            self.hwnd,
-                            Some(ctx.progress),
-                            Some(ctx.cancellation_token),
-                        )?;
-                        undo.add_native(&paths, dests);
-                    } else {
-                        // ネイティブ転送対応だが捕捉非対応（クラウド同一インスタンス）。Undo 対象外。
-                        src_fs
-                            .as_writable()
-                            .map(|w| {
-                                w.move_items(
-                                    &paths,
-                                    Some(&names),
-                                    &self.dest,
-                                    self.hwnd,
-                                    &mut conflict,
-                                    Some(ctx.progress),
-                                    Some(ctx.cancellation_token),
-                                )
-                            })
-                            .unwrap_or_else(|| Err(unsupported_write_err()))?;
-                        undo.mark_unclean();
-                    }
+                    // 同一インスタンスのネイティブ転送。ローカル FS は実宛先と上書き有無を捕捉して
+                    // 返し（Undo 可能）、クラウド等は空 Vec を返す（捕捉非対応＝Undo 対象外）。
+                    // `add_native` が件数不一致・上書きを非可逆と判定する。
+                    let dests = src_fs
+                        .as_writable()
+                        .map(|w| {
+                            w.move_items(
+                                &paths,
+                                Some(&names),
+                                &self.dest,
+                                self.hwnd,
+                                &mut conflict,
+                                Some(ctx.progress),
+                                Some(ctx.cancellation_token),
+                            )
+                        })
+                        .unwrap_or_else(|| Err(unsupported_write_err()))?;
+                    undo.add_native(&paths, dests);
                 } else {
                     // 異なる FS 間、またはネイティブ転送非対応の同一 FS は、コピーしてから
                     // 「コピー成功項目のみ」を出所 FS から削除する（部分失敗時に未コピー項目を消さない）。
@@ -563,6 +529,8 @@ impl FileJob for MoveJob {
                         src_fs
                             .as_writable()
                             .map(|w| {
+                                // FS 跨ぎ move の出所削除。ごみ箱内パスは Undo に使わない（宛先側で
+                                // 逆操作するため）ので捕捉結果は捨てる。
                                 w.delete_items(
                                     &copied,
                                     Some(&copied_names),
@@ -570,6 +538,7 @@ impl FileJob for MoveJob {
                                     Some(ctx.progress),
                                     Some(ctx.cancellation_token),
                                 )
+                                .map(|_| ())
                             })
                             .unwrap_or_else(|| Err(unsupported_write_err()))
                     };

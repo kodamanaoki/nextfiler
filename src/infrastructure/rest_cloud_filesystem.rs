@@ -17,7 +17,8 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ListingSink, ProgressInfo, WritableFileSystem,
+    FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest, TrashedItem,
+    WritableFileSystem,
 };
 use crate::domain::virtual_path::VirtualPath;
 use crate::infrastructure::async_utils::block_on_async;
@@ -425,8 +426,10 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         _owner: Option<isize>,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        // クラウドはごみ箱内パスを捕捉できないため空 Vec を返す（Undo 対象外）。
         block_on_async(self.delete_all(paths, names, progress_callback, cancellation_token))?
+            .map(|()| Vec::new())
     }
 
     fn copy_items(
@@ -438,8 +441,10 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
+        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
         block_on_async(self.copy_all(srcs, names, dest, progress_callback, cancellation_token))?
+            .map(|()| Vec::new())
     }
 
     fn move_items(
@@ -451,8 +456,10 @@ impl<P: CloudProvider> WritableFileSystem for RestCloudFileSystem<P> {
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
+        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
         block_on_async(self.move_all(srcs, names, dest, progress_callback, cancellation_token))?
+            .map(|()| Vec::new())
     }
 
     fn duplicate_item(
