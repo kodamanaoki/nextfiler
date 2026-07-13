@@ -225,6 +225,13 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         self.auth_service.get_access_token()
     }
 
+    /// テスト用: provider へ可変アクセスし、固有フィールド（Dropbox の content URL 等）を
+    /// モックサーバーへ差し替える。
+    #[cfg(test)]
+    pub(crate) fn provider_mut(&mut self) -> &mut P {
+        &mut self.provider
+    }
+
     /// 1 操作分の [`CloudHttp`] を組み立てる。`token` は呼び出し側が保持し、その借用が
     /// http より長生きすること。`resolve_existing` / `resolve_virtual_path` を override する
     /// provider が `fs` からコンテキストを組むためにも使う。
