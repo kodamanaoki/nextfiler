@@ -1,8 +1,8 @@
-use super::BoxFileSystem;
-use super::api::extract_file_id;
+use super::provider::{create_upload_session, extract_file_id, upload_base};
 use crate::domain::error::AppError;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::chunk_uploader::{BoxChunkStrategy, ChunkUploader};
+use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use crate::infrastructure::upload_config::MAX_CHUNK_RETRIES;
 use std::io::{self, Write};
 use std::path::Path;
@@ -23,16 +23,16 @@ const CHUNK_THRESHOLD: u64 = 20 * 1024 * 1024;
 ///   単位でストリーミング送信する（パートごと SHA-1 ＋ 全体 SHA-1 commit は
 ///   `BoxChunkStrategy` が担う）。
 pub fn open_write(
-    fs: &BoxFileSystem,
+    http: &CloudHttp<'_>,
     path: &Path,
     size_hint: Option<u64>,
     progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     cancellation_token: Option<Arc<AtomicBool>>,
 ) -> Result<Box<dyn Write + Send>, AppError> {
     let file_id = extract_file_id(path);
-    let token = fs.get_token()?;
-    let client = fs.client.clone();
-    let upload_base = fs.upload_base();
+    let token = http.token.to_string();
+    let client = http.client.clone();
+    let upload_base = upload_base(http.base_url);
 
     let use_session = size_hint.is_some_and(|s| s > CHUNK_THRESHOLD);
 
@@ -52,8 +52,12 @@ pub fn open_write(
     // パート PUT / commit の URL はリージョン等で upload ホストが変わり得るため、
     // 自前で組み立てず必ずレスポンスの session_endpoints を使う。
     let total_size = size_hint;
-    let session = block_on_async(fs.create_upload_session_async(&file_id, size_hint.unwrap_or(0)))
-        .and_then(|r| r)?;
+    let session = block_on_async(create_upload_session(
+        http,
+        &file_id,
+        size_hint.unwrap_or(0),
+    ))
+    .and_then(|r| r)?;
     let part_size = session.part_size.max(1) as usize;
     let part_url = session.session_endpoints.upload_part;
     let commit_url = session.session_endpoints.commit;
