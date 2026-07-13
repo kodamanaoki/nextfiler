@@ -1,6 +1,6 @@
 use super::*;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage};
-use crate::domain::file_system::collect_directory;
+use crate::domain::file_system::{FileSystem, WritableFileSystem, collect_directory};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
 use mockito::Server;
 use std::sync::Arc;
