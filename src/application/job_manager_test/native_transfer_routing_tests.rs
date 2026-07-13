@@ -8,7 +8,9 @@
 
 use super::super::{CopyJob, FileJob, JobContext};
 use crate::domain::error::AppError;
-use crate::domain::file_system::{FileItem, FileSystem, ProgressInfo, WritableFileSystem};
+use crate::domain::file_system::{
+    FileItem, FileSystem, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
+};
 use crate::domain::job_ui::{ConflictResolver, OverwriteChoice};
 use crate::tests::mocks::{CallLog, FixedChoiceDelegate, MockFileSystem};
 use std::path::{Path, PathBuf};
@@ -65,7 +67,7 @@ impl WritableFileSystem for NoNativeFs {
         owner: Option<isize>,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TrashedItem>, AppError> {
         self.0.delete_items(paths, names, owner, progress, cancel)
     }
     fn copy_items(
@@ -77,7 +79,7 @@ impl WritableFileSystem for NoNativeFs {
         conflict: &mut ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
         self.0
             .copy_items(srcs, names, dest, owner, conflict, progress, cancel)
     }
@@ -90,7 +92,7 @@ impl WritableFileSystem for NoNativeFs {
         conflict: &mut ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
         self.0
             .move_items(srcs, names, dest, owner, conflict, progress, cancel)
     }

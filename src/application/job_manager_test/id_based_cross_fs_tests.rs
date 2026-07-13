@@ -8,7 +8,7 @@
 use super::super::cross_fs_copy_items;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ProgressInfo, WritableFileSystem,
+    FileItem, FileSystem, FileType, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::job_ui::ConflictResolver;
 use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
@@ -122,7 +122,7 @@ impl WritableFileSystem for GdMockFs {
         owner: Option<isize>,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TrashedItem>, AppError> {
         self.inner
             .delete_items(paths, names, owner, progress, cancel)
     }
@@ -135,7 +135,7 @@ impl WritableFileSystem for GdMockFs {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
         self.inner
             .copy_items(srcs, names, dest, owner, conflict, progress, cancel)
     }
@@ -148,7 +148,7 @@ impl WritableFileSystem for GdMockFs {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
         self.inner
             .move_items(srcs, names, dest, owner, conflict, progress, cancel)
     }

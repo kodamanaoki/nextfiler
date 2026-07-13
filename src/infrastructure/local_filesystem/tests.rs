@@ -346,7 +346,7 @@ fn test_copy_items_tracked_reports_dest_without_overwrite() {
     let dest_dir = temp_path.join("dest");
     std::fs::create_dir(&dest_dir).expect("dest dir");
 
-    let dests = transfer::copy_items_tracked(
+    let dests = transfer::copy_items(
         std::slice::from_ref(&file_path),
         &dest_dir,
         None,
@@ -383,7 +383,7 @@ fn test_move_items_tracked_reports_dest() {
     let dest_dir = temp_path.join("dest");
     std::fs::create_dir(&dest_dir).expect("dest dir");
 
-    let dests = transfer::move_items_tracked(
+    let dests = transfer::move_items(
         std::slice::from_ref(&file_path),
         &dest_dir,
         None,
@@ -418,7 +418,7 @@ fn copy_tracked_existing_folder_merges_keeping_dest_only_files() {
     std::fs::create_dir_all(&dest_folder).expect("dest folder");
     std::fs::write(dest_folder.join("keep.txt"), b"KEEP").expect("write keep");
 
-    let dests = transfer::copy_items_tracked(
+    let dests = transfer::copy_items(
         std::slice::from_ref(&src_folder),
         &dest_dir,
         None,

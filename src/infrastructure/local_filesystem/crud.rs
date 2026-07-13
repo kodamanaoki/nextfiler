@@ -151,35 +151,18 @@ pub fn rename(target: &Path, new_name: &str, owner: Option<isize>) -> Result<(),
     Ok(())
 }
 
+/// ごみ箱送りしつつ、トップレベル項目ごとの `(元パス, ごみ箱内パス)`（[`TrashedItem`]）を
+/// 捕捉して返す（Delete の Undo 基盤 #563）。ごみ箱内パスは復元（undelete verb）の鍵になる。
+///
+/// ProgressSink でごみ箱内の新パスを捕捉し、トップレベル項目の元パスと突き合わせて
+/// `Vec<TrashedItem>` を返す（配下項目の Post イベントは元パス照合で除外される）。
+///
+/// [`TrashedItem`]: crate::domain::file_system::TrashedItem
 pub fn delete_items(
     paths: &[PathBuf],
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), AppError> {
-    delete_items_inner(paths, owner, progress_callback, cancellation_token, false).map(|_| ())
-}
-
-/// Delete の Undo 基盤（#563）向け: ごみ箱送りしつつ、トップレベル項目ごとの
-/// `(元パス, ごみ箱内パス)` を捕捉して返す。ごみ箱内パスは復元（undelete verb）の鍵になる。
-pub fn delete_items_tracked(
-    paths: &[PathBuf],
-    owner: Option<isize>,
-    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
-    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<Vec<crate::domain::file_system::TrashedItem>, AppError> {
-    delete_items_inner(paths, owner, progress_callback, cancellation_token, true)
-}
-
-/// `delete_items` / `delete_items_tracked` の共通実装。`capture` が true のとき、
-/// ProgressSink でごみ箱内の新パスを捕捉し、トップレベル項目の元パスと突き合わせて
-/// `Vec<TrashedItem>` を返す（配下項目の Post イベントは元パス照合で除外される）。
-fn delete_items_inner(
-    paths: &[PathBuf],
-    owner: Option<isize>,
-    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
-    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    capture: bool,
 ) -> Result<Vec<crate::domain::file_system::TrashedItem>, AppError> {
     use crate::infrastructure::local_filesystem::progress_sink::TransferCapture;
     use crate::infrastructure::local_filesystem::transfer::match_key;
@@ -191,16 +174,13 @@ fn delete_items_inner(
         .map(|p| crate::domain::virtual_path::normalize_path_buf(p))
         .collect();
 
-    // capture 時のみ: トップレベル項目の照合キーを削除前にスナップショットする
+    // トップレベル項目の照合キーを削除前にスナップショットする
     // （削除で出所が消える前に長形化しておくと、捕捉側の元パスと一致する）。
-    let src_keys: Vec<(PathBuf, String)> = if capture {
-        paths.iter().map(|p| (p.clone(), match_key(p))).collect()
-    } else {
-        Vec::new()
-    };
+    let src_keys: Vec<(PathBuf, String)> =
+        paths.iter().map(|p| (p.clone(), match_key(p))).collect();
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
-    let delete_capture = capture.then(|| TransferCapture {
+    let delete_capture = Some(TransferCapture {
         captured: captured.clone(),
     });
 
@@ -255,10 +235,6 @@ fn delete_items_inner(
             }
             return Err(AppError::Io(e.into()));
         }
-    }
-
-    if !capture {
-        return Ok(Vec::new());
     }
 
     let captured = captured.borrow();

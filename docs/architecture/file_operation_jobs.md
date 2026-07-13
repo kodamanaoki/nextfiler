@@ -100,10 +100,11 @@ Undo/Redo サブシステム全体の設計は [Undo / Redo サブシステム](
   → `notify_complete` → `CompletePayload.transfer_undo`（`TransferUndoInfo { items, clean }`）として
   UI まで運ぶ。UI（`UndoController`）が同一 FS・ごみ箱能力ありなら `OperationRecord::Copy/Move` を、
   そうでなければ `Opaque` を履歴へ積む。
-- ストリーミング経路は `cross_fs_copy_items` の `ItemOutcome` から、ネイティブのローカル経路は
-  `NativeTrackedTransfer`（`as_native_tracked_transfer`）の `copy_items_tracked` / `move_items_tracked`
-  から宛先を得る。後者は `ProgressSink` が `PostCopyItem` / `PostMoveItem` の `psinewlycreated`
-  （実宛先）を捕捉し、事前存在スナップショットと突き合わせて上書きを判定する。
+- ストリーミング経路は `cross_fs_copy_items` の `ItemOutcome` から、ネイティブ経路は
+  `WritableFileSystem::copy_items` / `move_items` が返す `Vec<TransferDest>` から宛先を得る。ローカル FS は
+  `ProgressSink` が `PostCopyItem` / `PostMoveItem` の `psinewlycreated`（実宛先）を捕捉し、事前存在
+  スナップショットと突き合わせて上書きを判定して返す。実宛先を捕捉できない FS（クラウド等）は空 `Vec` を
+  返し、`add_native` が件数不一致から非可逆と判定する。
 - 上書き発生は `ConflictResolver::overwrote()`（ストリーミング）と `TransferDest.overwrote`（ネイティブ）で
   検出し、いずれかが立つと `clean=false`（Undo 対象外）になる。FS 跨ぎ・クラウド・部分コピーも `clean=false`。
 

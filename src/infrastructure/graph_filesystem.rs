@@ -13,7 +13,8 @@
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
-    FileItem, FileSystem, FileType, ListingSink, ProgressInfo, WritableFileSystem,
+    FileItem, FileSystem, FileType, ListingSink, ProgressInfo, TransferDest, TrashedItem,
+    WritableFileSystem,
 };
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::graph_api_utils::{
@@ -838,7 +839,8 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         _owner: Option<isize>,
         _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TrashedItem>, AppError> {
+        // クラウドはごみ箱内パスを捕捉できないため空 Vec を返す（Undo 対象外）。
         block_on_async(async {
             let token = self.get_token()?;
 
@@ -862,6 +864,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             }
             Ok(())
         })?
+        .map(|()| Vec::new())
     }
 
     fn copy_items(
@@ -873,11 +876,12 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
         use crate::domain::job_ui::ConflictResolution;
 
         let total = srcs.len();
 
+        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
                 check_cancellation(cancellation_token)?;
@@ -912,6 +916,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             }
             Ok(())
         })?
+        .map(|()| Vec::new())
     }
 
     fn move_items(
@@ -923,11 +928,12 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
         conflict: &mut crate::domain::job_ui::ConflictResolver,
         progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         cancellation_token: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
         use crate::domain::job_ui::ConflictResolution;
 
         let total = srcs.len();
 
+        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
         block_on_async(async {
             for (i, src) in srcs.iter().enumerate() {
                 check_cancellation(cancellation_token)?;
@@ -957,6 +963,7 @@ impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
             }
             Ok(())
         })?
+        .map(|()| Vec::new())
     }
 
     fn duplicate_item(

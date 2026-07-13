@@ -1,7 +1,7 @@
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, ProgressInfo,
-    ShellActionFileSystem, WritableFileSystem,
+    ShellActionFileSystem, TransferDest, TrashedItem, WritableFileSystem,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -353,7 +353,7 @@ impl WritableFileSystem for MockFileSystem {
         _: Option<isize>,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TrashedItem>, AppError> {
         if _cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(AppError::OperationCancelled);
         }
@@ -373,7 +373,8 @@ impl WritableFileSystem for MockFileSystem {
         if *self.should_fail.lock().unwrap() {
             return Err(AppError::Unknown("Mock error: delete_items".to_string()));
         }
-        Ok(())
+        // 捕捉非対応のモック（ごみ箱内パスを持たない）は空 Vec を返す（Undo 対象外）。
+        Ok(Vec::new())
     }
 
     fn copy_items(
@@ -385,7 +386,7 @@ impl WritableFileSystem for MockFileSystem {
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
         if _cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(AppError::OperationCancelled);
         }
@@ -410,7 +411,8 @@ impl WritableFileSystem for MockFileSystem {
         if *self.should_fail.lock().unwrap() {
             return Err(AppError::Unknown("Mock error: copy_items".to_string()));
         }
-        Ok(())
+        // 実宛先を捕捉しないモックは空 Vec を返す（Undo 対象外）。
+        Ok(Vec::new())
     }
 
     fn move_items(
@@ -422,7 +424,7 @@ impl WritableFileSystem for MockFileSystem {
         _conflict: &mut crate::domain::job_ui::ConflictResolver,
         _progress: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
         _cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Vec<TransferDest>, AppError> {
         if _cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
             return Err(AppError::OperationCancelled);
         }
@@ -447,7 +449,8 @@ impl WritableFileSystem for MockFileSystem {
         if *self.should_fail.lock().unwrap() {
             return Err(AppError::Unknown("Mock error: move_items".to_string()));
         }
-        Ok(())
+        // 実宛先を捕捉しないモックは空 Vec を返す（Undo 対象外）。
+        Ok(Vec::new())
     }
 
     fn duplicate_item(

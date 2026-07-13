@@ -67,13 +67,14 @@ enum TransferMode {
     Move,
 }
 
+/// copy しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
 pub fn copy_items(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), AppError> {
+) -> Result<Vec<TransferDest>, AppError> {
     transfer_items(
         srcs,
         dest,
@@ -81,56 +82,16 @@ pub fn copy_items(
         progress_callback,
         cancellation_token,
         TransferMode::Copy,
-        false,
     )
-    .map(|_| ())
 }
 
+/// move しつつトップレベル項目の実宛先と上書き有無を返す（Undo 基盤 #560）。
 pub fn move_items(
     srcs: &[PathBuf],
     dest: &Path,
     owner: Option<isize>,
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<(), AppError> {
-    transfer_items(
-        srcs,
-        dest,
-        owner,
-        progress_callback,
-        cancellation_token,
-        TransferMode::Move,
-        false,
-    )
-    .map(|_| ())
-}
-
-/// Undo 基盤（#560）向け: copy しつつトップレベル項目の実宛先と上書き有無を返す。
-pub fn copy_items_tracked(
-    srcs: &[PathBuf],
-    dest: &Path,
-    owner: Option<isize>,
-    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
-    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-) -> Result<Vec<TransferDest>, AppError> {
-    transfer_items(
-        srcs,
-        dest,
-        owner,
-        progress_callback,
-        cancellation_token,
-        TransferMode::Copy,
-        true,
-    )
-}
-
-/// Undo 基盤（#560）向け: move しつつトップレベル項目の実宛先と上書き有無を返す。
-pub fn move_items_tracked(
-    srcs: &[PathBuf],
-    dest: &Path,
-    owner: Option<isize>,
-    progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
-    cancellation_token: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Vec<TransferDest>, AppError> {
     transfer_items(
         srcs,
@@ -139,12 +100,11 @@ pub fn move_items_tracked(
         progress_callback,
         cancellation_token,
         TransferMode::Move,
-        true,
     )
 }
 
-/// copy/move の共通実装。`capture` が true のとき、ProgressSink でトップレベル項目の
-/// 実宛先を捕捉し、事前存在スナップショットと突き合わせて `Vec<TransferDest>` を返す。
+/// copy/move の共通実装。ProgressSink でトップレベル項目の実宛先を捕捉し、事前存在
+/// スナップショットと突き合わせて `Vec<TransferDest>` を返す（Undo 基盤 #560）。
 ///
 /// 競合（同名宛先）は OS のネイティブ確認ダイアログ（置換/スキップ/比較）とフォルダーマージに
 /// 委ねる（`FOF_ALLOWUNDO` のみ指定し `FOF_NOCONFIRMATION` は付けない）。これにより Explorer と
@@ -156,7 +116,6 @@ fn transfer_items(
     progress_callback: Option<&(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync)>,
     cancellation_token: Option<&std::sync::atomic::AtomicBool>,
     mode: TransferMode,
-    capture: bool,
 ) -> Result<Vec<TransferDest>, AppError> {
     let srcs: Vec<PathBuf> = srcs
         .iter()
@@ -164,31 +123,28 @@ fn transfer_items(
         .collect();
     let dest = crate::domain::virtual_path::normalize_path_buf(dest);
 
-    // capture 時のみ: トップレベル項目の照合キー・想定宛先・事前存在を実行前にスナップショットする。
+    // トップレベル項目の照合キー・想定宛先・事前存在を実行前にスナップショットする。
     // src_key は move で出所が消える前に長形化しておく（捕捉側の src も長形のため一致する）。
-    let intended: Vec<IntendedItem> = if capture {
-        srcs.iter()
-            .map(|src| {
-                let intended_dest = match src.file_name() {
-                    Some(name) => dest.join(name),
-                    None => dest.clone(),
-                };
-                let pre_existed = intended_dest.exists();
-                IntendedItem {
-                    src_key: match_key(src),
-                    dest_key: match_key(&intended_dest),
-                    src: src.clone(),
-                    intended_dest,
-                    pre_existed,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let intended: Vec<IntendedItem> = srcs
+        .iter()
+        .map(|src| {
+            let intended_dest = match src.file_name() {
+                Some(name) => dest.join(name),
+                None => dest.clone(),
+            };
+            let pre_existed = intended_dest.exists();
+            IntendedItem {
+                src_key: match_key(src),
+                dest_key: match_key(&intended_dest),
+                src: src.clone(),
+                intended_dest,
+                pre_existed,
+            }
+        })
+        .collect();
 
     let captured: Rc<RefCell<Vec<(PathBuf, PathBuf)>>> = Rc::new(RefCell::new(Vec::new()));
-    let transfer_capture = capture.then(|| TransferCapture {
+    let transfer_capture = Some(TransferCapture {
         captured: captured.clone(),
     });
 
@@ -274,10 +230,6 @@ fn transfer_items(
         {
             return Err(AppError::OperationCancelled);
         }
-    }
-
-    if !capture {
-        return Ok(Vec::new());
     }
 
     // 捕捉した実宛先と事前存在スナップショットを突き合わせて TransferDest を組み立てる。
