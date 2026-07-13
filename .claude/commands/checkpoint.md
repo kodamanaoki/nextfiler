@@ -22,7 +22,7 @@ cargo check
 3. `git log --oneline -5` で最近のコミットメッセージスタイルを確認する
 4. 変更の「なぜ」を中心に1〜2文でコミットメッセージを作成する
 5. 関連ファイルをステージングに追加する（秘密情報を含むファイルは除外）
-6. コミットを作成する（末尾に `Co-Authored-By: Claude Opus 4.8 (1M context) <noreply@anthropic.com>` を追記）
+6. コミットを作成する（末尾にハーネス既定の `Co-Authored-By` 署名を付ける。モデル名は固定で書かない）
 7. `git status` でコミット成功を確認する
 
-コミットメッセージは必ず HEREDOC 形式で渡す。push はしない。
+コミットメッセージは使用するシェルに応じた安全な形式で渡す（Bash は HEREDOC、PowerShell は here-string `@'...'@`）。push はしない。
