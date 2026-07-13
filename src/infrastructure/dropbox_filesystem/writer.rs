@@ -1,7 +1,8 @@
-use super::DropboxFileSystem;
-use super::api::check_dropbox_response;
+use super::DropboxProvider;
 use super::models::url_to_api_path;
+use super::provider::check_dropbox_response;
 use crate::domain::error::AppError;
+use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -13,16 +14,17 @@ use std::sync::atomic::AtomicBool;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4MB
 
 pub fn open_write(
-    fs: &DropboxFileSystem,
+    provider: &DropboxProvider,
+    http: &CloudHttp<'_>,
     path: &Path,
     _size_hint: Option<u64>,
     progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     _cancellation_token: Option<Arc<AtomicBool>>,
 ) -> Result<Box<dyn Write + Send>, AppError> {
     let api_path = url_to_api_path(&path.to_string_lossy());
-    let token = fs.get_token()?;
-    let client = fs.client.clone();
-    let content_base_url = fs.content_base_url.clone();
+    let token = http.token.to_string();
+    let client = http.client.clone();
+    let content_base_url = provider.content_base_url.clone();
 
     Ok(Box::new(DropboxWriter {
         api_path,
