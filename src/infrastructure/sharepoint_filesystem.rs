@@ -1,527 +1,146 @@
+//! SharePoint（ドキュメントライブラリ）の [`GraphProvider`] 実装。
+//!
+//! Graph 双子の汎用 body は [`crate::infrastructure::graph_filesystem`] に集約され、
+//! ここは SharePoint 固有の差分だけを担う。OneDrive との最大の違いは、全操作の前に
+//! **site → drive の解決という追加状態と非同期 I/O** を要する点で、これを
+//! [`GraphProvider::resolve_context`] に吸収し、解決結果の [`SharePointCtx`] に
+//! `drive_id` まで含める。`drive_id` の解決キャッシュ（`drive_id_cache`）は
+//! provider 内状態として保持する（汎用 body は provider 非依存フィールドのみ）。
+//!
+//! そのほかの固有点は URL 基底（`/drives/{drive_id}`）・parentReference の
+//! `{driveId, id}`・ドライブ跨ぎコピー/移動の禁止・401 再試行・共有リンク解決で、
+//! いずれも [`GraphProvider`] の最小フックへ切り出す。`SharePointFileSystem` は
+//! `GraphFileSystem<SharePointProvider>` の型エイリアスで、既存の呼び出し元は不変。
+
 use crate::application::auth_service::AuthService;
 use crate::domain::error::AppError;
-use crate::domain::file_system::{
-    FileItem, FileSystem, ListingSink, TransferDest, TrashedItem, WritableFileSystem,
-};
-use crate::infrastructure::async_utils::block_on_async;
-use crate::infrastructure::graph_api_utils;
-use crate::infrastructure::transfer_utils::{
-    build_target_path, check_cancellation, notify_progress,
-};
-use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
+use crate::domain::file_system::FileItem;
+use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::graph_filesystem::{GraphFileSystem, GraphProvider};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
-use std::time::SystemTime;
 
-pub mod api;
 pub mod models;
 pub mod sharing;
-pub mod writer;
 
 #[cfg(test)]
 #[path = "sharepoint_filesystem/tests.rs"]
 mod tests;
 
-pub struct SharePointFileSystem {
-    auth_service: Arc<AuthService>,
-    client: reqwest::Client,
+/// SharePoint の [`GraphProvider`]。site/drive 解決キャッシュを保持する。
+///
+/// キー `(site_url, library_name_or_drive_id)` → 解決済み `drive_id`。
+/// 汎用 body の `GraphFileSystem<P>` は provider 非依存のフィールドのみを持つため、
+/// SharePoint 固有の状態はここに集約する。
+#[derive(Default)]
+pub struct SharePointProvider {
     drive_id_cache: RwLock<HashMap<(String, String), String>>,
-    /// 共有リンク URL → 解決済み folder_web_url のキャッシュ
-    sharing_url_cache: RwLock<HashMap<String, String>>,
-    base_url: String,
 }
 
-impl SharePointFileSystem {
+/// SharePoint のパス解決コンテキスト。`parse_drive_path` の結果に `drive_id` の
+/// 解決結果を加えたもの。`build_sharepoint_url` 用に元の `drive_id_or_name` も保持する。
+pub struct SharePointCtx {
+    site_url: String,
+    /// パスに現れるライブラリ名または drive_id（結果 URL 構築用）。
+    drive_id_or_name: String,
+    /// site/drive 解決後の実 drive_id（`/drives/{drive_id}` 用）。
+    drive_id: String,
+    item_path: String,
+}
+
+/// `SharePointFileSystem` は Graph 双子汎用 body を SharePoint で単特殊化したもの。
+pub type SharePointFileSystem = GraphFileSystem<SharePointProvider>;
+
+// ─── SharePoint 固有の具象メソッド ───────────────────────────────────────
+
+impl GraphFileSystem<SharePointProvider> {
+    /// 認証サービスから SharePoint FS を構築する。
     pub fn new(auth_service: Arc<AuthService>) -> Self {
-        Self {
-            auth_service,
-            client: crate::infrastructure::http_client::new_client(),
-            drive_id_cache: RwLock::new(HashMap::new()),
-            sharing_url_cache: RwLock::new(HashMap::new()),
-            base_url: "https://graph.microsoft.com/v1.0".to_string(),
-        }
-    }
-
-    pub fn with_base_url(mut self, url: &str) -> Self {
-        self.base_url = url.to_string();
-        self
-    }
-
-    fn get_token(&self) -> Result<String, AppError> {
-        self.auth_service.get_access_token()
-    }
-
-    async fn exists_async(&self, path: &Path) -> Result<bool, AppError> {
-        api::exists_async(self, path).await
-    }
-
-    async fn get_item_async(&self, path: &Path) -> Result<FileItem, AppError> {
-        api::get_item_async(self, path).await
-    }
-
-    async fn create_dir_async(&self, parent_path: &Path, name: &str) -> Result<(), AppError> {
-        api::create_dir_async(self, parent_path, name).await
-    }
-
-    async fn create_file_async(&self, parent_path: &Path, name: &str) -> Result<PathBuf, AppError> {
-        api::create_file_async(self, parent_path, name).await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn copy_item_async(
-        &self,
-        src: &Path,
-        dest_parent: &Path,
-        new_name: Option<&str>,
-        progress_callback: Option<
-            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
-        >,
-        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-        total_items: usize,
-        item_index: usize,
-    ) -> Result<(), AppError> {
-        api::copy_item_async(
-            self,
-            src,
-            dest_parent,
-            new_name,
-            progress_callback,
-            cancellation_token,
-            total_items,
-            item_index,
-        )
-        .await
-    }
-
-    async fn move_item_async(&self, src: &Path, dest_parent: &Path) -> Result<(), AppError> {
-        api::move_item_async(self, src, dest_parent).await
-    }
-
-    async fn list_directory_async(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        api::list_directory_async(self, path).await
+        GraphFileSystem::with_provider(auth_service, SharePointProvider::default())
     }
 }
 
-impl FileSystem for SharePointFileSystem {
-    fn list_directory(
+// ─── GraphProvider 実装 ──────────────────────────────────────────────────
+
+impl GraphProvider for SharePointProvider {
+    type Ctx = SharePointCtx;
+
+    const SERVICE_NAME: &'static str = "SharePoint";
+
+    fn make_error(msg: String) -> AppError {
+        AppError::SharePointError(msg)
+    }
+
+    fn should_refresh_on_unauthorized() -> bool {
+        true
+    }
+
+    fn is_sharing_url(url: &str) -> bool {
+        sharing::is_sharing_url(url)
+    }
+
+    // trait は `block_on_async` の Send 制約のため `-> impl Future + Send` で宣言する。
+    // impl 側は `async fn` で書けば Send は自動検証され、記述も簡潔になる。
+    async fn resolve_context(
         &self,
+        fs: &GraphFileSystem<Self>,
         path: &Path,
-        sink: &mut dyn ListingSink,
-        _cancel: Option<&AtomicBool>,
-    ) -> Result<(), AppError> {
-        let result = block_on_async(self.list_directory_async(path))?;
-        // 401 を受けた場合、block_in_place を使わない同期コンテキストでリフレッシュして再試行する
-        let items = if matches!(result, Err(AppError::Unauthorized)) {
-            self.auth_service.force_refresh()?;
-            block_on_async(self.list_directory_async(path))??
-        } else {
-            result?
-        };
-        sink.push_batch(items);
-        Ok(())
-    }
-
-    fn exists(&self, path: &Path) -> bool {
-        block_on_async(self.exists_async(path))
-            .ok()
-            .and_then(|r| r.ok())
-            .unwrap_or(false)
-    }
-
-    fn list_drives(&self) -> Result<Vec<String>, AppError> {
-        // SP-004 で対応予定。本タスクでの site_id 対応見送りに伴い、引き続き空ベクタを返す
-        Ok(vec![])
-    }
-
-    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
-        block_on_async(self.get_item_async(path))?
-    }
-
-    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
-        // Resolve metadata (drive ID, token) synchronously — these are cheap
-        // cached lookups — then hand off the actual HTTP streaming to a
-        // background thread so that `cross_fs_copy_items` sees real per-chunk
-        // latency and can report meaningful progress.
+    ) -> Result<Self::Ctx, AppError> {
         let (site_url, drive_id_or_name, item_path) = sharing::parse_drive_path(path);
-        let drive_id = block_on_async(async {
-            sharing::resolve_drive_id_cached(self, &site_url, &drive_id_or_name).await
-        })
-        .and_then(|r| r)?;
-        let token = self.get_token()?;
-
-        let url = format!(
-            "{}/drives/{}/root:/{}:/content",
-            self.base_url,
+        // drive_id は provider 内キャッシュ（`fs.provider.drive_id_cache`）付きで解決する。
+        let drive_id = sharing::resolve_drive_id_cached(fs, &site_url, &drive_id_or_name).await?;
+        Ok(SharePointCtx {
+            site_url,
+            drive_id_or_name,
             drive_id,
-            graph_api_utils::encode_item_path_for_api(&item_path)
-        );
-
-        let request = self.client.get(&url).bearer_auth(&token);
-
-        Ok(
-            crate::infrastructure::cloud_primitives::spawn_streaming_download(
-                request,
-                |r| async move {
-                    if r.status().is_success() {
-                        Ok(r)
-                    } else {
-                        let err = r.text().await.unwrap_or_default();
-                        Err(std::io::Error::other(format!(
-                            "Failed to download from SharePoint: {}",
-                            err
-                        )))
-                    }
-                },
-            ),
-        )
-    }
-
-    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
-        Some(self)
-    }
-
-    fn resolve_canonical_path(&self, path: &Path) -> Option<PathBuf> {
-        let url_str = path.to_string_lossy();
-        if sharing::is_sharing_url(url_str.as_ref()) {
-            let cache = self.sharing_url_cache.read().ok()?;
-            cache.get(url_str.as_ref()).map(PathBuf::from)
-        } else {
-            None
-        }
-    }
-}
-
-impl WritableFileSystem for SharePointFileSystem {
-    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
-        let name = parent_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
-        let parent_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
-        block_on_async(self.create_dir_async(parent_dir, &name))?
-            .map(|()| parent_path.to_path_buf())
-    }
-
-    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
-        block_on_async(self.create_file_async(parent_path, base_name))?
-    }
-
-    fn open_write(
-        &self,
-        path: &Path,
-        size_hint: Option<u64>,
-        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
-        cancellation_token: Option<Arc<std::sync::atomic::AtomicBool>>,
-    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
-        // Resolve drive ID: block_on_async is acceptable here because we are only
-        // making a metadata API call, not streaming any file data.
-        let (url, use_session) = block_on_async(async {
-            let (site_url, drive_id_or_name, item_path) = sharing::parse_drive_path(path);
-            let drive_id =
-                sharing::resolve_drive_id_cached(self, &site_url, &drive_id_or_name).await?;
-
-            if item_path.is_empty() {
-                return Err(AppError::SharePointError(
-                    "Cannot write file content to root".to_string(),
-                ));
-            }
-
-            let url = format!(
-                "{}/drives/{}/root:/{}:/content",
-                self.base_url,
-                drive_id,
-                graph_api_utils::encode_item_path_for_api(&item_path)
-            );
-
-            // Use the resumable session path when the file is known to be large or
-            // when size is unknown (safe default to avoid OOM on very large files).
-            let use_session = size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
-            Ok((url, use_session))
+            item_path,
         })
-        .and_then(|r| r)?;
+    }
 
-        if !use_session {
-            return Ok(Box::new(writer::SharePointWriter {
-                mode: writer::SharePointUploadMode::SimplePut {
-                    buffer: Vec::new(),
-                    url,
-                    auth_service: self.auth_service.clone(),
-                    client: self.client.clone(),
-                },
-            }));
+    fn item_path(ctx: &Self::Ctx) -> &str {
+        &ctx.item_path
+    }
+
+    fn content_root(fs: &GraphFileSystem<Self>, ctx: &Self::Ctx) -> String {
+        format!("{}/drives/{}", fs.base_url, ctx.drive_id)
+    }
+
+    fn build_result_path(ctx: &Self::Ctx, item_path: &str) -> PathBuf {
+        PathBuf::from(VirtualPath::build_sharepoint_url(
+            &ctx.site_url,
+            &ctx.drive_id_or_name,
+            item_path,
+        ))
+    }
+
+    // copy/move のリクエストボディ。parentReference は `{driveId, id}` で、
+    // ドライブ跨ぎ（`src_drive_id != dest_drive_id`）は SharePoint API 側でも
+    // 不可のためここで拒否する。
+    async fn dest_parent_reference(
+        fs: &GraphFileSystem<Self>,
+        src_ctx: &Self::Ctx,
+        dest_ctx: &Self::Ctx,
+    ) -> Result<serde_json::Value, AppError> {
+        if src_ctx.drive_id != dest_ctx.drive_id {
+            return Err(AppError::SharePointError(
+                "Cross-drive copy/move is not supported".to_string(),
+            ));
         }
-
-        // Create the upload session upfront: another single metadata call.
-        let upload_url = block_on_async(async {
-            writer::create_upload_session(&self.client, &self.auth_service, &url)
-                .await
-                .map_err(AppError::Io)
-        })
-        .and_then(|r| r)?;
-
-        // Channel for sending file chunks to the background upload task.
-        // Capacity 2: provides backpressure so at most 2 chunks are buffered in flight.
-        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
-        // Channel for the background task to return its final result to flush().
-        let (result_tx, result_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
-        // Per-chunk ACK channel: background task sends () after each successful chunk
-        // upload so write() can block at actual upload speed for accurate progress.
-        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
-
-        // Spawn the background upload task on the existing Tokio runtime.
-        // If no runtime is available (e.g., in synchronous unit tests), create a
-        // temporary multi-threaded runtime owned by the writer.
-        let client = self.client.clone();
-        let task_future = writer::background_upload_task(
-            rx,
-            result_tx,
-            ack_tx,
-            client,
-            upload_url,
-            size_hint,
-            progress_callback,
-            cancellation_token,
-        );
-
-        let owned_runtime = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle.spawn(task_future);
-                None
-            }
-            Err(_) => {
-                let rt = tokio::runtime::Builder::new_multi_thread()
-                    .enable_all()
-                    .build()
-                    .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
-                rt.spawn(task_future);
-                Some(rt)
-            }
-        };
-
-        Ok(Box::new(writer::SharePointWriter {
-            mode: writer::SharePointUploadMode::UploadSession {
-                chunk_buf: Vec::new(),
-                tx: Some(tx),
-                ack_rx,
-                result_rx,
-                _runtime: owned_runtime,
-            },
+        let dest_content_root = Self::content_root(fs, dest_ctx);
+        let dest_id = fs
+            .resolve_item_id(&dest_content_root, &dest_ctx.item_path)
+            .await?;
+        Ok(serde_json::json!({
+            "parentReference": { "driveId": dest_ctx.drive_id, "id": dest_id }
         }))
     }
 
-    fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
-        block_on_async(async {
-            let token = self.get_token()?;
-
-            let (site_url, drive_id_or_name, item_path) = sharing::parse_drive_path(target);
-            let drive_id =
-                sharing::resolve_drive_id_cached(self, &site_url, &drive_id_or_name).await?;
-
-            let url = format!(
-                "{}/drives/{}/root:/{}",
-                self.base_url,
-                drive_id,
-                graph_api_utils::encode_item_path_for_api(&item_path)
-            );
-            let body = serde_json::json!({
-                "name": new_name
-            });
-
-            let response = self
-                .client
-                .patch(&url)
-                .bearer_auth(token)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-            if !response.status().is_success() {
-                let err_body = response.text().await.unwrap_or_default();
-                return Err(AppError::SharePointError(format!(
-                    "Failed to rename: {}",
-                    err_body
-                )));
-            }
-
-            Ok(())
-        })?
-    }
-
-    fn delete_items(
-        &self,
-        paths: &[PathBuf],
-        // SharePoint は paths から file_name() で実名を導けるため names は使わない（#467）
-        _names: Option<&[String]>,
-        _owner: Option<isize>,
-        _progress_callback: Option<
-            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
-        >,
-        _cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<Vec<TrashedItem>, AppError> {
-        // クラウドはごみ箱内パスを捕捉できないため空 Vec を返す（Undo 対象外）。
-        block_on_async(async {
-            let token = self.get_token()?;
-
-            for path in paths {
-                let (site_url, drive_id_or_name, item_path) = sharing::parse_drive_path(path);
-                let drive_id =
-                    sharing::resolve_drive_id_cached(self, &site_url, &drive_id_or_name).await?;
-
-                let url = format!(
-                    "{}/drives/{}/root:/{}",
-                    self.base_url,
-                    drive_id,
-                    graph_api_utils::encode_item_path_for_api(&item_path)
-                );
-                let response = self
-                    .client
-                    .delete(&url)
-                    .bearer_auth(token.clone())
-                    .send()
-                    .await
-                    .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-                if !response.status().is_success() {
-                    let err_body = response.text().await.unwrap_or_default();
-                    log::error!("Failed to delete {}: {}", path.display(), err_body);
-                }
-            }
-            Ok(())
-        })?
-        .map(|()| Vec::new())
-    }
-
-    fn copy_items(
-        &self,
-        srcs: &[PathBuf],
-        _names: Option<&[String]>,
-        dest: &Path,
-        _owner: Option<isize>,
-        conflict: &mut crate::domain::job_ui::ConflictResolver,
-        progress_callback: Option<
-            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
-        >,
-        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<Vec<TransferDest>, AppError> {
-        use crate::domain::job_ui::ConflictResolution;
-
-        let total = srcs.len();
-
-        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
-        block_on_async(async {
-            for (i, src) in srcs.iter().enumerate() {
-                check_cancellation(cancellation_token)?;
-
-                // 競合チェック: コピー先に同名ファイルが存在する場合はユーザーに確認する
-                let item_name = src
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-                let target_path = build_target_path(dest, &item_name);
-                // block_on_async のネストを避けるため exists_async を直接 await する
-                if self.exists_async(&target_path).await.unwrap_or(false) {
-                    match conflict.resolve(&item_name) {
-                        ConflictResolution::Overwrite => {}
-                        ConflictResolution::Skip => continue,
-                        ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
-                    }
-                }
-
-                self.copy_item_async(
-                    src,
-                    dest,
-                    None,
-                    progress_callback,
-                    cancellation_token,
-                    total,
-                    i,
-                )
-                .await?;
-            }
-            Ok(())
-        })?
-        .map(|()| Vec::new())
-    }
-
-    fn move_items(
-        &self,
-        srcs: &[PathBuf],
-        _names: Option<&[String]>,
-        dest: &Path,
-        _owner: Option<isize>,
-        conflict: &mut crate::domain::job_ui::ConflictResolver,
-        progress_callback: Option<
-            &(dyn Fn(crate::domain::file_system::ProgressInfo) + Send + Sync),
-        >,
-        cancellation_token: Option<&std::sync::atomic::AtomicBool>,
-    ) -> Result<Vec<TransferDest>, AppError> {
-        use crate::domain::job_ui::ConflictResolution;
-
-        let total = srcs.len();
-
-        // クラウドは実宛先を捕捉できないため空 Vec を返す（Undo 対象外）。
-        block_on_async(async {
-            for (i, src) in srcs.iter().enumerate() {
-                check_cancellation(cancellation_token)?;
-
-                let item_name = src
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string();
-
-                // 競合チェック: 移動先に同名ファイルが存在する場合はユーザーに確認する
-                let target_path = build_target_path(dest, &item_name);
-                // block_on_async のネストを避けるため exists_async を直接 await する
-                if self.exists_async(&target_path).await.unwrap_or(false) {
-                    match conflict.resolve(&item_name) {
-                        ConflictResolution::Overwrite => {}
-                        ConflictResolution::Skip => continue,
-                        ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
-                    }
-                }
-
-                // Fix B: 各ファイル移動前に 0% を通知してダイアログを早期生成させる
-                notify_progress(progress_callback, total, i, 1, 0, item_name.clone());
-
-                self.move_item_async(src, dest).await?;
-
-                notify_progress(progress_callback, total, i + 1, 1, 1, item_name);
-            }
-            Ok(())
-        })?
-        .map(|()| Vec::new())
-    }
-
-    fn duplicate_item(
-        &self,
-        src: &Path,
-        // 階層パスのため複製先は `src.parent()` から導出する（`dest_dir` は不要）。
-        _dest_dir: &Path,
-        new_name: &str,
-        _owner: Option<isize>,
-    ) -> Result<(), AppError> {
-        let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
-        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name), None, None, 1, 0))?
-    }
-
-    fn update_timestamps(
-        &self,
-        _path: &Path,
-        _created: Option<SystemTime>,
-        _modified: Option<SystemTime>,
-        _accessed: Option<SystemTime>,
-        _owner: Option<isize>,
-    ) -> Result<(), AppError> {
-        Err(AppError::Unsupported)
-    }
-
-    fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
-        Err(AppError::Unsupported)
+    fn list_sharing_url(
+        fs: &GraphFileSystem<Self>,
+        url: &str,
+    ) -> impl Future<Output = Result<Vec<FileItem>, AppError>> + Send {
+        sharing::list_sharing_url_async(fs, url)
     }
 }

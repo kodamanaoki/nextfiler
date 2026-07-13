@@ -1,3 +1,9 @@
+//! SharePoint 固有の site/drive 解決と共有リンク一覧。
+//!
+//! `GraphFileSystem<SharePointProvider>` の provider フック（`resolve_context` /
+//! `list_sharing_url` / `is_sharing_url`）から呼ばれる。drive_id の解決キャッシュは
+//! provider（`fs.provider.drive_id_cache`）に保持する。
+
 use super::SharePointFileSystem;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileType};
@@ -8,13 +14,13 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// SharePoint 共有リンク（/:f:/s/ 等）かどうかを判定する。
-pub(super) fn is_sharing_url(url_str: &str) -> bool {
+pub(crate) fn is_sharing_url(url_str: &str) -> bool {
     // 共有リンクはパスに /:X:/s/ または /:X:/g/ のセグメントを含む
     url_str.contains("/:") && (url_str.contains(":/s/") || url_str.contains(":/g/"))
 }
 
 /// 共有リンクを Graph API の shares エンドポイント用に base64url エンコードする。
-pub(super) fn encode_sharing_url(url: &str) -> String {
+fn encode_sharing_url(url: &str) -> String {
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(url.as_bytes());
     let encoded = encoded
@@ -26,7 +32,7 @@ pub(super) fn encode_sharing_url(url: &str) -> String {
 }
 
 /// SharePoint 共有リンクを解決してフォルダ内容を一覧する。
-pub(super) async fn list_sharing_url_async(
+pub(crate) async fn list_sharing_url_async(
     fs: &SharePointFileSystem,
     sharing_url: &str,
 ) -> Result<Vec<FileItem>, AppError> {
@@ -151,14 +157,14 @@ pub(super) async fn list_sharing_url_async(
 ///
 /// 新形式: https:// URL → VirtualPath::parse_sharepoint_url_parts() で分割
 /// 旧形式 (後方互換): site_url|drive_id|item_path のパイプ区切り
-pub(super) fn parse_drive_path(path: &Path) -> (String, String, String) {
+pub(crate) fn parse_drive_path(path: &Path) -> (String, String, String) {
     let path_str = path.to_string_lossy();
     log::debug!("[SharePoint::parse_drive_path] input path: {:?}", path_str);
 
     // https:// 形式の SharePoint URL
     if path_str.starts_with("https://")
         && let Some((site_url, library, item_path)) =
-            crate::domain::virtual_path::VirtualPath::parse_sharepoint_url_parts(&path_str)
+            VirtualPath::parse_sharepoint_url_parts(&path_str)
     {
         log::debug!(
             "[SharePoint::parse_drive_path] parsed → site_url={:?}, library={:?}, item_path={:?}",
@@ -184,7 +190,8 @@ pub(super) fn parse_drive_path(path: &Path) -> (String, String, String) {
     }
 }
 
-pub(super) async fn resolve_drive_id_cached(
+/// site_url + library_name/drive_id から drive_id を解決する（provider 内キャッシュ付き）。
+pub(crate) async fn resolve_drive_id_cached(
     fs: &SharePointFileSystem,
     site_url: &str,
     drive_id_or_name: &str,
@@ -200,9 +207,13 @@ pub(super) async fn resolve_drive_id_cached(
         return Ok(drive_id_or_name.to_string());
     }
 
-    // Cache 検索
+    // Cache 検索（キャッシュは provider 内に保持）
     {
-        let cache = fs.drive_id_cache.read().unwrap_or_else(|e| e.into_inner());
+        let cache = fs
+            .provider
+            .drive_id_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let key = (site_url.to_string(), drive_id_or_name.to_string());
         if let Some(id) = cache.get(&key) {
             return Ok(id.clone());
@@ -214,7 +225,11 @@ pub(super) async fn resolve_drive_id_cached(
 
     // Cache 保存
     {
-        let mut cache = fs.drive_id_cache.write().unwrap_or_else(|e| e.into_inner());
+        let mut cache = fs
+            .provider
+            .drive_id_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         let key = (site_url.to_string(), drive_id_or_name.to_string());
         cache.insert(key, drive_id.clone());
     }
@@ -223,10 +238,7 @@ pub(super) async fn resolve_drive_id_cached(
 }
 
 /// site_url (host/sites/name) から site_id を解決
-pub(super) async fn resolve_site_id(
-    fs: &SharePointFileSystem,
-    site_url: &str,
-) -> Result<String, AppError> {
+async fn resolve_site_id(fs: &SharePointFileSystem, site_url: &str) -> Result<String, AppError> {
     let token = fs.get_token()?;
     let url = format!("{}/sites/{}", fs.base_url, site_url.replacen('/', ":/", 1));
 
@@ -256,7 +268,7 @@ pub(super) async fn resolve_site_id(
 }
 
 /// site_id と library_name から drive_id を解決
-pub(super) async fn resolve_drive_id(
+async fn resolve_drive_id(
     fs: &SharePointFileSystem,
     site_id: &str,
     library_name: &str,
@@ -308,47 +320,4 @@ pub(super) async fn resolve_drive_id(
         })
         .map(|d| d.id.clone())
         .ok_or_else(|| AppError::SharePointError(format!("Drive not found: {}", library_name)))
-}
-
-/// graph item id を解決
-pub(super) async fn resolve_item_id(
-    fs: &SharePointFileSystem,
-    drive_id: &str,
-    item_path: &str,
-) -> Result<String, AppError> {
-    let token = fs.get_token()?;
-    let url = if item_path.is_empty() {
-        format!("{}/drives/{}/root", fs.base_url, drive_id)
-    } else {
-        format!(
-            "{}/drives/{}/root:/{}",
-            fs.base_url,
-            drive_id,
-            graph_api_utils::encode_item_path_for_api(item_path)
-        )
-    };
-
-    let response = fs
-        .client
-        .get(&url)
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|e| AppError::SharePointError(e.to_string()))?;
-    let response = graph_api_utils::check_graph_response(
-        response,
-        "Failed to resolve item ID",
-        AppError::SharePointError,
-    )
-    .await?;
-
-    let json: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| AppError::SharePointError(e.to_string()))?;
-
-    json["id"]
-        .as_str()
-        .map(|s| s.to_string())
-        .ok_or_else(|| AppError::SharePointError("Item ID not found in response".to_string()))
 }
