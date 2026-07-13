@@ -1,0 +1,362 @@
+use super::models::{
+    DropboxEntry, ListFolderContinueResponse, ListFolderResponse, path_display_to_url,
+    url_to_api_path,
+};
+use super::{API_BASE_URL, CONTENT_BASE_URL, DropboxProvider, header_safe_json};
+use crate::domain::error::AppError;
+use crate::domain::file_system::FileItem;
+use crate::infrastructure::cloud_primitives::check_rest_response;
+use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, sort_folders_first};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
+
+/// Dropbox API レスポンスのステータスを確認し、エラーの場合はエラーを返す。
+pub(crate) async fn check_dropbox_response(
+    response: reqwest::Response,
+    context: &str,
+) -> Result<reqwest::Response, AppError> {
+    check_rest_response(response, |r, status| async move {
+        let body = r.text().await.unwrap_or_default();
+        AppError::DropboxError(format!("{}: HTTP {} — {}", context, status, body))
+    })
+    .await
+}
+
+impl CloudProvider for DropboxProvider {
+    fn create() -> Self {
+        Self {
+            content_base_url: CONTENT_BASE_URL.to_string(),
+        }
+    }
+
+    fn base_url(&self) -> String {
+        API_BASE_URL.to_string()
+    }
+
+    // ─── 読み取り操作 ─────────────────────────────────────────────────────
+
+    async fn list_page<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        parent: &'a Path,
+        cursor: Option<String>,
+    ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
+        let (entries, next_cursor, has_more) = match cursor {
+            None => {
+                let api_path = url_to_api_path(&parent.to_string_lossy());
+                let body = serde_json::json!({
+                    "path": api_path,
+                    "recursive": false,
+                    "include_deleted": false,
+                    "limit": 2000,
+                });
+                let resp = http
+                    .client
+                    .post(format!("{}/files/list_folder", http.base_url))
+                    .bearer_auth(http.token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| AppError::DropboxError(e.to_string()))?;
+                let resp = check_dropbox_response(resp, "list_folder").await?;
+                let r: ListFolderResponse = resp
+                    .json()
+                    .await
+                    .map_err(|e| AppError::DropboxError(e.to_string()))?;
+                (r.entries, r.cursor, r.has_more)
+            }
+            Some(c) => {
+                let body = serde_json::json!({ "cursor": c });
+                let resp = http
+                    .client
+                    .post(format!("{}/files/list_folder/continue", http.base_url))
+                    .bearer_auth(http.token)
+                    .json(&body)
+                    .send()
+                    .await
+                    .map_err(|e| AppError::DropboxError(e.to_string()))?;
+                let resp = check_dropbox_response(resp, "list_folder/continue").await?;
+                let r: ListFolderContinueResponse = resp
+                    .json()
+                    .await
+                    .map_err(|e| AppError::DropboxError(e.to_string()))?;
+                (r.entries, r.cursor, r.has_more)
+            }
+        };
+
+        let items = entries.iter().map(|e| e.to_file_item()).collect();
+        let next = if has_more { Some(next_cursor) } else { None };
+        Ok((items, next))
+    }
+
+    async fn get_metadata<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        path: &'a Path,
+    ) -> Result<FileItem, AppError> {
+        let api_path = url_to_api_path(&path.to_string_lossy());
+        let body = serde_json::json!({ "path": api_path });
+        let resp = http
+            .client
+            .post(format!("{}/files/get_metadata", http.base_url))
+            .bearer_auth(http.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+
+        let status = resp.status();
+        if status.as_u16() == 409 {
+            // path_not_found
+            return Err(AppError::PathNotFound(path.to_string_lossy().to_string()));
+        }
+        let resp = check_dropbox_response(resp, "get_metadata").await?;
+        let entry: DropboxEntry = resp
+            .json()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+        Ok(entry.to_file_item())
+    }
+
+    // ─── 書き込み操作 ─────────────────────────────────────────────────────
+
+    async fn create_dir<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        parent_path: &'a Path,
+    ) -> Result<PathBuf, AppError> {
+        let api_path = url_to_api_path(&parent_path.to_string_lossy());
+        let body = serde_json::json!({
+            "path": api_path,
+            "autorename": false,
+        });
+        let resp = http
+            .client
+            .post(format!("{}/files/create_folder_v2", http.base_url))
+            .bearer_auth(http.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+        check_dropbox_response(resp, "create_folder_v2").await?;
+        // 階層パスベースのため、作成したフォルダーのパスは入力パスそのもの。
+        Ok(parent_path.to_path_buf())
+    }
+
+    async fn create_file<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        parent_path: &'a Path,
+        base_name: &'a str,
+    ) -> Result<PathBuf, AppError> {
+        let parent_api = url_to_api_path(&parent_path.to_string_lossy());
+        let api_path = if parent_api.is_empty() {
+            format!("/{}", base_name)
+        } else {
+            format!("{}/{}", parent_api, base_name)
+        };
+
+        let arg = serde_json::json!({
+            "path": api_path,
+            "mode": "add",
+            "autorename": false,
+            "mute": true,
+        });
+        let resp = http
+            .client
+            .post(format!("{}/files/upload", self.content_base_url))
+            .bearer_auth(http.token)
+            .header("Dropbox-API-Arg", header_safe_json(&arg))
+            .header("Content-Type", "application/octet-stream")
+            .body(vec![])
+            .send()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+        let resp = check_dropbox_response(resp, "upload (create_file)").await?;
+        let entry: DropboxEntry = resp
+            .json()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+        let url = entry
+            .path_display
+            .as_deref()
+            .map(path_display_to_url)
+            .unwrap_or_else(|| format!("https://www.dropbox.com/home{}", api_path));
+        Ok(PathBuf::from(url))
+    }
+
+    async fn rename<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        target: &'a Path,
+        new_name: &'a str,
+    ) -> Result<(), AppError> {
+        let from_api = url_to_api_path(&target.to_string_lossy());
+        // 親ディレクトリパスを取得して新名前を結合
+        let to_api = if let Some(pos) = from_api.rfind('/') {
+            format!("{}/{}", &from_api[..pos], new_name)
+        } else {
+            format!("/{}", new_name)
+        };
+
+        let body = serde_json::json!({
+            "from_path": from_api,
+            "to_path": to_api,
+            "autorename": false,
+        });
+        let resp = http
+            .client
+            .post(format!("{}/files/move_v2", http.base_url))
+            .bearer_auth(http.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+        check_dropbox_response(resp, "move_v2 (rename)").await?;
+        Ok(())
+    }
+
+    async fn delete_one<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        path: &'a Path,
+    ) -> Result<(), AppError> {
+        let api_path = url_to_api_path(&path.to_string_lossy());
+        let body = serde_json::json!({ "path": api_path });
+        let resp = http
+            .client
+            .post(format!("{}/files/delete_v2", http.base_url))
+            .bearer_auth(http.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+        check_dropbox_response(resp, "delete_v2").await?;
+        Ok(())
+    }
+
+    async fn copy_one<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        src: &'a Path,
+        dest_parent: &'a Path,
+        new_name: Option<&'a str>,
+    ) -> Result<(), AppError> {
+        let from_api = url_to_api_path(&src.to_string_lossy());
+        let dest_api = url_to_api_path(&dest_parent.to_string_lossy());
+        let file_name =
+            new_name.unwrap_or_else(|| src.file_name().and_then(|n| n.to_str()).unwrap_or("copy"));
+        let to_api = if dest_api.is_empty() {
+            format!("/{}", file_name)
+        } else {
+            format!("{}/{}", dest_api, file_name)
+        };
+
+        let body = serde_json::json!({
+            "from_path": from_api,
+            "to_path": to_api,
+            "autorename": false,
+        });
+        let resp = http
+            .client
+            .post(format!("{}/files/copy_v2", http.base_url))
+            .bearer_auth(http.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+        check_dropbox_response(resp, "copy_v2").await?;
+        Ok(())
+    }
+
+    async fn move_one<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        src: &'a Path,
+        dest_parent: &'a Path,
+    ) -> Result<(), AppError> {
+        let from_api = url_to_api_path(&src.to_string_lossy());
+        let dest_api = url_to_api_path(&dest_parent.to_string_lossy());
+        let file_name = src.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let to_api = if dest_api.is_empty() {
+            format!("/{}", file_name)
+        } else {
+            format!("{}/{}", dest_api, file_name)
+        };
+        let body = serde_json::json!({
+            "from_path": from_api,
+            "to_path": to_api,
+            "autorename": false,
+        });
+        let resp = http
+            .client
+            .post(format!("{}/files/move_v2", http.base_url))
+            .bearer_auth(http.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| AppError::DropboxError(e.to_string()))?;
+        check_dropbox_response(resp, "move_v2").await?;
+        Ok(())
+    }
+
+    async fn update_modified_time<'a>(
+        &'a self,
+        _http: &'a CloudHttp<'a>,
+        _path: &'a Path,
+        _mtime: SystemTime,
+    ) -> Result<(), AppError> {
+        // Dropbox API v2 は修正時刻の直接設定をサポートしていない
+        Ok(())
+    }
+
+    // ─── I/O ──────────────────────────────────────────────────────────────
+
+    fn open_read(
+        &self,
+        http: &CloudHttp<'_>,
+        path: &Path,
+    ) -> Result<Box<dyn Read + Send>, AppError> {
+        super::reader::open_read(self, http, path)
+    }
+
+    fn open_write(
+        &self,
+        http: &CloudHttp<'_>,
+        path: &Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn Write + Send>, AppError> {
+        super::writer::open_write(
+            self,
+            http,
+            path,
+            size_hint,
+            progress_callback,
+            cancellation_token,
+        )
+    }
+
+    // ─── ポリシー hook ────────────────────────────────────────────────────
+
+    fn progress_name(&self, path: &Path, _names: Option<&[String]>, _index: usize) -> String {
+        // Dropbox は階層パスのため実名を `file_name()` から導ける（names は不使用, #467）。
+        path.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+
+    fn duplicate_parent<'a>(&self, src: &'a Path, _dest_dir: &'a Path) -> &'a Path {
+        // 階層パスのため複製先は `src.parent()` から導出する（`dest_dir` は不要）。
+        src.parent().unwrap_or(src)
+    }
+
+    fn finalize_listing(&self, items: &mut Vec<FileItem>) {
+        // フォルダー優先、次に名前順でソート
+        sort_folders_first(items);
+    }
+}

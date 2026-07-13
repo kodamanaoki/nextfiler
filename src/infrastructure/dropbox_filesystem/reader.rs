@@ -1,21 +1,25 @@
-use super::DropboxFileSystem;
-use super::api::check_dropbox_response;
+use super::DropboxProvider;
 use super::models::url_to_api_path;
+use super::provider::check_dropbox_response;
 use crate::domain::error::AppError;
 use crate::infrastructure::cloud_primitives::spawn_streaming_download;
+use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use std::io::{self, Read};
 use std::path::Path;
 
 /// バックグラウンドスレッドでダウンロードしながらパイプで読み取るリーダーを返す。
-pub fn open_read(fs: &DropboxFileSystem, path: &Path) -> Result<Box<dyn Read + Send>, AppError> {
+pub fn open_read(
+    provider: &DropboxProvider,
+    http: &CloudHttp<'_>,
+    path: &Path,
+) -> Result<Box<dyn Read + Send>, AppError> {
     let api_path = url_to_api_path(&path.to_string_lossy());
-    let token = fs.get_token()?;
     let arg = serde_json::json!({ "path": api_path });
-    let url = format!("{}/files/download", fs.content_base_url);
-    let request = fs
+    let url = format!("{}/files/download", provider.content_base_url);
+    let request = http
         .client
         .post(&url)
-        .bearer_auth(&token)
+        .bearer_auth(http.token)
         .header("Dropbox-API-Arg", super::header_safe_json(&arg))
         .header("Content-Type", "");
 
