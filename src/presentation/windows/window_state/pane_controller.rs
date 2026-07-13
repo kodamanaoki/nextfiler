@@ -2128,4 +2128,314 @@ mod tests {
         let path = PathBuf::from("C:\\foo\\bar");
         assert_eq!(nearest_existing_ancestor(&path, |_| false), None);
     }
+
+    // ---- ストリーミング列挙の split-brain ガード (#557 / #704) ----
+    //
+    // presentation 層のガードは job_id 照合に集約されている:
+    //   - `handle_list_dir_partial` / `handle_list_dir_complete` は
+    //     `in_flight_listing == Some(job_id)` のタブにのみバッチ/結果を適用し、
+    //     一致しない（＝旧ジョブの遅延到着）通知は破棄する。
+    //   - `request_navigation` は新ナビゲーション開始時に旧ジョブを cancel し、
+    //     `in_flight_listing` を差し替え・`streaming_listing` をリセットする。
+    // navigator 層のテスト（navigator.rs）はワーカー側の早期確定/キャンセルを、
+    // ここでは UI スレッド側の job_id ガードを検証する。
+
+    use crate::application::job_manager::{JobId, JobManager, ListDirCompletion, ListDirPartial};
+    use crate::application::navigator::{NavCommit, NavKind, PreparedListing};
+    use crate::domain::FileItem;
+    use crate::domain::file_system::FileType;
+    use crate::tests::mocks::MockListView;
+
+    fn mk_item(name: &str) -> FileItem {
+        FileItem::new(
+            name.to_string(),
+            PathBuf::from(format!("C:\\{}", name)),
+            FileType::File,
+            0,
+            None,
+            0,
+        )
+    }
+
+    /// active タブに観測可能な `MockListView` を差し込み、モデル項目を覗く Arc を返す。
+    fn attach_mock_list_view(state: &mut WindowState) -> Arc<std::sync::Mutex<Vec<FileItem>>> {
+        let mock = MockListView::new();
+        let model_items = mock.model_items.clone();
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
+        model_items
+    }
+
+    fn nav_commit(path: &str, fs: Arc<dyn crate::domain::FileSystem>, kind: NavKind) -> NavCommit {
+        NavCommit {
+            path: VirtualPath::from_physical(PathBuf::from(path)),
+            fs,
+            kind,
+            target_name: None,
+        }
+    }
+
+    /// job_id が一致する初回バッチは navigator を早期確定し（`begin_navigation`）、
+    /// `streaming_listing` を立ててモデルを差し替える。照合の識別能（＝正常経路）を示す。
+    #[test]
+    fn handle_list_dir_partial_first_batch_early_commits() {
+        let mut state = create_test_state();
+        let model_items = attach_mock_list_view(&mut state);
+        let fs = state.services.file_system.clone();
+
+        let job = JobId::from_raw(1);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
+
+        PaneController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job,
+                pane_index: 0,
+                items: vec![mk_item("a.txt"), mk_item("b.txt")],
+                nav: Some(nav_commit("C:\\target", fs, NavKind::Push)),
+            },
+        );
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        // 初回バッチ到着で navigator が遷移先へ早期確定している (#557)。
+        assert_eq!(
+            tab.navigator.get_current_path().as_physical_path().unwrap(),
+            &PathBuf::from("C:\\target")
+        );
+        // streaming 追跡が当該 job で立つ。
+        assert_eq!(tab.streaming_listing, Some(job));
+        // モデルがバッチ内容へ差し替わっている。
+        let names: Vec<_> = model_items
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        assert_eq!(names, vec!["a.txt".to_string(), "b.txt".to_string()]);
+    }
+
+    /// 旧 job のバッチが新ナビゲーション開始後に遅延到着しても破棄され、navigator も
+    /// モデルも汚染されないこと（split-brain 回帰の中核）。
+    #[test]
+    fn handle_list_dir_partial_discards_stale_job() {
+        let mut state = create_test_state();
+        let model_items = attach_mock_list_view(&mut state);
+        let fs = state.services.file_system.clone();
+
+        // 現在は新ジョブ job_new を待っている状態（旧ジョブ job_old は差し替え済み）。
+        let job_old = JobId::from_raw(1);
+        let job_new = JobId::from_raw(2);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job_new);
+
+        let path_before = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+
+        // 旧ジョブ job_old のバッチが遅れて到着する。
+        PaneController::handle_list_dir_partial(
+            &mut state,
+            ListDirPartial {
+                job_id: job_old,
+                pane_index: 0,
+                items: vec![mk_item("stale.txt")],
+                nav: Some(nav_commit("C:\\stale", fs, NavKind::Push)),
+            },
+        );
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        // navigator は旧パスへ早期確定していない（現在パス不変）。
+        assert_eq!(tab.navigator.get_current_path(), &path_before);
+        // streaming 追跡は立たない（旧ジョブは破棄された）。
+        assert_eq!(tab.streaming_listing, None);
+        // in_flight は新ジョブのまま。
+        assert_eq!(tab.in_flight_listing, Some(job_new));
+        // モデルへ stale 項目が入っていない。
+        assert!(model_items.lock().unwrap().is_empty());
+    }
+
+    /// 旧 job の完了通知が遅延到着しても破棄され、navigator が旧結果へコミットされないこと。
+    #[test]
+    fn handle_list_dir_complete_discards_stale_job() {
+        let mut state = create_test_state();
+        let fs = state.services.file_system.clone();
+        let window = HWND(std::ptr::null_mut());
+
+        let job_old = JobId::from_raw(1);
+        let job_new = JobId::from_raw(2);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job_new);
+
+        let path_before = state.ui.pane_manager.panes[0]
+            .active_tab()
+            .navigator
+            .get_current_path()
+            .clone();
+
+        // 旧ジョブ job_old の完了結果（遷移先 C:\stale）が遅れて到着する。
+        let stale_path = VirtualPath::from_physical(PathBuf::from("C:\\stale"));
+        PaneController::handle_list_dir_complete(
+            &mut state,
+            window,
+            ListDirCompletion {
+                job_id: job_old,
+                pane_index: 0,
+                path: stale_path.clone(),
+                result: Ok(PreparedListing {
+                    path: stale_path,
+                    fs,
+                    items: vec![mk_item("stale.txt")],
+                    kind: NavKind::Push,
+                    target_name: None,
+                }),
+            },
+        );
+
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        // 旧結果は破棄され、navigator は現在パスのまま・in_flight も新ジョブのまま。
+        assert_eq!(tab.navigator.get_current_path(), &path_before);
+        assert_eq!(tab.in_flight_listing, Some(job_new));
+    }
+
+    /// 新ナビゲーション開始（`request_navigation`）は、進行中だった旧ジョブを**実際に
+    /// キャンセルする**こと。実在するブロッキング列挙ジョブを登録し、`request_navigation`
+    /// 後にその完了通知が `OperationCancelled` で届くことを観測する（#704 レビュー指摘対応:
+    /// 未登録 job_id への no-op cancel ではキャンセル削除に気付けないため）。併せて
+    /// `in_flight_listing` の差し替えと `streaming_listing` のリセットも確認する。
+    #[test]
+    fn request_navigation_cancels_old_inflight_job() {
+        use crate::application::job_manager::ListDirectoryNotifier;
+        use crate::application::navigator::NavigationRequest;
+        use crate::domain::FileSystem;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // 列挙に入ったことを通知してから、キャンセルトークンが立つまで実行中を維持する FS。
+        // request_navigation が旧ジョブへ request_cancel するまでトークンを登録済みに保つ。
+        struct BlockingUntilCancelFs {
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+        }
+        impl FileSystem for BlockingUntilCancelFs {
+            fn list_directory(
+                &self,
+                _path: &std::path::Path,
+                _sink: &mut dyn crate::domain::file_system::ListingSink,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<(), AppError> {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                // キャンセルされるまで実行中を維持する（＝トークンが登録済みのまま残る）。
+                loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(AppError::OperationCancelled);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            fn exists(&self, _: &std::path::Path) -> bool {
+                true
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                Ok(vec![])
+            }
+            fn get_item(&self, _: &std::path::Path) -> Result<FileItem, AppError> {
+                unimplemented!()
+            }
+        }
+
+        // 列挙完了通知を記録するテストダブル（job_id と OperationCancelled 判定を送る）。
+        struct CapturingListNotifier {
+            tx: Mutex<mpsc::Sender<(JobId, bool)>>,
+        }
+        impl ListDirectoryNotifier for CapturingListNotifier {
+            fn notify_list_complete(&self, completion: ListDirCompletion) {
+                let cancelled = matches!(completion.result, Err(AppError::OperationCancelled));
+                let _ = self.tx.lock().unwrap().send((completion.job_id, cancelled));
+            }
+        }
+
+        let mut state = create_test_state();
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        let notifier = Arc::new(CapturingFileOperationNotifier::new());
+        let list_notifier = Arc::new(CapturingListNotifier {
+            tx: Mutex::new(done_tx),
+        });
+        let jm = JobManager::new_with_ui_delegate(
+            notifier,
+            Arc::new(crate::domain::job_ui::NoopJobUiDelegate),
+            list_notifier,
+            Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
+            Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+        );
+        state.services.job_manager = Some(jm);
+
+        // 旧ジョブをブロッキング FS で投入し、実行中（トークン登録済み）にする。
+        let blocking_fs: Arc<dyn FileSystem> = Arc::new(BlockingUntilCancelFs {
+            entered: Mutex::new(Some(entered_tx)),
+        });
+        let old_req = NavigationRequest {
+            path: VirtualPath::from_physical(PathBuf::from("C:\\big")),
+            fs: blocking_fs,
+            kind: NavKind::Replace,
+            target_name: None,
+        };
+        let old_id = state
+            .services
+            .job_manager
+            .as_ref()
+            .unwrap()
+            .request_list_directory(old_req, 0)
+            .expect("old list job should be submitted");
+        // ワーカーが列挙に入り、キャンセルトークンをポーリングし始めるまで待つ。
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("old job should enter list_directory");
+
+        // アクティブタブが旧ジョブを待っている状態にする。
+        {
+            let tab = state.ui.pane_manager.panes[0].active_tab_mut();
+            tab.in_flight_listing = Some(old_id);
+            tab.streaming_listing = Some(old_id);
+        }
+
+        // 新ナビゲーション開始。ここで旧ジョブが request_cancel される。
+        let new_req = NavigationRequest {
+            path: VirtualPath::from_physical(PathBuf::from("C:\\")),
+            fs: state.services.file_system.clone(),
+            kind: NavKind::Replace,
+            target_name: None,
+        };
+        PaneController::request_navigation(&mut state, 0, new_req);
+
+        // 旧ジョブの完了通知が OperationCancelled で届くことを観測する（キャンセルの実観測）。
+        let mut saw_old_cancelled = false;
+        while let Ok((jid, cancelled)) = done_rx.recv_timeout(Duration::from_secs(5)) {
+            if jid == old_id {
+                saw_old_cancelled = cancelled;
+                break;
+            }
+        }
+        assert!(
+            saw_old_cancelled,
+            "新ナビゲーション開始で旧ジョブが OperationCancelled になるべき"
+        );
+
+        // 併せて in_flight の差し替えと streaming リセットも確認する。
+        let tab = state.ui.pane_manager.panes[0].active_tab();
+        assert!(tab.in_flight_listing.is_some());
+        assert_ne!(tab.in_flight_listing, Some(old_id));
+        assert_eq!(tab.streaming_listing, None);
+    }
 }
