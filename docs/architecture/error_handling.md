@@ -138,9 +138,9 @@ Presentation 層が唯一エラーを **消費**（ユーザーへの表示）�
 
 ## UIでのエラー表示方針
 
-### 唯一の入口 `ErrorPresenter::notify`
+### 標準の入口 `ErrorPresenter::notify`
 
-`AppError` のユーザー通知は
+`AppError` のユーザー通知は原則
 [`src/presentation/error_notification.rs`](../../src/presentation/error_notification.rs) の
 `ErrorPresenter::notify` に一本化する。`notify` は `AppError::severity()` を見て、トースト／
 モーダルダイアログのどちらで表示するかを**自動的に決定する**。呼び出し側が個別に使い分けを
@@ -177,6 +177,19 @@ ErrorPresenter::notify(
 [`src/presentation/components/toast_notification.rs`](../../src/presentation/components/toast_notification.rs)
 を参照。`notify` を介さないバックグラウンド処理の結果通知（成功トースト等）は従来どおり
 `toast_manager.show(ToastOptions::...)` を直接使う。
+
+### `notify` を経由しない意図的な例外
+
+以下は `AppError` を扱うが、`notify` ではなく `DialogHelper::show_error_message` で直接
+表示する。いずれも「操作固有メッセージで包む」「独自 wndproc で `WindowState` を持たない」
+「modal サブダイアログ内でトーストが不適」といった事情による意図的な例外であり、コード側にも
+その旨を明記している。新規に同種の直書きを増やさないこと。
+
+- SMB 接続（[`command_handler/network.rs`](../../src/presentation/command_handler/network.rs)）
+  — AppError を「接続に失敗しました: {…}」で包み、認証失敗時は入力ダイアログを再表示する
+- SMB 接続管理ダイアログの接続/再接続/削除
+  （[`dialogs/smb_connections_dialog.rs`](../../src/presentation/dialogs/smb_connections_dialog.rs)）
+  — 独自 wndproc で `WindowState` を持たず、操作固有メッセージで包んで modal 内表示する
 
 ---
 
