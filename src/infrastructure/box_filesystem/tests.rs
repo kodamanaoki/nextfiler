@@ -1,10 +1,35 @@
 use super::*;
+use crate::application::auth_service::AuthService;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
-use crate::domain::file_system::FileType;
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileSystem, FileType, WritableFileSystem, collect_directory};
+use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
+use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
 use mockito::{Matcher, Server};
+use provider::{BoxProvider, extract_file_id};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+// ─── 共通ヘルパー ─────────────────────────────────────────────────────────────
+
+/// provider レベルテスト用の HTTP クライアント。
+fn client() -> reqwest::Client {
+    crate::infrastructure::http_client::new_client()
+}
+
+/// provider レベルテスト用の `CloudHttp` を借用で組み立てるためのマクロ。
+/// `token` はダミー（`AuthService` を要さず、モックサーバーはトークンを検証しない）。
+macro_rules! http {
+    ($client:expr, $url:expr) => {
+        CloudHttp {
+            client: &$client,
+            base_url: &$url,
+            token: "dummy_token",
+        }
+    };
+}
 
 struct DummyProvider;
 impl AuthTokenProvider for DummyProvider {
@@ -40,6 +65,8 @@ impl TokenStorage for DummyStorage {
     }
 }
 
+/// FS レベルテスト（`resolve_existing` / `resolve_virtual_path` / ページング）用に、
+/// モックサーバー URL を注入した [`BoxFileSystem`] を作る。
 fn create_test_fs(url: &str) -> BoxFileSystem {
     let auth_service = Arc::new(AuthService::new(
         Arc::new(DummyProvider),
@@ -57,18 +84,22 @@ fn create_test_fs(url: &str) -> BoxFileSystem {
     BoxFileSystem::new(auth_service).with_base_url(url)
 }
 
+// ─── 純粋ユーティリティ ────────────────────────────────────────────────────────
+
 /// `extract_file_id` は仮想パス `box://{id}` からスキームを剥がし、裸 id はそのまま返す。
 #[test]
 fn test_extract_file_id_strips_scheme() {
-    use super::api::extract_file_id;
     assert_eq!(extract_file_id(Path::new("box://12345")), "12345");
     // ナビゲーション経由の裸 id は no-op
     assert_eq!(extract_file_id(Path::new("12345")), "12345");
 }
 
-/// `list_children_async` はフォルダーアイテムを `FileItem` に変換し、folder/file を判別する。
+// ─── 読み取り（provider レベル）─────────────────────────────────────────────────
+
+/// `list_page` はフォルダーアイテムを `FileItem` に変換し、folder/file を判別する。
+/// 全件が 1 ページに収まるとき、継続カーソルは `None`。
 #[tokio::test]
-async fn test_list_children_async_maps_entries() {
+async fn test_list_page_maps_entries() {
     let mut server = Server::new_async().await;
     let _m = server
         .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
@@ -87,11 +118,13 @@ async fn test_list_children_async_maps_entries() {
         .create_async()
         .await;
 
-    let fs = create_test_fs(&server.url());
-    let items = fs
-        .list_children_async(Path::new("0"))
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let (items, next) = provider
+        .list_page(&http!(client, url), Path::new("0"), None)
         .await
-        .expect("list_children_async should succeed");
+        .expect("list_page should succeed");
 
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].name, "docs");
@@ -99,14 +132,16 @@ async fn test_list_children_async_maps_entries() {
     assert_eq!(items[1].name, "memo.txt");
     assert_eq!(items[1].file_type, FileType::File);
     assert_eq!(items[1].size, 42);
-    assert_eq!(items[1].path, std::path::PathBuf::from("box://22"));
+    assert_eq!(items[1].path, PathBuf::from("box://22"));
+    // 全件取得済みなので継続カーソルは無い
+    assert_eq!(next, None);
 }
 
-/// `total_count` がページ件数を超える場合は offset を進めて全ページ収集する。
+/// まだ全件取得していない場合、`list_page` は次の offset を継続カーソルとして返す。
 #[tokio::test]
-async fn test_list_children_async_paginates() {
+async fn test_list_page_returns_next_offset() {
     let mut server = Server::new_async().await;
-    let _p0 = server
+    let _m = server
         .mock("GET", Matcher::Regex(r"^/folders/0/items.*offset=0".to_string()))
         .with_status(200)
         .with_body(
@@ -114,29 +149,53 @@ async fn test_list_children_async_paginates() {
         )
         .create_async()
         .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let (items, next) = provider
+        .list_page(&http!(client, url), Path::new("0"), None)
+        .await
+        .expect("list_page should succeed");
+
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "a");
+    // まだ 1/2 件のため、次ページの offset=1 を返す
+    assert_eq!(next, Some("1".to_string()));
+}
+
+/// FS 経由の全ページ収集: `total_count` がページ件数を超える場合は offset を進めて
+/// 全ページを集約する（汎用ループ + Box の offset カーソル）。
+#[test]
+fn test_list_directory_paginates() {
+    let mut server = Server::new();
+    let _p0 = server
+        .mock("GET", Matcher::Regex(r"^/folders/0/items.*offset=0".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"total_count":2,"offset":0,"limit":1,"entries":[{"type":"file","id":"1","name":"a"}]}"#,
+        )
+        .create();
     let _p1 = server
         .mock("GET", Matcher::Regex(r"^/folders/0/items.*offset=1".to_string()))
         .with_status(200)
         .with_body(
             r#"{"total_count":2,"offset":1,"limit":1,"entries":[{"type":"file","id":"2","name":"b"}]}"#,
         )
-        .create_async()
-        .await;
+        .create();
 
     let fs = create_test_fs(&server.url());
-    let items = fs
-        .list_children_async(Path::new("0"))
-        .await
-        .expect("pagination should collect all pages");
+    let items =
+        collect_directory(&fs, Path::new("0")).expect("pagination should collect all pages");
 
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].name, "a");
     assert_eq!(items[1].name, "b");
 }
 
-/// `get_entry_async` はまず `/folders/{id}` を引く（フォルダーの場合）。
+/// `get_metadata` はまず `/folders/{id}` を引く（フォルダーの場合）。
 #[tokio::test]
-async fn test_get_entry_async_folder() {
+async fn test_get_metadata_folder() {
     let mut server = Server::new_async().await;
     let _m = server
         .mock("GET", Matcher::Regex(r"^/folders/11".to_string()))
@@ -145,18 +204,20 @@ async fn test_get_entry_async_folder() {
         .create_async()
         .await;
 
-    let fs = create_test_fs(&server.url());
-    let item = fs
-        .get_entry_async(Path::new("box://11"))
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let item = provider
+        .get_metadata(&http!(client, url), Path::new("box://11"))
         .await
-        .expect("get_entry_async should succeed for folder");
+        .expect("get_metadata should succeed for folder");
     assert_eq!(item.name, "docs");
     assert_eq!(item.file_type, FileType::Directory);
 }
 
 /// `/folders/{id}` が 404 のときは `/files/{id}` にフォールバックして取得する。
 #[tokio::test]
-async fn test_get_entry_async_file_fallback() {
+async fn test_get_metadata_file_fallback() {
     let mut server = Server::new_async().await;
     let _folder = server
         .mock("GET", Matcher::Regex(r"^/folders/22".to_string()))
@@ -171,11 +232,13 @@ async fn test_get_entry_async_file_fallback() {
         .create_async()
         .await;
 
-    let fs = create_test_fs(&server.url());
-    let item = fs
-        .get_entry_async(Path::new("box://22"))
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let item = provider
+        .get_metadata(&http!(client, url), Path::new("box://22"))
         .await
-        .expect("get_entry_async should fall back to /files");
+        .expect("get_metadata should fall back to /files");
     assert_eq!(item.name, "memo.txt");
     assert_eq!(item.file_type, FileType::File);
 }
@@ -192,9 +255,11 @@ fn test_open_read_strips_box_scheme() {
         .with_body("hello box")
         .create();
 
-    let fs = create_test_fs(&server.url());
-    let mut reader = fs
-        .open_read(Path::new("box://ABC"))
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let mut reader = provider
+        .open_read(&http!(client, url), Path::new("box://ABC"))
         .expect("open_read should normalize box:// to bare id");
     let mut buf = String::new();
     reader
@@ -233,11 +298,11 @@ fn test_resolve_virtual_path_fills_parent_chain() {
     }
 }
 
-// ─── 書き込み操作 ─────────────────────────────────────────────────────────────
+// ─── 書き込み（provider レベル）─────────────────────────────────────────────────
 
-/// `create_dir_async` は `POST /folders` で作成し、新しい実 id を返す。
+/// `create_dir` は `POST /folders` で作成し、新しい実 id を返す。
 #[tokio::test]
-async fn test_create_dir_async_returns_id() {
+async fn test_create_dir_returns_id() {
     let mut server = Server::new_async().await;
     let _m = server
         .mock("POST", "/folders")
@@ -246,17 +311,19 @@ async fn test_create_dir_async_returns_id() {
         .create_async()
         .await;
 
-    let fs = create_test_fs(&server.url());
-    let id = fs
-        .create_dir_async(Path::new("0/newdir"))
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let id = provider
+        .create_dir(&http!(client, url), Path::new("0/newdir"))
         .await
-        .expect("create_dir_async should succeed");
+        .expect("create_dir should succeed");
     assert_eq!(id, PathBuf::from("99"));
 }
 
-/// `create_file_async` は空ファイルを simple upload し、新しい実 id を返す。
+/// `create_file` は空ファイルを simple upload し、新しい実 id を返す。
 #[tokio::test]
-async fn test_create_file_async_returns_id() {
+async fn test_create_file_returns_id() {
     let mut server = Server::new_async().await;
     let _m = server
         .mock("POST", "/files/content")
@@ -265,18 +332,21 @@ async fn test_create_file_async_returns_id() {
         .create_async()
         .await;
 
-    let fs = create_test_fs(&server.url());
-    let id = fs
-        .create_file_async(Path::new("0"), "a.txt")
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    let id = provider
+        .create_file(&http!(client, url), Path::new("0"), "a.txt")
         .await
-        .expect("create_file_async should succeed");
+        .expect("create_file should succeed");
     assert_eq!(id, PathBuf::from("77"));
 }
 
-/// `resolve_existing_async` は親フォルダーを列挙し、名前一致したアイテムの実 id を返す。
-#[tokio::test]
-async fn test_resolve_existing_async_matches_name() {
-    let mut server = Server::new_async().await;
+/// `resolve_existing`（WritableFileSystem 経由）は親フォルダーを列挙し、名前一致した
+/// アイテムの実 id を返す。
+#[test]
+fn test_resolve_existing_matches_name() {
+    let mut server = Server::new();
     let _m = server
         .mock("GET", Matcher::Regex(r"^/folders/0/items".to_string()))
         .with_status(200)
@@ -286,26 +356,24 @@ async fn test_resolve_existing_async_matches_name() {
                 {"type":"file","id":"2","name":"target.txt"}
             ]}"#,
         )
-        .create_async()
-        .await;
+        .expect_at_least(1)
+        .create();
 
     let fs = create_test_fs(&server.url());
     let found = fs
-        .resolve_existing_async(Path::new("0"), "target.txt")
-        .await
-        .expect("resolve_existing_async should succeed");
+        .resolve_existing(Path::new("0"), "target.txt")
+        .expect("resolve_existing should succeed");
     assert_eq!(found, Some(PathBuf::from("2")));
 
     let missing = fs
-        .resolve_existing_async(Path::new("0"), "nope.txt")
-        .await
-        .expect("resolve_existing_async should succeed");
+        .resolve_existing(Path::new("0"), "nope.txt")
+        .expect("resolve_existing should succeed");
     assert_eq!(missing, None);
 }
 
-/// `rename_async` はファイルとして `PUT /files/{id}` を実行する。
+/// `rename` はファイルとして `PUT /files/{id}` を実行する。
 #[tokio::test]
-async fn test_rename_async_file() {
+async fn test_rename_file() {
     let mut server = Server::new_async().await;
     let _m = server
         .mock("PUT", "/files/55")
@@ -314,15 +382,18 @@ async fn test_rename_async_file() {
         .create_async()
         .await;
 
-    let fs = create_test_fs(&server.url());
-    fs.rename_async(Path::new("box://55"), "renamed.txt")
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .rename(&http!(client, url), Path::new("box://55"), "renamed.txt")
         .await
-        .expect("rename_async should succeed for file");
+        .expect("rename should succeed for file");
 }
 
 /// ファイルとして 404 のときは `PUT /folders/{id}` にフォールバックしてリネームする。
 #[tokio::test]
-async fn test_rename_async_folder_fallback() {
+async fn test_rename_folder_fallback() {
     let mut server = Server::new_async().await;
     let _file = server
         .mock("PUT", "/files/66")
@@ -337,15 +408,18 @@ async fn test_rename_async_folder_fallback() {
         .create_async()
         .await;
 
-    let fs = create_test_fs(&server.url());
-    fs.rename_async(Path::new("box://66"), "renamed")
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .rename(&http!(client, url), Path::new("box://66"), "renamed")
         .await
-        .expect("rename_async should fall back to /folders");
+        .expect("rename should fall back to /folders");
 }
 
-/// `delete_items_async` はファイルを `DELETE /files/{id}` で削除する。
+/// `delete_one` はファイルを `DELETE /files/{id}` で削除する。
 #[tokio::test]
-async fn test_delete_items_async_file() {
+async fn test_delete_one_file() {
     let mut server = Server::new_async().await;
     let _m = server
         .mock("DELETE", "/files/33")
@@ -353,15 +427,18 @@ async fn test_delete_items_async_file() {
         .create_async()
         .await;
 
-    let fs = create_test_fs(&server.url());
-    fs.delete_items_async(&[PathBuf::from("box://33")], None, None, None)
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .delete_one(&http!(client, url), Path::new("box://33"))
         .await
-        .expect("delete_items_async should succeed for file");
+        .expect("delete_one should succeed for file");
 }
 
 /// ファイルとして 404 のときはフォルダーとして `DELETE /folders/{id}?recursive=true` する。
 #[tokio::test]
-async fn test_delete_items_async_folder_recursive() {
+async fn test_delete_one_folder_recursive() {
     let mut server = Server::new_async().await;
     let _file = server
         .mock("DELETE", "/files/44")
@@ -377,15 +454,18 @@ async fn test_delete_items_async_folder_recursive() {
         .create_async()
         .await;
 
-    let fs = create_test_fs(&server.url());
-    fs.delete_items_async(&[PathBuf::from("box://44")], None, None, None)
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .delete_one(&http!(client, url), Path::new("box://44"))
         .await
-        .expect("delete_items_async should fall back to recursive folder delete");
+        .expect("delete_one should fall back to recursive folder delete");
 }
 
-/// `copy_item_async` はファイルを `POST /files/{id}/copy` で複製する。
+/// `copy_one` はファイルを `POST /files/{id}/copy` で複製する。
 #[tokio::test]
-async fn test_copy_item_async_file() {
+async fn test_copy_one_file() {
     let mut server = Server::new_async().await;
     let _m = server
         .mock("POST", "/files/10/copy")
@@ -394,15 +474,23 @@ async fn test_copy_item_async_file() {
         .create_async()
         .await;
 
-    let fs = create_test_fs(&server.url());
-    fs.copy_item_async(Path::new("box://10"), Path::new("0"), Some("copy.txt"))
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .copy_one(
+            &http!(client, url),
+            Path::new("box://10"),
+            Path::new("0"),
+            Some("copy.txt"),
+        )
         .await
-        .expect("copy_item_async should succeed for file");
+        .expect("copy_one should succeed for file");
 }
 
-/// `move_items_async` は親 id を付け替える（`PUT /files/{id}` に `parent.id`）。
+/// `move_one` は親 id を付け替える（`PUT /files/{id}` に `parent.id`）。
 #[tokio::test]
-async fn test_move_items_async_file() {
+async fn test_move_one_file() {
     let mut server = Server::new_async().await;
     let _m = server
         .mock("PUT", "/files/20")
@@ -411,16 +499,13 @@ async fn test_move_items_async_file() {
         .create_async()
         .await;
 
-    let fs = create_test_fs(&server.url());
-    fs.move_items_async(
-        &[PathBuf::from("box://20")],
-        None,
-        Path::new("0"),
-        None,
-        None,
-    )
-    .await
-    .expect("move_items_async should succeed");
+    let url = server.url();
+    let client = client();
+    let provider = BoxProvider::create();
+    provider
+        .move_one(&http!(client, url), Path::new("box://20"), Path::new("0"))
+        .await
+        .expect("move_one should succeed");
 }
 
 /// `open_write`（simple モード）は flush 時に新バージョンを `POST /files/{id}/content` する。
@@ -444,9 +529,16 @@ async fn test_open_write_simple_new_version() {
 
     let url = server.url();
     tokio::task::spawn_blocking(move || {
-        let fs = create_test_fs(&url);
-        let mut writer = fs
-            .open_write(Path::new("box://F2"), Some(5), None, None)
+        let client = client();
+        let provider = BoxProvider::create();
+        let mut writer = provider
+            .open_write(
+                &http!(client, url),
+                Path::new("box://F2"),
+                Some(5),
+                None,
+                None,
+            )
             .expect("open_write should succeed");
         writer.write_all(b"hello").expect("write should succeed");
         writer.flush().expect("flush should upload new version");
@@ -500,10 +592,17 @@ async fn test_open_write_chunked_session_commit() {
 
     let url = server.url();
     tokio::task::spawn_blocking(move || {
-        let fs = create_test_fs(&url);
+        let client = client();
+        let provider = BoxProvider::create();
         // size_hint を閾値超に設定して chunked 経路を選ばせる（実バイトは少なくてよい）。
-        let mut writer = fs
-            .open_write(Path::new("box://F1"), Some(21 * 1024 * 1024), None, None)
+        let mut writer = provider
+            .open_write(
+                &http!(client, url),
+                Path::new("box://F1"),
+                Some(21 * 1024 * 1024),
+                None,
+                None,
+            )
             .expect("open_write should start a session");
         writer.write_all(&[b'x'; 20]).expect("write should succeed");
         writer.flush().expect("flush should commit the session");

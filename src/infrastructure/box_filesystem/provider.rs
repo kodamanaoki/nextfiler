@@ -1,0 +1,563 @@
+use super::models::{BoxEntry, BoxFolderItems, BoxUploadResult, BoxUploadSession, ROOT_ID};
+use crate::domain::error::AppError;
+use crate::domain::file_system::FileItem;
+use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
+use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, RestCloudFileSystem};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::SystemTime;
+
+/// Box Content API v2 のベース URL
+pub const BASE_URL: &str = "https://api.box.com/2.0";
+/// アップロード用のベース URL（本番のみ置換される）。
+const UPLOAD_BASE_URL: &str = "https://upload.box.com/api/2.0";
+
+/// 一覧・メタデータ取得で要求するフィールド。
+const ITEM_FIELDS: &str = "id,name,type,size,modified_at";
+/// resolve_virtual_path 用に親フォルダー情報を含めたフィールド。
+const FIELDS_WITH_PARENT: &str = "id,name,type,size,modified_at,parent";
+/// 1 ページあたりの取得件数（Box の上限）。
+const PAGE_LIMIT: u64 = 1000;
+
+// ─── HTTP ユーティリティ ──────────────────────────────────────────────────────
+
+/// Box API レスポンスのステータスを確認し、エラーの場合はエラーを返す。
+pub(crate) async fn check_box_response(
+    response: reqwest::Response,
+    context: &str,
+) -> Result<reqwest::Response, AppError> {
+    check_rest_response(response, |r, status| async move {
+        let body = r
+            .text()
+            .await
+            .unwrap_or_else(|e| format!("(failed to read body: {})", e));
+        AppError::BoxError(format!("{}: HTTP {} - {}", context, status, body))
+    })
+    .await
+}
+
+/// 受け取ったパスから Box の item_id を取り出す。
+///
+/// 一覧アイテムの `FileItem.path` は `box://{id}` 形式で生成されるため、コピー元・削除・
+/// リネーム等でこの形式のまま渡ってくることがある。スキームを剥がして裸の id を返す。
+/// ナビゲーション経由（`VirtualPath::to_fs_path()`）の裸 id はそのまま返す（no-op）。
+pub(crate) fn extract_file_id(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.strip_prefix("box://").unwrap_or(&s).to_string()
+}
+
+/// `upload.box.com` のアップロード用ベース URL を導出する。
+///
+/// 本番では `https://api.box.com/2.0` → `https://upload.box.com/api/2.0` に置換する。
+/// テストでは `base_url` がモックサーバー URL のため置換は no-op となり、同一サーバーへ
+/// アップロードが向かう（Google Drive writer と同方針）。
+pub(crate) fn upload_base(base_url: &str) -> String {
+    base_url.replace(BASE_URL, UPLOAD_BASE_URL)
+}
+
+/// `/folders/{id}` を試し、404 なら `/files/{id}` を試して `BoxEntry` を返す。
+///
+/// Box は id だけでは file/folder を判別できず取得エンドポイントが分かれるため、
+/// フォルダーを先に試して 404 の場合にファイルとして再取得する。
+async fn fetch_entry(http: &CloudHttp<'_>, id: &str, fields: &str) -> Result<BoxEntry, AppError> {
+    for kind in ["folders", "files"] {
+        let url = format!(
+            "{}/{}/{}?fields={}",
+            http.base_url,
+            kind,
+            id,
+            urlencoding::encode(fields),
+        );
+        let resp = http
+            .client
+            .get(&url)
+            .bearer_auth(http.token)
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND && kind == "folders" {
+            // フォルダーとして存在しない → ファイルとして再試行する
+            continue;
+        }
+        let resp = check_box_response(resp, "get_entry").await?;
+        return resp
+            .json()
+            .await
+            .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)));
+    }
+    Err(AppError::PathNotFound(id.to_string()))
+}
+
+/// file → folder の順に `PUT /{kind}/{id}` を試し、JSON ボディで属性を更新する。
+/// rename（`name`）・move（`parent.id`）で共用する。
+async fn update_item(
+    http: &CloudHttp<'_>,
+    id: &str,
+    body: &serde_json::Value,
+    context: &str,
+) -> Result<(), AppError> {
+    for kind in ["files", "folders"] {
+        let resp = http
+            .client
+            .put(format!("{}/{}/{}", http.base_url, kind, id))
+            .bearer_auth(http.token)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND && kind == "files" {
+            continue; // ファイルとして存在しない → フォルダーとして再試行する
+        }
+        check_box_response(resp, context).await?;
+        return Ok(());
+    }
+    Err(AppError::PathNotFound(id.to_string()))
+}
+
+/// マルチパート simple upload を実行し、作成・更新されたファイルのレスポンスを返す。
+/// `attributes` を渡すと multipart の `attributes` パートとして先に送る（新規作成用）。
+async fn multipart_upload(
+    http: &CloudHttp<'_>,
+    url: &str,
+    attributes: Option<serde_json::Value>,
+    bytes: Vec<u8>,
+) -> Result<BoxUploadResult, AppError> {
+    let mut form = reqwest::multipart::Form::new();
+    if let Some(attrs) = attributes {
+        form = form.text("attributes", attrs.to_string());
+    }
+    form = form.part(
+        "file",
+        reqwest::multipart::Part::bytes(bytes).file_name("file"),
+    );
+    let resp = http
+        .client
+        .post(url)
+        .bearer_auth(http.token)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+    let resp = check_box_response(resp, "upload").await?;
+    resp.json()
+        .await
+        .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
+}
+
+/// chunked upload セッションを開始し、セッション情報（id・part_size・実エンドポイント）を返す。
+pub(crate) async fn create_upload_session(
+    http: &CloudHttp<'_>,
+    file_id: &str,
+    file_size: u64,
+) -> Result<BoxUploadSession, AppError> {
+    let url = format!(
+        "{}/files/{}/upload_sessions",
+        upload_base(http.base_url),
+        file_id
+    );
+    let body = serde_json::json!({ "file_size": file_size });
+    let resp = http
+        .client
+        .post(&url)
+        .bearer_auth(http.token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+    let resp = check_box_response(resp, "create_upload_session").await?;
+    resp.json()
+        .await
+        .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
+}
+
+/// `path` が示す folder のメタデータを親フォルダー情報込みで取得する。
+/// `resolve_virtual_path` での親チェーン補完に使用する。
+async fn get_box_folder(http: &CloudHttp<'_>, id: &str) -> Result<BoxEntry, AppError> {
+    let url = format!(
+        "{}/folders/{}?fields={}",
+        http.base_url,
+        id,
+        urlencoding::encode(FIELDS_WITH_PARENT),
+    );
+    let resp = http
+        .client
+        .get(&url)
+        .bearer_auth(http.token)
+        .send()
+        .await
+        .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+    let resp = check_box_response(resp, "get_box_folder").await?;
+    resp.json()
+        .await
+        .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))
+}
+
+// ─── CloudProvider 実装 ──────────────────────────────────────────────────────
+
+/// Box 固有点を実装する provider。
+///
+/// Box はフラット id 系（`box://{id}`、ルート `"0"`）で、id だけでは file/folder を判別
+/// できないため、取得・更新・削除・コピーの各操作で `/folders`↔`/files` の 404
+/// フォールバックを行う。ページングは offset + total_count、アップロードは
+/// session API（可変 part_size）＋ [`BoxChunkStrategy`](crate::infrastructure::chunk_uploader::BoxChunkStrategy)。
+/// これらの差異を provider 内に隠蔽し、共通ボディ（件数ループ・全ページ収集・ブリッジ）は
+/// [`RestCloudFileSystem`] が担う。
+pub struct BoxProvider;
+
+impl CloudProvider for BoxProvider {
+    fn create() -> Self {
+        BoxProvider
+    }
+
+    fn base_url(&self) -> String {
+        BASE_URL.to_string()
+    }
+
+    // ─── 読み取り操作 ─────────────────────────────────────────────────────
+
+    async fn list_page<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        parent: &'a Path,
+        cursor: Option<String>,
+    ) -> Result<(Vec<FileItem>, Option<String>), AppError> {
+        let folder_id = extract_file_id(parent);
+        // フラット id 系の cursor は offset を文字列で載せる（None は最初のページ = 0）。
+        let offset: u64 = cursor.as_deref().and_then(|s| s.parse().ok()).unwrap_or(0);
+
+        let url = format!(
+            "{}/folders/{}/items?fields={}&limit={}&offset={}",
+            http.base_url,
+            folder_id,
+            urlencoding::encode(ITEM_FIELDS),
+            PAGE_LIMIT,
+            offset,
+        );
+        let resp = http
+            .client
+            .get(&url)
+            .bearer_auth(http.token)
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+        let resp = check_box_response(resp, "list_children").await?;
+        let page: BoxFolderItems = resp
+            .json()
+            .await
+            .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))?;
+
+        let items: Vec<FileItem> = page.entries.iter().map(|e| e.to_file_item()).collect();
+        let fetched = page.offset + page.entries.len() as u64;
+        let next = if page.entries.is_empty() || fetched >= page.total_count {
+            None
+        } else {
+            Some(fetched.to_string())
+        };
+        Ok((items, next))
+    }
+
+    async fn get_metadata<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        path: &'a Path,
+    ) -> Result<FileItem, AppError> {
+        let id = extract_file_id(path);
+        let entry = fetch_entry(http, &id, ITEM_FIELDS).await?;
+        Ok(entry.to_file_item())
+    }
+
+    // ─── 書き込み操作 ─────────────────────────────────────────────────────
+
+    async fn create_dir<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        parent_path: &'a Path,
+    ) -> Result<PathBuf, AppError> {
+        let dir_name = parent_path
+            .file_name()
+            .ok_or_else(|| AppError::InvalidPath("フォルダー名がありません".to_string()))?
+            .to_string_lossy()
+            .to_string();
+        let parent_id = parent_path
+            .parent()
+            .map(extract_file_id)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| ROOT_ID.to_string());
+
+        let body = serde_json::json!({
+            "name": dir_name,
+            "parent": { "id": parent_id },
+        });
+        let resp = http
+            .client
+            .post(format!("{}/folders", http.base_url))
+            .bearer_auth(http.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+        let resp = check_box_response(resp, "create_dir").await?;
+        let entry: BoxEntry = resp
+            .json()
+            .await
+            .map_err(|e: reqwest::Error| AppError::BoxError(format!("JSON parse error: {}", e)))?;
+        // 新しく割り当てられた実 id を返す（クロス FS コピーの親に使う）。
+        Ok(PathBuf::from(entry.id))
+    }
+
+    async fn create_file<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        parent_path: &'a Path,
+        base_name: &'a str,
+    ) -> Result<PathBuf, AppError> {
+        // Box はメタデータのみのファイル作成エンドポイントを持たないため、空の本体を
+        // simple upload して実 id を得る（その後 `open_write` が新バージョンを送る）。
+        let parent_id = extract_file_id(parent_path);
+        let url = format!("{}/files/content", upload_base(http.base_url));
+        let attributes = serde_json::json!({
+            "name": base_name,
+            "parent": { "id": parent_id },
+        });
+        let result = multipart_upload(http, &url, Some(attributes), Vec::new()).await?;
+        let entry =
+            result.entries.into_iter().next().ok_or_else(|| {
+                AppError::BoxError("create_file: empty upload response".to_string())
+            })?;
+        Ok(PathBuf::from(entry.id))
+    }
+
+    async fn rename<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        target: &'a Path,
+        new_name: &'a str,
+    ) -> Result<(), AppError> {
+        let id = extract_file_id(target);
+        let body = serde_json::json!({ "name": new_name });
+        update_item(http, &id, &body, "rename").await
+    }
+
+    async fn delete_one<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        path: &'a Path,
+    ) -> Result<(), AppError> {
+        let id = extract_file_id(path);
+        // file → folder(?recursive=true) の順に試す。
+        for (kind, suffix) in [("files", ""), ("folders", "?recursive=true")] {
+            let resp = http
+                .client
+                .delete(format!("{}/{}/{}{}", http.base_url, kind, id, suffix))
+                .bearer_auth(http.token)
+                .send()
+                .await
+                .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND && kind == "files" {
+                continue; // ファイルとして存在しない → フォルダーとして再試行する
+            }
+            check_box_response(resp, "delete").await?;
+            return Ok(());
+        }
+        Err(AppError::PathNotFound(id))
+    }
+
+    async fn copy_one<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        src: &'a Path,
+        dest_parent: &'a Path,
+        new_name: Option<&'a str>,
+    ) -> Result<(), AppError> {
+        let id = extract_file_id(src);
+        let parent_id = extract_file_id(dest_parent);
+        let mut body = serde_json::json!({ "parent": { "id": parent_id } });
+        if let Some(name) = new_name {
+            body["name"] = serde_json::Value::String(name.to_string());
+        }
+        // file → folder の順に `POST /{kind}/{id}/copy` を試す。
+        for kind in ["files", "folders"] {
+            let resp = http
+                .client
+                .post(format!("{}/{}/{}/copy", http.base_url, kind, id))
+                .bearer_auth(http.token)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+            if resp.status() == reqwest::StatusCode::NOT_FOUND && kind == "files" {
+                continue; // ファイルとして存在しない → フォルダーとして再試行する
+            }
+            check_box_response(resp, "copy_item").await?;
+            return Ok(());
+        }
+        Err(AppError::PathNotFound(id))
+    }
+
+    async fn move_one<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        src: &'a Path,
+        dest_parent: &'a Path,
+    ) -> Result<(), AppError> {
+        let id = extract_file_id(src);
+        let dest_id = extract_file_id(dest_parent);
+        // 移動は親 id の付け替え。Box は単一親のため `parent.id` を更新するだけ。
+        let body = serde_json::json!({ "parent": { "id": dest_id } });
+        update_item(http, &id, &body, "move").await
+    }
+
+    async fn update_modified_time<'a>(
+        &'a self,
+        http: &'a CloudHttp<'a>,
+        path: &'a Path,
+        mtime: SystemTime,
+    ) -> Result<(), AppError> {
+        let id = extract_file_id(path);
+        let secs = mtime
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let dt = chrono::DateTime::from_timestamp(secs as i64, 0)
+            .ok_or_else(|| AppError::InvalidPath("Invalid timestamp".to_string()))?;
+        let body = serde_json::json!({ "content_modified_at": dt.to_rfc3339() });
+        // タイムスタンプはファイル本体の属性。フォルダーには適用しない（files のみ）。
+        let resp = http
+            .client
+            .put(format!("{}/files/{}", http.base_url, id))
+            .bearer_auth(http.token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e: reqwest::Error| AppError::BoxError(e.to_string()))?;
+        check_box_response(resp, "update_modified_time").await?;
+        Ok(())
+    }
+
+    // ─── I/O ──────────────────────────────────────────────────────────────
+
+    fn open_read(
+        &self,
+        http: &CloudHttp<'_>,
+        path: &Path,
+    ) -> Result<Box<dyn Read + Send>, AppError> {
+        super::reader::open_read(http, path)
+    }
+
+    fn open_write(
+        &self,
+        http: &CloudHttp<'_>,
+        path: &Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn Write + Send>, AppError> {
+        super::writer::open_write(http, path, size_hint, progress_callback, cancellation_token)
+    }
+
+    // ─── ポリシー hook（フラット id 系）───────────────────────────────────
+
+    fn progress_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String {
+        // フラット id のため実名は引き回した `names[index]` を使う（無ければ id, #467）。
+        display_name_at(names, index, &extract_file_id(path))
+    }
+
+    fn duplicate_parent<'a>(&self, _src: &'a Path, dest_dir: &'a Path) -> &'a Path {
+        // フラット id パスでは `src.parent()` が複製先を導けないため、呼び出し元が渡す
+        // 複製先フォルダー（`dest_dir`）をそのまま親 id として使う。
+        dest_dir
+    }
+
+    fn requires_create_before_write(&self) -> bool {
+        // Box はファイル本体への書き込み前に、`create_file` で実 id を取得する必要がある。
+        true
+    }
+
+    fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
+        Err(AppError::Unsupported)
+    }
+
+    fn resolve_existing(
+        &self,
+        fs: &RestCloudFileSystem<Self>,
+        dir: &Path,
+        name: &str,
+    ) -> Result<Option<PathBuf>, AppError> {
+        // 合成パスは有効な id にならず `exists` が常に false になるため、子を列挙して名前
+        // 一致を引き、その **実 id** を返す。
+        block_on_async(async {
+            let token = fs.get_token()?;
+            let http = fs.http(&token);
+            let mut items: Vec<FileItem> = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                let (page, next) = self.list_page(&http, dir, cursor.take()).await?;
+                items.extend(page);
+                match next {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+            Ok(items
+                .into_iter()
+                .find(|i| i.name == name)
+                .map(|i| PathBuf::from(extract_file_id(&i.path))))
+        })?
+    }
+
+    fn resolve_virtual_path(
+        &self,
+        fs: &RestCloudFileSystem<Self>,
+        path: VirtualPath,
+    ) -> VirtualPath {
+        // 単一セグメントの Box パス（アドレスバー直接入力等）に親フォルダー情報を API で
+        // 補完し、go_up() が機能するようにする。Google Drive と同方針。
+        let VirtualPath::Box { ref segments } = path else {
+            return path;
+        };
+        if segments.len() != 1 {
+            return path;
+        }
+        let (folder_id, _) = &segments[0];
+        if folder_id == ROOT_ID {
+            return path;
+        }
+        let folder_id = folder_id.clone();
+
+        let file = match block_on_async(async {
+            let token = fs.get_token()?;
+            let http = fs.http(&token);
+            get_box_folder(&http, &folder_id).await
+        })
+        .ok()
+        .and_then(|r| r.ok())
+        {
+            Some(f) => f,
+            None => return path,
+        };
+
+        let current_name = file.name.clone();
+        let parent = match file.parent {
+            Some(p) => p,
+            None => {
+                return VirtualPath::Box {
+                    segments: vec![(folder_id, current_name)],
+                };
+            }
+        };
+
+        let parent_name = if parent.id == ROOT_ID {
+            "Box".to_string()
+        } else {
+            parent.name
+        };
+
+        VirtualPath::Box {
+            segments: vec![(parent.id, parent_name), (folder_id, current_name)],
+        }
+    }
+}

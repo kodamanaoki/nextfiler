@@ -213,11 +213,22 @@ impl<P: CloudProvider> RestCloudFileSystem<P> {
         }
     }
 
+    /// テスト用にベース URL を差し替える（モックサーバー向け）。
+    /// フラット id 系 provider（Box / GD）の FS レベルテストで使う。
+    #[cfg(test)]
+    pub(crate) fn with_base_url(mut self, url: &str) -> Self {
+        self.base_url = url.to_string();
+        self
+    }
+
     pub(crate) fn get_token(&self) -> Result<String, AppError> {
         self.auth_service.get_access_token()
     }
 
-    fn http<'a>(&'a self, token: &'a str) -> CloudHttp<'a> {
+    /// 1 操作分の [`CloudHttp`] を組み立てる。`token` は呼び出し側が保持し、その借用が
+    /// http より長生きすること。`resolve_existing` / `resolve_virtual_path` を override する
+    /// provider が `fs` からコンテキストを組むためにも使う。
+    pub(crate) fn http<'a>(&'a self, token: &'a str) -> CloudHttp<'a> {
         CloudHttp {
             client: &self.client,
             base_url: &self.base_url,
