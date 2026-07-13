@@ -13,7 +13,7 @@ use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType,
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, FileType, WritableFileSystem, collect_directory};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
-use mockito::Server;
+use mockito::{Matcher, Server};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -236,6 +236,10 @@ fn list_directory_maps_entries_and_sorts_folders_first() {
     // ファイルが先、フォルダーが後の順で返しても finalize_listing でフォルダー優先になる。
     let _m = server
         .mock("POST", "/files/list_folder")
+        // ルート列挙は API パス "" ＋ 非再帰を送る契約。
+        .match_body(Matcher::PartialJson(
+            serde_json::json!({ "path": "", "recursive": false }),
+        ))
         .with_status(200)
         .with_body(
             r#"{"entries":[
@@ -263,14 +267,16 @@ fn list_directory_paginates_with_continue_cursor() {
     // 1 ページ目: has_more=true でカーソルを返す。
     let _p0 = server
         .mock("POST", "/files/list_folder")
+        .match_body(Matcher::PartialJson(serde_json::json!({ "path": "" })))
         .with_status(200)
         .with_body(
             r#"{"entries":[{".tag":"file","name":"a.txt","path_display":"/a.txt"}],"cursor":"CUR","has_more":true}"#,
         )
         .create();
-    // 2 ページ目: continue で残りを返す。
+    // 2 ページ目: continue は 1 ページ目のカーソル "CUR" を転送する契約。
     let _p1 = server
         .mock("POST", "/files/list_folder/continue")
+        .match_body(Matcher::Json(serde_json::json!({ "cursor": "CUR" })))
         .with_status(200)
         .with_body(
             r#"{"entries":[{".tag":"file","name":"b.txt","path_display":"/b.txt"}],"cursor":"","has_more":false}"#,
@@ -292,6 +298,9 @@ fn get_item_returns_file_item() {
     let mut server = Server::new();
     let _m = server
         .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(
+            serde_json::json!({ "path": "/Work/memo.txt" }),
+        ))
         .with_status(200)
         .with_body(r#"{".tag":"file","name":"memo.txt","path_display":"/Work/memo.txt","size":7}"#)
         .create();
@@ -310,6 +319,7 @@ fn get_item_maps_409_to_path_not_found() {
     let mut server = Server::new();
     let _m = server
         .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({ "path": "/missing.txt" })))
         .with_status(409)
         .with_body(r#"{"error_summary":"path/not_found/.."}"#)
         .create();
@@ -329,6 +339,7 @@ fn get_item_maps_401_to_unauthorized() {
     let mut server = Server::new();
     let _m = server
         .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({ "path": "/a.txt" })))
         .with_status(401)
         .with_body(r#"{"error_summary":"expired_access_token/.."}"#)
         .create();
@@ -348,6 +359,7 @@ fn exists_true_on_metadata_hit() {
     let mut server = Server::new();
     let _m = server
         .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({ "path": "/a.txt" })))
         .with_status(200)
         .with_body(r#"{".tag":"file","name":"a.txt","path_display":"/a.txt"}"#)
         .create();
@@ -361,6 +373,7 @@ fn exists_false_on_409() {
     let mut server = Server::new();
     let _m = server
         .mock("POST", "/files/get_metadata")
+        .match_body(Matcher::Json(serde_json::json!({ "path": "/missing.txt" })))
         .with_status(409)
         .with_body(r#"{"error_summary":"path/not_found/.."}"#)
         .create();
@@ -376,6 +389,9 @@ fn create_dir_returns_input_path() {
     let mut server = Server::new();
     let _m = server
         .mock("POST", "/files/create_folder_v2")
+        .match_body(Matcher::PartialJson(
+            serde_json::json!({ "path": "/NewFolder", "autorename": false }),
+        ))
         .with_status(200)
         .with_body(
             r#"{"metadata":{".tag":"folder","name":"NewFolder","path_display":"/NewFolder"}}"#,
@@ -395,6 +411,14 @@ fn create_file_returns_path_from_response() {
     let mut server = Server::new();
     let _m = server
         .mock("POST", "/files/upload")
+        // 空ファイル作成は親 "/Work" ＋ base_name から "/Work/a.txt" を組み、mode=add で送る。
+        .match_header(
+            "Dropbox-API-Arg",
+            Matcher::AllOf(vec![
+                Matcher::Regex(r#""path":"/Work/a\.txt""#.to_string()),
+                Matcher::Regex(r#""mode":"add""#.to_string()),
+            ]),
+        )
         .with_status(200)
         .with_body(r#"{".tag":"file","name":"a.txt","path_display":"/Work/a.txt","size":0}"#)
         .create();
@@ -411,6 +435,11 @@ fn rename_calls_move_v2() {
     let mut server = Server::new();
     let m = server
         .mock("POST", "/files/move_v2")
+        // from_path/to_path の取り違えを検知する（同一親配下で名前だけ差し替える契約）。
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Work/old.txt",
+            "to_path": "/Work/new.txt",
+        })))
         .with_status(200)
         .with_body(
             r#"{"metadata":{".tag":"file","name":"new.txt","path_display":"/Work/new.txt"}}"#,
@@ -428,6 +457,7 @@ fn delete_items_calls_delete_v2() {
     let mut server = Server::new();
     let m = server
         .mock("POST", "/files/delete_v2")
+        .match_body(Matcher::Json(serde_json::json!({ "path": "/a.txt" })))
         .with_status(200)
         .with_body(r#"{"metadata":{".tag":"file","name":"a.txt","path_display":"/a.txt"}}"#)
         .create();
@@ -446,6 +476,11 @@ fn copy_items_calls_copy_v2() {
     let mut server = Server::new();
     let m = server
         .mock("POST", "/files/copy_v2")
+        // src はそのまま、宛先は dest_parent 配下に元ファイル名を付ける契約。
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Src/a.txt",
+            "to_path": "/Dest/a.txt",
+        })))
         .with_status(200)
         .with_body(r#"{"metadata":{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}}"#)
         .create();
@@ -473,6 +508,10 @@ fn move_items_calls_move_v2() {
     let mut server = Server::new();
     let m = server
         .mock("POST", "/files/move_v2")
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Src/a.txt",
+            "to_path": "/Dest/a.txt",
+        })))
         .with_status(200)
         .with_body(r#"{"metadata":{".tag":"file","name":"a.txt","path_display":"/Dest/a.txt"}}"#)
         .create();
@@ -501,6 +540,11 @@ fn duplicate_item_copies_into_src_parent() {
     // duplicate_parent は src.parent() を使うため copy 先は /Work。
     let m = server
         .mock("POST", "/files/copy_v2")
+        // 複製先は src.parent()="/Work" 配下 ＋ new_name。dest_dir="/Ignored" は使われない。
+        .match_body(Matcher::PartialJson(serde_json::json!({
+            "from_path": "/Work/a.txt",
+            "to_path": "/Work/a copy.txt",
+        })))
         .with_status(200)
         .with_body(
             r#"{"metadata":{".tag":"file","name":"a copy.txt","path_display":"/Work/a copy.txt"}}"#,
@@ -526,6 +570,11 @@ fn open_read_streams_download_body() {
     let mut server = Server::new();
     let m = server
         .mock("POST", "/files/download")
+        // ダウンロード対象パスは Dropbox-API-Arg ヘッダーで渡す契約。
+        .match_header(
+            "Dropbox-API-Arg",
+            Matcher::Regex(r#""path":"/Work/a\.txt""#.to_string()),
+        )
         .with_status(200)
         .with_body("hello dropbox")
         .create();
@@ -554,6 +603,14 @@ fn open_write_small_uses_simple_upload() {
     let mut server = Server::new();
     let m = server
         .mock("POST", "/files/upload")
+        // simple upload は宛先 path ＋ mode=overwrite を Dropbox-API-Arg で渡す。
+        .match_header(
+            "Dropbox-API-Arg",
+            Matcher::AllOf(vec![
+                Matcher::Regex(r#""path":"/a\.txt""#.to_string()),
+                Matcher::Regex(r#""mode":"overwrite""#.to_string()),
+            ]),
+        )
         .with_status(200)
         .with_body(r#"{".tag":"file","name":"a.txt","path_display":"/a.txt","size":5}"#)
         .create();
@@ -577,16 +634,39 @@ fn open_write_large_uses_upload_session() {
     let mut server = Server::new();
     let start = server
         .mock("POST", "/files/upload_session/start")
+        // セッション開始は close=false（追記継続）を送る。
+        .match_header(
+            "Dropbox-API-Arg",
+            Matcher::Regex(r#""close":false"#.to_string()),
+        )
         .with_status(200)
         .with_body(r#"{"session_id":"SID"}"#)
         .create();
+    // 2 チャンク目の追記は start で得た session_id と、直前までにアップロード済みの
+    // オフセット（1 チャンク分 = 4194304）を cursor に載せる契約。
     let append = server
         .mock("POST", "/files/upload_session/append_v2")
+        .match_header(
+            "Dropbox-API-Arg",
+            Matcher::AllOf(vec![
+                Matcher::Regex(r#""session_id":"SID""#.to_string()),
+                Matcher::Regex(r#""offset":4194304"#.to_string()),
+            ]),
+        )
         .with_status(200)
         .with_body("")
         .create();
+    // finish は累積オフセット（2 チャンク = 8388608）と commit 先 path を送る。
     let finish = server
         .mock("POST", "/files/upload_session/finish")
+        .match_header(
+            "Dropbox-API-Arg",
+            Matcher::AllOf(vec![
+                Matcher::Regex(r#""session_id":"SID""#.to_string()),
+                Matcher::Regex(r#""offset":8388608"#.to_string()),
+                Matcher::Regex(r#""path":"/big\.bin""#.to_string()),
+            ]),
+        )
         .with_status(200)
         .with_body(r#"{".tag":"file","name":"big.bin","path_display":"/big.bin"}"#)
         .create();
