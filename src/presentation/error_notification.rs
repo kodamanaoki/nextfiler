@@ -1,4 +1,5 @@
-use crate::domain::error::AppError;
+use crate::domain::error::{AppError, ErrorSeverity};
+use crate::presentation::components::toast_notification::{ToastManager, ToastOptions};
 use crate::presentation::dialogs::service::DialogService;
 use windows::Win32::Foundation::HWND;
 
@@ -6,57 +7,51 @@ use windows::Win32::Foundation::HWND;
 pub struct ErrorPresenter;
 
 impl ErrorPresenter {
-    /// エラーダイアログを表示する
+    /// `AppError` をローカライズ済みメッセージへ変換する。
+    /// バリアント→(キー, 引数) の写像は `AppError::message_key()` / `message_args()` を
+    /// 唯一の源とし、ここでは再列挙しない。
+    fn localize(error: &AppError) -> String {
+        crate::infrastructure::i18n::tr_args(error.message_key(), &error.message_args())
+    }
+
+    /// severity に基づき通知経路（トースト / モーダルダイアログ）を選択してエラーを表示する。
+    ///
+    /// - `Notice`（キャンセル等）: 情報トースト。
+    /// - `Recoverable`（別名再試行・非対応等）: エラートースト。
+    /// - `Blocking`（続行不能）: モーダルダイアログ。
+    ///
+    /// トースト経路でも `toast_manager` が未設定なら、通知を落とさずダイアログにフォールバックする。
+    /// `title` はダイアログ経路でのみ使われる。
+    pub fn notify(
+        dialog_service: &dyn DialogService,
+        toast_manager: Option<&mut ToastManager>,
+        parent: Option<HWND>,
+        title: &str,
+        error: &AppError,
+    ) {
+        let message = Self::localize(error);
+        let severity = error.severity();
+        if matches!(severity, ErrorSeverity::Notice | ErrorSeverity::Recoverable)
+            && let Some(toast) = toast_manager
+        {
+            let options = match severity {
+                ErrorSeverity::Notice => ToastOptions::info(message),
+                _ => ToastOptions::error(message),
+            };
+            toast.show(options);
+            return;
+        }
+        dialog_service.show_error_message(parent, title, &message);
+    }
+
+    /// エラーダイアログを表示する（severity を問わず常にモーダル）。
     pub fn show_error(
         dialog_service: &dyn DialogService,
         parent: Option<HWND>,
         title: &str,
         error: &AppError,
     ) {
-        let message = match error {
-            AppError::Io(e) => crate::fl!("error-io", message = e.to_string()),
-            AppError::PermissionDenied(p) => {
-                crate::fl!("error-permission-denied", message = p.clone())
-            }
-            AppError::PathNotFound(p) => crate::fl!("error-path-not-found", message = p.clone()),
-            AppError::AlreadyExists(p) => crate::fl!("error-already-exists", message = p.clone()),
-            AppError::InvalidPath(p) => crate::fl!("error-invalid-path", message = p.clone()),
-            AppError::InvalidFileName(n) => crate::fl!("error-invalid-file-name", name = n.clone()),
-            AppError::ArchiveError(m) => crate::fl!("error-archive", message = m.clone()),
-            AppError::ConfigError(m) => crate::fl!("error-config", message = m.clone()),
-            AppError::Unknown(m) => crate::fl!("error-unknown", message = m.clone()),
-            AppError::InternalError(m) => crate::fl!("error-internal", message = m.clone()),
-            AppError::SharePointError(m) => crate::fl!("error-sharepoint", message = m.clone()),
-            AppError::OneDriveError(m) => crate::fl!("error-onedrive", message = m.clone()),
-            AppError::GoogleDriveError(m) => crate::fl!("error-google-drive", message = m.clone()),
-            AppError::DropboxError(m) => crate::fl!("error-dropbox", message = m.clone()),
-            AppError::BoxError(m) => crate::fl!("error-box", message = m.clone()),
-            AppError::AuthenticationError(m) => {
-                crate::fl!("error-authentication", message = m.clone())
-            }
-            AppError::AuthenticationCancelled => crate::fl!("error-authentication-cancelled"),
-            AppError::CredentialsNotConfigured(service) => {
-                crate::fl!(
-                    "error-credentials-not-configured",
-                    service = service.clone()
-                )
-            }
-            AppError::Unauthorized => {
-                crate::fl!("error-authentication", message = "Unauthorized".to_string())
-            }
-            AppError::OperationCancelled => crate::fl!("error-operation-cancelled"),
-            AppError::Unsupported => crate::fl!("error-unsupported"),
-            AppError::SmbConnectionError { message, .. } => {
-                crate::fl!("error-smb-connection", message = message.clone())
-            }
-            AppError::SmbAuthError { server } => {
-                crate::fl!("error-smb-auth", server = server.clone())
-            }
-            AppError::SmbTimeout { server } => {
-                crate::fl!("error-smb-timeout", server = server.clone())
-            }
-        };
-
+        let message = Self::localize(error);
         dialog_service.show_error_message(parent, title, &message);
     }
 
@@ -264,5 +259,38 @@ mod tests {
                 error
             );
         }
+    }
+
+    #[test]
+    fn notify_routes_blocking_to_dialog() {
+        setup();
+        let (service, last_error) = MockDialogService::new();
+        // Blocking かつ toast_manager 未設定 → ダイアログへ。
+        ErrorPresenter::notify(
+            &service,
+            None,
+            None,
+            "Title",
+            &AppError::PathNotFound("C:\\x".to_string()),
+        );
+        let (_, title, message) = last_error.lock().unwrap().clone().unwrap();
+        assert_eq!(title, "Title");
+        assert!(message.contains("C:\\x"));
+    }
+
+    #[test]
+    fn notify_falls_back_to_dialog_when_no_toast_manager() {
+        setup();
+        let (service, last_error) = MockDialogService::new();
+        // Recoverable でも toast_manager 未設定なら通知を落とさずダイアログへフォールバック。
+        ErrorPresenter::notify(
+            &service,
+            None,
+            None,
+            "Title",
+            &AppError::AlreadyExists("dup".to_string()),
+        );
+        let (_, _, message) = last_error.lock().unwrap().clone().unwrap();
+        assert!(message.contains("dup"));
     }
 }

@@ -73,8 +73,21 @@ pub enum AppError {
     SmbTimeout { server: String },
 }
 
+/// エラーの深刻度（回復可能性）。UI 側の通知経路（トースト vs モーダルダイアログ）を
+/// 決定する単一の基準として使う。`ErrorPresenter::notify` が本値で分岐する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorSeverity {
+    /// ユーザー起因のキャンセル等、失敗ではない情報的通知。→ 情報トースト（非ブロッキング）。
+    Notice,
+    /// 別名での再試行・非対応の通知など、操作をブロックしない回復可能なエラー。→ エラートースト。
+    Recoverable,
+    /// 操作が続行不能で、ユーザーの確認/対応を要するエラー。→ モーダルダイアログ。
+    Blocking,
+}
+
 impl AppError {
-    /// i18n メッセージキーを返します。
+    /// i18n メッセージキーを返します。バリアント→キーの写像はここを唯一の源とし、
+    /// 通知側（`ErrorPresenter`）で再列挙しないこと。
     pub fn message_key(&self) -> &'static str {
         match self {
             AppError::Io(_) => "error-io",
@@ -102,5 +115,121 @@ impl AppError {
             AppError::SmbAuthError { .. } => "error-smb-auth",
             AppError::SmbTimeout { .. } => "error-smb-timeout",
         }
+    }
+
+    /// i18n メッセージへ差し込む名前付き引数（`{$name}` プレースホルダ）を返します。
+    /// `message_key()` と対を成し、`ErrorPresenter` が `i18n::tr_args` へ渡す。
+    /// 引数を取らないメッセージは空スライス相当（空 `Vec`）を返す。
+    pub fn message_args(&self) -> Vec<(&'static str, String)> {
+        match self {
+            AppError::Io(e) => vec![("message", e.to_string())],
+            AppError::PermissionDenied(p) => vec![("message", p.clone())],
+            AppError::PathNotFound(p) => vec![("message", p.clone())],
+            AppError::AlreadyExists(p) => vec![("message", p.clone())],
+            AppError::AuthenticationError(m) => vec![("message", m.clone())],
+            AppError::AuthenticationCancelled => vec![],
+            AppError::CredentialsNotConfigured(service) => vec![("service", service.clone())],
+            // 現行踏襲: Unauthorized は認証エラーキーに固定文言 "Unauthorized" を差し込む。
+            AppError::Unauthorized => vec![("message", "Unauthorized".to_string())],
+            AppError::InvalidPath(p) => vec![("message", p.clone())],
+            AppError::InvalidFileName(n) => vec![("name", n.clone())],
+            AppError::OperationCancelled => vec![],
+            AppError::ArchiveError(m) => vec![("message", m.clone())],
+            AppError::ConfigError(m) => vec![("message", m.clone())],
+            AppError::Unknown(m) => vec![("message", m.clone())],
+            AppError::InternalError(m) => vec![("message", m.clone())],
+            AppError::SharePointError(m) => vec![("message", m.clone())],
+            AppError::OneDriveError(m) => vec![("message", m.clone())],
+            AppError::GoogleDriveError(m) => vec![("message", m.clone())],
+            AppError::DropboxError(m) => vec![("message", m.clone())],
+            AppError::BoxError(m) => vec![("message", m.clone())],
+            AppError::Unsupported => vec![],
+            AppError::SmbConnectionError { message, .. } => vec![("message", message.clone())],
+            AppError::SmbAuthError { server } => vec![("server", server.clone())],
+            AppError::SmbTimeout { server } => vec![("server", server.clone())],
+        }
+    }
+
+    /// エラーの深刻度（回復可能性）を返します。UI の通知経路選択の単一基準。
+    ///
+    /// - `Notice`: ユーザー起因のキャンセル。失敗ではないため情報トースト。
+    /// - `Recoverable`: 別名再試行や非対応通知など、操作をブロックしないエラー。エラートースト。
+    /// - `Blocking`: それ以外の続行不能エラー。モーダルダイアログで確認を促す。
+    pub fn severity(&self) -> ErrorSeverity {
+        match self {
+            AppError::OperationCancelled | AppError::AuthenticationCancelled => {
+                ErrorSeverity::Notice
+            }
+            AppError::AlreadyExists(_) | AppError::Unsupported => ErrorSeverity::Recoverable,
+            _ => ErrorSeverity::Blocking,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn severity_classifies_cancellations_as_notice() {
+        assert_eq!(
+            AppError::OperationCancelled.severity(),
+            ErrorSeverity::Notice
+        );
+        assert_eq!(
+            AppError::AuthenticationCancelled.severity(),
+            ErrorSeverity::Notice
+        );
+    }
+
+    #[test]
+    fn severity_classifies_recoverable_errors() {
+        assert_eq!(
+            AppError::AlreadyExists("x".into()).severity(),
+            ErrorSeverity::Recoverable
+        );
+        assert_eq!(AppError::Unsupported.severity(), ErrorSeverity::Recoverable);
+    }
+
+    #[test]
+    fn severity_defaults_to_blocking() {
+        for err in [
+            AppError::PermissionDenied("p".into()),
+            AppError::PathNotFound("p".into()),
+            AppError::AuthenticationError("a".into()),
+            AppError::CredentialsNotConfigured("Google Drive".into()),
+            AppError::Unauthorized,
+            AppError::GoogleDriveError("g".into()),
+            AppError::SmbTimeout { server: "s".into() },
+        ] {
+            assert_eq!(err.severity(), ErrorSeverity::Blocking, "for {err:?}");
+        }
+    }
+
+    #[test]
+    fn message_args_match_placeholder_names() {
+        // プレースホルダを持つ代表バリアントは対応する引数名を返す。
+        assert_eq!(
+            AppError::InvalidFileName("bad".into()).message_args(),
+            vec![("name", "bad".to_string())]
+        );
+        assert_eq!(
+            AppError::CredentialsNotConfigured("Box".into()).message_args(),
+            vec![("service", "Box".to_string())]
+        );
+        assert_eq!(
+            AppError::SmbAuthError {
+                server: "srv".into()
+            }
+            .message_args(),
+            vec![("server", "srv".to_string())]
+        );
+        // 引数を取らないバリアントは空。
+        assert!(AppError::OperationCancelled.message_args().is_empty());
+        // Unauthorized は認証キーへ固定文言を差し込む（現行踏襲）。
+        assert_eq!(
+            AppError::Unauthorized.message_args(),
+            vec![("message", "Unauthorized".to_string())]
+        );
     }
 }
