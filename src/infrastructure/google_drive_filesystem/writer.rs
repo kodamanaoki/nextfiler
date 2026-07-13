@@ -1,7 +1,8 @@
-use super::GoogleDriveFileSystem;
+use super::provider::extract_file_id;
 use crate::domain::error::AppError;
 use crate::infrastructure::async_utils::block_on_async;
 use crate::infrastructure::chunk_uploader::{ChunkUploader, GoogleDriveChunkStrategy};
+use crate::infrastructure::rest_cloud_filesystem::CloudHttp;
 use crate::infrastructure::upload_config::{
     MAX_CHUNK_RETRIES, SESSION_CHUNK_SIZE, SIMPLE_UPLOAD_LIMIT,
 };
@@ -16,18 +17,18 @@ use std::sync::atomic::AtomicBool;
 /// - `≤ SIMPLE_UPLOAD_LIMIT`: バッファして `flush` 時に `uploadType=media` で一括 PATCH。
 /// - それ以外（サイズ不明含む）: resumable セッションを開始し、チャンク単位でストリーミング送信。
 pub fn open_write(
-    fs: &GoogleDriveFileSystem,
+    http: &CloudHttp<'_>,
     path: &Path,
     size_hint: Option<u64>,
     progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     cancellation_token: Option<Arc<AtomicBool>>,
 ) -> Result<Box<dyn Write + Send>, AppError> {
-    let file_id = path.to_string_lossy().to_string();
-    let token = fs.get_token()?;
-    let client = fs.client.clone();
+    let file_id = extract_file_id(path);
+    let token = http.token.to_string();
+    let client = http.client.clone();
     // base_url=".../drive/v3"。アップロードは "/upload/drive/v3" 配下に出すため接尾辞を除く。
     // テストではモック URL に "/drive/v3" を含まないため、そのまま使われる。
-    let upload_base = fs.base_url.replace("/drive/v3", "");
+    let upload_base = http.base_url.replace("/drive/v3", "");
 
     let use_session = size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
 

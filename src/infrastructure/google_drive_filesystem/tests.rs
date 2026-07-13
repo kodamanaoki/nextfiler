@@ -1,8 +1,33 @@
 use super::*;
+use crate::application::auth_service::AuthService;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
+use crate::domain::error::AppError;
+use crate::domain::file_system::{FileSystem, FileType, WritableFileSystem, collect_directory};
+use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider};
 use mockito::{Matcher, Server};
+use provider::{GoogleDriveProvider, extract_file_id};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+// ─── 共通ヘルパー ─────────────────────────────────────────────────────────────
+
+/// provider レベルテスト用の HTTP クライアント。
+fn client() -> reqwest::Client {
+    crate::infrastructure::http_client::new_client()
+}
+
+/// provider レベルテスト用の `CloudHttp` を借用で組み立てるためのマクロ。
+/// `token` はダミー（`AuthService` を要さず、モックサーバーはトークンを検証しない）。
+macro_rules! http {
+    ($client:expr, $url:expr) => {
+        CloudHttp {
+            client: &$client,
+            base_url: &$url,
+            token: "dummy_token",
+        }
+    };
+}
 
 struct DummyProvider;
 impl AuthTokenProvider for DummyProvider {
@@ -38,6 +63,8 @@ impl TokenStorage for DummyStorage {
     }
 }
 
+/// FS レベルテスト（`resolve_existing` / `resolve_virtual_path` / ページング / 件数ループ）
+/// 用に、モックサーバー URL を注入した [`GoogleDriveFileSystem`] を作る。
 fn create_test_fs(url: &str) -> GoogleDriveFileSystem {
     let auth_service = Arc::new(AuthService::new(
         Arc::new(DummyProvider),
@@ -55,84 +82,116 @@ fn create_test_fs(url: &str) -> GoogleDriveFileSystem {
     GoogleDriveFileSystem::new(auth_service).with_base_url(url)
 }
 
-/// `resolve_existing_async` は実 Google Drive の最小応答 `{"files":[{"id":...}]}`
-/// （fields=files(id) に対し name/mimeType を含まない）を正しく parse し、実 ID を返す。
-/// DriveFile で受けると JSON parse error になるため #455 のレビュー指摘 P1 の回帰防止。
-#[tokio::test]
-async fn test_resolve_existing_async_minimal_id_response() {
-    let mut server = Server::new_async().await;
-    let _m = server
-        .mock("GET", Matcher::Regex(r"^/files".to_string()))
-        .with_status(200)
-        .with_body(r#"{"files":[{"id":"REAL_FILE_ID"}]}"#)
-        .create_async()
-        .await;
-
-    let fs = create_test_fs(&server.url());
-    let result = fs
-        .resolve_existing_async(Path::new("PARENT_ID"), "foo.txt")
-        .await
-        .expect("resolve_existing_async should succeed on minimal id response");
-
-    assert_eq!(result, Some(PathBuf::from("REAL_FILE_ID")));
-}
-
-/// 同名が存在しない場合は `None` を返す。
-#[tokio::test]
-async fn test_resolve_existing_async_not_found() {
-    let mut server = Server::new_async().await;
-    let _m = server
-        .mock("GET", Matcher::Regex(r"^/files".to_string()))
-        .with_status(200)
-        .with_body(r#"{"files":[]}"#)
-        .create_async()
-        .await;
-
-    let fs = create_test_fs(&server.url());
-    let result = fs
-        .resolve_existing_async(Path::new("PARENT_ID"), "missing.txt")
-        .await
-        .expect("resolve_existing_async should succeed on empty result");
-
-    assert_eq!(result, None);
-}
-
-/// `create_dir_async` は作成したフォルダーの **実 ID** を返す（入れ子コピーの親伝播に必須）。
-#[tokio::test]
-async fn test_create_dir_async_returns_real_id() {
-    let mut server = Server::new_async().await;
-    let _m = server
-        .mock("POST", "/files")
-        .with_status(200)
-        .with_body(
-            r#"{"id":"NEW_DIR_ID","name":"sub","mimeType":"application/vnd.google-apps.folder"}"#,
-        )
-        .create_async()
-        .await;
-
-    let fs = create_test_fs(&server.url());
-    // 親 ID 直下に "sub" を作成する想定（合成パス = PARENT_ID/sub）
-    let created = fs
-        .create_dir_async(Path::new("PARENT_ID").join("sub").as_path())
-        .await
-        .expect("create_dir_async should succeed");
-
-    assert_eq!(created, PathBuf::from("NEW_DIR_ID"));
-}
+// ─── 純粋ユーティリティ ────────────────────────────────────────────────────────
 
 /// `extract_file_id` は仮想パス `gdrive://{id}` からスキームを剥がし、裸 id はそのまま返す（#462）。
 #[test]
 fn test_extract_file_id_strips_scheme() {
-    use super::api::extract_file_id;
     assert_eq!(extract_file_id(Path::new("gdrive://ABC123")), "ABC123");
     // ナビゲーション経由の裸 id は no-op
     assert_eq!(extract_file_id(Path::new("ABC123")), "ABC123");
 }
 
-/// `get_file_async` はコピー元として渡る `gdrive://{id}` を裸 id に正規化して API を叩く（#462）。
-/// 正規化が無いと `GET /files/gdrive://{id}` となり実機で 404 になっていた。
+// ─── 読み取り（provider レベル）─────────────────────────────────────────────────
+
+/// `list_page` はフォルダーアイテムを `FileItem` に変換し、folder/file を `mimeType` で
+/// 判別する。全件が 1 ページに収まるとき（nextPageToken 無し）、継続カーソルは `None`。
 #[tokio::test]
-async fn test_get_file_async_strips_gdrive_scheme() {
+async fn test_list_page_maps_entries() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"files":[
+                {"id":"11","name":"docs","mimeType":"application/vnd.google-apps.folder"},
+                {"id":"22","name":"memo.txt","mimeType":"text/plain","size":"42","modifiedTime":"2024-01-02T03:04:05Z"}
+            ]}"#,
+        )
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let (items, next) = provider
+        .list_page(&http!(client, url), Path::new("root"), None)
+        .await
+        .expect("list_page should succeed");
+
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].name, "docs");
+    assert_eq!(items[0].file_type, FileType::Directory);
+    assert_eq!(items[1].name, "memo.txt");
+    assert_eq!(items[1].file_type, FileType::File);
+    // size は JSON 文字列で返るが deserializer が u64 に変換する。
+    assert_eq!(items[1].size, 42);
+    assert_eq!(items[1].path, PathBuf::from("gdrive://22"));
+    // nextPageToken が無いので継続カーソルは無い
+    assert_eq!(next, None);
+}
+
+/// まだ続きがある場合、`list_page` は `nextPageToken` を継続カーソルとして返す。
+#[tokio::test]
+async fn test_list_page_returns_next_page_token() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"nextPageToken":"TOKEN2","files":[{"id":"1","name":"a","mimeType":"text/plain"}]}"#,
+        )
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let (items, next) = provider
+        .list_page(&http!(client, url), Path::new("root"), None)
+        .await
+        .expect("list_page should succeed");
+
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].name, "a");
+    assert_eq!(next, Some("TOKEN2".to_string()));
+}
+
+/// FS 経由の全ページ収集: `nextPageToken` を辿って全ページを集約する
+/// （汎用ループ + Google Drive の pageToken カーソル）。
+#[test]
+fn test_list_directory_paginates() {
+    let mut server = Server::new();
+    // 1 ページ目: pageToken 無しの初回リクエスト。URL は `orderBy=folder,name` で終わる
+    // （継続リクエストは末尾に `&pageToken=...` が付くため末尾アンカーで相互排他になる）。
+    // nextPageToken を返して 2 ページ目へ続かせる。
+    let _p0 = server
+        .mock("GET", Matcher::Regex(r"orderBy=folder,name$".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"nextPageToken":"P2","files":[{"id":"1","name":"a","mimeType":"text/plain"}]}"#,
+        )
+        .create();
+    // 2 ページ目: pageToken=P2 の継続リクエスト。nextPageToken 無しで打ち切り。
+    let _p1 = server
+        .mock("GET", Matcher::Regex(r"pageToken=P2".to_string()))
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"2","name":"b","mimeType":"text/plain"}]}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let items =
+        collect_directory(&fs, Path::new("root")).expect("pagination should collect all pages");
+
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].name, "a");
+    assert_eq!(items[1].name, "b");
+}
+
+/// `get_metadata` は単一 `/files/{id}` を引く（Box のような folder↔file フォールバック不要）。
+/// コピー元として渡る `gdrive://{id}` を裸 id に正規化して API を叩く（#462）。
+#[tokio::test]
+async fn test_get_metadata_strips_gdrive_scheme() {
     let mut server = Server::new_async().await;
     // 裸 id `/files/ABC` のみにマッチ。剥がし損ねると `/files/gdrive://ABC` でマッチせず失敗する。
     let m = server
@@ -142,17 +201,21 @@ async fn test_get_file_async_strips_gdrive_scheme() {
         .create_async()
         .await;
 
-    let fs = create_test_fs(&server.url());
-    let item = fs
-        .get_file_async(Path::new("gdrive://ABC"))
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let item = provider
+        .get_metadata(&http!(client, url), Path::new("gdrive://ABC"))
         .await
-        .expect("get_file_async should normalize gdrive:// to bare id");
+        .expect("get_metadata should normalize gdrive:// to bare id");
 
     assert_eq!(item.name, "foo.txt");
+    assert_eq!(item.file_type, FileType::File);
     m.assert_async().await;
 }
 
-/// `open_read` も `gdrive://{id}` を裸 id に正規化してダウンロードする（#462, GD→ローカルコピー）。
+/// `open_read` は `gdrive://{id}` を裸 id に正規化して `/files/{id}?alt=media` をダウンロードする
+/// （#462, GD→ローカルコピー）。
 #[test]
 fn test_open_read_strips_gdrive_scheme() {
     use std::io::Read;
@@ -164,9 +227,11 @@ fn test_open_read_strips_gdrive_scheme() {
         .with_body("hello drive")
         .create();
 
-    let fs = create_test_fs(&server.url());
-    let mut reader = fs
-        .open_read(Path::new("gdrive://ABC"))
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let mut reader = provider
+        .open_read(&http!(client, url), Path::new("gdrive://ABC"))
         .expect("open_read should normalize gdrive:// to bare id");
     let mut buf = String::new();
     reader
@@ -177,16 +242,277 @@ fn test_open_read_strips_gdrive_scheme() {
     m.assert();
 }
 
-/// 削除の進捗コールバックには file_id ではなく呼び出し元が渡した実名を載せる（#467）。
-/// GD はフラットな `gdrive://{id}` パスから実名を導けないため、引き回した名前を使う。
+/// 単一セグメントの Google Drive パスに対し、親フォルダー情報を補完して 2 セグメントの
+/// チェーンにする（複数親モデルの先頭親を採用）。
+#[test]
+fn test_resolve_virtual_path_fills_parent_chain() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files/11".to_string()))
+        .with_status(200)
+        .with_body(
+            r#"{"id":"11","name":"docs","mimeType":"application/vnd.google-apps.folder","parents":["root"]}"#,
+        )
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let resolved = fs.resolve_virtual_path(VirtualPath::GoogleDrive {
+        segments: vec![("11".to_string(), String::new())],
+    });
+
+    match resolved {
+        VirtualPath::GoogleDrive { segments } => {
+            assert_eq!(segments.len(), 2);
+            // 親はルート(root) なので表示名は "Google Drive" に正規化される
+            assert_eq!(
+                segments[0],
+                ("root".to_string(), "Google Drive".to_string())
+            );
+            assert_eq!(segments[1], ("11".to_string(), "docs".to_string()));
+        }
+        other => panic!("expected GoogleDrive variant, got {other:?}"),
+    }
+}
+
+// ─── 書き込み（provider レベル）─────────────────────────────────────────────────
+
+/// `create_dir` は `POST /files` で作成し、新しい実 id を返す（入れ子コピーの親伝播に必須）。
 #[tokio::test]
-async fn test_delete_items_async_uses_provided_display_name() {
+async fn test_create_dir_returns_real_id() {
     let mut server = Server::new_async().await;
     let _m = server
+        .mock("POST", "/files")
+        .with_status(200)
+        .with_body(
+            r#"{"id":"NEW_DIR_ID","name":"sub","mimeType":"application/vnd.google-apps.folder"}"#,
+        )
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    // 親 id 直下に "sub" を作成する想定（合成パス = PARENT_ID/sub）
+    let created = provider
+        .create_dir(
+            &http!(client, url),
+            Path::new("PARENT_ID").join("sub").as_path(),
+        )
+        .await
+        .expect("create_dir should succeed");
+
+    assert_eq!(created, PathBuf::from("NEW_DIR_ID"));
+}
+
+/// `create_file` はメタデータのみの `POST /files` で作成し、新しい実 id を返す。
+#[tokio::test]
+async fn test_create_file_returns_id() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/files")
+        .with_status(200)
+        .with_body(r#"{"id":"77","name":"a.txt","mimeType":"text/plain"}"#)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let id = provider
+        .create_file(&http!(client, url), Path::new("PARENT_ID"), "a.txt")
+        .await
+        .expect("create_file should succeed");
+    assert_eq!(id, PathBuf::from("77"));
+}
+
+/// `resolve_existing`（WritableFileSystem 経由）は最小応答 `{"files":[{"id":...}]}`
+/// （fields=files(id) に対し name/mimeType を含まない）を parse し、実 id を返す。
+/// DriveFile で受けると JSON parse error になるため #455 のレビュー指摘 P1 の回帰防止。
+#[test]
+fn test_resolve_existing_matches_name() {
+    let mut server = Server::new();
+    // name フィルタクエリ（`name = 'foo.txt'`）を含むことだけを緩く確認する。
+    let _found = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files\?q=.*name.*foo.txt".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"files":[{"id":"REAL_FILE_ID"}]}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let found = fs
+        .resolve_existing(Path::new("PARENT_ID"), "foo.txt")
+        .expect("resolve_existing should succeed on minimal id response");
+    assert_eq!(found, Some(PathBuf::from("REAL_FILE_ID")));
+}
+
+/// 同名が存在しない場合は `None` を返す。
+#[test]
+fn test_resolve_existing_not_found() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=".to_string()))
+        .with_status(200)
+        .with_body(r#"{"files":[]}"#)
+        .create();
+
+    let fs = create_test_fs(&server.url());
+    let missing = fs
+        .resolve_existing(Path::new("PARENT_ID"), "missing.txt")
+        .expect("resolve_existing should succeed on empty result");
+    assert_eq!(missing, None);
+}
+
+/// `rename` は `PATCH /files/{id}`（単一エンドポイント）で名前を更新する。
+/// `gdrive://{id}` を裸 id に正規化する（#462）。
+#[tokio::test]
+async fn test_rename_strips_gdrive_scheme() {
+    let mut server = Server::new_async().await;
+    let m = server
+        .mock("PATCH", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"ABC","name":"renamed.txt","mimeType":"text/plain"}"#)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    provider
+        .rename(
+            &http!(client, url),
+            Path::new("gdrive://ABC"),
+            "renamed.txt",
+        )
+        .await
+        .expect("rename should normalize gdrive:// to bare id");
+    m.assert_async().await;
+}
+
+/// `delete_one` は `DELETE /files/{id}`（単一エンドポイント）で削除する。
+#[tokio::test]
+async fn test_delete_one_strips_gdrive_scheme() {
+    let mut server = Server::new_async().await;
+    let m = server
         .mock("DELETE", Matcher::Regex(r"^/files/ABC".to_string()))
         .with_status(204)
         .create_async()
         .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    provider
+        .delete_one(&http!(client, url), Path::new("gdrive://ABC"))
+        .await
+        .expect("delete_one should succeed");
+    m.assert_async().await;
+}
+
+/// `copy_one` は `POST /files/{id}/copy` に `parents`（＋改名時は `name`）を載せて複製する。
+#[tokio::test]
+async fn test_copy_one_file() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("POST", "/files/10/copy")
+        .with_status(200)
+        .with_body(r#"{"id":"100","name":"copy.txt","mimeType":"text/plain"}"#)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    provider
+        .copy_one(
+            &http!(client, url),
+            Path::new("gdrive://10"),
+            Path::new("PARENT_ID"),
+            Some("copy.txt"),
+        )
+        .await
+        .expect("copy_one should succeed for file");
+}
+
+/// `move_one` は複数親モデル: 現在の親を GET し、`addParents`/`removeParents` で付け替える。
+#[tokio::test]
+async fn test_move_one_multi_parent() {
+    let mut server = Server::new_async().await;
+    // 現在の親取得（fields=parents）
+    let _get = server
+        .mock(
+            "GET",
+            Matcher::Regex(r"^/files/20\?fields=parents".to_string()),
+        )
+        .with_status(200)
+        .with_body(r#"{"parents":["OLD_PARENT"]}"#)
+        .create_async()
+        .await;
+    // 付け替え PATCH: addParents=NEW_PARENT, removeParents=OLD_PARENT
+    let patch = server
+        .mock("PATCH", Matcher::Regex(r"^/files/20".to_string()))
+        .match_query(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("addParents".into(), "NEW_PARENT".into()),
+            Matcher::UrlEncoded("removeParents".into(), "OLD_PARENT".into()),
+        ]))
+        .with_status(200)
+        .with_body(r#"{"id":"20"}"#)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    provider
+        .move_one(
+            &http!(client, url),
+            Path::new("gdrive://20"),
+            Path::new("NEW_PARENT"),
+        )
+        .await
+        .expect("move_one should re-parent");
+    patch.assert_async().await;
+}
+
+/// `update_modified_time` も `gdrive://{id}` を裸 id に正規化して `PATCH /files/{id}` する（#462）。
+#[tokio::test]
+async fn test_update_modified_time_strips_gdrive_scheme() {
+    let mut server = Server::new_async().await;
+    // 裸 id `/files/ABC` のみにマッチ。剥がし損ねると `/files/gdrive://ABC` でマッチせず失敗する。
+    let mock = server
+        .mock("PATCH", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(200)
+        .with_body(r#"{"id":"ABC","name":"foo.txt","mimeType":"text/plain"}"#)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    provider
+        .update_modified_time(
+            &http!(client, url),
+            Path::new("gdrive://ABC"),
+            std::time::SystemTime::UNIX_EPOCH,
+        )
+        .await
+        .expect("update_modified_time should normalize gdrive:// to bare id");
+    mock.assert_async().await;
+}
+
+// ─── 進捗表示名（FS レベル、件数ループ経由）──────────────────────────────────────
+
+/// 削除の進捗コールバックには file_id ではなく呼び出し元が渡した実名を載せる（#467）。
+/// GD はフラットな `gdrive://{id}` パスから実名を導けないため、引き回した名前を使う。
+#[test]
+fn test_delete_items_uses_provided_display_name() {
+    let mut server = Server::new();
+    let _m = server
+        .mock("DELETE", Matcher::Regex(r"^/files/ABC".to_string()))
+        .with_status(204)
+        .create();
 
     let fs = create_test_fs(&server.url());
 
@@ -198,9 +524,8 @@ async fn test_delete_items_async_uses_provided_display_name() {
 
     let paths = vec![PathBuf::from("gdrive://ABC")];
     let names = vec!["写真.png".to_string()];
-    fs.delete_items_async(&paths, Some(&names), Some(&cb), None)
-        .await
-        .expect("delete_items_async should succeed");
+    fs.delete_items(&paths, Some(&names), None, Some(&cb), None)
+        .expect("delete_items should succeed");
 
     assert_eq!(
         captured.lock().unwrap().as_slice(),
@@ -209,14 +534,13 @@ async fn test_delete_items_async_uses_provided_display_name() {
 }
 
 /// names が無い場合は従来どおり file_id をフォールバック表示する（#467 の後方互換）。
-#[tokio::test]
-async fn test_delete_items_async_falls_back_to_file_id_without_names() {
-    let mut server = Server::new_async().await;
+#[test]
+fn test_delete_items_falls_back_to_file_id_without_names() {
+    let mut server = Server::new();
     let _m = server
         .mock("DELETE", Matcher::Regex(r"^/files/ABC".to_string()))
         .with_status(204)
-        .create_async()
-        .await;
+        .create();
 
     let fs = create_test_fs(&server.url());
 
@@ -227,30 +551,8 @@ async fn test_delete_items_async_falls_back_to_file_id_without_names() {
     };
 
     let paths = vec![PathBuf::from("gdrive://ABC")];
-    fs.delete_items_async(&paths, None, Some(&cb), None)
-        .await
-        .expect("delete_items_async should succeed");
+    fs.delete_items(&paths, None, None, Some(&cb), None)
+        .expect("delete_items should succeed");
 
     assert_eq!(captured.lock().unwrap().as_slice(), &["ABC".to_string()]);
-}
-
-/// `update_modified_time_async` も `gdrive://{id}` を裸 id に正規化して PATCH する（#462）。
-/// 正規化が無いと `PATCH /files/gdrive://{id}` となり 404 になる。
-#[tokio::test]
-async fn test_update_modified_time_async_strips_gdrive_scheme() {
-    let mut server = Server::new_async().await;
-    // 裸 id `/files/ABC` のみにマッチ。剥がし損ねると `/files/gdrive://ABC` でマッチせず失敗する。
-    let mock = server
-        .mock("PATCH", Matcher::Regex(r"^/files/ABC".to_string()))
-        .with_status(200)
-        .with_body(r#"{"id":"ABC","name":"foo.txt","mimeType":"text/plain"}"#)
-        .create_async()
-        .await;
-
-    let fs = create_test_fs(&server.url());
-    fs.update_modified_time_async(Path::new("gdrive://ABC"), std::time::SystemTime::UNIX_EPOCH)
-        .await
-        .expect("update_modified_time_async should normalize gdrive:// to bare id");
-
-    mock.assert_async().await;
 }

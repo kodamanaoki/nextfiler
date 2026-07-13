@@ -5,6 +5,9 @@ use std::time::SystemTime;
 
 pub const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 
+/// Google Drive のルートフォルダー ID。
+pub const ROOT_ID: &str = "root";
+
 /// `files.list` / `files.get` で返される Drive ファイルリソース
 #[derive(Deserialize, Debug, Clone)]
 pub struct DriveFile {
