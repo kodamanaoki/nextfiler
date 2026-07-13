@@ -2140,9 +2140,7 @@ mod tests {
     // navigator 層のテスト（navigator.rs）はワーカー側の早期確定/キャンセルを、
     // ここでは UI スレッド側の job_id ガードを検証する。
 
-    use crate::application::job_manager::{
-        JobId, JobManager, ListDirCompletion, ListDirPartial,
-    };
+    use crate::application::job_manager::{JobId, JobManager, ListDirCompletion, ListDirPartial};
     use crate::application::navigator::{NavCommit, NavKind, PreparedListing};
     use crate::domain::FileItem;
     use crate::domain::file_system::FileType;
@@ -2163,12 +2161,7 @@ mod tests {
     fn attach_mock_list_view(state: &mut WindowState) -> Arc<std::sync::Mutex<Vec<FileItem>>> {
         let mock = MockListView::new();
         let model_items = mock.model_items.clone();
-        state
-            .ui
-            .pane_manager
-            .panes[0]
-            .active_tab_mut()
-            .list_view = Some(Box::new(mock));
+        state.ui.pane_manager.panes[0].active_tab_mut().list_view = Some(Box::new(mock));
         model_items
     }
 
@@ -2190,7 +2183,9 @@ mod tests {
         let fs = state.services.file_system.clone();
 
         let job = JobId::from_raw(1);
-        state.ui.pane_manager.panes[0].active_tab_mut().in_flight_listing = Some(job);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job);
 
         PaneController::handle_list_dir_partial(
             &mut state,
@@ -2231,7 +2226,9 @@ mod tests {
         // 現在は新ジョブ job_new を待っている状態（旧ジョブ job_old は差し替え済み）。
         let job_old = JobId::from_raw(1);
         let job_new = JobId::from_raw(2);
-        state.ui.pane_manager.panes[0].active_tab_mut().in_flight_listing = Some(job_new);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job_new);
 
         let path_before = state.ui.pane_manager.panes[0]
             .active_tab()
@@ -2270,7 +2267,9 @@ mod tests {
 
         let job_old = JobId::from_raw(1);
         let job_new = JobId::from_raw(2);
-        state.ui.pane_manager.panes[0].active_tab_mut().in_flight_listing = Some(job_new);
+        state.ui.pane_manager.panes[0]
+            .active_tab_mut()
+            .in_flight_listing = Some(job_new);
 
         let path_before = state.ui.pane_manager.panes[0]
             .active_tab()
