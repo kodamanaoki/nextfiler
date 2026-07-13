@@ -1792,4 +1792,120 @@ mod tests {
         };
         assert!(targets_present(&rec, HistoryDirection::Undo));
     }
+
+    // ─── #703 perform_undo/perform_redo の in-flight ガード統合テスト ─────────────
+
+    /// `perform_undo`/`perform_redo` を叩くための最小 `WindowState` を組む。
+    /// `command_handler` テストの `TestSetup` を踏襲した重量級コンストラクタ。tempfile は
+    /// config ストアの実体がテスト中に生存する必要があるため呼び出し側で保持する。
+    fn make_window_state() -> (WindowState, tempfile::NamedTempFile) {
+        use crate::domain::config::AppConfig;
+        use crate::tests::mocks::{CapturingFileOperationNotifier, MockFactory};
+
+        let fs: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let config = AppConfig::default();
+        let history_manager = Arc::new(crate::application::history_manager::HistoryManager::new());
+        let registered_folder_manager =
+            Arc::new(crate::application::registered_folder_manager::RegisteredFolderManager::new());
+        let config_file = tempfile::NamedTempFile::new().unwrap();
+        let config_store = Arc::new(
+            crate::infrastructure::config_repository::ConfigRepository::new(
+                config_file.path().to_str().unwrap(),
+            ),
+        );
+
+        let state = WindowState::new(
+            &config,
+            fs.clone(),
+            fs.clone(), // shell_fs
+            None,       // sharepoint_fs
+            history_manager,
+            registered_folder_manager,
+            config_store,
+            Box::new(MockFactory),
+            vec![], // providers
+            Arc::new(CapturingFileOperationNotifier::new()),
+            Arc::new(crate::application::job_manager::NoopListDirectoryNotifier),
+            Arc::new(crate::application::job_manager::NoopTreeExpansionNotifier),
+            Arc::new(crate::application::job_manager::NoopRoleResolvedNotifier),
+            Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
+            Arc::new(crate::application::auth_services::AuthServices::new()),
+            None, // onedrive_business_fs
+            None, // onedrive_personal_fs
+            None, // google_drive_fs
+            None, // dropbox_fs
+            None, // box_fs
+        );
+        (state, config_file)
+    }
+
+    #[test]
+    fn perform_undo_is_noop_while_history_job_in_flight() {
+        // in-flight な Undo ジョブがある間は、実行可能（Ready）なレコードが先頭にあっても
+        // `perform_undo` はガードで即 return し、スタック/pending を一切変更しない（#561/#703）。
+        // ガードの early-return を除去すると classify が Ready を返して undo_stack.pop() が走り、
+        // 下の `undo_stack` 長の assert が失敗する（退行検出）。
+        let (mut state, _cfg) = make_window_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // Ready 判定になるレコード（ローカル FS＋new_path 存在の Rename）を先頭へ。
+        state
+            .ui
+            .undo
+            .undo_stack
+            .push(rename_rec(local_with(vec!["C:\\new.txt"])));
+        // in-flight な Undo ジョブを pending に登録（ガードのトリガ）。
+        state
+            .ui
+            .undo
+            .pending
+            .insert(JobId::from_raw(700), JobHistoryContext::Undo(opaque()));
+
+        UndoController::perform_undo(&mut state, window);
+
+        assert_eq!(
+            state.ui.undo.undo_stack.len(),
+            1,
+            "ガードで no-op のため undo_stack は pop されない"
+        );
+        assert_eq!(
+            state.ui.undo.pending.len(),
+            1,
+            "新規ジョブは投入されず pending は in-flight ジョブ 1 件のまま"
+        );
+    }
+
+    #[test]
+    fn perform_redo_is_noop_while_history_job_in_flight() {
+        // perform_undo と対称。in-flight な履歴ジョブがある間は `perform_redo` もガードで即 return し、
+        // redo_stack/pending を変更しない（#561/#703）。ガード除去で redo_stack.pop() が走り失敗する。
+        let (mut state, _cfg) = make_window_state();
+        let window = HWND(std::ptr::null_mut());
+
+        // Ready 判定になるレコード（Redo は old_path を参照するため old_path 存在の Rename）。
+        state
+            .ui
+            .undo
+            .redo_stack
+            .push(rename_rec(local_with(vec!["C:\\old.txt"])));
+        // in-flight な Redo ジョブを pending に登録（ガードのトリガ）。
+        state
+            .ui
+            .undo
+            .pending
+            .insert(JobId::from_raw(701), JobHistoryContext::Redo(opaque()));
+
+        UndoController::perform_redo(&mut state, window);
+
+        assert_eq!(
+            state.ui.undo.redo_stack.len(),
+            1,
+            "ガードで no-op のため redo_stack は pop されない"
+        );
+        assert_eq!(
+            state.ui.undo.pending.len(),
+            1,
+            "新規ジョブは投入されず pending は in-flight ジョブ 1 件のまま"
+        );
+    }
 }
