@@ -1,7 +1,9 @@
 use crate::infrastructure::upload_config::SESSION_CHUNK_SIZE;
 
-pub(super) enum OneDriveUploadMode {
-    /// 4 MB 以下: バッファリングして flush 時にバックグラウンドタスクへ一括送信
+/// Graph 双子共通のアップロードライター。4 MB 以下はバックグラウンド一括 PUT、
+/// 4 MB 超はアップロードセッションへチャンク送信し ACK でバックプレッシャーをかける。
+pub enum GraphUploadMode {
+    /// 4 MB 以下: バッファリングして flush 時にバックグラウンドタスクへ一括送信。
     SimplePut {
         buffer: Vec<u8>,
         /// flush 時にバッファ全体を一度だけ送信する oneshot チャンネル。
@@ -13,7 +15,7 @@ pub(super) enum OneDriveUploadMode {
         /// Tokio コンテキストがなかった場合に生成したランタイム（タスク完了まで保持）
         _runtime: Option<tokio::runtime::Runtime>,
     },
-    /// 4 MB 超: バックグラウンドタスクへチャンク送信し ACK でバックプレッシャーをかける
+    /// 4 MB 超: バックグラウンドタスクへチャンク送信し ACK でバックプレッシャーをかける。
     UploadSession {
         chunk_buf: Vec<u8>,
         tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
@@ -23,25 +25,25 @@ pub(super) enum OneDriveUploadMode {
     },
 }
 
-pub struct OneDriveWriter {
-    pub(super) mode: OneDriveUploadMode,
+pub struct GraphWriter {
+    pub(crate) mode: GraphUploadMode,
 }
 
-impl std::io::Write for OneDriveWriter {
+impl std::io::Write for GraphWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match &mut self.mode {
-            OneDriveUploadMode::SimplePut { buffer, tx, .. } => {
+            GraphUploadMode::SimplePut { buffer, tx, .. } => {
                 // flush() 後は送信経路がないためエラーを返す。
                 if tx.is_none() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::BrokenPipe,
-                        "Cannot write to OneDriveWriter after flush",
+                        "Cannot write to GraphWriter after flush",
                     ));
                 }
                 buffer.extend_from_slice(buf);
                 Ok(buf.len())
             }
-            OneDriveUploadMode::UploadSession {
+            GraphUploadMode::UploadSession {
                 chunk_buf,
                 tx,
                 ack_rx,
@@ -72,7 +74,7 @@ impl std::io::Write for OneDriveWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match &mut self.mode {
-            OneDriveUploadMode::SimplePut {
+            GraphUploadMode::SimplePut {
                 buffer,
                 tx,
                 result_rx,
@@ -92,7 +94,7 @@ impl std::io::Write for OneDriveWriter {
                     std::io::Error::other(format!("Upload task did not return a result: {}", e))
                 })?
             }
-            OneDriveUploadMode::UploadSession {
+            GraphUploadMode::UploadSession {
                 chunk_buf,
                 tx,
                 result_rx,

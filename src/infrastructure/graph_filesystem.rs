@@ -1,0 +1,1011 @@
+//! Microsoft Graph 双子（OneDrive / SharePoint）共通の汎用 `FileSystem`。
+//!
+//! OneDrive / SharePoint はいずれも Microsoft Graph API (`graph.microsoft.com`) を
+//! 使う "ほぼ双子" で、`root:/{path}` 形式の URL・202 Accepted → monitor URL
+//! ポーリングによる非同期 copy・百分率代用の進捗など、delete/copy/move の意味論を
+//! 共有する。両者の差分（URL ルート・パス解決・parentReference・共有リンク判定・
+//! 401 再試行・エラー variant）を [`GraphProvider`] の最小フックに切り出し、外側の
+//! ループ本体を [`GraphFileSystem`] に一本化する。
+//!
+//! 簡易REST三種（Dropbox / Box / Google Drive）とは別クラスタ（#689）であり、
+//! 共通なのは #752 の [`crate::infrastructure::cloud_primitives`] プリミティブのみ。
+
+use crate::application::auth_service::AuthService;
+use crate::domain::error::AppError;
+use crate::domain::file_system::{
+    FileItem, FileSystem, FileType, ListingSink, ProgressInfo, WritableFileSystem,
+};
+use crate::infrastructure::async_utils::block_on_async;
+use crate::infrastructure::graph_api_utils::{
+    self, GraphItem, GraphMonitorResponse, GraphResponse,
+};
+use crate::infrastructure::transfer_utils::{
+    build_target_path, check_cancellation, notify_progress,
+};
+use crate::infrastructure::upload_config::SIMPLE_UPLOAD_LIMIT;
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
+
+pub(crate) mod download;
+pub(crate) mod upload;
+pub mod writer;
+
+/// Graph 双子（OneDrive / SharePoint）の差分を最小フックに切り出す trait。
+///
+/// 各プロバイダーは「パス→具象アドレス解決」「URL ルート」「結果パス構築」
+/// 「parentReference」「共有リンク判定/一覧」「401 再試行」「エラー variant」の
+/// フックのみを実装し、delete/copy/move の外側ループや 202 モニタポーリングは
+/// [`GraphFileSystem`] の汎用 body に委ねる。
+pub trait GraphProvider: Send + Sync + Sized + 'static {
+    /// パス解決済みコンテキスト。
+    /// OneDrive=`{url_prefix, item_path}`、SharePoint(P2-b)=site/drive 解決結果。
+    type Ctx: Send + Sync;
+
+    /// 進捗ダイアログ・ログ等で使うサービス名（`"OneDrive"` / `"SharePoint"`）。
+    const SERVICE_NAME: &'static str;
+
+    /// エラー variant を組み立てる（`AppError::OneDriveError` / `SharePointError`）。
+    fn make_error(msg: String) -> AppError;
+
+    /// 401 Unauthorized で `force_refresh` してから再試行するか
+    /// （OneDrive=false / SharePoint=true）。
+    fn should_refresh_on_unauthorized() -> bool;
+
+    /// 共有リンク（`1drv.ms` / `/:x:/s/` 等）かどうかを判定する。
+    fn is_sharing_url(url: &str) -> bool;
+
+    /// パスからコンテキストを解決する。
+    ///
+    /// OneDrive は同期 parse 相当（`items/{id}` 正規化のみ非同期）、
+    /// SharePoint(P2-b) は site/drive を非同期解決する。`block_on_async` が
+    /// `Send` を要求するため `async fn` ではなく明示 `+ Send` の RPITIT で宣言する。
+    ///
+    /// プロバイダー設定（OneDrive の種別・SharePoint の drive キャッシュ等）を
+    /// 参照できるよう `&self` を取る。
+    fn resolve_context(
+        &self,
+        fs: &GraphFileSystem<Self>,
+        path: &Path,
+    ) -> impl Future<Output = Result<Self::Ctx, AppError>> + Send;
+
+    /// コンテキストからデコード済み item_path を取り出す。
+    fn item_path(ctx: &Self::Ctx) -> &str;
+
+    /// Graph API URL のルート（`{base}/me/drive` / `{base}/drives/{drive_id}`）。
+    /// 以降の item/children/content/copy URL はすべて `{root}/root:/{path}…` 派生。
+    fn content_root(fs: &GraphFileSystem<Self>, ctx: &Self::Ctx) -> String;
+
+    /// `FileItem` の結果パス（VirtualPath URL）を組み立てる。
+    /// OneDrive=`build_graph_url`、SharePoint=`build_sharepoint_url`。
+    fn build_result_path(ctx: &Self::Ctx, item_path: &str) -> PathBuf;
+
+    /// copy/move リクエストボディ（`{"parentReference": {…}}`）を組み立てる。
+    /// OneDrive=`{id}` のみ、SharePoint=`{driveId, id}`＋ドライブ跨ぎ禁止判定。
+    fn dest_parent_reference(
+        fs: &GraphFileSystem<Self>,
+        src_ctx: &Self::Ctx,
+        dest_ctx: &Self::Ctx,
+    ) -> impl Future<Output = Result<serde_json::Value, AppError>> + Send;
+
+    /// 共有リンクを解決してフォルダ内容を一覧する（プロバイダー固有経路）。
+    fn list_sharing_url(
+        fs: &GraphFileSystem<Self>,
+        url: &str,
+    ) -> impl Future<Output = Result<Vec<FileItem>, AppError>> + Send;
+}
+
+/// Graph 双子共通の汎用 `FileSystem` 本体。
+pub struct GraphFileSystem<P: GraphProvider> {
+    pub(crate) auth_service: Arc<AuthService>,
+    pub(crate) client: reqwest::Client,
+    pub(crate) base_url: String,
+    /// 共有リンク URL → 正規 webUrl のキャッシュ（BackSpace ナビゲーション用）
+    pub(crate) sharing_url_cache: RwLock<HashMap<String, String>>,
+    pub(crate) provider: P,
+}
+
+/// `{content_root}/root` または `{content_root}/root:/{encoded_item_path}` を返す。
+fn item_url(content_root: &str, item_path: &str) -> String {
+    if item_path.is_empty() {
+        format!("{}/root", content_root)
+    } else {
+        format!(
+            "{}/root:/{}",
+            content_root,
+            graph_api_utils::encode_item_path_for_api(item_path)
+        )
+    }
+}
+
+impl<P: GraphProvider> GraphFileSystem<P> {
+    /// プロバイダーを与えて構築する。ベース URL は Graph v1.0 既定。
+    pub fn with_provider(auth_service: Arc<AuthService>, provider: P) -> Self {
+        Self {
+            auth_service,
+            client: crate::infrastructure::http_client::new_client(),
+            base_url: "https://graph.microsoft.com/v1.0".to_string(),
+            sharing_url_cache: RwLock::new(HashMap::new()),
+            provider,
+        }
+    }
+
+    /// テスト用にベース URL を差し替える。
+    pub fn with_base_url(mut self, url: &str) -> Self {
+        self.base_url = url.to_string();
+        self
+    }
+
+    pub(crate) fn get_token(&self) -> Result<String, AppError> {
+        self.auth_service.get_access_token()
+    }
+
+    /// パスからアイテムの Graph item id を解決する。
+    pub(crate) async fn resolve_item_id(
+        &self,
+        content_root: &str,
+        item_path: &str,
+    ) -> Result<String, AppError> {
+        let token = self.get_token()?;
+        let url = item_url(content_root, item_path);
+
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        let response = graph_api_utils::check_graph_response(
+            response,
+            "Failed to resolve item ID",
+            P::make_error,
+        )
+        .await?;
+
+        let json: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+
+        json["id"]
+            .as_str()
+            .map(|s| s.to_string())
+            .ok_or_else(|| P::make_error("Item ID not found in response".to_string()))
+    }
+
+    // ─── list_directory ──────────────────────────────────────────────────
+
+    pub(crate) async fn list_directory_async(
+        &self,
+        path: &Path,
+    ) -> Result<Vec<FileItem>, AppError> {
+        let url_str = path.to_string_lossy();
+        if P::is_sharing_url(url_str.as_ref()) {
+            return P::list_sharing_url(self, url_str.as_ref()).await;
+        }
+
+        let ctx = self.provider.resolve_context(self, path).await?;
+        let item_path = P::item_path(&ctx).to_string();
+        let content_root = P::content_root(self, &ctx);
+        let token = self.get_token()?;
+
+        let initial_url = if item_path.is_empty() {
+            format!("{}/root/children", content_root)
+        } else {
+            format!(
+                "{}/root:/{}:/children",
+                content_root,
+                graph_api_utils::encode_item_path_for_api(&item_path)
+            )
+        };
+
+        let mut items = Vec::new();
+
+        // ライブラリルート以外は先頭に ".." 親フォルダーエントリを追加する。
+        if !item_path.is_empty() {
+            let parent_item_path = match item_path.rfind('/') {
+                Some(pos) => item_path[..pos].to_string(),
+                None => String::new(),
+            };
+            items.push(FileItem::new(
+                "..".to_string(),
+                P::build_result_path(&ctx, &parent_item_path),
+                FileType::ParentDir,
+                0,
+                None,
+                0,
+            ));
+        }
+
+        let mut next_url: Option<String> = Some(initial_url);
+        while let Some(url) = next_url.take() {
+            let response = self
+                .client
+                .get(&url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|e| P::make_error(e.to_string()))?;
+
+            // SharePoint は 401 を呼び出し元の同期ラッパーで force_refresh するため、
+            // check_graph_response の手前で Unauthorized に落とす。OneDrive は
+            // get_token 段階でリフレッシュ済みのためこの経路を通らない。
+            if P::should_refresh_on_unauthorized()
+                && response.status() == reqwest::StatusCode::UNAUTHORIZED
+            {
+                return Err(AppError::Unauthorized);
+            }
+
+            let response =
+                graph_api_utils::check_graph_response(response, "Graph API error", P::make_error)
+                    .await?;
+
+            let json: GraphResponse<GraphItem> = response
+                .json()
+                .await
+                .map_err(|e| P::make_error(e.to_string()))?;
+
+            for gi in json.value {
+                let file_type = if gi.folder.is_some() {
+                    FileType::Directory
+                } else {
+                    FileType::File
+                };
+
+                let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
+                    .ok()
+                    .map(SystemTime::from);
+
+                let new_item_path = if item_path.is_empty() {
+                    gi.name.clone()
+                } else {
+                    format!("{}/{}", item_path, gi.name)
+                };
+
+                items.push(FileItem::new(
+                    gi.name,
+                    P::build_result_path(&ctx, &new_item_path),
+                    file_type,
+                    gi.size,
+                    last_modified,
+                    0,
+                ));
+            }
+
+            next_url = json.next_link;
+        }
+
+        Ok(items)
+    }
+
+    // ─── get_item ────────────────────────────────────────────────────────
+
+    pub(crate) async fn get_item_async(&self, path: &Path) -> Result<FileItem, AppError> {
+        let ctx = self.provider.resolve_context(self, path).await?;
+        let item_path = P::item_path(&ctx).to_string();
+        let content_root = P::content_root(self, &ctx);
+        let token = self.get_token()?;
+
+        let url = item_url(&content_root, &item_path);
+
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(AppError::PathNotFound(path.display().to_string()));
+        }
+        let response =
+            graph_api_utils::check_graph_response(response, "Graph API error", P::make_error)
+                .await?;
+
+        let gi: GraphItem = response
+            .json()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+
+        let file_type = if gi.folder.is_some() {
+            FileType::Directory
+        } else {
+            FileType::File
+        };
+
+        let last_modified = chrono::DateTime::parse_from_rfc3339(&gi.last_modified)
+            .ok()
+            .map(SystemTime::from);
+
+        Ok(FileItem::new(
+            gi.name,
+            P::build_result_path(&ctx, &item_path),
+            file_type,
+            gi.size,
+            last_modified,
+            0,
+        ))
+    }
+
+    // ─── exists ──────────────────────────────────────────────────────────
+
+    pub(crate) async fn exists_async(&self, path: &Path) -> Result<bool, AppError> {
+        let ctx = self.provider.resolve_context(self, path).await?;
+        let content_root = P::content_root(self, &ctx);
+        let token = self.get_token()?;
+
+        let url = item_url(&content_root, P::item_path(&ctx));
+
+        let response = self
+            .client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        graph_api_utils::check_graph_response(response, "Graph API error", P::make_error).await?;
+
+        Ok(true)
+    }
+
+    // ─── create_dir ──────────────────────────────────────────────────────
+
+    pub(crate) async fn create_dir_async(
+        &self,
+        parent_path: &Path,
+        name: &str,
+    ) -> Result<(), AppError> {
+        let ctx = self.provider.resolve_context(self, parent_path).await?;
+        let item_path = P::item_path(&ctx);
+        let content_root = P::content_root(self, &ctx);
+        let token = self.get_token()?;
+
+        let url = if item_path.is_empty() {
+            format!("{}/root/children", content_root)
+        } else {
+            format!(
+                "{}/root:/{}:/children",
+                content_root,
+                graph_api_utils::encode_item_path_for_api(item_path)
+            )
+        };
+
+        let body = serde_json::json!({
+            "name": name,
+            "folder": {},
+            "@microsoft.graph.conflictBehavior": "fail"
+        });
+
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        graph_api_utils::check_graph_response(
+            response,
+            "Failed to create directory",
+            P::make_error,
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    // ─── create_file ─────────────────────────────────────────────────────
+
+    pub(crate) async fn create_file_async(
+        &self,
+        parent_path: &Path,
+        name: &str,
+    ) -> Result<PathBuf, AppError> {
+        let ctx = self.provider.resolve_context(self, parent_path).await?;
+        let item_path = P::item_path(&ctx).to_string();
+        let content_root = P::content_root(self, &ctx);
+        let token = self.get_token()?;
+
+        let encoded_name = urlencoding::encode(name).into_owned();
+        let url = if item_path.is_empty() {
+            format!("{}/root:/{}:/content", content_root, encoded_name)
+        } else {
+            format!(
+                "{}/root:/{}/{}:/content",
+                content_root,
+                graph_api_utils::encode_item_path_for_api(&item_path),
+                encoded_name
+            )
+        };
+
+        let response = self
+            .client
+            .put(&url)
+            .bearer_auth(token)
+            .body(vec![]) // 空ファイル
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        graph_api_utils::check_graph_response(response, "Failed to create file", P::make_error)
+            .await?;
+
+        let full_item_path = if item_path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{}", item_path, name)
+        };
+        Ok(P::build_result_path(&ctx, &full_item_path))
+    }
+
+    // ─── rename ──────────────────────────────────────────────────────────
+
+    pub(crate) async fn rename_async(&self, target: &Path, new_name: &str) -> Result<(), AppError> {
+        let ctx = self.provider.resolve_context(self, target).await?;
+        let content_root = P::content_root(self, &ctx);
+        let token = self.get_token()?;
+
+        let url = item_url(&content_root, P::item_path(&ctx));
+        let body = serde_json::json!({ "name": new_name });
+
+        let response = self
+            .client
+            .patch(&url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        graph_api_utils::check_graph_response(response, "Failed to rename", P::make_error).await?;
+
+        Ok(())
+    }
+
+    // ─── copy_item（202 → monitor URL ポーリング）─────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn copy_item_async(
+        &self,
+        src: &Path,
+        dest_parent: &Path,
+        new_name: Option<&str>,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+        total_items: usize,
+        item_index: usize,
+    ) -> Result<(), AppError> {
+        let item_name = src
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+
+        // 操作開始前に 0% を通知してダイアログを早期生成させる。
+        if let Some(callback) = progress_callback {
+            callback(ProgressInfo {
+                total_items,
+                processed_items: item_index,
+                total_bytes: 100,
+                processed_bytes: 0,
+                current_item_name: item_name.clone(),
+            });
+        }
+
+        let src_ctx = self.provider.resolve_context(self, src).await?;
+        let dest_ctx = self.provider.resolve_context(self, dest_parent).await?;
+        let content_root = P::content_root(self, &src_ctx);
+        let token = self.get_token()?;
+
+        // conflictBehavior はボディではなく URL クエリで渡す必要がある（ボディだと
+        // 無視され既定 fail が適用され nameAlreadyExists になる）。
+        let copy_url = format!(
+            "{}/root:/{}:/copy?@microsoft.graph.conflictBehavior=replace",
+            content_root,
+            graph_api_utils::encode_item_path_for_api(P::item_path(&src_ctx))
+        );
+
+        let mut body = P::dest_parent_reference(self, &src_ctx, &dest_ctx).await?;
+        if let Some(name) = new_name {
+            body["name"] = serde_json::json!(name);
+        }
+
+        let response = self
+            .client
+            .post(&copy_url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        let response =
+            graph_api_utils::check_graph_response(response, "Failed to copy item", P::make_error)
+                .await?;
+
+        // 202 Accepted + Location ヘッダなら monitor URL をポーリングする。
+        #[allow(clippy::collapsible_if)]
+        if response.status() == reqwest::StatusCode::ACCEPTED {
+            if let Some(location_url) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|h| h.to_str().ok())
+            {
+                let mut first_poll = true;
+                loop {
+                    if cancellation_token.is_some_and(|t| t.load(Ordering::Relaxed)) {
+                        return Err(AppError::OperationCancelled);
+                    }
+
+                    // 初回はすぐポーリング、2回目以降は待機（速く完了するコピーの
+                    // 進捗も捕捉するため）。
+                    if first_poll {
+                        first_poll = false;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        if cancellation_token.is_some_and(|t| t.load(Ordering::Relaxed)) {
+                            return Err(AppError::OperationCancelled);
+                        }
+                    }
+
+                    let monitor_resp = self
+                        .client
+                        .get(location_url)
+                        .send()
+                        .await
+                        .map_err(|e| P::make_error(e.to_string()))?;
+                    let monitor_resp = graph_api_utils::check_graph_response(
+                        monitor_resp,
+                        "Monitor polling failed",
+                        P::make_error,
+                    )
+                    .await?;
+
+                    let monitor_data: GraphMonitorResponse = monitor_resp
+                        .json()
+                        .await
+                        .map_err(|e| P::make_error(e.to_string()))?;
+
+                    let is_completed = if let Some(status) = monitor_data.status.as_deref() {
+                        if status == "failed" {
+                            return Err(P::make_error(format!(
+                                "Copy job failed: {:?}",
+                                monitor_data.error
+                            )));
+                        }
+                        status == "completed"
+                    } else {
+                        false
+                    };
+
+                    if let Some(callback) = progress_callback {
+                        // Graph の監視レスポンスには実バイト数が含まれないため、
+                        // total_bytes=100 を固定スケールとし processed_bytes に
+                        // percentageComplete (0〜100) をマップする百分率代用方式。
+                        let mut progress = ProgressInfo {
+                            total_items,
+                            processed_items: if is_completed {
+                                item_index + 1
+                            } else {
+                                item_index
+                            },
+                            total_bytes: 100,
+                            processed_bytes: 0,
+                            current_item_name: item_name.clone(),
+                        };
+                        if let Some(percent) = monitor_data.percentage_complete {
+                            progress.processed_bytes = percent.round() as u64;
+                        }
+                        if is_completed {
+                            progress.processed_bytes = 100;
+                        }
+                        callback(progress);
+                    }
+
+                    if is_completed {
+                        break;
+                    }
+                }
+            }
+        } else if let Some(callback) = progress_callback {
+            // 即時完了 (200/201) も同じ固定スケールで 100% を返す。
+            callback(ProgressInfo {
+                total_items,
+                processed_items: item_index + 1,
+                total_bytes: 100,
+                processed_bytes: 100,
+                current_item_name: item_name,
+            });
+        }
+
+        Ok(())
+    }
+
+    // ─── move_item ───────────────────────────────────────────────────────
+
+    pub(crate) async fn move_item_async(
+        &self,
+        src: &Path,
+        dest_parent: &Path,
+    ) -> Result<(), AppError> {
+        let src_ctx = self.provider.resolve_context(self, src).await?;
+        let dest_ctx = self.provider.resolve_context(self, dest_parent).await?;
+        let content_root = P::content_root(self, &src_ctx);
+        let token = self.get_token()?;
+
+        let url = item_url(&content_root, P::item_path(&src_ctx));
+        let body = P::dest_parent_reference(self, &src_ctx, &dest_ctx).await?;
+
+        let response = self
+            .client
+            .patch(&url)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| P::make_error(e.to_string()))?;
+        graph_api_utils::check_graph_response(response, "Failed to move item", P::make_error)
+            .await?;
+
+        Ok(())
+    }
+}
+
+// ─── FileSystem 実装 ─────────────────────────────────────────────────────
+
+impl<P: GraphProvider> FileSystem for GraphFileSystem<P> {
+    fn list_directory(
+        &self,
+        path: &Path,
+        sink: &mut dyn ListingSink,
+        _cancel: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        let result = block_on_async(self.list_directory_async(path))?;
+        // 401 を受けた場合、block_in_place を使わない同期コンテキストで
+        // リフレッシュして再試行する（SharePoint のみ）。
+        let items = if P::should_refresh_on_unauthorized()
+            && matches!(result, Err(AppError::Unauthorized))
+        {
+            self.auth_service.force_refresh()?;
+            block_on_async(self.list_directory_async(path))??
+        } else {
+            result?
+        };
+        sink.push_batch(items);
+        Ok(())
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        block_on_async(self.exists_async(path))
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(false)
+    }
+
+    fn list_drives(&self) -> Result<Vec<String>, AppError> {
+        Ok(vec![])
+    }
+
+    fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
+        block_on_async(self.get_item_async(path))?
+    }
+
+    fn open_read(&self, path: &Path) -> Result<Box<dyn std::io::Read + Send>, AppError> {
+        download::open_read(self, path)
+    }
+
+    fn as_writable(&self) -> Option<&dyn WritableFileSystem> {
+        Some(self)
+    }
+
+    fn resolve_canonical_path(&self, path: &Path) -> Option<PathBuf> {
+        let url_str = path.to_string_lossy();
+        if !P::is_sharing_url(url_str.as_ref()) {
+            return None;
+        }
+        self.sharing_url_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(url_str.as_ref()).map(PathBuf::from))
+    }
+}
+
+// ─── WritableFileSystem 実装 ─────────────────────────────────────────────
+
+impl<P: GraphProvider> WritableFileSystem for GraphFileSystem<P> {
+    fn create_dir(&self, parent_path: &Path, _owner: Option<isize>) -> Result<PathBuf, AppError> {
+        let name = parent_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let parent_dir = parent_path.parent().unwrap_or_else(|| Path::new(""));
+        block_on_async(self.create_dir_async(parent_dir, &name))?
+            .map(|()| parent_path.to_path_buf())
+    }
+
+    fn create_file(&self, parent_path: &Path, base_name: &str) -> Result<PathBuf, AppError> {
+        block_on_async(self.create_file_async(parent_path, base_name))?
+    }
+
+    fn open_write(
+        &self,
+        path: &Path,
+        size_hint: Option<u64>,
+        progress_callback: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+        cancellation_token: Option<Arc<AtomicBool>>,
+    ) -> Result<Box<dyn std::io::Write + Send>, AppError> {
+        let ctx = block_on_async(self.provider.resolve_context(self, path))??;
+        let item_path = P::item_path(&ctx);
+
+        if item_path.is_empty() {
+            return Err(P::make_error(
+                "Cannot write file content to drive root".to_string(),
+            ));
+        }
+
+        let content_root = P::content_root(self, &ctx);
+        let content_url = format!(
+            "{}/root:/{}:/content",
+            content_root,
+            graph_api_utils::encode_item_path_for_api(item_path)
+        );
+
+        // 4 MB 以下はシンプル PUT、それ以外（またはサイズ不明）はアップロードセッション。
+        let use_session = size_hint.is_none_or(|s| s as usize > SIMPLE_UPLOAD_LIMIT);
+
+        if !use_session {
+            // トークンは同期的に取得しバックグラウンドタスクへ渡す（Write 実装内での
+            // block_on_async を避ける）。
+            let access_token = self
+                .auth_service
+                .get_access_token()
+                .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+
+            let (bytes_tx, bytes_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+            let (result_tx, result_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
+
+            let task_future = upload::background_simple_put_task(
+                bytes_rx,
+                result_tx,
+                self.client.clone(),
+                access_token,
+                content_url,
+            );
+
+            let owned_runtime = spawn_upload_task(task_future)?;
+
+            return Ok(Box::new(writer::GraphWriter {
+                mode: writer::GraphUploadMode::SimplePut {
+                    buffer: Vec::new(),
+                    tx: Some(bytes_tx),
+                    result_rx: Some(result_rx),
+                    _runtime: owned_runtime,
+                },
+            }));
+        }
+
+        let upload_url = block_on_async(async {
+            upload::create_upload_session(&self.client, &self.auth_service, &content_url)
+                .await
+                .map_err(AppError::Io)
+        })
+        .and_then(|r| r)?;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+
+        let task_future = upload::background_upload_task(
+            rx,
+            result_tx,
+            ack_tx,
+            self.client.clone(),
+            upload_url,
+            size_hint,
+            progress_callback,
+            cancellation_token,
+        );
+
+        let owned_runtime = spawn_upload_task(task_future)?;
+
+        Ok(Box::new(writer::GraphWriter {
+            mode: writer::GraphUploadMode::UploadSession {
+                chunk_buf: Vec::new(),
+                tx: Some(tx),
+                ack_rx,
+                result_rx,
+                _runtime: owned_runtime,
+            },
+        }))
+    }
+
+    fn rename(&self, target: &Path, new_name: &str, _owner: Option<isize>) -> Result<(), AppError> {
+        block_on_async(self.rename_async(target, new_name))?
+    }
+
+    fn delete_items(
+        &self,
+        paths: &[PathBuf],
+        // paths から file_name() で実名を導けるため names は使わない（#467）
+        _names: Option<&[String]>,
+        _owner: Option<isize>,
+        _progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        _cancellation_token: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        block_on_async(async {
+            let token = self.get_token()?;
+
+            for path in paths {
+                let ctx = self.provider.resolve_context(self, path).await?;
+                let content_root = P::content_root(self, &ctx);
+                let url = item_url(&content_root, P::item_path(&ctx));
+
+                let response = self
+                    .client
+                    .delete(&url)
+                    .bearer_auth(token.clone())
+                    .send()
+                    .await
+                    .map_err(|e| P::make_error(e.to_string()))?;
+
+                if !response.status().is_success() {
+                    let err_body = response.text().await.unwrap_or_default();
+                    log::error!("Failed to delete {}: {}", path.display(), err_body);
+                }
+            }
+            Ok(())
+        })?
+    }
+
+    fn copy_items(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        use crate::domain::job_ui::ConflictResolution;
+
+        let total = srcs.len();
+
+        block_on_async(async {
+            for (i, src) in srcs.iter().enumerate() {
+                check_cancellation(cancellation_token)?;
+
+                let item_name = src
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+
+                let target_path = build_target_path(dest, &item_name);
+
+                // block_on_async のネストを避けるため exists_async を直接 await する。
+                if self.exists_async(&target_path).await.unwrap_or(false) {
+                    match conflict.resolve(&item_name) {
+                        ConflictResolution::Overwrite => {}
+                        ConflictResolution::Skip => continue,
+                        ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
+                    }
+                }
+
+                self.copy_item_async(
+                    src,
+                    dest,
+                    None,
+                    progress_callback,
+                    cancellation_token,
+                    total,
+                    i,
+                )
+                .await?;
+            }
+            Ok(())
+        })?
+    }
+
+    fn move_items(
+        &self,
+        srcs: &[PathBuf],
+        _names: Option<&[String]>,
+        dest: &Path,
+        _owner: Option<isize>,
+        conflict: &mut crate::domain::job_ui::ConflictResolver,
+        progress_callback: Option<&(dyn Fn(ProgressInfo) + Send + Sync)>,
+        cancellation_token: Option<&AtomicBool>,
+    ) -> Result<(), AppError> {
+        use crate::domain::job_ui::ConflictResolution;
+
+        let total = srcs.len();
+
+        block_on_async(async {
+            for (i, src) in srcs.iter().enumerate() {
+                check_cancellation(cancellation_token)?;
+
+                let item_name = src
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string();
+
+                let target_path = build_target_path(dest, &item_name);
+
+                if self.exists_async(&target_path).await.unwrap_or(false) {
+                    match conflict.resolve(&item_name) {
+                        ConflictResolution::Overwrite => {}
+                        ConflictResolution::Skip => continue,
+                        ConflictResolution::Cancel => return Err(AppError::OperationCancelled),
+                    }
+                }
+
+                // 各ファイル移動前に 0% を通知してダイアログを早期生成させる。
+                notify_progress(progress_callback, total, i, 1, 0, item_name.clone());
+
+                self.move_item_async(src, dest).await?;
+
+                notify_progress(progress_callback, total, i + 1, 1, 1, item_name);
+            }
+            Ok(())
+        })?
+    }
+
+    fn duplicate_item(
+        &self,
+        src: &Path,
+        // 階層パスのため複製先は `src.parent()` から導出する（`dest_dir` は不要）。
+        _dest_dir: &Path,
+        new_name: &str,
+        _owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        let dest_parent = src.parent().unwrap_or_else(|| Path::new(""));
+        block_on_async(self.copy_item_async(src, dest_parent, Some(new_name), None, None, 1, 0))?
+    }
+
+    fn update_timestamps(
+        &self,
+        _path: &Path,
+        _created: Option<SystemTime>,
+        _modified: Option<SystemTime>,
+        _accessed: Option<SystemTime>,
+        _owner: Option<isize>,
+    ) -> Result<(), AppError> {
+        Err(AppError::Unsupported)
+    }
+
+    fn set_attributes(&self, _path: &Path, _attributes: u32) -> Result<(), AppError> {
+        Err(AppError::Unsupported)
+    }
+}
+
+/// アップロード用バックグラウンドタスクを既存 Tokio ランタイムへ spawn する。
+/// ランタイムが無い（同期ユニットテスト等）場合は専用ランタイムを生成して
+/// 返し、ライターが保持する。
+fn spawn_upload_task<F>(task_future: F) -> Result<Option<tokio::runtime::Runtime>, AppError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle.spawn(task_future);
+            Ok(None)
+        }
+        Err(_) => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| AppError::Io(std::io::Error::other(e.to_string())))?;
+            rt.spawn(task_future);
+            Ok(Some(rt))
+        }
+    }
+}
