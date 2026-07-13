@@ -701,6 +701,90 @@ mod tests {
         assert!(nav.can_go_forward());
     }
 
+    /// 列挙スキャンの途中で `cancel` が立った場合、`list_for_request` は確定結果
+    /// (`PreparedListing`) を生成せず `OperationCancelled` を返して中断すること (#557 / #533)。
+    ///
+    /// 初回バッチは `on_batch` へ届く（UI では逐次表示され得る）が、確定は返らない。その
+    /// 「先に届いた初回バッチ」を旧ジョブの遅延到着として捨てるのが presentation 層の
+    /// `job_id` ガード（`pane_controller` 側テスト参照）であり、本テストはその前段として
+    /// 「ワーカーは部分状態を確定させない」ことを保証する。
+    #[test]
+    fn test_list_for_request_cancel_mid_listing_yields_no_prepared() {
+        use crate::domain::file_system::FileType;
+        use std::path::Path;
+        use std::sync::atomic::Ordering;
+
+        // 初回バッチを push した直後にキャンセル判定で中断する最小 FS。実 FS の
+        // `list_directory` がバッチ境界でキャンセルを検出して `OperationCancelled` を
+        // 返す挙動を模す（`MockFileSystem` は cancel を無視するため別途用意する）。
+        struct CancelMidListingFs {
+            first_batch: Vec<FileItem>,
+        }
+        impl FileSystem for CancelMidListingFs {
+            fn list_directory(
+                &self,
+                _path: &Path,
+                sink: &mut dyn ListingSink,
+                cancel: Option<&AtomicBool>,
+            ) -> Result<(), AppError> {
+                // 初回バッチは到着させる（逐次表示相当）。
+                sink.push_batch(self.first_batch.clone());
+                // バッチ境界でキャンセルを検出 → 残りを列挙せず中断する。
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(AppError::OperationCancelled);
+                }
+                Ok(())
+            }
+            fn exists(&self, _: &Path) -> bool {
+                true
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                Ok(vec![])
+            }
+            fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
+                unimplemented!()
+            }
+        }
+
+        let first_batch = vec![FileItem::new(
+            "early.txt".into(),
+            PathBuf::from("C:\\big\\early.txt"),
+            FileType::File,
+            0,
+            None,
+            0,
+        )];
+        let fs: Arc<dyn FileSystem> = Arc::new(CancelMidListingFs {
+            first_batch: first_batch.clone(),
+        });
+        // Replace 種別なら Push の正規化経路を避け、`req.path` をそのまま列挙する。
+        let req = NavigationRequest {
+            path: VirtualPath::from_physical(PathBuf::from("C:\\big")),
+            fs: fs.clone(),
+            kind: NavKind::Replace,
+            target_name: None,
+        };
+
+        // 列挙開始前からキャンセル済み（新ナビゲーションで旧ジョブがキャンセルされた状況）。
+        let cancel = AtomicBool::new(true);
+        let captured: std::cell::RefCell<Vec<Vec<FileItem>>> = std::cell::RefCell::new(Vec::new());
+        let on_batch =
+            |items: Vec<FileItem>, _commit: Option<NavCommit>| captured.borrow_mut().push(items);
+
+        let result = Navigator::list_for_request(&req, Some(&cancel), Some(&on_batch));
+
+        // 確定結果は生成されない（部分状態を残さず中断）。
+        assert!(
+            matches!(result, Err(AppError::OperationCancelled)),
+            "キャンセル時は OperationCancelled を返すべき"
+        );
+        // 初回バッチは on_batch へ届いていた（＝列挙途中で中断された）。
+        let captured = captured.into_inner();
+        assert_eq!(captured.len(), 1, "初回バッチのみ届くはず");
+        let names: Vec<_> = captured[0].iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["early.txt"]);
+    }
+
     /// `list_for_request` がワーカー側で `sort_in_display_order` 済みの items を返すこと（#540
     /// Phase 2b / Design A）。UI スレッドでの再整列を省くため、ここで整列が保証される必要がある。
     #[test]
