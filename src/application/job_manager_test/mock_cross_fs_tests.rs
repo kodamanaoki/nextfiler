@@ -2,7 +2,7 @@ use super::super::cross_fs_copy_items;
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, ProgressInfo};
 use crate::domain::job_ui::ConflictResolver;
-use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+use crate::domain::job_ui::OverwriteChoice;
 use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
 use std::path::PathBuf;
 use std::sync::{

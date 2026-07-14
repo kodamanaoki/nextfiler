@@ -5,7 +5,7 @@ use crate::domain::file_system::{
     WritableFileSystem,
 };
 use crate::domain::job_ui::ConflictResolver;
-use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+use crate::domain::job_ui::OverwriteChoice;
 use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -11,7 +11,7 @@ use crate::domain::file_system::{
     FileItem, FileSystem, FileType, ProgressInfo, TransferDest, TrashedItem, WritableFileSystem,
 };
 use crate::domain::job_ui::ConflictResolver;
-use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+use crate::domain::job_ui::OverwriteChoice;
 use crate::tests::mocks::file_system_mock::CallLog;
 use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem};
 use std::collections::HashMap;
