@@ -2,7 +2,7 @@ use super::super::{JobManager, cross_fs_copy_items};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileItem, FileSystem};
 use crate::domain::job_ui::ConflictResolver;
-use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+use crate::domain::job_ui::OverwriteChoice;
 use crate::tests::mocks::{
     CallLog, CapturingFileOperationNotifier, FixedChoiceDelegate, MockFileSystem, MockReadOnlyFs,
 };

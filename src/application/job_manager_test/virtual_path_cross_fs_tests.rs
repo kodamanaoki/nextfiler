@@ -1,7 +1,7 @@
 use super::super::cross_fs_copy_items;
 use crate::domain::file_system::{FileItem, FileSystem, FileType};
 use crate::domain::job_ui::ConflictResolver;
-use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+use crate::domain::job_ui::OverwriteChoice;
 use crate::tests::mocks::{FixedChoiceDelegate, MockFileSystem, file_system_mock::CallLog};
 use std::path::PathBuf;
 use std::sync::Arc;

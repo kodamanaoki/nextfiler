@@ -6,7 +6,7 @@ use crate::domain::file_system::{FileSystem, ProgressInfo};
 use crate::domain::job_ui::ConflictResolver;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
-use crate::presentation::dialogs::overwrite_confirm_dialog::OverwriteChoice;
+use crate::domain::job_ui::OverwriteChoice;
 use crate::tests::mocks::FixedChoiceDelegate;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
