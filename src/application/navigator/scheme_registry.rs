@@ -17,11 +17,11 @@
 //! （`is_cloud` / `service_type` / `is_id_based`, #777）を持つ二層構成。
 
 use super::CloudFileSystems;
+use crate::domain::FileSystem;
 use crate::domain::auth::ServiceType;
 use crate::domain::config::{AppConfig, ConfigStore};
 use crate::domain::file_system::{FileItem, FileType};
 use crate::domain::virtual_path::VirtualPath;
-use crate::domain::FileSystem;
 use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
 use crate::infrastructure::drives_root_filesystem::{DRIVES_ROOT_PATH, build_drives_children};
 use crate::infrastructure::pinned_root_filesystem::{PINNED_ROOT_PATH, build_pinned_children};
@@ -241,7 +241,17 @@ pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
 
 /// パス文字列に対応する統合記述子を返す（該当なしは `None`）。
 pub fn descriptor_for(path: &str) -> Option<SchemeDescriptor> {
-    scheme_descriptors().into_iter().find(|d| d.root_path == path)
+    scheme_descriptors()
+        .into_iter()
+        .find(|d| d.root_path == path)
+}
+
+/// ルートパス文字列に対応する正規ルート VirtualPath を返す（クラウドのみ、該当なしは `None`）。
+///
+/// ログイン成功後のルートナビゲーション（`app_messages`）が、`GoogleDrive { segments: ... }`
+/// 等を手書き再構築せずここから引くための単一ソース（二重管理の解消, #777）。
+pub fn root_vpath_for(path: &str) -> Option<VirtualPath> {
+    descriptor_for(path).and_then(|d| d.root_vpath).map(|f| f())
 }
 
 // ─── セクション射影ビュー（旧 `SectionSpec`。呼び出し側無変更）────────────────
@@ -321,8 +331,12 @@ impl CloudServiceSpec {
         Some(Self {
             label: d.display_name,
             root_path: d.root_path,
-            svg_res_id: d.svg_res_id.expect("cloud descriptor always has svg_res_id"),
-            root_vpath: d.root_vpath.expect("cloud descriptor always has root_vpath"),
+            svg_res_id: d
+                .svg_res_id
+                .expect("cloud descriptor always has svg_res_id"),
+            root_vpath: d
+                .root_vpath
+                .expect("cloud descriptor always has root_vpath"),
             enabled: d.enabled.expect("cloud descriptor always has enabled"),
         })
     }
@@ -483,7 +497,12 @@ mod tests {
     fn test_descriptor_capabilities_are_consistent() {
         for d in scheme_descriptors() {
             // kind とケイパビリティフラグが整合する。
-            assert_eq!(d.is_section, d.kind == SchemeKind::Section, "{}", d.root_path);
+            assert_eq!(
+                d.is_section,
+                d.kind == SchemeKind::Section,
+                "{}",
+                d.root_path
+            );
             assert_eq!(d.is_cloud, d.kind == SchemeKind::Cloud, "{}", d.root_path);
             match d.kind {
                 SchemeKind::Section => {

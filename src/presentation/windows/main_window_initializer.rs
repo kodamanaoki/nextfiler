@@ -106,8 +106,7 @@ impl MainWindowInitializer {
                                 path,
                             );
                         let (icon, resolved) =
-                            match crate::application::navigator::service_svg_id(path)
-                            {
+                            match crate::application::navigator::service_svg_id(path) {
                                 Some(res_id) => (load_cloud_icon(res_id), true),
                                 None if matches!(vpath, VirtualPath::Physical(_)) => {
                                     (get_file_icon_index(&vpath.to_path_buf()), false)
@@ -179,24 +178,23 @@ impl MainWindowInitializer {
 
         // クラウドサービスの定義（ラベル/ルートパス/SVG/有効判定）は cloud:// の合成
         // リスティングと共有の単一ソース（cloud_services）から引く。
-        let cloud_children: Vec<RootSpec> =
-            crate::application::navigator::cloud_services()
-                .iter()
-                .filter(|svc| (svc.enabled)(&config))
-                .map(|svc| RootSpec {
-                    item: FileItem::new(
-                        (svc.label)(),
-                        std::path::PathBuf::from(svc.root_path),
-                        FileType::Directory,
-                        0,
-                        None,
-                        0,
-                    ),
-                    vpath: (svc.root_vpath)(),
-                    icon: load_cloud_icon(svc.svg_res_id),
-                    resolved: true,
-                })
-                .collect();
+        let cloud_children: Vec<RootSpec> = crate::application::navigator::cloud_services()
+            .iter()
+            .filter(|svc| (svc.enabled)(&config))
+            .map(|svc| RootSpec {
+                item: FileItem::new(
+                    (svc.label)(),
+                    std::path::PathBuf::from(svc.root_path),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                ),
+                vpath: (svc.root_vpath)(),
+                icon: load_cloud_icon(svc.svg_res_id),
+                resolved: true,
+            })
+            .collect();
 
         // 3) クラウドドライブ — セクション見出し（cloud:// 疑似 FS）。
         //    全サービス無効ならセクション自体を表示しない（#639 と整合）。

@@ -2163,7 +2163,10 @@ fn sample_onedrive_business() -> VirtualPath {
 }
 fn sample_google_drive() -> VirtualPath {
     VirtualPath::GoogleDrive {
-        segments: vec![("root".into(), "Google Drive".into()), ("abc".into(), "Folder".into())],
+        segments: vec![
+            ("root".into(), "Google Drive".into()),
+            ("abc".into(), "Folder".into()),
+        ],
     }
 }
 fn sample_dropbox() -> VirtualPath {
@@ -2194,7 +2197,10 @@ fn test_is_cloud_covers_all_cloud_variants() {
 
 #[test]
 fn test_service_type_maps_each_variant() {
-    assert_eq!(sample_sharepoint().service_type(), Some(ServiceType::SharePoint));
+    assert_eq!(
+        sample_sharepoint().service_type(),
+        Some(ServiceType::SharePoint)
+    );
     assert_eq!(
         sample_onedrive_personal().service_type(),
         Some(ServiceType::OneDrivePersonal)
@@ -2203,12 +2209,21 @@ fn test_service_type_maps_each_variant() {
         sample_onedrive_business().service_type(),
         Some(ServiceType::OneDriveBusiness)
     );
-    assert_eq!(sample_google_drive().service_type(), Some(ServiceType::GoogleDrive));
+    assert_eq!(
+        sample_google_drive().service_type(),
+        Some(ServiceType::GoogleDrive)
+    );
     assert_eq!(sample_dropbox().service_type(), Some(ServiceType::Dropbox));
     assert_eq!(sample_box().service_type(), Some(ServiceType::Box));
     // 非クラウドは None
-    assert_eq!(VirtualPath::Physical(PathBuf::from(r"C:\tmp")).service_type(), None);
-    assert_eq!(VirtualPath::Shell("::{GUID}".to_string()).service_type(), None);
+    assert_eq!(
+        VirtualPath::Physical(PathBuf::from(r"C:\tmp")).service_type(),
+        None
+    );
+    assert_eq!(
+        VirtualPath::Shell("::{GUID}".to_string()).service_type(),
+        None
+    );
 }
 
 #[test]
@@ -2243,12 +2258,19 @@ fn test_fs_boundary_path_matches_variant_rules() {
     );
     // Archive は internal_path のみ
     assert_eq!(
-        VirtualPath::from_archive(PathBuf::from("a.zip"), PathBuf::from(r"dir\x")).fs_boundary_path(),
+        VirtualPath::from_archive(PathBuf::from("a.zip"), PathBuf::from(r"dir\x"))
+            .fs_boundary_path(),
         PathBuf::from(r"dir\x")
     );
     // ID ベースは最終セグメントの file_id
-    assert_eq!(sample_google_drive().fs_boundary_path(), PathBuf::from("abc"));
+    assert_eq!(
+        sample_google_drive().fs_boundary_path(),
+        PathBuf::from("abc")
+    );
     assert_eq!(sample_box().fs_boundary_path(), PathBuf::from("123"));
     // その他（Dropbox）は正規 URL
-    assert_eq!(sample_dropbox().fs_boundary_path(), sample_dropbox().to_path_buf());
+    assert_eq!(
+        sample_dropbox().fs_boundary_path(),
+        sample_dropbox().to_path_buf()
+    );
 }

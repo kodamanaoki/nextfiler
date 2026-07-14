@@ -387,6 +387,7 @@ cloud-connection-edit-label-name = Display Name (optional):
 cloud-connections-service-sharepoint = SharePoint
 cloud-connections-service-onedrive = OneDrive
 cloud-connections-service-google-drive = Google Drive
+cloud-connections-service-dropbox = Dropbox
 cloud-connections-service-box = Box
 cloud-connections-service-other = Other
 cloud-connection-edit-error-invalid-url = The URL is not recognized as a cloud storage path. Please enter a SharePoint (.sharepoint.com/sites/...) or OneDrive (onedrive.live.com, etc.) URL. Google Drive paths are registered via the tree view.

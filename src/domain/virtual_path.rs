@@ -222,10 +222,9 @@ impl VirtualPath {
             | Self::GoogleDrive { .. }
             | Self::Dropbox { .. }
             | Self::Box { .. } => true,
-            Self::Physical(_)
-            | Self::Archive { .. }
-            | Self::Shell(_)
-            | Self::Search { .. } => false,
+            Self::Physical(_) | Self::Archive { .. } | Self::Shell(_) | Self::Search { .. } => {
+                false
+            }
         }
     }
 
@@ -244,10 +243,7 @@ impl VirtualPath {
             Self::GoogleDrive { .. } => Some(ServiceType::GoogleDrive),
             Self::Dropbox { .. } => Some(ServiceType::Dropbox),
             Self::Box { .. } => Some(ServiceType::Box),
-            Self::Physical(_)
-            | Self::Archive { .. }
-            | Self::Shell(_)
-            | Self::Search { .. } => None,
+            Self::Physical(_) | Self::Archive { .. } | Self::Shell(_) | Self::Search { .. } => None,
         }
     }
 
