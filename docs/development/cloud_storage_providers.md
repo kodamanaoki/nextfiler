@@ -2,58 +2,558 @@
 
 ## アーキテクチャ概要
 
-Nextfiler は SharePoint・OneDrive・Google Drive・Dropbox・Box などのクラウドストレージを、ローカルファイルシステムと同じ操作体系でナビゲートできる。
-各サービスは `FileSystem` トレイトを実装した独立したモジュールとして実装されており、`FileSystemRouter` がパスの種別に応じて適切な実装を選択する。
-（同じ仕組みで `shell_filesystem.rs` がシェルネームスペース（PC / ごみ箱等）も扱う。）
+Nextfiler は SharePoint・OneDrive・Google Drive・Dropbox・Box などのクラウドストレージを、
+ローカルファイルシステムと同じ操作体系でナビゲートできる。
+
+各サービスは独立した `FileSystem` 実装ではなく、**2 つの汎用ファイルシステム基盤**の
+どちらかに **provider（trait 実装）を差し込んだ型**として提供される（親 #689 のリファクタで
+共通化した）。両基盤は下層の**共通プリミティブ**を土台とする。
+
+```text
+                    ┌─────────────────────────────────────────────┐
+                    │  共通プリミティブ下層（#752）                 │
+                    │  cloud_primitives / chunk_uploader /         │
+                    │  graph_api_utils                             │
+                    └───────────────┬─────────────────────────────┘
+             ┌──────────────────────┴───────────────────────┐
+             ▼                                               ▼
+┌──────────────────────────────┐          ┌──────────────────────────────┐
+│  簡易REST クラスタ            │          │  Graph 双子 クラスタ          │
+│  RestCloudFileSystem<P>       │          │  GraphFileSystem<P>           │
+│  + trait CloudProvider        │          │  + trait GraphProvider        │
+│                               │          │                               │
+│  P = DropboxProvider          │          │  P = OneDriveProvider         │
+│    / BoxProvider              │          │    / SharePointProvider       │
+│    / GoogleDriveProvider      │          │                               │
+└──────────────────────────────┘          └──────────────────────────────┘
+```
+
+- **簡易REST クラスタ**（Dropbox / Box / Google Drive）: delete/copy/move が「1 件 1 リクエストの
+  件数ベース逐次ループ」で、全ページ収集ループ・件数ベースの進捗構築まで一致する。共通ボディを
+  `RestCloudFileSystem<P>` に集約し、provider 固有点だけを `CloudProvider` トレイトへ切り出す。
+- **Graph 双子 クラスタ**（OneDrive / SharePoint）: いずれも Microsoft Graph API
+  (`graph.microsoft.com`) を使う "ほぼ双子" で、`root:/{path}` 形式の URL・202 Accepted →
+  monitor URL ポーリングによる非同期 copy・百分率代用の進捗を共有する。共通ボディを
+  `GraphFileSystem<P>` に集約し、差分を `GraphProvider` トレイトへ切り出す。
+
+いずれも **静的ディスパッチ**（ジェネリック `P`）で、最終的に `Arc<dyn FileSystem>` へ型消去される
+ため、配線（`scheme_provider` の `make_fs`）は provider 種別に依存せず不変。
 
 ### レイヤー構成
 
 ```text
 Domain
   FileSystem (trait)                  src/domain/file_system.rs
-  WritableFileSystem (trait)
+  WritableFileSystem (trait)          （copy/move/delete/create/open_write）
   VirtualPath (enum)                  src/domain/virtual_path.rs
   AppConfig (struct)                  src/domain/config.rs
   AuthConfig / ServiceType            src/domain/auth.rs
 
-Infrastructure
-  SharePointFileSystem                src/infrastructure/sharepoint_filesystem.rs
-  OneDriveFileSystem                  src/infrastructure/onedrive_filesystem.rs
-  GoogleDriveFileSystem               src/infrastructure/google_drive_filesystem.rs
-  DropboxFileSystem                   src/infrastructure/dropbox_filesystem.rs
-  BoxFileSystem                       src/infrastructure/box_filesystem.rs
-    └── 各サービスに api / models / reader / writer サブモジュール
-  ShellFileSystem                     src/infrastructure/shell_filesystem.rs
-    └── シェルネームスペース（PC / ごみ箱等）
+Infrastructure（共通プリミティブ下層 #752）
+  cloud_primitives.rs                 CloudStreamingReader / spawn_streaming_download /
+                                      check_rest_response / display_name_at
+  chunk_uploader.rs                   ChunkUploader + trait ChunkUploadStrategy
+                                        （Graph / GoogleDrive / Box の 3 戦略）
+  graph_api_utils.rs                  Graph 双子専用: check_graph_response /
+                                        build_graph_url / GraphItem 等の DTO
+
+Infrastructure（簡易REST クラスタ）
+  rest_cloud_filesystem.rs            RestCloudFileSystem<P> + trait CloudProvider + CloudHttp
+  dropbox_filesystem.rs               type DropboxFileSystem = RestCloudFileSystem<DropboxProvider>
+    └── dropbox_filesystem/           provider.rs / models.rs / reader.rs / writer.rs
+  box_filesystem.rs                   type BoxFileSystem = RestCloudFileSystem<BoxProvider>
+    └── box_filesystem/               provider.rs / models.rs / reader.rs / writer.rs
+  google_drive_filesystem.rs          type GoogleDriveFileSystem = RestCloudFileSystem<GoogleDriveProvider>
+    └── google_drive_filesystem/      provider.rs / models.rs / reader.rs / writer.rs
+
+Infrastructure（Graph 双子 クラスタ）
+  graph_filesystem.rs                 GraphFileSystem<P> + trait GraphProvider
+    └── graph_filesystem/             download.rs / upload.rs / writer.rs（共通）
+  onedrive_filesystem.rs              type OneDriveFileSystem = GraphFileSystem<OneDriveProvider>
+                                        （OneDriveProvider 実装はこのファイル内）
+  sharepoint_filesystem.rs            type SharePointFileSystem = GraphFileSystem<SharePointProvider>
+    └── sharepoint_filesystem/        sharing.rs / models.rs（SharePointProvider 実装は本体ファイル内）
+
+Infrastructure（疑似ルート／セクション）
+  cloud_root_filesystem.rs            cloud_services() = CloudServiceSpec の単一ソース（#656）
+  drives_root_filesystem.rs           「ドライブ」セクション
+  pinned_root_filesystem.rs           「ピン留め」セクション
+  onedrive_root_filesystem.rs         OneDrive トップ（Personal/Business 合成ビュー #608）
+  sharepoint_root_filesystem.rs       SharePoint トップ／サイト（合成ビュー #609）
+  shell_filesystem.rs                 シェルネームスペース（PC / ごみ箱等）
 
 Application
-  FileSystemRouter                    src/application/navigator/filesystem_router.rs
-    └── VirtualPath バリアントでサービスを選択。FS は遅延初期化する。
-  AuthService                         src/application/auth_service.rs
-    └── サービスごとにインスタンスを作成。トークン取得・更新を担当。
+  navigator/filesystem_router.rs      FileSystemRouter — SchemeProvider レジストリへ委譲（#691）
+  navigator/scheme_provider.rs        SchemeProvider trait + build_scheme_providers + CloudSchemeProvider
+  navigator/section_spec.rs           SectionSpec = セクション見出しの単一ソース（#664）
+  auth_services.rs                    AuthServices — ServiceType → Arc<AuthService> レジストリ（#688）
+  auth_service.rs                     AuthService — トークン取得・更新
 
 Presentation
-  main_window_initializer.rs          src/presentation/windows/main_window_initializer.rs
-    └── 起動時にツリービュー親ノードを追加
-  tree_controller.rs                  src/presentation/windows/window_state/tree_controller.rs
-    └── ノード展開時にサブフォルダーを動的取得して追加
-  treeview_notify_handler.rs          src/presentation/windows/treeview_notify_handler.rs
-    └── ノード選択でカレントパスを更新（変更不要）
-  cloud_status_icons.rs               src/presentation/components/cloud_status_icons.rs
-    └── ステータスバーの接続状態アイコン
-  network.rs                          src/presentation/command_handler/network.rs
-    └── ログイン / ログアウトコマンド
+  windows/main_window_initializer.rs  build_tree_roots — cloud_services()/section_specs() からツリー生成
+  windows/window_state/tree_controller.rs  ノード展開時にサブフォルダーを動的取得
+  components/cloud_status_icons.rs    ステータスバーの接続状態アイコン
+  command_handler/network.rs          ログイン / ログアウトコマンド
+  command_handler/auth_orchestrator.rs  AuthenticationOrchestrator::run_login（ServiceType 駆動 #687）
 ```
 
 ### データフロー
 
 ツリービューでクラウドサービスのフォルダーを開いたとき:
 
-1. ノード選択 → `treeview_notify_handler.rs` の `TVN_SELCHANGEDW` ハンドラーが `item_map` から `VirtualPath` を取得する。
+1. ノード選択 → `treeview_notify_handler.rs` の `TVN_SELCHANGEDW` ハンドラーが `item_map` から
+   `VirtualPath` を取得する。
 2. `PaneController::set_path()` → `Navigator::set_path()` を呼ぶ。
-3. `FileSystemRouter::resolve()` が `VirtualPath` バリアントで対応する `FileSystem` 実装を返す（未初期化なら遅延生成）。
+3. `FileSystemRouter::resolve()` が登録済みの `SchemeProvider` を **先頭一致**で評価し、対応する
+   provider に `FileSystem` の生成を委ねる（クラウドは `CloudSchemeProvider` が認証済みかつ未生成の
+   ときだけ遅延生成する）。
 4. `FileSystem::list_directory()` でファイル一覧を取得してペインに表示する。
 5. アドレスバーは `VirtualPath::address_bar_path()` で人間が読める形式に変換して表示する。
+
+---
+
+## 共通プリミティブ下層（#752）
+
+両クラスタが土台とする最小プリミティブ。**共通なのはこの層のみ**で、2 つのクラスタは互いに別物。
+
+### `src/infrastructure/cloud_primitives.rs`
+
+| 要素 | 役割 |
+|------|------|
+| `CloudStreamingReader` | バックグラウンドスレッドが供給するバイト列を同期的に読む `Read` 実装。`mpsc::Receiver` から受信し `read()` でブロックするため、呼び出し側（`cross_fs_copy_items` 等）が実ネットワーク遅延を体感でき正確な進捗を報告できる。 |
+| `spawn_streaming_download<C, Fut>` | ダウンロードを専用スレッド＋自前の単一スレッド Tokio ランタイムで走らせ `Box<dyn Read + Send>` を返す。レスポンス検証は `check` クロージャで各 FS が差し込む。**両クラスタの `open_read` 実体**。 |
+| `check_rest_response<F, Fut>` | **簡易REST 三種専用**の HTTP レスポンス検証。成功はそのまま返し、401 は `AppError::Unauthorized`、それ以外は `on_error` クロージャで provider 固有メッセージへ整形。 |
+| `display_name_at` | 進捗ダイアログ表示名。`names[i]` があればそれ、無ければ `fallback`（通常 item_id）。Box / Google Drive のフラット id 系が使う（#467）。 |
+
+> Graph 側のレスポンス検証は別関数 `graph_api_utils::check_graph_response`。プリミティブ層には無い。
+
+### `src/infrastructure/chunk_uploader.rs`
+
+大容量アップロードのオーケストレーションを provider 非依存で担う汎用基盤。
+
+- `trait ChunkUploadStrategy`（`pub(crate)`）— provider 固有のチャンク 1 件送信。
+  `upload_chunk(chunk, offset, is_last, total_size)` と `finalize()`（既定 no-op。Box のみ commit で実装）。
+- `struct ChunkUploader<S>` — チャネル管理・ピークアヘッド（Content-Range の total 確定）・キャンセル・
+  進捗コールバック・ACK バックプレッシャーを担い、HTTP 送信は `S` に委譲する。
+- 3 つの戦略実装:
+  - `GraphApiChunkStrategy` — Graph 双子（`graph_filesystem/upload.rs`）が使う。
+  - `GoogleDriveChunkStrategy` — Google Drive（`google_drive_filesystem/writer.rs`）。308 Resume Incomplete を成功扱い。
+  - `BoxChunkStrategy` — Box（`box_filesystem/writer.rs`）。パートごと `Digest: sha=…`、`finalize` で全体 SHA-1 を commit。
+
+> Dropbox は非チャンク方式（`dropbox_filesystem/writer.rs` が独自実装）。
+
+### `src/infrastructure/graph_api_utils.rs`
+
+**Graph 双子専用**の URL 組み立てと DTO 集約。
+
+- DTO: `GraphResponse<T>`（`value` + `@odata.nextLink`）/ `GraphItem` / `GraphMonitorResponse`
+- `encode_item_path_for_api` — パスセグメントを個別に URL エンコード
+- `check_graph_response` — Graph 専用のレスポンス検証
+- `build_graph_url` — `url_prefix` + `item_path` から結果 URL を組み立てる
+
+---
+
+## 簡易REST クラスタ（Dropbox / Box / Google Drive）
+
+### 汎用本体 — `RestCloudFileSystem<P>`
+
+`src/infrastructure/rest_cloud_filesystem.rs`。`FileSystem` / `WritableFileSystem` を実装し、共通ボディ
+（全ページ収集ループ `list_all`・件数ベースの cancel/progress ループ `delete_all` / `copy_all` /
+`move_all`・trait ブリッジ）を一手に担う。基底フィールドは `provider` / `auth_service` / `client` /
+`base_url`。
+
+- `CloudHttp<'a>` — 1 操作分の HTTP コンテキスト（`client` / `base_url` / `token`）。トークンは 1 操作
+  1 回だけ取得し、delete/copy/move の各件ループへ使い回す。
+- `sort_folders_first` — フォルダー優先＋名前順の共通ソート（provider の `finalize_listing` から使う）。
+
+### `trait CloudProvider`
+
+provider 固有点の最小インターフェース。provider は「1 ページ / 1 件」の単位操作と、わずかなポリシー
+だけを実装すればよい。
+
+| 区分 | メソッド | 備考 |
+|------|---------|------|
+| 生成・設定 | `create()` / `base_url()` | provider インスタンス生成と API ベース URL |
+| データ面 | `list_page(http, parent, cursor)` | 1 ページ取得＋次カーソル返却（cursor+has_more / offset+total / pageToken の差異を吸収） |
+| （1 ページ／1 件） | `get_metadata` / `create_dir` / `create_file` / `rename` / `delete_one` / `copy_one` / `move_one` / `update_modified_time` | 単一操作。`create_dir` / `create_file` は実パス／実 id を返す |
+| I/O 橋渡し | `open_read` / `open_write` | provider の薄い reader/writer へ橋渡し（`spawn_streaming_download` を再利用） |
+| ポリシー hook | `progress_name` / `duplicate_parent` / `finalize_listing` / `requires_create_before_write` / `set_attributes` / `resolve_existing` / `resolve_virtual_path` | 既定値は Dropbox 系（＝階層パスの挙動）。フラット id 系は override する |
+
+### 3 provider の固有点
+
+| provider | パス表現 | 固有点 |
+|----------|---------|--------|
+| `DropboxProvider` | 階層パス（`https://www.dropbox.com/home/…` → API パスへ変換） | `list_page` は cursor+has_more。`finalize_listing` で `sort_folders_first`。`duplicate_parent` は `src.parent()`。content API 用の追加ベース URL を保持。 |
+| `BoxProvider` | フラット id（`box://{id}`、ルート `"0"`） | id 単体で file/folder 判別不可 → `/folders`↔`/files` の 404 フォールバック。`requires_create_before_write` = `true`。`resolve_existing`（子列挙で実 id）/ `resolve_virtual_path`（親補完）を override。ページングは offset+total_count。 |
+| `GoogleDriveProvider` | フラット id（`gdrive://{id}`、ルート `"root"`） | `mimeType == FOLDER_MIME` で判別可 → 取得は単一 `/files/{id}`。ページングは nextPageToken。move は複数親モデル（`addParents`/`removeParents` PATCH）。`size` は JSON 文字列。 |
+
+### メインファイル（型エイリアス）
+
+各サービスのメインファイルは **型エイリアス + モジュール宣言**が中心:
+
+```rust
+// src/infrastructure/dropbox_filesystem.rs
+pub type DropboxFileSystem = RestCloudFileSystem<DropboxProvider>;
+
+// src/infrastructure/box_filesystem.rs
+pub type BoxFileSystem = RestCloudFileSystem<BoxProvider>;
+
+// src/infrastructure/google_drive_filesystem.rs
+pub type GoogleDriveFileSystem = RestCloudFileSystem<GoogleDriveProvider>;
+```
+
+これにより既存の呼び出し（`DropboxFileSystem::new(auth)`）はそのまま維持される。
+
+---
+
+## Graph 双子 クラスタ（OneDrive / SharePoint）
+
+### 汎用本体 — `GraphFileSystem<P>`
+
+`src/infrastructure/graph_filesystem.rs`。`FileSystem` / `WritableFileSystem` を実装し、
+list/get/exists/create/rename/delete と **copy（202 Accepted → monitor URL ポーリング、百分率代用
+進捗）**・move の汎用ボディを担う。基底フィールドは `auth_service` / `client` / `base_url`（Graph v1.0
+既定）/ `sharing_url_cache`（共有リンク → 正規 URL のキャッシュ、BackSpace ナビ用）/ `provider`。
+
+サブモジュール（`graph_filesystem/`）:
+
+| ファイル | 役割 |
+|---------|------|
+| `download.rs` | `open_read` — context 解決後 `cloud_primitives::spawn_streaming_download` へ委譲。 |
+| `upload.rs` | 4 MB 以下は一括 PUT、超は `create_upload_session` → `GraphApiChunkStrategy` + `ChunkUploader`。 |
+| `writer.rs` | `GraphUploadMode`（`SimplePut` / `UploadSession`）と `GraphWriter`（`impl Write`）。セッションは ACK バックプレッシャー。 |
+
+### `trait GraphProvider`
+
+OneDrive / SharePoint の差分を最小フックに切り出す。
+
+| 種別 | 項目 |
+|------|------|
+| 関連型・定数 | `type Ctx`（パス解決済みコンテキスト）/ `const SERVICE_NAME` |
+| フック | `make_error` / `should_refresh_on_unauthorized` / `is_sharing_url` / `resolve_context` / `item_path` / `content_root` / `build_result_path` / `dest_parent_reference` / `list_sharing_url` |
+
+### 2 provider の固有点と定義場所
+
+Graph 双子は provider を**メインファイル内に直接実装**しており、簡易REST 側の `provider.rs` に相当する
+ファイルは無い（このクラスタは非対称）。
+
+| provider | 定義場所 | 固有点 |
+|----------|---------|--------|
+| `OneDriveProvider` | `onedrive_filesystem.rs`（本体内 `impl GraphProvider`） | `/me/drive` ルート・3 系統のパス分解（Personal / Business / ポータル URL）・`1drv.ms` 共有リンク・`items/{id}` 正規化。`should_refresh_on_unauthorized` = `false`。種別（Personal/Business）を保持。 |
+| `SharePointProvider` | `sharepoint_filesystem.rs`（本体内 `impl GraphProvider`）＋ `sharepoint_filesystem/sharing.rs`（パス解析・drive 解決・共有リンク） | 全操作前に **site → drive の解決**（追加状態＋非同期 I/O）を要し `resolve_context` に吸収。`drive_id_cache` を **provider 内状態**として保持。`/drives/{drive_id}` ルート・parentReference の `{driveId, id}`・ドライブ跨ぎ copy/move 禁止。`should_refresh_on_unauthorized` = `true`。 |
+
+型エイリアスは簡易REST と同様:
+
+```rust
+pub type OneDriveFileSystem = GraphFileSystem<OneDriveProvider>;
+pub type SharePointFileSystem = GraphFileSystem<SharePointProvider>;
+```
+
+---
+
+## スキーム解決（#691）— `SchemeProvider` レジストリ
+
+`src/application/navigator/scheme_provider.rs`。`VirtualPath` バリアント → `FileSystem` の解決を
+**登録制**にする（旧: `FileSystemRouter::resolve()` の巨大 match）。アーカイブの `ArchiveProvider` で
+実証済みの「`Vec<Arc<dyn _>>` + `supports()` で先頭一致ディスパッチ」を横展開したもの。
+
+```rust
+pub(super) trait SchemeProvider: Send + Sync {
+    fn supports(&self, path: &VirtualPath) -> bool;
+    fn resolve(&self, path: &VirtualPath, ctx: &ResolveContext)
+        -> Result<Arc<dyn FileSystem>, AppError>;
+}
+```
+
+`FileSystemRouter` は `build_scheme_providers` が構築したベクタを保持し、`resolve()` はそれを
+**先頭一致**で走査して最初に `supports` が真になった provider へ委ねるだけ。旧来の「各クラウド用
+フィールド追加・resolve への分岐追加」は撤廃済み。
+
+### クラウドの遅延生成 — `CloudSchemeProvider`
+
+クラウド 6 インスタンス（SharePoint / Google Drive / Dropbox / Box / OneDrive Personal / Business）は
+同型の解決「slot が未投入かつ認証済みなら `make_fs` で生成して set、最後に slot を返す」を、スロット
+get/set・FS 生成・エラー生成を**クロージャで注入**することで 1 実装に集約している。
+
+```rust
+// build_scheme_providers 内の登録（Dropbox の例）
+Arc::new(CloudSchemeProvider {
+    matches: Box::new(|p| matches!(p, VirtualPath::Dropbox { .. })),
+    cloud_fs: cloud_fs.clone(),
+    auth_service: auth_services.get(ServiceType::Dropbox),  // AuthServices レジストリから引く
+    get_slot: Box::new(|c| c.dropbox()),
+    set_slot: Box::new(|c, fs| c.set_dropbox(fs)),
+    make_fs: Box::new(|auth| Arc::new(DropboxFileSystem::new(auth))),
+    not_configured: Box::new(|| {
+        AppError::DropboxError("Dropbox is not configured or not logged in".to_string())
+    }),
+}),
+```
+
+OneDrive は同じ `VirtualPath::OneDrive` バリアントを URL（`is_personal_onedrive_url`）で Personal /
+Business に振り分ける 2 エントリを登録する。各クラウドの `AuthService` は `AuthServices` レジストリ
+から `ServiceType` で引く（旧: 6 個の `Option<Arc<AuthService>>` 引数）。
+
+> 評価は先頭一致のため、任意の `Physical` を受けるキャッチオール `LocalSchemeProvider` は必ず末尾。
+> 疑似ルート（`onedrive-root://` 等の `://` 入り `Physical`）はそれより前で先取りされる。
+
+---
+
+## 認証（#687 / #688）
+
+### `ServiceType` と `AuthConfig`（`src/domain/auth.rs`）
+
+```rust
+pub enum ServiceType {
+    SharePoint, OneDriveBusiness, OneDrivePersonal, GoogleDrive, Dropbox, Box,
+}
+```
+
+`AuthConfig`（`client_id` / `client_secret` / `tenant_id` / `scopes` / `service_type`）は
+サービスごとのファクトリで生成する: `from_sharepoint_config` / `from_microsoft_business_config` /
+`from_onedrive_personal_config` / `for_google_drive` / `for_box` / `from_dropbox_config`。
+スコープは `*_SCOPES` 定数として定義する。
+
+> [!NOTE]
+> **OAuth クライアント種別の分岐**。`OAuthTokenProvider` は PKCE の有無・`client_secret` の有無を
+> サービスごとに切り替える。
+>
+> | サービス | PKCE | client_secret | リダイレクト | 備考 |
+> | --- | --- | --- | --- | --- |
+> | SharePoint / OneDrive | あり | 不要 | `127.0.0.1:0`（任意ポート） | `DEFAULT_CLIENT_ID` ＋ PKCE のパブリッククライアント |
+> | Dropbox | あり | 不要 | `127.0.0.1:48484`（固定） | PKCE のパブリッククライアント。redirect 完全一致のため固定ポート |
+> | Google Drive | あり | **必須** | `127.0.0.1:0`（任意ポート） | デスクトップアプリ型で PKCE 併用でも secret 必須。BYO credentials |
+> | Box | **なし** | **必須** | `127.0.0.1:48485`（固定） | confidential client。PKCE 非対応で信頼を secret で担保。BYO credentials |
+>
+> `is_ready()` は Google Drive / Box のみ `client_id` ＋ `client_secret` の両方を要求する。
+> BYO credentials 方式では公式 `client_secret` を同梱せず、各ユーザーが設定ダイアログから登録し
+> DPAPI で保護する。詳細は [`docs/specs/filesystem/box.md`](../specs/filesystem/box.md) を参照。
+
+### `AuthServices` レジストリ（#688）— `src/application/auth_services.rs`
+
+`ServiceType` をキーに各サービスの `AuthService` を保持する読み取り専用マップ
+（`HashMap<ServiceType, Arc<AuthService>>`）。全層（ルーター／ペイン／タブ／ナビゲーター／
+`WindowServices`）が単一の `Arc<AuthServices>` を共有するため、依存を 1 つ増やしても各層の
+コンストラクタを貫通修正する必要がない（旧: 6 個の `Option<Arc<AuthService>>` を全層でバケツリレー）。
+
+> SharePoint と OneDrive for Business は同一の Azure AD テナントで認証できるため、**単一の
+> `AuthService` インスタンスを 2 キー（`ServiceType::SharePoint` と `OneDriveBusiness`）へ共有登録**する。
+
+`src/main.rs` で構築する:
+
+```rust
+let mut auth_services = AuthServices::new();
+auth_services.insert(ServiceType::SharePoint, ms_business_auth_service.clone());
+auth_services.insert(ServiceType::OneDriveBusiness, ms_business_auth_service); // 同一 Arc を共有
+auth_services.insert(ServiceType::OneDrivePersonal, odp_auth_service);
+auth_services.insert(ServiceType::GoogleDrive, gd_auth_service);
+auth_services.insert(ServiceType::Dropbox, db_auth_service);
+auth_services.insert(ServiceType::Box, box_auth_service);
+// 以降 auth_services.get(ServiceType::X).try_restore_session() でセッション復元
+```
+
+### 認証結果の通知（#687）
+
+ログインフローは `AuthenticationOrchestrator::run_login(..., service: ServiceType)`
+（`command_handler/auth_orchestrator.rs`）が担う。結果は `ServiceType` をペイロードに内包した
+**4 バリアント**の `AppMessage`（`LoginSuccess` / `LoginError` / `TokenRefreshed` /
+`TokenRefreshFailed`）へ集約されており、単一の `WM_APP_DISPATCH` で搬送される（旧: サービスごとに
+個別の WM_APP メッセージ計 22 個へコピー展開していた）。
+
+---
+
+## 新プロバイダー追加ガイド
+
+新しいクラウドサービス（例: S3 #407 / iCloud #408）を追加する手順。まず**どちらのクラスタに属するか**を
+判断し、該当 trait を実装した **provider を 1 ファイル**書いてレジストリへ登録するのが中核で、残りは
+認証・VirtualPath・ツリー等の定型ステップ。
+
+### Step 0: クラスタを判断する
+
+| 判断軸 | 簡易REST クラスタ | Graph 双子 クラスタ |
+|--------|------------------|---------------------|
+| API | サービス固有の REST | Microsoft Graph (`graph.microsoft.com`) |
+| copy | 1 件 1 リクエストの件数ベース逐次 | **202 Accepted → monitor URL ポーリング**（`copy_item_async` のみ） |
+| move / delete | 1 件 1 リクエストの件数ベース逐次 | 逐次（move=PATCH の応答をその場で検証、delete=DELETE を 1 件ずつ実行）。monitor ポーリングは使わない |
+| 実装する trait | `CloudProvider` | `GraphProvider` |
+| 差し込む本体 | `RestCloudFileSystem<P>` | `GraphFileSystem<P>` |
+
+S3 / iCloud は Microsoft Graph ではないため、通常は**簡易REST クラスタ**（`CloudProvider`）で実装する。
+以下は簡易REST を例に説明する（Graph 双子の場合は Step 1 で `GraphProvider` を実装し、provider は
+メインファイル内に置く）。
+
+### Step 1: provider を実装する（1 ファイル + サブモジュール）
+
+```text
+src/infrastructure/
+  my_service_filesystem.rs           # 型エイリアス + provider 構造体宣言 + モジュール宣言
+  my_service_filesystem/
+    provider.rs                      # impl CloudProvider for MyServiceProvider（中核）
+    models.rs                        # レスポンスの JSON デシリアライズ構造体
+    reader.rs                        # ダウンロード（open_read。spawn_streaming_download を再利用）
+    writer.rs                        # アップロード（open_write。大容量は ChunkUploader を再利用）
+    tests.rs                         # provider 単体テスト
+```
+
+メインファイル:
+
+```rust
+// src/infrastructure/my_service_filesystem.rs
+use crate::infrastructure::rest_cloud_filesystem::RestCloudFileSystem;
+
+pub mod models;
+pub mod provider;
+pub(crate) mod reader;
+pub(crate) mod writer;
+#[cfg(test)]
+#[path = "my_service_filesystem/tests.rs"]
+mod tests;
+
+pub use provider::MyServiceProvider;
+
+/// 既存の呼び出し（`MyServiceFileSystem::new(auth)`）を維持するための型エイリアス。
+pub type MyServiceFileSystem = RestCloudFileSystem<MyServiceProvider>;
+```
+
+provider は [`CloudProvider`](#trait-cloudprovider) のデータ面・I/O 橋渡し・ポリシー hook を実装する。
+既定値は Dropbox 系（階層パス）なので、フラット id 系なら `requires_create_before_write` /
+`resolve_existing` / `resolve_virtual_path` / `progress_name` / `duplicate_parent` を override する
+（Box / Google Drive の provider が実例）。`src/infrastructure.rs` に `pub mod my_service_filesystem;`
+を追加する（本プロジェクトは `mod.rs` を使わない）。
+
+### Step 2: `scheme_provider.rs` へ登録する
+
+`build_scheme_providers` のクラウド節に [`CloudSchemeProvider`](#クラウドの遅延生成--cloudschemeprovider)
+を 1 つ追加する。`matches` で自バリアントを判定し、`get_slot`/`set_slot` は `CloudFileSystems` の
+スロット（下記 Step 5 で追加）、`make_fs` は `Arc::new(MyServiceFileSystem::new(auth))`。
+
+### Step 3: 設定構造体を追加する（`src/domain/config.rs`）
+
+```rust
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct MyServiceConfig {
+    pub client_id: Option<String>,      // 公開識別子。config.toml に平文で保存
+    /// BYO credentials で必要なサービスのみ。DPAPI 保護のため config.toml へは
+    /// 書き出さず（`skip_serializing`）、旧 toml の平文は読み取り時のみ受け取り起動時に移行する。
+    #[serde(skip_serializing, default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,           // 左ペイン表示トグル（#639。未設定は無効）
+}
+
+// AppConfig に追加
+pub struct AppConfig {
+    // ...
+    pub my_service: Option<MyServiceConfig>,
+}
+
+impl AppConfig {
+    /// 未設定は無効扱い（既定オフ）。
+    pub fn my_service_enabled(&self) -> bool {
+        self.my_service.as_ref().and_then(|c| c.enabled).unwrap_or(false)
+    }
+}
+```
+
+さらに、この `enabled` トグルを**設定ダイアログから操作できるよう UI を配線する**。
+`cloud_services()` は `enabled` でフィルタするため、UI 配線を怠ると新サービスは設定画面から有効化
+できず、ユーザーが手で `config.toml` を編集しない限りツリーにも一覧にも現れない。
+
+- **`src/presentation/dialogs/settings_dialog/panel_cloud.rs`** — サービス数が随所に固定で埋まっているため、
+  次をすべて新サービス分だけ拡張する:
+  - `CloudChecks`（現状 5 サービス固定のチェックボックス集合）にフィールドを 1 つ追加
+  - `create`（チェックボックス生成・`config.*_enabled()` での初期化）
+  - `read_values`（現状 5 要素タプルを返す）
+  - `ALL_IDS`（現状 `[i32; 6]`。フォント適用対象の ID 配列）
+  - `const ROW_Y: [i32; 5]`（各行の Y 座標。要素を 1 つ追加）
+  - `reposition()` 内の `ids` 配列（`ROW_Y` と zip して DPI 変更時に再配置する。ここを拡張しないと
+    新チェックボックスの配置・再配置がずれる）
+  チェックボックスのラベルはツリー表示名（`tree-my-service`。Step 6 で追加）を流用する。
+- **`src/presentation/dialogs/settings_dialog.rs`** — `panel_cloud::read_values` の戻り値を受けて
+  `MyServiceConfig.enabled` を書き込む適用処理に新サービスを加える。
+
+### Step 4: 認証を配線する
+
+1. **`src/domain/auth.rs`** — `ServiceType` にバリアントを追加し、`AuthConfig::from_my_service_config`
+   ファクトリと `MY_SERVICE_SCOPES` 定数を定義する。BYO credentials なら `is_ready()` に分岐を足す。
+2. **`src/infrastructure/auth/dpapi_token_storage.rs`** — `STORAGE_KEY_MY_SERVICE` 定数を追加する
+   （**トークン**の永続化キー）。
+3. **`src/main.rs`** — `AuthConfig` → `AuthService` を生成し、`auth_services.insert(ServiceType::MyService, …)`
+   で `AuthServices` レジストリへ登録、`try_restore_session()` でセッション復元する。
+
+> [!IMPORTANT]
+> **BYO credentials（`client_secret` 必須）のサービスは、secret 専用の DPAPI 配線も要る**。
+> Step 2 の `STORAGE_KEY_*` は**トークン**用であり、`client_secret` はそれとは別に扱う。これを怠ると
+> secret を取得できないか、`config.toml` へ平文で書く退行になる。Google Drive / Box が実例:
+>
+> - **`src/infrastructure/auth/dpapi_secret_store.rs`** — `SECRET_KEY_MY_SERVICE_CLIENT_SECRET` 定数と、
+>   起動時に「DPAPI 優先・未保存なら旧 `config.toml` 平文 secret を DPAPI へ移行」する
+>   `resolve_or_migrate_my_service_secret`（`resolve_or_migrate_google_drive_secret` に倣う）を追加。
+> - **`src/main.rs`** — 起動時に `resolve_or_migrate_*` で secret を解決し（移行が起きたら config を
+>   再保存して toml の平文を除去）、`AuthConfig::for_my_service(client_id, secret)` を組む。
+> - **`src/presentation/dialogs/settings_dialog/panel_my_service.rs`** — `panel_box.rs` /
+>   `panel_google_drive.rs` に倣った専用パネル（`client_id` と `client_secret` 入力欄。secret 欄は DPAPI
+>   ストアの値で初期化）を新設する（`enabled` チェックボックスの `panel_cloud.rs` とは別）。
+> - **`src/presentation/dialogs/settings_dialog.rs`** — 適用時に入力 secret を `DpapiSecretStore` へ
+>   `save` / 空なら `clear` する。
+> - **実行中 `AuthService` への反映** — 設定適用後、`AuthConfig::for_my_service(...)` を組んで
+>   `auth.update_config(new_config)` を呼び、再起動なしで新しい資格情報を反映する
+>   （`src/presentation/windows/main_window/app_messages.rs` の Google Drive / Box 経路が実例）。
+
+### Step 5: VirtualPath を追加する
+
+1. **`src/domain/virtual_path.rs`** — バリアントと `is_my_service()` を追加する。パス表現は
+   **URL ベース**（SharePoint/OneDrive/Dropbox 方式、`url: String`）か **ID チェーン**
+   （Google Drive/Box 方式、`segments: Vec<(String, String)>`）を選ぶ（[パス形式の設計指針](#パス形式の設計指針)）。
+2. **`src/domain/virtual_path/display.rs`** — `to_canonical_url()`（永続化用の一意 URL）と
+   `address_bar_path()`（人間が読める形式）に case を追加する。
+3. **`src/domain/virtual_path/parser.rs`** — `from_string` にスキーム分岐を追加し、永続化文字列から
+   バリアントを復元できるようにする（登録フォルダー・履歴の復元に必須）。
+4. **`src/application/navigator/cloud_file_systems.rs`** — 遅延生成 FS のスロット（`my_service()` /
+   `set_my_service()`）を追加する（Step 2 の `get_slot`/`set_slot` が参照する）。
+
+### Step 6: ツリー／一覧に出す（`CloudServiceSpec` 単一ソース #656）
+
+`src/infrastructure/cloud_root_filesystem.rs` の `cloud_services()` に定義を 1 件足すだけで、
+ツリーのクラウドセクション子・`cloud://` の合成リスティング・一覧アイコン適用がすべて揃う。
+
+```rust
+CloudServiceSpec {
+    label: || crate::fl!("tree-my-service"),
+    root_path: "myservice://root",
+    svg_res_id: 115,                       // resources.rc の ID（下記 Step 8）
+    root_vpath: || VirtualPath::MyService { /* ルートの正規形 */ },
+    enabled: AppConfig::my_service_enabled, // Step 3 のトグル
+},
+```
+
+`main_window_initializer.rs` の `build_tree_roots` はこの `cloud_services()` を単一ソースとして
+読むため、ツリーノードを手書きで追加する必要はない。新しい**セクション見出し**そのものを増やす場合のみ
+`src/application/navigator/section_spec.rs` の `section_specs()` に `SectionSpec` を追加する（通常のサービス
+追加では不要）。
+
+### Step 7: ログイン / ログアウトのコマンドハンドラー
+
+1. **`src/presentation/components/menu.rs`** — `IDM_NET_MYSERVICE_LOGIN` / `…_LOGOUT` を定義する
+   （既存 ID と衝突しない値）。
+2. **`src/presentation/command_handler/network.rs`** — ハンドラーを追加し、
+   `state.services.auth_services.get(ServiceType::MyService)` で `AuthService` を引いて
+   `AuthenticationOrchestrator::run_login(…, ServiceType::MyService)` を呼ぶ（既存サービスの
+   `handle_*_login` / `handle_*_logout` が実例）。
+3. **`src/presentation/components/cloud_status_icons.rs`** — ステータスバーのアイコンと接続状態
+   チェックに新サービスを追加する。
+
+### Step 8: i18n とアイコンリソース
+
+1. **`assets/i18n/ja/nextfiler.ftl` / `en/nextfiler.ftl`** — `tree-my-service` / `menu-my-service-login` /
+   `menu-my-service-logout` / `error-my-service` / `status-my-service-*` を追加する。
+2. **`assets/icons/my_service.svg`** を配置し、**`resources.rc`** に登録する（クラウドロゴは 107〜 の
+   連番。現在 107=SharePoint / 108=OneDrive / 109=Google Drive / 110=Microsoft 365 / 111=Dropbox /
+   112=Box / 113=cloud / 114=pin を使用済み）:
+
+```rc
+115 RCDATA "assets/icons/my_service.svg"
+```
 
 ---
 
@@ -61,507 +561,29 @@ Presentation
 
 | Step | ファイル | 変更内容 |
 |------|---------|---------|
-| 1 | `src/domain/config.rs` | `*Config` 構造体と `AppConfig` フィールドを追加 |
-| 2 | `src/domain/auth.rs` | `ServiceType` バリアントと `AuthConfig::from_*_config()` を追加 |
-| 2 | `src/infrastructure/auth/dpapi_token_storage.rs` | `STORAGE_KEY_*` 定数を追加 |
-| 2 | `src/main.rs` | `AuthService` インスタンス化とセッション復元を追加 |
-| 3 | `src/domain/virtual_path.rs` | `VirtualPath` バリアントと `is_*()` メソッドを追加 |
-| 3 | `src/domain/virtual_path/display.rs` | `to_canonical_url()` と `address_bar_path()` に case を追加 |
-| 4 | `src/infrastructure/<name>_filesystem.rs` | `FileSystem` / `WritableFileSystem` 実装を作成 |
-| 4 | `src/infrastructure.rs` | `pub mod <name>_filesystem;` を追加 |
-| 5 | `src/application/navigator/filesystem_router.rs` | フィールドと `resolve()` 分岐を追加 |
-| 6 | `src/presentation/windows/main_window_initializer.rs` | ツリービュー親ノードを追加 |
-| 7 | `src/presentation/windows/window_state/tree_controller.rs` | サブノード展開処理を追加 |
-| 8 | `src/presentation/components/cloud_status_icons.rs` | ステータスバーのアイコン更新を追加 |
-| 9 | `src/presentation/command_handler/network.rs` | ログイン / ログアウトハンドラーを追加 |
-| 10 | `assets/i18n/ja/nextfiler.ftl`, `en/nextfiler.ftl` | i18n 文字列を追加 |
-| 11 | `assets/icons/`, `src/resource.rc` | SVG アイコンを追加してリソース ID を登録 |
-
----
-
-## 各 Step の詳細
-
-### Step 1: AppConfig への設定構造体追加
-
-`src/domain/config.rs` に設定構造体と `AppConfig` フィールドを追加する。
-
-```rust
-// 新サービスの設定構造体
-#[derive(Serialize, Deserialize, Debug, Clone, Default)]
-pub struct MyServiceConfig {
-    pub client_id: Option<String>,
-    pub client_secret: Option<String>,  // OAuth 2.0 で secret が必要なサービスのみ
-}
-
-// AppConfig に追加
-pub struct AppConfig {
-    // ... 既存フィールド ...
-    pub my_service: Option<MyServiceConfig>,
-}
-```
-
-**参考**: `SharePointConfig`（client_id + tenant_id）と `GoogleDriveConfig`（client_id + client_secret）が既存の実装例。
-Microsoft 系は tenant_id が必要で、Google 系は client_secret が必要。
-
----
-
-### Step 2: AuthService 設定の追加
-
-**`src/domain/auth.rs`** — `ServiceType` に新バリアントを追加し、ファクトリーメソッドを実装する。
-
-```rust
-pub enum ServiceType {
-    SharePoint,
-    OneDriveBusiness,
-    OneDrivePersonal,
-    GoogleDrive,
-    MyService,  // 追加
-}
-
-// API スコープを定数として定義
-pub const MY_SERVICE_SCOPES: &[&str] = &["scope1", "scope2", "offline_access"];
-
-impl AuthConfig {
-    pub fn from_my_service_config(cfg: &Option<super::config::MyServiceConfig>) -> Self {
-        Self {
-            client_id: cfg
-                .as_ref()
-                .and_then(|c| c.client_id.clone())
-                .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string()),
-            client_secret: cfg.as_ref().and_then(|c| c.client_secret.clone()),
-            tenant_id: String::new(),  // OAuth 2.0 の場合、不要なら空文字
-            scopes: MY_SERVICE_SCOPES.iter().map(|s| s.to_string()).collect(),
-            service_type: ServiceType::MyService,
-        }
-    }
-}
-```
-
-**`src/infrastructure/auth/dpapi_token_storage.rs`** — トークン永続化キーを定義する。
-
-```rust
-pub const STORAGE_KEY_MY_SERVICE: &str = "nextfiler_my_service_token";
-```
-
-> [!NOTE]
-> **OAuth クライアント種別の分岐**。`OAuthTokenProvider` は PKCE の有無・`client_secret` の有無を
-> サービスごとに切り替える。実装済みの代表的なケース:
->
-> | サービス | PKCE | client_secret | リダイレクト | 備考 |
-> | --- | --- | --- | --- | --- |
-> | SharePoint / OneDrive | あり | 不要 | `127.0.0.1:0`（任意ポート） | `DEFAULT_CLIENT_ID` ＋ PKCE のパブリッククライアント |
-> | Dropbox | あり | 不要 | `127.0.0.1:48484`（固定） | PKCE のパブリッククライアント。redirect は完全一致のため固定ポート |
-> | Google Drive | あり | **必須** | `127.0.0.1:0`（任意ポート） | デスクトップアプリ型で PKCE 併用でも secret 必須。BYO credentials |
-> | **Box** | **なし** | **必須** | `127.0.0.1:48485`（固定） | **confidential client**。PKCE 非対応で信頼を secret で担保。redirect は完全一致のため固定ポート。BYO credentials |
->
-> `is_ready()` は Google Drive / Box のみ `client_id` ＋ `client_secret` の両方を要求する。
-> Box の `uses_pkce()` は `false`（authorize に `code_challenge` を送らない）。BYO credentials 方式では
-> 公式 `client_secret` を同梱せず、各ユーザーが設定ダイアログから登録し DPAPI で保護する。
-> 詳細は [`docs/specs/filesystem/box.md`](../specs/filesystem/box.md) を参照。
-
-**`src/main.rs`** — `AuthService` をインスタンス化し、セッション復元を行う。
-
-```rust
-// AuthConfig を生成
-let my_service_auth_config = AuthConfig::from_my_service_config(&config.my_service);
-
-// AuthService をインスタンス化
-let my_service_auth_service = Arc::new(AuthService::new(
-    Arc::new(OAuthTokenProvider::new()),
-    Arc::new(DpapiTokenStorage::with_key(STORAGE_KEY_MY_SERVICE)),
-    my_service_auth_config,
-));
-
-// 前回セッションのトークンを復元する
-if let Err(e) = my_service_auth_service.try_restore_session() {
-    log::warn!("MyService session restore failed: {e}");
-}
-```
-
----
-
-### Step 3: VirtualPath バリアントの追加
-
-**`src/domain/virtual_path.rs`** — 新しいパス表現を定義する。
-
-```rust
-pub enum VirtualPath {
-    // ... 既存バリアント ...
-    /// MyService のパス
-    /// ルート例: MyService { segments: vec![("root".into(), "My Service".into())] }
-    MyService { segments: Vec<(String, String)> },  // (item_id, display_name)
-}
-
-impl VirtualPath {
-    pub fn is_my_service(&self) -> bool {
-        matches!(self, Self::MyService { .. })
-    }
-}
-```
-
-**パス構造の設計方針**:
-- URL ベース（SharePoint / OneDrive 方式）: `https://` から始まる URL をそのまま保持する。サービス側のパスと一致するため直感的だが、パーセントエンコードの扱いに注意が必要。
-- ID チェーン方式（Google Drive 方式）: `(item_id, display_name)` のペアをルートから順に保持する。ID ベースなのでリネームに強く、表示名は別途保持できる。
-
-**`src/domain/virtual_path/display.rs`** — パス表示メソッドを実装する。
-
-```rust
-impl VirtualPathDisplay for VirtualPath {
-    fn to_canonical_url(&self) -> String {
-        match self {
-            // ... 既存 case ...
-            // 永続化用の正規 URL: 履歴・登録フォルダーの保存形式（scheme://path）
-            Self::MyService { segments } => {
-                let parts: Vec<String> = segments
-                    .iter()
-                    .map(|(id, name)| format!("{}:{}", id, urlencoding::encode(name)))
-                    .collect();
-                format!("myservice://{}", parts.join("/"))
-            }
-        }
-    }
-
-    fn address_bar_path(&self) -> String {
-        match self {
-            // ... 既存 case ...
-            // ユーザー表示用: 人間が読める形式（表示名のみ）
-            Self::MyService { segments } => {
-                segments.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(" / ")
-            }
-        }
-    }
-}
-```
-
-**重要**: `address_bar_path()` は必ず人間が読める形式にすること。
-`to_canonical_url()` の形式（`myservice://id:Name/...`）をアドレスバーに表示するとユーザーが混乱する。
-
----
-
-### Step 4: FileSystem 実装の作成
-
-`src/infrastructure/my_service_filesystem.rs` をメインファイルとして作成し、サブモジュールに処理を分割する。
-
-**ディレクトリ構成**:
-```
-src/infrastructure/
-  my_service_filesystem.rs       # メインファイル (FileSystem trait 実装)
-  my_service_filesystem/
-    api.rs                       # REST API 呼び出し (async fn)
-    models.rs                    # レスポンスの JSON デシリアライズ構造体
-    reader.rs                    # ダウンロード (std::io::Read 実装)
-    writer.rs                    # アップロード (std::io::Write 実装)
-```
-
-**`src/infrastructure/my_service_filesystem.rs`** の骨格:
-
-```rust
-pub struct MyServiceFileSystem {
-    auth_service: Arc<AuthService>,
-    client: reqwest::Client,
-    base_url: String,
-}
-
-impl MyServiceFileSystem {
-    pub fn new(auth_service: Arc<AuthService>) -> Self {
-        Self {
-            auth_service,
-            client: reqwest::Client::new(),
-            base_url: "https://api.myservice.com/v1".to_string(),
-        }
-    }
-
-    fn get_token(&self) -> Result<String, AppError> {
-        self.auth_service
-            .get_token()
-            .map_err(|e| AppError::MyServiceError(e.to_string()))
-    }
-}
-
-impl FileSystem for MyServiceFileSystem {
-    fn list_directory(&self, path: &Path) -> Result<Vec<FileItem>, AppError> {
-        block_on_async(self.list_directory_async(path))
-    }
-    // ... 他のメソッド
-}
-```
-
-**非同期-同期ラッパーパターン**: `FileSystem` トレイトは同期 API だが、HTTP 呼び出しは非同期で実装する。
-`block_on_async()` ユーティリティ（既存のコードで使用済み）で async ブロックを同期的に実行する。
-
-**`src/infrastructure.rs`** に追加（本プロジェクトは `mod.rs` を使わない方針）:
-
-```rust
-pub mod my_service_filesystem;
-```
-
----
-
-### Step 5: FileSystemRouter への登録
-
-**`src/application/navigator/filesystem_router.rs`** — struct にフィールドを追加し、`resolve()` に case を追加する。
-
-```rust
-pub struct FileSystemRouter {
-    // ... 既存フィールド ...
-    my_service_fs: Option<Arc<dyn FileSystem>>,
-    my_service_auth_service: Option<Arc<AuthService>>,
-}
-
-impl FileSystemRouter {
-    pub fn new(
-        // ... 既存引数 ...
-        my_service_auth_service: Option<Arc<AuthService>>,
-        // ...
-    ) -> Self {
-        Self {
-            // ...
-            my_service_fs: None,  // 遅延初期化
-            my_service_auth_service,
-        }
-    }
-
-    pub fn resolve(&mut self, path: &VirtualPath, ...) -> Result<Arc<dyn FileSystem>, AppError> {
-        match path {
-            // ... 既存 case ...
-            VirtualPath::MyService { .. } => {
-                // 遅延初期化パターン: 認証済みかつ未生成の場合のみ FS を作成する
-                if self.my_service_fs.is_none()
-                    && let Some(auth) = self.my_service_auth_service.as_ref()
-                    && auth.is_authenticated()?
-                {
-                    let fs = crate::infrastructure::my_service_filesystem::MyServiceFileSystem::new(
-                        auth.clone(),
-                    );
-                    self.my_service_fs = Some(Arc::new(fs));
-                }
-
-                let fs = self.my_service_fs.as_ref().ok_or_else(|| {
-                    AppError::MyServiceError(
-                        "MyService is not configured or not logged in".to_string(),
-                    )
-                })?;
-                Ok(fs.clone())
-            }
-        }
-    }
-}
-```
-
----
-
-### Step 6: ツリービュー親ノードの追加
-
-**`src/presentation/windows/main_window_initializer.rs`** — 起動時に親ノードを追加する。
-ノードは認証状態に関わらず常に表示し、クリック時に認証状態を確認する。
-
-```rust
-// MyService 親ノードを追加する（認証状態を問わず常に表示）
-let ms_label = crate::fl!("tree-my-service");
-let ms_icon = match crate::presentation::image_loader::ImageLoader::load_svg_as_hicon(
-    111,  // resource.rc で定義するリソース ID
-    16, 16,
-) {
-    Ok(h_icon) => {
-        let idx = tv.add_icon_to_list(h_icon);
-        unsafe { let _ = DestroyIcon(h_icon); }
-        idx
-    }
-    Err(_) => -1,
-};
-let h_ms = tv.insert_item(&ms_label, None, 0, ms_icon);
-state.ui.tree_view_state.item_map.insert(
-    h_ms,
-    // ID チェーン方式: 一意なルート ID と表示名のペア
-    VirtualPath::MyService { segments: vec![("root".into(), "My Service".into())] },
-);
-tv.insert_item("", Some(h_ms), 0, -1);  // ダミー子ノード（展開ボタン表示用）
-```
-
-**ダミー子ノードの役割**: ツリービューは子ノードがない項目には展開ボタン（▶）を表示しない。
-起動時点では子フォルダーを取得しないため、ダミーを挿入して展開ボタンを表示しておく。
-実際の展開時（Step 7）にダミーを削除して実データに置き換える。
-
----
-
-### Step 7: ツリービュー展開時のサブノード取得
-
-**`src/presentation/windows/window_state/tree_controller.rs`** — 展開処理を追加する。
-
-`populate_tree_children()` に新バリアントの case を追加する:
-
-```rust
-fn populate_tree_children(state: &mut WindowState, window: HWND, h_item: isize, path: &PathBuf) {
-    // パスからサービス種別を判断して対応するメソッドに委譲
-    if path.to_str() == Some("my-service-root://") {
-        Self::populate_my_service_root_children(state, window, h_item);
-        return;
-    }
-    // ... 既存の case ...
-}
-```
-
-ルートノードの子を取得する実装:
-
-```rust
-fn populate_my_service_root_children(state: &mut WindowState, window: HWND, h_item: isize) {
-    // 未認証の場合は何もしない（ログインダイアログは表示しない）
-    let auth = match &state.services.my_service_auth_service {
-        Some(a) if a.is_authenticated().unwrap_or(false) => a.clone(),
-        _ => return,
-    };
-
-    // バックグラウンドスレッドでサブフォルダーを取得する
-    // 取得完了後、WM_APP_TREE_EXPAND_COMPLETE メッセージで UI スレッドに通知する
-    // ... 非同期取得パターン（既存の populate_onedrive_root_children 等を参照）
-
-    // 子ノードを item_map に登録して追加する
-    if let Some(tv) = &mut state.ui.tree_view_state.view {
-        // ダミー子を削除してから実ノードを追加する
-        tv.delete_children(h_item);
-        for folder in folders {
-            let h_child = tv.insert_item(&folder.name, Some(h_item as *mut _), 0, icon_idx);
-            state.ui.tree_view_state.item_map.insert(
-                h_child,
-                VirtualPath::MyService { segments: vec![
-                    ("root".into(), "My Service".into()),
-                    (folder.id.clone(), folder.name.clone()),
-                ]},
-            );
-            tv.insert_item("", Some(h_child), 0, -1);  // 子ノードのダミー
-        }
-    }
-}
-```
-
-**展開処理のフロー**:
-```
-TVN_ITEMEXPANDINGW
-  └── treeview_notify_handler.rs が受信
-      └── item_map から VirtualPath を取得
-          └── tree_controller.populate_tree_children() を呼ぶ
-              └── populate_my_service_root_children()
-                  └── 子フォルダーを取得して item_map と TV に追加
-```
-
-**ノード選択時のパス反映（変更不要）**: `TVN_SELCHANGEDW` ハンドラーは変更不要。
-`item_map` から取得した `VirtualPath` を `PaneController::set_path()` に渡すだけであり、
-`FileSystemRouter::resolve()` が正しく新ファイルシステムを返せば自動的に動作する。
-
----
-
-### Step 8: ステータスバーのアイコン更新
-
-**`src/presentation/components/cloud_status_icons.rs`** — 新サービスのアイコンと接続状態チェックを追加する。
-
-```rust
-// アイコンリソース ID（resource.rc と合わせること）
-const RES_M365: u16 = 110;
-const RES_ODP: u16 = 108;
-const RES_GD: u16 = 109;
-const RES_MS: u16 = 111;  // 追加
-
-// アイコン配列のサイズを拡張する
-pub struct CloudStatusIcons {
-    icons: [Option<HICON>; 4],   // 3 → 4
-    icon_rects: [RECT; 4],
-    connected: [bool; 4],
-    tooltip_texts: [Vec<u16>; 4],
-    // ...
-}
-
-pub fn update_state(&mut self, services: &WindowServices) {
-    let connected = [
-        is_connected(services.auth_service.as_deref()),            // [0] M365
-        is_connected(services.onedrive_personal_auth_service.as_deref()),  // [1] ODP
-        is_connected(services.google_drive_auth_service.as_deref()),       // [2] GD
-        is_connected(services.my_service_auth_service.as_deref()),         // [3] MS（追加）
-    ];
-    // ... 残りのロジックはサイズ変更で自動的に適用される
-}
-```
-
-**`WindowServices`** にも新サービスの `auth_service` フィールドを追加する（`src/presentation/windows/window_state/` 配下の状態定義）。
-
-ログイン/ログアウト後に `update_state()` を呼ぶ既存フロー（`pane_controller.rs`）は変更不要。
-
----
-
-### Step 9: メニューとコマンドハンドラーの追加
-
-**リソースファイル / `src/presentation/components/menu.rs`** — メニュー ID を定義する:
-
-```rust
-pub const IDM_NET_MS_LOGIN: u32 = 3070;   // 既存 ID と衝突しない値を選ぶ
-pub const IDM_NET_MS_LOGOUT: u32 = 3071;
-```
-
-**`src/presentation/command_handler/network.rs`** — ハンドラーを追加する:
-
-```rust
-IDM_NET_MS_LOGIN => {
-    if let Some(auth) = &state.services.my_service_auth_service {
-        match auth.login(window) {
-            Ok(_) => {
-                if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
-                    icons.update_state(&state.services);
-                }
-            }
-            Err(e) => {
-                show_error_dialog(window, &crate::fl!("error-my-service", message = e.to_string()));
-            }
-        }
-    }
-}
-IDM_NET_MS_LOGOUT => {
-    if let Some(auth) = &state.services.my_service_auth_service {
-        let _ = auth.logout();
-        if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
-            icons.update_state(&state.services);
-        }
-    }
-}
-```
-
----
-
-### Step 10: i18n 文字列の追加
-
-**`assets/i18n/ja/nextfiler.ftl`**:
-
-```ftl
-menu-my-service-login = MyService ログイン(&M)
-menu-my-service-logout = MyService ログアウト(&M)
-error-my-service = MyService エラーが発生しました: { $message }
-tree-my-service = MyService
-status-my-service-connected = MyService: 接続中
-status-my-service-disconnected = MyService: 未接続
-```
-
-**`assets/i18n/en/nextfiler.ftl`**:
-
-```ftl
-menu-my-service-login = &MyService Login
-menu-my-service-logout = MyService Lo&gout
-error-my-service = MyService error occurred: { $message }
-tree-my-service = MyService
-status-my-service-connected = MyService: Connected
-status-my-service-disconnected = MyService: Not connected
-```
-
----
-
-### Step 11: SVG アイコンリソースの追加
-
-1. `assets/icons/my_service.svg` にサービスのアイコン SVG を配置する（推奨サイズ: 16×16 または viewBox="0 0 16 16"）。
-
-2. `src/resource.rc` にリソース ID とファイルパスを登録する:
-
-```rc
-111 SVGFILE "assets/icons/my_service.svg"
-```
-
-既存の ID との衝突を確認すること（107=SharePoint, 108=OneDrive, 109=Google Drive, 110=M365）。
+| 1 | `src/infrastructure/my_service_filesystem.rs` + `my_service_filesystem/` | 型エイリアス + `provider.rs`（`CloudProvider` または `GraphProvider` 実装）+ models/reader/writer |
+| 1 | `src/infrastructure.rs` | `pub mod my_service_filesystem;` を追加 |
+| 2 | `src/application/navigator/scheme_provider.rs` | `build_scheme_providers` に `CloudSchemeProvider` を 1 件追加 |
+| 3 | `src/domain/config.rs` | `MyServiceConfig`（`client_secret` に `#[serde(skip_serializing, default)]`・`enabled` 含む）+ `AppConfig` フィールド + `my_service_enabled()` |
+| 3 | `src/presentation/dialogs/settings_dialog/panel_cloud.rs` | `CloudChecks` / `create` / `read_values` / `ALL_IDS` / `ROW_Y` / `reposition()` の `ids` 配列を新サービス分拡張（有効トグルの UI） |
+| 3 | `src/presentation/dialogs/settings_dialog.rs` | `read_values` の適用処理に新サービスを追加 |
+| 4 | `src/domain/auth.rs` | `ServiceType` バリアント + `from_my_service_config`（BYO なら `for_my_service`）+ `*_SCOPES`（BYO なら `is_ready()`） |
+| 4 | `src/infrastructure/auth/dpapi_token_storage.rs` | `STORAGE_KEY_MY_SERVICE`（トークン用） |
+| 4 | `src/main.rs` | `AuthService` 生成 + `auth_services.insert(ServiceType::…)` + `try_restore_session()`（BYO なら secret の `resolve_or_migrate_*` も） |
+| 4（BYO のみ） | `src/infrastructure/auth/dpapi_secret_store.rs` | `SECRET_KEY_MY_SERVICE_CLIENT_SECRET` + `resolve_or_migrate_my_service_secret` |
+| 4（BYO のみ） | `src/presentation/dialogs/settings_dialog/panel_my_service.rs` | 専用資格情報パネル（`client_id`/`client_secret`。secret は DPAPI ストアで初期化） |
+| 4（BYO のみ） | `src/presentation/dialogs/settings_dialog.rs` | 適用時に secret を `DpapiSecretStore` へ `save`／空なら `clear` |
+| 4（BYO のみ） | `src/presentation/windows/main_window/app_messages.rs` | 設定適用後 `auth.update_config(for_my_service(...))` で実行中反映 |
+| 5 | `src/domain/virtual_path.rs` | バリアント + `is_my_service()` |
+| 5 | `src/domain/virtual_path/display.rs` | `to_canonical_url()` / `address_bar_path()` に case |
+| 5 | `src/domain/virtual_path/parser.rs` | `from_string` にスキーム分岐 |
+| 5 | `src/application/navigator/cloud_file_systems.rs` | 遅延生成 FS のスロット get/set |
+| 6 | `src/infrastructure/cloud_root_filesystem.rs` | `cloud_services()` に `CloudServiceSpec` を 1 件追加 |
+| 7 | `src/presentation/components/menu.rs` | ログイン/ログアウトのメニュー ID |
+| 7 | `src/presentation/command_handler/network.rs` | ログイン/ログアウトハンドラー（`run_login` へ委譲） |
+| 7 | `src/presentation/components/cloud_status_icons.rs` | ステータスバーのアイコン/接続状態 |
+| 8 | `assets/i18n/ja/nextfiler.ftl`, `en/nextfiler.ftl` | i18n 文字列 |
+| 8 | `assets/icons/`, `resources.rc` | SVG アイコンとリソース ID |
 
 ---
 
@@ -575,36 +597,55 @@ status-my-service-disconnected = MyService: Not connected
 | `address_bar_path()` | アドレスバー、ユーザー向け表示 | 人間が読める形式 |
 
 `to_canonical_url()` の形式はパース可能で一意でなければならないが、ユーザーが直接目にする必要はない。
-`address_bar_path()` は必ず人間が読める形式にする。
+`address_bar_path()` は必ず人間が読める形式にする（`gdrive://id:Name/…` のような形式をアドレスバーに
+出すとユーザーが混乱する）。
 
 ### URL ベース vs. ID チェーン方式
 
 | 方式 | 採用サービス | 特徴 |
 |------|------------|------|
-| URL ベース | SharePoint, OneDrive | API の URL がそのままパスになるため直感的。パーセントエンコードの扱いに注意。 |
-| ID チェーン | Google Drive | ファイル ID でパスを表現し、表示名を別途保持する。リネーム時に ID が変わらないため安定。 |
+| URL ベース | SharePoint, OneDrive, Dropbox | API の URL がそのままパスになるため直感的。パーセントエンコードの扱いに注意。 |
+| ID チェーン | Google Drive, Box | `(item_id, display_name)` のペアをルートから順に保持。ID ベースなのでリネームに強く、表示名を別途保持できる。 |
 
 Google Drive は `id:encodedName` の形式でルートからのチェーンを `gdrive://` スキームで表現する:
 
-```
-内部 (to_canonical_url):   gdrive://root:Google%20Drive/abc123:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%801
+```text
+内部 (to_canonical_url): gdrive://root:Google%20Drive/abc123:%E3%83%95%E3%82%A9%E3%83%AB%E3%83%801
 表示 (address_bar_path): Google Drive/フォルダ1
 ```
 
 SharePoint は API の URL をそのまま使用する:
 
-```
-内部 (to_canonical_url):   https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports
+```text
+内部 (to_canonical_url): https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports
 表示 (address_bar_path): https://contoso.sharepoint.com/sites/Team/Shared Documents/Reports
 ```
 
-ローカル（`file://`）/ アーカイブ（`archive://`）/ シェル（`shell://`）も同様に、正規 URL は `scheme://` 形式、`address_bar_path()` はネイティブ表記（`C:\...` 等）を返す。
+ローカル（`file://`）/ アーカイブ（`archive://`）/ シェル（`shell://`）も同様に、正規 URL は
+`scheme://` 形式、`address_bar_path()` はネイティブ表記（`C:\...` 等）を返す。
 
 ### 登録フォルダーと履歴の保存形式
 
-登録フォルダー（`src/domain/config.rs`）と履歴（`src/application/history_manager.rs`）は `to_canonical_url()` の形式で文字列として保存される。
-起動時に `VirtualPath` に復元するためのパーサーが `src/domain/virtual_path/parser.rs` にある。
-新しい `VirtualPath` バリアントを追加した場合は、このパーサーにも対応する case を追加すること。
+登録フォルダー（`src/domain/config.rs`）と履歴（`src/application/history_manager.rs`）は
+`to_canonical_url()` の形式で文字列として保存される。起動時に `VirtualPath` へ復元するパーサーが
+`src/domain/virtual_path/parser.rs` にある。新しい `VirtualPath` バリアントを追加したら、このパーサーにも
+case を追加すること。
+
+---
+
+## 前例
+
+新プロバイダー実装時に参照するとよい既存コード:
+
+| 前例 | 位置 | 何の実例か |
+|------|------|-----------|
+| `RestCloudFileSystem<P>` / `CloudProvider` | `infrastructure/rest_cloud_filesystem.rs` | 簡易REST クラスタの汎用本体と trait |
+| `GraphFileSystem<P>` / `GraphProvider` | `infrastructure/graph_filesystem.rs` | Graph 双子クラスタの汎用本体と trait |
+| `DropboxProvider` / `BoxProvider` / `GoogleDriveProvider` | 各 `*_filesystem/provider.rs` | 階層パス系 / フラット id 系の provider 実装 |
+| `oauth_token_provider.rs` | `infrastructure/auth/` | PKCE・client_secret・リダイレクトのサービス別分岐 |
+| `chunk_uploader.rs` | `infrastructure/` | 大容量アップロードの `ChunkUploadStrategy` 実装（Graph/GDrive/Box） |
+| `CloudServiceSpec` / `cloud_services()` | `infrastructure/cloud_root_filesystem.rs` | ツリー/一覧/有効判定の単一ソース定義 |
+| `CloudSchemeProvider` | `application/navigator/scheme_provider.rs` | 遅延生成クラウド FS のレジストリ登録 |
 
 ---
 
@@ -612,8 +653,11 @@ SharePoint は API の URL をそのまま使用する:
 
 1. `cargo check` — コンパイルエラーがないことを確認する。
 2. `cargo clippy -- -D warnings` — 警告がないことを確認する。
-3. アプリを起動してツリービューに新サービスの親ノードが表示されることを確認する。
-4. ログイン → ノード展開でサブフォルダーが表示されることを確認する。
-5. サブフォルダーを選択して、アドレスバーに人間が読める形式でパスが表示されることを確認する（ID や URL エンコード文字列が表示されないこと）。
-6. ログアウト → ステータスバーのアイコンが消えることを確認する。
-7. ログイン → ステータスバーのアイコンが表示されることを確認する。
+3. `cargo test` — provider 単体テスト（`*_filesystem/tests.rs`）が通ることを確認する。
+4. 設定で新サービスを `enabled = true` にし、アプリを起動してツリーの「クラウドドライブ」セクションに
+   親ノードが表示されることを確認する。
+5. ログイン → ノード展開でサブフォルダーが表示されることを確認する。
+6. サブフォルダーを選択して、アドレスバーに人間が読める形式でパスが表示されることを確認する
+   （ID や URL エンコード文字列が出ないこと）。
+7. ファイルの list / open / copy / move / delete / アップロードが動作することを確認する。
+8. ログアウト → ステータスバーのアイコンが消え、再ログインで表示されることを確認する。
