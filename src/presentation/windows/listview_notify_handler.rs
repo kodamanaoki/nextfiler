@@ -375,7 +375,7 @@ fn handle_onedrive_root_child_activated(state: &mut WindowState, window: HWND, i
 /// 呼び出し側はカレントが `pinned://`（[`utils::is_pinned_root`]）のときだけ呼ぶ。
 pub(crate) fn open_pinned_listing_item(state: &mut WindowState, window: HWND, item_path: &str) {
     // クラウドサービスルートのピンは cloud:// 一覧と同じ起動経路（ログイン確認付き）へ。
-    if crate::infrastructure::cloud_root_filesystem::service_svg_id(item_path).is_some() {
+    if crate::application::navigator::service_svg_id(item_path).is_some() {
         handle_cloud_root_child_activated(state, window, item_path);
         return;
     }

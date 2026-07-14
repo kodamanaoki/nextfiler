@@ -235,7 +235,7 @@ impl PaneController {
         };
         let mut targets: Vec<(usize, u16)> = Vec::new();
         lv.for_each_item(&mut |_i, stable_id, item| {
-            if let Some(res_id) = crate::infrastructure::cloud_root_filesystem::service_svg_id(
+            if let Some(res_id) = crate::application::navigator::service_svg_id(
                 &item.path.to_string_lossy(),
             ) {
                 targets.push((stable_id, res_id));
@@ -275,7 +275,7 @@ impl PaneController {
             lv.for_each_item(&mut |_i, stable_id, item| {
                 let path_str = item.path.to_string_lossy();
                 if is_cloud_section
-                    && crate::infrastructure::cloud_root_filesystem::service_svg_id(&path_str)
+                    && crate::application::navigator::service_svg_id(&path_str)
                         .is_some()
                 {
                     return;

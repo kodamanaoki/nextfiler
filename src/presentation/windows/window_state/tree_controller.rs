@@ -1756,7 +1756,7 @@ impl TreeController {
                         pin_path,
                     );
                     let (icon, resolved) =
-                        match crate::infrastructure::cloud_root_filesystem::service_svg_id(pin_path)
+                        match crate::application::navigator::service_svg_id(pin_path)
                         {
                             Some(res_id) => (tv.custom_icon_from_svg(res_id), true),
                             None if matches!(vpath, VirtualPath::Physical(_)) => (

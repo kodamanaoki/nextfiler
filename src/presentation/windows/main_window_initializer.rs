@@ -106,7 +106,7 @@ impl MainWindowInitializer {
                                 path,
                             );
                         let (icon, resolved) =
-                            match crate::infrastructure::cloud_root_filesystem::service_svg_id(path)
+                            match crate::application::navigator::service_svg_id(path)
                             {
                                 Some(res_id) => (load_cloud_icon(res_id), true),
                                 None if matches!(vpath, VirtualPath::Physical(_)) => {
@@ -180,7 +180,7 @@ impl MainWindowInitializer {
         // クラウドサービスの定義（ラベル/ルートパス/SVG/有効判定）は cloud:// の合成
         // リスティングと共有の単一ソース（cloud_services）から引く。
         let cloud_children: Vec<RootSpec> =
-            crate::infrastructure::cloud_root_filesystem::cloud_services()
+            crate::application::navigator::cloud_services()
                 .iter()
                 .filter(|svc| (svc.enabled)(&config))
                 .map(|svc| RootSpec {
