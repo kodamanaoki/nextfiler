@@ -33,6 +33,12 @@ pub(crate) async fn check_drive_response(
             .text()
             .await
             .unwrap_or_else(|e| format!("(failed to read body: {})", e));
+        // スコープ不足（制限付き `.../auth/drive` 未同意 or 旧トークンの狭いスコープ）は
+        // 403 + reason=ACCESS_TOKEN_SCOPE_INSUFFICIENT で返る。サイレントリフレッシュでは
+        // 解消しないため、生JSONではなく再ログイン（強制再同意）を促す専用エラーへ落とす。
+        if status.as_u16() == 403 && body.contains("ACCESS_TOKEN_SCOPE_INSUFFICIENT") {
+            return AppError::AuthorizationScopeInsufficient("Google Drive".to_string());
+        }
         AppError::GoogleDriveError(format!("{}: HTTP {} - {}", context, status, body))
     })
     .await
