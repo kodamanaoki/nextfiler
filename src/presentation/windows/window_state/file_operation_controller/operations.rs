@@ -422,10 +422,9 @@ impl FileOperationController {
                 LayoutController::restore_focus(state);
                 return;
             }
-            let target_dir = match vp {
-                crate::domain::virtual_path::VirtualPath::SharePoint { url } => PathBuf::from(url),
-                _ => vp.to_path_buf(),
-            };
+            // 宛先ディレクトリは FS 境界形（SharePoint=生 URL / Archive=internal_path /
+            // ID ベース=末尾 file_id / その他=正規 URL）へ落とす（#778 で一本化）。
+            let target_dir = vp.fs_boundary_path();
             Some((
                 target_dir,
                 state.ui.pane_manager.panes[target_index].get_current_fs(),
@@ -476,22 +475,8 @@ impl FileOperationController {
 
                 match dest_fs_result {
                     Ok(dest_fs) => {
-                        let target_dir = match vp {
-                            crate::domain::virtual_path::VirtualPath::Physical(p) => p,
-                            crate::domain::virtual_path::VirtualPath::SharePoint { url } => {
-                                PathBuf::from(url)
-                            }
-                            crate::domain::virtual_path::VirtualPath::Archive {
-                                internal_path,
-                                ..
-                            } => internal_path,
-                            // GD は不透明 file_id ベース。FS 境界では gdrive:// 正規 URL ではなく
-                            // 実 ID（末尾セグメント）を渡す必要がある。
-                            gd @ crate::domain::virtual_path::VirtualPath::GoogleDrive {
-                                ..
-                            } => gd.to_path_buf(),
-                            _ => PathBuf::from(dest_path_str),
-                        };
+                        // 宛先を FS 境界形へ落とす（GD/Box は末尾 file_id、SharePoint は生 URL 等）。#778 で一本化。
+                        let target_dir = vp.fs_boundary_path();
                         Some((target_dir, dest_fs))
                     }
                     Err(e) => {
@@ -1077,7 +1062,7 @@ impl FileOperationController {
                 .navigator
                 .resolve_fs(&vpath)
                 .ok()?;
-            return Some((vpath_to_dir(&vpath), dest_fs));
+            return Some((vpath.fs_boundary_path(), dest_fs));
         }
 
         // リストペインが対象か。
@@ -1104,7 +1089,7 @@ impl FileOperationController {
                     // フォルダ行の宛先は item.path（その FS ネイティブの識別子）を、現在パスと同じ
                     // VirtualPath→FS 境界変換で落とす。表示名から再構築すると、GD の `gdrive://{id}`
                     // のようにパスと表示名が乖離する FS で誤った親（名前を id 扱い）になるため。
-                    vpath_to_dir(&VirtualPath::from_string(&item.path.to_string_lossy()))
+                    VirtualPath::from_string(&item.path.to_string_lossy()).fs_boundary_path()
                 }
                 None => {
                     // 検索結果ロケーション（#482）は実体を持たないため余白へのドロップは拒否
@@ -1112,7 +1097,7 @@ impl FileOperationController {
                     if pane.get_current_path().is_search() {
                         return None;
                     }
-                    vpath_to_dir(pane.get_current_path())
+                    pane.get_current_path().fs_boundary_path()
                 }
             };
             return Some((target_dir, dest_fs));
@@ -1173,21 +1158,8 @@ impl FileOperationController {
 
         match dest_fs_result {
             Ok(dest_fs) => {
-                let target_dir = match vp {
-                    crate::domain::virtual_path::VirtualPath::Physical(p) => p,
-                    crate::domain::virtual_path::VirtualPath::SharePoint { url } => {
-                        PathBuf::from(url)
-                    }
-                    crate::domain::virtual_path::VirtualPath::Archive { internal_path, .. } => {
-                        internal_path
-                    }
-                    // GD は不透明 file_id ベース。FS 境界では gdrive:// 正規 URL ではなく
-                    // 実 ID（末尾セグメント）を渡す必要がある。
-                    gd @ crate::domain::virtual_path::VirtualPath::GoogleDrive { .. } => {
-                        gd.to_path_buf()
-                    }
-                    _ => PathBuf::from(dest_path_str),
-                };
+                // 宛先を FS 境界形へ落とす（GD/Box は末尾 file_id、SharePoint は生 URL 等）。#778 で一本化。
+                let target_dir = vp.fs_boundary_path();
 
                 if is_redundant_transfer(
                     is_same_filesystem(active_fs.as_ref(), dest_fs.as_ref()),
@@ -1397,21 +1369,8 @@ impl FileOperationController {
 
             match dest_fs_result {
                 Ok(dest_fs) => {
-                    let dest_path = match vp {
-                        crate::domain::virtual_path::VirtualPath::Physical(p) => p,
-                        crate::domain::virtual_path::VirtualPath::SharePoint { url } => {
-                            PathBuf::from(url)
-                        }
-                        crate::domain::virtual_path::VirtualPath::Archive {
-                            internal_path, ..
-                        } => internal_path,
-                        // GD は不透明 file_id ベース。FS 境界では gdrive:// 正規 URL ではなく
-                        // 実 ID（末尾セグメント）を渡す必要がある。
-                        gd @ crate::domain::virtual_path::VirtualPath::GoogleDrive { .. } => {
-                            gd.to_path_buf()
-                        }
-                        _ => PathBuf::from(dest_path_str),
-                    };
+                    // 宛先を FS 境界形へ落とす（GD/Box は末尾 file_id、SharePoint は生 URL 等）。#778 で一本化。
+                    let dest_path = vp.fs_boundary_path();
                     Self::with_job_manager(state, |fs| {
                         fs.request_extract_items(path, ctx.active_fs, dest_path, dest_fs)
                     });
@@ -1456,18 +1415,6 @@ impl FileOperationController {
         }
 
         Self::refresh_ui_after_op(state, window);
-    }
-}
-
-/// `VirtualPath` を FS 境界形のディレクトリパスへ変換する（`submit_transfer` の `target_dir` 規約）。
-/// Google Drive は不透明 file_id（末尾セグメント）を渡す必要があるため `to_path_buf` を使う。
-fn vpath_to_dir(vp: &VirtualPath) -> PathBuf {
-    match vp {
-        VirtualPath::Physical(p) => p.clone(),
-        VirtualPath::SharePoint { url } => PathBuf::from(url),
-        VirtualPath::Archive { internal_path, .. } => internal_path.clone(),
-        gd @ VirtualPath::GoogleDrive { .. } => gd.to_path_buf(),
-        other => other.to_path_buf(),
     }
 }
 
@@ -1524,18 +1471,6 @@ mod tests {
     #[test]
     fn common_parent_none_when_empty() {
         assert_eq!(common_parent(&[]), None);
-    }
-
-    #[test]
-    fn drop_folder_target_resolves_fs_native_id() {
-        // フォルダ行の宛先解決（resolve_drop_target の Some(i) 分岐）と同じ変換。
-        // ローカルは絶対パスがそのまま FS 境界パスになる。
-        let local = vpath_to_dir(&VirtualPath::from_string("C:\\foo\\bar"));
-        assert_eq!(local, PathBuf::from("C:\\foo\\bar"));
-
-        // Google Drive は item.path = gdrive://{id}。宛先は表示名ではなく実 file_id になる。
-        let gd = vpath_to_dir(&VirtualPath::from_string("gdrive://folder123"));
-        assert_eq!(gd, PathBuf::from("folder123"));
     }
 
     #[test]
