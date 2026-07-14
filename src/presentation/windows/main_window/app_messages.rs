@@ -669,11 +669,13 @@ pub unsafe fn handle(
         // （記述子 `enabled`）を突き合わせる（#779。5 バリアント個別 any() を排す）。
         {
             let item_map = &state.ui.tree_view_state.item_map;
-            let changed = crate::application::navigator::cloud_services().iter().any(|svc| {
-                let root = (svc.root_vpath)();
-                let present = item_map.values().any(|v| *v == root);
-                present != (svc.enabled)(&config)
-            });
+            let changed = crate::application::navigator::cloud_services()
+                .iter()
+                .any(|svc| {
+                    let root = (svc.root_vpath)();
+                    let present = item_map.values().any(|v| *v == root);
+                    present != (svc.enabled)(&config)
+                });
             if changed {
                 use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
                 MainWindowInitializer::rebuild_tree_roots(state);
