@@ -10,9 +10,9 @@ use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType,
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, ProgressInfo};
 use crate::domain::job_ui::ConflictResolver;
+use crate::domain::job_ui::OverwriteChoice;
 use crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
-use crate::domain::job_ui::OverwriteChoice;
 use crate::tests::mocks::FixedChoiceDelegate;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

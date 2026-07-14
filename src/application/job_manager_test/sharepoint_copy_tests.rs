@@ -4,9 +4,9 @@ use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, TokenStorage
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, ProgressInfo};
 use crate::domain::job_ui::ConflictResolver;
+use crate::domain::job_ui::OverwriteChoice;
 use crate::infrastructure::local_filesystem::LocalFileSystem;
 use crate::infrastructure::sharepoint_filesystem::SharePointFileSystem;
-use crate::domain::job_ui::OverwriteChoice;
 use crate::tests::mocks::FixedChoiceDelegate;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
