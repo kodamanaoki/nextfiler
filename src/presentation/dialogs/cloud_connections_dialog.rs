@@ -62,12 +62,9 @@ const ALL_CONTROL_IDS: [i32; 5] = [
 ];
 
 fn is_cloud_path(path: &str) -> bool {
-    matches!(
-        VirtualPath::from_string(path),
-        VirtualPath::SharePoint { .. }
-            | VirtualPath::OneDrive { .. }
-            | VirtualPath::GoogleDrive { .. }
-    )
+    // 「クラウドか」は VirtualPath の単一定義（#777）を使う。個別バリアント列挙だと
+    // Dropbox/Box を取りこぼす（かつては 3 バリアント限定で service_name が "other" に落ちた）。
+    VirtualPath::from_string(path).is_cloud()
 }
 
 fn service_name(path: &str) -> String {
@@ -75,6 +72,8 @@ fn service_name(path: &str) -> String {
         VirtualPath::SharePoint { .. } => crate::fl!("cloud-connections-service-sharepoint"),
         VirtualPath::OneDrive { .. } => crate::fl!("cloud-connections-service-onedrive"),
         VirtualPath::GoogleDrive { .. } => crate::fl!("cloud-connections-service-google-drive"),
+        VirtualPath::Dropbox { .. } => crate::fl!("cloud-connections-service-dropbox"),
+        VirtualPath::Box { .. } => crate::fl!("cloud-connections-service-box"),
         _ => crate::fl!("cloud-connections-service-other"),
     }
 }
@@ -370,12 +369,7 @@ impl DialogState {
             CloudConnectionEditDialog::show(window, self.h_font, None, None)
         {
             let vpath = VirtualPath::from_string(&new_path);
-            if !matches!(
-                &vpath,
-                VirtualPath::SharePoint { .. }
-                    | VirtualPath::OneDrive { .. }
-                    | VirtualPath::GoogleDrive { .. }
-            ) {
+            if !vpath.is_cloud() {
                 use crate::presentation::dialogs::dialog_helper::DialogHelper;
                 DialogHelper::show_error_message(
                     window,
@@ -411,12 +405,7 @@ impl DialogState {
             Some(initial_label),
         ) {
             let vpath = VirtualPath::from_string(&new_path);
-            if !matches!(
-                &vpath,
-                VirtualPath::SharePoint { .. }
-                    | VirtualPath::OneDrive { .. }
-                    | VirtualPath::GoogleDrive { .. }
-            ) {
+            if !vpath.is_cloud() {
                 use crate::presentation::dialogs::dialog_helper::DialogHelper;
                 DialogHelper::show_error_message(
                     window,
@@ -635,5 +624,44 @@ impl CloudConnectionsDialog {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_cloud_path, service_name};
+
+    // is_cloud_path / service_name が 5 クラウド全てを認識すること（#777 バグ回帰）。
+    // かつては 3 バリアント限定で Dropbox/Box を取りこぼし、service_name が "other" に落ちた。
+
+    #[test]
+    fn test_is_cloud_path_covers_all_five_services() {
+        assert!(is_cloud_path(
+            "https://contoso.sharepoint.com/sites/Team/Docs"
+        ));
+        assert!(is_cloud_path("https://onedrive.live.com/Documents"));
+        assert!(is_cloud_path("gdrive://root"));
+        assert!(is_cloud_path("https://www.dropbox.com/home/Work"));
+        assert!(is_cloud_path("box://0"));
+        // 非クラウド
+        assert!(!is_cloud_path(r"C:\Users\foo"));
+    }
+
+    #[test]
+    fn test_service_name_dropbox_and_box_not_other() {
+        let other = crate::fl!("cloud-connections-service-other");
+        // 以前 "other" に落ちていた Dropbox/Box が固有名になること。
+        assert_ne!(service_name("https://www.dropbox.com/home/Work"), other);
+        assert_ne!(service_name("box://0"), other);
+        assert_eq!(
+            service_name("https://www.dropbox.com/home/Work"),
+            crate::fl!("cloud-connections-service-dropbox")
+        );
+        assert_eq!(
+            service_name("box://0"),
+            crate::fl!("cloud-connections-service-box")
+        );
+        // 非クラウドは "other"。
+        assert_eq!(service_name(r"C:\Users\foo"), other);
     }
 }

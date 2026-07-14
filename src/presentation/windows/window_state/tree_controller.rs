@@ -154,19 +154,15 @@ impl TreeController {
 
             // クラウド配下は「クラウドドライブ」セクション見出し（cloud://, #656）も
             // 展開対象に含める（reverse 後に先頭＝最上位祖先になる）。
-            let is_cloud_path = matches!(
-                current_vpath,
-                VirtualPath::SharePoint { .. }
-                    | VirtualPath::OneDrive { .. }
-                    | VirtualPath::GoogleDrive { .. }
-                    | VirtualPath::Dropbox { .. }
-                    | VirtualPath::Box { .. }
-            ) || matches!(&current_vpath, VirtualPath::Physical(p) if {
-                let s = p.to_string_lossy();
-                s == SHAREPOINT_ROOT_PATH
-                    || s.starts_with(SHAREPOINT_SITE_PREFIX)
-                    || s == ONEDRIVE_ROOT_PATH
-            });
+            // 「クラウドか」は VirtualPath の単一定義（#777）へ寄せる。加えて疑似ルート
+            // （SharePoint ルート/サイト・OneDrive ルート）は Physical 表現なので併せて判定する。
+            let is_cloud_path = current_vpath.is_cloud()
+                || matches!(&current_vpath, VirtualPath::Physical(p) if {
+                    let s = p.to_string_lossy();
+                    s == SHAREPOINT_ROOT_PATH
+                        || s.starts_with(SHAREPOINT_SITE_PREFIX)
+                        || s == ONEDRIVE_ROOT_PATH
+                });
             if is_cloud_path {
                 paths_to_expand.push(VirtualPath::Physical(PathBuf::from("cloud://")));
             }
@@ -234,11 +230,11 @@ impl TreeController {
                 {
                     tv.expand_node(h_item);
                 }
-                // OneDrive/GD/Dropbox ルート/ドライブの展開は非同期のためリトライを設定する
+                // OneDrive/GD/Dropbox/Box ルート/ドライブの展開は非同期のためリトライを設定する。
+                // 「クラウドか」は単一定義（is_cloud, #777）へ寄せつつ、SharePoint は上で同期展開
+                // するため除外する（かつては Box が列挙漏れでリトライされずロード未完だった）。
                 if matches!(path, VirtualPath::Physical(p) if p.to_string_lossy() == ONEDRIVE_ROOT_PATH)
-                    || matches!(path, VirtualPath::OneDrive { .. })
-                    || matches!(path, VirtualPath::GoogleDrive { .. })
-                    || matches!(path, VirtualPath::Dropbox { .. })
+                    || (path.is_cloud() && !matches!(path, VirtualPath::SharePoint { .. }))
                 {
                     async_load_triggered = true;
                 }
@@ -1756,8 +1752,7 @@ impl TreeController {
                         pin_path,
                     );
                     let (icon, resolved) =
-                        match crate::infrastructure::cloud_root_filesystem::service_svg_id(pin_path)
-                        {
+                        match crate::application::navigator::service_svg_id(pin_path) {
                             Some(res_id) => (tv.custom_icon_from_svg(res_id), true),
                             None if matches!(vpath, VirtualPath::Physical(_)) => (
                                 crate::infrastructure::system_icon::get_file_icon_index(

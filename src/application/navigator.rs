@@ -3,14 +3,18 @@ mod filesystem_router;
 mod navigation_history;
 mod path_resolver;
 mod scheme_provider;
-mod section_spec;
+mod scheme_registry;
 mod sharing_url_resolver;
 
 pub use cloud_file_systems::CloudFileSystems;
 pub use filesystem_router::FileSystemRouter;
 pub use navigation_history::NavigationHistory;
 pub use path_resolver::PathResolver;
-pub use section_spec::{SectionSpec, is_section_root, section_spec_for, section_specs};
+pub use scheme_registry::{
+    CloudServiceSpec, SchemeDescriptor, SchemeKind, SectionSpec, build_cloud_children,
+    cloud_services, descriptor_for, is_section_root, root_vpath_for, scheme_descriptors,
+    section_spec_for, section_specs, service_svg_id,
+};
 pub use sharing_url_resolver::SharingUrlResolver;
 
 use crate::application::auth_services::AuthServices;

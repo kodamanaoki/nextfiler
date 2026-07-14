@@ -505,9 +505,10 @@ pub unsafe fn handle(
                 // GD ルートノードの子ロードとペインナビゲーション
                 {
                     use crate::domain::virtual_path::VirtualPath;
-                    let gd_root = VirtualPath::GoogleDrive {
-                        segments: vec![("root".into(), "Google Drive".into())],
-                    };
+                    // ルート VirtualPath は統合スキームレジストリの単一ソースから引く（#777、
+                    // 手書き再構築による二重管理を解消）。
+                    let gd_root = crate::application::navigator::root_vpath_for("gdrive://root")
+                        .expect("gdrive root descriptor is registered");
                     if let Some(h_gd) =
                         TreeController::find_tree_item_by_virtual_path(state, &gd_root)
                     {
@@ -563,8 +564,12 @@ pub unsafe fn handle(
                     .pending_cloud_nav
                     .take()
                     .filter(|p| p.is_dropbox())
-                    .unwrap_or(crate::domain::virtual_path::VirtualPath::Dropbox {
-                        url: "https://www.dropbox.com/home".to_string(),
+                    // ルート VirtualPath は統合スキームレジストリの単一ソースから引く（#777）。
+                    .unwrap_or_else(|| {
+                        crate::application::navigator::root_vpath_for(
+                            "https://www.dropbox.com/home",
+                        )
+                        .expect("dropbox root descriptor is registered")
                     });
                 let active_idx = state.ui.pane_manager.active_pane_index;
                 // 描画・ツリー同期は handle_list_dir_complete に集約。
@@ -602,9 +607,9 @@ pub unsafe fn handle(
                 // Box ルートノードの子ロードとペインナビゲーション
                 {
                     use crate::domain::virtual_path::VirtualPath;
-                    let box_root = VirtualPath::Box {
-                        segments: vec![("0".into(), "Box".into())],
-                    };
+                    // ルート VirtualPath は統合スキームレジストリの単一ソースから引く（#777）。
+                    let box_root = crate::application::navigator::root_vpath_for("box://0")
+                        .expect("box root descriptor is registered");
                     if let Some(h_box) =
                         TreeController::find_tree_item_by_virtual_path(state, &box_root)
                     {

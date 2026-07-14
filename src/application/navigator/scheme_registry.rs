@@ -1,0 +1,533 @@
+//! 統合スキームレジストリ（#777, 親 #743 P1）。
+//!
+//! セクション疑似ルート（`drives://` / `cloud://` / `pinned://`）とクラウドサービス
+//! （SharePoint / OneDrive / Google Drive / Dropbox / Box）の記述子を **単一のテーブル**
+//! [`scheme_descriptors`] に集約する。以前は `SectionSpec`（application）と
+//! `CloudServiceSpec`（infrastructure）に二重管理され、「クラウドか」「セクションか」の
+//! 判定や表示名・アイコン・有効判定・ルート VirtualPath がこの 2 定義と各所の手書き
+//! `matches!` に散在していた（定義が食い違い、Dropbox/Box の取りこぼしを生んでいた）。
+//!
+//! 本テーブルを単一ソースとし、既存の [`SectionSpec`] / [`CloudServiceSpec`] は
+//! **このテーブルからの射影ビュー**に降格する（公開シグネチャ・フィールド名は不変で、
+//! 呼び出し側は無変更）。ケイパビリティ列（`is_cloud` / `is_section` / `id_based` /
+//! `requires_login`）は後続 P2〜P4（#743）で消費側を寄せるための枠。
+//!
+//! 層配置: FS 構築（`make_fs`）と i18n を含むため pure domain には置けず、`section_spec`
+//! と同じ application 層に置く。`VirtualPath` 側は domain の純粋判別子
+//! （`is_cloud` / `service_type` / `is_id_based`, #777）を持つ二層構成。
+
+use super::CloudFileSystems;
+use crate::domain::FileSystem;
+use crate::domain::auth::ServiceType;
+use crate::domain::config::{AppConfig, ConfigStore};
+use crate::domain::file_system::{FileItem, FileType};
+use crate::domain::virtual_path::VirtualPath;
+use crate::infrastructure::cloud_root_filesystem::CLOUD_ROOT_PATH;
+use crate::infrastructure::drives_root_filesystem::{DRIVES_ROOT_PATH, build_drives_children};
+use crate::infrastructure::pinned_root_filesystem::{PINNED_ROOT_PATH, build_pinned_children};
+use crate::infrastructure::section_root_filesystem::SectionRootFileSystem;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// ローカル FS とクラウド FS 保管庫から、セクションの読み取り専用疑似 FS を構築する
+/// ファクトリ。ルート解決（`FileSystemRouter`）とツリー展開（`tree_controller`）が
+/// 同じ依存から呼ぶ。
+pub type MakeSectionFs = fn(&Arc<dyn FileSystem>, &Arc<CloudFileSystems>) -> Arc<dyn FileSystem>;
+
+/// スキーム記述子の種別。セクション見出し（疑似ルート）かクラウドサービスか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemeKind {
+    /// セクション見出し（`drives://` / `cloud://` / `pinned://`）。実 FS を持たない合成ビュー。
+    Section,
+    /// クラウドサービスのルート（SharePoint / OneDrive / Google Drive / Dropbox / Box）。
+    Cloud,
+}
+
+/// スキーム（セクション／クラウド）1 件の統合記述子。単一ソース [`scheme_descriptors`] の要素。
+///
+/// セクション固有列（`make_fs`）とクラウド固有列（`svg_res_id` / `root_vpath` / `enabled`）は
+/// 該当しない種別では `None`。ケイパビリティ列は消費側集約（P2〜P4）のための枠。
+pub struct SchemeDescriptor {
+    /// 自ルートの照合キー（`"drives://"` / `"gdrive://root"` 等）。判定・生成の単一キー。
+    pub root_path: &'static str,
+    /// 見出し／サービスのローカライズ表示名（ツリー見出し・タブ名・履歴表示の単一ソース）。
+    pub display_name: fn() -> String,
+    /// 種別（セクション／クラウド）。
+    pub kind: SchemeKind,
+    /// クラウドの認証サービス種別（セクション・種別非依存は `None`）。
+    /// OneDrive ルートは personal/business を含む合成ルートのため `None`（実 personal/business の
+    /// 判別は個々の `VirtualPath::service_type()` が URL で行う, #777）。
+    pub service_type: Option<ServiceType>,
+    /// ツリー/一覧アイコンの SVG リソース ID（クラウドのみ、resources.rc）。
+    pub svg_res_id: Option<u16>,
+    /// ルート VirtualPath（クラウドのみ。表示名付きセグメント等、`from_string` に頼らない正規形）。
+    pub root_vpath: Option<fn() -> VirtualPath>,
+    /// 設定上有効か（クラウドのみ。#639、未設定は無効）。
+    pub enabled: Option<fn(&AppConfig) -> bool>,
+    /// 疑似 FS を構築するファクトリ（セクションのみ）。構成は随時変わるため解決のたび構築する。
+    pub make_fs: Option<MakeSectionFs>,
+
+    // ─── ケイパビリティ枠（#777、P2〜P4 で消費側を寄せる）────────────────────
+    /// クラウドストレージか（`VirtualPath::is_cloud()` と対応）。
+    pub is_cloud: bool,
+    /// セクション見出し（疑似ルート）か。
+    pub is_section: bool,
+    /// 不透明 ID ベース（Google Drive / Box。`VirtualPath::is_id_based()` と対応）。
+    pub id_based: bool,
+    /// 表示に対話的ログインを要するか（クラウドは全て要ログイン）。
+    pub requires_login: bool,
+}
+
+/// セクション見出し（表示順: ピン留め→ドライブ→クラウドドライブ）＋クラウドサービス
+/// （SharePoint→OneDrive→Google Drive→Dropbox→Box）の統合定義列。**唯一の記述子ソース**。
+///
+/// スキーム／サービスの追加・変更はここ 1 箇所で完結する（ルート解決・ツリー展開・見出し名・
+/// アイコン・有効判定・ルート VirtualPath・ケイパビリティが揃う）。
+pub fn scheme_descriptors() -> Vec<SchemeDescriptor> {
+    vec![
+        // ─── セクション見出し（疑似ルート）───────────────────────────────
+        SchemeDescriptor {
+            root_path: PINNED_ROOT_PATH,
+            display_name: || crate::fl!("tree-section-pinned"),
+            kind: SchemeKind::Section,
+            service_type: None,
+            svg_res_id: None,
+            root_vpath: None,
+            enabled: None,
+            make_fs: Some(|_local_fs, cloud_fs| {
+                let manager = cloud_fs.pinned_folder_manager();
+                Arc::new(SectionRootFileSystem::new(
+                    PINNED_ROOT_PATH,
+                    || crate::fl!("tree-section-pinned"),
+                    Box::new(move || build_pinned_children(&manager)),
+                ))
+            }),
+            is_cloud: false,
+            is_section: true,
+            id_based: false,
+            requires_login: false,
+        },
+        SchemeDescriptor {
+            root_path: DRIVES_ROOT_PATH,
+            display_name: || crate::fl!("tree-section-drives"),
+            kind: SchemeKind::Section,
+            service_type: None,
+            svg_res_id: None,
+            root_vpath: None,
+            enabled: None,
+            make_fs: Some(|local_fs, _cloud_fs| {
+                let local_fs = local_fs.clone();
+                Arc::new(SectionRootFileSystem::new(
+                    DRIVES_ROOT_PATH,
+                    || crate::fl!("tree-section-drives"),
+                    Box::new(move || build_drives_children(&local_fs)),
+                ))
+            }),
+            is_cloud: false,
+            is_section: true,
+            id_based: false,
+            requires_login: false,
+        },
+        SchemeDescriptor {
+            root_path: CLOUD_ROOT_PATH,
+            display_name: || crate::fl!("tree-section-cloud"),
+            kind: SchemeKind::Section,
+            service_type: None,
+            svg_res_id: None,
+            root_vpath: None,
+            enabled: None,
+            make_fs: Some(|_local_fs, cloud_fs| {
+                let config_store = cloud_fs.config_store();
+                Arc::new(SectionRootFileSystem::new(
+                    CLOUD_ROOT_PATH,
+                    || crate::fl!("tree-section-cloud"),
+                    Box::new(move || build_cloud_children(&config_store)),
+                ))
+            }),
+            is_cloud: false,
+            is_section: true,
+            id_based: false,
+            requires_login: false,
+        },
+        // ─── クラウドサービス ───────────────────────────────────────────
+        SchemeDescriptor {
+            root_path: crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH,
+            display_name: || crate::fl!("tree-sharepoint"),
+            kind: SchemeKind::Cloud,
+            service_type: Some(ServiceType::SharePoint),
+            svg_res_id: Some(107),
+            root_vpath: Some(|| {
+                VirtualPath::Physical(PathBuf::from(
+                    crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH,
+                ))
+            }),
+            enabled: Some(AppConfig::sharepoint_enabled),
+            make_fs: None,
+            is_cloud: true,
+            is_section: false,
+            id_based: false,
+            requires_login: true,
+        },
+        SchemeDescriptor {
+            root_path: crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH,
+            display_name: || crate::fl!("tree-onedrive"),
+            kind: SchemeKind::Cloud,
+            // OneDrive ルートは personal/business 双方の入口を含む合成ルートのため単一種別に
+            // 定まらない（実 personal/business は VirtualPath::service_type() が URL で判別）。
+            service_type: None,
+            svg_res_id: Some(108),
+            root_vpath: Some(|| {
+                VirtualPath::Physical(PathBuf::from(
+                    crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH,
+                ))
+            }),
+            enabled: Some(AppConfig::onedrive_enabled),
+            make_fs: None,
+            is_cloud: true,
+            is_section: false,
+            id_based: false,
+            requires_login: true,
+        },
+        SchemeDescriptor {
+            root_path: "gdrive://root",
+            display_name: || crate::fl!("tree-google-drive"),
+            kind: SchemeKind::Cloud,
+            service_type: Some(ServiceType::GoogleDrive),
+            svg_res_id: Some(109),
+            root_vpath: Some(|| VirtualPath::GoogleDrive {
+                segments: vec![("root".into(), "Google Drive".into())],
+            }),
+            enabled: Some(AppConfig::google_drive_enabled),
+            make_fs: None,
+            is_cloud: true,
+            is_section: false,
+            id_based: true,
+            requires_login: true,
+        },
+        SchemeDescriptor {
+            root_path: "https://www.dropbox.com/home",
+            display_name: || crate::fl!("tree-dropbox"),
+            kind: SchemeKind::Cloud,
+            service_type: Some(ServiceType::Dropbox),
+            svg_res_id: Some(111),
+            root_vpath: Some(|| VirtualPath::Dropbox {
+                url: "https://www.dropbox.com/home".to_string(),
+            }),
+            enabled: Some(AppConfig::dropbox_enabled),
+            make_fs: None,
+            is_cloud: true,
+            is_section: false,
+            id_based: false,
+            requires_login: true,
+        },
+        SchemeDescriptor {
+            root_path: "box://0",
+            display_name: || crate::fl!("tree-box"),
+            kind: SchemeKind::Cloud,
+            service_type: Some(ServiceType::Box),
+            svg_res_id: Some(112),
+            root_vpath: Some(|| VirtualPath::Box {
+                segments: vec![("0".into(), "Box".into())],
+            }),
+            enabled: Some(AppConfig::box_enabled),
+            make_fs: None,
+            is_cloud: true,
+            is_section: false,
+            id_based: true,
+            requires_login: true,
+        },
+    ]
+}
+
+/// パス文字列に対応する統合記述子を返す（該当なしは `None`）。
+pub fn descriptor_for(path: &str) -> Option<SchemeDescriptor> {
+    scheme_descriptors()
+        .into_iter()
+        .find(|d| d.root_path == path)
+}
+
+/// ルートパス文字列に対応する正規ルート VirtualPath を返す（クラウドのみ、該当なしは `None`）。
+///
+/// ログイン成功後のルートナビゲーション（`app_messages`）が、`GoogleDrive { segments: ... }`
+/// 等を手書き再構築せずここから引くための単一ソース（二重管理の解消, #777）。
+pub fn root_vpath_for(path: &str) -> Option<VirtualPath> {
+    descriptor_for(path).and_then(|d| d.root_vpath).map(|f| f())
+}
+
+// ─── セクション射影ビュー（旧 `SectionSpec`。呼び出し側無変更）────────────────
+
+/// セクション疑似ルート 1 件の定義（統合テーブルからの射影ビュー）。
+pub struct SectionSpec {
+    /// 自ルートの疑似パス（"drives://" 等）。判定・生成の照合キー。
+    pub root_path: &'static str,
+    /// 見出しのローカライズ表示名（ツリー見出し・タブ名・履歴表示の単一ソース）。
+    pub display_name: fn() -> String,
+    /// 疑似 FS を構築する。構成（ドライブ/有効サービス/ピン）は随時変わり得るため、
+    /// 解決のたびに毎回構築する。
+    pub make_fs: MakeSectionFs,
+}
+
+impl SectionSpec {
+    fn from_descriptor(d: &SchemeDescriptor) -> Option<Self> {
+        if d.kind != SchemeKind::Section {
+            return None;
+        }
+        Some(Self {
+            root_path: d.root_path,
+            display_name: d.display_name,
+            make_fs: d.make_fs.expect("section descriptor always has make_fs"),
+        })
+    }
+}
+
+/// セクション見出しの定義列（統合テーブルの Section エントリを表示順のまま射影）。
+pub fn section_specs() -> Vec<SectionSpec> {
+    scheme_descriptors()
+        .iter()
+        .filter_map(SectionSpec::from_descriptor)
+        .collect()
+}
+
+/// パス文字列に対応するセクション定義を返す（該当なしは `None`）。
+pub fn section_spec_for(path: &str) -> Option<SectionSpec> {
+    scheme_descriptors()
+        .iter()
+        .filter(|d| d.root_path == path)
+        .find_map(SectionSpec::from_descriptor)
+}
+
+/// パス文字列がいずれかのセクション見出しか。
+pub fn is_section_root(path: &str) -> bool {
+    scheme_descriptors()
+        .iter()
+        .any(|d| d.is_section && d.root_path == path)
+}
+
+// ─── クラウド射影ビュー（旧 `CloudServiceSpec`。呼び出し側無変更）──────────────
+
+/// クラウドサービス 1 件の定義（統合テーブルからの射影ビュー、#656）。
+///
+/// ツリーのクラウドセクション子（`build_tree_roots`）・`cloud://` の合成リスティング・
+/// 一覧アイコン適用が、ラベル/ルートパス/SVG/有効判定/ルート VirtualPath を
+/// この単一ソースから引く（サービス追加・変更は統合テーブル 1 箇所で完結する）。
+pub struct CloudServiceSpec {
+    /// ローカライズ済み表示ラベル。
+    pub label: fn() -> String,
+    /// ルートロケーション文字列（`FileItem.path` に載せる形）。
+    pub root_path: &'static str,
+    /// ツリー/一覧アイコンの SVG リソース ID（resources.rc）。
+    pub svg_res_id: u16,
+    /// ルート VirtualPath（表示名付きセグメント等、`from_string` に頼らない正規形）。
+    pub root_vpath: fn() -> VirtualPath,
+    /// 設定上有効か（#639。未設定は無効）。
+    pub enabled: fn(&AppConfig) -> bool,
+}
+
+impl CloudServiceSpec {
+    fn from_descriptor(d: &SchemeDescriptor) -> Option<Self> {
+        if d.kind != SchemeKind::Cloud {
+            return None;
+        }
+        Some(Self {
+            label: d.display_name,
+            root_path: d.root_path,
+            svg_res_id: d
+                .svg_res_id
+                .expect("cloud descriptor always has svg_res_id"),
+            root_vpath: d
+                .root_vpath
+                .expect("cloud descriptor always has root_vpath"),
+            enabled: d.enabled.expect("cloud descriptor always has enabled"),
+        })
+    }
+}
+
+/// 表示順（SharePoint→OneDrive→Google Drive→Dropbox→Box）のクラウド定義列
+/// （統合テーブルの Cloud エントリを射影）。
+pub fn cloud_services() -> Vec<CloudServiceSpec> {
+    scheme_descriptors()
+        .iter()
+        .filter_map(CloudServiceSpec::from_descriptor)
+        .collect()
+}
+
+/// `cloud://` 一覧の項目パス → サービス SVG リソース ID（該当なしは `None`）。
+/// これらのルートパスは `cloud://` の合成リスティングにのみ項目として現れる。
+pub fn service_svg_id(path: &str) -> Option<u16> {
+    cloud_services()
+        .iter()
+        .find(|s| s.root_path == path)
+        .map(|s| s.svg_res_id)
+}
+
+/// 「クラウドドライブ」セクション（`cloud://`）直下の項目を構築する（#656 / #664）。
+///
+/// 設定で有効なクラウドサービスのルートを [`cloud_services`] の定義順（#639、
+/// 未設定は無効扱い）で列挙する。統合疑似 FS
+/// [`SectionRootFileSystem`](crate::infrastructure::section_root_filesystem) へ
+/// クロージャで注入される。
+pub fn build_cloud_children(config_store: &Option<Arc<dyn ConfigStore>>) -> Vec<FileItem> {
+    let config = config_store
+        .as_ref()
+        .map(|repo| repo.load())
+        .unwrap_or_default();
+
+    cloud_services()
+        .iter()
+        .filter(|svc| (svc.enabled)(&config))
+        .map(|svc| {
+            FileItem::new(
+                (svc.label)(),
+                PathBuf::from(svc.root_path),
+                FileType::Directory,
+                0,
+                None,
+                0,
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::config::{BoxConfig, SharePointConfig};
+
+    // ─── セクション射影 ─────────────────────────────────────────────────
+
+    #[test]
+    fn test_lookup_matches_known_section_roots() {
+        assert!(is_section_root("pinned://"));
+        assert!(is_section_root("drives://"));
+        assert!(is_section_root("cloud://"));
+        assert!(!is_section_root("C:\\"));
+        assert!(!is_section_root("gdrive://root"));
+    }
+
+    #[test]
+    fn test_section_spec_for_returns_matching_display_name() {
+        let spec = section_spec_for("drives://").expect("drives is a section root");
+        assert_eq!(spec.root_path, "drives://");
+        assert!(!(spec.display_name)().is_empty());
+        assert!(section_spec_for("C:\\").is_none());
+    }
+
+    #[test]
+    fn test_section_specs_are_three() {
+        assert_eq!(section_specs().len(), 3);
+    }
+
+    // ─── クラウド射影 ───────────────────────────────────────────────────
+
+    #[test]
+    fn test_cloud_services_are_five_in_order() {
+        let roots: Vec<_> = cloud_services().iter().map(|s| s.root_path).collect();
+        assert_eq!(
+            roots,
+            vec![
+                "sharepoint-root://",
+                "onedrive-root://",
+                "gdrive://root",
+                "https://www.dropbox.com/home",
+                "box://0",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_service_svg_id_lookup() {
+        assert_eq!(service_svg_id("gdrive://root"), Some(109));
+        assert_eq!(service_svg_id("box://0"), Some(112));
+        assert_eq!(service_svg_id("C:\\"), None);
+        // セクションルートはクラウドサービスではないため None。
+        assert_eq!(service_svg_id("cloud://"), None);
+    }
+
+    struct FixedConfigStore(AppConfig);
+
+    impl ConfigStore for FixedConfigStore {
+        fn load(&self) -> AppConfig {
+            self.0.clone()
+        }
+        fn save(&self, _config: &AppConfig) -> Result<(), Box<dyn std::error::Error>> {
+            Ok(())
+        }
+    }
+
+    fn paths(items: &[FileItem]) -> Vec<String> {
+        items
+            .iter()
+            .map(|i| i.path.to_string_lossy().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_build_cloud_children_no_store_lists_nothing() {
+        assert!(build_cloud_children(&None).is_empty());
+    }
+
+    #[test]
+    fn test_build_cloud_children_lists_only_enabled_services() {
+        let config = AppConfig {
+            sharepoint: Some(SharePointConfig {
+                enabled: Some(true),
+                ..Default::default()
+            }),
+            box_storage: Some(BoxConfig {
+                enabled: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let store: Option<Arc<dyn ConfigStore>> = Some(Arc::new(FixedConfigStore(config)));
+        let items = build_cloud_children(&store);
+        assert_eq!(paths(&items), vec!["sharepoint-root://", "box://0"]);
+    }
+
+    #[test]
+    fn test_build_cloud_children_all_disabled_is_empty() {
+        let store: Option<Arc<dyn ConfigStore>> =
+            Some(Arc::new(FixedConfigStore(AppConfig::default())));
+        assert!(build_cloud_children(&store).is_empty());
+    }
+
+    // ─── 統合テーブル・ケイパビリティ ───────────────────────────────────
+
+    #[test]
+    fn test_descriptor_capabilities_are_consistent() {
+        for d in scheme_descriptors() {
+            // kind とケイパビリティフラグが整合する。
+            assert_eq!(
+                d.is_section,
+                d.kind == SchemeKind::Section,
+                "{}",
+                d.root_path
+            );
+            assert_eq!(d.is_cloud, d.kind == SchemeKind::Cloud, "{}", d.root_path);
+            match d.kind {
+                SchemeKind::Section => {
+                    assert!(d.make_fs.is_some(), "{}", d.root_path);
+                    assert!(d.svg_res_id.is_none(), "{}", d.root_path);
+                    assert!(!d.requires_login, "{}", d.root_path);
+                }
+                SchemeKind::Cloud => {
+                    assert!(d.make_fs.is_none(), "{}", d.root_path);
+                    assert!(d.svg_res_id.is_some(), "{}", d.root_path);
+                    assert!(d.root_vpath.is_some(), "{}", d.root_path);
+                    assert!(d.enabled.is_some(), "{}", d.root_path);
+                    assert!(d.requires_login, "{}", d.root_path);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_id_based_only_gdrive_and_box() {
+        let id_based: Vec<_> = scheme_descriptors()
+            .into_iter()
+            .filter(|d| d.id_based)
+            .map(|d| d.root_path)
+            .collect();
+        assert_eq!(id_based, vec!["gdrive://root", "box://0"]);
+    }
+}
