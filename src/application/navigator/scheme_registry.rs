@@ -254,6 +254,41 @@ pub fn root_vpath_for(path: &str) -> Option<VirtualPath> {
     descriptor_for(path).and_then(|d| d.root_vpath).map(|f| f())
 }
 
+/// クラウド認証サービス種別に対応する統合記述子を返す（非クラウド・未登録は `None`）。
+///
+/// OneDrive ルートは personal/business を含む合成ルートで `service_type: None` のため、
+/// `OneDrivePersonal` / `OneDriveBusiness` を渡しても引けない点に注意（表示ラベルが要る場合は
+/// [`service_display_label`] を使う）。ログイン成功後処理（`app_messages`）が `service_type`
+/// からルート VirtualPath や `id_based` を引くための入口（#779）。
+pub fn descriptor_for_service(service: ServiceType) -> Option<SchemeDescriptor> {
+    scheme_descriptors()
+        .into_iter()
+        .find(|d| d.service_type == Some(service))
+}
+
+/// クラウド認証サービス種別に対応する表示ラベル（統合テーブルの `display_name`）を返す。
+///
+/// OneDrive Personal/Business は合成 OneDrive ルート記述子（`service_type: None`）のラベルへ
+/// 集約する。それ以外は `service_type` 一致で引く。非クラウドは `None`。
+/// クラウド接続ダイアログの `service_name`（旧・バリアント個別 match）の単一置換先（#779）。
+pub fn service_display_label(service: ServiceType) -> Option<String> {
+    // OneDrive の 2 種別は合成ルート記述子へ正規化する（記述子側は service_type=None のため
+    // service_type 一致では引けない）。ルートパスで対応付ける。
+    let onedrive_root = matches!(
+        service,
+        ServiceType::OneDrivePersonal | ServiceType::OneDriveBusiness
+    )
+    .then_some(crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH);
+    scheme_descriptors()
+        .iter()
+        .find(|d| {
+            d.is_cloud
+                && (d.service_type == Some(service)
+                    || onedrive_root.is_some_and(|r| d.root_path == r))
+        })
+        .map(|d| (d.display_name)())
+}
+
 // ─── セクション射影ビュー（旧 `SectionSpec`。呼び出し側無変更）────────────────
 
 /// セクション疑似ルート 1 件の定義（統合テーブルからの射影ビュー）。
@@ -519,6 +554,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_descriptor_for_service_maps_single_service_clouds() {
+        // service_type を持つ 4 サービスは 1:1 で記述子へ引ける。
+        assert_eq!(
+            descriptor_for_service(ServiceType::GoogleDrive)
+                .expect("gdrive registered")
+                .root_path,
+            "gdrive://root"
+        );
+        assert_eq!(
+            descriptor_for_service(ServiceType::Box)
+                .expect("box registered")
+                .root_path,
+            "box://0"
+        );
+        assert_eq!(
+            descriptor_for_service(ServiceType::Dropbox)
+                .expect("dropbox registered")
+                .root_path,
+            "https://www.dropbox.com/home"
+        );
+        assert_eq!(
+            descriptor_for_service(ServiceType::SharePoint)
+                .expect("sharepoint registered")
+                .root_path,
+            "sharepoint-root://"
+        );
+        // OneDrive ルートは合成（service_type=None）のため service_type からは引けない。
+        assert!(descriptor_for_service(ServiceType::OneDrivePersonal).is_none());
+        assert!(descriptor_for_service(ServiceType::OneDriveBusiness).is_none());
+    }
+
+    #[test]
+    fn test_service_display_label_folds_onedrive() {
+        // fl! はテスト環境ではキー文字列を返す（i18n 未ロード）。表示名の単一ソースが
+        // tree-* ラベルであることを確認する。
+        assert_eq!(
+            service_display_label(ServiceType::GoogleDrive).as_deref(),
+            Some("tree-google-drive")
+        );
+        assert_eq!(
+            service_display_label(ServiceType::Box).as_deref(),
+            Some("tree-box")
+        );
+        // OneDrive personal/business は合成 OneDrive 記述子のラベルへ集約する。
+        assert_eq!(
+            service_display_label(ServiceType::OneDrivePersonal).as_deref(),
+            Some("tree-onedrive")
+        );
+        assert_eq!(
+            service_display_label(ServiceType::OneDriveBusiness).as_deref(),
+            Some("tree-onedrive")
+        );
     }
 
     #[test]

@@ -68,14 +68,13 @@ fn is_cloud_path(path: &str) -> bool {
 }
 
 fn service_name(path: &str) -> String {
-    match VirtualPath::from_string(path) {
-        VirtualPath::SharePoint { .. } => crate::fl!("cloud-connections-service-sharepoint"),
-        VirtualPath::OneDrive { .. } => crate::fl!("cloud-connections-service-onedrive"),
-        VirtualPath::GoogleDrive { .. } => crate::fl!("cloud-connections-service-google-drive"),
-        VirtualPath::Dropbox { .. } => crate::fl!("cloud-connections-service-dropbox"),
-        VirtualPath::Box { .. } => crate::fl!("cloud-connections-service-box"),
-        _ => crate::fl!("cloud-connections-service-other"),
-    }
+    // サービス表示名は統合スキームレジストリの単一ソース（`display_name`）から引く（#779）。
+    // バリアント個別 match を廃し、サービス追加はレジストリ 1 定義で波及する。非クラウドは
+    // `_other`（`cloud_entries` で事前に is_cloud 濾過されるため実質フォールバック）。
+    VirtualPath::from_string(path)
+        .service_type()
+        .and_then(crate::application::navigator::service_display_label)
+        .unwrap_or_else(|| crate::fl!("cloud-connections-service-other"))
 }
 
 /// Google Drive パスを web URL 形式に変換する。その他のパスはそのまま返す。
@@ -653,14 +652,13 @@ mod tests {
         // 以前 "other" に落ちていた Dropbox/Box が固有名になること。
         assert_ne!(service_name("https://www.dropbox.com/home/Work"), other);
         assert_ne!(service_name("box://0"), other);
+        // 表示名は統合スキームレジストリの単一ソース（`tree-*` ラベル。旧
+        // `cloud-connections-service-*` と同一テキスト）から引く（#779）。
         assert_eq!(
             service_name("https://www.dropbox.com/home/Work"),
-            crate::fl!("cloud-connections-service-dropbox")
+            crate::fl!("tree-dropbox")
         );
-        assert_eq!(
-            service_name("box://0"),
-            crate::fl!("cloud-connections-service-box")
-        );
+        assert_eq!(service_name("box://0"), crate::fl!("tree-box"));
         // 非クラウドは "other"。
         assert_eq!(service_name(r"C:\Users\foo"), other);
     }

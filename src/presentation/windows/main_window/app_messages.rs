@@ -33,6 +33,29 @@ fn service_refresh_timer_id(service: ServiceType) -> usize {
     }
 }
 
+/// サービス種別に対応するバックグラウンドトークン更新タイマーを起動する（#779）。
+///
+/// タイマー ID は [`service_refresh_timer_id`]、間隔は `TOKEN_REFRESH_INTERVAL` から導出し、
+/// 起動ログも含めてここへ集約する。各ログイン成功ハンドラの重複した `SetTimer` 呼び出しを畳む。
+///
+/// # Safety
+/// Win32 `SetTimer` を呼ぶため unsafe。
+unsafe fn start_token_refresh_timer(hwnd: HWND, service: ServiceType) {
+    let interval = crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
+    let _ = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::SetTimer(
+            Some(hwnd),
+            service_refresh_timer_id(service),
+            interval,
+            None,
+        )
+    };
+    log::info!(
+        "{} token refresh timer started after login",
+        service_log_label(service)
+    );
+}
+
 /// サービス種別に対応するクラウド FS ハンドルをクリアする。
 /// SharePoint と OneDrive for Business は認証を共有するため、SharePoint 失敗時は両方クリアする。
 fn clear_service_fs(state: &mut WindowState, service: ServiceType) {
@@ -253,15 +276,17 @@ pub unsafe fn handle(
     }
 
     /// ログイン成功の共通ディスパッチ: サービス種別ごとの成功ハンドラへ振り分ける。
-    /// 各サービスはツリー展開/ナビゲーションの内容が本質的に異なるため、関数は分離のまま呼び分ける。
+    /// SharePoint / OneDrive Personal は OneDrive Business 同時有効化やサイト登録など固有処理が
+    /// あるため専用ハンドラ、GD / Dropbox / Box はサービス非依存の `on_simple_cloud_login` へ集約する（#779）。
     /// OneDrive for Business は SharePoint ログインに内包されるため、単独の LoginSuccess は届かない。
     fn on_login_success(hwnd: HWND, state_ptr: *mut WindowState, service: ServiceType) {
         match service {
             ServiceType::SharePoint => on_sp_login_success(hwnd, state_ptr),
             ServiceType::OneDrivePersonal => on_odp_login_success(hwnd, state_ptr),
-            ServiceType::GoogleDrive => on_gd_login_success(hwnd, state_ptr),
-            ServiceType::Dropbox => on_dropbox_login_success(hwnd, state_ptr),
-            ServiceType::Box => on_box_login_success(hwnd, state_ptr),
+            // GD / Dropbox / Box はサービス非依存の 1 経路へ集約（#779）。
+            ServiceType::GoogleDrive | ServiceType::Dropbox | ServiceType::Box => {
+                on_simple_cloud_login(hwnd, state_ptr, service)
+            }
             ServiceType::OneDriveBusiness => {
                 log::warn!(
                     "LoginSuccess(OneDriveBusiness) is unexpected; SharePoint login covers Business"
@@ -475,174 +500,94 @@ pub unsafe fn handle(
                 use crate::presentation::windows::window_state::LayoutController;
                 LayoutController::restore_active_pane_focus(state);
 
-                let interval =
-                    crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::SetTimer(
-                        Some(hwnd),
-                        crate::presentation::constants::timer::ONEDRIVE_PERSONAL_TOKEN_REFRESH_TIMER_ID,
-                        interval,
-                        None,
-                    )
-                };
-                log::info!("OneDrive Personal token refresh timer started after login");
+                unsafe {
+                    start_token_refresh_timer(hwnd, ServiceType::OneDrivePersonal);
+                }
             }
         }
     }
 
-    fn on_gd_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            let auth_opt = state.services.auth_services.get(ServiceType::GoogleDrive);
-            if let Some(auth) = auth_opt {
+    /// Google Drive / Dropbox / Box のログイン成功共通処理（#779）。
+    ///
+    /// FS 構築のみサービス固有（具象 `FileSystem` 型が異なり table 化できない）で、以降は
+    /// サービス非依存の 1 経路：UI 更新 → ID ベース（GD/Box）はツリールート子ロード →
+    /// pending ナビ（`service_type` 一致）or ルートへナビ → フォーカス復帰 → トークン更新
+    /// タイマー。ルート VirtualPath と `id_based` は統合スキームレジストリの記述子から引き、
+    /// 手書きルート再構築・バリアント個別 filter を排する。
+    fn on_simple_cloud_login(hwnd: HWND, state_ptr: *mut WindowState, service: ServiceType) {
+        if state_ptr.is_null() {
+            return;
+        }
+        let state = unsafe { &mut *state_ptr };
+        let Some(auth) = state.services.auth_services.get(service) else {
+            return;
+        };
+        use std::sync::Arc;
+        // FS 構築のみサービス固有（具象 FileSystem 型が異なるため table 化できない）。
+        match service {
+            ServiceType::GoogleDrive => {
                 use crate::infrastructure::google_drive_filesystem::GoogleDriveFileSystem;
-                use std::sync::Arc;
                 state
                     .services
                     .cloud_fs
                     .set_google_drive(Some(Arc::new(GoogleDriveFileSystem::new(auth.clone()))));
-                PaneController::update_ui_state(state);
-                // GD ルートノードの子ロードとペインナビゲーション
-                {
-                    use crate::domain::virtual_path::VirtualPath;
-                    // ルート VirtualPath は統合スキームレジストリの単一ソースから引く（#777、
-                    // 手書き再構築による二重管理を解消）。
-                    let gd_root = crate::application::navigator::root_vpath_for("gdrive://root")
-                        .expect("gdrive root descriptor is registered");
-                    if let Some(h_gd) =
-                        TreeController::find_tree_item_by_virtual_path(state, &gd_root)
-                    {
-                        let path = gd_root.to_path_buf();
-                        TreeController::populate_tree_children(state, hwnd, h_gd, &path);
-                    }
-                    // アドレスバー履歴からのペンディングナビゲーションがあればそこへ、なければ GD ルート
-                    let nav_target = state
-                        .ui
-                        .tree_view_state
-                        .pending_cloud_nav
-                        .take()
-                        .filter(|p| matches!(p, VirtualPath::GoogleDrive { .. }))
-                        .unwrap_or(gd_root);
-                    let active_idx = state.ui.pane_manager.active_pane_index;
-                    // 描画・ツリー同期は handle_list_dir_complete に集約。
-                    PaneController::navigate_to_path(state, hwnd, active_idx, nav_target, None);
-                }
-                use crate::presentation::windows::window_state::LayoutController;
-                LayoutController::restore_active_pane_focus(state);
-
-                let interval =
-                    crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::SetTimer(
-                        Some(hwnd),
-                        crate::presentation::constants::timer::GOOGLE_DRIVE_TOKEN_REFRESH_TIMER_ID,
-                        interval,
-                        None,
-                    )
-                };
-                log::info!("Google Drive token refresh timer started after login");
             }
-        }
-    }
-
-    fn on_dropbox_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            let auth_opt = state.services.auth_services.get(ServiceType::Dropbox);
-            if let Some(auth) = auth_opt {
+            ServiceType::Dropbox => {
                 use crate::infrastructure::dropbox_filesystem::DropboxFileSystem;
-                use std::sync::Arc;
                 state
                     .services
                     .cloud_fs
                     .set_dropbox(Some(Arc::new(DropboxFileSystem::new(auth.clone()))));
-                PaneController::update_ui_state(state);
-                // Dropbox ルートのペンディングナビゲーション
-                let nav_target = state
-                    .ui
-                    .tree_view_state
-                    .pending_cloud_nav
-                    .take()
-                    .filter(|p| p.is_dropbox())
-                    // ルート VirtualPath は統合スキームレジストリの単一ソースから引く（#777）。
-                    .unwrap_or_else(|| {
-                        crate::application::navigator::root_vpath_for(
-                            "https://www.dropbox.com/home",
-                        )
-                        .expect("dropbox root descriptor is registered")
-                    });
-                let active_idx = state.ui.pane_manager.active_pane_index;
-                // 描画・ツリー同期は handle_list_dir_complete に集約。
-                PaneController::navigate_to_path(state, hwnd, active_idx, nav_target, None);
-                use crate::presentation::windows::window_state::LayoutController;
-                LayoutController::restore_active_pane_focus(state);
-
-                let interval =
-                    crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::SetTimer(
-                        Some(hwnd),
-                        crate::presentation::constants::timer::DROPBOX_TOKEN_REFRESH_TIMER_ID,
-                        interval,
-                        None,
-                    )
-                };
-                log::info!("Dropbox token refresh timer started after login");
             }
-        }
-    }
-
-    fn on_box_login_success(hwnd: HWND, state_ptr: *mut WindowState) {
-        if !state_ptr.is_null() {
-            let state = unsafe { &mut *state_ptr };
-            let auth_opt = state.services.auth_services.get(ServiceType::Box);
-            if let Some(auth) = auth_opt {
+            ServiceType::Box => {
                 use crate::infrastructure::box_filesystem::BoxFileSystem;
-                use std::sync::Arc;
                 state
                     .services
                     .cloud_fs
                     .set_box_storage(Some(Arc::new(BoxFileSystem::new(auth.clone()))));
-                PaneController::update_ui_state(state);
-                // Box ルートノードの子ロードとペインナビゲーション
-                {
-                    use crate::domain::virtual_path::VirtualPath;
-                    // ルート VirtualPath は統合スキームレジストリの単一ソースから引く（#777）。
-                    let box_root = crate::application::navigator::root_vpath_for("box://0")
-                        .expect("box root descriptor is registered");
-                    if let Some(h_box) =
-                        TreeController::find_tree_item_by_virtual_path(state, &box_root)
-                    {
-                        let path = box_root.to_path_buf();
-                        TreeController::populate_tree_children(state, hwnd, h_box, &path);
-                    }
-                    // アドレスバー履歴からのペンディングナビゲーションがあればそこへ、なければ Box ルート
-                    let nav_target = state
-                        .ui
-                        .tree_view_state
-                        .pending_cloud_nav
-                        .take()
-                        .filter(|p| matches!(p, VirtualPath::Box { .. }))
-                        .unwrap_or(box_root);
-                    let active_idx = state.ui.pane_manager.active_pane_index;
-                    // 描画・ツリー同期は handle_list_dir_complete に集約。
-                    PaneController::navigate_to_path(state, hwnd, active_idx, nav_target, None);
-                }
-                use crate::presentation::windows::window_state::LayoutController;
-                LayoutController::restore_active_pane_focus(state);
-
-                let interval =
-                    crate::presentation::constants::time::TOKEN_REFRESH_INTERVAL.as_millis() as u32;
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::SetTimer(
-                        Some(hwnd),
-                        crate::presentation::constants::timer::BOX_TOKEN_REFRESH_TIMER_ID,
-                        interval,
-                        None,
-                    )
-                };
-                log::info!("Box token refresh timer started after login");
             }
+            other => {
+                log::warn!("on_simple_cloud_login called with unsupported service {other:?}");
+                return;
+            }
+        }
+        PaneController::update_ui_state(state);
+
+        // ルート VirtualPath / id_based は統合スキームレジストリの記述子から引く（#777/#779、
+        // 手書き再構築による二重管理を解消）。
+        let descriptor = crate::application::navigator::descriptor_for_service(service)
+            .expect("simple cloud service is registered");
+        let root = (descriptor
+            .root_vpath
+            .expect("cloud descriptor always has root_vpath"))();
+
+        // ID ベース（Google Drive / Box）はルートノードの子をロードしてツリー展開する。
+        // URL ベース（Dropbox）はルート直下を遅延展開のままにする（従来挙動）。
+        if descriptor.id_based
+            && let Some(h_root) = TreeController::find_tree_item_by_virtual_path(state, &root)
+        {
+            let path = root.to_path_buf();
+            TreeController::populate_tree_children(state, hwnd, h_root, &path);
+        }
+
+        // アドレスバー履歴からの pending ナビがあればそこへ、なければルートへ。該当判定は
+        // service_type 一致で行う（バリアント個別 match を廃す, #779）。
+        let nav_target = state
+            .ui
+            .tree_view_state
+            .pending_cloud_nav
+            .take()
+            .filter(|p| p.service_type() == Some(service))
+            .unwrap_or(root);
+        let active_idx = state.ui.pane_manager.active_pane_index;
+        // 描画・ツリー同期は handle_list_dir_complete に集約。
+        PaneController::navigate_to_path(state, hwnd, active_idx, nav_target, None);
+
+        use crate::presentation::windows::window_state::LayoutController;
+        LayoutController::restore_active_pane_focus(state);
+
+        unsafe {
+            start_token_refresh_timer(hwnd, service);
         }
     }
 
@@ -719,26 +664,18 @@ pub unsafe fn handle(
 
         // クラウドの有効/無効が変わったときだけツリールートを再構築する（#639）。
         // テーマ/フォント/言語のみの変更で毎回ツリーを畳まないよう、差分があるときに限る。
+        // 判定は統合スキームレジストリのクラウド記述子を反復し、各サービスのツリールート
+        // （記述子 `root_vpath`）が item_map に在るか（＝現在の表示状態）と設定上の有効/無効
+        // （記述子 `enabled`）を突き合わせる（#779。5 バリアント個別 any() を排す）。
         {
-            use crate::domain::virtual_path::VirtualPath;
-            use crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH;
-            use crate::infrastructure::sharepoint_root_filesystem::SHAREPOINT_ROOT_PATH;
             let item_map = &state.ui.tree_view_state.item_map;
-            let any = |pred: &dyn Fn(&VirtualPath) -> bool| item_map.values().any(pred);
-            let cur_sp = any(
-                &|v| matches!(v, VirtualPath::Physical(p) if p.as_os_str() == SHAREPOINT_ROOT_PATH),
-            );
-            let cur_od = any(
-                &|v| matches!(v, VirtualPath::Physical(p) if p.as_os_str() == ONEDRIVE_ROOT_PATH),
-            );
-            let cur_gd = any(&|v| matches!(v, VirtualPath::GoogleDrive { .. }));
-            let cur_db = any(&|v| matches!(v, VirtualPath::Dropbox { .. }));
-            let cur_box = any(&|v| matches!(v, VirtualPath::Box { .. }));
-            let changed = cur_sp != config.sharepoint_enabled()
-                || cur_od != config.onedrive_enabled()
-                || cur_gd != config.google_drive_enabled()
-                || cur_db != config.dropbox_enabled()
-                || cur_box != config.box_enabled();
+            let changed = crate::application::navigator::cloud_services()
+                .iter()
+                .any(|svc| {
+                    let root = (svc.root_vpath)();
+                    let present = item_map.values().any(|v| *v == root);
+                    present != (svc.enabled)(&config)
+                });
             if changed {
                 use crate::presentation::windows::main_window_initializer::MainWindowInitializer;
                 MainWindowInitializer::rebuild_tree_roots(state);
