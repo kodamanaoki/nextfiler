@@ -27,6 +27,7 @@ use crate::presentation::dialogs::dialog_helper::{DialogHelper, WindowCreatePara
 use crate::presentation::dialogs::handler::{DialogHandler, dialog_wnd_proc};
 
 pub mod layout;
+pub mod panel;
 pub mod panel_appearance;
 pub mod panel_bookmark;
 pub mod panel_box;
@@ -41,32 +42,21 @@ use layout::{
     BUTTON_AREA_TOP, BUTTON_Y, CATEGORY_KEYS, DIALOG_CLIENT_HEIGHT, DIALOG_CLIENT_WIDTH,
     ID_PANEL_BASE, ID_SETTINGS_TREE, LEFT_PANE_WIDTH, PANEL_COUNT, scale_to_dpi as s,
 };
+use panel::{EmptyPanel, SettingsPanel};
 
 struct DialogState {
     hwnd_tree: HWND,
-    hwnd_panels: [HWND; PANEL_COUNT],
+    /// カテゴリパネル群。インデックスがツリーノードの lParam（パネル ID）に対応する。
+    /// 各パネルは自身のコントロール HWND を保持し、値の read/write・再配置・
+    /// フォント適用・コマンド処理を `SettingsPanel` 越しに自己完結で行う。
+    panels: Vec<Box<dyn SettingsPanel>>,
     current_panel: usize,
     h_font: HFONT,
     owned_font: Option<HFONT>,
     dpi: u32,
     config_store: Arc<dyn ConfigStore>,
     parent_hwnd: HWND,
-    hwnd_language_combo: HWND,
-    hwnd_dual_pane_check: HWND,
-    hwnd_tree_view_check: HWND,
-    hwnd_theme_radio_system: HWND,
-    hwnd_theme_radio_light: HWND,
-    hwnd_theme_radio_dark: HWND,
-    hwnd_font_family_edit: HWND,
-    hwnd_font_size_edit: HWND,
-    hwnd_font_size_spin: HWND,
     registered_folder_manager: Arc<RegisteredFolderManager>,
-    hwnd_bookmarks_listbox: HWND,
-    hwnd_gd_client_id: HWND,
-    hwnd_gd_client_secret: HWND,
-    hwnd_box_client_id: HWND,
-    hwnd_box_client_secret: HWND,
-    cloud_checks: panel_cloud::CloudChecks,
 }
 
 impl DialogState {
@@ -100,32 +90,15 @@ impl DialogState {
         }
     }
 
-    #[allow(clippy::type_complexity)]
+    /// ツリー・各カテゴリパネルを生成する。
+    /// 戻り値: (ツリーの HWND, インデックス順のパネル群)。
     fn create_controls(
         window: HWND,
         h_font: HFONT,
         dpi: u32,
         config_store: &Arc<dyn ConfigStore>,
-        registered_folder_manager: &RegisteredFolderManager,
-    ) -> anyhow::Result<(
-        HWND,
-        [HWND; PANEL_COUNT],
-        HWND,
-        HWND,
-        HWND,
-        HWND,
-        HWND,
-        HWND,
-        HWND,
-        HWND,
-        HWND,
-        HWND,
-        HWND,
-        HWND,
-        HWND,
-        HWND,
-        panel_cloud::CloudChecks,
-    )> {
+        registered_folder_manager: &Arc<RegisteredFolderManager>,
+    ) -> anyhow::Result<(HWND, Vec<Box<dyn SettingsPanel>>)> {
         unsafe {
             let icce = INITCOMMONCONTROLSEX {
                 dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -157,7 +130,7 @@ impl DialogState {
         let right_w = s(DIALOG_CLIENT_WIDTH - LEFT_PANE_WIDTH, dpi);
         let right_h = s(BUTTON_AREA_TOP, dpi);
 
-        let mut hwnd_panels = [HWND(std::ptr::null_mut()); PANEL_COUNT];
+        let mut containers = [HWND(std::ptr::null_mut()); PANEL_COUNT];
         for (i, _key) in CATEGORY_KEYS.iter().enumerate() {
             let panel_id = ID_PANEL_BASE + i as i32;
             let style = if i == 0 {
@@ -165,7 +138,7 @@ impl DialogState {
             } else {
                 WS_CHILD | WS_CLIPSIBLINGS
             };
-            hwnd_panels[i] = ControlBuilder::new(window, dpi)
+            containers[i] = ControlBuilder::new(window, dpi)
                 .style(style)
                 .rect_raw(right_x, 0, right_w, right_h)
                 .id(panel_id)
@@ -277,28 +250,28 @@ impl DialogState {
 
         let config = config_store.load();
 
-        let hwnd_language_combo = panel_language::create(hwnd_panels[1], h_font, dpi, &config)?;
-
-        let (hwnd_dual_pane_check, hwnd_tree_view_check) =
-            panel_display::create(hwnd_panels[2], h_font, dpi, &config)?;
-
-        let (hwnd_theme_radio_system, hwnd_theme_radio_light, hwnd_theme_radio_dark) =
-            panel_theme::create(hwnd_panels[4], h_font, dpi, &config)?;
-
-        let (hwnd_font_family_edit, hwnd_font_size_edit, hwnd_font_size_spin) =
-            panel_font::create(hwnd_panels[5], h_font, dpi, &config)?;
-
-        let hwnd_bookmarks_listbox =
-            panel_bookmark::create(hwnd_panels[6], h_font, dpi, registered_folder_manager)?;
-
-        let (hwnd_gd_client_id, hwnd_gd_client_secret) =
-            panel_google_drive::create(hwnd_panels[7], h_font, dpi, &config)?;
-
-        let (hwnd_box_client_id, hwnd_box_client_secret) =
-            panel_box::create(hwnd_panels[8], h_font, dpi, &config)?;
-
-        // パネル 9 は「クラウド」親（グルーピング・空パネル）。トグルは子パネル 10。
-        let cloud_checks = panel_cloud::create(hwnd_panels[10], h_font, dpi, &config)?;
+        // パネルはツリーノードの lParam（= パネル ID）と一致する index 順に並べる。
+        // 親/グルーピングノード（0=一般 / 3=外観 / 9=クラウド）は EmptyPanel。
+        // OK 時の write_to_config はこの index 順に走るため、同一 config セクションを
+        // 触る GD/Box(client_id) → クラウド(enabled) の依存関係が保たれる。
+        let panels: Vec<Box<dyn SettingsPanel>> = vec![
+            Box::new(EmptyPanel::new(containers[0])),
+            panel_language::create(containers[1], h_font, dpi, &config)?,
+            panel_display::create(containers[2], h_font, dpi, &config)?,
+            Box::new(EmptyPanel::new(containers[3])),
+            panel_theme::create(containers[4], h_font, dpi, &config)?,
+            panel_font::create(containers[5], h_font, dpi, &config)?,
+            panel_bookmark::create(
+                containers[6],
+                h_font,
+                dpi,
+                registered_folder_manager.clone(),
+            )?,
+            panel_google_drive::create(containers[7], h_font, dpi, &config)?,
+            panel_box::create(containers[8], h_font, dpi, &config)?,
+            Box::new(EmptyPanel::new(containers[9])),
+            panel_cloud::create(containers[10], h_font, dpi, &config)?,
+        ];
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         DialogHelper::create_ok_cancel_buttons(
@@ -311,34 +284,16 @@ impl DialogState {
             dpi,
         )?;
 
-        Ok((
-            hwnd_tree,
-            hwnd_panels,
-            hwnd_language_combo,
-            hwnd_dual_pane_check,
-            hwnd_tree_view_check,
-            hwnd_theme_radio_system,
-            hwnd_theme_radio_light,
-            hwnd_theme_radio_dark,
-            hwnd_font_family_edit,
-            hwnd_font_size_edit,
-            hwnd_font_size_spin,
-            hwnd_bookmarks_listbox,
-            hwnd_gd_client_id,
-            hwnd_gd_client_secret,
-            hwnd_box_client_id,
-            hwnd_box_client_secret,
-            cloud_checks,
-        ))
+        Ok((hwnd_tree, panels))
     }
 
     fn switch_panel(&mut self, new_idx: usize) {
-        if new_idx == self.current_panel || new_idx >= PANEL_COUNT {
+        if new_idx == self.current_panel || new_idx >= self.panels.len() {
             return;
         }
         unsafe {
-            let _ = ShowWindow(self.hwnd_panels[self.current_panel], SW_HIDE);
-            let _ = ShowWindow(self.hwnd_panels[new_idx], SW_SHOW);
+            let _ = ShowWindow(self.panels[self.current_panel].container(), SW_HIDE);
+            let _ = ShowWindow(self.panels[new_idx].container(), SW_SHOW);
         }
         self.current_panel = new_idx;
     }
@@ -382,44 +337,13 @@ impl DialogHandler for DialogState {
             &self.config_store.clone(),
             &self.registered_folder_manager.clone(),
         ) {
-            Ok((
-                hwnd_tree,
-                hwnd_panels,
-                hwnd_language_combo,
-                hwnd_dual_pane_check,
-                hwnd_tree_view_check,
-                hwnd_theme_radio_system,
-                hwnd_theme_radio_light,
-                hwnd_theme_radio_dark,
-                hwnd_font_family_edit,
-                hwnd_font_size_edit,
-                hwnd_font_size_spin,
-                hwnd_bookmarks_listbox,
-                hwnd_gd_client_id,
-                hwnd_gd_client_secret,
-                hwnd_box_client_id,
-                hwnd_box_client_secret,
-                cloud_checks,
-            )) => {
+            Ok((hwnd_tree, panels)) => {
                 self.hwnd_tree = hwnd_tree;
-                self.hwnd_panels = hwnd_panels;
-                self.hwnd_language_combo = hwnd_language_combo;
-                self.hwnd_dual_pane_check = hwnd_dual_pane_check;
-                self.hwnd_tree_view_check = hwnd_tree_view_check;
-                self.hwnd_theme_radio_system = hwnd_theme_radio_system;
-                self.hwnd_theme_radio_light = hwnd_theme_radio_light;
-                self.hwnd_theme_radio_dark = hwnd_theme_radio_dark;
-                self.hwnd_font_family_edit = hwnd_font_family_edit;
-                self.hwnd_font_size_edit = hwnd_font_size_edit;
-                self.hwnd_font_size_spin = hwnd_font_size_spin;
-                self.hwnd_bookmarks_listbox = hwnd_bookmarks_listbox;
-                self.hwnd_gd_client_id = hwnd_gd_client_id;
-                self.hwnd_gd_client_secret = hwnd_gd_client_secret;
-                self.hwnd_box_client_id = hwnd_box_client_id;
-                self.hwnd_box_client_secret = hwnd_box_client_secret;
-                self.cloud_checks = cloud_checks;
+                self.panels = panels;
 
-                let bm_panel = self.hwnd_panels[6];
+                // 登録フォルダパネルはボタンを持つため、パネル内の WM_COMMAND を
+                // ダイアログ本体へ転送するようサブクラス化する（index=6）。
+                let bm_panel = self.panels[6].container();
                 let old_proc = unsafe {
                     SetWindowLongPtrW(
                         bm_panel,
@@ -472,98 +396,11 @@ impl DialogHandler for DialogState {
         if id == const_id::ID_OK {
             let mut config = self.config_store.load();
 
-            config.language = Some(panel_language::read_language(self.hwnd_language_combo));
-
-            let (is_dual_pane, show_tree_view) =
-                panel_display::read_values(self.hwnd_dual_pane_check, self.hwnd_tree_view_check);
-            config.window.is_dual_pane = is_dual_pane;
-            config.window.show_tree_view = show_tree_view;
-
-            let theme_mode = panel_theme::read_theme_mode(
-                self.hwnd_theme_radio_light,
-                self.hwnd_theme_radio_dark,
-            );
-            let (font_family, font_size) =
-                panel_font::read_font(self.hwnd_font_family_edit, self.hwnd_font_size_spin);
-
-            let mut theme = config.theme.clone().unwrap_or_default();
-            theme.mode = theme_mode;
-            theme.font_family = font_family;
-            theme.font_size = font_size;
-            config.theme = Some(theme);
-
-            config.registered_folders = Some(self.registered_folder_manager.to_vec());
-
-            // Google Drive 認証情報（BYO）。
-            // client_id は config.toml、client_secret は DPAPI ストアへ保存する（toml には書かない）。
-            let (gd_client_id, gd_client_secret) = panel_google_drive::read_credentials(
-                self.hwnd_gd_client_id,
-                self.hwnd_gd_client_secret,
-            );
-            let mut gd = config.google_drive.clone().unwrap_or_default();
-            gd.client_id = gd_client_id;
-            gd.client_secret = None; // toml には secret を残さない
-            config.google_drive = Some(gd);
-            {
-                use crate::infrastructure::auth::dpapi_secret_store::{
-                    DpapiSecretStore, SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET,
-                };
-                let store = DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET);
-                let result = match &gd_client_secret {
-                    Some(secret) => store.save(secret),
-                    None => store.clear(),
-                };
-                if let Err(e) = result {
-                    log::error!("Failed to persist Google Drive client_secret: {e}");
-                }
-            }
-
-            // Box 認証情報（BYO）。GD と同様 client_id は config.toml、secret は DPAPI へ。
-            let (box_client_id, box_client_secret) =
-                panel_box::read_credentials(self.hwnd_box_client_id, self.hwnd_box_client_secret);
-            let mut box_cfg = config.box_storage.clone().unwrap_or_default();
-            box_cfg.client_id = box_client_id;
-            box_cfg.client_secret = None; // toml には secret を残さない
-            config.box_storage = Some(box_cfg);
-            {
-                use crate::infrastructure::auth::dpapi_secret_store::{
-                    DpapiSecretStore, SECRET_KEY_BOX_CLIENT_SECRET,
-                };
-                let store = DpapiSecretStore::with_key(SECRET_KEY_BOX_CLIENT_SECRET);
-                let result = match &box_client_secret {
-                    Some(secret) => store.save(secret),
-                    None => store.clear(),
-                };
-                if let Err(e) = result {
-                    log::error!("Failed to persist Box client_secret: {e}");
-                }
-            }
-
-            // クラウドサービスの有効/無効（#639）。各 *Config の enabled へ反映する。
-            // config 構造体が未生成のサービスは unwrap_or_default で生成してから設定する。
-            {
-                let (sp_on, od_on, gd_on, db_on, box_on) =
-                    panel_cloud::read_values(&self.cloud_checks);
-
-                let mut sp = config.sharepoint.clone().unwrap_or_default();
-                sp.enabled = Some(sp_on);
-                config.sharepoint = Some(sp);
-
-                let mut od = config.onedrive.clone().unwrap_or_default();
-                od.enabled = Some(od_on);
-                config.onedrive = Some(od);
-
-                let mut gd2 = config.google_drive.clone().unwrap_or_default();
-                gd2.enabled = Some(gd_on);
-                config.google_drive = Some(gd2);
-
-                let mut db = config.dropbox.clone().unwrap_or_default();
-                db.enabled = Some(db_on);
-                config.dropbox = Some(db);
-
-                let mut box2 = config.box_storage.clone().unwrap_or_default();
-                box2.enabled = Some(box_on);
-                config.box_storage = Some(box2);
+            // 各パネルが自身のコントロール値を config（および DPAPI）へ書き出す。
+            // index 順に走るため、同一 config セクションを触るパネル間の依存
+            // （GD/Box の client_id → クラウドの enabled）が保たれる。
+            for p in &self.panels {
+                p.write_to_config(&mut config);
             }
 
             if let Err(e) = self.config_store.save(&config) {
@@ -578,27 +415,13 @@ impl DialogHandler for DialogState {
             DialogHelper::restore_parent_and_close(window);
         } else if id == const_id::ID_CANCEL {
             DialogHelper::restore_parent_and_close(window);
-        } else if id == panel_bookmark::ID_BM_BTN_ADD {
-            panel_bookmark::handle_add(
-                window,
-                self.hwnd_bookmarks_listbox,
-                &self.registered_folder_manager,
-            );
-        } else if id == panel_bookmark::ID_BM_BTN_DELETE {
-            panel_bookmark::handle_delete(
-                self.hwnd_bookmarks_listbox,
-                &self.registered_folder_manager,
-            );
-        } else if id == panel_bookmark::ID_BM_BTN_UP {
-            panel_bookmark::handle_move_up(
-                self.hwnd_bookmarks_listbox,
-                &self.registered_folder_manager,
-            );
-        } else if id == panel_bookmark::ID_BM_BTN_DOWN {
-            panel_bookmark::handle_move_down(
-                self.hwnd_bookmarks_listbox,
-                &self.registered_folder_manager,
-            );
+        } else {
+            // 登録フォルダパネルのボタン等、パネル固有のコマンドを委譲する。
+            for p in &self.panels {
+                if p.on_command(window, id) {
+                    break;
+                }
+            }
         }
         LRESULT(0)
     }
@@ -617,76 +440,9 @@ impl DialogHandler for DialogState {
                 &[ID_SETTINGS_TREE, const_id::ID_OK, const_id::ID_CANCEL],
                 new_font,
             );
-            DialogHelper::apply_font_to_controls(
-                self.hwnd_panels[1],
-                &[panel_language::ID_LANG_LABEL, panel_language::ID_LANG_COMBO],
-                new_font,
-            );
-            DialogHelper::apply_font_to_controls(
-                self.hwnd_panels[2],
-                &[
-                    panel_display::ID_CHECK_DUAL_PANE,
-                    panel_display::ID_CHECK_TREE_VIEW,
-                ],
-                new_font,
-            );
-            DialogHelper::apply_font_to_controls(
-                self.hwnd_panels[4],
-                &[
-                    panel_theme::ID_RADIO_THEME_SYSTEM,
-                    panel_theme::ID_RADIO_THEME_LIGHT,
-                    panel_theme::ID_RADIO_THEME_DARK,
-                ],
-                new_font,
-            );
-            DialogHelper::apply_font_to_controls(
-                self.hwnd_panels[5],
-                &[
-                    panel_font::ID_FONT_FAMILY_LABEL,
-                    panel_font::ID_FONT_FAMILY_EDIT,
-                    panel_font::ID_FONT_SIZE_LABEL,
-                    panel_font::ID_FONT_SIZE_EDIT,
-                ],
-                new_font,
-            );
-            DialogHelper::apply_font_to_controls(
-                self.hwnd_panels[6],
-                &[
-                    panel_bookmark::ID_BM_LISTBOX,
-                    panel_bookmark::ID_BM_BTN_ADD,
-                    panel_bookmark::ID_BM_BTN_DELETE,
-                    panel_bookmark::ID_BM_BTN_UP,
-                    panel_bookmark::ID_BM_BTN_DOWN,
-                ],
-                new_font,
-            );
-            DialogHelper::apply_font_to_controls(
-                self.hwnd_panels[7],
-                &[
-                    panel_google_drive::ID_GD_DESC_LABEL,
-                    panel_google_drive::ID_GD_CLIENT_ID_LABEL,
-                    panel_google_drive::ID_GD_CLIENT_ID_EDIT,
-                    panel_google_drive::ID_GD_CLIENT_SECRET_LABEL,
-                    panel_google_drive::ID_GD_CLIENT_SECRET_EDIT,
-                ],
-                new_font,
-            );
-            DialogHelper::apply_font_to_controls(
-                self.hwnd_panels[8],
-                &[
-                    panel_box::ID_BOX_DESC_LABEL,
-                    panel_box::ID_BOX_CLIENT_ID_LABEL,
-                    panel_box::ID_BOX_CLIENT_ID_EDIT,
-                    panel_box::ID_BOX_CLIENT_SECRET_LABEL,
-                    panel_box::ID_BOX_CLIENT_SECRET_EDIT,
-                ],
-                new_font,
-            );
-            DialogHelper::apply_font_to_controls(
-                self.hwnd_panels[10],
-                &panel_cloud::ALL_IDS,
-                new_font,
-            );
+            for p in &self.panels {
+                p.apply_font(new_font);
+            }
             if let Some(old) = self.owned_font.replace(new_font) {
                 unsafe {
                     let _ = DeleteObject(old.into());
@@ -718,10 +474,10 @@ impl DialogHandler for DialogState {
         let right_x = s(LEFT_PANE_WIDTH, dpi);
         let right_w = s(DIALOG_CLIENT_WIDTH - LEFT_PANE_WIDTH, dpi);
         let right_h = s(BUTTON_AREA_TOP, dpi);
-        for hwnd_panel in &self.hwnd_panels {
+        for p in &self.panels {
             unsafe {
                 let _ = SetWindowPos(
-                    *hwnd_panel,
+                    p.container(),
                     None,
                     right_x,
                     0,
@@ -730,36 +486,8 @@ impl DialogHandler for DialogState {
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
             }
+            p.reposition(dpi);
         }
-
-        panel_language::reposition(self.hwnd_panels[1], self.hwnd_language_combo, dpi);
-        panel_display::reposition(self.hwnd_dual_pane_check, self.hwnd_tree_view_check, dpi);
-        panel_theme::reposition(
-            self.hwnd_theme_radio_system,
-            self.hwnd_theme_radio_light,
-            self.hwnd_theme_radio_dark,
-            dpi,
-        );
-        panel_font::reposition(
-            self.hwnd_panels[5],
-            self.hwnd_font_family_edit,
-            self.hwnd_font_size_edit,
-            dpi,
-        );
-        panel_bookmark::reposition(self.hwnd_panels[6], self.hwnd_bookmarks_listbox, dpi);
-        panel_google_drive::reposition(
-            self.hwnd_panels[7],
-            self.hwnd_gd_client_id,
-            self.hwnd_gd_client_secret,
-            dpi,
-        );
-        panel_box::reposition(
-            self.hwnd_panels[8],
-            self.hwnd_box_client_id,
-            self.hwnd_box_client_secret,
-            dpi,
-        );
-        panel_cloud::reposition(self.hwnd_panels[10], dpi);
 
         let btn_xs = DialogHelper::calc_right_aligned_buttons(s(DIALOG_CLIENT_WIDTH, dpi), 2, dpi);
         unsafe {
@@ -823,29 +551,14 @@ impl SettingsDialog {
 
         let state = Rc::new(RefCell::new(DialogState {
             hwnd_tree: HWND(null_mut()),
-            hwnd_panels: [HWND(null_mut()); PANEL_COUNT],
+            panels: Vec::new(),
             current_panel: 0,
             h_font,
             owned_font: None,
             dpi,
             config_store: self.config_store.clone(),
             parent_hwnd: self.parent,
-            hwnd_language_combo: HWND(null_mut()),
-            hwnd_dual_pane_check: HWND(null_mut()),
-            hwnd_tree_view_check: HWND(null_mut()),
-            hwnd_theme_radio_system: HWND(null_mut()),
-            hwnd_theme_radio_light: HWND(null_mut()),
-            hwnd_theme_radio_dark: HWND(null_mut()),
-            hwnd_font_family_edit: HWND(null_mut()),
-            hwnd_font_size_edit: HWND(null_mut()),
-            hwnd_font_size_spin: HWND(null_mut()),
             registered_folder_manager: self.registered_folder_manager.clone(),
-            hwnd_bookmarks_listbox: HWND(null_mut()),
-            hwnd_gd_client_id: HWND(null_mut()),
-            hwnd_gd_client_secret: HWND(null_mut()),
-            hwnd_box_client_id: HWND(null_mut()),
-            hwnd_box_client_secret: HWND(null_mut()),
-            cloud_checks: panel_cloud::CloudChecks::null(),
         }));
 
         let state_ptr = Rc::into_raw(state.clone());

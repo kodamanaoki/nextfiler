@@ -8,26 +8,34 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use super::layout::scale_to_dpi as s;
+use super::panel::SettingsPanel;
 
 pub const ID_CHECK_DUAL_PANE: i32 = 400;
 pub const ID_CHECK_TREE_VIEW: i32 = 401;
 
 const BS_AUTOCHECKBOX: u32 = 0x0003;
 const BM_SETCHECK: u32 = 0x00F1;
-pub const BM_GETCHECK: u32 = 0x00F0;
-pub const BST_CHECKED: usize = 1;
+const BM_GETCHECK: u32 = 0x00F0;
+const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// 表示パネルのコントロールを生成する。(hwnd_dual_pane, hwnd_tree_view) を返す。
+/// 表示カテゴリのパネル。デュアルペイン/ツリービュー表示のチェックボックスを保持する。
+pub struct DisplayPanel {
+    container: HWND,
+    dual_pane: HWND,
+    tree_view: HWND,
+}
+
+/// 表示パネルのコントロールを生成する。
 pub fn create(
     parent: HWND,
     h_font: HFONT,
     dpi: u32,
     config: &Config,
-) -> anyhow::Result<(HWND, HWND)> {
+) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let check_style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX);
 
-    let hwnd_dual_pane = ControlBuilder::new(parent, dpi)
+    let dual_pane = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-dual-pane"))
         .style(check_style)
@@ -35,7 +43,7 @@ pub fn create(
         .id(ID_CHECK_DUAL_PANE)
         .build()?;
 
-    let hwnd_tree_view = ControlBuilder::new(parent, dpi)
+    let tree_view = ControlBuilder::new(parent, dpi)
         .class(w!("BUTTON"))
         .text(&crate::fl!("settings-display-tree-view"))
         .style(check_style)
@@ -50,7 +58,7 @@ pub fn create(
             BST_UNCHECKED
         };
         SendMessageW(
-            hwnd_dual_pane,
+            dual_pane,
             BM_SETCHECK,
             Some(WPARAM(dual_check)),
             Some(LPARAM(0)),
@@ -62,7 +70,7 @@ pub fn create(
             BST_UNCHECKED
         };
         SendMessageW(
-            hwnd_tree_view,
+            tree_view,
             BM_SETCHECK,
             Some(WPARAM(tree_check)),
             Some(LPARAM(0)),
@@ -71,54 +79,60 @@ pub fn create(
 
     DialogHelper::apply_font_to_controls(parent, &[ID_CHECK_DUAL_PANE, ID_CHECK_TREE_VIEW], h_font);
 
-    Ok((hwnd_dual_pane, hwnd_tree_view))
+    Ok(Box::new(DisplayPanel {
+        container: parent,
+        dual_pane,
+        tree_view,
+    }))
 }
 
-/// DPI 変更時にコントロールを再配置する
-pub fn reposition(hwnd_dual_pane: HWND, hwnd_tree_view: HWND, dpi: u32) {
-    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd_dual_pane,
-            None,
-            s(16, dpi),
-            s(16, dpi),
-            s(220, dpi),
-            s(24, dpi),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        let _ = SetWindowPos(
-            hwnd_tree_view,
-            None,
-            s(16, dpi),
-            s(48, dpi),
-            s(220, dpi),
-            s(24, dpi),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+impl DisplayPanel {
+    fn is_checked(hwnd: HWND) -> bool {
+        let r =
+            unsafe { SendMessageW(hwnd, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
+        r == BST_CHECKED
     }
 }
 
-/// チェックボックスの状態を読み取る。(is_dual_pane, show_tree_view) を返す。
-pub fn read_values(hwnd_dual_pane: HWND, hwnd_tree_view: HWND) -> (bool, bool) {
-    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
-    let dual = unsafe {
-        SendMessageW(
-            hwnd_dual_pane,
-            BM_GETCHECK,
-            Some(WPARAM(0)),
-            Some(LPARAM(0)),
-        )
-        .0 as usize
-    };
-    let tree = unsafe {
-        SendMessageW(
-            hwnd_tree_view,
-            BM_GETCHECK,
-            Some(WPARAM(0)),
-            Some(LPARAM(0)),
-        )
-        .0 as usize
-    };
-    (dual == BST_CHECKED, tree == BST_CHECKED)
+impl SettingsPanel for DisplayPanel {
+    fn container(&self) -> HWND {
+        self.container
+    }
+
+    fn write_to_config(&self, config: &mut Config) {
+        config.window.is_dual_pane = Self::is_checked(self.dual_pane);
+        config.window.show_tree_view = Self::is_checked(self.tree_view);
+    }
+
+    fn reposition(&self, dpi: u32) {
+        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
+        unsafe {
+            let _ = SetWindowPos(
+                self.dual_pane,
+                None,
+                s(16, dpi),
+                s(16, dpi),
+                s(220, dpi),
+                s(24, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.tree_view,
+                None,
+                s(16, dpi),
+                s(48, dpi),
+                s(220, dpi),
+                s(24, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn apply_font(&self, font: HFONT) {
+        DialogHelper::apply_font_to_controls(
+            self.container,
+            &[ID_CHECK_DUAL_PANE, ID_CHECK_TREE_VIEW],
+            font,
+        );
+    }
 }

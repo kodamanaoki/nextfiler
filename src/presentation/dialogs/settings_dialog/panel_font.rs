@@ -12,6 +12,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use super::layout::scale_to_dpi as s;
+use super::panel::SettingsPanel;
 
 pub const ID_FONT_FAMILY_LABEL: i32 = 600;
 pub const ID_FONT_FAMILY_EDIT: i32 = 601;
@@ -24,15 +25,33 @@ const UDS_AUTOBUDDY: u32 = 0x0010;
 const UDS_ARROWKEYS: u32 = 0x0020;
 const UDM_SETRANGE32: u32 = 0x046F;
 const UDM_SETPOS32: u32 = 0x0471;
-pub const UDM_GETPOS32: u32 = 0x0472;
+const UDM_GETPOS32: u32 = 0x0472;
 
-/// フォントパネルのコントロールを生成する。(hwnd_family_edit, hwnd_size_edit, hwnd_size_spin) を返す。
+const FONT_IDS: [i32; 4] = [
+    ID_FONT_FAMILY_LABEL,
+    ID_FONT_FAMILY_EDIT,
+    ID_FONT_SIZE_LABEL,
+    ID_FONT_SIZE_EDIT,
+];
+
+/// フォントカテゴリのパネル。フォント名エディットとサイズスピンを保持する。
+///
+/// テーマモード（`ThemePanel`）と同じ `config.theme` を共有するが、
+/// index 順（テーマ=4 → フォント=5）で clone→変更→格納するため互いを破壊しない。
+pub struct FontPanel {
+    container: HWND,
+    family_edit: HWND,
+    size_edit: HWND,
+    size_spin: HWND,
+}
+
+/// フォントパネルのコントロールを生成する。
 pub fn create(
     parent: HWND,
     h_font: HFONT,
     dpi: u32,
     config: &Config,
-) -> anyhow::Result<(HWND, HWND, HWND)> {
+) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let theme_config = config.theme.clone().unwrap_or_default();
 
     ControlBuilder::new(parent, dpi)
@@ -41,7 +60,7 @@ pub fn create(
         .id(ID_FONT_FAMILY_LABEL)
         .build()?;
 
-    let hwnd_family_edit = ControlBuilder::new(parent, dpi)
+    let family_edit = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(&theme_config.font_family.clone().unwrap_or_default())
         .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP)
@@ -55,14 +74,14 @@ pub fn create(
         .id(ID_FONT_SIZE_LABEL)
         .build()?;
 
-    let hwnd_size_edit = ControlBuilder::new(parent, dpi)
+    let size_edit = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .style(WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP)
         .rect(16, 100, 60, 24)
         .id(ID_FONT_SIZE_EDIT)
         .build()?;
 
-    let hwnd_size_spin = ControlBuilder::new(parent, dpi)
+    let size_spin = ControlBuilder::new(parent, dpi)
         .class(UPDOWN_CLASS)
         .style(
             WS_CHILD | WS_VISIBLE | WINDOW_STYLE(UDS_AUTOBUDDY | UDS_SETBUDDYINT | UDS_ARROWKEYS),
@@ -73,107 +92,109 @@ pub fn create(
 
     let font_size_init = theme_config.font_size.unwrap_or(11);
     unsafe {
+        SendMessageW(size_spin, UDM_SETRANGE32, Some(WPARAM(6)), Some(LPARAM(72)));
         SendMessageW(
-            hwnd_size_spin,
-            UDM_SETRANGE32,
-            Some(WPARAM(6)),
-            Some(LPARAM(72)),
-        );
-        SendMessageW(
-            hwnd_size_spin,
+            size_spin,
             UDM_SETPOS32,
             Some(WPARAM(0)),
             Some(LPARAM(font_size_init as isize)),
         );
     }
 
-    DialogHelper::apply_font_to_controls(
-        parent,
-        &[
-            ID_FONT_FAMILY_LABEL,
-            ID_FONT_FAMILY_EDIT,
-            ID_FONT_SIZE_LABEL,
-            ID_FONT_SIZE_EDIT,
-        ],
-        h_font,
-    );
+    DialogHelper::apply_font_to_controls(parent, &FONT_IDS, h_font);
 
-    Ok((hwnd_family_edit, hwnd_size_edit, hwnd_size_spin))
+    Ok(Box::new(FontPanel {
+        container: parent,
+        family_edit,
+        size_edit,
+        size_spin,
+    }))
 }
 
-/// DPI 変更時にコントロールを再配置する
-pub fn reposition(panel: HWND, hwnd_family_edit: HWND, hwnd_size_edit: HWND, dpi: u32) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-    };
-    unsafe {
-        if let Ok(ctrl) = GetDlgItem(Some(panel), ID_FONT_FAMILY_LABEL) {
-            let _ = SetWindowPos(
-                ctrl,
-                None,
-                s(16, dpi),
-                s(16, dpi),
-                s(100, dpi),
-                s(20, dpi),
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-        let _ = SetWindowPos(
-            hwnd_family_edit,
-            None,
-            s(16, dpi),
-            s(40, dpi),
-            s(240, dpi),
-            s(24, dpi),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        if let Ok(ctrl) = GetDlgItem(Some(panel), ID_FONT_SIZE_LABEL) {
-            let _ = SetWindowPos(
-                ctrl,
-                None,
-                s(16, dpi),
-                s(76, dpi),
-                s(100, dpi),
-                s(20, dpi),
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-        let _ = SetWindowPos(
-            hwnd_size_edit,
-            None,
-            s(16, dpi),
-            s(100, dpi),
-            s(60, dpi),
-            s(24, dpi),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+impl SettingsPanel for FontPanel {
+    fn container(&self) -> HWND {
+        self.container
     }
-}
 
-/// フォント設定値を読み取る。(font_family, font_size) を返す。
-pub fn read_font(hwnd_family_edit: HWND, hwnd_size_spin: HWND) -> (Option<String>, Option<i32>) {
-    let family = unsafe {
-        let len = GetWindowTextLengthW(hwnd_family_edit);
-        if len > 0 {
-            let mut buf: Vec<u16> = vec![0u16; (len + 1) as usize];
-            GetWindowTextW(hwnd_family_edit, &mut buf);
-            let s = String::from_utf16_lossy(&buf[..len as usize]);
-            if s.is_empty() { None } else { Some(s) }
-        } else {
-            None
+    fn write_to_config(&self, config: &mut Config) {
+        let family = unsafe {
+            let len = GetWindowTextLengthW(self.family_edit);
+            if len > 0 {
+                let mut buf: Vec<u16> = vec![0u16; (len + 1) as usize];
+                GetWindowTextW(self.family_edit, &mut buf);
+                let text = String::from_utf16_lossy(&buf[..len as usize]);
+                if text.is_empty() { None } else { Some(text) }
+            } else {
+                None
+            }
+        };
+
+        let size = unsafe {
+            let pos = SendMessageW(
+                self.size_spin,
+                UDM_GETPOS32,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0 as i32;
+            if pos > 0 { Some(pos) } else { None }
+        };
+
+        let mut theme = config.theme.clone().unwrap_or_default();
+        theme.font_family = family;
+        theme.font_size = size;
+        config.theme = Some(theme);
+    }
+
+    fn reposition(&self, dpi: u32) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        };
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_FONT_FAMILY_LABEL) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    s(16, dpi),
+                    s(16, dpi),
+                    s(100, dpi),
+                    s(20, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = SetWindowPos(
+                self.family_edit,
+                None,
+                s(16, dpi),
+                s(40, dpi),
+                s(240, dpi),
+                s(24, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_FONT_SIZE_LABEL) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    s(16, dpi),
+                    s(76, dpi),
+                    s(100, dpi),
+                    s(20, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = SetWindowPos(
+                self.size_edit,
+                None,
+                s(16, dpi),
+                s(100, dpi),
+                s(60, dpi),
+                s(24, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
-    };
+    }
 
-    let size = unsafe {
-        let pos = SendMessageW(
-            hwnd_size_spin,
-            UDM_GETPOS32,
-            Some(WPARAM(0)),
-            Some(LPARAM(0)),
-        )
-        .0 as i32;
-        if pos > 0 { Some(pos) } else { None }
-    };
-
-    (family, size)
+    fn apply_font(&self, font: HFONT) {
+        DialogHelper::apply_font_to_controls(self.container, &FONT_IDS, font);
+    }
 }
