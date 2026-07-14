@@ -31,6 +31,7 @@ Nextfiler のエラー処理は、`AppError` を中心とした型安全な設�
 | `AuthenticationCancelled` | — | ユーザーが認証ダイアログをキャンセル |
 | `CredentialsNotConfigured(String)` | サービス名 | client_id / client_secret 等が未登録 |
 | `Unauthorized` | — | トークン無効・期限切れ（要再認証） |
+| `AuthorizationScopeInsufficient(String)` | サービス名 | アクセストークンのスコープ不足（要強制再同意。例: Google Drive 403 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`） |
 | `InvalidPath(String)` | パス情報 | パース不能・形式不正なパス |
 | `InvalidFileName(String)` | ファイル名 | OS が受け付けないファイル名 |
 | `OperationCancelled` | — | ユーザーが進捗ダイアログをキャンセル |

@@ -293,12 +293,15 @@ Google Drive は親を `parents` 配列で管理するため、移動は親の�
 
 ### 7.1 エラー型
 
-`AppError::GoogleDriveError(String)` — Google Drive 関連の全エラーを包括。
+`AppError::GoogleDriveError(String)` — 下表で個別の型に振り分けられない Google Drive 関連の
+一般エラー（HTTP 失敗・ネットワーク・JSON パース失敗など）を包括。認証やスコープ不足など
+UI の扱いが異なるものは専用バリアントへ落とす（下表）。
 
 | エラー場面 | 返却型 |
 | --- | --- |
 | トークン無効（HTTP 401） | `AppError::Unauthorized` |
-| HTTP / ネットワーク / JSON パース失敗 | `AppError::GoogleDriveError` |
+| スコープ不足（HTTP 403 + `ACCESS_TOKEN_SCOPE_INSUFFICIENT`） | `AppError::AuthorizationScopeInsufficient`（再ログイン誘導、`check_drive_response`） |
+| その他の HTTP / ネットワーク / JSON パース失敗 | `AppError::GoogleDriveError` |
 | 属性変更 | `AppError::Unsupported` |
 | キャンセル | `AppError::OperationCancelled` |
 
