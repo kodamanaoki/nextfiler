@@ -110,6 +110,9 @@ Google Drive 連携は **Bring-your-own credentials 方式**である。ユー�
 3. 「API とサービス → OAuth 同意画面」を構成する。
    - User Type: 個人利用なら **External**。
    - スコープに `.../auth/drive` / `.../auth/userinfo.email` / `.../auth/userinfo.profile` を追加。
+     `.../auth/drive`（フル Drive アクセス）は Google の**制限付きスコープ (restricted scope)** であり、
+     同意画面に明示的に追加していないと Google が部分許可のトークンを返し、一覧取得が 403
+     (`ACCESS_TOKEN_SCOPE_INSUFFICIENT`) で失敗する。
    - 公開ステータスが「テスト中」の場合は、自分の Google アカウントを**テストユーザー**に追加する
      （追加しないと認可時に拒否される）。
 4. 「API とサービス → 認証情報 → 認証情報を作成 → OAuth クライアント ID」で、**アプリケーションの種類＝
@@ -133,6 +136,15 @@ Google Drive 連携は **Bring-your-own credentials 方式**である。ユー�
 未登録（`client_id` または `client_secret` が欠落）の状態で Google Drive ログイン／`gdrive://` への遷移を
 行うと、`AppError::CredentialsNotConfigured` により設定ダイアログへ誘導する案内が表示され、ブラウザ認証は
 開始されない。
+
+> [!NOTE]
+> **スコープ不足エラー（403 `ACCESS_TOKEN_SCOPE_INSUFFICIENT`）**: フルスコープ要求より前に発行した
+> リフレッシュトークンが DPAPI に残っている場合、サイレントリフレッシュは `prompt=consent` を経ないため
+> 古い（狭い）スコープのまま更新され続け、一覧取得が 403 で失敗する。この 403 は生 JSON ではなく
+> `AppError::AuthorizationScopeInsufficient` に落とし、「一度ログアウトしてから再ログインして全権限を
+> 許可してください」という案内を表示する（`check_drive_response`）。ログアウト→再ログインで完全な
+> `drive` スコープのトークンに更新され解消する。同意画面に `.../auth/drive` を追加していない場合
+> （上記セットアップ手順 3）も同じエラーになるため、その場合は同意画面のスコープ設定を確認する。
 
 ### 3.1 アドレスバー入力
 
@@ -281,12 +293,15 @@ Google Drive は親を `parents` 配列で管理するため、移動は親の�
 
 ### 7.1 エラー型
 
-`AppError::GoogleDriveError(String)` — Google Drive 関連の全エラーを包括。
+`AppError::GoogleDriveError(String)` — 下表で個別の型に振り分けられない Google Drive 関連の
+一般エラー（HTTP 失敗・ネットワーク・JSON パース失敗など）を包括。認証やスコープ不足など
+UI の扱いが異なるものは専用バリアントへ落とす（下表）。
 
 | エラー場面 | 返却型 |
 | --- | --- |
 | トークン無効（HTTP 401） | `AppError::Unauthorized` |
-| HTTP / ネットワーク / JSON パース失敗 | `AppError::GoogleDriveError` |
+| スコープ不足（HTTP 403 + `ACCESS_TOKEN_SCOPE_INSUFFICIENT`） | `AppError::AuthorizationScopeInsufficient`（再ログイン誘導、`check_drive_response`） |
+| その他の HTTP / ネットワーク / JSON パース失敗 | `AppError::GoogleDriveError` |
 | 属性変更 | `AppError::Unsupported` |
 | キャンセル | `AppError::OperationCancelled` |
 

@@ -25,6 +25,11 @@ pub enum AppError {
     CredentialsNotConfigured(String),
     #[error("Unauthorized: token is invalid or expired")]
     Unauthorized,
+    /// 認可されたアクセストークンのスコープ（権限）が不足している。
+    /// サイレントリフレッシュでは解消せず、強制再同意（ログアウト→再ログイン）を要する。
+    /// `0` は対象サービス名（例: "Google Drive"）。
+    #[error("Authorization scope insufficient: {0}")]
+    AuthorizationScopeInsufficient(String),
 
     #[error("Invalid path: {0}")]
     InvalidPath(String),
@@ -98,6 +103,7 @@ impl AppError {
             AppError::AuthenticationCancelled => "error-authentication-cancelled",
             AppError::CredentialsNotConfigured(_) => "error-credentials-not-configured",
             AppError::Unauthorized => "error-authentication",
+            AppError::AuthorizationScopeInsufficient(_) => "error-scope-insufficient",
             AppError::InvalidPath(_) => "error-invalid-path",
             AppError::InvalidFileName(_) => "error-invalid-file-name",
             AppError::OperationCancelled => "error-operation-cancelled",
@@ -131,6 +137,9 @@ impl AppError {
             AppError::CredentialsNotConfigured(service) => vec![("service", service.clone())],
             // 現行踏襲: Unauthorized は認証エラーキーに固定文言 "Unauthorized" を差し込む。
             AppError::Unauthorized => vec![("message", "Unauthorized".to_string())],
+            AppError::AuthorizationScopeInsufficient(service) => {
+                vec![("service", service.clone())]
+            }
             AppError::InvalidPath(p) => vec![("message", p.clone())],
             AppError::InvalidFileName(n) => vec![("name", n.clone())],
             AppError::OperationCancelled => vec![],
@@ -199,6 +208,7 @@ mod tests {
             AppError::AuthenticationError("a".into()),
             AppError::CredentialsNotConfigured("Google Drive".into()),
             AppError::Unauthorized,
+            AppError::AuthorizationScopeInsufficient("Google Drive".into()),
             AppError::GoogleDriveError("g".into()),
             AppError::SmbTimeout { server: "s".into() },
         ] {
@@ -223,6 +233,11 @@ mod tests {
             }
             .message_args(),
             vec![("server", "srv".to_string())]
+        );
+        // スコープ不足はサービス名を service 引数へ差し込む。
+        assert_eq!(
+            AppError::AuthorizationScopeInsufficient("Google Drive".into()).message_args(),
+            vec![("service", "Google Drive".to_string())]
         );
         // 引数を取らないバリアントは空。
         assert!(AppError::OperationCancelled.message_args().is_empty());

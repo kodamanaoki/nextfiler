@@ -157,6 +157,62 @@ async fn test_list_page_returns_next_page_token() {
     assert_eq!(next, Some("TOKEN2".to_string()));
 }
 
+/// 403 + reason=ACCESS_TOKEN_SCOPE_INSUFFICIENT は生 JSON ではなく
+/// 再ログインを促す `AuthorizationScopeInsufficient` に落とす（#665）。
+#[tokio::test]
+async fn test_list_page_scope_insufficient_maps_to_reauth_error() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=".to_string()))
+        .with_status(403)
+        .with_body(
+            r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","status":"PERMISSION_DENIED","errors":[{"reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT"}]}}"#,
+        )
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let err = provider
+        .list_page(&http!(client, url), Path::new("root"), None)
+        .await
+        .expect_err("scope insufficient should error");
+
+    match err {
+        AppError::AuthorizationScopeInsufficient(service) => assert_eq!(service, "Google Drive"),
+        other => panic!("expected AuthorizationScopeInsufficient, got {other:?}"),
+    }
+}
+
+/// スコープ不足以外の 403 は従来どおり `GoogleDriveError`（生本文込み）のままにする。
+#[tokio::test]
+async fn test_list_page_other_403_stays_google_drive_error() {
+    let mut server = Server::new_async().await;
+    let _m = server
+        .mock("GET", Matcher::Regex(r"^/files\?q=".to_string()))
+        .with_status(403)
+        .with_body(r#"{"error":{"code":403,"message":"The user does not have sufficient permissions for file X.","status":"PERMISSION_DENIED","errors":[{"reason":"insufficientFilePermissions"}]}}"#)
+        .create_async()
+        .await;
+
+    let url = server.url();
+    let client = client();
+    let provider = GoogleDriveProvider::create();
+    let err = provider
+        .list_page(&http!(client, url), Path::new("root"), None)
+        .await
+        .expect_err("403 should error");
+
+    match err {
+        AppError::GoogleDriveError(msg) => {
+            assert!(msg.contains("list_children"), "context preserved: {msg}");
+            assert!(msg.contains("403"), "status preserved: {msg}");
+        }
+        other => panic!("expected GoogleDriveError, got {other:?}"),
+    }
+}
+
 /// FS 経由の全ページ収集: `nextPageToken` を辿って全ページを集約する
 /// （汎用ループ + Google Drive の pageToken カーソル）。
 #[test]
