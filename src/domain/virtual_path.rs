@@ -207,6 +207,84 @@ impl VirtualPath {
         matches!(self, Self::Search { .. })
     }
 
+    // ─── 構造的判別子・ケイパビリティ（#777） ───────────────────────────────
+    // presentation が FS インスタンス無しで問い合わせられる純粋述語。散在する
+    // `matches!(VirtualPath::{SharePoint|OneDrive|...})` の手書きグループ（定義が
+    // 食い違いがち）の単一置換先。いずれも全バリアント網羅 match で `_ =>` を避け、
+    // 新バリアント追加時にコンパイルエラーで検出漏れを防ぐ。
+
+    /// クラウドストレージ（SharePoint / OneDrive / Google Drive / Dropbox / Box）か。
+    /// 「クラウドか」の手書き `matches!` グループの単一定義。
+    pub fn is_cloud(&self) -> bool {
+        match self {
+            Self::SharePoint { .. }
+            | Self::OneDrive { .. }
+            | Self::GoogleDrive { .. }
+            | Self::Dropbox { .. }
+            | Self::Box { .. } => true,
+            Self::Physical(_)
+            | Self::Archive { .. }
+            | Self::Shell(_)
+            | Self::Search { .. } => false,
+        }
+    }
+
+    /// クラウドバリアントに対応する認証サービス種別。非クラウドは `None`。
+    /// OneDrive は URL で Personal（MSA: `onedrive.live.com` / `1drv.ms`）と
+    /// Business（`-my.sharepoint.com`）を判別する（`parser` の URL 判定と同基準）。
+    pub fn service_type(&self) -> Option<crate::domain::auth::ServiceType> {
+        use crate::domain::auth::ServiceType;
+        match self {
+            Self::SharePoint { .. } => Some(ServiceType::SharePoint),
+            Self::OneDrive { url } => Some(if is_onedrive_personal_url(url) {
+                ServiceType::OneDrivePersonal
+            } else {
+                ServiceType::OneDriveBusiness
+            }),
+            Self::GoogleDrive { .. } => Some(ServiceType::GoogleDrive),
+            Self::Dropbox { .. } => Some(ServiceType::Dropbox),
+            Self::Box { .. } => Some(ServiceType::Box),
+            Self::Physical(_)
+            | Self::Archive { .. }
+            | Self::Shell(_)
+            | Self::Search { .. } => None,
+        }
+    }
+
+    /// 不透明 ID ベースのロケーション（Google Drive / Box）か。
+    /// segments 継承や `vpath_to_dir` の ID 特例（最終セグメントの file_id を渡す）判定に使う。
+    pub fn is_id_based(&self) -> bool {
+        match self {
+            Self::GoogleDrive { .. } | Self::Box { .. } => true,
+            Self::Physical(_)
+            | Self::Archive { .. }
+            | Self::Shell(_)
+            | Self::SharePoint { .. }
+            | Self::OneDrive { .. }
+            | Self::Dropbox { .. }
+            | Self::Search { .. } => false,
+        }
+    }
+
+    /// FS 境界（宛先/転送）でパス文字列として渡す形を返す。
+    /// `file_operation_controller` の `vpath_to_dir` を VirtualPath メソッド化したもの
+    /// （SharePoint は生 URL、Archive は internal_path、ID ベースは最終セグメントの
+    /// file_id、その他は正規 URL）。将来 4〜5 箇所の重複 match を一本化する土台。
+    /// 本 Issue では定義追加のみで消費側の全置換は P2（#778）。
+    pub fn fs_boundary_path(&self) -> PathBuf {
+        match self {
+            Self::Physical(p) => p.clone(),
+            Self::SharePoint { url } => PathBuf::from(url),
+            Self::Archive { internal_path, .. } => internal_path.clone(),
+            Self::GoogleDrive { .. }
+            | Self::Box { .. }
+            | Self::OneDrive { .. }
+            | Self::Dropbox { .. }
+            | Self::Shell(_)
+            | Self::Search { .. } => self.to_path_buf(),
+        }
+    }
+
     /// SMB/UNCパス（\\server\share 形式）かどうかを返す
     pub fn is_smb(&self) -> bool {
         match self {
@@ -395,6 +473,13 @@ impl VirtualPath {
     pub fn normalize(&self) -> Self {
         ops::VirtualPathOps::normalize(self)
     }
+}
+
+/// OneDrive URL が Personal（MSA）か。`onedrive.live.com` / `1drv.ms` を Personal と
+/// みなし、それ以外（`-my.sharepoint.com` 等）は Business とする（`parser::is_onedrive_url`
+/// の Consumer 判定基準に一致）。
+fn is_onedrive_personal_url(url: &str) -> bool {
+    url.contains("onedrive.live.com") || url.contains("1drv.ms")
 }
 
 #[cfg(test)]

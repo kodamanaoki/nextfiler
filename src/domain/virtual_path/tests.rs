@@ -2141,3 +2141,114 @@ fn test_search_address_bar_path_roundtrips() {
     assert_eq!(vp.address_bar_path(), vp.to_canonical_url());
     assert_eq!(VirtualPath::from_string(&vp.address_bar_path()), vp);
 }
+
+// ─── 構造的判別子・ケイパビリティ（#777） ───────────────────────────────
+
+use crate::domain::auth::ServiceType;
+
+fn sample_sharepoint() -> VirtualPath {
+    VirtualPath::SharePoint {
+        url: "https://contoso.sharepoint.com/sites/Team/Shared%20Documents".to_string(),
+    }
+}
+fn sample_onedrive_personal() -> VirtualPath {
+    VirtualPath::OneDrive {
+        url: "https://onedrive.live.com/Documents/folder".to_string(),
+    }
+}
+fn sample_onedrive_business() -> VirtualPath {
+    VirtualPath::OneDrive {
+        url: "https://contoso-my.sharepoint.com/personal/user_contoso_com/Documents".to_string(),
+    }
+}
+fn sample_google_drive() -> VirtualPath {
+    VirtualPath::GoogleDrive {
+        segments: vec![("root".into(), "Google Drive".into()), ("abc".into(), "Folder".into())],
+    }
+}
+fn sample_dropbox() -> VirtualPath {
+    VirtualPath::Dropbox {
+        url: "https://www.dropbox.com/home/Work".to_string(),
+    }
+}
+fn sample_box() -> VirtualPath {
+    VirtualPath::Box {
+        segments: vec![("0".into(), "Box".into()), ("123".into(), "Folder".into())],
+    }
+}
+
+#[test]
+fn test_is_cloud_covers_all_cloud_variants() {
+    assert!(sample_sharepoint().is_cloud());
+    assert!(sample_onedrive_personal().is_cloud());
+    assert!(sample_onedrive_business().is_cloud());
+    assert!(sample_google_drive().is_cloud());
+    assert!(sample_dropbox().is_cloud());
+    assert!(sample_box().is_cloud());
+    // 非クラウド
+    assert!(!VirtualPath::Physical(PathBuf::from(r"C:\tmp")).is_cloud());
+    assert!(!VirtualPath::Shell("::{GUID}".to_string()).is_cloud());
+    assert!(!VirtualPath::from_archive(PathBuf::from("a.zip"), PathBuf::from("x")).is_cloud());
+    assert!(!VirtualPath::from_string("search://C:/x?q=y").is_cloud());
+}
+
+#[test]
+fn test_service_type_maps_each_variant() {
+    assert_eq!(sample_sharepoint().service_type(), Some(ServiceType::SharePoint));
+    assert_eq!(
+        sample_onedrive_personal().service_type(),
+        Some(ServiceType::OneDrivePersonal)
+    );
+    assert_eq!(
+        sample_onedrive_business().service_type(),
+        Some(ServiceType::OneDriveBusiness)
+    );
+    assert_eq!(sample_google_drive().service_type(), Some(ServiceType::GoogleDrive));
+    assert_eq!(sample_dropbox().service_type(), Some(ServiceType::Dropbox));
+    assert_eq!(sample_box().service_type(), Some(ServiceType::Box));
+    // 非クラウドは None
+    assert_eq!(VirtualPath::Physical(PathBuf::from(r"C:\tmp")).service_type(), None);
+    assert_eq!(VirtualPath::Shell("::{GUID}".to_string()).service_type(), None);
+}
+
+#[test]
+fn test_service_type_onedrive_personal_via_1drv_ms() {
+    let od = VirtualPath::OneDrive {
+        url: "https://1drv.ms/f/c/abc123".to_string(),
+    };
+    assert_eq!(od.service_type(), Some(ServiceType::OneDrivePersonal));
+}
+
+#[test]
+fn test_is_id_based_only_gdrive_and_box() {
+    assert!(sample_google_drive().is_id_based());
+    assert!(sample_box().is_id_based());
+    assert!(!sample_sharepoint().is_id_based());
+    assert!(!sample_onedrive_personal().is_id_based());
+    assert!(!sample_dropbox().is_id_based());
+    assert!(!VirtualPath::Physical(PathBuf::from(r"C:\tmp")).is_id_based());
+}
+
+#[test]
+fn test_fs_boundary_path_matches_variant_rules() {
+    // Physical はそのまま
+    assert_eq!(
+        VirtualPath::Physical(PathBuf::from(r"C:\tmp\a")).fs_boundary_path(),
+        PathBuf::from(r"C:\tmp\a")
+    );
+    // SharePoint は生 URL
+    assert_eq!(
+        sample_sharepoint().fs_boundary_path(),
+        PathBuf::from("https://contoso.sharepoint.com/sites/Team/Shared%20Documents")
+    );
+    // Archive は internal_path のみ
+    assert_eq!(
+        VirtualPath::from_archive(PathBuf::from("a.zip"), PathBuf::from(r"dir\x")).fs_boundary_path(),
+        PathBuf::from(r"dir\x")
+    );
+    // ID ベースは最終セグメントの file_id
+    assert_eq!(sample_google_drive().fs_boundary_path(), PathBuf::from("abc"));
+    assert_eq!(sample_box().fs_boundary_path(), PathBuf::from("123"));
+    // その他（Dropbox）は正規 URL
+    assert_eq!(sample_dropbox().fs_boundary_path(), sample_dropbox().to_path_buf());
+}
