@@ -106,3 +106,196 @@ impl NavigationHistory {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn vp(path: &str) -> VirtualPath {
+        VirtualPath::Physical(PathBuf::from(path))
+    }
+
+    #[test]
+    fn new_starts_at_initial_with_no_movement() {
+        let history = NavigationHistory::new(vp("C:\\"));
+
+        assert_eq!(history.current(), &vp("C:\\"));
+        assert!(!history.can_back());
+        assert!(!history.can_forward());
+        assert_eq!(history.peek_back(), None);
+        assert_eq!(history.peek_forward(), None);
+
+        let (stack, index) = history.as_slice_with_index();
+        assert_eq!(stack, &[vp("C:\\")]);
+        assert_eq!(index, 0);
+    }
+
+    #[test]
+    fn push_appends_and_advances_index() {
+        let mut history = NavigationHistory::new(vp("a"));
+
+        history.push(vp("b"));
+        history.push(vp("c"));
+
+        assert_eq!(history.current(), &vp("c"));
+        assert!(history.can_back());
+        assert!(!history.can_forward());
+
+        let (stack, index) = history.as_slice_with_index();
+        assert_eq!(stack, &[vp("a"), vp("b"), vp("c")]);
+        assert_eq!(index, 2);
+    }
+
+    #[test]
+    fn back_and_forward_traverse_the_stack() {
+        let mut history = NavigationHistory::new(vp("a"));
+        history.push(vp("b"));
+        history.push(vp("c"));
+
+        assert_eq!(history.back(), Some(&vp("b")));
+        assert_eq!(history.current(), &vp("b"));
+        assert_eq!(history.back(), Some(&vp("a")));
+        assert_eq!(history.current(), &vp("a"));
+
+        assert_eq!(history.forward(), Some(&vp("b")));
+        assert_eq!(history.current(), &vp("b"));
+        assert_eq!(history.forward(), Some(&vp("c")));
+        assert_eq!(history.current(), &vp("c"));
+    }
+
+    #[test]
+    fn back_at_head_returns_none_and_keeps_position() {
+        let mut history = NavigationHistory::new(vp("a"));
+
+        assert_eq!(history.back(), None);
+        assert_eq!(history.current(), &vp("a"));
+        let (_, index) = history.as_slice_with_index();
+        assert_eq!(index, 0);
+    }
+
+    #[test]
+    fn forward_at_tail_returns_none_and_keeps_position() {
+        let mut history = NavigationHistory::new(vp("a"));
+        history.push(vp("b"));
+
+        assert_eq!(history.forward(), None);
+        assert_eq!(history.current(), &vp("b"));
+        let (_, index) = history.as_slice_with_index();
+        assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn push_from_middle_discards_forward_history() {
+        let mut history = NavigationHistory::new(vp("a"));
+        history.push(vp("b"));
+        history.push(vp("c"));
+
+        // 途中(a)まで戻ってから新規 push すると b/c は破棄される。
+        history.back();
+        history.back();
+        assert_eq!(history.current(), &vp("a"));
+
+        history.push(vp("d"));
+
+        assert_eq!(history.current(), &vp("d"));
+        assert!(!history.can_forward());
+        let (stack, index) = history.as_slice_with_index();
+        assert_eq!(stack, &[vp("a"), vp("d")]);
+        assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn peek_does_not_change_index() {
+        let mut history = NavigationHistory::new(vp("a"));
+        history.push(vp("b"));
+        history.push(vp("c"));
+
+        assert_eq!(history.peek_back(), Some(&vp("b")));
+        assert_eq!(history.peek_forward(), None);
+        // peek は index を変えない。
+        assert_eq!(history.current(), &vp("c"));
+
+        history.back();
+        assert_eq!(history.current(), &vp("b"));
+        assert_eq!(history.peek_back(), Some(&vp("a")));
+        assert_eq!(history.peek_forward(), Some(&vp("c")));
+        assert_eq!(history.current(), &vp("b"));
+    }
+
+    #[test]
+    fn commit_back_and_forward_advance_index() {
+        let mut history = NavigationHistory::new(vp("a"));
+        history.push(vp("b"));
+        history.push(vp("c"));
+
+        // peek_back で先読みした b への移動を確定する。
+        assert_eq!(history.peek_back(), Some(&vp("b")));
+        history.commit_back();
+        assert_eq!(history.current(), &vp("b"));
+
+        // peek_forward で先読みした c への移動を確定する。
+        assert_eq!(history.peek_forward(), Some(&vp("c")));
+        history.commit_forward();
+        assert_eq!(history.current(), &vp("c"));
+    }
+
+    #[test]
+    fn commit_at_boundaries_is_a_no_op() {
+        let mut history = NavigationHistory::new(vp("a"));
+        history.push(vp("b"));
+
+        // 末尾で commit_forward しても動かない。
+        history.commit_forward();
+        assert_eq!(history.current(), &vp("b"));
+
+        history.commit_back();
+        assert_eq!(history.current(), &vp("a"));
+        // 先頭で commit_back しても動かない。
+        history.commit_back();
+        assert_eq!(history.current(), &vp("a"));
+    }
+
+    #[test]
+    fn restore_replaces_stack_and_index() {
+        let mut history = NavigationHistory::new(vp("a"));
+
+        let restored = history.restore(vec![vp("x"), vp("y"), vp("z")], 1);
+
+        assert!(restored);
+        assert_eq!(history.current(), &vp("y"));
+        assert!(history.can_back());
+        assert!(history.can_forward());
+        let (stack, index) = history.as_slice_with_index();
+        assert_eq!(stack, &[vp("x"), vp("y"), vp("z")]);
+        assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn restore_rejects_empty_stack() {
+        let mut history = NavigationHistory::new(vp("a"));
+
+        let restored = history.restore(vec![], 0);
+
+        assert!(!restored);
+        // 状態は不変。
+        assert_eq!(history.current(), &vp("a"));
+        let (stack, index) = history.as_slice_with_index();
+        assert_eq!(stack, &[vp("a")]);
+        assert_eq!(index, 0);
+    }
+
+    #[test]
+    fn restore_rejects_out_of_range_index() {
+        let mut history = NavigationHistory::new(vp("a"));
+
+        let restored = history.restore(vec![vp("x"), vp("y")], 2);
+
+        assert!(!restored);
+        // 状態は不変。
+        assert_eq!(history.current(), &vp("a"));
+        let (stack, index) = history.as_slice_with_index();
+        assert_eq!(stack, &[vp("a")]);
+        assert_eq!(index, 0);
+    }
+}
