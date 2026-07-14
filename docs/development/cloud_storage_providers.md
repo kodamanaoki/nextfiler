@@ -373,7 +373,8 @@ auth_services.insert(ServiceType::Box, box_auth_service);
 | 判断軸 | 簡易REST クラスタ | Graph 双子 クラスタ |
 |--------|------------------|---------------------|
 | API | サービス固有の REST | Microsoft Graph (`graph.microsoft.com`) |
-| copy/move/delete | 1 件 1 リクエストの件数ベース逐次 | 202 Accepted → monitor ポーリング |
+| copy | 1 件 1 リクエストの件数ベース逐次 | **202 Accepted → monitor URL ポーリング**（`copy_item_async` のみ） |
+| move / delete | 1 件 1 リクエストの件数ベース逐次 | 逐次（move=PATCH の応答をその場で検証、delete=DELETE を 1 件ずつ実行）。monitor ポーリングは使わない |
 | 実装する trait | `CloudProvider` | `GraphProvider` |
 | 差し込む本体 | `RestCloudFileSystem<P>` | `GraphFileSystem<P>` |
 
@@ -450,13 +451,44 @@ impl AppConfig {
 }
 ```
 
+さらに、この `enabled` トグルを**設定ダイアログから操作できるよう UI を配線する**。
+`cloud_services()` は `enabled` でフィルタするため、UI 配線を怠ると新サービスは設定画面から有効化
+できず、ユーザーが手で `config.toml` を編集しない限りツリーにも一覧にも現れない。
+
+- **`src/presentation/dialogs/settings_dialog/panel_cloud.rs`** — `CloudChecks`（現状 5 サービス固定の
+  チェックボックス集合）にフィールドを 1 つ追加し、`create`（チェックボックス生成・`config.*_enabled()`
+  での初期化）・`read_values`（現状 5 要素タプルを返す）・`ALL_IDS` を新サービス分だけ拡張する。
+  チェックボックスのラベルはツリー表示名（`tree-my-service`。Step 6 で追加）を流用する。
+- **`src/presentation/dialogs/settings_dialog.rs`** — `panel_cloud::read_values` の戻り値を受けて
+  `MyServiceConfig.enabled` を書き込む適用処理に新サービスを加える。
+
 ### Step 4: 認証を配線する
 
 1. **`src/domain/auth.rs`** — `ServiceType` にバリアントを追加し、`AuthConfig::from_my_service_config`
    ファクトリと `MY_SERVICE_SCOPES` 定数を定義する。BYO credentials なら `is_ready()` に分岐を足す。
-2. **`src/infrastructure/auth/dpapi_token_storage.rs`** — `STORAGE_KEY_MY_SERVICE` 定数を追加する。
+2. **`src/infrastructure/auth/dpapi_token_storage.rs`** — `STORAGE_KEY_MY_SERVICE` 定数を追加する
+   （**トークン**の永続化キー）。
 3. **`src/main.rs`** — `AuthConfig` → `AuthService` を生成し、`auth_services.insert(ServiceType::MyService, …)`
    で `AuthServices` レジストリへ登録、`try_restore_session()` でセッション復元する。
+
+> [!IMPORTANT]
+> **BYO credentials（`client_secret` 必須）のサービスは、secret 専用の DPAPI 配線も要る**。
+> Step 2 の `STORAGE_KEY_*` は**トークン**用であり、`client_secret` はそれとは別に扱う。これを怠ると
+> secret を取得できないか、`config.toml` へ平文で書く退行になる。Google Drive / Box が実例:
+>
+> - **`src/infrastructure/auth/dpapi_secret_store.rs`** — `SECRET_KEY_MY_SERVICE_CLIENT_SECRET` 定数と、
+>   起動時に「DPAPI 優先・未保存なら旧 `config.toml` 平文 secret を DPAPI へ移行」する
+>   `resolve_or_migrate_my_service_secret`（`resolve_or_migrate_google_drive_secret` に倣う）を追加。
+> - **`src/main.rs`** — 起動時に `resolve_or_migrate_*` で secret を解決し（移行が起きたら config を
+>   再保存して toml の平文を除去）、`AuthConfig::for_my_service(client_id, secret)` を組む。
+> - **`src/presentation/dialogs/settings_dialog/panel_my_service.rs`** — `panel_box.rs` /
+>   `panel_google_drive.rs` に倣った専用パネル（`client_id` と `client_secret` 入力欄。secret 欄は DPAPI
+>   ストアの値で初期化）を新設する（`enabled` チェックボックスの `panel_cloud.rs` とは別）。
+> - **`src/presentation/dialogs/settings_dialog.rs`** — 適用時に入力 secret を `DpapiSecretStore` へ
+>   `save` / 空なら `clear` する。
+> - **実行中 `AuthService` への反映** — 設定適用後、`AuthConfig::for_my_service(...)` を組んで
+>   `auth.update_config(new_config)` を呼び、再起動なしで新しい資格情報を反映する
+>   （`src/presentation/windows/main_window/app_messages.rs` の Google Drive / Box 経路が実例）。
 
 ### Step 5: VirtualPath を追加する
 
@@ -523,9 +555,15 @@ CloudServiceSpec {
 | 1 | `src/infrastructure.rs` | `pub mod my_service_filesystem;` を追加 |
 | 2 | `src/application/navigator/scheme_provider.rs` | `build_scheme_providers` に `CloudSchemeProvider` を 1 件追加 |
 | 3 | `src/domain/config.rs` | `MyServiceConfig`（`enabled` 含む）+ `AppConfig` フィールド + `my_service_enabled()` |
-| 4 | `src/domain/auth.rs` | `ServiceType` バリアント + `from_my_service_config` + `*_SCOPES`（BYO なら `is_ready()`） |
-| 4 | `src/infrastructure/auth/dpapi_token_storage.rs` | `STORAGE_KEY_MY_SERVICE` |
-| 4 | `src/main.rs` | `AuthService` 生成 + `auth_services.insert(ServiceType::…)` + `try_restore_session()` |
+| 3 | `src/presentation/dialogs/settings_dialog/panel_cloud.rs` | `CloudChecks` / `create` / `read_values` / `ALL_IDS` を新サービス分拡張（有効トグルの UI） |
+| 3 | `src/presentation/dialogs/settings_dialog.rs` | `read_values` の適用処理に新サービスを追加 |
+| 4 | `src/domain/auth.rs` | `ServiceType` バリアント + `from_my_service_config`（BYO なら `for_my_service`）+ `*_SCOPES`（BYO なら `is_ready()`） |
+| 4 | `src/infrastructure/auth/dpapi_token_storage.rs` | `STORAGE_KEY_MY_SERVICE`（トークン用） |
+| 4 | `src/main.rs` | `AuthService` 生成 + `auth_services.insert(ServiceType::…)` + `try_restore_session()`（BYO なら secret の `resolve_or_migrate_*` も） |
+| 4（BYO のみ） | `src/infrastructure/auth/dpapi_secret_store.rs` | `SECRET_KEY_MY_SERVICE_CLIENT_SECRET` + `resolve_or_migrate_my_service_secret` |
+| 4（BYO のみ） | `src/presentation/dialogs/settings_dialog/panel_my_service.rs` | 専用資格情報パネル（`client_id`/`client_secret`。secret は DPAPI ストアで初期化） |
+| 4（BYO のみ） | `src/presentation/dialogs/settings_dialog.rs` | 適用時に secret を `DpapiSecretStore` へ `save`／空なら `clear` |
+| 4（BYO のみ） | `src/presentation/windows/main_window/app_messages.rs` | 設定適用後 `auth.update_config(for_my_service(...))` で実行中反映 |
 | 5 | `src/domain/virtual_path.rs` | バリアント + `is_my_service()` |
 | 5 | `src/domain/virtual_path/display.rs` | `to_canonical_url()` / `address_bar_path()` に case |
 | 5 | `src/domain/virtual_path/parser.rs` | `from_string` にスキーム分岐 |
