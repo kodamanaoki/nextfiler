@@ -432,8 +432,12 @@ provider は [`CloudProvider`](#trait-cloudprovider) のデータ面・I/O 橋�
 ```rust
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct MyServiceConfig {
-    pub client_id: Option<String>,
-    pub client_secret: Option<String>,  // BYO credentials で必要なサービスのみ
+    pub client_id: Option<String>,      // 公開識別子。config.toml に平文で保存
+    /// BYO credentials で必要なサービスのみ。DPAPI 保護のため config.toml へは
+    /// 書き出さず（`skip_serializing`）、旧 toml の平文は読み取り時のみ受け取り起動時に移行する。
+    #[serde(skip_serializing, default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
     pub enabled: Option<bool>,           // 左ペイン表示トグル（#639。未設定は無効）
 }
 
@@ -455,9 +459,15 @@ impl AppConfig {
 `cloud_services()` は `enabled` でフィルタするため、UI 配線を怠ると新サービスは設定画面から有効化
 できず、ユーザーが手で `config.toml` を編集しない限りツリーにも一覧にも現れない。
 
-- **`src/presentation/dialogs/settings_dialog/panel_cloud.rs`** — `CloudChecks`（現状 5 サービス固定の
-  チェックボックス集合）にフィールドを 1 つ追加し、`create`（チェックボックス生成・`config.*_enabled()`
-  での初期化）・`read_values`（現状 5 要素タプルを返す）・`ALL_IDS` を新サービス分だけ拡張する。
+- **`src/presentation/dialogs/settings_dialog/panel_cloud.rs`** — サービス数が随所に固定で埋まっているため、
+  次をすべて新サービス分だけ拡張する:
+  - `CloudChecks`（現状 5 サービス固定のチェックボックス集合）にフィールドを 1 つ追加
+  - `create`（チェックボックス生成・`config.*_enabled()` での初期化）
+  - `read_values`（現状 5 要素タプルを返す）
+  - `ALL_IDS`（現状 `[i32; 6]`。フォント適用対象の ID 配列）
+  - `const ROW_Y: [i32; 5]`（各行の Y 座標。要素を 1 つ追加）
+  - `reposition()` 内の `ids` 配列（`ROW_Y` と zip して DPI 変更時に再配置する。ここを拡張しないと
+    新チェックボックスの配置・再配置がずれる）
   チェックボックスのラベルはツリー表示名（`tree-my-service`。Step 6 で追加）を流用する。
 - **`src/presentation/dialogs/settings_dialog.rs`** — `panel_cloud::read_values` の戻り値を受けて
   `MyServiceConfig.enabled` を書き込む適用処理に新サービスを加える。
@@ -554,8 +564,8 @@ CloudServiceSpec {
 | 1 | `src/infrastructure/my_service_filesystem.rs` + `my_service_filesystem/` | 型エイリアス + `provider.rs`（`CloudProvider` または `GraphProvider` 実装）+ models/reader/writer |
 | 1 | `src/infrastructure.rs` | `pub mod my_service_filesystem;` を追加 |
 | 2 | `src/application/navigator/scheme_provider.rs` | `build_scheme_providers` に `CloudSchemeProvider` を 1 件追加 |
-| 3 | `src/domain/config.rs` | `MyServiceConfig`（`enabled` 含む）+ `AppConfig` フィールド + `my_service_enabled()` |
-| 3 | `src/presentation/dialogs/settings_dialog/panel_cloud.rs` | `CloudChecks` / `create` / `read_values` / `ALL_IDS` を新サービス分拡張（有効トグルの UI） |
+| 3 | `src/domain/config.rs` | `MyServiceConfig`（`client_secret` に `#[serde(skip_serializing, default)]`・`enabled` 含む）+ `AppConfig` フィールド + `my_service_enabled()` |
+| 3 | `src/presentation/dialogs/settings_dialog/panel_cloud.rs` | `CloudChecks` / `create` / `read_values` / `ALL_IDS` / `ROW_Y` / `reposition()` の `ids` 配列を新サービス分拡張（有効トグルの UI） |
 | 3 | `src/presentation/dialogs/settings_dialog.rs` | `read_values` の適用処理に新サービスを追加 |
 | 4 | `src/domain/auth.rs` | `ServiceType` バリアント + `from_my_service_config`（BYO なら `for_my_service`）+ `*_SCOPES`（BYO なら `is_ready()`） |
 | 4 | `src/infrastructure/auth/dpapi_token_storage.rs` | `STORAGE_KEY_MY_SERVICE`（トークン用） |
