@@ -339,6 +339,28 @@ impl VirtualPath {
         }
     }
 
+    /// ID ベースのクラウド（Google Drive / Box）で、子項目の生パス
+    /// （`gdrive://<id>` / `box://<id>` 断片）と表示名から子 VirtualPath を構築する。
+    ///
+    /// scheme 接頭辞の除去とバリアント別 child 構築（[`google_drive_child`](Self::google_drive_child)
+    /// / [`box_child`](Self::box_child)）を一本化する（#780）。非 ID ベース、または child 構築に
+    /// 失敗した場合は `None`（呼び出し側は `from_string` フォールバックする）。
+    pub fn id_based_child(&self, raw_child_path: &str, display_name: &str) -> Option<Self> {
+        match self {
+            Self::GoogleDrive { .. } => {
+                let file_id = raw_child_path
+                    .strip_prefix("gdrive://")
+                    .unwrap_or(raw_child_path);
+                self.google_drive_child(file_id, display_name)
+            }
+            Self::Box { .. } => {
+                let file_id = raw_child_path.strip_prefix("box://").unwrap_or(raw_child_path);
+                self.box_child(file_id, display_name)
+            }
+            _ => None,
+        }
+    }
+
     /// FileSystem トレイトの各操作（list_directory 等）に渡すパスを返す。
     /// Archive の場合は internal_path のみを返す点が to_path_buf() と異なる。
     pub fn to_fs_path(&self) -> PathBuf {

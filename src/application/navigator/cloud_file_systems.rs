@@ -1,6 +1,7 @@
 use crate::application::pinned_folder_manager::PinnedFolderManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
+use crate::domain::auth::ServiceType;
 use crate::domain::config::ConfigStore;
 use std::sync::{Arc, RwLock};
 
@@ -68,6 +69,23 @@ impl CloudFileSystems {
     cloud_slot_accessors!(google_drive, google_drive, set_google_drive);
     cloud_slot_accessors!(dropbox, dropbox, set_dropbox);
     cloud_slot_accessors!(box_storage, box_storage, set_box_storage);
+
+    /// 認証サービス種別に対応する FS インスタンスを返す（未投入・非クラウドは `None`）。
+    ///
+    /// スロット別アクセサ（`google_drive()` 等）へのバリアント個別 `match` を、UI 側の
+    /// スキーム分岐集約（`tree_controller` / `keyboard::navigation`）で単一経路に寄せるための
+    /// サービス駆動ルックアップ（#780、親 #743 P4）。`VirtualPath::service_type()` の戻り値を
+    /// そのまま渡せる。
+    pub fn fs_for_service(&self, service: ServiceType) -> Option<Arc<dyn FileSystem>> {
+        match service {
+            ServiceType::SharePoint => self.sharepoint(),
+            ServiceType::OneDrivePersonal => self.onedrive_personal(),
+            ServiceType::OneDriveBusiness => self.onedrive_business(),
+            ServiceType::GoogleDrive => self.google_drive(),
+            ServiceType::Dropbox => self.dropbox(),
+            ServiceType::Box => self.box_storage(),
+        }
+    }
 
     /// SharePoint 合成リスティング用の登録フォルダー管理を返す（未投入なら `None`）。
     pub fn registered_folder_manager(&self) -> Option<Arc<RegisteredFolderManager>> {

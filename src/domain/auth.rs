@@ -77,6 +77,25 @@ pub enum ServiceType {
     Box,
 }
 
+impl ServiceType {
+    /// ログ・認証起動用の安定したブランド識別子（`&'static str`）。
+    ///
+    /// i18n 表示ラベル（`tree-*`、統合スキームレジストリの `service_display_label`）が
+    /// ロケール依存の `String` を返すのに対し、こちらはロケール非依存で `'static`。
+    /// `AuthenticationOrchestrator::run_login` の `log_name`（`&'static str` 要求）や
+    /// ログ出力に使う（#780、旧・呼び出し側の文字列リテラル直書きを集約）。
+    pub fn brand_name(&self) -> &'static str {
+        match self {
+            ServiceType::SharePoint => "SharePoint",
+            ServiceType::OneDriveBusiness => "OneDrive Business",
+            ServiceType::OneDrivePersonal => "OneDrive Personal",
+            ServiceType::GoogleDrive => "Google Drive",
+            ServiceType::Dropbox => "Dropbox",
+            ServiceType::Box => "Box",
+        }
+    }
+}
+
 /// 認証設定（方式非依存）
 #[derive(Debug, Clone)]
 pub struct AuthConfig {

@@ -128,12 +128,22 @@ pub fn get_tab_icon(path: &VirtualPath) -> HICON {
                 }
                 load_stock_icon_copy(SIID_DESKTOPPC)
             }
-            VirtualPath::SharePoint { .. } => load_svg_icon_or_stock(107, SIID_MYNETWORK),
-            VirtualPath::OneDrive { .. } => load_svg_icon_or_stock(108, SIID_MYNETWORK),
-            VirtualPath::GoogleDrive { .. } => load_svg_icon_or_stock(109, SIID_MYNETWORK),
-            VirtualPath::Dropbox { .. } => load_svg_icon_or_stock(111, SIID_MYNETWORK),
-            // アイコンリソース 112 は Phase 4 で追加する。未登録の間は SIID_MYNETWORK へフォールバックする。
-            VirtualPath::Box { .. } => load_svg_icon_or_stock(112, SIID_MYNETWORK),
+            // クラウド 5 種は SVG リソース ID を統合スキームレジストリの単一ソースから引く
+            // （旧・バリアント別ハードコード 107/108/109/111/112 を集約, #780）。新クラウド追加は
+            // このパターンへ 1 行足すだけで済む（レジストリ側 svg_res_id と対で追加）。
+            VirtualPath::SharePoint { .. }
+            | VirtualPath::OneDrive { .. }
+            | VirtualPath::GoogleDrive { .. }
+            | VirtualPath::Dropbox { .. }
+            | VirtualPath::Box { .. } => {
+                match path
+                    .service_type()
+                    .and_then(crate::application::navigator::svg_res_id_for_service)
+                {
+                    Some(res_id) => load_svg_icon_or_stock(res_id, SIID_MYNETWORK),
+                    None => load_stock_icon_copy(SIID_MYNETWORK),
+                }
+            }
             // 検索結果タブは検索のストックアイコン（虫めがね）
             VirtualPath::Search { .. } => load_stock_icon_copy(SIID_FIND),
         }

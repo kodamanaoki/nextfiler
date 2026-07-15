@@ -266,12 +266,14 @@ pub fn descriptor_for_service(service: ServiceType) -> Option<SchemeDescriptor> 
         .find(|d| d.service_type == Some(service))
 }
 
-/// クラウド認証サービス種別に対応する表示ラベル（統合テーブルの `display_name`）を返す。
+/// クラウド認証サービス種別に対応する統合記述子を、OneDrive Personal/Business を
+/// 合成 OneDrive ルート記述子へ**畳み込んで**返す（非クラウド・未登録は `None`）。
 ///
-/// OneDrive Personal/Business は合成 OneDrive ルート記述子（`service_type: None`）のラベルへ
-/// 集約する。それ以外は `service_type` 一致で引く。非クラウドは `None`。
-/// クラウド接続ダイアログの `service_name`（旧・バリアント個別 match）の単一置換先（#779）。
-pub fn service_display_label(service: ServiceType) -> Option<String> {
+/// [`descriptor_for_service`] は畳み込まない（OneDrivePersonal/Business は `None`）のに対し、
+/// 表示ラベル・ルート VirtualPath・アイコンは合成 OneDrive ルートへ集約したい。これら
+/// 「サービス種別で引く」ヘルパー（[`service_display_label`] / [`root_vpath_for_service`] /
+/// [`svg_res_id_for_service`]）は本畳み込み版を共有する（#780）。
+fn descriptor_for_service_folded(service: ServiceType) -> Option<SchemeDescriptor> {
     // OneDrive の 2 種別は合成ルート記述子へ正規化する（記述子側は service_type=None のため
     // service_type 一致では引けない）。ルートパスで対応付ける。
     let onedrive_root = matches!(
@@ -279,14 +281,39 @@ pub fn service_display_label(service: ServiceType) -> Option<String> {
         ServiceType::OneDrivePersonal | ServiceType::OneDriveBusiness
     )
     .then_some(crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH);
-    scheme_descriptors()
-        .iter()
-        .find(|d| {
-            d.is_cloud
-                && (d.service_type == Some(service)
-                    || onedrive_root.is_some_and(|r| d.root_path == r))
-        })
-        .map(|d| (d.display_name)())
+    scheme_descriptors().into_iter().find(|d| {
+        d.is_cloud
+            && (d.service_type == Some(service)
+                || onedrive_root.is_some_and(|r| d.root_path == r))
+    })
+}
+
+/// クラウド認証サービス種別に対応する表示ラベル（統合テーブルの `display_name`）を返す。
+///
+/// OneDrive Personal/Business は合成 OneDrive ルート記述子のラベルへ集約する。非クラウドは `None`。
+/// クラウド接続ダイアログの `service_name`（旧・バリアント個別 match）の単一置換先（#779）。
+pub fn service_display_label(service: ServiceType) -> Option<String> {
+    descriptor_for_service_folded(service).map(|d| (d.display_name)())
+}
+
+/// クラウド認証サービス種別に対応する正規ルート VirtualPath を返す（非クラウドは `None`）。
+///
+/// OneDrive Personal/Business は合成 OneDrive ルート（`Physical(ONEDRIVE_ROOT_PATH)`）へ
+/// 畳み込む。ツリーの祖先疑似ルート展開（`tree_controller`）が各バリアント個別の手書き
+/// 再構築をやめてここから引くための単一ソース（#780）。
+pub fn root_vpath_for_service(service: ServiceType) -> Option<VirtualPath> {
+    descriptor_for_service_folded(service)
+        .and_then(|d| d.root_vpath)
+        .map(|f| f())
+}
+
+/// クラウド認証サービス種別に対応するツリー/タブアイコンの SVG リソース ID を返す
+/// （非クラウドは `None`）。
+///
+/// OneDrive Personal/Business は合成 OneDrive ルートのアイコンへ畳み込む。
+/// `icon_helper::get_tab_icon` のクラウド別ハードコード（107/108/109/111/112）の置換先（#780）。
+pub fn svg_res_id_for_service(service: ServiceType) -> Option<u16> {
+    descriptor_for_service_folded(service).and_then(|d| d.svg_res_id)
 }
 
 // ─── セクション射影ビュー（旧 `SectionSpec`。呼び出し側無変更）────────────────
@@ -619,5 +646,50 @@ mod tests {
             .map(|d| d.root_path)
             .collect();
         assert_eq!(id_based, vec!["gdrive://root", "box://0"]);
+    }
+
+    #[test]
+    fn test_root_vpath_for_service_folds_onedrive() {
+        use crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH;
+        // service_type を持つクラウドは 1:1 でルート VirtualPath を引ける。
+        assert_eq!(
+            root_vpath_for_service(ServiceType::GoogleDrive),
+            Some(VirtualPath::GoogleDrive {
+                segments: vec![("root".into(), "Google Drive".into())],
+            })
+        );
+        assert_eq!(
+            root_vpath_for_service(ServiceType::Box),
+            Some(VirtualPath::Box {
+                segments: vec![("0".into(), "Box".into())],
+            })
+        );
+        // OneDrive Personal/Business は合成 OneDrive ルート（Physical）へ畳み込む。
+        let onedrive_root =
+            Some(VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH)));
+        assert_eq!(
+            root_vpath_for_service(ServiceType::OneDrivePersonal),
+            onedrive_root
+        );
+        assert_eq!(
+            root_vpath_for_service(ServiceType::OneDriveBusiness),
+            onedrive_root
+        );
+    }
+
+    #[test]
+    fn test_svg_res_id_for_service_folds_onedrive() {
+        assert_eq!(svg_res_id_for_service(ServiceType::SharePoint), Some(107));
+        assert_eq!(svg_res_id_for_service(ServiceType::GoogleDrive), Some(109));
+        assert_eq!(svg_res_id_for_service(ServiceType::Box), Some(112));
+        // OneDrive Personal/Business は合成 OneDrive ルートのアイコン（108）へ畳み込む。
+        assert_eq!(
+            svg_res_id_for_service(ServiceType::OneDrivePersonal),
+            Some(108)
+        );
+        assert_eq!(
+            svg_res_id_for_service(ServiceType::OneDriveBusiness),
+            Some(108)
+        );
     }
 }
