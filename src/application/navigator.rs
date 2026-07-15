@@ -87,12 +87,22 @@ struct StreamingSink<'a> {
     on_batch: Option<&'a dyn Fn(Vec<FileItem>, Option<NavCommit>)>,
     /// 初回バッチに載せる確定情報。1 回 take して以降は `None`。
     commit: Option<NavCommit>,
+    /// 初回バッチ commit の共有リンク解決に使う FS (#772)。共有リンク（/:f:/s/ 等）は
+    /// `list_directory` が `sharing_url_cache` を埋めた後に push_batch されるため、この
+    /// 時点で解決すると正規 URL になる（列挙前に解決すると生 URL にフォールバックする）。
+    fs: &'a Arc<dyn FileSystem>,
 }
 
 impl ListingSink for StreamingSink<'_> {
     fn push_batch(&mut self, batch: Vec<FileItem>) {
         if let Some(cb) = self.on_batch {
-            cb(batch.clone(), self.commit.take());
+            // 初回バッチの確定情報。共有リンクはこの時点でキャッシュ済みのため正規 URL へ
+            // 解決する。非共有パスでは no-op (#772)。
+            let commit = self.commit.take().map(|mut c| {
+                c.path = SharingUrlResolver::resolve(c.path, self.fs);
+                c
+            });
+            cb(batch.clone(), commit);
         }
         self.items.extend(batch);
     }
@@ -286,13 +296,19 @@ impl Navigator {
         // (#557)。列挙自体は従来どおり `req.path.to_fs_path()` を使うため挙動は不変。
         // Push のみ set_path と同じパス正規化を行う。Back/Forward/Replace は
         // 履歴/現在の正規化済みパスをそのまま使う（既存の apply_path / list_current 挙動）。
+        //
+        // 共有リンク（/:f:/s/ 等）の正規 URL への解決だけは列挙後に行う。解決は
+        // `sharing_url_cache` 参照だが、キャッシュを埋めるのは `list_directory` のため、
+        // ここで解決すると生 URL にフォールバックしてしまう (#772)。初回バッチの
+        // `NavCommit.path` は `StreamingSink::push_batch` で、完了時の `PreparedListing.path`
+        // は列挙後にそれぞれ解決する（canonicalize / resolve_virtual_path は Physical /
+        // GoogleDrive 専用でキャッシュ非依存のため従来どおり列挙前に済ませる）。
         let path = if req.kind == NavKind::Push {
             let mut path = req.path.clone();
             if let VirtualPath::Physical(p) = &path {
                 let normalized = req.fs.canonicalize_path(p);
                 path = VirtualPath::Physical(normalized);
             }
-            let path = SharingUrlResolver::resolve(path, &req.fs);
             req.fs.resolve_virtual_path(path)
         } else {
             req.path.clone()
@@ -308,9 +324,14 @@ impl Navigator {
             items: Vec::new(),
             on_batch,
             commit: Some(commit),
+            fs: &req.fs,
         };
         req.fs
             .list_directory(&req.path.to_fs_path(), &mut sink, cancel)?;
+        // 共有リンクを正規 URL へ解決する（`list_directory` がキャッシュを埋めた後）。
+        // 非共有パスでは no-op。初回バッチ commit と同一 fs・同一キャッシュで解決するため
+        // `begin_navigation` と `commit_navigation` で同一値になる (#772 / #557)。
+        let path = SharingUrlResolver::resolve(path, &req.fs);
         let mut items = sink.items;
         // 表示順への整列を **ワーカースレッド側で** 済ませる（#540 Phase 2b / Design A）。従来は
         // UI スレッドの `apply_items_to_pane` で `sort_in_display_order` していたため、巨大ディレクトリ
@@ -833,6 +854,103 @@ mod tests {
         let names: Vec<_> = prepared.items.iter().map(|i| i.name.clone()).collect();
         // ディレクトリ優先 → ファイル名 case-insensitive 昇順。
         assert_eq!(names, vec!["sub", "Apple.txt", "zebra.txt"]);
+    }
+
+    /// 共有リンク（/:f:/s/ 等）の Push で、`list_directory` がキャッシュを埋めた後に
+    /// 正規 URL へ解決され、初回バッチ `NavCommit.path`（#557 早期確定経路）と
+    /// `PreparedListing.path`（完了時 commit 経路）の両方が生 URL でなく正規 URL に
+    /// なること (#772)。修正前は列挙前に解決していたためキャッシュ空 → 生 URL に
+    /// フォールバックし、アドレスバー/タブに ID が表示されていた。
+    #[test]
+    fn test_list_for_request_sharing_url_resolved_after_listing() {
+        use crate::domain::file_system::FileType;
+        use std::path::Path;
+        use std::sync::atomic::Ordering;
+
+        const SHARING_URL: &str = "https://contoso.sharepoint.com/:f:/s/Team/abc123";
+        const CANONICAL_URL: &str =
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents/Reports";
+
+        // `resolve_canonical_path` が「`list_directory` 呼出し後にのみ」解決を返す FS。
+        // 実 Graph FS が `list_sharing_url_async` でキャッシュを埋めてから push_batch する
+        // 挙動を模す（`MockFileSystem` は共有リンク解決を持たないため別途用意する）。
+        struct SharingUrlFs {
+            listed: AtomicBool,
+        }
+        impl FileSystem for SharingUrlFs {
+            fn list_directory(
+                &self,
+                _path: &Path,
+                sink: &mut dyn ListingSink,
+                _cancel: Option<&AtomicBool>,
+            ) -> Result<(), AppError> {
+                // 列挙でキャッシュが埋まる → 以後 resolve_canonical_path が Some を返す。
+                self.listed.store(true, Ordering::SeqCst);
+                sink.push_batch(vec![FileItem::new(
+                    "child".into(),
+                    PathBuf::from(format!("{}/child", CANONICAL_URL)),
+                    FileType::Directory,
+                    0,
+                    None,
+                    0,
+                )]);
+                Ok(())
+            }
+            fn resolve_canonical_path(&self, path: &Path) -> Option<PathBuf> {
+                if self.listed.load(Ordering::SeqCst) && path.to_string_lossy() == SHARING_URL {
+                    Some(PathBuf::from(CANONICAL_URL))
+                } else {
+                    None
+                }
+            }
+            fn exists(&self, _: &Path) -> bool {
+                true
+            }
+            fn list_drives(&self) -> Result<Vec<String>, AppError> {
+                Ok(vec![])
+            }
+            fn get_item(&self, _: &Path) -> Result<FileItem, AppError> {
+                unimplemented!()
+            }
+        }
+
+        let fs: Arc<dyn FileSystem> = Arc::new(SharingUrlFs {
+            listed: AtomicBool::new(false),
+        });
+        let req = NavigationRequest {
+            path: VirtualPath::SharePoint {
+                url: SHARING_URL.to_string(),
+            },
+            fs: fs.clone(),
+            kind: NavKind::Push,
+            target_name: None,
+        };
+
+        // 初回バッチの NavCommit を捕捉する。
+        let captured: std::cell::RefCell<Vec<Option<NavCommit>>> =
+            std::cell::RefCell::new(Vec::new());
+        let on_batch =
+            |_items: Vec<FileItem>, commit: Option<NavCommit>| captured.borrow_mut().push(commit);
+        let prepared = Navigator::list_for_request(&req, None, Some(&on_batch)).unwrap();
+
+        let expected = VirtualPath::from_string(CANONICAL_URL);
+
+        // 完了時 commit_navigation 経路（非ストリーミング）が正規 URL。
+        assert_eq!(
+            prepared.path, expected,
+            "PreparedListing.path が生の共有 URL のまま（ID 表示バグ）"
+        );
+
+        // 初回バッチ NavCommit.path（#557 begin_navigation 早期確定経路）も正規 URL。
+        let captured = captured.into_inner();
+        let first_commit = captured
+            .first()
+            .and_then(|c| c.clone())
+            .expect("初回バッチに NavCommit が無い");
+        assert_eq!(
+            first_commit.path, expected,
+            "初回バッチ NavCommit.path が生の共有 URL のまま（ID 表示バグ）"
+        );
     }
 
     // --- 追加のエッジケーステスト ---
