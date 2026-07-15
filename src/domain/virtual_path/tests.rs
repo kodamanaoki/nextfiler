@@ -559,6 +559,29 @@ fn test_to_input_default_cloud_keeps_canonical_url() {
 }
 
 #[test]
+fn test_from_string_empty_body_scheme_resolves_to_root() {
+    // #773: 空ボディのクラウドスキームがそれぞれのルートへ解決されることを固定する。
+    // アドレスバー正規化（navigation.rs）が `://` を保護した後、from_string がルートを返す。
+    assert_eq!(
+        VirtualPath::from_string("box://"),
+        VirtualPath::Box {
+            segments: vec![("0".to_string(), "Box".to_string())],
+        }
+    );
+    assert_eq!(
+        VirtualPath::from_string("gdrive://"),
+        VirtualPath::GoogleDrive {
+            segments: vec![("root".to_string(), "Google Drive".to_string())],
+        }
+    );
+    // ルートは各々の canonical URL と round-trip する。
+    let box_root = VirtualPath::Box {
+        segments: vec![("0".to_string(), "Box".to_string())],
+    };
+    assert_eq!(VirtualPath::from_string(&box_root.to_input_default()), box_root);
+}
+
+#[test]
 fn test_normalize_https_url_for_input() {
     // 未エンコードのスペースをエンコードする
     let result = super::url_normalizer::normalize_https_url_for_input(
