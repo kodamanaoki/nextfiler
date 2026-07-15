@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use windows::Win32::Foundation::{HWND, LPARAM, S_OK, WPARAM};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -7,10 +9,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::application::registered_folder_manager::RegisteredFolderManager;
+use crate::domain::config::AppConfig as Config;
 use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use super::layout::scale_to_dpi as s;
+use super::panel::SettingsPanel;
 
 pub const ID_BM_LISTBOX: i32 = 700;
 pub const ID_BM_BTN_ADD: i32 = 701;
@@ -34,14 +38,33 @@ const BM_BTN_UP_W: i32 = 40;
 const BM_BTN_DOWN_X: i32 = BM_BTN_UP_X + BM_BTN_UP_W + 8; // 272
 const BM_BTN_DOWN_W: i32 = 40;
 
-/// 登録フォルダパネルのコントロールを生成する。リストボックスの HWND を返す。
+const ALL_IDS: [i32; 5] = [
+    ID_BM_LISTBOX,
+    ID_BM_BTN_ADD,
+    ID_BM_BTN_DELETE,
+    ID_BM_BTN_UP,
+    ID_BM_BTN_DOWN,
+];
+
+/// 登録フォルダ（ブックマーク）カテゴリのパネル。
+///
+/// 他パネルと異なり値の保持源は `config` ではなく `RegisteredFolderManager`。
+/// 追加/削除/並べ替えは即座に manager を更新し、OK 時に
+/// `config.registered_folders = manager.to_vec()` として書き出す。
+pub struct BookmarkPanel {
+    container: HWND,
+    listbox: HWND,
+    manager: Arc<RegisteredFolderManager>,
+}
+
+/// 登録フォルダパネルのコントロールを生成する。
 pub fn create(
     parent: HWND,
     h_font: HFONT,
     dpi: u32,
-    manager: &RegisteredFolderManager,
-) -> anyhow::Result<HWND> {
-    let hwnd_listbox = ControlBuilder::new(parent, dpi)
+    manager: Arc<RegisteredFolderManager>,
+) -> anyhow::Result<Box<dyn SettingsPanel>> {
+    let listbox = ControlBuilder::new(parent, dpi)
         .class(windows::core::w!("LISTBOX"))
         .ex_style(windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(
             WS_EX_CLIENTEDGE.0,
@@ -51,7 +74,7 @@ pub fn create(
         .id(ID_BM_LISTBOX)
         .build()?;
 
-    populate(hwnd_listbox, manager);
+    populate(listbox, &manager);
 
     ControlBuilder::new(parent, dpi)
         .class(windows::core::w!("BUTTON"))
@@ -78,56 +101,85 @@ pub fn create(
         .id(ID_BM_BTN_DOWN)
         .build()?;
 
-    DialogHelper::apply_font_to_controls(
-        parent,
-        &[
-            ID_BM_LISTBOX,
-            ID_BM_BTN_ADD,
-            ID_BM_BTN_DELETE,
-            ID_BM_BTN_UP,
-            ID_BM_BTN_DOWN,
-        ],
-        h_font,
-    );
+    DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
-    Ok(hwnd_listbox)
+    Ok(Box::new(BookmarkPanel {
+        container: parent,
+        listbox,
+        manager,
+    }))
 }
 
-/// DPI 変更時にコントロールを再配置する
-pub fn reposition(panel: HWND, hwnd_listbox: HWND, dpi: u32) {
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd_listbox,
-            None,
-            s(BM_LISTBOX_X, dpi),
-            s(BM_LISTBOX_Y, dpi),
-            s(BM_LISTBOX_W, dpi),
-            s(BM_LISTBOX_H, dpi),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        for (btn_id, x, w) in [
-            (ID_BM_BTN_ADD, BM_BTN_ADD_X, BM_BTN_ADD_W),
-            (ID_BM_BTN_DELETE, BM_BTN_DELETE_X, BM_BTN_DELETE_W),
-            (ID_BM_BTN_UP, BM_BTN_UP_X, BM_BTN_UP_W),
-            (ID_BM_BTN_DOWN, BM_BTN_DOWN_X, BM_BTN_DOWN_W),
-        ] {
-            if let Ok(ctrl) = GetDlgItem(Some(panel), btn_id) {
-                let _ = SetWindowPos(
-                    ctrl,
-                    None,
-                    s(x, dpi),
-                    s(BM_BTN_Y, dpi),
-                    s(w, dpi),
-                    s(BM_BTN_H, dpi),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                );
+impl SettingsPanel for BookmarkPanel {
+    fn container(&self) -> HWND {
+        self.container
+    }
+
+    fn write_to_config(&self, config: &mut Config) {
+        config.registered_folders = Some(self.manager.to_vec());
+    }
+
+    fn reposition(&self, dpi: u32) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.listbox,
+                None,
+                s(BM_LISTBOX_X, dpi),
+                s(BM_LISTBOX_Y, dpi),
+                s(BM_LISTBOX_W, dpi),
+                s(BM_LISTBOX_H, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            for (btn_id, x, w) in [
+                (ID_BM_BTN_ADD, BM_BTN_ADD_X, BM_BTN_ADD_W),
+                (ID_BM_BTN_DELETE, BM_BTN_DELETE_X, BM_BTN_DELETE_W),
+                (ID_BM_BTN_UP, BM_BTN_UP_X, BM_BTN_UP_W),
+                (ID_BM_BTN_DOWN, BM_BTN_DOWN_X, BM_BTN_DOWN_W),
+            ] {
+                if let Ok(ctrl) = GetDlgItem(Some(self.container), btn_id) {
+                    let _ = SetWindowPos(
+                        ctrl,
+                        None,
+                        s(x, dpi),
+                        s(BM_BTN_Y, dpi),
+                        s(w, dpi),
+                        s(BM_BTN_H, dpi),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
             }
+        }
+    }
+
+    fn apply_font(&self, font: HFONT) {
+        DialogHelper::apply_font_to_controls(self.container, &ALL_IDS, font);
+    }
+
+    fn on_command(&self, window: HWND, id: i32) -> bool {
+        match id {
+            ID_BM_BTN_ADD => {
+                handle_add(window, self.listbox, &self.manager);
+                true
+            }
+            ID_BM_BTN_DELETE => {
+                handle_delete(self.listbox, &self.manager);
+                true
+            }
+            ID_BM_BTN_UP => {
+                handle_move_up(self.listbox, &self.manager);
+                true
+            }
+            ID_BM_BTN_DOWN => {
+                handle_move_down(self.listbox, &self.manager);
+                true
+            }
+            _ => false,
         }
     }
 }
 
 /// リストボックスの内容を登録フォルダで再構築する
-pub fn populate(listbox: HWND, manager: &RegisteredFolderManager) {
+fn populate(listbox: HWND, manager: &RegisteredFolderManager) {
     unsafe {
         let _ = SendMessageW(listbox, LB_RESETCONTENT, None, None);
     }
@@ -146,37 +198,37 @@ pub fn populate(listbox: HWND, manager: &RegisteredFolderManager) {
 }
 
 /// リストボックスの現在選択インデックスを返す
-pub fn selected_index(hwnd_listbox: HWND) -> Option<usize> {
-    let idx = unsafe { SendMessageW(hwnd_listbox, LB_GETCURSEL, None, None).0 };
+fn selected_index(listbox: HWND) -> Option<usize> {
+    let idx = unsafe { SendMessageW(listbox, LB_GETCURSEL, None, None).0 };
     if idx < 0 { None } else { Some(idx as usize) }
 }
 
 /// 追加ボタン処理
-pub fn handle_add(parent: HWND, hwnd_listbox: HWND, manager: &RegisteredFolderManager) {
+fn handle_add(parent: HWND, listbox: HWND, manager: &RegisteredFolderManager) {
     if let Some(path) = show_folder_browser(parent) {
         manager.add(path.clone());
-        populate(hwnd_listbox, manager);
+        populate(listbox, manager);
         let folders = manager.get();
         if let Some(idx) = folders.iter().position(|f| f.path == path) {
             unsafe {
-                let _ = SendMessageW(hwnd_listbox, LB_SETCURSEL, Some(WPARAM(idx)), None);
+                let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(idx)), None);
             }
         }
     }
 }
 
 /// 削除ボタン処理
-pub fn handle_delete(hwnd_listbox: HWND, manager: &RegisteredFolderManager) {
-    if let Some(idx) = selected_index(hwnd_listbox) {
+fn handle_delete(listbox: HWND, manager: &RegisteredFolderManager) {
+    if let Some(idx) = selected_index(listbox) {
         let folders = manager.get();
         if let Some(folder) = folders.get(idx) {
             manager.remove(&folder.path.clone());
-            populate(hwnd_listbox, manager);
+            populate(listbox, manager);
             let new_count = manager.get().len();
             if new_count > 0 {
                 let new_sel = if idx < new_count { idx } else { new_count - 1 };
                 unsafe {
-                    let _ = SendMessageW(hwnd_listbox, LB_SETCURSEL, Some(WPARAM(new_sel)), None);
+                    let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(new_sel)), None);
                 }
             }
         }
@@ -184,33 +236,33 @@ pub fn handle_delete(hwnd_listbox: HWND, manager: &RegisteredFolderManager) {
 }
 
 /// 上移動ボタン処理
-pub fn handle_move_up(hwnd_listbox: HWND, manager: &RegisteredFolderManager) {
-    if let Some(idx) = selected_index(hwnd_listbox)
+fn handle_move_up(listbox: HWND, manager: &RegisteredFolderManager) {
+    if let Some(idx) = selected_index(listbox)
         && idx > 0
     {
         manager.move_up(idx);
-        populate(hwnd_listbox, manager);
+        populate(listbox, manager);
         unsafe {
-            let _ = SendMessageW(hwnd_listbox, LB_SETCURSEL, Some(WPARAM(idx - 1)), None);
+            let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(idx - 1)), None);
         }
     }
 }
 
 /// 下移動ボタン処理
-pub fn handle_move_down(hwnd_listbox: HWND, manager: &RegisteredFolderManager) {
-    if let Some(idx) = selected_index(hwnd_listbox)
+fn handle_move_down(listbox: HWND, manager: &RegisteredFolderManager) {
+    if let Some(idx) = selected_index(listbox)
         && idx + 1 < manager.get().len()
     {
         manager.move_down(idx);
-        populate(hwnd_listbox, manager);
+        populate(listbox, manager);
         unsafe {
-            let _ = SendMessageW(hwnd_listbox, LB_SETCURSEL, Some(WPARAM(idx + 1)), None);
+            let _ = SendMessageW(listbox, LB_SETCURSEL, Some(WPARAM(idx + 1)), None);
         }
     }
 }
 
 /// フォルダ選択ダイアログを表示してパスを返す
-pub fn show_folder_browser(parent: HWND) -> Option<String> {
+fn show_folder_browser(parent: HWND) -> Option<String> {
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
         CoTaskMemFree, CoUninitialize,

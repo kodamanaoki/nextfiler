@@ -8,6 +8,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use super::layout::scale_to_dpi as s;
+use super::panel::SettingsPanel;
 
 pub const ID_CLOUD_DESC_LABEL: i32 = 900;
 pub const ID_CHECK_SHAREPOINT: i32 = 901;
@@ -22,26 +23,17 @@ const BM_GETCHECK: u32 = 0x00F0;
 const BST_CHECKED: usize = 1;
 const BST_UNCHECKED: usize = 0;
 
-/// 各クラウドサービスのチェックボックス HWND をまとめて返す。
-pub struct CloudChecks {
-    pub sharepoint: HWND,
-    pub onedrive: HWND,
-    pub google_drive: HWND,
-    pub dropbox: HWND,
-    pub box_storage: HWND,
-}
-
-impl CloudChecks {
-    /// 全ハンドルが null の初期値（コントロール生成前のプレースホルダ）。
-    pub const fn null() -> Self {
-        Self {
-            sharepoint: HWND(std::ptr::null_mut()),
-            onedrive: HWND(std::ptr::null_mut()),
-            google_drive: HWND(std::ptr::null_mut()),
-            dropbox: HWND(std::ptr::null_mut()),
-            box_storage: HWND(std::ptr::null_mut()),
-        }
-    }
+/// クラウド（全般）カテゴリのパネル。各サービスの有効/無効チェックボックスを保持する。
+///
+/// 各サービスの `client_id`（GD=7/Box=8）よりも後の index（10）で `write_to_config`
+/// されるため、`enabled` の書き込みが client_id を破壊しない。
+pub struct CloudPanel {
+    container: HWND,
+    sharepoint: HWND,
+    onedrive: HWND,
+    google_drive: HWND,
+    dropbox: HWND,
+    box_storage: HWND,
 }
 
 /// 説明ラベルの矩形（96 DPI 基準）。2 行の説明が見切れないよう高さを確保する。
@@ -50,14 +42,22 @@ const DESC_RECT: (i32, i32, i32, i32) = (16, 12, 460, 56);
 /// 各チェックボックスの y 座標（96 DPI 基準）。表示順に対応。説明ラベル下から開始する。
 const ROW_Y: [i32; 5] = [76, 108, 140, 172, 204];
 
+const ALL_IDS: [i32; 6] = [
+    ID_CLOUD_DESC_LABEL,
+    ID_CHECK_SHAREPOINT,
+    ID_CHECK_ONEDRIVE,
+    ID_CHECK_GOOGLE_DRIVE,
+    ID_CHECK_DROPBOX,
+    ID_CHECK_BOX,
+];
+
 /// クラウドパネルのコントロールを生成する。
-/// 5 サービスの有効/無効チェックボックス HWND を返す。
 pub fn create(
     parent: HWND,
     h_font: HFONT,
     dpi: u32,
     config: &Config,
-) -> anyhow::Result<CloudChecks> {
+) -> anyhow::Result<Box<dyn SettingsPanel>> {
     // 説明（無効化したサービスは左ペインから隠れる旨）
     ControlBuilder::new(parent, dpi)
         .text(&crate::fl!("settings-cloud-description"))
@@ -109,13 +109,14 @@ pub fn create(
 
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
-    Ok(CloudChecks {
+    Ok(Box::new(CloudPanel {
+        container: parent,
         sharepoint,
         onedrive,
         google_drive,
         dropbox,
         box_storage,
-    })
+    }))
 }
 
 /// チェックボックスを 1 つ生成し、初期チェック状態を設定する。
@@ -142,65 +143,80 @@ fn make_check(
     Ok(hwnd)
 }
 
-pub const ALL_IDS: [i32; 6] = [
-    ID_CLOUD_DESC_LABEL,
-    ID_CHECK_SHAREPOINT,
-    ID_CHECK_ONEDRIVE,
-    ID_CHECK_GOOGLE_DRIVE,
-    ID_CHECK_DROPBOX,
-    ID_CHECK_BOX,
-];
-
-/// DPI 変更時にコントロールを再配置する。
-pub fn reposition(panel: HWND, dpi: u32) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-    };
-    let place = |id: i32, x: i32, y: i32, w: i32, h: i32| unsafe {
-        if let Ok(ctrl) = GetDlgItem(Some(panel), id) {
-            let _ = SetWindowPos(
-                ctrl,
-                None,
-                s(x, dpi),
-                s(y, dpi),
-                s(w, dpi),
-                s(h, dpi),
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-    };
-    place(
-        ID_CLOUD_DESC_LABEL,
-        DESC_RECT.0,
-        DESC_RECT.1,
-        DESC_RECT.2,
-        DESC_RECT.3,
-    );
-    let ids = [
-        ID_CHECK_SHAREPOINT,
-        ID_CHECK_ONEDRIVE,
-        ID_CHECK_GOOGLE_DRIVE,
-        ID_CHECK_DROPBOX,
-        ID_CHECK_BOX,
-    ];
-    for (id, y) in ids.iter().zip(ROW_Y.iter()) {
-        place(*id, 16, *y, 300, 24);
-    }
-}
-
-/// チェックボックスの状態を読み取り、各サービスの有効/無効を返す。
-/// 戻り値: (sharepoint, onedrive, google_drive, dropbox, box)
-pub fn read_values(checks: &CloudChecks) -> (bool, bool, bool, bool, bool) {
-    let is_checked = |hwnd: HWND| -> bool {
+impl CloudPanel {
+    fn is_checked(hwnd: HWND) -> bool {
         let r =
             unsafe { SendMessageW(hwnd, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 as usize };
         r == BST_CHECKED
-    };
-    (
-        is_checked(checks.sharepoint),
-        is_checked(checks.onedrive),
-        is_checked(checks.google_drive),
-        is_checked(checks.dropbox),
-        is_checked(checks.box_storage),
-    )
+    }
+}
+
+impl SettingsPanel for CloudPanel {
+    fn container(&self) -> HWND {
+        self.container
+    }
+
+    fn write_to_config(&self, config: &mut Config) {
+        // 各 *Config の enabled へ反映する（#639）。
+        // config 構造体が未生成のサービスは unwrap_or_default で生成してから設定する。
+        let mut sp = config.sharepoint.clone().unwrap_or_default();
+        sp.enabled = Some(Self::is_checked(self.sharepoint));
+        config.sharepoint = Some(sp);
+
+        let mut od = config.onedrive.clone().unwrap_or_default();
+        od.enabled = Some(Self::is_checked(self.onedrive));
+        config.onedrive = Some(od);
+
+        let mut gd = config.google_drive.clone().unwrap_or_default();
+        gd.enabled = Some(Self::is_checked(self.google_drive));
+        config.google_drive = Some(gd);
+
+        let mut db = config.dropbox.clone().unwrap_or_default();
+        db.enabled = Some(Self::is_checked(self.dropbox));
+        config.dropbox = Some(db);
+
+        let mut bx = config.box_storage.clone().unwrap_or_default();
+        bx.enabled = Some(Self::is_checked(self.box_storage));
+        config.box_storage = Some(bx);
+    }
+
+    fn reposition(&self, dpi: u32) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        };
+        let place = |id: i32, x: i32, y: i32, w: i32, h: i32| unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(self.container), id) {
+                let _ = SetWindowPos(
+                    ctrl,
+                    None,
+                    s(x, dpi),
+                    s(y, dpi),
+                    s(w, dpi),
+                    s(h, dpi),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        };
+        place(
+            ID_CLOUD_DESC_LABEL,
+            DESC_RECT.0,
+            DESC_RECT.1,
+            DESC_RECT.2,
+            DESC_RECT.3,
+        );
+        let ids = [
+            ID_CHECK_SHAREPOINT,
+            ID_CHECK_ONEDRIVE,
+            ID_CHECK_GOOGLE_DRIVE,
+            ID_CHECK_DROPBOX,
+            ID_CHECK_BOX,
+        ];
+        for (id, y) in ids.iter().zip(ROW_Y.iter()) {
+            place(*id, 16, *y, 300, 24);
+        }
+    }
+
+    fn apply_font(&self, font: HFONT) {
+        DialogHelper::apply_font_to_controls(self.container, &ALL_IDS, font);
+    }
 }

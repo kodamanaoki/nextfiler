@@ -14,6 +14,7 @@ use crate::presentation::dialogs::control_builder::ControlBuilder;
 use crate::presentation::dialogs::dialog_helper::DialogHelper;
 
 use super::layout::scale_to_dpi as s;
+use super::panel::SettingsPanel;
 
 pub const ID_GD_DESC_LABEL: i32 = 800;
 pub const ID_GD_CLIENT_ID_LABEL: i32 = 801;
@@ -29,8 +30,17 @@ const ALL_IDS: [i32; 5] = [
     ID_GD_CLIENT_SECRET_EDIT,
 ];
 
+/// Google Drive 認証情報（BYO credentials）カテゴリのパネル。
+///
+/// `client_id` は config.toml、`client_secret` は DPAPI ストアに保存する
+/// （toml には secret を残さない）。
+pub struct GoogleDrivePanel {
+    container: HWND,
+    client_id: HWND,
+    client_secret: HWND,
+}
+
 /// Google Drive 認証情報パネルのコントロールを生成する。
-/// (client_id エディット, client_secret エディット) を返す。
 ///
 /// `client_id` は config.toml、`client_secret` は DPAPI ストアから読み込んで初期値とする。
 pub fn create(
@@ -38,7 +48,7 @@ pub fn create(
     h_font: HFONT,
     dpi: u32,
     config: &Config,
-) -> anyhow::Result<(HWND, HWND)> {
+) -> anyhow::Result<Box<dyn SettingsPanel>> {
     let client_id_init = config
         .google_drive
         .as_ref()
@@ -63,7 +73,7 @@ pub fn create(
         .id(ID_GD_CLIENT_ID_LABEL)
         .build()?;
 
-    let hwnd_client_id = ControlBuilder::new(parent, dpi)
+    let client_id = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(&client_id_init)
         // ES_AUTOHSCROLL: 長い client_id を横スクロールで入力・表示できるようにする
@@ -78,7 +88,7 @@ pub fn create(
         .id(ID_GD_CLIENT_SECRET_LABEL)
         .build()?;
 
-    let hwnd_client_secret = ControlBuilder::new(parent, dpi)
+    let client_secret = ControlBuilder::new(parent, dpi)
         .class(w!("EDIT"))
         .text(&secret_init)
         .style(
@@ -94,49 +104,74 @@ pub fn create(
 
     DialogHelper::apply_font_to_controls(parent, &ALL_IDS, h_font);
 
-    Ok((hwnd_client_id, hwnd_client_secret))
+    Ok(Box::new(GoogleDrivePanel {
+        container: parent,
+        client_id,
+        client_secret,
+    }))
 }
 
-/// DPI 変更時にコントロールを再配置する。
-pub fn reposition(panel: HWND, hwnd_client_id: HWND, hwnd_client_secret: HWND, dpi: u32) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-    };
-    let place = |ctrl: HWND, x: i32, y: i32, w: i32, h: i32| unsafe {
-        let _ = SetWindowPos(
-            ctrl,
-            None,
-            s(x, dpi),
-            s(y, dpi),
-            s(w, dpi),
-            s(h, dpi),
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-    };
-    unsafe {
-        if let Ok(ctrl) = GetDlgItem(Some(panel), ID_GD_DESC_LABEL) {
-            place(ctrl, 16, 12, 460, 56);
-        }
-        if let Ok(ctrl) = GetDlgItem(Some(panel), ID_GD_CLIENT_ID_LABEL) {
-            place(ctrl, 16, 80, 200, 20);
-        }
-        if let Ok(ctrl) = GetDlgItem(Some(panel), ID_GD_CLIENT_SECRET_LABEL) {
-            place(ctrl, 16, 140, 200, 20);
+impl SettingsPanel for GoogleDrivePanel {
+    fn container(&self) -> HWND {
+        self.container
+    }
+
+    fn write_to_config(&self, config: &mut Config) {
+        let client_id = read_edit(self.client_id);
+        let client_secret = read_edit(self.client_secret);
+
+        let mut gd = config.google_drive.clone().unwrap_or_default();
+        gd.client_id = client_id;
+        gd.client_secret = None; // toml には secret を残さない
+        config.google_drive = Some(gd);
+
+        // client_secret は DPAPI ストアへ保存する（toml には書かない）。
+        let store = DpapiSecretStore::with_key(SECRET_KEY_GOOGLE_DRIVE_CLIENT_SECRET);
+        let result = match &client_secret {
+            Some(secret) => store.save(secret),
+            None => store.clear(),
+        };
+        if let Err(e) = result {
+            log::error!("Failed to persist Google Drive client_secret: {e}");
         }
     }
-    place(hwnd_client_id, 16, 104, 460, 24);
-    place(hwnd_client_secret, 16, 164, 460, 24);
+
+    fn reposition(&self, dpi: u32) {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetDlgItem, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+        };
+        let place = |ctrl: HWND, x: i32, y: i32, w: i32, h: i32| unsafe {
+            let _ = SetWindowPos(
+                ctrl,
+                None,
+                s(x, dpi),
+                s(y, dpi),
+                s(w, dpi),
+                s(h, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        };
+        unsafe {
+            if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_GD_DESC_LABEL) {
+                place(ctrl, 16, 12, 460, 56);
+            }
+            if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_GD_CLIENT_ID_LABEL) {
+                place(ctrl, 16, 80, 200, 20);
+            }
+            if let Ok(ctrl) = GetDlgItem(Some(self.container), ID_GD_CLIENT_SECRET_LABEL) {
+                place(ctrl, 16, 140, 200, 20);
+            }
+        }
+        place(self.client_id, 16, 104, 460, 24);
+        place(self.client_secret, 16, 164, 460, 24);
+    }
+
+    fn apply_font(&self, font: HFONT) {
+        DialogHelper::apply_font_to_controls(self.container, &ALL_IDS, font);
+    }
 }
 
-/// エディットから資格情報を読み取る。空欄は `None`。
-/// 戻り値: (client_id, client_secret)
-pub fn read_credentials(
-    hwnd_client_id: HWND,
-    hwnd_client_secret: HWND,
-) -> (Option<String>, Option<String>) {
-    (read_edit(hwnd_client_id), read_edit(hwnd_client_secret))
-}
-
+/// エディットからトリム済みテキストを読み取る。空欄は `None`。
 fn read_edit(hwnd: HWND) -> Option<String> {
     unsafe {
         let len = GetWindowTextLengthW(hwnd);
