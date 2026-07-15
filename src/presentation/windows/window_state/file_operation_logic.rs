@@ -1,3 +1,4 @@
+use crate::domain::file_system::FileSystem;
 use std::path::Path;
 
 pub struct FileOperationLogic;
@@ -24,7 +25,8 @@ impl FileOperationLogic {
     /// 新規ファイルの一意名を `New File` / `New File (2)` … の規則で解決する（#541）。
     ///
     /// 旧 `CreateFileJob` 内のループを presentation 側へ移したもの。生成名を投入前に確定させ、
-    /// Undo（生成物の削除）が対象を特定できるようにする。`exists` は `parent.join(name)` の存在を返す。
+    /// Undo（生成物の削除）が対象を特定できるようにする。`exists(name)` は当該フォルダー直下に
+    /// その名前が既に存在すれば `true` を返す（FS 能力に応じてパスベース／実 id 照合を使い分ける。#774）。
     pub fn resolve_new_file_name<F>(exists: F) -> String
     where
         F: Fn(&str) -> bool,
@@ -36,6 +38,24 @@ impl FileOperationLogic {
             counter += 1;
         }
         name
+    }
+
+    /// フォルダー `dir` 直下に名前 `name` が既に存在するかを、FS 能力に応じて判定する。
+    ///
+    /// フラットID系クラウド(Box/GD)は `dir.join(name)` が有効な id にならず `exists` が常に
+    /// false を返すため、既存同名を検知できず新規作成が 409 になる（#774）。書き込み能力があれば
+    /// `resolve_existing`（フラットIDは子を列挙して名前一致で実 id を解決）で判定し、未対応
+    /// （`None` かつ書き込み前 create 不要＝階層パス系）や能力なしの FS は従来の
+    /// `exists(dir.join(name))` にフォールバックする。
+    pub fn name_exists(fs: &dyn FileSystem, dir: &Path, name: &str) -> bool {
+        if let Some(w) = fs.as_writable() {
+            match w.resolve_existing(dir, name) {
+                Ok(Some(_)) => return true,
+                Ok(None) if w.requires_create_before_write() => return false,
+                _ => {}
+            }
+        }
+        fs.exists(&dir.join(name))
     }
 
     pub fn generate_unique_name<F>(path: &Path, exists_check: F) -> String
@@ -133,6 +153,40 @@ mod tests {
             ["New File", "New File (2)"].into_iter().collect();
         let name = FileOperationLogic::resolve_new_file_name(|n| existing.contains(n));
         assert_eq!(name, "New File (3)");
+    }
+
+    #[test]
+    fn test_name_exists_flat_id_cloud_detects_existing() {
+        // #774: フラットID系(Box/GD)は `exists` が合成パスを引けず常に false になるが、
+        // `resolve_existing` で既存同名を検知できること（旧実装は検知漏れ→409）。
+        use crate::tests::mocks::MockFileSystem;
+        let fs = MockFileSystem::new(vec![]).with_flat_id_children("box://0", vec!["New File"]);
+        let dir = Path::new("box://0");
+        assert!(FileOperationLogic::name_exists(&fs, dir, "New File"));
+        assert!(!FileOperationLogic::name_exists(&fs, dir, "New File (2)"));
+    }
+
+    #[test]
+    fn test_resolve_new_file_name_flat_id_cloud_auto_numbering() {
+        // #774: フラットID系で既存 "New File" があれば "New File (2)" へ採番されること。
+        use crate::tests::mocks::MockFileSystem;
+        let fs = MockFileSystem::new(vec![]).with_flat_id_children("box://0", vec!["New File"]);
+        let dir = Path::new("box://0").to_path_buf();
+        let name = FileOperationLogic::resolve_new_file_name(|n| {
+            FileOperationLogic::name_exists(&fs, &dir, n)
+        });
+        assert_eq!(name, "New File (2)");
+    }
+
+    #[test]
+    fn test_name_exists_hierarchical_fallback_to_exists() {
+        // 階層系(ローカル/Dropbox/SMB): `resolve_existing` はデフォルト None・書き込み前 create 不要
+        // のため、従来どおり `exists(dir.join(name))` にフォールバックすること。
+        use crate::tests::mocks::MockFileSystem;
+        let fs = MockFileSystem::new(vec!["C:/dir/New File"]);
+        let dir = Path::new("C:/dir");
+        assert!(FileOperationLogic::name_exists(&fs, dir, "New File"));
+        assert!(!FileOperationLogic::name_exists(&fs, dir, "Other"));
     }
 
     #[test]

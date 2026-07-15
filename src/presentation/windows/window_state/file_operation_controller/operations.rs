@@ -237,10 +237,14 @@ impl FileOperationController {
         let current_path = pane.get_current_path().to_path_buf();
         let active_fs = pane.get_current_fs();
         // 一意名を投入前に解決し、生成パスを確定させる（Undo が生成物を特定できるようにする。#541）。
+        // フラットID系クラウド(Box/GD)は `exists` が既存同名を検知できず 409 になるため、能力に応じて
+        // `resolve_existing` を使い分ける `name_exists` で判定する（#774）。
         let name = {
             let fs = active_fs.clone();
             let parent = current_path.clone();
-            FileOperationLogic::resolve_new_file_name(move |n| fs.exists(&parent.join(n)))
+            FileOperationLogic::resolve_new_file_name(move |n| {
+                FileOperationLogic::name_exists(fs.as_ref(), &parent, n)
+            })
         };
         let created = current_path.join(&name);
         let record = OperationRecord::Create {

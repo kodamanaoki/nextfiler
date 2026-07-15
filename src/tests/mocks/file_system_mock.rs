@@ -27,6 +27,12 @@ pub struct MockFileSystem {
     /// When true, `as_shell_actionable()` returns `Some(self)`（ローカル FS 相当の
     /// ごみ箱能力を持つとみなす）。Undo 基盤（#560）の可逆判定テスト用。
     pub shell_actionable: bool,
+    /// フラットID系クラウド(Box/GD)模擬（#774）: `dir` → その直下に存在する名前の集合。
+    /// `resolve_existing` がこの集合を名前照合し、一致すれば実 id 相当のパスを返す。合成パスは
+    /// 有効な id にならないため、フラットID系では `exists` は（別途登録しない限り）false のまま。
+    pub flat_id_children: Arc<Mutex<HashMap<PathBuf, Vec<String>>>>,
+    /// `requires_create_before_write()` の戻り値。フラットID系模擬では `true`。
+    pub requires_create: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +90,8 @@ impl MockFileSystem {
             directory_listings: Arc::new(Mutex::new(HashMap::new())),
             dir_paths: Arc::new(Mutex::new(Vec::new())),
             shell_actionable: false,
+            flat_id_children: Arc::new(Mutex::new(HashMap::new())),
+            requires_create: false,
         }
     }
 
@@ -91,6 +99,20 @@ impl MockFileSystem {
     pub fn shell_actionable(mut self) -> Self {
         self.shell_actionable = true;
         self
+    }
+
+    /// フラットID系クラウド(Box/GD)を模擬する（#774）。`dir` 直下に `names` が存在するとみなし、
+    /// `resolve_existing` で名前照合・`requires_create_before_write()` を `true` にする。
+    /// `exists()` は（フラット id では合成パスを引けないため）別途登録しない限り false のまま。
+    pub fn with_flat_id_children(self, dir: &str, names: Vec<&str>) -> Self {
+        self.flat_id_children.lock().unwrap().insert(
+            PathBuf::from(dir),
+            names.into_iter().map(String::from).collect(),
+        );
+        Self {
+            requires_create: true,
+            ..self
+        }
     }
 
     pub fn get_calls(&self) -> Vec<CallLog> {
@@ -282,6 +304,20 @@ impl ShellActionFileSystem for MockFileSystem {
 }
 
 impl WritableFileSystem for MockFileSystem {
+    fn requires_create_before_write(&self) -> bool {
+        self.requires_create
+    }
+
+    /// フラットID系クラウド(Box/GD)模擬（#774）: `flat_id_children` に登録した名前一致を実 id
+    /// 相当のパスで返す。未登録なら `None`（階層パス系＝デフォルト挙動）。
+    fn resolve_existing(&self, dir: &Path, name: &str) -> Result<Option<PathBuf>, AppError> {
+        let map = self.flat_id_children.lock().unwrap();
+        let hit = map
+            .get(dir)
+            .is_some_and(|names| names.iter().any(|n| n == name));
+        Ok(hit.then(|| dir.join(format!("__id__{}", name))))
+    }
+
     fn set_attributes(&self, path: &Path, attributes: u32) -> Result<(), AppError> {
         self.calls
             .lock()
