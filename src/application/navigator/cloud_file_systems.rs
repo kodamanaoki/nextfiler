@@ -117,3 +117,59 @@ impl CloudFileSystems {
         *self.pinned_folder_manager.write().unwrap() = Some(mgr);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::mocks::file_system_mock::MockFileSystem;
+
+    #[test]
+    fn fs_for_service_returns_none_when_unset() {
+        let cloud = CloudFileSystems::new();
+        for service in [
+            ServiceType::SharePoint,
+            ServiceType::OneDrivePersonal,
+            ServiceType::OneDriveBusiness,
+            ServiceType::GoogleDrive,
+            ServiceType::Dropbox,
+            ServiceType::Box,
+        ] {
+            assert!(cloud.fs_for_service(service).is_none());
+        }
+    }
+
+    #[test]
+    fn fs_for_service_maps_each_service_to_its_slot() {
+        // 各スロットへ別インスタンスを投入し、fs_for_service が対応スロットだけを引くことを
+        // Arc::ptr_eq で確認する（service → slot の 1:1 写像の回帰防止, #780）。
+        let cloud = CloudFileSystems::new();
+        let sp: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let odp: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let odb: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let gd: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let db: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let bx: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        cloud.set_sharepoint(Some(sp.clone()));
+        cloud.set_onedrive_personal(Some(odp.clone()));
+        cloud.set_onedrive_business(Some(odb.clone()));
+        cloud.set_google_drive(Some(gd.clone()));
+        cloud.set_dropbox(Some(db.clone()));
+        cloud.set_box_storage(Some(bx.clone()));
+
+        let cases: [(ServiceType, &Arc<dyn FileSystem>); 6] = [
+            (ServiceType::SharePoint, &sp),
+            (ServiceType::OneDrivePersonal, &odp),
+            (ServiceType::OneDriveBusiness, &odb),
+            (ServiceType::GoogleDrive, &gd),
+            (ServiceType::Dropbox, &db),
+            (ServiceType::Box, &bx),
+        ];
+        for (service, expected) in cases {
+            let got = cloud.fs_for_service(service).expect("slot is set");
+            assert!(
+                Arc::ptr_eq(&got, expected),
+                "{service:?} が対応スロットへ写像されていない"
+            );
+        }
+    }
+}

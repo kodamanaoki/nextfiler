@@ -394,7 +394,8 @@ impl TreeController {
     /// `service_display_label`（表示単一ソース）、認証の log_name は `ServiceType::brand_name`
     /// （`'static` 要求）を用いる。
     fn confirm_and_run_login(state: &WindowState, hwnd: HWND, service: ServiceType) {
-        let label = crate::application::navigator::service_display_label(service).unwrap_or_default();
+        let label =
+            crate::application::navigator::service_display_label(service).unwrap_or_default();
         if crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
             hwnd, &label,
         ) && let Some(auth) = state.services.auth_services.get(service)

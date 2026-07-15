@@ -2245,6 +2245,55 @@ fn test_is_id_based_only_gdrive_and_box() {
 }
 
 #[test]
+fn test_id_based_child_appends_segment_and_strips_scheme() {
+    // Google Drive: gdrive:// 接頭辞を除去し file_id + 表示名を末尾に足す。
+    let gd_child = sample_google_drive()
+        .id_based_child("gdrive://xyz", "Child")
+        .expect("gdrive parent yields child");
+    assert_eq!(
+        gd_child,
+        VirtualPath::GoogleDrive {
+            segments: vec![
+                ("root".into(), "Google Drive".into()),
+                ("abc".into(), "Folder".into()),
+                ("xyz".into(), "Child".into()),
+            ],
+        }
+    );
+    // Box: box:// 接頭辞を除去。
+    let box_child = sample_box()
+        .id_based_child("box://789", "Child")
+        .expect("box parent yields child");
+    assert_eq!(
+        box_child,
+        VirtualPath::Box {
+            segments: vec![
+                ("0".into(), "Box".into()),
+                ("123".into(), "Folder".into()),
+                ("789".into(), "Child".into()),
+            ],
+        }
+    );
+    // 接頭辞なしの生 file_id もそのまま採用する（unwrap_or フォールバック）。
+    let raw = sample_box()
+        .id_based_child("456", "Raw")
+        .expect("raw id accepted");
+    assert!(matches!(raw, VirtualPath::Box { segments } if segments.last().unwrap().0 == "456"));
+    // 非 ID ベース（Dropbox / SharePoint / Physical）は None。
+    assert!(sample_dropbox().id_based_child("box://1", "x").is_none());
+    assert!(
+        sample_sharepoint()
+            .id_based_child("gdrive://1", "x")
+            .is_none()
+    );
+    assert!(
+        VirtualPath::Physical(PathBuf::from(r"C:\tmp"))
+            .id_based_child("gdrive://1", "x")
+            .is_none()
+    );
+}
+
+#[test]
 fn test_fs_boundary_path_matches_variant_rules() {
     // Physical はそのまま
     assert_eq!(

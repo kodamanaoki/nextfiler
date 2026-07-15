@@ -354,7 +354,9 @@ impl VirtualPath {
                 self.google_drive_child(file_id, display_name)
             }
             Self::Box { .. } => {
-                let file_id = raw_child_path.strip_prefix("box://").unwrap_or(raw_child_path);
+                let file_id = raw_child_path
+                    .strip_prefix("box://")
+                    .unwrap_or(raw_child_path);
                 self.box_child(file_id, display_name)
             }
             _ => None,

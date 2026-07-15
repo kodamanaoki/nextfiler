@@ -283,8 +283,7 @@ fn descriptor_for_service_folded(service: ServiceType) -> Option<SchemeDescripto
     .then_some(crate::infrastructure::onedrive_root_filesystem::ONEDRIVE_ROOT_PATH);
     scheme_descriptors().into_iter().find(|d| {
         d.is_cloud
-            && (d.service_type == Some(service)
-                || onedrive_root.is_some_and(|r| d.root_path == r))
+            && (d.service_type == Some(service) || onedrive_root.is_some_and(|r| d.root_path == r))
     })
 }
 
@@ -665,8 +664,7 @@ mod tests {
             })
         );
         // OneDrive Personal/Business は合成 OneDrive ルート（Physical）へ畳み込む。
-        let onedrive_root =
-            Some(VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH)));
+        let onedrive_root = Some(VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH)));
         assert_eq!(
             root_vpath_for_service(ServiceType::OneDrivePersonal),
             onedrive_root
