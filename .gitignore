@@ -7,3 +7,5 @@
 Thumbs.db
 .agent/
 config.toml
+.claude/settings.local.json
+.claude/worktrees/
