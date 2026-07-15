@@ -1,6 +1,7 @@
 use crate::application::pinned_folder_manager::PinnedFolderManager;
 use crate::application::registered_folder_manager::RegisteredFolderManager;
 use crate::domain::FileSystem;
+use crate::domain::auth::ServiceType;
 use crate::domain::config::ConfigStore;
 use std::sync::{Arc, RwLock};
 
@@ -69,6 +70,23 @@ impl CloudFileSystems {
     cloud_slot_accessors!(dropbox, dropbox, set_dropbox);
     cloud_slot_accessors!(box_storage, box_storage, set_box_storage);
 
+    /// 認証サービス種別に対応する FS インスタンスを返す（未投入・非クラウドは `None`）。
+    ///
+    /// スロット別アクセサ（`google_drive()` 等）へのバリアント個別 `match` を、UI 側の
+    /// スキーム分岐集約（`tree_controller` / `keyboard::navigation`）で単一経路に寄せるための
+    /// サービス駆動ルックアップ（#780、親 #743 P4）。`VirtualPath::service_type()` の戻り値を
+    /// そのまま渡せる。
+    pub fn fs_for_service(&self, service: ServiceType) -> Option<Arc<dyn FileSystem>> {
+        match service {
+            ServiceType::SharePoint => self.sharepoint(),
+            ServiceType::OneDrivePersonal => self.onedrive_personal(),
+            ServiceType::OneDriveBusiness => self.onedrive_business(),
+            ServiceType::GoogleDrive => self.google_drive(),
+            ServiceType::Dropbox => self.dropbox(),
+            ServiceType::Box => self.box_storage(),
+        }
+    }
+
     /// SharePoint 合成リスティング用の登録フォルダー管理を返す（未投入なら `None`）。
     pub fn registered_folder_manager(&self) -> Option<Arc<RegisteredFolderManager>> {
         self.registered_folder_manager.read().unwrap().clone()
@@ -97,5 +115,61 @@ impl CloudFileSystems {
     /// ピン留めセクション合成リスティング用のピン管理を投入する。
     pub fn set_pinned_folder_manager(&self, mgr: Arc<PinnedFolderManager>) {
         *self.pinned_folder_manager.write().unwrap() = Some(mgr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::mocks::file_system_mock::MockFileSystem;
+
+    #[test]
+    fn fs_for_service_returns_none_when_unset() {
+        let cloud = CloudFileSystems::new();
+        for service in [
+            ServiceType::SharePoint,
+            ServiceType::OneDrivePersonal,
+            ServiceType::OneDriveBusiness,
+            ServiceType::GoogleDrive,
+            ServiceType::Dropbox,
+            ServiceType::Box,
+        ] {
+            assert!(cloud.fs_for_service(service).is_none());
+        }
+    }
+
+    #[test]
+    fn fs_for_service_maps_each_service_to_its_slot() {
+        // 各スロットへ別インスタンスを投入し、fs_for_service が対応スロットだけを引くことを
+        // Arc::ptr_eq で確認する（service → slot の 1:1 写像の回帰防止, #780）。
+        let cloud = CloudFileSystems::new();
+        let sp: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let odp: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let odb: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let gd: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let db: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        let bx: Arc<dyn FileSystem> = Arc::new(MockFileSystem::new(vec![]));
+        cloud.set_sharepoint(Some(sp.clone()));
+        cloud.set_onedrive_personal(Some(odp.clone()));
+        cloud.set_onedrive_business(Some(odb.clone()));
+        cloud.set_google_drive(Some(gd.clone()));
+        cloud.set_dropbox(Some(db.clone()));
+        cloud.set_box_storage(Some(bx.clone()));
+
+        let cases: [(ServiceType, &Arc<dyn FileSystem>); 6] = [
+            (ServiceType::SharePoint, &sp),
+            (ServiceType::OneDrivePersonal, &odp),
+            (ServiceType::OneDriveBusiness, &odb),
+            (ServiceType::GoogleDrive, &gd),
+            (ServiceType::Dropbox, &db),
+            (ServiceType::Box, &bx),
+        ];
+        for (service, expected) in cases {
+            let got = cloud.fs_for_service(service).expect("slot is set");
+            assert!(
+                Arc::ptr_eq(&got, expected),
+                "{service:?} が対応スロットへ写像されていない"
+            );
+        }
     }
 }

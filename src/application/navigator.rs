@@ -13,7 +13,8 @@ pub use path_resolver::PathResolver;
 pub use scheme_registry::{
     CloudServiceSpec, SchemeDescriptor, SchemeKind, SectionSpec, build_cloud_children,
     cloud_services, descriptor_for, descriptor_for_service, is_section_root, root_vpath_for,
-    scheme_descriptors, section_spec_for, section_specs, service_display_label, service_svg_id,
+    root_vpath_for_service, scheme_descriptors, section_spec_for, section_specs,
+    service_display_label, service_svg_id, svg_res_id_for_service,
 };
 pub use sharing_url_resolver::SharingUrlResolver;
 

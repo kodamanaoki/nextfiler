@@ -116,7 +116,8 @@ impl TreeController {
             // ドライブ（物理パスのルート）の親は parent() が「ドライブ」セクション
             // （drives://, #656）を返すため、上の親辿りで自動的に含まれる。
 
-            // SharePoint パスの場合は sharepoint-root:// と（通常サイトなら）サイトノードを親として追加する
+            // SharePoint は中間の「サイト」ノードを持つため、通常サイト配下のみサイトノードを
+            // 親として追加する（クラウド共通のルート追加は下の service_type 駆動へ集約, #780）。
             if matches!(current_vpath, VirtualPath::SharePoint { .. }) {
                 let url = current_vpath.to_canonical_url();
                 if let Some((site_url, _, _)) = VirtualPath::parse_sharepoint_url_parts(&url)
@@ -127,29 +128,15 @@ impl TreeController {
                         SHAREPOINT_SITE_PREFIX, site_url
                     ))));
                 }
-                paths_to_expand.push(VirtualPath::Physical(PathBuf::from(SHAREPOINT_ROOT_PATH)));
             }
 
-            if matches!(current_vpath, VirtualPath::OneDrive { .. }) {
-                paths_to_expand.push(VirtualPath::Physical(PathBuf::from(ONEDRIVE_ROOT_PATH)));
-            }
-
-            if matches!(current_vpath, VirtualPath::GoogleDrive { .. }) {
-                paths_to_expand.push(VirtualPath::GoogleDrive {
-                    segments: vec![("root".into(), "Google Drive".into())],
-                });
-            }
-
-            if matches!(current_vpath, VirtualPath::Dropbox { .. }) {
-                paths_to_expand.push(VirtualPath::Dropbox {
-                    url: "https://www.dropbox.com/home".to_string(),
-                });
-            }
-
-            if matches!(current_vpath, VirtualPath::Box { .. }) {
-                paths_to_expand.push(VirtualPath::Box {
-                    segments: vec![("0".into(), "Box".into())],
-                });
+            // クラウド配下は自サービスのルート疑似ノードを祖先として追加する。旧・バリアント別
+            // 5 連続 if（追記漏れ実績あり #657）を、統合スキームレジストリの root_vpath 単一
+            // ルックアップへ集約する（#780）。OneDrive personal/business は合成ルートへ畳み込まれる。
+            if let Some(service) = current_vpath.service_type()
+                && let Some(root) = crate::application::navigator::root_vpath_for_service(service)
+            {
+                paths_to_expand.push(root);
             }
 
             // クラウド配下は「クラウドドライブ」セクション見出し（cloud://, #656）も
@@ -400,6 +387,30 @@ impl TreeController {
         }
     }
 
+    /// 未認証クラウドサービスのツリー展開時に、ログイン確認ダイアログを出し、承諾なら
+    /// 認証を起動する共通経路。Google Drive / Dropbox / Box のツリー展開分岐に散在していた
+    /// ほぼ同一のコピー（確認→run_login）を 1 箇所へ集約する（#780）。ダミー子はそのまま残し、
+    /// ログイン成功後の再展開で実際の子を読み込む。ダイアログ本文は統合スキームレジストリの
+    /// `service_display_label`（表示単一ソース）、認証の log_name は `ServiceType::brand_name`
+    /// （`'static` 要求）を用いる。
+    fn confirm_and_run_login(state: &WindowState, hwnd: HWND, service: ServiceType) {
+        let label =
+            crate::application::navigator::service_display_label(service).unwrap_or_default();
+        if crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
+            hwnd, &label,
+        ) && let Some(auth) = state.services.auth_services.get(service)
+        {
+            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+            AuthenticationOrchestrator::run_login(
+                hwnd.0 as isize,
+                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                auth,
+                service.brand_name(),
+                service,
+            );
+        }
+    }
+
     /// 指定されたツリー項目の子要素を Concurrent レーンのジョブとして非同期に読み込む。
     /// 完了後、`WM_APP_TREE_EXPAND_COMPLETE` メッセージで UI スレッドに通知する。
     pub fn populate_tree_children(
@@ -500,17 +511,16 @@ impl TreeController {
             }
             return;
         }
-        // OneDrive Personal/Business ドライブルート URL の展開
-        if matches!(
-            VirtualPath::from_string(&path_str),
-            VirtualPath::OneDrive { .. }
-        ) {
-            let fs = if path_str.contains("onedrive.live.com") {
-                state.services.cloud_fs.onedrive_personal()
-            } else {
-                state.services.cloud_fs.onedrive_business()
-            };
-            if let Some(fs) = fs {
+        // OneDrive Personal/Business ドライブルート URL の展開。personal/business の判別は
+        // URL 部分文字列の直書き（旧 `contains("onedrive.live.com")`）ではなく `service_type()`
+        // へ寄せ、`fs_for_service` で該当スロットを引く（onedrive.live.com / 1drv.ms を personal
+        // とする正規判定に統一, #780）。
+        let od_vpath = VirtualPath::from_string(&path_str);
+        if let VirtualPath::OneDrive { .. } = od_vpath {
+            if let Some(fs) = od_vpath
+                .service_type()
+                .and_then(|s| state.services.cloud_fs.fs_for_service(s))
+            {
                 Self::spawn_tree_expansion_job(state, h_item, fs, path.to_path_buf());
             }
             return;
@@ -525,119 +535,28 @@ impl TreeController {
             }
             return;
         }
-        // Google Drive: path は to_path_buf() で file_id のみになり from_string() が Physical と誤判定するため item_map から取得する
-        let gdrive_fs_path = state
+        // Google Drive / Dropbox / Box: これらは path（file_id / URL 断片）だけでは
+        // from_string() が Physical と誤判定するため、item_map の自身のクラウド VirtualPath を
+        // 正とする。旧・サービス別 3 コピー（fs 取得 → 未ログインならログイン確認 → spawn）を、
+        // service_type + fs_for_service + 共通ログイン確認へ集約する（#780）。
+        // SharePoint / OneDrive の URL ノードは上で処理済みのためここには来ない。
+        let cloud_vpath = state
             .ui
             .tree_view_state
             .item_map
             .get(&h_item)
-            .and_then(|vp| {
-                if matches!(vp, VirtualPath::GoogleDrive { .. }) {
-                    Some(vp.to_fs_path())
-                } else {
-                    None
-                }
-            });
-        if let Some(fs_path) = gdrive_fs_path {
-            // Google Drive が未ログインの場合はログイン確認を表示する
-            if state.services.cloud_fs.google_drive().is_none() {
-                let confirmed =
-                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                        hwnd,
-                        "Google Drive",
-                    );
-                if confirmed
-                    && let Some(auth) = state.services.auth_services.get(ServiceType::GoogleDrive)
-                {
-                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    AuthenticationOrchestrator::run_login(
-                        hwnd.0 as isize,
-                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                        auth,
-                        "Google Drive",
-                        ServiceType::GoogleDrive,
-                    );
-                }
-                // ダミーをそのまま残す
+            .filter(|vp| vp.is_cloud())
+            .cloned();
+        if let Some(vp) = cloud_vpath {
+            let Some(service) = vp.service_type() else {
                 return;
-            }
-            if let Some(fs) = state.services.cloud_fs.google_drive() {
-                Self::spawn_tree_expansion_job(state, h_item, fs, fs_path);
-            }
-            return;
-        }
-        // Dropbox: item_map から VirtualPath::Dropbox を取得してリスト
-        let dropbox_fs_path = state
-            .ui
-            .tree_view_state
-            .item_map
-            .get(&h_item)
-            .and_then(|vp| {
-                if matches!(vp, VirtualPath::Dropbox { .. }) {
-                    Some(vp.to_fs_path())
-                } else {
-                    None
+            };
+            match state.services.cloud_fs.fs_for_service(service) {
+                Some(fs) => {
+                    Self::spawn_tree_expansion_job(state, h_item, fs, vp.to_fs_path());
                 }
-            });
-        if let Some(fs_path) = dropbox_fs_path {
-            if state.services.cloud_fs.dropbox().is_none() {
-                let confirmed =
-                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                        hwnd, "Dropbox",
-                    );
-                if confirmed
-                    && let Some(auth) = state.services.auth_services.get(ServiceType::Dropbox)
-                {
-                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    AuthenticationOrchestrator::run_login(
-                        hwnd.0 as isize,
-                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                        auth,
-                        "Dropbox",
-                        ServiceType::Dropbox,
-                    );
-                }
-                return;
-            }
-            if let Some(fs) = state.services.cloud_fs.dropbox() {
-                Self::spawn_tree_expansion_job(state, h_item, fs, fs_path);
-            }
-            return;
-        }
-        // Box: item_map から VirtualPath::Box を取得してリスト
-        let box_fs_path = state
-            .ui
-            .tree_view_state
-            .item_map
-            .get(&h_item)
-            .and_then(|vp| {
-                if matches!(vp, VirtualPath::Box { .. }) {
-                    Some(vp.to_fs_path())
-                } else {
-                    None
-                }
-            });
-        if let Some(fs_path) = box_fs_path {
-            if state.services.cloud_fs.box_storage().is_none() {
-                let confirmed =
-                    crate::presentation::dialogs::dialog_helper::DialogHelper::show_login_confirm(
-                        hwnd, "Box",
-                    );
-                if confirmed && let Some(auth) = state.services.auth_services.get(ServiceType::Box)
-                {
-                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    AuthenticationOrchestrator::run_login(
-                        hwnd.0 as isize,
-                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                        auth,
-                        "Box",
-                        ServiceType::Box,
-                    );
-                }
-                return;
-            }
-            if let Some(fs) = state.services.cloud_fs.box_storage() {
-                Self::spawn_tree_expansion_job(state, h_item, fs, fs_path);
+                // 未ログイン: 確認ダイアログ → 承諾なら認証起動。ダミー子はそのまま残す。
+                None => Self::confirm_and_run_login(state, hwnd, service),
             }
             return;
         }
@@ -688,23 +607,16 @@ impl TreeController {
             return;
         }
 
-        // Google Drive / Box は ID チェーン方式のため、親 VirtualPath を直接取得して
+        // ID ベースのクラウド（Google Drive / Box）は、親 VirtualPath を直接取得して
         // 子セグメントに表示名を引き継ぐ（子 FileItem の path は id しか持たないため）。
+        // 「ID ベースか」は VirtualPath の単一定義（is_id_based, #777）へ寄せる。
         let parent_cloud_vpath: Option<VirtualPath> = state
             .ui
             .tree_view_state
             .item_map
             .get(&h_item)
-            .and_then(|vp| {
-                if matches!(
-                    vp,
-                    VirtualPath::GoogleDrive { .. } | VirtualPath::Box { .. }
-                ) {
-                    Some(vp.clone())
-                } else {
-                    None
-                }
-            });
+            .filter(|vp| vp.is_id_based())
+            .cloned();
 
         // 旧子孫の bookkeeping 残骸を、モデルの子を差し替える前にクリーンアップする (#477 指摘 5)。
         Self::clear_tree_subtree_state(state, h_item);
@@ -717,26 +629,16 @@ impl TreeController {
             .collect();
 
         // 子の VirtualPath を入力順で事前計算する（set_children は入力順ハンドルを返すためジップ可）。
-        // Google Drive / Box は親 segments に file_id と表示名を足した VirtualPath を登録する。
+        // Google Drive / Box は親 segments に file_id と表示名を足した VirtualPath を登録する
+        // （scheme 別の接頭辞除去と child 構築は VirtualPath::id_based_child へ集約, #780）。
         let child_vpaths: Vec<VirtualPath> = children
             .iter()
             .map(|dir| {
                 let path_cow = dir.path.to_string_lossy();
-                match parent_cloud_vpath {
-                    Some(ref parent_vpath @ VirtualPath::GoogleDrive { .. }) => {
-                        let file_id = path_cow.strip_prefix("gdrive://").unwrap_or(&path_cow);
-                        parent_vpath
-                            .google_drive_child(file_id, &dir.name)
-                            .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
-                    }
-                    Some(ref parent_vpath @ VirtualPath::Box { .. }) => {
-                        let file_id = path_cow.strip_prefix("box://").unwrap_or(&path_cow);
-                        parent_vpath
-                            .box_child(file_id, &dir.name)
-                            .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
-                    }
-                    _ => VirtualPath::from_string(&path_cow),
-                }
+                parent_cloud_vpath
+                    .as_ref()
+                    .and_then(|parent| parent.id_based_child(&path_cow, &dir.name))
+                    .unwrap_or_else(|| VirtualPath::from_string(&path_cow))
             })
             .collect();
 

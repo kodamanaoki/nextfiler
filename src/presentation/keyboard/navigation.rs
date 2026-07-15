@@ -131,17 +131,16 @@ impl KeyboardHandler {
             let active_idx = state.ui.pane_manager.active_pane_index;
             let virtual_path = crate::domain::virtual_path::VirtualPath::from_string(&path_str);
 
-            // Google Drive: 未ログイン時はログイン確認ダイアログを表示する
-            if matches!(virtual_path, VirtualPath::GoogleDrive { .. })
-                && state.services.cloud_fs.google_drive().is_none()
-                && state
-                    .services
-                    .auth_services
-                    .get(ServiceType::GoogleDrive)
-                    .is_some()
+            // ID ベースのクラウド（Google Drive / Box）を実 VirtualPath（gdrive://... 等）で
+            // 直接開いた場合、未ログインならログイン確認ダイアログを表示する。旧・サービス別
+            // 2 コピーを is_id_based + fs_for_service + brand_name の単一経路へ集約する（#780）。
+            if virtual_path.is_id_based()
+                && let Some(service) = virtual_path.service_type()
+                && state.services.cloud_fs.fs_for_service(service).is_none()
+                && state.services.auth_services.get(service).is_some()
             {
-                if DialogHelper::show_login_confirm(window, "Google Drive")
-                    && let Some(auth) = state.services.auth_services.get(ServiceType::GoogleDrive)
+                if DialogHelper::show_login_confirm(window, service.brand_name())
+                    && let Some(auth) = state.services.auth_services.get(service)
                 {
                     state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
                     use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
@@ -149,146 +148,46 @@ impl KeyboardHandler {
                         window.0 as isize,
                         state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
                         auth,
-                        "Google Drive",
-                        ServiceType::GoogleDrive,
+                        service.brand_name(),
+                        service,
                     );
                 }
                 return Some(LRESULT(0));
             }
 
-            // Box: 未ログイン時はログイン確認ダイアログを表示する
-            if matches!(virtual_path, VirtualPath::Box { .. })
-                && state.services.cloud_fs.box_storage().is_none()
-                && state.services.auth_services.get(ServiceType::Box).is_some()
-            {
-                if DialogHelper::show_login_confirm(window, "Box")
-                    && let Some(auth) = state.services.auth_services.get(ServiceType::Box)
+            // 表示形式 "Google Drive/..." / "Box/..." → 対応する ID クラウド VirtualPath へ変換する。
+            // アドレスバーには address_bar_path() の人間可読パスが出るため、未変更 Enter でも
+            // 解決できる必要がある。旧・GD/Box の near-identical 2 ブロックを、統合スキーム
+            // レジストリの id_based 記述子を回す単一ループ + try_resolve_id_cloud_display へ集約
+            // する（#780）。ログイン確認・無効パスエラーは Handled として即 return する。
+            let virtual_path = if matches!(virtual_path, VirtualPath::Physical(_)) {
+                let mut converted = None;
+                for d in crate::application::navigator::scheme_descriptors()
+                    .into_iter()
+                    .filter(|d| d.id_based)
                 {
-                    state.ui.tree_view_state.pending_cloud_nav = Some(virtual_path);
-                    use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                    AuthenticationOrchestrator::run_login(
-                        window.0 as isize,
-                        state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                        auth,
-                        "Box",
-                        ServiceType::Box,
+                    let Some(service) = d.service_type else {
+                        continue;
+                    };
+                    if state.services.auth_services.get(service).is_none() {
+                        continue;
+                    }
+                    let root = (d
+                        .root_vpath
+                        .expect("id_based cloud descriptor always has root_vpath"))(
                     );
-                }
-                return Some(LRESULT(0));
-            }
-
-            // 表示形式 "Google Drive/..." → GD VirtualPath に変換（ログイン済み・未済共通）
-            let virtual_path = if matches!(virtual_path, VirtualPath::Physical(_))
-                && state
-                    .services
-                    .auth_services
-                    .get(ServiceType::GoogleDrive)
-                    .is_some()
-            {
-                let gd_root = VirtualPath::GoogleDrive {
-                    segments: vec![("root".into(), "Google Drive".into())],
-                };
-                let gd_root_display = gd_root.address_bar_path();
-                let gd_prefix = format!("{}/", gd_root_display);
-                if path_str == gd_root_display || path_str.starts_with(&gd_prefix) {
-                    let gd_target = if path_str == gd_root_display {
-                        gd_root.clone()
-                    } else {
-                        let tab = state.ui.pane_manager.panes[active_idx].active_tab();
-                        let resolved = resolve_cloud_display_path(
-                            &path_str,
-                            tab.navigator.get_current_path(),
-                            tab.list_view.as_deref(),
-                        );
-                        match resolved {
-                            Some(vp) => vp,
-                            None => {
-                                DialogHelper::show_error_message(
-                                    window,
-                                    &crate::fl!("error-invalid-path-title"),
-                                    &crate::fl!("error-invalid-path", message = path_str.as_str()),
-                                );
-                                return Some(LRESULT(0));
-                            }
+                    match Self::try_resolve_id_cloud_display(
+                        state, window, service, root, &path_str, active_idx,
+                    ) {
+                        IdCloudResolve::Resolved(vp) => {
+                            converted = Some(vp);
+                            break;
                         }
-                    };
-                    if state.services.cloud_fs.google_drive().is_none() {
-                        if DialogHelper::show_login_confirm(window, "Google Drive")
-                            && let Some(auth) =
-                                state.services.auth_services.get(ServiceType::GoogleDrive)
-                        {
-                            state.ui.tree_view_state.pending_cloud_nav = Some(gd_target);
-                            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                            AuthenticationOrchestrator::run_login(
-                                window.0 as isize,
-                                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                auth,
-                                "Google Drive",
-                                ServiceType::GoogleDrive,
-                            );
-                        }
-                        return Some(LRESULT(0));
+                        IdCloudResolve::Handled => return Some(LRESULT(0)),
+                        IdCloudResolve::NotApplicable => {}
                     }
-                    gd_target
-                } else {
-                    virtual_path
                 }
-            } else {
-                virtual_path
-            };
-
-            // 表示形式 "Box/..." → Box VirtualPath に変換（GD と同方針。アドレスバーには
-            // address_bar_path() の人間可読パスが出るため、未変更 Enter でも解決できる必要がある）。
-            let virtual_path = if matches!(virtual_path, VirtualPath::Physical(_))
-                && state.services.auth_services.get(ServiceType::Box).is_some()
-            {
-                let box_root = VirtualPath::Box {
-                    segments: vec![("0".into(), "Box".into())],
-                };
-                let box_root_display = box_root.address_bar_path();
-                let box_prefix = format!("{}/", box_root_display);
-                if path_str == box_root_display || path_str.starts_with(&box_prefix) {
-                    let box_target = if path_str == box_root_display {
-                        box_root.clone()
-                    } else {
-                        let tab = state.ui.pane_manager.panes[active_idx].active_tab();
-                        let resolved = resolve_cloud_display_path(
-                            &path_str,
-                            tab.navigator.get_current_path(),
-                            tab.list_view.as_deref(),
-                        );
-                        match resolved {
-                            Some(vp) => vp,
-                            None => {
-                                DialogHelper::show_error_message(
-                                    window,
-                                    &crate::fl!("error-invalid-path-title"),
-                                    &crate::fl!("error-invalid-path", message = path_str.as_str()),
-                                );
-                                return Some(LRESULT(0));
-                            }
-                        }
-                    };
-                    if state.services.cloud_fs.box_storage().is_none() {
-                        if DialogHelper::show_login_confirm(window, "Box")
-                            && let Some(auth) = state.services.auth_services.get(ServiceType::Box)
-                        {
-                            state.ui.tree_view_state.pending_cloud_nav = Some(box_target);
-                            use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
-                            AuthenticationOrchestrator::run_login(
-                                window.0 as isize,
-                                state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
-                                auth,
-                                "Box",
-                                ServiceType::Box,
-                            );
-                        }
-                        return Some(LRESULT(0));
-                    }
-                    box_target
-                } else {
-                    virtual_path
-                }
+                converted.unwrap_or(virtual_path)
             } else {
                 virtual_path
             };
@@ -299,6 +198,65 @@ impl KeyboardHandler {
             return Some(LRESULT(0));
         }
         None
+    }
+
+    /// アドレスバーの表示形式パス（"Google Drive/Folder" 等）を、指定サービスの ID クラウド
+    /// VirtualPath へ解決する。GD/Box で near-identical だった変換ブロックの共通本体（#780）。
+    ///
+    /// - 対象サービスのルート表示名（またはその配下）でなければ [`IdCloudResolve::NotApplicable`]。
+    /// - 解決不能（無効パス）や未ログイン確認を表示した場合は [`IdCloudResolve::Handled`]
+    ///   （呼び出し側は即 return）。
+    /// - 解決できたら [`IdCloudResolve::Resolved`]（その VirtualPath へ navigate する）。
+    fn try_resolve_id_cloud_display(
+        state: &mut WindowState,
+        window: HWND,
+        service: ServiceType,
+        root_vpath: VirtualPath,
+        path_str: &str,
+        active_idx: usize,
+    ) -> IdCloudResolve {
+        let root_display = root_vpath.address_bar_path();
+        let prefix = format!("{}/", root_display);
+        if path_str != root_display && !path_str.starts_with(&prefix) {
+            return IdCloudResolve::NotApplicable;
+        }
+        let target = if path_str == root_display {
+            root_vpath
+        } else {
+            let tab = state.ui.pane_manager.panes[active_idx].active_tab();
+            match resolve_cloud_display_path(
+                path_str,
+                tab.navigator.get_current_path(),
+                tab.list_view.as_deref(),
+            ) {
+                Some(vp) => vp,
+                None => {
+                    DialogHelper::show_error_message(
+                        window,
+                        &crate::fl!("error-invalid-path-title"),
+                        &crate::fl!("error-invalid-path", message = path_str),
+                    );
+                    return IdCloudResolve::Handled;
+                }
+            }
+        };
+        if state.services.cloud_fs.fs_for_service(service).is_none() {
+            if DialogHelper::show_login_confirm(window, service.brand_name())
+                && let Some(auth) = state.services.auth_services.get(service)
+            {
+                state.ui.tree_view_state.pending_cloud_nav = Some(target);
+                use crate::presentation::command_handler::auth_orchestrator::AuthenticationOrchestrator;
+                AuthenticationOrchestrator::run_login(
+                    window.0 as isize,
+                    state.ui.theme_state.h_font.unwrap_or_default().0 as isize,
+                    auth,
+                    service.brand_name(),
+                    service,
+                );
+            }
+            return IdCloudResolve::Handled;
+        }
+        IdCloudResolve::Resolved(target)
     }
 
     fn handle_space_key(state: &mut WindowState) -> Option<LRESULT> {
@@ -778,6 +736,17 @@ impl KeyboardHandler {
         }
         Some(LRESULT(0))
     }
+}
+
+/// [`KeyboardHandler::try_resolve_id_cloud_display`] の結果。表示形式パス
+/// （"Google Drive/..." 等）を ID クラウド VirtualPath へ解決する試行の 3 状態。
+enum IdCloudResolve {
+    /// 対象サービスの表示パスで、VirtualPath へ解決できた（これで navigate する）。
+    Resolved(VirtualPath),
+    /// ログイン確認・無効パスエラーを表示済みで、呼び出し側は即 return すべき。
+    Handled,
+    /// 対象サービスの表示パスではなかった（次の候補を試す）。
+    NotApplicable,
 }
 
 /// 表示形式パス ("Google Drive/ABC") を、現在ペインの情報だけで GD VirtualPath に解決する。
