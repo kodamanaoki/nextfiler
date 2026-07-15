@@ -75,7 +75,7 @@ Infrastructure（Graph 双子 クラスタ）
     └── sharepoint_filesystem/        sharing.rs / models.rs（SharePointProvider 実装は本体ファイル内）
 
 Infrastructure（疑似ルート／セクション）
-  cloud_root_filesystem.rs            cloud_services() = CloudServiceSpec の単一ソース（#656）
+  cloud_root_filesystem.rs            CLOUD_ROOT_PATH 定数（cloud:// 見出し。記述子は scheme_registry へ集約 #777）
   drives_root_filesystem.rs           「ドライブ」セクション
   pinned_root_filesystem.rs           「ピン留め」セクション
   onedrive_root_filesystem.rs         OneDrive トップ（Personal/Business 合成ビュー #608）
@@ -85,7 +85,7 @@ Infrastructure（疑似ルート／セクション）
 Application
   navigator/filesystem_router.rs      FileSystemRouter — SchemeProvider レジストリへ委譲（#691）
   navigator/scheme_provider.rs        SchemeProvider trait + build_scheme_providers + CloudSchemeProvider
-  navigator/section_spec.rs           SectionSpec = セクション見出しの単一ソース（#664）
+  navigator/scheme_registry.rs        scheme_descriptors() = セクション見出し＋クラウドサービスの統合単一ソース（#777、旧 SectionSpec #664 / CloudServiceSpec #656 を吸収。SectionSpec/CloudServiceSpec は射影ビューとして存続）
   auth_services.rs                    AuthServices — ServiceType → Arc<AuthService> レジストリ（#688）
   auth_service.rs                     AuthService — トークン取得・更新
 
@@ -512,24 +512,36 @@ impl AppConfig {
 4. **`src/application/navigator/cloud_file_systems.rs`** — 遅延生成 FS のスロット（`my_service()` /
    `set_my_service()`）を追加する（Step 2 の `get_slot`/`set_slot` が参照する）。
 
-### Step 6: ツリー／一覧に出す（`CloudServiceSpec` 単一ソース #656）
+### Step 6: ツリー／一覧に出す（`scheme_registry.rs` 統合レジストリ #777）
 
-`src/infrastructure/cloud_root_filesystem.rs` の `cloud_services()` に定義を 1 件足すだけで、
-ツリーのクラウドセクション子・`cloud://` の合成リスティング・一覧アイコン適用がすべて揃う。
+`src/application/navigator/scheme_registry.rs` の `scheme_descriptors()` に `SchemeDescriptor` を 1 件
+足すだけで、ツリーのクラウドセクション子・`cloud://` の合成リスティング・一覧アイコン適用・有効判定が
+すべて揃う。射影ビュー `cloud_services()`（旧 `CloudServiceSpec` 単一ソース #656）はこのテーブルから
+自動的に導出されるため、直接 `CloudServiceSpec` を書き足すのではなく統合テーブルへ記述子を足す。
 
 ```rust
-CloudServiceSpec {
-    label: || crate::fl!("tree-my-service"),
+// src/application/navigator/scheme_registry.rs の scheme_descriptors() クラウド節へ 1 件追加
+SchemeDescriptor {
     root_path: "myservice://root",
-    svg_res_id: 115,                       // resources.rc の ID（下記 Step 8）
-    root_vpath: || VirtualPath::MyService { /* ルートの正規形 */ },
-    enabled: AppConfig::my_service_enabled, // Step 3 のトグル
+    display_name: || crate::fl!("tree-my-service"),
+    kind: SchemeKind::Cloud,
+    service_type: Some(ServiceType::MyService), // Step 4 で追加するバリアント
+    svg_res_id: Some(115),                      // resources.rc の ID（下記 Step 8）
+    root_vpath: Some(|| VirtualPath::MyService { /* ルートの正規形 */ }),
+    enabled: Some(AppConfig::my_service_enabled), // Step 3 のトグル
+    make_fs: None,                              // クラウドは None（疑似 FS ファクトリはセクションのみ）
+    // ─── ケイパビリティ列（消費側の分岐がここを引く）───
+    is_cloud: true,
+    is_section: false,
+    id_based: false,       // ID チェーン方式（Google Drive / Box 方式）なら true
+    requires_login: true,  // クラウドは全て要ログイン
 },
 ```
 
-`main_window_initializer.rs` の `build_tree_roots` はこの `cloud_services()` を単一ソースとして
-読むため、ツリーノードを手書きで追加する必要はない。新しい**セクション見出し**そのものを増やす場合のみ
-`src/application/navigator/section_spec.rs` の `section_specs()` に `SectionSpec` を追加する（通常のサービス
+`main_window_initializer.rs` の `build_tree_roots` はこの記述子から導出した `cloud_services()` を
+単一ソースとして読むため、ツリーノードを手書きで追加する必要はない。新しい**セクション見出し**そのものを
+増やす場合は、同じ `scheme_descriptors()` に `kind: SchemeKind::Section` の記述子（疑似 FS ファクトリを
+`make_fs: Some(...)` で与え、`svg_res_id` / `root_vpath` / `enabled` は `None`）を追加する（通常のサービス
 追加では不要）。
 
 ### Step 7: ログイン / ログアウトのコマンドハンドラー
@@ -578,7 +590,7 @@ CloudServiceSpec {
 | 5 | `src/domain/virtual_path/display.rs` | `to_canonical_url()` / `address_bar_path()` に case |
 | 5 | `src/domain/virtual_path/parser.rs` | `from_string` にスキーム分岐 |
 | 5 | `src/application/navigator/cloud_file_systems.rs` | 遅延生成 FS のスロット get/set |
-| 6 | `src/infrastructure/cloud_root_filesystem.rs` | `cloud_services()` に `CloudServiceSpec` を 1 件追加 |
+| 6 | `src/application/navigator/scheme_registry.rs` | `scheme_descriptors()` に `SchemeDescriptor` を 1 件追加（ケイパビリティ列 `is_cloud`/`is_section`/`id_based`/`requires_login` 含む） |
 | 7 | `src/presentation/components/menu.rs` | ログイン/ログアウトのメニュー ID |
 | 7 | `src/presentation/command_handler/network.rs` | ログイン/ログアウトハンドラー（`run_login` へ委譲） |
 | 7 | `src/presentation/components/cloud_status_icons.rs` | ステータスバーのアイコン/接続状態 |
@@ -644,7 +656,7 @@ case を追加すること。
 | `DropboxProvider` / `BoxProvider` / `GoogleDriveProvider` | 各 `*_filesystem/provider.rs` | 階層パス系 / フラット id 系の provider 実装 |
 | `oauth_token_provider.rs` | `infrastructure/auth/` | PKCE・client_secret・リダイレクトのサービス別分岐 |
 | `chunk_uploader.rs` | `infrastructure/` | 大容量アップロードの `ChunkUploadStrategy` 実装（Graph/GDrive/Box） |
-| `CloudServiceSpec` / `cloud_services()` | `infrastructure/cloud_root_filesystem.rs` | ツリー/一覧/有効判定の単一ソース定義 |
+| `SchemeDescriptor` / `scheme_descriptors()` | `application/navigator/scheme_registry.rs` | セクション見出し＋クラウドの統合単一ソース定義（ツリー/一覧/有効判定/アイコン/ケイパビリティ） |
 | `CloudSchemeProvider` | `application/navigator/scheme_provider.rs` | 遅延生成クラウド FS のレジストリ登録 |
 
 ---
