@@ -357,7 +357,8 @@ impl ItemModel for TreeItemModel {
         // 「ロード済みで子あり」のとき。ロード済みで子が 0 件なら末端として三角を出さない
         // （ネイティブ TreeView と同じ）。
         let has_expander = node.expandable && (!node.loaded || !node.children.is_empty());
-        let mut roles = file_item_roles(&node.item, node.level, has_expander, node.expanded);
+        // ツリーは「場所」列（#653）を持たないため location_base は常に None。
+        let mut roles = file_item_roles(&node.item, node.level, has_expander, node.expanded, None);
         // 非同期解決済みの実アイコンがあれば placeholder へ優先適用する。
         if let Some(&icon) = self.icon_overrides.get(&arena) {
             roles.icon_index = icon;

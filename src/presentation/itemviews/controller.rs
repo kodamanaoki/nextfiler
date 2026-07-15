@@ -252,6 +252,7 @@ mod tests {
                 size_text: String::new(),
                 type_text: String::new(),
                 modified_text: String::new(),
+                location_text: String::new(),
                 icon_index: 0,
                 is_dir: index == 0,
                 level: 0,

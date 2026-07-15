@@ -207,6 +207,16 @@ impl VirtualPath {
         matches!(self, Self::Search { .. })
     }
 
+    /// 検索ロケーション（`search://`）の検索起点 `base` を返す。検索でなければ `None`。
+    /// 検索結果の「場所」列（#653）が、各項目の実体パスを base 基準の相対パスへ
+    /// 変換するために base の実体パスを引く用途。
+    pub fn search_base(&self) -> Option<&VirtualPath> {
+        match self {
+            Self::Search { base, .. } => Some(base),
+            _ => None,
+        }
+    }
+
     // ─── 構造的判別子・ケイパビリティ（#777） ───────────────────────────────
     // presentation が FS インスタンス無しで問い合わせられる純粋述語。散在する
     // `matches!(VirtualPath::{SharePoint|OneDrive|...})` の手書きグループ（定義が

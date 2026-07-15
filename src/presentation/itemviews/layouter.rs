@@ -32,17 +32,21 @@ pub enum Column {
     Type,
     /// 更新日時（`ItemRoles.modified_text`）。
     Modified,
+    /// 場所（`ItemRoles.location_text`）。検索結果（`search://`）表示時のみ現れる（#653）。
+    Location,
 }
 
 impl Column {
-    /// この列のクリックで適用するソートロール（#540 Phase 2）。
-    pub fn sort_role(self) -> crate::application::item_model::SortRole {
+    /// この列のクリックで適用するソートロール（#540 Phase 2）。ソート非対応の列は `None`。
+    /// 場所列（#653）は path ソートロールが未定義のため `None`（ヘッダークリックは無効）。
+    pub fn sort_role(self) -> Option<crate::application::item_model::SortRole> {
         use crate::application::item_model::SortRole;
         match self {
-            Column::Name => SortRole::Name,
-            Column::Size => SortRole::Size,
-            Column::Type => SortRole::Type,
-            Column::Modified => SortRole::ModifiedTime,
+            Column::Name => Some(SortRole::Name),
+            Column::Size => Some(SortRole::Size),
+            Column::Type => Some(SortRole::Type),
+            Column::Modified => Some(SortRole::ModifiedTime),
+            Column::Location => None,
         }
     }
 
@@ -516,6 +520,17 @@ mod tests {
         assert_eq!(l.offset_to_reveal(5), 100); // row_top = 5*20
         // 末尾は最大スクロール量で止まる。
         assert_eq!(l.offset_to_reveal(99), 1800);
+    }
+
+    #[test]
+    fn location_column_is_not_sortable() {
+        use crate::application::item_model::SortRole;
+        // 場所列（#653）はソートロールを持たない（ヘッダークリック無効）。他4列は Some。
+        assert_eq!(Column::Location.sort_role(), None);
+        assert_eq!(Column::Name.sort_role(), Some(SortRole::Name));
+        assert_eq!(Column::Size.sort_role(), Some(SortRole::Size));
+        assert_eq!(Column::Type.sort_role(), Some(SortRole::Type));
+        assert_eq!(Column::Modified.sort_role(), Some(SortRole::ModifiedTime));
     }
 
     #[test]
