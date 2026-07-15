@@ -7,7 +7,10 @@ const DROPBOX_HOME_URL: &str = "https://www.dropbox.com/home";
 
 #[derive(Deserialize, Debug)]
 pub struct DropboxEntry {
-    #[serde(rename = ".tag")]
+    // POST /2/files/upload の応答（FileMetadata 単体）には ".tag" が含まれない。
+    // list_folder 等の union 応答にのみ付与されるため default 化して両方を受ける。
+    // 空文字のとき to_file_item は File 扱い（tag == "folder" 判定）。
+    #[serde(rename = ".tag", default)]
     pub tag: String,
     pub name: String,
     pub path_display: Option<String>,
