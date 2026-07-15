@@ -8,12 +8,12 @@
 
 use super::models::{DropboxEntry, ListFolderResponse, path_display_to_url, url_to_api_path};
 use super::{DropboxFileSystem, DropboxProvider, header_safe_json};
-use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
 use crate::application::auth_service::AuthService;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, FileType, WritableFileSystem, collect_directory};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
+use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
 use mockito::{Matcher, Server};
 use std::io::{Read, Write};
 use std::path::PathBuf;
