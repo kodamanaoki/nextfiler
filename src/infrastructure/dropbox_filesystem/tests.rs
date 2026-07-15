@@ -420,7 +420,9 @@ fn create_file_returns_path_from_response() {
             ]),
         )
         .with_status(200)
-        .with_body(r#"{".tag":"file","name":"a.txt","path_display":"/Work/a.txt","size":0}"#)
+        // 実機の POST /2/files/upload 応答（FileMetadata 単体）には ".tag" が付かない。
+        // #764 回帰: ".tag" 欠如でも create_file がデシリアライズに成功すること。
+        .with_body(r#"{"name":"a.txt","path_display":"/Work/a.txt","size":0}"#)
         .create();
 
     let fs = create_test_fs(&server.url());
