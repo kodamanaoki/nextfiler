@@ -82,10 +82,13 @@ const CELL_PADDING: i32 = 4;
 const SORT_INDICATOR_WIDTH: i32 = 12;
 /// チェックボックス glyph の一辺（96 DPI 基準）。
 const CHECKBOX_SIZE: i32 = 13;
-/// 選択・hover のバックプレートの角丸半径（96 DPI 基準, #675）。Fluent の
-/// `ControlCornerRadius`。Explorer のリストは角丸を持たない（実測）が、#670 の
-/// Win11 Fluent 準拠を優先して意図的に Explorer から離れる判断。
-const BACKPLATE_RADIUS: i32 = 4;
+/// 選択・hover のバックプレートの角丸半径（96 DPI 基準, #675）。
+///
+/// Fluent の `ControlCornerRadius` は 4 だが、あれは行高 40px の WinUI ListView 向けで、
+/// 行高 20px の本ビューへ持ち込むと丸みが強すぎる（実機で確認）。Explorer の実測は 1px
+/// （ほぼ直角）でこちらは丸みがほぼ消える。両者の中間を採り、Fluent らしい丸みを残しつつ
+/// 低い行高でも主張しすぎない 2 とする。
+const BACKPLATE_RADIUS: i32 = 2;
 /// バックプレートを行の左右から内側へ詰める量（96 DPI 基準, #675）。角丸が行端で
 /// 切れず「行の内側に浮かぶ」ようにする。Explorer のナビペイン実測（左 2px）に合わせた。
 const BACKPLATE_INSET: i32 = 2;
