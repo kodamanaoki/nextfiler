@@ -860,7 +860,10 @@ mod tests {
             "gdrive://"
         );
         // 末尾スラッシュが複数でも `://` を割らない。
-        assert_eq!(KeyboardHandler::normalize_address_input("box:///"), "box://");
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("box:///"),
+            "box://"
+        );
         assert_eq!(
             KeyboardHandler::normalize_address_input("gdrive:////"),
             "gdrive://"

@@ -578,7 +578,10 @@ fn test_from_string_empty_body_scheme_resolves_to_root() {
     let box_root = VirtualPath::Box {
         segments: vec![("0".to_string(), "Box".to_string())],
     };
-    assert_eq!(VirtualPath::from_string(&box_root.to_input_default()), box_root);
+    assert_eq!(
+        VirtualPath::from_string(&box_root.to_input_default()),
+        box_root
+    );
 }
 
 #[test]
