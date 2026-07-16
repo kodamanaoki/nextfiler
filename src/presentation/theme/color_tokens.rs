@@ -217,6 +217,9 @@ pub struct ColorTokens {
     pub selection_hover_fill: COLORREF,
     /// リスト選択行（非アクティブペイン）の背景。ライト #D9D9D9 / ダーク #333333（Explorer 実測）。
     pub selection_fill_inactive: COLORREF,
+    /// 非アクティブペインの選択行に hover したときの背景（#675）。
+    /// [`selection_fill_inactive`](Self::selection_fill_inactive) へ hover のベールを重ねた色。
+    pub selection_hover_fill_inactive: COLORREF,
     /// リスト選択行（アクティブペイン）の 1px 枠線。Explorer 実測: ライト=accent / ダーク=light2。
     pub selection_stroke: COLORREF,
     /// リスト hover 行の背景。ライトはアクセント淡色（≈#E5F3FF）/ ダーク #4D4D4D（Explorer 実測）。
@@ -232,6 +235,8 @@ pub struct ColorTokens {
     pub tree_selection_hover_fill: COLORREF,
     /// フォーカスなし（非アクティブペイン）のツリー選択行の背景。`SubtleFillColorTertiary` 相当。
     pub tree_selection_fill_inactive: COLORREF,
+    /// 非アクティブペインのツリー選択行に hover したときの背景（#675）。
+    pub tree_selection_hover_fill_inactive: COLORREF,
     /// 取得済みのシステムアクセント 7 色。派生色が必要な後続コンポーネント向け。
     pub accent: AccentColors,
 }
@@ -273,7 +278,20 @@ impl ColorTokens {
         } else {
             accent_wash(accent.accent, LIST_SELECTION_WASH_ALPHA)
         };
+        let selection_inactive_rgb = if is_dark {
+            LIST_SELECTION_INACTIVE_DARK
+        } else {
+            LIST_SELECTION_INACTIVE_LIGHT
+        };
         let tree_selection_rgb = composite_rgb(subtle_secondary, layer_rgb);
+        let tree_selection_inactive_rgb = composite_rgb(
+            if is_dark {
+                SUBTLE_TERTIARY_DARK
+            } else {
+                SUBTLE_TERTIARY_LIGHT
+            },
+            layer_rgb,
+        );
 
         Self {
             solid_background_base: to_colorref(base),
@@ -335,11 +353,8 @@ impl ColorTokens {
             // リスト選択・hover は Explorer 実測（#731）: ライトはアクセント淡色、ダークは無彩色。
             selection_fill: to_colorref(selection_rgb),
             selection_hover_fill: composite(subtle_secondary, selection_rgb),
-            selection_fill_inactive: to_colorref(if is_dark {
-                LIST_SELECTION_INACTIVE_DARK
-            } else {
-                LIST_SELECTION_INACTIVE_LIGHT
-            }),
+            selection_fill_inactive: to_colorref(selection_inactive_rgb),
+            selection_hover_fill_inactive: composite(subtle_secondary, selection_inactive_rgb),
             selection_stroke: to_colorref(if is_dark {
                 accent.light2
             } else {
@@ -358,13 +373,10 @@ impl ColorTokens {
             // ツリー選択はコンテンツレイヤーの上に載るため、subtle fill の下地もレイヤー色にする。
             tree_selection_fill: to_colorref(tree_selection_rgb),
             tree_selection_hover_fill: composite(subtle_secondary, tree_selection_rgb),
-            tree_selection_fill_inactive: composite(
-                if is_dark {
-                    SUBTLE_TERTIARY_DARK
-                } else {
-                    SUBTLE_TERTIARY_LIGHT
-                },
-                layer_rgb,
+            tree_selection_fill_inactive: to_colorref(tree_selection_inactive_rgb),
+            tree_selection_hover_fill_inactive: composite(
+                subtle_secondary,
+                tree_selection_inactive_rgb,
             ),
             accent,
         }
@@ -477,6 +489,25 @@ mod tests {
             assert_ne!(t.selection_hover_fill, t.selection_fill);
             assert_ne!(t.selection_hover_fill, t.list_hover_fill);
             assert_ne!(t.tree_selection_hover_fill, t.tree_selection_fill);
+            // 非アクティブペインでも hover は効く。選択行だけ hover の死角にしない。
+            assert_ne!(t.selection_hover_fill_inactive, t.selection_fill_inactive);
+            assert_ne!(
+                t.tree_selection_hover_fill_inactive,
+                t.tree_selection_fill_inactive
+            );
+        }
+    }
+
+    #[test]
+    fn selected_hover_stays_distinct_from_the_other_pane_state() {
+        // アクティブ／非アクティブの区別は hover 中も保つ（hover でどちらか分からなくならない）。
+        for is_dark in [false, true] {
+            let t = ColorTokens::new(is_dark, AccentColors::DEFAULT);
+            assert_ne!(t.selection_hover_fill, t.selection_hover_fill_inactive);
+            assert_ne!(
+                t.tree_selection_hover_fill,
+                t.tree_selection_hover_fill_inactive
+            );
         }
     }
 

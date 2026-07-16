@@ -13,9 +13,9 @@ use windows::Win32::Graphics::Gdi::HDC;
 use windows::Win32::Graphics::GdiPlus::{
     FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
     GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath,
-    GdipDeletePen, GdipDrawPath, GdipFillPath, GdipSetSmoothingMode, GdiplusShutdown,
-    GdiplusStartup, GdiplusStartupInput, GpGraphics, GpPath, SmoothingModeAntiAlias, Status,
-    UnitPixel,
+    GdipDeletePen, GdipDrawPath, GdipFillPath, GdipSetPixelOffsetMode, GdipSetSmoothingMode,
+    GdiplusShutdown, GdiplusStartup, GdiplusStartupInput, GpGraphics, GpPath, PixelOffsetModeHalf,
+    SmoothingModeAntiAlias, Status, UnitPixel,
 };
 
 /// `GdiplusStartup` が返すトークン。[`shutdown`] へ渡す。
@@ -68,7 +68,14 @@ impl AaCanvas {
         if status != Status(0) || graphics.is_null() {
             return None;
         }
-        unsafe { GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias) };
+        unsafe {
+            GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+            // GDI+ の既定（`PixelOffsetModeNone`）はピクセル**中心**が整数座標にあるため、
+            // 0.5 インセットした 1px 線がピクセル境界へ落ち、2 ピクセルに滲んで濁る。
+            // `PixelOffsetModeHalf` で中心を (0.5, 0.5) にすると、整数境界の塗りと
+            // 半整数中心の 1px 線がどちらもピクセルへぴったり載る。
+            GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
+        }
         Some(Self { graphics })
     }
 

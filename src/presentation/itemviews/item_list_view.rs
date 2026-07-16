@@ -292,6 +292,8 @@ struct Palette {
     sel_bg: COLORREF,
     /// リスト選択行のハイライト背景（フォーカスなし＝非アクティブペイン）。無彩色グレー。
     sel_bg_inactive: COLORREF,
+    /// 非アクティブペインの選択行に hover したときの背景（#675）。
+    sel_hover_bg_inactive: COLORREF,
     /// リスト選択行（フォーカスあり）を縁取る 1px 枠線。Explorer 実測のアクセント由来色。
     sel_stroke: COLORREF,
     /// リスト hover 行の背景（#731）。
@@ -304,6 +306,8 @@ struct Palette {
     tree_sel_hover_bg: COLORREF,
     /// ツリー選択行の背景（フォーカスなし）。さらに淡い。
     tree_sel_bg_inactive: COLORREF,
+    /// 非アクティブペインのツリー選択行に hover したときの背景（#675）。
+    tree_sel_hover_bg_inactive: COLORREF,
     /// キーボードフォーカス行（カレント行）の 1px 実線枠（#731）。
     focus_stroke: COLORREF,
     /// アクセント色。ツリーの選択インジケーターとドロップ先ハイライトに使う。
@@ -321,12 +325,14 @@ impl Palette {
             grid: tokens.divider_stroke_default,
             sel_bg: tokens.selection_fill,
             sel_bg_inactive: tokens.selection_fill_inactive,
+            sel_hover_bg_inactive: tokens.selection_hover_fill_inactive,
             sel_stroke: tokens.selection_stroke,
             hover_bg: tokens.list_hover_fill,
             sel_hover_bg: tokens.selection_hover_fill,
             tree_sel_bg: tokens.tree_selection_fill,
             tree_sel_hover_bg: tokens.tree_selection_hover_fill,
             tree_sel_bg_inactive: tokens.tree_selection_fill_inactive,
+            tree_sel_hover_bg_inactive: tokens.tree_selection_hover_fill_inactive,
             focus_stroke: tokens.focus_stroke,
             accent: tokens.accent_fill_default,
         }

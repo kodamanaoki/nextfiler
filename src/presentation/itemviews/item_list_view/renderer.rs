@@ -277,12 +277,14 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
         } else {
             state.palette.hover_bg
         };
-        // 選択行に hover したときの 3 状態目（#675）。非アクティブペインは選択自体が「フォーカスが
-        // ここに無い」ことを示す淡色表現なので、hover で濃くせず選択色のままにする。
+        // 選択行に hover したときの 3 状態目（#675）。`sel_bg` と同じ 4 通りへ対称に対応させる。
+        // 非アクティブペインでも hover は効かせる（未選択行は #731 以来ペインのフォーカスに
+        // 関わらず hover するので、選択行だけ無反応だと hover の死角になる）。
         let sel_hover_bg = match (is_tree, has_focus) {
             (true, true) => state.palette.tree_sel_hover_bg,
+            (true, false) => state.palette.tree_sel_hover_bg_inactive,
             (false, true) => state.palette.sel_hover_bg,
-            (_, false) => sel_bg,
+            (false, false) => state.palette.sel_hover_bg_inactive,
         };
         let sel_stroke_brush = CreateSolidBrush(state.palette.sel_stroke);
         let focus_brush = CreateSolidBrush(state.palette.focus_stroke);
