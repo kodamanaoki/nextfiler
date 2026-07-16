@@ -5,7 +5,7 @@ use super::models::{
 use super::{API_BASE_URL, CONTENT_BASE_URL, DropboxProvider, header_safe_json};
 use crate::domain::error::AppError;
 use crate::domain::file_system::FileItem;
-use crate::infrastructure::cloud_primitives::check_rest_response;
+use crate::infrastructure::cloud_primitives::{check_rest_response, display_name_at};
 use crate::infrastructure::rest_cloud_filesystem::{CloudHttp, CloudProvider, sort_folders_first};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -343,11 +343,19 @@ impl CloudProvider for DropboxProvider {
 
     // ─── ポリシー hook ────────────────────────────────────────────────────
 
-    fn progress_name(&self, path: &Path, _names: Option<&[String]>, _index: usize) -> String {
-        // Dropbox は階層パスのため実名を `file_name()` から導ける（names は不使用, #467）。
-        path.file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default()
+    fn progress_name(&self, path: &Path, names: Option<&[String]>, index: usize) -> String {
+        // 進捗名は引き回した `names[index]`（人間可読名）を優先する（#467, #765）。
+        // names が無い経路のフォールバックは `file_name()` だが、Dropbox のパスは
+        // 各セグメントが URL エンコードされている（`path_display_to_url`）ため、
+        // デコードして実名（`My File.txt`）へ戻す。
+        let raw = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let fallback = urlencoding::decode(&raw)
+            .map(|s| s.into_owned())
+            .unwrap_or(raw);
+        display_name_at(names, index, &fallback)
     }
 
     fn duplicate_parent<'a>(&self, src: &'a Path, _dest_dir: &'a Path) -> &'a Path {

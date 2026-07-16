@@ -7,12 +7,13 @@
 //!   ため、単一のモックサーバー URL で両方を賄える。）
 
 use super::models::{DropboxEntry, ListFolderResponse, path_display_to_url, url_to_api_path};
-use super::{DropboxFileSystem, header_safe_json};
+use super::{DropboxFileSystem, DropboxProvider, header_safe_json};
 use crate::application::auth_service::AuthService;
 use crate::domain::auth::{AuthConfig, AuthToken, AuthTokenProvider, ServiceType, TokenStorage};
 use crate::domain::error::AppError;
 use crate::domain::file_system::{FileSystem, FileType, WritableFileSystem, collect_directory};
 use crate::domain::job_ui::{ConflictResolver, NoopJobUiDelegate};
+use crate::infrastructure::rest_cloud_filesystem::CloudProvider;
 use mockito::{Matcher, Server};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -176,6 +177,34 @@ fn url_api_path_round_trips() {
     let original = "/Work/日本語/Q1 Report.txt";
     let url = path_display_to_url(original);
     assert_eq!(url_to_api_path(&url), original);
+}
+
+// ─── progress_name（進捗ダイアログ表示名, #765）──────────────────────────────
+
+#[test]
+fn progress_name_prefers_supplied_names() {
+    // presentation 層が引き回す人間可読名（`FileItem.name`, #467）を優先する。
+    let p = DropboxProvider::create();
+    let path = home_url("Work/My%20File.txt");
+    let names = vec!["My File.txt".to_string()];
+    assert_eq!(p.progress_name(&path, Some(&names), 0), "My File.txt");
+}
+
+#[test]
+fn progress_name_decodes_url_encoded_fallback() {
+    // names 無し経路: `file_name()` は URL エンコード済み ("My%20File.txt") を返すため、
+    // デコードして実名（"My File.txt"）へ戻す（#765）。
+    let p = DropboxProvider::create();
+    let path = home_url("Work/My%20File.txt");
+    assert_eq!(p.progress_name(&path, None, 0), "My File.txt");
+}
+
+#[test]
+fn progress_name_decodes_non_ascii_fallback() {
+    // 非 ASCII セグメントも `path_display_to_url` でエンコードされるためデコードする。
+    let p = DropboxProvider::create();
+    let path = home_url("%E6%97%A5%E6%9C%AC%E8%AA%9E.txt");
+    assert_eq!(p.progress_name(&path, None, 0), "日本語.txt");
 }
 
 // ─── DropboxEntry → FileItem / JSON パース（models.rs）───────────────────────
