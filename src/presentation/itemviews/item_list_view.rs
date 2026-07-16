@@ -97,6 +97,8 @@ const COL_NAME_WIDTH: i32 = 240;
 const COL_SIZE_WIDTH: i32 = 100;
 const COL_TYPE_WIDTH: i32 = 120;
 const COL_MODIFIED_WIDTH: i32 = 152;
+/// 検索結果の「場所」列（#653）の幅（96 DPI 基準）。相対パスは名前より長くなりがちなため広め。
+const COL_LOCATION_WIDTH: i32 = 260;
 
 const CLASS_NAME: PCWSTR = w!("NextFilerItemListView");
 static CLASS_ONCE: Once = Once::new();
@@ -365,6 +367,9 @@ struct ViewState {
     scrolling: bool,
     /// 表示モード（List / Tree）。
     mode: ViewMode,
+    /// 検索結果の「場所」列（#653）を表示中か。List モードでのみ意味を持つ。`set_model` が
+    /// `ItemModel::has_location()` を見て切り替え、`apply_theme`（DPI/テーマ再適用）でも保持する。
+    show_location: bool,
     /// ツリーモードで展開され子取得待ちのノードハンドル（[`ItemModel::pending_load`] 由来）。
     /// 親が `ILVN_EXPAND_NEEDED` を受けて [`ItemListView::take_pending_expand`] で取り出す。
     pending_expand: Option<usize>,
@@ -437,35 +442,44 @@ impl ViewState {
     }
 }
 
-/// 指定 DPI に合わせた details 列定義を作る。
-fn build_metrics(dpi: u32) -> LayoutMetrics {
+/// 指定 DPI に合わせた details 列定義を作る。`show_location` が真のとき、末尾に検索結果用の
+/// 「場所」列（#653）を加える。
+fn build_metrics(dpi: u32, show_location: bool) -> LayoutMetrics {
     let scale = |v: i32| v * dpi as i32 / 96;
+    let mut columns = vec![
+        ColumnSpec {
+            column: Column::Name,
+            width: scale(COL_NAME_WIDTH),
+            right_aligned: false,
+        },
+        ColumnSpec {
+            column: Column::Size,
+            width: scale(COL_SIZE_WIDTH),
+            right_aligned: true,
+        },
+        ColumnSpec {
+            column: Column::Type,
+            width: scale(COL_TYPE_WIDTH),
+            right_aligned: false,
+        },
+        ColumnSpec {
+            column: Column::Modified,
+            width: scale(COL_MODIFIED_WIDTH),
+            right_aligned: false,
+        },
+    ];
+    if show_location {
+        columns.push(ColumnSpec {
+            column: Column::Location,
+            width: scale(COL_LOCATION_WIDTH),
+            right_aligned: false,
+        });
+    }
     LayoutMetrics {
         row_height: scale(ROW_HEIGHT),
         header_height: scale(HEADER_HEIGHT),
         indent_per_level: scale(INDENT_PER_LEVEL),
-        columns: vec![
-            ColumnSpec {
-                column: Column::Name,
-                width: scale(COL_NAME_WIDTH),
-                right_aligned: false,
-            },
-            ColumnSpec {
-                column: Column::Size,
-                width: scale(COL_SIZE_WIDTH),
-                right_aligned: true,
-            },
-            ColumnSpec {
-                column: Column::Type,
-                width: scale(COL_TYPE_WIDTH),
-                right_aligned: false,
-            },
-            ColumnSpec {
-                column: Column::Modified,
-                width: scale(COL_MODIFIED_WIDTH),
-                right_aligned: false,
-            },
-        ],
+        columns,
     }
 }
 
@@ -485,10 +499,11 @@ fn build_tree_metrics(dpi: u32) -> LayoutMetrics {
     }
 }
 
-/// モードに応じた列定義を作る。
-fn build_metrics_for(mode: ViewMode, dpi: u32) -> LayoutMetrics {
+/// モードに応じた列定義を作る。`show_location` は List モードで検索結果の「場所」列（#653）を
+/// 出すかどうか。Tree モードでは無視する（ヘッダー無し・名前 1 列）。
+fn build_metrics_for(mode: ViewMode, dpi: u32, show_location: bool) -> LayoutMetrics {
     match mode {
-        ViewMode::List => build_metrics(dpi),
+        ViewMode::List => build_metrics(dpi, show_location),
         ViewMode::Tree => build_tree_metrics(dpi),
     }
 }
@@ -517,6 +532,7 @@ fn column_label(column: Column) -> String {
         Column::Size => crate::fl!("label-col-size"),
         Column::Type => crate::fl!("label-col-type"),
         Column::Modified => crate::fl!("label-col-modified"),
+        Column::Location => crate::fl!("label-col-location"),
     }
 }
 
@@ -527,6 +543,7 @@ fn cell_text(column: Column, roles: &crate::application::item_model::ItemRoles) 
         Column::Size => &roles.size_text,
         Column::Type => &roles.type_text,
         Column::Modified => &roles.modified_text,
+        Column::Location => &roles.location_text,
     }
 }
 
@@ -574,7 +591,8 @@ impl ItemListView {
 
         let dpi = current_dpi(parent);
         let is_dark = theme.get_current_mode() == ThemeMode::Dark;
-        let metrics = build_metrics_for(mode, dpi);
+        // 生成時は通常一覧（場所列なし）。検索結果表示は set_model が has_location で切り替える。
+        let metrics = build_metrics_for(mode, dpi, false);
         let headers = metrics
             .columns
             .iter()
@@ -599,6 +617,7 @@ impl ItemListView {
             icon_overrides: HashMap::new(),
             scrolling: false,
             mode,
+            show_location: false,
             pending_expand: None,
             last_selected_node: None,
             pending_expansion_changed: false,
@@ -668,6 +687,20 @@ impl ItemListView {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
+        // 検索結果の「場所」列（#653）はモデルが単一ソース。List モードでモデルの has_location と
+        // 現在の列構成が食い違えば列定義を作り直す（scroll/件数は set_columns では保たれる）。
+        let want_location = state.mode == ViewMode::List && model.has_location();
+        if want_location != state.show_location {
+            state.show_location = want_location;
+            let metrics = build_metrics_for(state.mode, state.dpi, want_location);
+            state.headers = metrics
+                .columns
+                .iter()
+                .map(|c| column_label(c.column))
+                .collect();
+            state.layouter.set_columns(metrics.columns.clone());
+            state.metrics = metrics;
+        }
         let count = model.count();
         state.layouter.set_item_count(count);
         state.layouter.set_scroll_offset(0);
@@ -733,8 +766,9 @@ impl ItemListView {
         let is_dark = theme.get_current_mode() == ThemeMode::Dark;
 
         // 件数・スクロール量・ビューポート高を保ったまま新しい DPI でレイアウトを作り直す。
+        // 検索結果の「場所」列（#653）の有無は現在の表示状態を維持する。
         let count = state.model.as_ref().map_or(0, |m| m.count());
-        let metrics = build_metrics_for(state.mode, dpi);
+        let metrics = build_metrics_for(state.mode, dpi, state.show_location);
         let mut layouter = Layouter::new(metrics.clone());
         layouter.set_item_count(count);
         layouter.set_viewport_height(state.viewport_height);
@@ -1473,7 +1507,8 @@ impl ItemListView {
         let Some(state) = (unsafe { state_mut(self.handle) }) else {
             return;
         };
-        let metrics = build_metrics_for(state.mode, state.dpi);
+        // 検索結果の「場所」列（#653）の有無は現在の表示状態を維持する。
+        let metrics = build_metrics_for(state.mode, state.dpi, state.show_location);
         state.headers = metrics
             .columns
             .iter()
@@ -2731,7 +2766,10 @@ fn header_click_to_pending_sort(hwnd: HWND, x: i32, y: i32) -> bool {
     let Some(spec) = state.metrics.columns.get(col_index) else {
         return false;
     };
-    let role = spec.column.sort_role();
+    // ソート非対応の列（場所列 #653）はヘッダークリックを無視する。
+    let Some(role) = spec.column.sort_role() else {
+        return false;
+    };
     // トグル判定の基準は「最後にユーザーが要求したソート」。背景ソート（#540 経路B）は完了まで
     // モデルの sort 状態を更新しないため、モデルだけを見ると未完了の async 要求中に再クリックしても
     // 方向が切り替わらない（P2）。`requested_sort` を優先し、無ければモデルの現在値を使う。
@@ -2914,20 +2952,20 @@ mod tests {
 
     #[test]
     fn metrics_scale_with_dpi() {
-        let m96 = build_metrics(96);
+        let m96 = build_metrics(96, false);
         assert_eq!(m96.row_height, ROW_HEIGHT);
         assert_eq!(m96.header_height, HEADER_HEIGHT);
         assert_eq!(m96.columns.len(), 4);
         assert_eq!(m96.columns[0].width, COL_NAME_WIDTH);
 
-        let m144 = build_metrics(144); // 150%
+        let m144 = build_metrics(144, false); // 150%
         assert_eq!(m144.row_height, ROW_HEIGHT * 144 / 96);
         assert_eq!(m144.columns[0].width, COL_NAME_WIDTH * 144 / 96);
     }
 
     #[test]
     fn size_column_is_right_aligned() {
-        let m = build_metrics(96);
+        let m = build_metrics(96, false);
         assert_eq!(m.columns[0].column, Column::Name);
         assert!(!m.columns[0].right_aligned);
         assert_eq!(m.columns[1].column, Column::Size);
@@ -2947,8 +2985,26 @@ mod tests {
 
     #[test]
     fn build_metrics_for_selects_mode() {
-        assert_eq!(build_metrics_for(ViewMode::List, 96).columns.len(), 4);
-        assert_eq!(build_metrics_for(ViewMode::Tree, 96).header_height, 0);
+        assert_eq!(
+            build_metrics_for(ViewMode::List, 96, false).columns.len(),
+            4
+        );
+        assert_eq!(
+            build_metrics_for(ViewMode::Tree, 96, false).header_height,
+            0
+        );
+    }
+
+    #[test]
+    fn build_metrics_appends_location_column_when_requested() {
+        // 検索結果表示（#653）: 場所列を末尾（更新日時の後）に追加する。
+        let m = build_metrics(96, true);
+        assert_eq!(m.columns.len(), 5);
+        assert_eq!(m.columns[3].column, Column::Modified);
+        assert_eq!(m.columns[4].column, Column::Location);
+        assert!(!m.columns[4].right_aligned);
+        // 場所列なしは従来どおり 4 列。
+        assert_eq!(build_metrics(96, false).columns.len(), 4);
     }
 
     #[test]
@@ -2958,6 +3014,7 @@ mod tests {
             size_text: "1,234".into(),
             type_text: "TXT".into(),
             modified_text: "2026/05/30 12:00".into(),
+            location_text: "reports\\2024".into(),
             icon_index: 0,
             is_dir: false,
             level: 0,
@@ -2968,6 +3025,7 @@ mod tests {
         assert_eq!(cell_text(Column::Size, &roles), "1,234");
         assert_eq!(cell_text(Column::Type, &roles), "TXT");
         assert_eq!(cell_text(Column::Modified, &roles), "2026/05/30 12:00");
+        assert_eq!(cell_text(Column::Location, &roles), "reports\\2024");
     }
 
     #[test]

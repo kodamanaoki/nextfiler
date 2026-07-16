@@ -1,5 +1,6 @@
 use super::{WindowState, layout_controller::LayoutController};
-use crate::application::item_model::FileItemModel;
+use crate::application::item_model::{FileItemModel, ItemModel};
+use crate::domain::FileItem;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
@@ -21,6 +22,18 @@ impl PaneController {
             .get_mut(pane_index)
             .ok_or_else(|| AppError::PathNotFound("Pane not found".to_string()))
             .and_then(f)
+    }
+
+    /// 一覧 `items` と表示対象パス `path` からリストモデルを構築する。検索結果（`search://`）
+    /// のときは検索起点 `base` の実体パスを `location_base` として渡し、モデル側で「場所」列
+    /// （#653）のテキストを計算させる。それ以外は通常の一覧モデル。ビュー（`ItemListView`）は
+    /// `set_model` 時に `ItemModel::has_location()` を見て場所列の有無を自動で切り替える。
+    fn build_list_model(items: Vec<FileItem>, path: &VirtualPath) -> Box<dyn ItemModel> {
+        let location_base = path
+            .search_base()
+            .and_then(|base| base.as_physical_path())
+            .map(|p| p.to_path_buf());
+        Box::new(FileItemModel::with_location_base(items, location_base))
     }
 
     pub fn go_up(
@@ -130,8 +143,9 @@ impl PaneController {
                 // 表示ロール（名前/サイズ/種別/日時/仮アイコン）の整形は ItemModel 層へ集約する
                 // (#480)。列挙直後は仮アイコンで先に描画し、可視範囲のロール解決ジョブ
                 // (`RoleResolveJob`) が完了したら `WM_APP_ROLE_RESOLVED` 経由で実アイコンへ
-                // 差し替える（#477）。
-                lv.set_model(Box::new(FileItemModel::new(items)));
+                // 差し替える（#477）。検索結果（`search://`）なら「場所」列（#653）を有効化する。
+                let current_path = tab.navigator.get_current_path().clone();
+                lv.set_model(Self::build_list_model(items, &current_path));
 
                 if !is_empty {
                     lv.set_selected_item(index_to_select);
@@ -765,7 +779,10 @@ impl PaneController {
             // index アクセスの整合と差分挿入前提（表示順ソート済み）はそのまま保たれる (#538)。
             let tab = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx];
             if let Some(lv) = &tab.list_view {
-                lv.set_model(Box::new(FileItemModel::new(items)));
+                // 検索結果（`search://`）なら「場所」列（#653）を有効化する。commit_navigation 済みで
+                // navigator は確定パスを指す。
+                let model = Self::build_list_model(items, tab.navigator.get_current_path());
+                lv.set_model(model);
                 // クラウドセクション一覧はサービス SVG を行アイコンへ適用する（#656）。
                 Self::apply_cloud_section_icons(tab);
             }
@@ -905,8 +922,14 @@ impl PaneController {
 
         if is_first {
             // 初回バッチ: 旧フォルダー表示をクリアし、到着順の新規モデルで描画を開始する
-            // （単一ソース化 #625: 一覧の保持先はモデルのみ）。
-            lv.set_model(Box::new(FileItemModel::new(items)));
+            // （単一ソース化 #625: 一覧の保持先はモデルのみ）。検索結果（`search://`）なら「場所」列
+            // （#653）を有効化する。確定パスは begin_navigation 前のため NavCommit から引く（navigator
+            // はまだ遷移元を指す, #557）。nav が無い refresh 系は現在パスへフォールバックする。
+            let model = match nav.as_ref() {
+                Some(commit) => Self::build_list_model(items, &commit.path),
+                None => Self::build_list_model(items, tab.navigator.get_current_path()),
+            };
+            lv.set_model(model);
             tab.streaming_listing = Some(job_id);
             // 初回バッチ到着 = 列挙成功確定とみなし、navigator 状態（current_path / FS /
             // 履歴）を遷移先へ確定する (#557)。これで列挙完了を待たずに新規作成・貼り付け等の

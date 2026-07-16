@@ -237,6 +237,7 @@ label-col-name = Name
 label-col-size = Size
 label-col-type = Type
 label-col-modified = Modified
+label-col-location = Location
 
 # New internal errors
 error-serialize-failed = Failed to serialize data.

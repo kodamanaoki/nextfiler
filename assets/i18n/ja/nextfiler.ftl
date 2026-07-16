@@ -237,6 +237,7 @@ label-col-name = 名前
 label-col-size = サイズ
 label-col-type = 種類
 label-col-modified = 更新日時
+label-col-location = 場所
 
 # New internal errors
 error-serialize-failed = シリアライズに失敗しました。

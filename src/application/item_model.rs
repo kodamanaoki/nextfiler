@@ -14,6 +14,7 @@
 use crate::domain::file_system::{FileItem, FileType};
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -44,6 +45,10 @@ pub struct ItemRoles {
     pub type_text: String,
     /// 更新日時列のテキスト。`ParentDir` は空、未取得は `<unknown>`。
     pub modified_text: String,
+    /// 場所列のテキスト（#653）。検索結果（`search://`）表示時のみ、各項目の所在フォルダーを
+    /// 検索起点 `base` 基準の相対パスで表す。通常のディレクトリ一覧・ツリーでは常に空。
+    /// base 直下の項目は空（＝検索起点そのもの）。
+    pub location_text: String,
     /// 列挙直後に表示する仮アイコン（システムイメージリストの iIcon）。
     /// 実アイコンは [roles_updater](crate::application::roles_updater) が非同期に差し替える。
     pub icon_index: i32,
@@ -136,6 +141,13 @@ pub trait ItemModel {
 
     /// 即時フィルタ（#642）が有効か。フィルタ可能な実装（フラットモデル）のみ `true` を返し得る。
     fn is_filtered(&self) -> bool {
+        false
+    }
+
+    /// このモデルが「場所」列（#653）を持つか。検索起点 `base` を持つ検索結果モデルのみ `true`。
+    /// ビュー（`ItemListView::set_model`）はこれを見て Location 列の有無を自動で切り替える。
+    /// 既定は `false`（通常のディレクトリ一覧・ツリー）。
+    fn has_location(&self) -> bool {
         false
     }
 
@@ -335,6 +347,10 @@ pub struct FileItemModel {
     /// フィルタ該当アイテムの表示順 source index 列（#642）。`None` はフィルタ無効＝`order` をそのまま使う。
     /// `order` から該当分だけを抜き出すため `order` のソート順をそのまま保つ。`..`（ParentDir）は常に含む。
     view: Option<Vec<usize>>,
+    /// 検索結果（`search://`）の検索起点 `base` の実体パス（#653）。`Some` のとき各項目の
+    /// `data()` が「場所」列テキスト（`base` 基準の相対フォルダーパス）を計算する。通常の
+    /// ディレクトリ一覧では `None`（場所列なし）。
+    location_base: Option<PathBuf>,
 }
 
 impl FileItemModel {
@@ -342,6 +358,13 @@ impl FileItemModel {
     /// 入力は既定ロール（`Name`）で [`sort_in_display_order`] により整列済みである必要がある
     /// （列挙チョークポイントが保証する）。`set_sort_role` のみ使う場合は任意順でよい。
     pub fn new(items: Vec<FileItem>) -> Self {
+        Self::with_location_base(items, None)
+    }
+
+    /// 検索起点 `base` を持つモデルを作る（#653）。`base` が `Some` のとき、各項目の `data()` は
+    /// 「場所」列テキスト（`base` 基準の相対フォルダーパス）を計算し、[`has_location`](ItemModel::has_location)
+    /// が `true` を返す。検索結果（`search://`）表示で使う。`None` は [`new`](Self::new) と同じ通常一覧。
+    pub fn with_location_base(items: Vec<FileItem>, location_base: Option<PathBuf>) -> Self {
         let len = items.len();
         let keys = Arc::new(items.iter().map(SortKey::from_item).collect());
         Self {
@@ -353,6 +376,7 @@ impl FileItemModel {
             expanded: HashSet::new(),
             filter: None,
             view: None,
+            location_base,
         }
     }
 
@@ -576,7 +600,23 @@ impl FileItemModel {
             0,
             item.file_type.is_dir(),
             self.expanded.contains(&src_idx),
+            self.location_base.as_deref(),
         )
+    }
+}
+
+/// 検索結果の「場所」列テキスト（#653）。項目の実体パスの所在フォルダーを、検索起点 `base`
+/// 基準の相対パスで表す。`base` 直下の項目は空文字（＝検索起点そのもの）。防御的に、`base`
+/// 配下でない（`strip_prefix` に失敗する）場合は所在フォルダーの絶対パスへフォールバックする。
+fn folder_location_text(item_path: &Path, base: &Path) -> String {
+    let Some(parent) = item_path.parent() else {
+        return String::new();
+    };
+    match parent.strip_prefix(base) {
+        // `parent == base` のとき rel は空 → 空文字（base 直下）。
+        Ok(rel) => rel.to_string_lossy().into_owned(),
+        // base 配下でない想定外パスは所在フォルダーの絶対パスをそのまま表示する。
+        Err(_) => parent.to_string_lossy().into_owned(),
     }
 }
 
@@ -593,8 +633,15 @@ fn format_with_commas(n: u64) -> String {
 
 /// `FileItem` を表示ロール `ItemRoles` に整形する。フラットリスト・ツリー双方の
 /// モデルから共用する。`level`/`expandable`/`expanded` はツリー表示時のみ意味を持ち、
-/// フラットリストでは `0` / `is_dir` / `false` を渡す。
-pub fn file_item_roles(item: &FileItem, level: u16, expandable: bool, expanded: bool) -> ItemRoles {
+/// フラットリストでは `0` / `is_dir` / `false` を渡す。`location_base` は検索結果（#653）の
+/// 検索起点。`Some` のとき「場所」列テキストを計算し、`None`（通常一覧・ツリー）では空になる。
+pub fn file_item_roles(
+    item: &FileItem,
+    level: u16,
+    expandable: bool,
+    expanded: bool,
+    location_base: Option<&Path>,
+) -> ItemRoles {
     use chrono::{DateTime, Local};
 
     let size_text = if item.file_type.is_dir() {
@@ -625,11 +672,20 @@ pub fn file_item_roles(item: &FileItem, level: u16, expandable: bool, expanded: 
         crate::fl!("file-date-unknown")
     };
 
+    // 検索結果（#653）のみ場所テキストを計算する。`..`（ParentDir）は所在を持たないため空。
+    let location_text = match location_base {
+        Some(base) if item.file_type != FileType::ParentDir => {
+            folder_location_text(&item.path, base)
+        }
+        _ => String::new(),
+    };
+
     ItemRoles {
         name: item.name.clone(),
         size_text,
         type_text,
         modified_text,
+        location_text,
         icon_index: crate::infrastructure::system_icon::placeholder_icon_index(&item.file_type),
         is_dir: item.file_type.is_dir(),
         level,
@@ -673,6 +729,10 @@ impl ItemModel for FileItemModel {
 
     fn is_filtered(&self) -> bool {
         self.view.is_some()
+    }
+
+    fn has_location(&self) -> bool {
+        self.location_base.is_some()
     }
 
     fn total_count(&self) -> usize {
@@ -1395,6 +1455,72 @@ mod tests {
         // 解除で全件（非該当含む）。
         model.set_filter(None);
         assert_eq!(names(&model), vec!["apex.txt", "banana.txt", "cherry.txt"]);
+    }
+
+    // ---- 検索結果の「場所」列（#653）----
+
+    /// 絶対パスを明示した `FileItem`（場所列テストで base 相対を検証するため）。
+    fn item_at(path: &str, ft: FileType) -> FileItem {
+        let p = PathBuf::from(path);
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        FileItem::new(name, p, ft, 0, Some(UNIX_EPOCH), 0)
+    }
+
+    #[test]
+    fn no_location_base_yields_empty_location_and_has_location_false() {
+        // 通常一覧（base なし）は場所テキスト空・has_location false。
+        let model = FileItemModel::new(vec![item("a.txt", FileType::File, 0, 0)]);
+        assert!(!model.has_location());
+        assert_eq!(model.data(0).unwrap().location_text, "");
+    }
+
+    #[test]
+    fn location_text_is_relative_to_base_excluding_base_itself() {
+        let base = PathBuf::from(r"C:\Users\me\Documents");
+        let items = vec![
+            item_at(r"C:\Users\me\Documents\report.txt", FileType::File),
+            item_at(r"C:\Users\me\Documents\reports\2024\a.txt", FileType::File),
+            item_at(r"C:\Users\me\Documents\reports\sub", FileType::Directory),
+        ];
+        let model = FileItemModel::with_location_base(items, Some(base));
+        assert!(model.has_location());
+        // base 直下の項目は空（＝検索起点そのもの）。
+        let by_name = |n: &str| {
+            (0..model.count())
+                .map(|i| model.data(i).unwrap())
+                .find(|r| r.name == n)
+                .unwrap()
+        };
+        assert_eq!(by_name("report.txt").location_text, "");
+        // 深い階層は base を除いた純相対パス。
+        assert_eq!(by_name("a.txt").location_text, r"reports\2024");
+        // フォルダー項目も所在フォルダー（親）を表す。
+        assert_eq!(by_name("sub").location_text, "reports");
+    }
+
+    #[test]
+    fn location_text_falls_back_to_absolute_when_outside_base() {
+        // 想定外（base 配下でない）パスは所在フォルダーの絶対パスへフォールバックする。
+        let base = PathBuf::from(r"C:\Users\me\Documents");
+        let model = FileItemModel::with_location_base(
+            vec![item_at(r"D:\other\file.txt", FileType::File)],
+            Some(base),
+        );
+        assert_eq!(model.data(0).unwrap().location_text, r"D:\other");
+    }
+
+    #[test]
+    fn parent_dir_has_empty_location() {
+        // `..`（ParentDir）は所在を持たないため場所テキストは空。
+        let base = PathBuf::from(r"C:\Users\me\Documents");
+        let model = FileItemModel::with_location_base(
+            vec![item_at(r"C:\Users\me\Documents\..", FileType::ParentDir)],
+            Some(base),
+        );
+        assert_eq!(model.data(0).unwrap().location_text, "");
     }
 
     /// 大規模件数のソート性能を測る簡易ベンチ（既定では `--ignored` 指定時のみ実行）。
