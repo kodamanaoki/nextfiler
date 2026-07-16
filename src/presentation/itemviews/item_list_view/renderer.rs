@@ -248,61 +248,65 @@ fn draw_sort_indicator(
 
 /// 可視範囲の行（選択背景・チェックボックス・アイコン＋各列テキスト・フォーカス枠）を描く。
 /// モデルからは可視行だけ `data()` で引く。
-fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_focus: bool) {
-    let Some(model) = state.model.as_deref() else {
-        return;
+/// 行のバックプレート（塗り・アクセントインジケーター・選択枠・フォーカス枠）を全行分描く。
+///
+/// **GDI+ の描画はこの関数に閉じ込め、GDI 描画とパスを分ける。** GDI+ の `Graphics` を HDC へ
+/// attach している間は同じ HDC へ GDI 操作をしてはならない（Microsoft の相互運用仕様）。行ごとに
+/// 「GDI+ で背景 → GDI で文字 → GDI+ で次行の背景」と交互に呼ぶと、環境によって描画順序の崩れや
+/// 欠落が起こり得る。ここで `AaCanvas` を drop し切ってから [`draw_rows`] が文字・アイコンへ移る。
+///
+/// なお、これによりフォーカス枠は文字より**前**に描かれることになる（以前は後）。枠は行の外周
+/// 1px、文字は `CELL_PADDING` 以上内側にあり実質重ならないため、見た目は変わらない。枠どうしの
+/// 重なり順（選択枠の上にフォーカス枠が勝つ, #731）はこの関数内で従来どおり保たれる。
+fn draw_row_backplates(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    state: &ViewState,
+    has_focus: bool,
+    first: usize,
+    last: usize,
+) {
+    // 選択・hover の配色: リストは Explorer 実測（ライト=アクセント淡色/ダーク=無彩色
+    // ＋アクティブ選択のみアクセント 1px 枠）、ツリーは WinUI NavigationView 準拠の subtle
+    // グレー（選択はアクセントインジケーターで区別する）。フォーカスなし（非アクティブペイン）
+    // は淡色で選択を描き、アクティブと区別する（#731）。
+    let is_tree = state.mode == ViewMode::Tree;
+    let sel_bg = match (is_tree, has_focus) {
+        (true, true) => state.palette.tree_sel_bg,
+        (true, false) => state.palette.tree_sel_bg_inactive,
+        (false, true) => state.palette.sel_bg,
+        (false, false) => state.palette.sel_bg_inactive,
     };
+    let hover_bg = if is_tree {
+        state.palette.tree_sel_bg
+    } else {
+        state.palette.hover_bg
+    };
+    // 選択行に hover したときの 3 状態目（#675）。`sel_bg` と同じ 4 通りへ対称に対応させる。
+    // 非アクティブペインでも hover は効かせる（未選択行は #731 以来ペインのフォーカスに
+    // 関わらず hover するので、選択行だけ無反応だと hover の死角になる）。
+    let sel_hover_bg = match (is_tree, has_focus) {
+        (true, true) => state.palette.tree_sel_hover_bg,
+        (true, false) => state.palette.tree_sel_hover_bg_inactive,
+        (false, true) => state.palette.sel_hover_bg,
+        (false, false) => state.palette.sel_hover_bg_inactive,
+    };
+    let total_width = state.layouter.total_columns_width();
+    let scale = |v: i32| (v * state.dpi as i32 / 96).max(1);
+    let radius = scale(BACKPLATE_RADIUS);
+    let inset = scale(BACKPLATE_INSET);
+
     unsafe {
-        // 描画サイズは **ウィンドウ DPI 基準**（100% = 16px）に固定する。システムイメージリストの
-        // アイコンはシステム DPI 依存（例: 150% で 24px）でウィンドウ DPI と不一致になり得るため、
-        // `ImageList_GetIcon` で実 HICON を取り出し `DrawIconEx` でこの枠サイズへスケール描画して
-        // 行高に収め、ラベルとの被りも防ぐ。`ImageList_DrawEx` の dx/dy はソース左上の切り出し幅と
-        // して効きスケールにならない（DPI 不一致時にアイコンが欠ける）ため使わない。
-        let icon_size = ICON_SIZE * state.dpi as i32 / 96;
-        let (icon_w, icon_h) = (icon_size, icon_size);
-        let total_width = state.layouter.total_columns_width();
-        // 選択・hover の配色: リストは Explorer 実測（ライト=アクセント淡色/ダーク=無彩色
-        // ＋アクティブ選択のみアクセント 1px 枠）、ツリーは WinUI NavigationView 準拠の subtle
-        // グレー（選択はアクセントインジケーターで区別する）。フォーカスなし（非アクティブペイン）
-        // は淡色で選択を描き、アクティブと区別する（#731）。
-        let is_tree = state.mode == ViewMode::Tree;
-        let sel_bg = match (is_tree, has_focus) {
-            (true, true) => state.palette.tree_sel_bg,
-            (true, false) => state.palette.tree_sel_bg_inactive,
-            (false, true) => state.palette.sel_bg,
-            (false, false) => state.palette.sel_bg_inactive,
-        };
-        let hover_bg = if is_tree {
-            state.palette.tree_sel_bg
-        } else {
-            state.palette.hover_bg
-        };
-        // 選択行に hover したときの 3 状態目（#675）。`sel_bg` と同じ 4 通りへ対称に対応させる。
-        // 非アクティブペインでも hover は効かせる（未選択行は #731 以来ペインのフォーカスに
-        // 関わらず hover するので、選択行だけ無反応だと hover の死角になる）。
-        let sel_hover_bg = match (is_tree, has_focus) {
-            (true, true) => state.palette.tree_sel_hover_bg,
-            (true, false) => state.palette.tree_sel_hover_bg_inactive,
-            (false, true) => state.palette.sel_hover_bg,
-            (false, false) => state.palette.sel_hover_bg_inactive,
-        };
+        // 角丸は GDI+ でアンチエイリアス描画する（#675）。GDI 側の RoundRect /
+        // CreateRoundRectRgn は AA が無く階段が目立つため使わない。GDI+ の初期化に失敗している
+        // 場合は `None` になり、直角の `FillRect` へフォールバックして描画自体は破綻させない。
+        // クリップ設定後の HDC から 1 枚だけ作り、全行で使い回す。
+        let canvas = AaCanvas::new(hdc);
+        // フォールバック（GDI）専用のブラシ。GDI+ が使えるときは参照されない。
         let sel_stroke_brush = CreateSolidBrush(state.palette.sel_stroke);
         let focus_brush = CreateSolidBrush(state.palette.focus_stroke);
-        let (first, last) = state.layouter.visible_range();
-        // 角丸バックプレートは GDI+ でアンチエイリアス描画する（#675）。GDI 側の RoundRect /
-        // CreateRoundRectRgn は AA が無く 4px 半径では階段が目立つため使わない。GDI+ の初期化に
-        // 失敗している場合は `None` になり、直角の `FillRect` へフォールバックして描画自体は
-        // 破綻させない。クリップ設定後の HDC から 1 枚だけ作り、全行で使い回す。
-        let canvas = AaCanvas::new(hdc);
-        let scale = |v: i32| (v * state.dpi as i32 / 96).max(1);
-        let radius = scale(BACKPLATE_RADIUS);
-        let inset = scale(BACKPLATE_INSET);
 
         for index in first..last {
             let Some(row_rect) = state.layouter.row_rect(index) else {
-                continue;
-            };
-            let Some(roles) = model.data(index) else {
                 continue;
             };
             let row_y = row_rect.y;
@@ -334,7 +338,14 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                 // リストの選択は Explorer 準拠でアクティブ時のみアクセント 1px 枠を重ね、
                 // ツリー（ナビゲーション相当）は枠なしで左端へアクセントのインジケーターを描く。
                 if is_tree {
-                    draw_selection_indicator(hdc, row_y, row_h, state.dpi, state.palette.accent);
+                    draw_selection_indicator(
+                        hdc,
+                        canvas.as_ref(),
+                        row_y,
+                        row_h,
+                        state.dpi,
+                        state.palette.accent,
+                    );
                 } else if has_focus {
                     frame_backplate(
                         hdc,
@@ -346,6 +357,58 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                     );
                 }
             }
+
+            // キーボードフォーカス行（カレント行）の 1px 実線枠（ライト黒 / ダーク #C3C3C3）。
+            // 選択枠と同じ矩形へ後描きするため、重なったときはフォーカス枠が勝つ（Explorer と
+            // 同じ合成, #731）。バックプレートと同じ角丸・インセットに揃える（#675）。
+            // ネイティブ LV 同様、ビューがフォーカスを持つときだけ描く。
+            if has_focus && state.selection.current() == Some(index) {
+                frame_backplate(
+                    hdc,
+                    canvas.as_ref(),
+                    bg,
+                    radius,
+                    state.palette.focus_stroke,
+                    focus_brush,
+                );
+            }
+        }
+
+        let _ = DeleteObject(sel_stroke_brush.into());
+        let _ = DeleteObject(focus_brush.into());
+        // ここで `canvas` が drop され、HDC から GDI+ の Graphics が外れる。以降 GDI で描いてよい。
+    }
+}
+
+fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_focus: bool) {
+    let Some(model) = state.model.as_deref() else {
+        return;
+    };
+    let (first, last) = state.layouter.visible_range();
+
+    // パス 1: GDI+ で背景・枠を全行分描き切る（GDI と混ぜられないため）。
+    draw_row_backplates(hdc, state, has_focus, first, last);
+
+    // パス 2: 以降は GDI のみ。チェックボックス／展開トグル・アイコン・文字を描く。
+    unsafe {
+        // 描画サイズは **ウィンドウ DPI 基準**（100% = 16px）に固定する。システムイメージリストの
+        // アイコンはシステム DPI 依存（例: 150% で 24px）でウィンドウ DPI と不一致になり得るため、
+        // `ImageList_GetIcon` で実 HICON を取り出し `DrawIconEx` でこの枠サイズへスケール描画して
+        // 行高に収め、ラベルとの被りも防ぐ。`ImageList_DrawEx` の dx/dy はソース左上の切り出し幅と
+        // して効きスケールにならない（DPI 不一致時にアイコンが欠ける）ため使わない。
+        let icon_size = ICON_SIZE * state.dpi as i32 / 96;
+        let (icon_w, icon_h) = (icon_size, icon_size);
+
+        for index in first..last {
+            let Some(row_rect) = state.layouter.row_rect(index) else {
+                continue;
+            };
+            let Some(roles) = model.data(index) else {
+                continue;
+            };
+            let row_y = row_rect.y;
+            let row_h = row_rect.height;
+
             SetTextColor(hdc, state.palette.text);
 
             let mut x = 0;
@@ -416,24 +479,7 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                 }
                 x += spec.width;
             }
-
-            // キーボードフォーカス行（カレント行）の 1px 実線枠（ライト黒 / ダーク #C3C3C3）。
-            // 選択枠と同じ矩形へ後描きするため、重なったときはフォーカス枠が勝つ（Explorer と
-            // 同じ合成, #731）。バックプレートと同じ角丸・インセットに揃える（#675）。
-            // ネイティブ LV 同様、ビューがフォーカスを持つときだけ描く。
-            if has_focus && state.selection.current() == Some(index) {
-                frame_backplate(
-                    hdc,
-                    canvas.as_ref(),
-                    bg,
-                    radius,
-                    state.palette.focus_stroke,
-                    focus_brush,
-                );
-            }
         }
-        let _ = DeleteObject(sel_stroke_brush.into());
-        let _ = DeleteObject(focus_brush.into());
     }
 }
 
@@ -499,8 +545,11 @@ pub(super) fn checkbox_rect(
 ///
 /// Fluent では選択そのものは控えめなグレー面が担い、アクセントはこの棒だけに現れる
 /// （Explorer のナビゲーションペインと同じ）。行の塗りをアクセントにはしない。
+/// `canvas` があれば GDI+ でアンチエイリアス描画する（バックプレートと同じパスで描くため、
+/// GDI と GDI+ を交互に呼ばずに済む）。無ければ GDI の `CreateRoundRectRgn` へフォールバックする。
 fn draw_selection_indicator(
     hdc: windows::Win32::Graphics::Gdi::HDC,
+    canvas: Option<&AaCanvas>,
     row_y: i32,
     row_h: i32,
     dpi: u32,
@@ -514,12 +563,23 @@ fn draw_selection_indicator(
     // そのまま使うと行高の 8 割を占めて棒に見えない。中間の 2/3（≒ 13）を採る。
     let height = (row_h * 2 / 3).max(1);
     let top = row_y + (row_h - height) / 2;
-    unsafe {
-        let rgn = CreateRoundRectRgn(left, top, left + width, top + height, width, width);
-        let brush = CreateSolidBrush(color);
-        let _ = FillRgn(hdc, rgn, brush);
-        let _ = DeleteObject(brush.into());
-        let _ = DeleteObject(rgn.into());
+    let rect = RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    };
+    match canvas {
+        // 棒の左右端を丸め切る（半径＝幅の半分）。GDI の RoundRect の楕円幅 `width` と同義。
+        Some(c) => c.fill_round_rect(rect, width / 2, color),
+        None => unsafe {
+            let rgn =
+                CreateRoundRectRgn(rect.left, rect.top, rect.right, rect.bottom, width, width);
+            let brush = CreateSolidBrush(color);
+            let _ = FillRgn(hdc, rgn, brush);
+            let _ = DeleteObject(brush.into());
+            let _ = DeleteObject(rgn.into());
+        },
     }
 }
 
