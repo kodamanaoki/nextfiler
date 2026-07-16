@@ -3,20 +3,13 @@ use std::path::PathBuf;
 mod display;
 mod ops;
 mod parser;
+mod search_query;
 mod url_normalizer;
 
 pub use display::VirtualPathDisplay;
 pub use ops::VirtualPathOps;
+pub use search_query::{FileTypeGroup, SearchMatcher, SearchQuery, TypeFilter};
 pub use url_normalizer::normalize_path_buf;
-
-/// 検索条件（`search://` URL のクエリ部）。
-/// URL ⇄ クエリ条件の往復変換を型で保証する（#482, Dolphin の DolphinQuery 相当）。
-/// MVP は名前の部分一致検索（`term`）のみ。将来 file_type / modified_since 等を追加する。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchQuery {
-    /// 検索語（ファイル名の部分一致、大文字小文字を区別しない）
-    pub term: String,
-}
 
 /// 仮想パスを表す列挙型
 /// 物理ファイルシステムのパスと、圧縮ファイル内のパスを統一的に扱う
@@ -64,7 +57,8 @@ pub enum VirtualPath {
     /// 検索結果のロケーション（#482）。
     /// base: 検索対象のルート（検索を開始したフォルダー）
     /// query: 検索条件
-    /// 正規 URL 形式: `search://{base の正規 URL}?q={term}`
+    /// 正規 URL 形式: `search://{base の正規 URL}?q={term}`。詳細フィルタ（#650）を
+    /// 指定した場合のみ `&type={種類}` / `&modified_since={YYYY-MM-DD}` が続く。
     Search {
         base: Box<VirtualPath>,
         query: SearchQuery,

@@ -1,8 +1,8 @@
-//! 検索結果（`search://`）を供給する疑似 FS（#482）。
+//! 検索結果（`search://`）を供給する疑似 FS（#482, #650）。
 //!
-//! `search://{base}?q={term}` へのナビゲートで `FileSystemRouter` から解決され、
-//! base フォルダー配下を再帰走査して名前が term に部分一致（大文字小文字を区別しない）
-//! する項目を列挙する。結果の `FileItem.path` は実体の絶対パスを保持する。
+//! `search://{base}?q={term}...` へのナビゲートで `FileSystemRouter` から解決され、
+//! base フォルダー配下を再帰走査して `SearchQuery` の全条件（名前の部分一致・種類・
+//! 更新日時）を満たす項目を列挙する。結果の `FileItem.path` は実体の絶対パスを保持する。
 //!
 //! **path 引数のディスパッチ規約**: `FileSystem` の各メソッドは、渡されたパスが
 //! `search://` の検索ロケーション自身なら合成応答（検索の実行・合成 Directory 項目）、
@@ -19,14 +19,14 @@
 //! 検索結果は通常のロケーションとしてタブ/履歴/登録フォルダーに乗る（Dolphin の
 //! `baloosearch://` / DolphinQuery 相当）。走査は `sink.push_batch` で逐次供給し、
 //! `cancel` で中途キャンセルできる（#533 のストリーミング列挙と同じ契約）。
-//! MVP はローカルフォルダー基底の名前検索のみ。バックエンド差し替え（Everything 等）
-//! や詳細フィルタ（種類/更新日時）は将来の拡張。
+//! 基底はローカルフォルダーのみ。バックエンド差し替え（Everything 等）は将来の拡張。
 
 use crate::domain::error::AppError;
 use crate::domain::file_system::{
     CompressibleFileSystem, FileItem, FileSystem, FileType, ListingSink, ShellActionFileSystem,
     VecSink, WritableFileSystem,
 };
+use crate::domain::virtual_path::{SearchMatcher, SearchQuery};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,26 +45,26 @@ pub struct SearchFileSystem {
     base_fs: Arc<dyn FileSystem>,
     /// 検索対象のルートフォルダー（実体の絶対パス）
     base_path: PathBuf,
-    /// 検索語
-    term: String,
+    /// 検索条件
+    query: SearchQuery,
 }
 
 impl SearchFileSystem {
-    pub fn new(base_fs: Arc<dyn FileSystem>, base_path: PathBuf, term: String) -> Self {
+    pub fn new(base_fs: Arc<dyn FileSystem>, base_path: PathBuf, query: SearchQuery) -> Self {
         Self {
             base_fs,
             base_path,
-            term,
+            query,
         }
     }
 
-    /// `dir` 配下を深さ優先で走査し、名前が term に部分一致する項目を sink へ流す。
+    /// `dir` 配下を深さ優先で走査し、条件を満たす項目を sink へ流す。
     /// `is_root` のとき（検索起点 base 自身）の列挙エラーは呼び出し元へ伝播し、
     /// 配下のエラー（アクセス拒否等）は黙ってスキップして走査を続ける。
     fn walk(
         &self,
         dir: &Path,
-        term_lower: &str,
+        matcher: &SearchMatcher<'_>,
         sink: &mut dyn ListingSink,
         cancel: Option<&AtomicBool>,
         is_root: bool,
@@ -92,14 +92,14 @@ impl SearchFileSystem {
             // LocalFileSystem は junction も FileType::Directory として返すため、属性で
             // 判定しないと junction cycle（例: C:\Users\...\Application Data）や volume
             // mount point へ入り、同じ実体の重複列挙や終了しない検索になる。
-            // 名前が一致すれば項目自体は結果に含める。
+            // 条件に一致すれば項目自体は結果に含める。
             let is_reparse = item.attributes
                 & windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT.0
                 != 0;
             if item.file_type == FileType::Directory && !is_reparse {
                 subdirs.push(item.path.clone());
             }
-            if item.name.to_lowercase().contains(term_lower) {
+            if matcher.matches(&item) {
                 matches.push(item);
             }
         }
@@ -107,9 +107,16 @@ impl SearchFileSystem {
             sink.push_batch(matches);
         }
         for subdir in subdirs {
-            self.walk(&subdir, term_lower, sink, cancel, false)?;
+            self.walk(&subdir, matcher, sink, cancel, false)?;
         }
         Ok(())
+    }
+
+    /// 検索ロケーション自身の表示名。条件は Omnibar のトークン文法で見せるため、
+    /// ユーザーが打った表記がそのままタブ名に現れる。
+    fn label(&self) -> String {
+        let text = self.query.to_omnibar_text();
+        crate::fl!("search-result-name", term = text.as_str())
     }
 }
 
@@ -124,12 +131,13 @@ impl FileSystem for SearchFileSystem {
             // 検索結果項目（実体パス）の列挙は基底 FS へ委譲する
             return self.base_fs.list_directory(path, sink, cancel);
         }
-        // 空の検索語は何にも一致しない。base 全体の無駄な走査を避けて即終了する
-        if self.term.is_empty() {
+        // 条件が 1 つも無ければ何にも一致しない。base 全体の無駄な走査を避けて即終了する。
+        // 「検索語が空」ではなく「全条件が空」で判定する（`type=image` だけの検索も通す）。
+        if self.query.is_empty() {
             return Ok(());
         }
-        let term_lower = self.term.to_lowercase();
-        self.walk(&self.base_path, &term_lower, sink, cancel, true)
+        let matcher = self.query.matcher();
+        self.walk(&self.base_path, &matcher, sink, cancel, true)
     }
 
     fn exists(&self, path: &Path) -> bool {
@@ -144,10 +152,10 @@ impl FileSystem for SearchFileSystem {
         Ok(vec![])
     }
 
-    /// タブ名・各種表示で使う名前（例: 「検索: report」）。
+    /// タブ名・各種表示で使う名前（例: 「検索: report type:image」）。
     fn get_display_name(&self, path: &Path) -> Option<String> {
         if is_search_location(path) {
-            Some(crate::fl!("search-result-name", term = self.term.as_str()))
+            Some(self.label())
         } else {
             self.base_fs.get_display_name(path)
         }
@@ -155,7 +163,7 @@ impl FileSystem for SearchFileSystem {
 
     fn get_item(&self, path: &Path) -> Result<FileItem, AppError> {
         if is_search_location(path) {
-            let name = crate::fl!("search-result-name", term = self.term.as_str());
+            let name = self.label();
             Ok(FileItem::new(
                 name,
                 path.to_path_buf(),
@@ -194,12 +202,33 @@ mod tests {
     use crate::infrastructure::local_filesystem::LocalFileSystem;
     use std::fs;
 
+    /// 名前の部分一致だけで検索する FS。
     fn make_search_fs(base: &Path, term: &str) -> SearchFileSystem {
         SearchFileSystem::new(
             Arc::new(LocalFileSystem::new()),
             base.to_path_buf(),
-            term.to_string(),
+            SearchQuery::new(term),
         )
+    }
+
+    /// Omnibar のトークン文法（`report type:image`）で条件を組み立てた FS（#650）。
+    fn make_filtered_fs(base: &Path, omnibar_text: &str) -> SearchFileSystem {
+        SearchFileSystem::new(
+            Arc::new(LocalFileSystem::new()),
+            base.to_path_buf(),
+            SearchQuery::parse_omnibar_text(omnibar_text),
+        )
+    }
+
+    /// `base` 配下の項目名を昇順で集める。
+    fn found_names(search_fs: &SearchFileSystem) -> Vec<String> {
+        let mut names: Vec<String> = collect_directory(search_fs, &search_url())
+            .unwrap()
+            .iter()
+            .map(|i| i.name.clone())
+            .collect();
+        names.sort();
+        names
     }
 
     /// 検索ロケーション自身を表すパス（list_directory 等に渡す形）
@@ -242,11 +271,121 @@ mod tests {
     }
 
     #[test]
-    fn test_search_empty_term_returns_nothing_without_walk() {
-        // 空の検索語は base が存在しなくても走査せず即 0 件を返す
+    fn test_search_empty_query_returns_nothing_without_walk() {
+        // 条件なしは base が存在しなくても走査せず即 0 件を返す
         let search_fs = make_search_fs(Path::new(r"C:\__nextfiler_no_such_dir__"), "");
         let items = collect_directory(&search_fs, &search_url()).unwrap();
         assert!(items.is_empty());
+    }
+
+    // ===== 詳細フィルタ（#650） =====
+
+    #[test]
+    fn test_search_filters_by_type_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("report.png"), b"x").unwrap();
+        fs::write(base.join("report.txt"), b"x").unwrap();
+        fs::create_dir(base.join("sub")).unwrap();
+        fs::write(base.join("sub").join("report.JPG"), b"x").unwrap();
+
+        // 種類は再帰走査の全階層に効き、拡張子の大小も区別しない。
+        assert_eq!(
+            found_names(&make_filtered_fs(base, "report type:image")),
+            vec!["report.JPG", "report.png"]
+        );
+    }
+
+    #[test]
+    fn test_search_filters_by_raw_extension() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("a.png"), b"x").unwrap();
+        fs::write(base.join("a.jpg"), b"x").unwrap();
+
+        // グループ名でない値は生の拡張子指定として扱う（image グループより狭い）。
+        assert_eq!(
+            found_names(&make_filtered_fs(base, "type:png")),
+            vec!["a.png"]
+        );
+    }
+
+    #[test]
+    fn test_search_filters_by_type_without_a_term() {
+        // 検索語なし・種類だけの条件でも走査する（空の term で打ち切らない）。
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("holiday.png"), b"x").unwrap();
+        fs::write(base.join("notes.txt"), b"x").unwrap();
+
+        assert_eq!(
+            found_names(&make_filtered_fs(base, "type:image")),
+            vec!["holiday.png"]
+        );
+    }
+
+    #[test]
+    fn test_search_type_folder_finds_directories_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::create_dir(base.join("work")).unwrap();
+        fs::write(base.join("work.txt"), b"x").unwrap();
+
+        assert_eq!(
+            found_names(&make_filtered_fs(base, "work type:folder")),
+            vec!["work"]
+        );
+    }
+
+    #[test]
+    fn test_search_filters_by_modified_since() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        fs::write(base.join("fresh.txt"), b"x").unwrap();
+        fs::write(base.join("stale.txt"), b"x").unwrap();
+        // 作成直後のファイルの更新日時は「今」なので、遠い過去/未来を境に振り分けられる。
+        set_modified(&base.join("stale.txt"), "2020-01-01");
+
+        assert_eq!(
+            found_names(&make_filtered_fs(base, "after:2026-01-01")),
+            vec!["fresh.txt"]
+        );
+        // 境界より後の日付を指定すれば、今日更新のファイルも外れる。
+        assert!(found_names(&make_filtered_fs(base, "after:2999-01-01")).is_empty());
+    }
+
+    #[test]
+    fn test_search_combines_term_type_and_modified_since() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        // 3 条件すべてを満たすのは report.png だけ。
+        fs::write(base.join("report.png"), b"x").unwrap();
+        fs::write(base.join("report.txt"), b"x").unwrap();
+        fs::write(base.join("holiday.png"), b"x").unwrap();
+        fs::write(base.join("report_old.png"), b"x").unwrap();
+        set_modified(&base.join("report_old.png"), "2020-01-01");
+
+        assert_eq!(
+            found_names(&make_filtered_fs(
+                base,
+                "report type:image after:2026-01-01"
+            )),
+            vec!["report.png"]
+        );
+    }
+
+    /// ファイルの更新日時を指定日（ローカル 12:00）に設定する。
+    fn set_modified(path: &Path, date: &str) {
+        let naive = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let local = chrono::TimeZone::from_local_datetime(&chrono::Local, &naive)
+            .earliest()
+            .unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::from(local))
+            .unwrap();
     }
 
     #[test]

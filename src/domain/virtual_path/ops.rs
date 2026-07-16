@@ -332,8 +332,10 @@ impl VirtualPathOps for VirtualPath {
                     })
                 }
             }
-            // タブ名等に使う名前は検索語（表示文言の整形は FS の get_display_name が担う）
-            Self::Search { query, .. } => Some(query.term.clone()),
+            // タブ名等に使う名前は検索条件の Omnibar 表記（表示文言の整形は FS の
+            // get_display_name が担う）。term だけの条件なら検索語そのものになり、
+            // 検索語なしの条件（`type:image` 等）でも名前が空にならない。
+            Self::Search { query, .. } => Some(query.to_omnibar_text()),
         }
     }
 

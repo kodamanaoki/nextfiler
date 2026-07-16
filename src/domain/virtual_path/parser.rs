@@ -107,7 +107,7 @@ impl VirtualPath {
         }
         if let Some(rest) = path_str.strip_prefix("search://") {
             debug!("[VirtualPath::from_string] → search://");
-            // 形式: search://{base}?q={term}
+            // 形式: search://{base}?q={term}[&type={種類}][&modified_since={YYYY-MM-DD}]
             // base は任意の正規 URL / ネイティブパス（再帰的に from_string で復元）。
             // base のセグメントはパーセントエンコード済みで生の `?` を含まないため、
             // 最初の `?` が必ずクエリ境界になる。
@@ -115,14 +115,25 @@ impl VirtualPath {
                 Some(pos) => (&rest[..pos], &rest[pos + 1..]),
                 None => (rest, ""),
             };
-            let term = query_str
-                .split('&')
-                .find_map(|kv| kv.strip_prefix("q="))
-                .map(decode_segment)
-                .unwrap_or_default();
+            // 未知のキーと不正な値は黙って捨てる（手打ち URL でも解決を止めない）。
+            let mut query = super::SearchQuery::default();
+            for kv in query_str.split('&') {
+                let Some((key, value)) = kv.split_once('=') else {
+                    continue;
+                };
+                match key {
+                    "q" => query.term = decode_segment(value),
+                    "type" => query.file_type = super::TypeFilter::parse(&decode_segment(value)),
+                    "modified_since" => {
+                        query.modified_since =
+                            super::search_query::parse_date(&decode_segment(value))
+                    }
+                    _ => {}
+                }
+            }
             return Self::Search {
                 base: Box::new(Self::from_string(base_str)),
-                query: super::SearchQuery { term },
+                query,
             };
         }
         if is_dropbox_url(path_str) {
