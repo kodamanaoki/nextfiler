@@ -104,7 +104,7 @@ impl KeyboardHandler {
         }
 
         if let Some(raw_path) = path_to_navigate {
-            let path_str = Self::normalize_drive_letter_input(raw_path.trim_end_matches('/'));
+            let path_str = Self::normalize_address_input(&raw_path);
 
             // UNCパス（\\server\share）の場合は SMB 接続チェックを行う
             if path_str.starts_with(r"\\") || path_str.starts_with("//") {
@@ -423,6 +423,38 @@ impl KeyboardHandler {
             }
         }
         input.to_string()
+    }
+
+    /// アドレスバー入力を `VirtualPath::from_string` へ渡す前に正規化する。
+    ///
+    /// スキーム付き入力（`box://` 等）は、末尾スラッシュ除去でスキーム区切り `://` を
+    /// 壊さないよう `://` 以降のボディからのみ末尾 `/` を削る。空ボディ（`box://`）は
+    /// そのまま維持し、ルート解決を `from_string` に委ねる（#773）。
+    /// それ以外（ローカル / ドライブレター / UNC）は従来どおり末尾スラッシュを全除去し、
+    /// 単独ドライブレター（`C` / `C:`）を `C:\` へ補完する。
+    fn normalize_address_input(raw: &str) -> String {
+        if let Some(body_start) = Self::scheme_prefix_end(raw) {
+            let (prefix, body) = raw.split_at(body_start);
+            return format!("{}{}", prefix, body.trim_end_matches('/'));
+        }
+        Self::normalize_drive_letter_input(raw.trim_end_matches('/'))
+    }
+
+    /// 入力が `scheme://` 形式なら、`://` の直後（ボディ開始）のバイト位置を返す。
+    /// スキームは `[a-zA-Z][a-zA-Z0-9+.-]*` に一致する必要がある（`C:/Users` や
+    /// `//server/share` は該当しない）。
+    fn scheme_prefix_end(s: &str) -> Option<usize> {
+        let sep = s.find("://")?;
+        let scheme = &s[..sep];
+        let mut chars = scheme.chars();
+        let first = chars.next()?;
+        if !first.is_ascii_alphabetic() {
+            return None;
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+            return None;
+        }
+        Some(sep + 3)
     }
 
     fn handle_l_key(state: &mut WindowState, window: HWND) -> Option<LRESULT> {
@@ -813,4 +845,82 @@ fn resolve_cloud_display_path(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeyboardHandler;
+
+    #[test]
+    fn empty_body_cloud_scheme_survives_trim() {
+        // #773: 空ボディのクラウドスキームは `://` を潰さずそのまま維持する。
+        assert_eq!(KeyboardHandler::normalize_address_input("box://"), "box://");
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("gdrive://"),
+            "gdrive://"
+        );
+        // 末尾スラッシュが複数でも `://` を割らない。
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("box:///"),
+            "box://"
+        );
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("gdrive:////"),
+            "gdrive://"
+        );
+    }
+
+    #[test]
+    fn scheme_body_trailing_slash_trimmed() {
+        // ボディ側の末尾スラッシュは従来どおり正規化される（`://` は温存）。
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("box://0:Box/"),
+            "box://0:Box"
+        );
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("gdrive://root:Google%20Drive//"),
+            "gdrive://root:Google%20Drive"
+        );
+        // 末尾スラッシュなしはそのまま。
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("box://0:Box"),
+            "box://0:Box"
+        );
+    }
+
+    #[test]
+    fn local_and_unc_paths_unchanged() {
+        // ローカルパス: 末尾スラッシュ全除去は従来どおり。
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("C:/Users/"),
+            "C:/Users"
+        );
+        // 単独ドライブレターは `C:\` へ補完。
+        assert_eq!(KeyboardHandler::normalize_address_input("C"), "C:\\");
+        assert_eq!(KeyboardHandler::normalize_address_input("c:"), "C:\\");
+        // UNC（forward slash）はスキーム扱いされず末尾スラッシュ除去のみ。
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("//server/share/"),
+            "//server/share"
+        );
+        // バックスラッシュ末尾はスラッシュ除去対象外でそのまま。
+        assert_eq!(
+            KeyboardHandler::normalize_address_input("C:\\Users\\"),
+            "C:\\Users\\"
+        );
+    }
+
+    #[test]
+    fn scheme_prefix_end_detects_only_valid_schemes() {
+        assert_eq!(KeyboardHandler::scheme_prefix_end("box://"), Some(6));
+        assert_eq!(KeyboardHandler::scheme_prefix_end("gdrive://x"), Some(9));
+        assert_eq!(
+            KeyboardHandler::scheme_prefix_end("https://host/a"),
+            Some(8)
+        );
+        // スキーム区切りなし・先頭が非英字・区切りが単独スラッシュは非該当。
+        assert_eq!(KeyboardHandler::scheme_prefix_end("C:/Users"), None);
+        assert_eq!(KeyboardHandler::scheme_prefix_end("//server/share"), None);
+        assert_eq!(KeyboardHandler::scheme_prefix_end("://nohost"), None);
+    }
 }
