@@ -29,9 +29,13 @@ impl LayoutController {
             dark_mode::flush_menu_themes();
         }
 
-        // メインウィンドウのタイトルバーにダークモードを適用（DWM）
+        // メインウィンドウのフレームへダークモードと Mica を適用（DWM）
         if !window.0.is_null() {
-            state.ui.theme_state.theme.apply_dark_titlebar(window);
+            state
+                .ui
+                .theme_state
+                .theme
+                .apply_window_frame_attributes(window);
         }
 
         if let Some(old_h_font) = state.ui.theme_state.h_font {

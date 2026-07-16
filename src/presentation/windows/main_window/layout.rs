@@ -1,9 +1,10 @@
 use crate::presentation::constants::layout;
+use crate::presentation::theme::ColorTokens;
 use crate::presentation::windows::main_window_layout::MainWindowLayout;
 use crate::presentation::windows::window_state::{LayoutController, WindowState};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_WINDOW, DeleteObject, EndPaint, FillRect, HBRUSH, PAINTSTRUCT,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, PAINTSTRUCT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, MINMAXINFO, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WM_DPICHANGED,
@@ -41,8 +42,16 @@ pub unsafe fn handle(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-            let brush = HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _);
+            // 子コントロールの隙間に覗く下地。フレームの Mica と隣り合うため、システム色ではなく
+            // テーマ追従のトークン（`SolidBackgroundFillColorBase`）で塗る。
+            let bg = if state_ptr.is_null() {
+                ColorTokens::default().solid_background_base
+            } else {
+                unsafe { (*state_ptr).ui.theme_state.theme.colors() }.solid_background_base
+            };
+            let brush = unsafe { CreateSolidBrush(bg) };
             let _ = unsafe { FillRect(hdc, &ps.rcPaint, brush) };
+            let _ = unsafe { DeleteObject(brush.into()) };
             let _ = unsafe { EndPaint(hwnd, &ps) };
             Some(LRESULT(0))
         }

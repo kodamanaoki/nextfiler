@@ -203,16 +203,45 @@ impl Theme {
         }
     }
 
-    /// メインウィンドウのタイトルバーにダークモードを適用する（DWM 属性）
-    pub fn apply_dark_titlebar(&self, hwnd: HWND) {
+    /// メインウィンドウのフレームに DWM 属性を適用する。
+    ///
+    /// - `DWMWA_USE_IMMERSIVE_DARK_MODE`: タイトルバーの明暗をテーマへ揃える。
+    /// - `DWMWA_SYSTEMBACKDROP_TYPE` = `DWMSBT_MAINWINDOW`: タイトルバー／フレームを Mica にする。
+    ///   壁紙とテーマに追従し、非アクティブ時は DWM 標準の挙動で中立色へ沈む。
+    ///
+    /// Mica は Windows 11 build 22621+ でのみ有効。それ以前では属性が未知として
+    /// `DwmSetWindowAttribute` が失敗を返すだけなので、明示的なビルド判定は置かず、
+    /// 従来の不透明なタイトルバーへそのままフォールバックさせる。
+    ///
+    /// タブをタイトルバーへ載せていない現レイアウトでは、Mica Alt（`DWMSBT_TABBEDWINDOW`）
+    /// ではなく通常の Mica を使う。
+    ///
+    /// なお Mica が出るのはフレーム領域だけで、クライアント領域へ透かすには
+    /// `DwmExtendFrameIntoClientArea` によるフレーム延長と、その領域を GDI で塗らない
+    /// 描画側の対応が要る。ヘッダー帯（アドレスバー／ツールバー）は現状 GDI の子コントロールが
+    /// ほぼ全面を覆うため、そこへの適用は #676 / #677 で自前描画へ移った後に行う。
+    pub fn apply_window_frame_attributes(&self, hwnd: HWND) {
+        use windows::Win32::Graphics::Dwm::{
+            DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DwmSetWindowAttribute,
+        };
+
         let is_dark = self.get_current_mode() == ThemeMode::Dark;
-        let value: u32 = if is_dark { 1 } else { 0 };
+        let dark: u32 = if is_dark { 1 } else { 0 };
         unsafe {
-            let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+            let _ = DwmSetWindowAttribute(
                 hwnd,
-                windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &value as *const u32 as *const std::ffi::c_void,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const u32 as *const std::ffi::c_void,
                 std::mem::size_of::<u32>() as u32,
+            );
+
+            let backdrop = DWMSBT_MAINWINDOW;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &backdrop as *const _ as *const std::ffi::c_void,
+                std::mem::size_of_val(&backdrop) as u32,
             );
         }
     }
