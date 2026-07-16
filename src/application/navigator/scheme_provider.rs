@@ -167,8 +167,8 @@ impl SchemeProvider for SectionSchemeProvider {
     }
 }
 
-/// 検索結果ロケーション（`search://{base}?q={term}`, #482）。base 配下を再帰走査する
-/// 疑似 FS を返す。クエリごとに状態が異なるため毎回構築する。MVP はローカルフォルダー基底のみ。
+/// 検索結果ロケーション（`search://{base}?q={term}...`, #482）。base 配下を再帰走査する
+/// 疑似 FS を返す。クエリごとに状態が異なるため毎回構築する。基底はローカルフォルダーのみ。
 struct SearchSchemeProvider {
     local_fs: Arc<dyn FileSystem>,
 }
@@ -195,7 +195,7 @@ impl SchemeProvider for SearchSchemeProvider {
             VirtualPath::Physical(p) if p.is_absolute() => Ok(Arc::new(SearchFileSystem::new(
                 self.local_fs.clone(),
                 p.clone(),
-                query.term.clone(),
+                query.clone(),
             ))),
             other => Err(AppError::InvalidPath(format!(
                 "search:// supports only absolute local folders: {}",

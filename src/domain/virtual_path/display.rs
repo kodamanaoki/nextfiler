@@ -129,11 +129,23 @@ impl VirtualPathDisplay for VirtualPath {
                 format!("box://{}", parts.join("/"))
             }
             Self::Search { base, query } => {
-                format!(
+                // 未指定のフィルタはキーごと省く。条件が term だけなら #482 当時の
+                // URL と一字一句同じになり、保存済みの search:// がそのまま通る。
+                let mut url = format!(
                     "search://{}?q={}",
                     base.to_canonical_url(),
                     urlencoding::encode(&query.term)
-                )
+                );
+                if let Some(filter) = &query.file_type {
+                    url.push_str(&format!("&type={}", urlencoding::encode(filter.as_value())));
+                }
+                if let Some(date) = query.modified_since {
+                    url.push_str(&format!(
+                        "&modified_since={}",
+                        super::search_query::format_date(date)
+                    ));
+                }
+                url
             }
         }
     }

@@ -240,19 +240,20 @@ impl OmnibarController {
         ab.select_all();
     }
 
-    /// 入力中の検索語で検索を実行する（Enter 確定）。検索モードを畳んでから
-    /// `search://{現在フォルダー}?q={入力語}` へナビゲートする（#482 基盤へ合流）。
-    /// 入力が空白のみなら解除だけ行う。
+    /// 入力中の検索条件で検索を実行する（Enter 確定）。検索モードを畳んでから
+    /// `search://{現在フォルダー}?q={検索語}...` へナビゲートする（#482 基盤へ合流）。
+    /// 入力は `report type:image after:2026-01-01` のトークン文法で解釈する（#650）。
+    /// 条件が 1 つも取れなければ（空白のみ等）解除だけ行う。
     pub fn execute_search(state: &mut WindowState, window: HWND) {
-        let term = state
+        let text = state
             .ui
             .ui_components
             .address_bar
             .as_ref()
             .map(|ab| ab.get_path())
             .unwrap_or_default();
-        let term = term.trim();
-        if term.is_empty() {
+        let query = crate::domain::virtual_path::SearchQuery::parse_omnibar_text(&text);
+        if query.is_empty() {
             Self::deactivate_search(state, window);
             return;
         }
@@ -262,7 +263,7 @@ impl OmnibarController {
             .pane_manager
             .panes
             .get(idx)
-            .map(|p| search_target(p.get_current_path(), term));
+            .map(|p| search_target(p.get_current_path(), query));
         // 先にモードを畳んでからナビゲートする（execute_selected_command と同方針）。
         Self::deactivate_search(state, window);
         if let Some(target) = target {
@@ -387,23 +388,21 @@ impl OmnibarController {
     }
 }
 
-/// 現在地と検索語から検索先の [`VirtualPath::Search`] を組み立てる（#649）。
+/// 現在地と検索条件から検索先の [`VirtualPath::Search`] を組み立てる（#649）。
 /// 現在地が既に検索結果（`search://`）なら base を引き継いで「同じ場所からの再検索」にする
 /// （`search://` の入れ子を防ぐ）。
 fn search_target(
     current: &crate::domain::virtual_path::VirtualPath,
-    term: &str,
+    query: crate::domain::virtual_path::SearchQuery,
 ) -> crate::domain::virtual_path::VirtualPath {
-    use crate::domain::virtual_path::{SearchQuery, VirtualPath};
+    use crate::domain::virtual_path::VirtualPath;
     let base = match current {
         VirtualPath::Search { base, .. } => (**base).clone(),
         other => other.clone(),
     };
     VirtualPath::Search {
         base: Box::new(base),
-        query: SearchQuery {
-            term: term.to_string(),
-        },
+        query,
     }
 }
 
@@ -416,14 +415,12 @@ mod tests {
     #[test]
     fn search_target_uses_current_dir_as_base() {
         let current = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
-        let target = search_target(&current, "report");
+        let target = search_target(&current, SearchQuery::new("report"));
         assert_eq!(
             target,
             VirtualPath::Search {
                 base: Box::new(current),
-                query: SearchQuery {
-                    term: "report".into()
-                },
+                query: SearchQuery::new("report"),
             }
         );
         assert_eq!(
@@ -438,15 +435,27 @@ mod tests {
         let base = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
         let current = VirtualPath::Search {
             base: Box::new(base.clone()),
-            query: SearchQuery { term: "old".into() },
+            query: SearchQuery::new("old"),
         };
-        let target = search_target(&current, "new");
+        let target = search_target(&current, SearchQuery::new("new"));
         assert_eq!(
             target,
             VirtualPath::Search {
                 base: Box::new(base),
-                query: SearchQuery { term: "new".into() },
+                query: SearchQuery::new("new"),
             }
+        );
+    }
+
+    #[test]
+    fn search_target_carries_omnibar_filters_into_the_url() {
+        // Omnibar のトークン文法（#650）が search:// のクエリまで通ることを端から端まで確認する。
+        let current = VirtualPath::from_physical(PathBuf::from(r"C:\work"));
+        let query = SearchQuery::parse_omnibar_text("report type:image after:2026-01-01");
+        let target = search_target(&current, query);
+        assert_eq!(
+            target.to_canonical_url(),
+            "search://file:///C:/work?q=report&type=image&modified_since=2026-01-01"
         );
     }
 }
