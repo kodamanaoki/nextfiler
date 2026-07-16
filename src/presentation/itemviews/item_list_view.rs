@@ -20,6 +20,7 @@ use crate::domain::file_system::FileItem;
 use crate::presentation::components::specs::{
     DropEffectKind, ListDiff, ListDiffApplied, PendingDrop,
 };
+use crate::presentation::gdiplus::AaCanvas;
 use crate::presentation::icon_helper;
 use crate::presentation::itemviews::controller::{InputOutcome, ItemListController, NavKey};
 use crate::presentation::itemviews::layouter::{Column, ColumnSpec, LayoutMetrics, Layouter};
@@ -81,6 +82,13 @@ const CELL_PADDING: i32 = 4;
 const SORT_INDICATOR_WIDTH: i32 = 12;
 /// チェックボックス glyph の一辺（96 DPI 基準）。
 const CHECKBOX_SIZE: i32 = 13;
+/// 選択・hover のバックプレートの角丸半径（96 DPI 基準, #675）。Fluent の
+/// `ControlCornerRadius`。Explorer のリストは角丸を持たない（実測）が、#670 の
+/// Win11 Fluent 準拠を優先して意図的に Explorer から離れる判断。
+const BACKPLATE_RADIUS: i32 = 4;
+/// バックプレートを行の左右から内側へ詰める量（96 DPI 基準, #675）。角丸が行端で
+/// 切れず「行の内側に浮かぶ」ようにする。Explorer のナビペイン実測（左 2px）に合わせた。
+const BACKPLATE_INSET: i32 = 2;
 /// ホイール 1 ノッチあたりにスクロールする行数。
 const WHEEL_ROWS_PER_NOTCH: i32 = 3;
 
@@ -288,8 +296,12 @@ struct Palette {
     sel_stroke: COLORREF,
     /// リスト hover 行の背景（#731）。
     hover_bg: COLORREF,
+    /// リスト選択行に hover したときの背景（#675）。選択より一段濃い。
+    sel_hover_bg: COLORREF,
     /// ツリー選択・hover 行の背景（フォーカスあり）。WinUI NavigationView 準拠の subtle グレー。
     tree_sel_bg: COLORREF,
+    /// ツリー選択行に hover したときの背景（#675）。
+    tree_sel_hover_bg: COLORREF,
     /// ツリー選択行の背景（フォーカスなし）。さらに淡い。
     tree_sel_bg_inactive: COLORREF,
     /// キーボードフォーカス行（カレント行）の 1px 実線枠（#731）。
@@ -311,7 +323,9 @@ impl Palette {
             sel_bg_inactive: tokens.selection_fill_inactive,
             sel_stroke: tokens.selection_stroke,
             hover_bg: tokens.list_hover_fill,
+            sel_hover_bg: tokens.selection_hover_fill,
             tree_sel_bg: tokens.tree_selection_fill,
+            tree_sel_hover_bg: tokens.tree_selection_hover_fill,
             tree_sel_bg_inactive: tokens.tree_selection_fill_inactive,
             focus_stroke: tokens.focus_stroke,
             accent: tokens.accent_fill_default,

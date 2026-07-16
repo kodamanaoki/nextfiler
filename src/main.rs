@@ -284,7 +284,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) as Arc<dyn nextfiler::domain::FileSystem>);
     }
 
-    let window = MainWindow::new(
+    let mut window = MainWindow::new(
         infrastructure::i18n::APP_NAME,
         fs,
         shell_fs,

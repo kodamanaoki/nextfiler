@@ -261,10 +261,10 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
         let icon_size = ICON_SIZE * state.dpi as i32 / 96;
         let (icon_w, icon_h) = (icon_size, icon_size);
         let total_width = state.layouter.total_columns_width();
-        // 選択・hover の配色（#731）: リストは Explorer 実測（ライト=アクセント淡色/ダーク=無彩色
+        // 選択・hover の配色: リストは Explorer 実測（ライト=アクセント淡色/ダーク=無彩色
         // ＋アクティブ選択のみアクセント 1px 枠）、ツリーは WinUI NavigationView 準拠の subtle
-        // グレー（選択と hover は同じ面色で、選択はアクセントインジケーターで区別する）。
-        // フォーカスなし（非アクティブペイン）は淡色で選択を描き、アクティブと区別する。
+        // グレー（選択はアクセントインジケーターで区別する）。フォーカスなし（非アクティブペイン）
+        // は淡色で選択を描き、アクティブと区別する（#731）。
         let is_tree = state.mode == ViewMode::Tree;
         let sel_bg = match (is_tree, has_focus) {
             (true, true) => state.palette.tree_sel_bg,
@@ -277,11 +277,24 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
         } else {
             state.palette.hover_bg
         };
-        let sel_brush = CreateSolidBrush(sel_bg);
-        let hover_brush = CreateSolidBrush(hover_bg);
+        // 選択行に hover したときの 3 状態目（#675）。非アクティブペインは選択自体が「フォーカスが
+        // ここに無い」ことを示す淡色表現なので、hover で濃くせず選択色のままにする。
+        let sel_hover_bg = match (is_tree, has_focus) {
+            (true, true) => state.palette.tree_sel_hover_bg,
+            (false, true) => state.palette.sel_hover_bg,
+            (_, false) => sel_bg,
+        };
         let sel_stroke_brush = CreateSolidBrush(state.palette.sel_stroke);
         let focus_brush = CreateSolidBrush(state.palette.focus_stroke);
         let (first, last) = state.layouter.visible_range();
+        // 角丸バックプレートは GDI+ でアンチエイリアス描画する（#675）。GDI 側の RoundRect /
+        // CreateRoundRectRgn は AA が無く 4px 半径では階段が目立つため使わない。GDI+ の初期化に
+        // 失敗している場合は `None` になり、直角の `FillRect` へフォールバックして描画自体は
+        // 破綻させない。クリップ設定後の HDC から 1 枚だけ作り、全行で使い回す。
+        let canvas = AaCanvas::new(hdc);
+        let scale = |v: i32| (v * state.dpi as i32 / 96).max(1);
+        let radius = scale(BACKPLATE_RADIUS);
+        let inset = scale(BACKPLATE_INSET);
 
         for index in first..last {
             let Some(row_rect) = state.layouter.row_rect(index) else {
@@ -294,24 +307,42 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
             let row_h = row_rect.height;
             let selected = state.selection.is_selected(index);
 
-            // 選択・hover のハイライト背景（フルロー, #731）。リストの選択は Explorer 準拠で
-            // アクティブ時のみアクセント 1px 枠を重ね、ツリー（ナビゲーション相当）は枠なしで
-            // 左端へアクセントのインジケーターを描く。hover は枠なしの面のみ（選択が優先）。
+            // 選択・hover のバックプレート（#675）。行の左右へインセットを取り、角丸で
+            // 「行の内側に浮かぶ」形にする。上下はインセットせず行高いっぱい（行高が 20px と
+            // 低く、上下も詰めると帯が痩せて読めなくなるため）。
+            let hovered = !state.dragging && state.hot_index == Some(index);
             let bg = RECT {
-                left: 0,
+                left: inset,
                 top: row_y,
-                right: total_width,
+                right: total_width - inset,
                 bottom: row_y + row_h,
             };
+            // hover / selected / selected+hover の 3 状態。選択が hover に優先し、
+            // 選択中の hover はさらに一段濃い面で表す。
+            let fill = match (selected, hovered) {
+                (true, true) => Some(sel_hover_bg),
+                (true, false) => Some(sel_bg),
+                (false, true) => Some(hover_bg),
+                (false, false) => None,
+            };
+            if let Some(color) = fill {
+                fill_backplate(hdc, canvas.as_ref(), bg, radius, color);
+            }
             if selected {
-                FillRect(hdc, &bg, sel_brush);
+                // リストの選択は Explorer 準拠でアクティブ時のみアクセント 1px 枠を重ね、
+                // ツリー（ナビゲーション相当）は枠なしで左端へアクセントのインジケーターを描く。
                 if is_tree {
                     draw_selection_indicator(hdc, row_y, row_h, state.dpi, state.palette.accent);
                 } else if has_focus {
-                    let _ = FrameRect(hdc, &bg, sel_stroke_brush);
+                    frame_backplate(
+                        hdc,
+                        canvas.as_ref(),
+                        bg,
+                        radius,
+                        state.palette.sel_stroke,
+                        sel_stroke_brush,
+                    );
                 }
-            } else if !state.dragging && state.hot_index == Some(index) {
-                FillRect(hdc, &bg, hover_brush);
             }
             SetTextColor(hdc, state.palette.text);
 
@@ -384,23 +415,60 @@ fn draw_rows(hdc: windows::Win32::Graphics::Gdi::HDC, state: &ViewState, has_foc
                 x += spec.width;
             }
 
-            // キーボードフォーカス行（カレント行）の 1px 実線枠（ライト黒 / ダーク #C3C3C3）を
-            // 行全体に。選択枠と同じ矩形へ後描きするため、重なったときはフォーカス枠が勝つ
-            // （Explorer と同じ合成, #731）。ネイティブ LV 同様、ビューがフォーカスを持つときだけ描く。
+            // キーボードフォーカス行（カレント行）の 1px 実線枠（ライト黒 / ダーク #C3C3C3）。
+            // 選択枠と同じ矩形へ後描きするため、重なったときはフォーカス枠が勝つ（Explorer と
+            // 同じ合成, #731）。バックプレートと同じ角丸・インセットに揃える（#675）。
+            // ネイティブ LV 同様、ビューがフォーカスを持つときだけ描く。
             if has_focus && state.selection.current() == Some(index) {
-                let focus = RECT {
-                    left: 0,
-                    top: row_y,
-                    right: total_width,
-                    bottom: row_y + row_h,
-                };
-                let _ = FrameRect(hdc, &focus, focus_brush);
+                frame_backplate(
+                    hdc,
+                    canvas.as_ref(),
+                    bg,
+                    radius,
+                    state.palette.focus_stroke,
+                    focus_brush,
+                );
             }
         }
-        let _ = DeleteObject(sel_brush.into());
-        let _ = DeleteObject(hover_brush.into());
         let _ = DeleteObject(sel_stroke_brush.into());
         let _ = DeleteObject(focus_brush.into());
+    }
+}
+
+/// 角丸バックプレートの塗り（#675）。`canvas` があれば GDI+ でアンチエイリアス描画し、
+/// 無ければ直角の `FillRect` へフォールバックする。
+fn fill_backplate(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    canvas: Option<&AaCanvas>,
+    rect: RECT,
+    radius: i32,
+    color: COLORREF,
+) {
+    match canvas {
+        Some(c) => c.fill_round_rect(rect, radius, color),
+        None => unsafe {
+            let brush = CreateSolidBrush(color);
+            FillRect(hdc, &rect, brush);
+            let _ = DeleteObject(brush.into());
+        },
+    }
+}
+
+/// 角丸バックプレートの 1px 枠（#675）。フォールバック時は直角の `FrameRect`。
+/// `fallback_brush` は呼び出し元が所有・解放する。
+fn frame_backplate(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    canvas: Option<&AaCanvas>,
+    rect: RECT,
+    radius: i32,
+    color: COLORREF,
+    fallback_brush: windows::Win32::Graphics::Gdi::HBRUSH,
+) {
+    match canvas {
+        Some(c) => c.frame_round_rect(rect, radius, color, 1.0),
+        None => unsafe {
+            let _ = FrameRect(hdc, &rect, fallback_brush);
+        },
     }
 }
 
