@@ -68,7 +68,8 @@ pub(crate) unsafe fn shell_ui_object_of<T: Interface>(paths: &[PathBuf]) -> Opti
         }
 
         let result = if ok && !child_pidls.is_empty() {
-            let apidl: Vec<*const ITEMIDLIST> = child_pidls.iter().map(|p| *p as *const _).collect();
+            let apidl: Vec<*const ITEMIDLIST> =
+                child_pidls.iter().map(|p| *p as *const _).collect();
             psf.GetUIObjectOf::<T>(HWND(std::ptr::null_mut()), &apidl, None)
                 .ok()
         } else {

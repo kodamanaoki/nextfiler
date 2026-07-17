@@ -67,11 +67,7 @@ impl ShellContextMenu {
         }
         let menu2 = menu.cast::<IContextMenu2>().ok();
         let menu3 = menu.cast::<IContextMenu3>().ok();
-        Some(Self {
-            menu,
-            menu2,
-            menu3,
-        })
+        Some(Self { menu, menu2, menu3 })
     }
 
     /// コマンド ID がシェル帯（`SHELL_CMD_FIRST..=SHELL_CMD_LAST`）に属するか。

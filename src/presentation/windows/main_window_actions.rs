@@ -200,7 +200,12 @@ impl MainWindowActions {
                                 }
                             } else {
                                 // 独自項目: 従来どおり `WM_COMMAND` へ回す。
-                                SendMessageW(window, WM_COMMAND, Some(WPARAM(cmd)), Some(LPARAM(0)));
+                                SendMessageW(
+                                    window,
+                                    WM_COMMAND,
+                                    Some(WPARAM(cmd)),
+                                    Some(LPARAM(0)),
+                                );
                             }
                         }
                     } else {
