@@ -16,7 +16,7 @@
 
 use super::protocol::IpcCommand;
 use crate::domain::error::AppError;
-use std::io::{Read, Write};
+use std::io::Write;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, GetLastError, HANDLE,
 };
