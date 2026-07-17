@@ -442,11 +442,15 @@ impl PaneController {
         // そのまま HTREEITEM のアイコン差し替えに転送する。LV 用は roles_updater 経由で
         // in-flight 管理されているので `mark_resolved` で stale 判定する。
         if view_id == crate::application::roles_updater::TREE_VIEW_ID {
-            let (
+            // ツリーはアイコンのみ解決対象（サムネイルは投入しない）。Thumbnail が届いた場合は
+            // ここで value が drop され自動解放される（#534）。
+            if let (
                 crate::application::roles_updater::RoleKind::Icon,
                 crate::application::roles_updater::RoleValue::Icon(icon),
-            ) = (kind, value);
-            crate::presentation::windows::window_state::tree_controller::TreeController::apply_resolved_icon_to_tree(state, index, icon);
+            ) = (kind, value)
+            {
+                crate::presentation::windows::window_state::tree_controller::TreeController::apply_resolved_icon_to_tree(state, index, icon);
+            }
             return;
         }
 
@@ -486,6 +490,14 @@ impl PaneController {
             ) => {
                 lv.apply_resolved_icon(index, icon);
             }
+            // Phase 3 で `apply_resolved_thumbnail`（ビュー側 LRU スロットへ格納）を実装する。
+            // それまでは受理して破棄する（描画は #535）。value drop で HBITMAP は自動解放される。
+            (
+                crate::application::roles_updater::RoleKind::Thumbnail,
+                crate::application::roles_updater::RoleValue::Thumbnail(_thumb),
+            ) => {}
+            // kind と value の不整合（フォールバック等）は破棄。
+            _ => {}
         }
     }
 
