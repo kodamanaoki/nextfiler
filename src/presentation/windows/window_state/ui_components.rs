@@ -1,8 +1,8 @@
 use crate::presentation::components::address_bar::AddressBar;
 use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
 use crate::presentation::components::omnibar::OmnibarMode;
+use crate::presentation::components::specs::ToolbarOperation;
 use crate::presentation::components::status_bar::StatusBar;
-use crate::presentation::components::toolbar::Toolbar;
 
 #[derive(Default)]
 pub struct UIComponents {
@@ -22,7 +22,11 @@ pub struct UIComponents {
     /// COMBOBOX のリスト位置（`CB_GETCURSEL`）からコマンド ID を引くために保持する。
     /// itemdata ポインタの再解釈を避けるため、対応はこの並列 Vec で行う。
     pub omnibar_command_results: Vec<usize>,
-    pub toolbar: Option<Toolbar>,
+    /// コマンドバー（#677）。ツリー/リストと同じく trait object で持つ。実装は
+    /// [`Toolbar`](crate::presentation::components::toolbar::Toolbar)、テストでは `MockToolbar`。
+    /// 具象型のままだと、HWND を必要とする本物しか置けず、フォーカス遷移でボタン可否が
+    /// 追随することを回帰テストで固定できない。
+    pub toolbar: Option<Box<dyn ToolbarOperation>>,
     pub status_bar: Option<StatusBar>,
     pub cloud_status_icons: Option<CloudStatusIcons>,
 }

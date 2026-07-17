@@ -4,6 +4,7 @@ use crate::presentation::components::specs::{
     AddressBarOperation, DriveBarOperation, ListViewOperation, StatusBarOperation,
     TabControlOperation, ToolbarOperation, TreeViewOperation,
 };
+use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::components::view_factory::ViewFactory;
 use crate::presentation::theme::Theme;
 use std::cell::RefCell;
@@ -435,7 +436,25 @@ impl StatusBarOperation for MockStatusBar {
     fn apply_font(&self, _: HFONT) {}
 }
 
-pub struct MockToolbar;
+/// コマンドバー（#677）のモック。反映されたコマンド可否を記録し、フォーカス遷移などで
+/// 可否が追随することを検証できるようにする。
+#[derive(Default)]
+pub struct MockToolbar {
+    /// `set_command_context` に渡された文脈を受け取った順に保持する。
+    pub contexts: Arc<Mutex<Vec<CommandContext>>>,
+}
+
+impl MockToolbar {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 最後に反映されたコマンド可否。一度も更新されていなければ `None`。
+    pub fn last_context(&self) -> Option<CommandContext> {
+        self.contexts.lock().unwrap().last().copied()
+    }
+}
+
 impl ToolbarOperation for MockToolbar {
     fn get_handle(&self) -> HWND {
         HWND(std::ptr::null_mut())
@@ -445,7 +464,8 @@ impl ToolbarOperation for MockToolbar {
     }
     fn resize(&mut self, _: i32, _: i32, _: i32, _: i32) {}
     fn apply_theme(&mut self, _: crate::presentation::theme::CommandBarColors, _: u32, _: HFONT) {}
-    fn set_command_context(&mut self, _: crate::presentation::components::toolbar::CommandContext) {
+    fn set_command_context(&mut self, context: CommandContext) {
+        self.contexts.lock().unwrap().push(context);
     }
     fn overflow_items(&self) -> Vec<(usize, bool)> {
         Vec::new()

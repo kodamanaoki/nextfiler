@@ -169,6 +169,8 @@ fn handle_got_focus(state: &mut WindowState, window: HWND, pane_index: usize, hw
         crate::presentation::windows::window_state::FocusedPane::ListView;
     state.ui.last_focused_hwnd = Some(hwnd_from);
     // ペイン切替もアクティブ URL の変更。全 Panel（アドレスバー/ツリー）へ通知する。
+    // これは `update_status_bar` まで流れるため、コマンドバーのボタン可否（#677）も
+    // ここで一緒に追随する（ツリー側にはこの経路が無いので、あちらは明示的に更新している）。
     PanelHost::url_changed(state, window);
 }
 

@@ -7,7 +7,7 @@ use crate::domain::FileItem;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
-use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation, ListDiff};
+use crate::presentation::components::specs::{AddressBarOperation, ListDiff};
 use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::panels::PanelHost;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -1951,6 +1951,7 @@ mod tests {
     use super::*;
     use crate::domain::archive_provider::ArchiveFileSystemFactory;
     use crate::presentation::components::pane::Pane;
+    use crate::presentation::components::specs::TreeViewOperation;
     use crate::presentation::theme::Theme;
     use crate::presentation::windows::window_state::UIState;
     use crate::presentation::windows::window_state::layout_state::LayoutState;
@@ -1962,10 +1963,10 @@ mod tests {
     use crate::presentation::windows::window_state::ui_components::UIComponents;
     use crate::tests::mocks::{
         CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
-        MockViewFactory,
+        MockToolbar, MockTreeView, MockViewFactory,
     };
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::HWND;
 
     fn create_test_state() -> WindowState {
@@ -2038,6 +2039,128 @@ mod tests {
                 view_factory,
             },
         }
+    }
+
+    /// ツリーに選択済みノードがあり、リスト側には操作対象が無い状態を作る。
+    /// リストは `create_test_state` の時点で未生成（`list_view` が `None`）なので、
+    /// `has_target` はフォーカスの所在だけで決まる。
+    fn with_selected_tree_node(state: &mut WindowState) -> Arc<Mutex<Vec<CommandContext>>> {
+        let tv = MockTreeView::new(vec![FileItem::new(
+            "test".to_string(),
+            PathBuf::from("C:\\test"),
+            crate::domain::file_system::FileType::Directory,
+            0,
+            None,
+            0,
+        )]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(0, VirtualPath::from_physical(PathBuf::from("C:\\test")));
+
+        let toolbar = MockToolbar::new();
+        let contexts = toolbar.contexts.clone();
+        state.ui.ui_components.toolbar = Some(Box::new(toolbar));
+        contexts
+    }
+
+    /// ツリーへフォーカスが移っただけ（選択は動かない）でも、コマンド可否が
+    /// 「対象はツリーのノード」へ追随すること（#677）。
+    ///
+    /// `has_target` は `last_focused_pane` でツリー/リストを切り替えるため、選択変化の通知
+    /// （`ILVN_COMMAND_TARGET_CHANGED`）だけに頼ると、既に選択済みのノードへフォーカスを
+    /// 移しただけのときに可否が古いまま残る（リストが空ならコピー等がグレーのまま、しかし
+    /// メニュー経由では実行できてしまう）。
+    #[test]
+    fn tree_focus_gain_refreshes_command_states() {
+        let mut state = create_test_state();
+        let contexts = with_selected_tree_node(&mut state);
+
+        // 前提: リストにフォーカスがある間は対象なし（リスト未生成）。
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        PaneController::update_command_states(&mut state);
+        assert_eq!(
+            contexts.lock().unwrap().last().map(|c| c.has_target),
+            Some(false),
+            "list focus with no list target means nothing to operate on"
+        );
+
+        // ツリーがフォーカスを得た通知だけを流す（選択は動かさない）。
+        let result = unsafe {
+            crate::presentation::windows::treeview_notify_handler::handle(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                windows::Win32::Foundation::LPARAM(0),
+                std::ptr::null(),
+                crate::presentation::itemviews::item_list_view::ILVN_GOT_FOCUS,
+            )
+        };
+        assert!(
+            result.is_some(),
+            "the tree handler must consume ILVN_GOT_FOCUS"
+        );
+
+        assert_eq!(
+            state.ui.layout_state.last_focused_pane,
+            FocusedPane::TreeView
+        );
+        assert_eq!(
+            contexts.lock().unwrap().last().map(|c| c.has_target),
+            Some(true),
+            "the target is now the selected tree node, so the buttons must come back"
+        );
+    }
+
+    /// ツリーからリストへフォーカスが戻ったら、対象もリスト側の規則へ戻ること（#677）。
+    ///
+    /// リスト側のフォーカス獲得は `PanelHost::url_changed` → `update_status_bar` を経由するため
+    /// 可否は自然に追随する。この経路が失われたら気付けるよう、振る舞いとして固定しておく。
+    #[test]
+    fn list_focus_gain_refreshes_command_states() {
+        let mut state = create_test_state();
+        let contexts = with_selected_tree_node(&mut state);
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        PaneController::update_command_states(&mut state);
+        assert_eq!(
+            contexts.lock().unwrap().last().map(|c| c.has_target),
+            Some(true)
+        );
+
+        // リストがフォーカスを得た通知。ツリーの選択は残ったままでも、対象はリストへ移る。
+        // リスト側のハンドラは `idFrom` からペイン番号を引くため、NMHDR を実際に渡す。
+        let mut nmhdr = windows::Win32::UI::Controls::NMHDR {
+            hwndFrom: HWND(std::ptr::null_mut()),
+            idFrom: crate::presentation::constants::id::LIST_VIEW as usize,
+            code: crate::presentation::itemviews::item_list_view::ILVN_GOT_FOCUS,
+        };
+        let lparam = windows::Win32::Foundation::LPARAM(&mut nmhdr as *mut _ as isize);
+        let result = unsafe {
+            crate::presentation::windows::listview_notify_handler::handle(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                lparam,
+                &nmhdr,
+                crate::presentation::itemviews::item_list_view::ILVN_GOT_FOCUS,
+            )
+        };
+        assert!(
+            result.is_some(),
+            "the list handler must consume ILVN_GOT_FOCUS"
+        );
+
+        assert_eq!(
+            state.ui.layout_state.last_focused_pane,
+            FocusedPane::ListView
+        );
+        assert_eq!(
+            contexts.lock().unwrap().last().map(|c| c.has_target),
+            Some(false),
+            "the target follows the focus back to the (empty) list"
+        );
     }
 
     #[test]
