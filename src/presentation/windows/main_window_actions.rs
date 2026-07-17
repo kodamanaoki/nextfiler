@@ -165,7 +165,15 @@ impl MainWindowActions {
                     // ローカル/SMB 選択なら、シェルのコンテキストメニュー（プログラムから開く／送る／
                     // シェル拡張）を「その他」サブメニューへ合成する (#797)。クラウド／アーカイブ／疑似 FS
                     // では `drag_source_local_paths` が `None` を返すため、独自メニューのみのまま。
+                    //
+                    // ただし pinned:// 一覧は例外扱い: `drag_source_local_paths` は各ピンの実体絶対パスを
+                    // 通すが、ピンは別々の親フォルダーにあり得る。本シェルメニューは単一親前提のため、
+                    // 疑似 FS たる pinned:// 一覧は従来メニューのまま（Issue の「疑似 FS は据え置き」に合わせる）。
+                    let is_pinned_listing = crate::presentation::utils::is_pinned_root(
+                        state.ui.pane_manager.panes[idx].get_current_path(),
+                    );
                     if has_selection
+                        && !is_pinned_listing
                         && let Some(paths) = FileOperationController::drag_source_local_paths(state)
                         && let Ok(sub) = MenuBuilder::new_popup()
                     {

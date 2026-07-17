@@ -31,6 +31,12 @@ pub(crate) fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
 /// `BindToObject` / `ParseDisplayName` / `GetUIObjectOf` は COM を要求する。
 pub(crate) unsafe fn shell_ui_object_of<T: Interface>(paths: &[PathBuf]) -> Option<T> {
     let parent = paths.first()?.parent()?;
+    // 本手順は「単一の親フォルダへバインドし子は basename で解決する」前提のため、選択が複数の親に
+    // またがる場合（例: pinned:// の別々の親のピンを複数選択）は成立しない。先頭親に同名項目が
+    // あると選択外の項目へ解決され得るため、全パスが同一親であることを検証し、外れたら `None`。
+    if !paths.iter().all(|p| p.parent() == Some(parent)) {
+        return None;
+    }
     let parent_wide = to_wide(parent.as_os_str());
     unsafe {
         let desktop = SHGetDesktopFolder().ok()?;
