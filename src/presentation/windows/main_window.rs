@@ -287,6 +287,16 @@ impl MainWindow {
         unsafe {
             let state_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
 
+            // 0. シェルコンテキストメニュー表示中のメッセージ転送 (#797)。「送る」等のサブメニュー
+            //    遅延生成・オーナードローに必要な `WM_INITMENUPOPUP` / `WM_DRAWITEM` /
+            //    `WM_MEASUREITEM` / `WM_MENUCHAR` を `IContextMenu2/3` へ渡す。装着中のみ作用する。
+            if !state_ptr.is_null()
+                && let Some(scm) = &(*state_ptr).ui.active_shell_menu
+                && let Some(res) = scm.handle_menu_msg(msg, wparam, lparam)
+            {
+                return res;
+            }
+
             // 1. Lifecycle messages
             if let Some(res) = lifecycle::handle(hwnd, msg, wparam, lparam, state_ptr) {
                 res
