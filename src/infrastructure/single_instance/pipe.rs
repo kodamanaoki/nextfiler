@@ -118,10 +118,8 @@ impl PipeServer {
             let connected = unsafe { ConnectNamedPipe(self.handle, None) }.is_ok()
                 || unsafe { GetLastError() } == windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
 
-            if connected {
-                if let Some(cmd) = read_command(self.handle) {
-                    on_command(cmd);
-                }
+            if connected && let Some(cmd) = read_command(self.handle) {
+                on_command(cmd);
             }
 
             // SAFETY: 同上。次の接続受け入れのため切断する。失敗しても継続する。
