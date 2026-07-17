@@ -44,9 +44,37 @@ fn make_auth_service(
     ))
 }
 
+/// 既存インスタンスへの要求転送に失敗したことをユーザーへ可視化する（#487 P2 再レビュー）。
+/// 第 2 インスタンスはウィンドウを持たないため、モーダルの `MessageBox` で通知する。
+/// i18n 初期化後に呼ぶこと（呼び出し箇所は single-instance 判定前に i18n を初期化済み）。
+fn show_forward_error() {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::HSTRING;
+    let title = nextfiler::fl!("ipc-forward-failed-title");
+    let message = nextfiler::fl!("ipc-forward-failed-message");
+    // SAFETY: 有効な NUL 終端ワイド文字列を渡す。hwnd なしのアプリケーションモーダル。
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            &HSTRING::from(title),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     logging::init()?;
+
+    // 設定と i18n を先に初期化する。単一インスタンスの転送失敗時に i18n 化したエラー
+    // ダイアログを出すため、single-instance 判定より前に済ませておく (#487 P2)。
+    let exe_path = std::env::current_exe().unwrap_or_default();
+    let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
+    let config_path = exe_dir.join("config.toml");
+    let config_repo = ConfigRepository::new(config_path.to_str().unwrap_or("config.toml"));
+    let mut config = config_repo.load();
+    infrastructure::i18n::init(config.language.clone())?;
 
     // シングルインスタンス判定 + 外部連携 IPC (#487)。
     // 起動引数（フォルダー/ファイル）を IpcCommand へ分類し、名前付きパイプで最初のインスタンス
@@ -54,8 +82,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use nextfiler::infrastructure::single_instance;
     let ipc_pipe_name = single_instance::pipe_name();
     let startup_command = single_instance::command_from_args();
-    // 第 1 インスタンスならサーバーを保持する。フォールバックで単独起動する場合は `None`
-    // （受信サーバーは持たないが、自身の起動引数は後段で開くため要求は失われない, #487 P2）。
+    // 第 1 インスタンスならサーバーを保持する。単独起動へフォールバックするのは Undetermined
+    // （既存インスタンスの有無が不明）のときだけ。Secondary（既存インスタンス確認済み）は
+    // 2 つ目を起動しない（シングルインスタンス保証を守る, #487 P2 再レビュー）。
     let ipc_server: Option<single_instance::PipeServer> =
         match single_instance::acquire(&ipc_pipe_name) {
             single_instance::InstanceRole::Primary(server) => {
@@ -63,21 +92,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Some(server)
             }
             single_instance::InstanceRole::Secondary => {
-                // 既存インスタンスへ起動要求を転送する。成功なら自身は起動せず終了。
+                // 既存インスタンスへ起動要求を転送する（send_command は内部で数回リトライ）。
                 match single_instance::send_command(&ipc_pipe_name, &startup_command) {
-                    Ok(()) => {
-                        log::info!("Forwarded command to existing instance; exiting");
-                        return Ok(());
-                    }
+                    Ok(()) => log::info!("Forwarded command to existing instance; exiting"),
                     Err(e) => {
-                        // 転送失敗（相手が応答しない等）。要求を握り潰さず、単独通常起動へ
-                        // フォールバックして自分でパスを開く。
-                        log::warn!(
-                            "Failed to forward to existing instance ({e}); starting standalone"
-                        );
-                        None
+                        // 既存インスタンスは確認済み。ここで単独起動すると 2 つ目が立ち上がり
+                        // シングルインスタンス保証を破るため、フォールバックはしない。要求失敗は
+                        // ダイアログで可視化して終了する。
+                        log::error!("Failed to forward to existing instance: {e}");
+                        show_forward_error();
                     }
                 }
+                // 成功・失敗どちらでも 2 つ目のインスタンスは起動しない。
+                return Ok(());
             }
             single_instance::InstanceRole::Undetermined => {
                 // 既存インスタンスの有無を確定できない。単独通常起動へフォールバックする。
@@ -89,12 +116,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // reqwest を rustls-no-provider 構成にしているため、TLS 用の暗号 provider (ring) を
     // プロセス既定として起動時に登録しておく (登録前に Client を生成すると panic する)。
     infrastructure::http_client::ensure_crypto_provider();
-
-    let exe_path = std::env::current_exe().unwrap_or_default();
-    let exe_dir = exe_path.parent().unwrap_or(std::path::Path::new("."));
-    let config_path = exe_dir.join("config.toml");
-    let config_repo = ConfigRepository::new(config_path.to_str().unwrap_or("config.toml"));
-    let mut config = config_repo.load();
 
     // ZIP ファイル名復号用のコードページ初期値を確定する。
     // 初回起動時はシステムの ANSI コードページ (`GetACP()`) を取得し、設定として保存する。
@@ -110,8 +131,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-
-    infrastructure::i18n::init(config.language.clone())?;
 
     // ダークモード対応: uxtheme.dll の非公開 API でアプリ全体のモードを設定する
     // (Win10 1903+ / Win11。APIが存在しない環境では何もしない)

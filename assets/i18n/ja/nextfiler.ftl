@@ -263,6 +263,10 @@ error-mutex-poison-history = 履歴の共有データ(Mutex)が破損してい�
 error-mutex-poison-registered = 登録フォルダの共有データ(Mutex)が破損しています。
 error-mutex-poison-nav-history = ナビゲーション履歴の共有データ(Mutex)が破損しています。
 
+# シングルインスタンス IPC の転送失敗ダイアログ（#487）
+ipc-forward-failed-title = NextFiler
+ipc-forward-failed-message = 起動中の NextFiler にリクエストを送信できませんでした。
+
 # SharePoint login error dialogs
 error-sp-login-title = SharePointログインエラー
 
