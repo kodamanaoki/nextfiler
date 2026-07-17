@@ -3,7 +3,7 @@ use crate::domain::error::AppError;
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::window_state::{
-    WindowState, file_operation_controller::FileOperationController,
+    OmnibarController, WindowState, file_operation_controller::FileOperationController,
     pane_controller::PaneController, tree_controller::TreeController,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -251,6 +251,26 @@ pub unsafe fn handle(
                 if !state_ptr.is_null() {
                     unsafe {
                         PaneController::show_command_overflow(&mut *state_ptr, hwnd, x, y);
+                    }
+                }
+            }
+
+            // --- パンくず（#676）---
+            AppMessage::BreadcrumbSegmentClicked { segment_index } => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        OmnibarController::on_breadcrumb_segment_clicked(
+                            &mut *state_ptr,
+                            hwnd,
+                            segment_index,
+                        );
+                    }
+                }
+            }
+            AppMessage::BreadcrumbEditRequested => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        OmnibarController::activate_edit(&mut *state_ptr, hwnd);
                     }
                 }
             }

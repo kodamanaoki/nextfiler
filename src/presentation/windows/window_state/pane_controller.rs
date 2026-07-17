@@ -7,7 +7,9 @@ use crate::domain::FileItem;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
-use crate::presentation::components::specs::{AddressBarOperation, ListDiff};
+use crate::presentation::components::specs::{
+    AddressBarOperation, BreadcrumbBarOperation, ListDiff,
+};
 use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::panels::PanelHost;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -1004,15 +1006,20 @@ impl PaneController {
         // フィルタ/コマンド/検索モード（Omnibar #644 / #42 / #649）中は COMBOBOX が照合語入力を
         // 保持している。現在パスを書き込むと照合語を上書きしてしまうため（#531 と同型）、force に
         // 関わらず抑止する。Command も force=true の同期経路（streaming 初回バッチ等）でクエリが
-        // 上書きされ得る。
-        if matches!(
-            state.ui.ui_components.omnibar_mode,
-            crate::presentation::components::omnibar::OmnibarMode::Filter
-                | crate::presentation::components::omnibar::OmnibarMode::Command
-                | crate::presentation::components::omnibar::OmnibarMode::Search
-        ) {
+        // 上書きされ得る。判定は OmnibarMode 側の単一定義へ寄せる（#676）。
+        if !state.ui.ui_components.omnibar_mode.allows_path_refresh() {
             return;
         }
+
+        // パンくずのセグメント列を更新する（#676）。COMBOBOX と違い入力を持たないため、
+        // 編集中フォーカスによるスキップ（下の force 判定）の対象外で、常に現在パスへ追従させる。
+        let segments = crate::presentation::breadcrumb::build_segments(pane.get_current_path());
+        if let Some(bc) = state.ui.ui_components.breadcrumb_bar.as_mut() {
+            bc.set_segments(segments);
+        }
+        let Some(pane) = state.ui.pane_manager.panes.get(pane_index) else {
+            return;
+        };
 
         // Update Address Bar
         if let Some(ab) = &state.ui.ui_components.address_bar {

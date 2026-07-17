@@ -1,6 +1,8 @@
 use crate::application::item_model::{ItemModel, SortRole};
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
+use crate::domain::virtual_path::VirtualPath;
+use crate::presentation::breadcrumb::BreadcrumbSegment;
 use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::theme::{CommandBarColors, Theme};
 use windows::Win32::Foundation::{HWND, POINT};
@@ -271,6 +273,25 @@ pub trait TreeViewOperation {
     }
 }
 
+/// パンくずバー操作の抽象インターフェース（#676）。
+///
+/// アドレスバー（COMBOBOX）と同じ矩形に重なり、パンくずモードでのみ可視になる。
+/// 本番実装は [`BreadcrumbBar`](crate::presentation::components::breadcrumb_bar::BreadcrumbBar)。
+pub trait BreadcrumbBarOperation {
+    fn get_handle(&self) -> HWND;
+    /// 表示するセグメント列を差し替える（最上位の祖先が先頭・カレントが末尾）。
+    /// 同じ内容なら再レイアウトせず、ホバー状態を保つ。
+    fn set_segments(&mut self, segments: Vec<BreadcrumbSegment>);
+    /// `index` 番目のセグメントの移動先。範囲外なら `None`。
+    fn segment_target(&self, index: usize) -> Option<VirtualPath>;
+    fn resize(&mut self, x: i32, y: i32, width: i32, height: i32);
+    /// 可視/不可視を切り替える（編集モードでは COMBOBOX と入れ替わる）。
+    fn set_visible(&self, visible: bool);
+    fn apply_theme(&mut self, theme: &Theme, font: HFONT);
+    fn set_dpi(&mut self, dpi: u32);
+    fn invalidate(&self);
+}
+
 /// AddressBar操作の抽象インターフェース
 pub trait AddressBarOperation {
     fn get_handle(&self) -> HWND;
@@ -279,6 +300,9 @@ pub trait AddressBarOperation {
     fn set_path(&self, path: &str);
     fn get_path(&self) -> String;
     fn get_selected_history(&self) -> Option<String>;
+    /// 可視/不可視を切り替える（#676）。パンくずモードでは隠れ、編集・フィルタ・コマンド・
+    /// 検索の各入力モードで可視になる。デフォルトは何もしない（テストモック等の後方互換）。
+    fn set_visible(&self, _visible: bool) {}
     fn resize(&self, x: i32, y: i32, width: i32, height: i32);
     fn add_history(&self, path: &str);
     /// 表示テキスト（display）とナビゲーション値（nav）を分けて履歴に追加する。

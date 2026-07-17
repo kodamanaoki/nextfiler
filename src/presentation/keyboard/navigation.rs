@@ -92,8 +92,9 @@ impl KeyboardHandler {
                     }
                     return Some(LRESULT(0));
                 }
-                // パス入力の確定は下の既存経路へ。
-                OmnibarMode::Path => {}
+                // パス入力の確定は下の既存経路へ。パンくずモードは COMBOBOX 自体が
+                // 隠れておりフォーカスも持たないため、ここには来ない（#676）。
+                OmnibarMode::Edit | OmnibarMode::Breadcrumb => {}
             }
         }
 
@@ -717,6 +718,16 @@ impl KeyboardHandler {
             crate::presentation::windows::window_state::OmnibarController::deactivate(
                 state, window,
             );
+            return Some(LRESULT(0));
+        }
+
+        // パス編集モード中（#676）の Esc は編集を取り消してパンくずへ戻す。終了確認は出さない。
+        // 他モードより後に置く（Filter/Command/Search も COMBOBOX 可視だが、それぞれの
+        // 解除が優先されるため）。
+        if state.ui.ui_components.omnibar_mode
+            == crate::presentation::components::omnibar::OmnibarMode::Edit
+        {
+            crate::presentation::windows::window_state::OmnibarController::deactivate_edit(state);
             return Some(LRESULT(0));
         }
 

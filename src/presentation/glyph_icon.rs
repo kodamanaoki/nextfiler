@@ -127,7 +127,12 @@ fn icon_face() -> &'static str {
     })
 }
 
-fn icon_font(size_px: i32) -> HFONT {
+/// `size_px` の文字セル高を持つアイコンフォントを返す（サイズごとにキャッシュ）。
+///
+/// グリフをそのまま `DrawTextW` で描きたい呼び出し側（パンくずのシェブロン #676 など、
+/// 1 回の描画で同じグリフを何度も置く箇所）向け。HICON を都度生成せずに済む。
+/// 返る `HFONT` はキャッシュの所有物なので、**呼び出し側は破棄してはならない**。
+pub fn icon_font(size_px: i32) -> HFONT {
     FONT_CACHE.with(|cache| {
         if let Some(&f) = cache.borrow().get(&size_px) {
             return f;

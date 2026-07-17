@@ -126,7 +126,11 @@ impl KeyEventFilter {
                         return ActiveControl::FilterInput;
                     }
                     OmnibarMode::Command => return ActiveControl::CommandInput,
-                    OmnibarMode::Path => return ActiveControl::AddressBar,
+                    // パンくずモードでは COMBOBOX が隠れておりフォーカスも持たないが、
+                    // 万一フォーカスが残っていた場合もパス編集として扱って害はない（#676）。
+                    OmnibarMode::Edit | OmnibarMode::Breadcrumb => {
+                        return ActiveControl::AddressBar;
+                    }
                 }
             }
         }

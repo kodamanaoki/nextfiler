@@ -76,6 +76,13 @@ pub enum AppMessage {
         x: i32,
         y: i32,
     },
+    /// パンくずのセグメントがクリックされた（#676）。`segment_index` は
+    /// `BreadcrumbBarOperation::segment_target` へ渡して移動先を引く。
+    BreadcrumbSegmentClicked {
+        segment_index: usize,
+    },
+    /// パンくずの空白部がクリックされた（#676）。編集モード（COMBOBOX）へ切り替える。
+    BreadcrumbEditRequested,
 
     // --- 単発 ---
     SyncTree,

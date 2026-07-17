@@ -1,6 +1,6 @@
 use super::pane_layout::{PaneLayoutStrategy, dual::DualPaneLayout, single::SinglePaneLayout};
 use crate::presentation::components::cloud_status_icons::CloudStatusIcons;
-use crate::presentation::components::specs::AddressBarOperation;
+use crate::presentation::components::specs::{AddressBarOperation, BreadcrumbBarOperation};
 use crate::presentation::constants::layout;
 use crate::presentation::windows::window_state::WindowState;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -64,6 +64,17 @@ impl MainWindowLayout {
                 )
                 .unwrap_or(*hdwp)
             };
+        }
+
+        // 1b. Breadcrumb Bar（#676）
+        // アドレスバーと同じ矩形に重ねる。COMBOBOX は指定高さがドロップダウン全体の高さに
+        // なるため実際の可視部は set_item_height で決まるが、パンくずは自前ウィンドウなので
+        // ここで指定する高さがそのまま帯の高さになる（＝ab_height を渡す）。
+        // どちらを表示するかは OmnibarMode が決めるため、ここでは可視状態に触れない。
+        let dpi = theme.dpi;
+        if let Some(bc) = &mut state.ui.ui_components.breadcrumb_bar {
+            bc.set_dpi(dpi);
+            bc.resize(side_margin, ab_y, width - side_margin * 2, ab_height);
         }
 
         // 2. Toolbar

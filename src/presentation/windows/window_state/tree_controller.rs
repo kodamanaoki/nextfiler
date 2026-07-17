@@ -101,60 +101,11 @@ impl TreeController {
         if state.ui.tree_view_state.view.is_some() {
             state.ui.tree_view_state.ignore_selection_change = true;
 
-            // 展開すべき VirtualPath のリストを作成する
-            let mut paths_to_expand: Vec<VirtualPath> = Vec::new();
-            let mut temp_path = current_vpath.clone();
-
-            paths_to_expand.push(temp_path.clone());
-
-            // 親を辿る
-            while let Some(parent) = temp_path.parent() {
-                paths_to_expand.push(parent.clone());
-                temp_path = parent;
-            }
-
-            // ドライブ（物理パスのルート）の親は parent() が「ドライブ」セクション
-            // （drives://, #656）を返すため、上の親辿りで自動的に含まれる。
-
-            // SharePoint は中間の「サイト」ノードを持つため、通常サイト配下のみサイトノードを
-            // 親として追加する（クラウド共通のルート追加は下の service_type 駆動へ集約, #780）。
-            if matches!(current_vpath, VirtualPath::SharePoint { .. }) {
-                let url = current_vpath.to_canonical_url();
-                if let Some((site_url, _, _)) = VirtualPath::parse_sharepoint_url_parts(&url)
-                    && site_url.contains('/')
-                {
-                    paths_to_expand.push(VirtualPath::Physical(PathBuf::from(format!(
-                        "{}{}",
-                        SHAREPOINT_SITE_PREFIX, site_url
-                    ))));
-                }
-            }
-
-            // クラウド配下は自サービスのルート疑似ノードを祖先として追加する。旧・バリアント別
-            // 5 連続 if（追記漏れ実績あり #657）を、統合スキームレジストリの root_vpath 単一
-            // ルックアップへ集約する（#780）。OneDrive personal/business は合成ルートへ畳み込まれる。
-            if let Some(service) = current_vpath.service_type()
-                && let Some(root) = crate::application::navigator::root_vpath_for_service(service)
-            {
-                paths_to_expand.push(root);
-            }
-
-            // クラウド配下は「クラウドドライブ」セクション見出し（cloud://, #656）も
-            // 展開対象に含める（reverse 後に先頭＝最上位祖先になる）。
-            // 「クラウドか」は VirtualPath の単一定義（#777）へ寄せる。加えて疑似ルート
-            // （SharePoint ルート/サイト・OneDrive ルート）は Physical 表現なので併せて判定する。
-            let is_cloud_path = current_vpath.is_cloud()
-                || matches!(&current_vpath, VirtualPath::Physical(p) if {
-                    let s = p.to_string_lossy();
-                    s == SHAREPOINT_ROOT_PATH
-                        || s.starts_with(SHAREPOINT_SITE_PREFIX)
-                        || s == ONEDRIVE_ROOT_PATH
-                });
-            if is_cloud_path {
-                paths_to_expand.push(VirtualPath::Physical(PathBuf::from("cloud://")));
-            }
-
-            paths_to_expand.reverse();
+            // 展開すべき VirtualPath のリスト（最上位の祖先が先頭・カレントが末尾）。
+            // 親辿りと、SharePoint サイト／クラウドのルート／`cloud://` 見出しの補完は
+            // アドレスバーのパンくず（#676）と同じ並びを要するため、単一の純粋関数
+            // `ancestor_chain` へ集約している。
+            let paths_to_expand = crate::application::navigator::ancestor_chain(&current_vpath);
 
             // 非同期読み込みを起動したかどうか（起動した場合は完了後にリトライが必要）
             let mut async_load_triggered = false;
