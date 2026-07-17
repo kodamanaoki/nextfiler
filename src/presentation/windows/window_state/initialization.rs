@@ -242,6 +242,7 @@ impl WindowState {
             role_resolved_notifier,
             sort_done_notifier,
             role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
+            thumbnail_resolver: Arc::new(crate::infrastructure::thumbnail::ThumbnailResolver::new()),
             archive_factory: factory,
             archive_providers: providers,
             dialog_service: Arc::new(crate::presentation::dialogs::service::WindowsDialogService),

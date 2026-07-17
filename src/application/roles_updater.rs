@@ -51,12 +51,19 @@ impl ViewportRange {
     }
 }
 
-/// ロールの種別。当面はアイコンのみ。将来 Thumbnail / DirItemCount 等を追加する余地を残す。
+/// ロールの種別。将来 DirItemCount 等を追加する余地を残す。
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum RoleKind {
     /// `iIcon`（システムイメージリストのインデックス）。
     Icon,
+    /// サムネイル（`IShellItemImageFactory::GetImage` で生成した `HBITMAP`）。ビュー単位ゲートが
+    /// ON のビューだけ可視範囲へ投入される（#534）。
+    Thumbnail,
 }
+
+/// ゲートに依らず存在しうる全ロール種別。差分削除時のキー掃除など、投入ゲートとは無関係に
+/// 全種を対象にしたい箇所で使う。
+const ALL_ROLE_KINDS: &[RoleKind] = &[RoleKind::Icon, RoleKind::Thumbnail];
 
 /// ロール解決の入力。1 アイテムに必要な最小情報をビュー側から `set_items` 時に登録する。
 #[derive(Clone, Debug)]
@@ -76,7 +83,7 @@ pub struct RoleItem {
 }
 
 /// 1 アイテム × 1 ロールの解決結果。
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct RoleResolved {
     pub view_id: ViewId,
     pub index: usize,
@@ -84,11 +91,27 @@ pub struct RoleResolved {
     pub value: RoleValue,
 }
 
+/// 解決済みサムネイル 1 枚を表す所有ハンドル（`HBITMAP`）の抽象。
+///
+/// `IShellItemImageFactory::GetImage` が返す `HBITMAP` を所有し、Drop で `DeleteObject` する
+/// 具体は Win32 への接続のため infrastructure 層に置く（#534 Phase 2）。application 層は
+/// windows crate に依存しない設計（[`crate::application::job_manager::WindowHandle`] が HWND を
+/// `isize` で扱うのと同じ方針）のため、ここでは trait 越しに受け渡し、生の `HBITMAP` 値は
+/// [`hbitmap`](ThumbBitmap::hbitmap) で `isize` として取り出す。この Box が落ちる全経路
+/// （ジョブのキャンセル後破棄・ビュー側 LRU 退避/クリア）で自動解放されるためリークしない。
+pub trait ThumbBitmap: Send + std::fmt::Debug {
+    /// 生の `HBITMAP` ハンドル値（`isize`）。描画時に presentation 層で `HBITMAP` へ復元する。
+    fn hbitmap(&self) -> isize;
+}
+
 /// ロール解決結果の値。
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum RoleValue {
     /// アイコンインデックス（システムイメージリストの iIcon）。
     Icon(i32),
+    /// 生成済みサムネイル（所有ハンドル）。ビュー側 LRU キャッシュが所有権を引き取り、
+    /// 退避/クリア時に解放する（#534 Phase 3）。
+    Thumbnail(Box<dyn ThumbBitmap>),
 }
 
 /// ロール解決のバックエンド。
@@ -115,6 +138,8 @@ struct ViewState {
     items: Vec<RoleItem>,
     viewport: ViewportRange,
     paused: bool,
+    /// サムネイル投入ゲート（#534）。既定 OFF。ON のビューだけ可視範囲へ `Thumbnail` を投入する。
+    thumbnails_enabled: bool,
     /// 投入済みで未完了のジョブ。キーは (index, kind)。
     in_flight: HashMap<(usize, RoleKind), JobId>,
     /// 解決済みのキー。`set_items` 後は空、`mark_resolved` で追加される。
@@ -125,6 +150,15 @@ impl ViewState {
     fn padded_range(&self) -> ViewportRange {
         self.viewport
             .padded(DEFAULT_VIEWPORT_BUFFER, self.items.len())
+    }
+
+    /// このビューへ投入すべきロール種別。`Icon` は常時、`Thumbnail` はゲート ON のビューのみ（#534）。
+    fn active_kinds(&self) -> &'static [RoleKind] {
+        if self.thumbnails_enabled {
+            ALL_ROLE_KINDS
+        } else {
+            &[RoleKind::Icon]
+        }
     }
 }
 
@@ -201,13 +235,21 @@ impl ViewportRolesUpdater {
         }
         let removed = entry.items.remove(pos);
         let key_index = removed.index;
-        const KINDS: &[RoleKind] = &[RoleKind::Icon];
-        for &kind in KINDS {
+        // ゲートに依らず全種のキーを掃除する（過去に ON だった間の Thumbnail キーも確実に除去）。
+        for &kind in ALL_ROLE_KINDS {
             entry.resolved.remove(&(key_index, kind));
             if let Some(job) = entry.in_flight.remove(&(key_index, kind)) {
                 canceler(job);
             }
         }
+    }
+
+    /// ビュー単位のサムネイル投入ゲートを設定する（#534）。既定 OFF。ON にすると以降の
+    /// `update_viewport`/`resume` で可視範囲へ `Thumbnail` ロールも投入される。OFF に戻しても
+    /// 既に投入/解決済みの Thumbnail 状態はそのまま（作り直しは呼び出し側の `set_items` に委ねる）。
+    pub fn set_thumbnails_enabled(&mut self, view_id: ViewId, enabled: bool) {
+        let entry = self.views.entry(view_id).or_default();
+        entry.thumbnails_enabled = enabled;
     }
 
     /// 可視範囲を更新する。範囲外に出た in-flight ジョブを cancel し、
@@ -261,6 +303,15 @@ impl ViewportRolesUpdater {
         was_in_flight
     }
 
+    /// 解決済みマークを取り消し、未解決へ戻す（#534）。ビュー側 LRU キャッシュがサムネイルを退避
+    /// した際に呼び、以後の `update_viewport` で可視かつ未投入なら再投入されるようにする。in-flight
+    /// には触れない（退避対象は既に完了済みのため）。
+    pub fn mark_unresolved(&mut self, view_id: ViewId, index: usize, kind: RoleKind) {
+        if let Some(entry) = self.views.get_mut(&view_id) {
+            entry.resolved.remove(&(index, kind));
+        }
+    }
+
     /// ビューを破棄する。in-flight を全 cancel して状態を消す。
     pub fn clear<C>(&mut self, view_id: ViewId, mut canceler: C)
     where
@@ -293,14 +344,14 @@ impl ViewportRolesUpdater {
         }
         // 範囲内で未解決かつ未投入のものを submitter へ
         let len = entry.items.len();
-        // 当面は Icon のみ。RoleKind を増やしたらここに追加する。
-        const KINDS: &[RoleKind] = &[RoleKind::Icon];
+        // Icon は常時、Thumbnail はゲート ON のビューのみ投入する（#534）。
+        let kinds = entry.active_kinds();
         for i in padded.start..padded.end.min(len) {
             let item = &entry.items[i];
             // RoleItem.index と Vec のインデックスが食い違うケース（TV のように
             // 任意 index を使うビュー）に備え、入力 index を採用する。
             let key_index = item.index;
-            for &kind in KINDS {
+            for &kind in kinds {
                 let key = (key_index, kind);
                 if entry.resolved.contains(&key) || entry.in_flight.contains_key(&key) {
                     continue;
@@ -528,6 +579,286 @@ mod tests {
             *submitted.borrow(),
             0,
             "already-resolved indices must not be resubmitted"
+        );
+    }
+
+    #[test]
+    fn thumbnails_gate_off_by_default_submits_only_icon() {
+        // 既定ゲート OFF: 可視範囲へ Icon のみ投入され、Thumbnail は一切 submit されない（#534）。
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
+        let kinds = RefCell::new(Vec::<RoleKind>::new());
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 5 },
+            |_, kind| {
+                kinds.borrow_mut().push(kind);
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        let k = kinds.borrow();
+        assert!(!k.is_empty(), "icon should still be submitted");
+        assert!(
+            k.iter().all(|&kind| kind == RoleKind::Icon),
+            "gate OFF must not submit any Thumbnail"
+        );
+    }
+
+    #[test]
+    fn thumbnails_gate_on_submits_icon_and_thumbnail_per_item() {
+        // ゲート ON: 可視範囲の各アイテムで Icon と Thumbnail の 2 種が投入される（#534）。
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
+        up.set_thumbnails_enabled(view, true);
+        let submitted = RefCell::new(Vec::<(usize, RoleKind)>::new());
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 5 },
+            |item, kind| {
+                submitted.borrow_mut().push((item.index, kind));
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        let s = submitted.borrow();
+        // viewport 0..5 + buffer 10 → 0..15 = 15 件、各 2 種で 30 投入。
+        assert_eq!(s.len(), 30);
+        let icons = s.iter().filter(|(_, k)| *k == RoleKind::Icon).count();
+        let thumbs = s.iter().filter(|(_, k)| *k == RoleKind::Thumbnail).count();
+        assert_eq!(icons, 15);
+        assert_eq!(thumbs, 15);
+        // 各 index について Icon と Thumbnail が 1 回ずつ。
+        for idx in 0..15usize {
+            assert!(s.contains(&(idx, RoleKind::Icon)));
+            assert!(s.contains(&(idx, RoleKind::Thumbnail)));
+        }
+    }
+
+    #[test]
+    fn thumbnail_and_icon_are_tracked_independently_per_kind() {
+        // (index, kind) がキー: Thumbnail を resolved にしても同 index の Icon は独立に投入される。
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
+        up.set_thumbnails_enabled(view, true);
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 5 },
+            |_, _| {
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        // index 0..15 の Thumbnail だけ解決済みにする。Icon は未解決のまま。
+        for i in 0..15 {
+            assert!(up.mark_resolved(view, i, RoleKind::Thumbnail));
+        }
+        let resubmitted = RefCell::new(Vec::<(usize, RoleKind)>::new());
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 5 },
+            |item, kind| {
+                resubmitted.borrow_mut().push((item.index, kind));
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        let r = resubmitted.borrow();
+        // 既に in_flight の Icon は再投入されない（初回投入時の JobId が生存）。Thumbnail は
+        // resolved 済みで抑止。よって再投入は 0。
+        assert!(
+            r.is_empty(),
+            "in-flight icons and resolved thumbnails must not resubmit: {r:?}"
+        );
+    }
+
+    #[test]
+    fn thumbnail_resolved_suppresses_only_thumbnail_not_icon() {
+        // Thumbnail を resolved かつ Icon を完了（in_flight から除去）にした後、Icon のみ再投入される。
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
+        up.set_thumbnails_enabled(view, true);
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 2 },
+            |_, _| {
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        // index 0..12（0..2 + buffer 10）の Thumbnail を resolved に。Icon は mark_resolved しない
+        // ままだと in_flight に残り再投入されないので、Icon は完了扱いにせず「範囲を動かして」検証する。
+        for i in 0..12 {
+            up.mark_resolved(view, i, RoleKind::Thumbnail);
+        }
+        // Icon を全て完了扱い（in_flight から除去、ただし resolved に入る）。
+        // ここでは Icon の resolved 化はせず、代わりに Thumbnail 抑止のみを確認する目的で、
+        // 新規に可視化される index 12 を見る（buffer で 0..2 → 0..12、次の範囲 2..3 → 0..13）。
+        let submitted = RefCell::new(Vec::<(usize, RoleKind)>::new());
+        up.update_viewport(
+            view,
+            ViewportRange { start: 2, end: 3 },
+            |item, kind| {
+                submitted.borrow_mut().push((item.index, kind));
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        let s = submitted.borrow();
+        // 新規可視 index 12 は Icon・Thumbnail 両方投入。既存 0..12 は Icon が in_flight・Thumbnail が
+        // resolved で抑止。よって投入は index 12 の 2 種のみ。
+        assert_eq!(s.len(), 2, "only newly-visible index 12 submits: {s:?}");
+        assert!(s.contains(&(12, RoleKind::Icon)));
+        assert!(s.contains(&(12, RoleKind::Thumbnail)));
+    }
+
+    #[test]
+    fn thumbnail_jobs_canceled_when_scrolled_out_of_range() {
+        // ゲート ON で投入した Thumbnail ジョブも、範囲外へスクロールすると cancel される（#534）。
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..100).map(make_item).collect(), empty_canceler());
+        up.set_thumbnails_enabled(view, true);
+        let mut counter: u64 = 1;
+        let mut submit = |_: &RoleItem, _: RoleKind| {
+            let id = JobId::from_raw(counter);
+            counter += 1;
+            id
+        };
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 10 },
+            &mut submit,
+            empty_canceler(),
+        );
+        let canceled = RefCell::new(0usize);
+        up.update_viewport(
+            view,
+            ViewportRange { start: 80, end: 90 },
+            &mut submit,
+            |_| *canceled.borrow_mut() += 1,
+        );
+        // 0..20（10+buffer10）の各 index × 2 種 = 40 ジョブが全てキャンセル対象。
+        assert_eq!(*canceled.borrow(), 40);
+    }
+
+    #[test]
+    fn disabling_gate_stops_new_thumbnail_submission() {
+        // ゲートを OFF に戻すと、新規可視アイテムへは Thumbnail が投入されなくなる（#534）。
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
+        up.set_thumbnails_enabled(view, true);
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 2 },
+            |_, _| {
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        up.set_thumbnails_enabled(view, false);
+        let kinds = RefCell::new(Vec::<RoleKind>::new());
+        up.update_viewport(
+            view,
+            ViewportRange { start: 20, end: 25 },
+            |_, kind| {
+                kinds.borrow_mut().push(kind);
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        let k = kinds.borrow();
+        assert!(!k.is_empty());
+        assert!(
+            k.iter().all(|&kind| kind == RoleKind::Icon),
+            "after disabling gate, only icons submit for newly-visible items"
+        );
+    }
+
+    #[test]
+    fn mark_unresolved_allows_resubmission_after_cache_eviction() {
+        // LRU 退避を模した mark_unresolved 後、可視範囲なら Thumbnail が再投入される（#534）。
+        let mut up = ViewportRolesUpdater::new();
+        let view = ViewId(1);
+        up.set_items(view, (0..50).map(make_item).collect(), empty_canceler());
+        up.set_thumbnails_enabled(view, true);
+        let mut counter: u64 = 1;
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 2 },
+            |_, _| {
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        // index 0 の Thumbnail を解決済みにする。
+        assert!(up.mark_resolved(view, 0, RoleKind::Thumbnail));
+        // 解決済みなので再投入されない。
+        let suppressed = RefCell::new(false);
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 2 },
+            |item, kind| {
+                if item.index == 0 && kind == RoleKind::Thumbnail {
+                    *suppressed.borrow_mut() = true;
+                }
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        assert!(
+            !*suppressed.borrow(),
+            "resolved thumbnail must not resubmit"
+        );
+        // 退避相当: 未解決へ戻すと再投入される。
+        up.mark_unresolved(view, 0, RoleKind::Thumbnail);
+        let resubmitted = RefCell::new(false);
+        up.update_viewport(
+            view,
+            ViewportRange { start: 0, end: 2 },
+            |item, kind| {
+                if item.index == 0 && kind == RoleKind::Thumbnail {
+                    *resubmitted.borrow_mut() = true;
+                }
+                let id = JobId::from_raw(counter);
+                counter += 1;
+                id
+            },
+            empty_canceler(),
+        );
+        assert!(
+            *resubmitted.borrow(),
+            "unresolved thumbnail must be resubmitted when visible again"
         );
     }
 

@@ -1,0 +1,239 @@
+//! サムネイル生成バックエンド（`IShellItemImageFactory::GetImage`）。
+//!
+//! 可視範囲ロール解決層（[`crate::application::roles_updater`]）の `RoleKind::Thumbnail` を
+//! 解決する [`RoleResolver`] 実装。`SHCreateItemFromParsingName` でシェル項目を作り
+//! `IShellItemImageFactory::GetImage` で `HBITMAP` を生成する。UI 部品は持たず OS 機能への
+//! 接続のみを担うため presentation ではなく infrastructure に置く（既定アイコンリゾルバ
+//! [`crate::infrastructure::system_icon::DefaultRoleResolver`] と同じ方針）。
+//!
+//! COM は `JobManager` の Concurrent レーンが各ワーカースレッド起動時に STA
+//! (`COINIT_APARTMENTTHREADED`) で初期化済み（[`crate::infrastructure::com_scope::ComScope`]）
+//! のため、本モジュールでは追加の COM 初期化を行わない。
+
+use crate::application::roles_updater::{RoleItem, RoleKind, RoleResolver, RoleValue, ThumbBitmap};
+use crate::domain::error::AppError;
+use crate::infrastructure::system_icon::{get_file_icon_index, get_file_icon_index_virtual};
+use windows::Win32::Foundation::SIZE;
+use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ};
+use windows::Win32::UI::Shell::{
+    IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
+};
+use windows::core::{Interface, PCWSTR};
+
+/// 既定のサムネイル要求サイズ（正方・ピクセル）。`GetImage` にはこのサイズを渡す。
+/// 実際の返却ビットマップはこれ以上になり得る（`SIIGBF_BIGGERSIZEOK`）。
+pub const DEFAULT_THUMBNAIL_SIZE: i32 = 96;
+
+/// `IShellItemImageFactory::GetImage` が返した `HBITMAP` を所有し、Drop で `DeleteObject` する。
+///
+/// ワーカースレッド → UI スレッドへ move で渡すため `Send`。ハンドル所有権は一意（Clone 不可）で、
+/// この値が落ちる全経路（ジョブのキャンセル後破棄・ビュー側 LRU 退避/クリア）で解放されるため
+/// リークしない（#534）。
+#[derive(Debug)]
+struct GdiThumbBitmap(HBITMAP);
+
+// SAFETY: `HBITMAP` は GDI のプロセスグローバルなハンドルで、生成スレッドに束縛されない。
+// 所有権は本ラッパで一意化されており（Clone 不可・move のみ）、別スレッドでの `DeleteObject`
+// も安全。ワーカースレッドで生成し UI スレッドの LRU キャッシュへ move するために `Send` にする。
+unsafe impl Send for GdiThumbBitmap {}
+
+impl ThumbBitmap for GdiThumbBitmap {
+    fn hbitmap(&self) -> isize {
+        self.0.0 as isize
+    }
+}
+
+impl Drop for GdiThumbBitmap {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+            }
+        }
+    }
+}
+
+/// サムネイル解決バックエンド（`IShellItemImageFactory`）。`RoleKind::Thumbnail` の投入時に
+/// submitter（`PaneController::submit_role_jobs`）が kind で選び分けて使う（#534）。生成に
+/// 失敗した場合や仮想パス（クラウド/アーカイブ）の場合はアイコン索引へフォールバックする。
+pub struct ThumbnailResolver {
+    /// 要求サイズ（正方・ピクセル）。
+    size: i32,
+}
+
+impl ThumbnailResolver {
+    pub fn new() -> Self {
+        Self {
+            size: DEFAULT_THUMBNAIL_SIZE,
+        }
+    }
+
+    /// 実ファイルのサムネイルを生成する。失敗時は `Err` を返し、呼び出し側でアイコンへ
+    /// フォールバックする。
+    fn generate(&self, path: &std::path::Path) -> Result<Box<dyn ThumbBitmap>, AppError> {
+        let path_str = path.to_string_lossy();
+        let path_wide: Vec<u16> = path_str.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `path_wide` は null 終端 UTF-16。COM はワーカースレッドで STA 初期化済み。
+        // 生成した `HBITMAP` は即座に所有ラッパ `GdiThumbBitmap` へ格納し RAII 管理する。
+        unsafe {
+            let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path_wide.as_ptr()), None)
+                .map_err(|e| AppError::Io(e.into()))?;
+            let factory: IShellItemImageFactory =
+                item.cast().map_err(|e| AppError::Io(e.into()))?;
+            let size = SIZE {
+                cx: self.size,
+                cy: self.size,
+            };
+            let hbitmap = factory
+                .GetImage(size, SIIGBF_BIGGERSIZEOK)
+                .map_err(|e| AppError::Io(e.into()))?;
+            Ok(Box::new(GdiThumbBitmap(hbitmap)))
+        }
+    }
+
+    /// アイコン索引へのフォールバック値を返す。仮想パスは属性ベース、実ファイルはパスベース。
+    fn icon_fallback(&self, item: &RoleItem) -> RoleValue {
+        let idx = if item.is_virtual {
+            get_file_icon_index_virtual(&item.file_type, &item.name)
+        } else {
+            get_file_icon_index(&item.path)
+        };
+        RoleValue::Icon(idx)
+    }
+}
+
+impl Default for ThumbnailResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RoleResolver for ThumbnailResolver {
+    fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError> {
+        match kind {
+            RoleKind::Thumbnail => {
+                // 仮想パス（クラウド/アーカイブ）はまず対象外。実ファイルのみサムネイル生成する。
+                if item.is_virtual {
+                    return Ok(self.icon_fallback(item));
+                }
+                match self.generate(&item.path) {
+                    Ok(thumb) => Ok(RoleValue::Thumbnail(thumb)),
+                    // 生成失敗（未対応拡張子・アクセス不可等）はアイコンへフォールバック。
+                    Err(_) => Ok(self.icon_fallback(item)),
+                }
+            }
+            // 選択配線上ここへ Icon は来ないが、防御的にアイコンへフォールバックする。
+            RoleKind::Icon => Ok(self.icon_fallback(item)),
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::domain::file_system::FileType;
+    use std::io::Write;
+
+    fn make_role_item(path: std::path::PathBuf) -> RoleItem {
+        RoleItem {
+            index: 0,
+            name: path.file_name().unwrap().to_string_lossy().into_owned(),
+            path,
+            file_type: FileType::File,
+            is_virtual: false,
+        }
+    }
+
+    /// 幅・高さ `n` の単色 24bpp BMP を手組みする（外部エンコーダ不要で実画像を用意する）。
+    fn make_bmp(n: i32) -> Vec<u8> {
+        let (width, height) = (n, n);
+        let row_bytes = (((width * 3) + 3) / 4) * 4; // 4 バイト境界へパディング
+        let pixel_bytes = (row_bytes * height) as usize;
+        let file_size = 54 + pixel_bytes;
+        let mut buf = Vec::with_capacity(file_size);
+        // BITMAPFILEHEADER (14 バイト)
+        buf.extend_from_slice(b"BM");
+        buf.extend_from_slice(&(file_size as u32).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // reserved1
+        buf.extend_from_slice(&0u16.to_le_bytes()); // reserved2
+        buf.extend_from_slice(&54u32.to_le_bytes()); // offBits
+        // BITMAPINFOHEADER (40 バイト)
+        buf.extend_from_slice(&40u32.to_le_bytes());
+        buf.extend_from_slice(&width.to_le_bytes());
+        buf.extend_from_slice(&height.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // planes
+        buf.extend_from_slice(&24u16.to_le_bytes()); // bitCount
+        buf.extend_from_slice(&0u32.to_le_bytes()); // compression = BI_RGB
+        buf.extend_from_slice(&(pixel_bytes as u32).to_le_bytes()); // sizeImage
+        buf.extend_from_slice(&2835i32.to_le_bytes()); // xPelsPerMeter (~72dpi)
+        buf.extend_from_slice(&2835i32.to_le_bytes()); // yPelsPerMeter
+        buf.extend_from_slice(&0u32.to_le_bytes()); // clrUsed
+        buf.extend_from_slice(&0u32.to_le_bytes()); // clrImportant
+        // ピクセル（青で塗る。BGR 順）
+        for _ in 0..height {
+            let mut written = 0;
+            for _ in 0..width {
+                buf.extend_from_slice(&[0xFF, 0x00, 0x00]); // B, G, R
+                written += 3;
+            }
+            while written < row_bytes {
+                buf.push(0);
+                written += 1;
+            }
+        }
+        buf
+    }
+
+    /// 実画像ファイル（tempfile の BMP）に対し `IShellItemImageFactory::GetImage` が有効な
+    /// `HBITMAP` を返すことを確認する（#534 Phase 2）。Win32 シェル API 必須のため
+    /// `windows-latest` CI でのみ実行される。
+    #[test]
+    fn get_image_returns_valid_hbitmap_for_real_image() {
+        // ワーカースレッド相当の COM 初期化（本番は JobManager の Concurrent レーンが行う）。
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thumb_test.bmp");
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(&make_bmp(8))
+            .unwrap();
+
+        let resolver = ThumbnailResolver::new();
+        let item = make_role_item(path);
+        let value = resolver
+            .resolve(&item, RoleKind::Thumbnail)
+            .expect("resolve should succeed");
+        match value {
+            RoleValue::Thumbnail(thumb) => {
+                assert_ne!(
+                    thumb.hbitmap(),
+                    0,
+                    "generated HBITMAP handle must be non-null"
+                );
+                // Drop で DeleteObject が呼ばれる（リーク検証は Phase 3 のキャッシュ側で行う）。
+            }
+            RoleValue::Icon(_) => {
+                panic!("expected a thumbnail HBITMAP for a real BMP, got icon fallback")
+            }
+        }
+    }
+
+    /// 仮想パス（クラウド/アーカイブ）はサムネイル生成対象外で、アイコンへフォールバックする。
+    #[test]
+    fn virtual_item_falls_back_to_icon() {
+        let _com = crate::infrastructure::com_scope::ComScope::new();
+        let resolver = ThumbnailResolver::new();
+        let item = RoleItem {
+            index: 0,
+            path: "gdrive://some/file_id".into(),
+            file_type: FileType::File,
+            name: "photo.jpg".into(),
+            is_virtual: true,
+        };
+        let value = resolver.resolve(&item, RoleKind::Thumbnail).unwrap();
+        assert!(
+            matches!(value, RoleValue::Icon(_)),
+            "virtual items must fall back to an icon"
+        );
+    }
+}

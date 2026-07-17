@@ -1966,6 +1966,9 @@ mod tests {
                 ),
                 sort_done_notifier: Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
                 role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
+                thumbnail_resolver: Arc::new(
+                    crate::infrastructure::thumbnail::ThumbnailResolver::new(),
+                ),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,

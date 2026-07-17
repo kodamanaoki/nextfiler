@@ -114,15 +114,18 @@ pub struct DefaultRoleResolver;
 
 impl RoleResolver for DefaultRoleResolver {
     fn resolve(&self, item: &RoleItem, kind: RoleKind) -> Result<RoleValue, AppError> {
+        let idx = if item.is_virtual {
+            get_file_icon_index_virtual(&item.file_type, &item.name)
+        } else {
+            get_file_icon_index(&item.path)
+        };
         match kind {
-            RoleKind::Icon => {
-                let idx = if item.is_virtual {
-                    get_file_icon_index_virtual(&item.file_type, &item.name)
-                } else {
-                    get_file_icon_index(&item.path)
-                };
-                Ok(RoleValue::Icon(idx))
-            }
+            RoleKind::Icon => Ok(RoleValue::Icon(idx)),
+            // 既定リゾルバはアイコン索引専用。サムネイル生成は Phase 2 の `ThumbnailResolver`
+            // (`IShellItemImageFactory`) が担当し、投入は kind で resolver を選び分ける（#534）。
+            // #534 のサムネイルゲートは既定 OFF のため通常ここへ Thumbnail は来ないが、万一
+            // 到達した場合はアイコンへフォールバックする。
+            RoleKind::Thumbnail => Ok(RoleValue::Icon(idx)),
         }
     }
 }

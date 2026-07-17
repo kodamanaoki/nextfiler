@@ -410,7 +410,10 @@ impl PaneController {
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
-        let resolver = state.services.role_resolver.clone();
+        // kind ごとに解決バックエンドを選ぶ（#534）: Icon は既定リゾルバ、Thumbnail は生成器。
+        // クロージャ内で state.services を再借用できないため両 Arc を先に取り出す。
+        let icon_resolver = state.services.role_resolver.clone();
+        let thumbnail_resolver = state.services.thumbnail_resolver.clone();
         // JobManager は `&self` メソッドなので参照だけ借りる。
         if let Some(items) = items {
             state
@@ -421,9 +424,25 @@ impl PaneController {
         state.ui.roles_updater.update_viewport(
             view_id,
             viewport,
-            |item, kind| jm.request_role_resolve(view_id, item.clone(), kind, resolver.clone()),
+            |item, kind| {
+                let resolver = Self::select_resolver(&icon_resolver, &thumbnail_resolver, kind);
+                jm.request_role_resolve(view_id, item.clone(), kind, resolver)
+            },
             |id| jm.request_cancel(id),
         );
+    }
+
+    /// 投入する `RoleKind` に応じた解決バックエンドを選ぶ（#534）。submitter クロージャが
+    /// `state.services` を再借用せずに済むよう、両 Arc の参照から選択する薄いヘルパ。
+    fn select_resolver(
+        icon_resolver: &std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
+        thumbnail_resolver: &std::sync::Arc<dyn crate::application::roles_updater::RoleResolver>,
+        kind: crate::application::roles_updater::RoleKind,
+    ) -> std::sync::Arc<dyn crate::application::roles_updater::RoleResolver> {
+        match kind {
+            crate::application::roles_updater::RoleKind::Icon => icon_resolver.clone(),
+            crate::application::roles_updater::RoleKind::Thumbnail => thumbnail_resolver.clone(),
+        }
     }
 
     /// `WM_APP_ROLE_RESOLVED` を受けて 1 アイテムのアイコンを更新する。
@@ -442,11 +461,15 @@ impl PaneController {
         // そのまま HTREEITEM のアイコン差し替えに転送する。LV 用は roles_updater 経由で
         // in-flight 管理されているので `mark_resolved` で stale 判定する。
         if view_id == crate::application::roles_updater::TREE_VIEW_ID {
-            let (
+            // ツリーはアイコンのみ解決対象（サムネイルは投入しない）。Thumbnail が届いた場合は
+            // ここで value が drop され自動解放される（#534）。
+            if let (
                 crate::application::roles_updater::RoleKind::Icon,
                 crate::application::roles_updater::RoleValue::Icon(icon),
-            ) = (kind, value);
-            crate::presentation::windows::window_state::tree_controller::TreeController::apply_resolved_icon_to_tree(state, index, icon);
+            ) = (kind, value)
+            {
+                crate::presentation::windows::window_state::tree_controller::TreeController::apply_resolved_icon_to_tree(state, index, icon);
+            }
             return;
         }
 
@@ -476,16 +499,39 @@ impl PaneController {
             // 非アクティブタブ: 描画は次回 active 時に列挙→再投入されるためここでは破棄。
             return;
         }
-        let Some(lv) = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].list_view else {
-            return;
-        };
-        match (kind, value) {
-            (
-                crate::application::roles_updater::RoleKind::Icon,
-                crate::application::roles_updater::RoleValue::Icon(icon),
-            ) => {
-                lv.apply_resolved_icon(index, icon);
+        // lv の借用（state 不変借用）を閉じてから roles_updater を可変借用するため、退避キーは
+        // ブロックの戻り値で受け取る。
+        let evicted_thumbs: Vec<usize> = {
+            let Some(lv) = &state.ui.pane_manager.panes[pane_idx].tabs[tab_idx].list_view else {
+                return;
+            };
+            match (kind, value) {
+                (
+                    crate::application::roles_updater::RoleKind::Icon,
+                    crate::application::roles_updater::RoleValue::Icon(icon),
+                ) => {
+                    lv.apply_resolved_icon(index, icon);
+                    Vec::new()
+                }
+                // 生成済みサムネイルをビュー側 LRU スロットへ格納する（#534 Phase 3）。実描画
+                // （グリッド/大アイコン）は #535。詳細表示にはサムネイルを出さないため格納のみで
+                // 再描画はしない。容量超過で退避されたキーを受け取る。
+                (
+                    crate::application::roles_updater::RoleKind::Thumbnail,
+                    crate::application::roles_updater::RoleValue::Thumbnail(thumb),
+                ) => lv.apply_resolved_thumbnail(index, thumb),
+                // kind と value の不整合（フォールバック等）は破棄。
+                _ => Vec::new(),
             }
+        };
+        // LRU から退避されたサムネイルは解決層でも未解決へ戻す。これをしないと再可視化時に
+        // 「解決済み」として再投入が抑止され、キャッシュ miss のまま二度と復元できない（#534）。
+        for evicted_id in evicted_thumbs {
+            state.ui.roles_updater.mark_unresolved(
+                view_id,
+                evicted_id,
+                crate::application::roles_updater::RoleKind::Thumbnail,
+            );
         }
     }
 
@@ -545,11 +591,15 @@ impl PaneController {
         let Some(jm) = state.services.job_manager.as_ref() else {
             return;
         };
-        let resolver = state.services.role_resolver.clone();
+        let icon_resolver = state.services.role_resolver.clone();
+        let thumbnail_resolver = state.services.thumbnail_resolver.clone();
         // resume は viewport も渡して内部で update_viewport を呼ぶ。
         state.ui.roles_updater.resume(
             view_id,
-            |item, kind| jm.request_role_resolve(view_id, item.clone(), kind, resolver.clone()),
+            |item, kind| {
+                let resolver = Self::select_resolver(&icon_resolver, &thumbnail_resolver, kind);
+                jm.request_role_resolve(view_id, item.clone(), kind, resolver)
+            },
             |id| jm.request_cancel(id),
         );
         // resume 内部の sync は最後に保存された viewport を使うが、スクロール中に viewport が
@@ -557,7 +607,10 @@ impl PaneController {
         state.ui.roles_updater.update_viewport(
             view_id,
             viewport,
-            |item, kind| jm.request_role_resolve(view_id, item.clone(), kind, resolver.clone()),
+            |item, kind| {
+                let resolver = Self::select_resolver(&icon_resolver, &thumbnail_resolver, kind);
+                jm.request_role_resolve(view_id, item.clone(), kind, resolver)
+            },
             |id| jm.request_cancel(id),
         );
     }
@@ -2040,6 +2093,9 @@ mod tests {
                 ),
                 sort_done_notifier: Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
                 role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
+                thumbnail_resolver: Arc::new(
+                    crate::infrastructure::thumbnail::ThumbnailResolver::new(),
+                ),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,
@@ -2240,6 +2296,9 @@ mod tests {
                 ),
                 sort_done_notifier: Arc::new(crate::application::job_manager::NoopSortDoneNotifier),
                 role_resolver: Arc::new(crate::infrastructure::system_icon::DefaultRoleResolver),
+                thumbnail_resolver: Arc::new(
+                    crate::infrastructure::thumbnail::ThumbnailResolver::new(),
+                ),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,
