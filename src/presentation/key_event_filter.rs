@@ -447,6 +447,9 @@ mod tests {
                 role_resolver: std::sync::Arc::new(
                     crate::infrastructure::system_icon::DefaultRoleResolver,
                 ),
+                thumbnail_resolver: std::sync::Arc::new(
+                    crate::infrastructure::thumbnail::ThumbnailResolver::new(),
+                ),
                 archive_factory,
                 archive_providers: Vec::new(),
                 dialog_service,

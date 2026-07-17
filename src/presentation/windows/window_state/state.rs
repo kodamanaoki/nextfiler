@@ -57,10 +57,29 @@ pub struct WindowServices {
     /// 可視範囲ロール解決のバックエンド（既定は `SHGetFileInfoW` ベース）。
     /// `RolesUpdater` から `JobManager::request_role_resolve` 経由で呼ばれる。
     pub role_resolver: Arc<dyn RoleResolver>,
+    /// サムネイル解決のバックエンド（`IShellItemImageFactory::GetImage`）。`RoleKind::Thumbnail`
+    /// の投入時に [`resolver_for`](WindowServices::resolver_for) が選択する（#534）。
+    pub thumbnail_resolver: Arc<dyn RoleResolver>,
     pub archive_factory: Box<dyn crate::domain::archive_provider::ArchiveFileSystemFactory>,
     pub archive_providers: Vec<Arc<dyn crate::domain::archive_provider::ArchiveProvider>>,
     pub dialog_service: Arc<dyn DialogService>,
     pub view_factory: Arc<dyn crate::presentation::components::view_factory::ViewFactory>,
+}
+
+impl WindowServices {
+    /// 投入する `RoleKind` に応じた解決バックエンドを返す（#534）。`Icon` は既定リゾルバ、
+    /// `Thumbnail` はサムネイル生成器。submitter クロージャが kind で選び分けるのに使う。
+    pub fn resolver_for(
+        &self,
+        kind: crate::application::roles_updater::RoleKind,
+    ) -> Arc<dyn RoleResolver> {
+        match kind {
+            crate::application::roles_updater::RoleKind::Icon => self.role_resolver.clone(),
+            crate::application::roles_updater::RoleKind::Thumbnail => {
+                self.thumbnail_resolver.clone()
+            }
+        }
+    }
 }
 
 pub struct UIState {
