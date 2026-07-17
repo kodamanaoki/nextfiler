@@ -18,6 +18,7 @@ toast-redo-target-missing = 対象が見つからないため、この操作を�
 menu-file-exit = 終了(&X)
 menu-file-open = 開く(&O)
 menu-file-properties = 属性の変更(&A)
+menu-shell-more = その他(&W)
 menu-dir = ディレクトリ(&D)
 menu-dir-new = 新規作成(&N)
 menu-edit = 編集(&E)

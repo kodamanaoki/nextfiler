@@ -17,7 +17,6 @@
 //! 内部（Nextfiler 自身のビュー）へのドロップは Phase 2（#588）の登録済み `IDropTarget` が処理し、
 //! move でも `DROPEFFECT_COPY` を返すため、本モジュールの元削除（move 判定）とは二重にならない。
 
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, S_OK,
@@ -30,11 +29,8 @@ use windows::Win32::System::Ole::{
     ReleaseStgMedium,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{
-    ILCreateFromPathW, ILFree, IShellFolder, SHDoDragDrop, SHGetDesktopFolder,
-};
-use windows::core::{BOOL, HRESULT, PCWSTR, implement, w};
+use windows::Win32::UI::Shell::SHDoDragDrop;
+use windows::core::{BOOL, HRESULT, implement, w};
 
 /// 継続判定とフィードバックを OS 既定へ委譲する `IDropSource`。`release_mask` は「離されたらドロップ
 /// 確定」とするボタン（左ドラッグ＝`MK_LBUTTON` / 右ドラッグ＝`MK_RBUTTON`, #590）。
@@ -68,69 +64,11 @@ pub(crate) fn make_drop_source(right: bool) -> IDropSource {
     FileDropSource { release_mask }.into()
 }
 
-/// ワイド文字列（NUL 終端）へ変換する。
-fn to_wide(s: &std::ffi::OsStr) -> Vec<u16> {
-    let mut v: Vec<u16> = s.encode_wide().collect();
-    v.push(0);
-    v
-}
-
 /// 選択ローカルパス群（同一フォルダ内前提）から、その親フォルダの `IShellFolder` 経由で
-/// シェル製 `IDataObject` を作る。失敗時 `None`。
-///
-/// ファイルマネージャのドラッグ元は常にアクティブペインの現在ディレクトリ＝単一の親フォルダのため、
-/// 親フォルダにバインドして子（単一階層）の PIDL を `GetUIObjectOf` に渡す Explorer と同じ手順で得る。
+/// シェル製 `IDataObject` を作る。失敗時 `None`。親フォルダへのバインドと子 PIDL の取得は
+/// シェルコンテキストメニュー（#797）と共通の [`super::shell_binding::shell_ui_object_of`] を使う。
 fn create_shell_data_object(paths: &[PathBuf]) -> Option<IDataObject> {
-    let parent = paths[0].parent()?;
-    let parent_wide = to_wide(parent.as_os_str());
-    unsafe {
-        let desktop = SHGetDesktopFolder().ok()?;
-        let parent_pidl = ILCreateFromPathW(PCWSTR(parent_wide.as_ptr()));
-        if parent_pidl.is_null() {
-            return None;
-        }
-        let bound = desktop.BindToObject::<_, IShellFolder>(parent_pidl, None);
-        ILFree(Some(parent_pidl));
-        let psf = bound.ok()?;
-
-        // 子（ファイル名・単一階層）の相対 PIDL を集める。
-        let mut child_pidls: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
-        let mut ok = true;
-        for p in paths {
-            let Some(name) = p.file_name() else {
-                ok = false;
-                break;
-            };
-            let name_wide = to_wide(name);
-            let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
-            let r = psf.ParseDisplayName(
-                HWND(std::ptr::null_mut()),
-                None,
-                PCWSTR(name_wide.as_ptr()),
-                None,
-                &mut pidl,
-                std::ptr::null_mut(),
-            );
-            if r.is_err() || pidl.is_null() {
-                ok = false;
-                break;
-            }
-            child_pidls.push(pidl);
-        }
-
-        let result = if ok && !child_pidls.is_empty() {
-            let apidl: Vec<*const ITEMIDLIST> =
-                child_pidls.iter().map(|p| *p as *const _).collect();
-            psf.GetUIObjectOf::<IDataObject>(HWND(std::ptr::null_mut()), &apidl, None)
-                .ok()
-        } else {
-            None
-        };
-        for pidl in child_pidls {
-            ILFree(Some(pidl as *const _));
-        }
-        result
-    }
+    unsafe { super::shell_binding::shell_ui_object_of::<IDataObject>(paths) }
 }
 
 /// ドロップ先が `SetData` で通知した実効果（`CFSTR_PERFORMEDDROPEFFECT`）を読み取る。最適化 move の

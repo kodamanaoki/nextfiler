@@ -2069,6 +2069,7 @@ mod tests {
                 dir_watchers: Vec::new(),
                 tree_watch: Default::default(),
                 undo: Default::default(),
+                active_shell_menu: None,
             },
             services: WindowServices {
                 job_manager: None,
@@ -2272,6 +2273,7 @@ mod tests {
                 dir_watchers: Vec::new(),
                 tree_watch: Default::default(),
                 undo: Default::default(),
+                active_shell_menu: None,
             },
             services: WindowServices {
                 job_manager: None,

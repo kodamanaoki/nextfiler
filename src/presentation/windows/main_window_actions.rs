@@ -1,7 +1,10 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::menu;
+use crate::presentation::itemviews::shell_context_menu::ShellContextMenu;
 use crate::presentation::panels::PanelHost;
-use crate::presentation::windows::window_state::{PaneController, WindowState};
+use crate::presentation::windows::window_state::{
+    FileOperationController, PaneController, WindowState,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -105,7 +108,7 @@ impl MainWindowActions {
                 // ポップアップメニューを作成
                 use crate::presentation::components::menu_builder::MenuBuilder;
                 if let Ok(builder) = MenuBuilder::new_popup() {
-                    let builder = if has_selection {
+                    let mut builder = if has_selection {
                         // 選択あり: ファイル操作メニュー
                         let builder = builder
                             .add_item(menu::IDM_FILE_OPEN, &crate::fl!("menu-file-open"))
@@ -159,16 +162,66 @@ impl MainWindowActions {
                             .add_disabled_item(0, &crate::fl!("menu-file-properties"))
                     };
 
+                    // ローカル/SMB 選択なら、シェルのコンテキストメニュー（プログラムから開く／送る／
+                    // シェル拡張）を「その他」サブメニューへ合成する (#797)。クラウド／アーカイブ／疑似 FS
+                    // では `drag_source_local_paths` が `None` を返すため、独自メニューのみのまま。
+                    //
+                    // ただし pinned:// 一覧は例外扱い: `drag_source_local_paths` は各ピンの実体絶対パスを
+                    // 通すが、ピンは別々の親フォルダーにあり得る。本シェルメニューは単一親前提のため、
+                    // 疑似 FS たる pinned:// 一覧は従来メニューのまま（Issue の「疑似 FS は据え置き」に合わせる）。
+                    let is_pinned_listing = crate::presentation::utils::is_pinned_root(
+                        state.ui.pane_manager.panes[idx].get_current_path(),
+                    );
+                    if has_selection
+                        && !is_pinned_listing
+                        && let Some(paths) = FileOperationController::drag_source_local_paths(state)
+                        && let Ok(sub) = MenuBuilder::new_popup()
+                    {
+                        if let Some(scm) = ShellContextMenu::query(&paths, sub.h_menu, 0) {
+                            builder = builder
+                                .add_separator()
+                                .add_submenu(sub, &crate::fl!("menu-shell-more"));
+                            state.ui.active_shell_menu = Some(scm);
+                        } else {
+                            let _ = DestroyMenu(sub.build());
+                        }
+                    }
+
+                    // シェルメニュー装着時は、メニューメッセージ（`WM_INITMENUPOPUP` 等）転送のために
+                    // オーナーをメインウィンドウにする。未装着時は従来どおりリストビューをオーナーにする。
+                    let owner = if state.ui.active_shell_menu.is_some() {
+                        window
+                    } else {
+                        hwnd_target
+                    };
+
                     // メニューを表示してコマンドを実行
-                    if let Ok(cmd) = builder.show_popup(hwnd_target, point.x, point.y) {
+                    if let Ok(cmd) = builder.show_popup(owner, point.x, point.y) {
                         let _ = DestroyMenu(builder.build());
 
                         if cmd != 0 {
-                            SendMessageW(window, WM_COMMAND, Some(WPARAM(cmd)), Some(LPARAM(0)));
+                            let cmd_u32 = cmd as u32;
+                            if ShellContextMenu::contains(cmd_u32) {
+                                // シェル項目: `IContextMenu::InvokeCommand` で実行する。
+                                if let Some(scm) = &state.ui.active_shell_menu {
+                                    scm.invoke(cmd_u32, window);
+                                }
+                            } else {
+                                // 独自項目: 従来どおり `WM_COMMAND` へ回す。
+                                SendMessageW(
+                                    window,
+                                    WM_COMMAND,
+                                    Some(WPARAM(cmd)),
+                                    Some(LPARAM(0)),
+                                );
+                            }
                         }
                     } else {
                         let _ = DestroyMenu(builder.build());
                     }
+
+                    // メニューを閉じたのでシェルメニューを解放する（メッセージ転送先の掃除）。
+                    state.ui.active_shell_menu = None;
                 }
             }
 

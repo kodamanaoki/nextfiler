@@ -116,6 +116,13 @@ pub struct UIState {
     /// Undo/Redo の統一履歴スタック (#541)。全ファイル操作を記録し、逆操作が定義済みの
     /// エントリのみ Undo 可能とする。完了通知時に `pending` を参照してスタック間を移動する。
     pub undo: super::undo_controller::UndoState,
+
+    /// 表示中のシェルコンテキストメニュー (#797)。ローカル/SMB 選択の右クリックで
+    /// `TrackPopupMenu` 直前にセットし、終了直後に `None` へ戻す。メニュー表示中は WndProc が
+    /// `WM_INITMENUPOPUP` / `WM_DRAWITEM` / `WM_MEASUREITEM` / `WM_MENUCHAR` をここへ転送し、
+    /// 「送る」等のサブメニュー遅延生成・オーナードローを `IContextMenu2/3` に委ねる。
+    pub active_shell_menu:
+        Option<crate::presentation::itemviews::shell_context_menu::ShellContextMenu>,
 }
 
 /// 1 ペインに装着中のフォルダー監視。監視先パスを保持し、同一パスへの再装着

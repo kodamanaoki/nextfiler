@@ -18,6 +18,7 @@ toast-redo-target-missing = Target not found; removed this operation from histor
 menu-file-exit = Exit(&X)
 menu-file-open = Open(&O)
 menu-file-properties = Properties(&A)
+menu-shell-more = More(&W)
 menu-dir = Directory(&D)
 menu-dir-new = New(&N)
 menu-edit = Edit(&E)
