@@ -9,4 +9,5 @@ pub mod external_drop_target;
 pub mod item_list_view;
 pub mod layouter;
 pub mod selection_manager;
+pub mod thumbnail_cache;
 pub mod virtual_data_object;

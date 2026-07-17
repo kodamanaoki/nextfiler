@@ -393,6 +393,10 @@ struct ViewState {
     /// が解決した値をここへ上書き保持する。差分で表示 index がずれても安定 ID キーなので誤適用
     /// しない。`set_model` でクリアする。
     icon_overrides: HashMap<usize, i32>,
+    /// 非同期に生成されたサムネイル（**安定 ID** → 所有 `HBITMAP`）のビュー側 LRU キャッシュ
+    /// （#534 Phase 3）。`icon_overrides` と対をなす。容量超過・`set_model`・破棄時に退避し、
+    /// `Box<dyn ThumbBitmap>` の drop で `DeleteObject` される。実描画は #535。
+    thumbnails: crate::presentation::itemviews::thumbnail_cache::ThumbnailCache,
     /// スクロール中か（`ILVN_SCROLL_BEGIN`/`END` の二重送出防止）。
     scrolling: bool,
     /// 表示モード（List / Tree）。
@@ -670,6 +674,7 @@ impl ItemListView {
             custom_image_list: None,
             svg_icon_cache: HashMap::new(),
             icon_overrides: HashMap::new(),
+            thumbnails: crate::presentation::itemviews::thumbnail_cache::ThumbnailCache::default(),
             scrolling: false,
             mode,
             show_location: false,
@@ -762,6 +767,8 @@ impl ItemListView {
         state.layouter.set_scroll_offset(0);
         // 旧一覧で解決した実アイコンは新一覧では無効なので破棄する。
         state.icon_overrides.clear();
+        // 旧一覧のサムネイルも無効。退避で HBITMAP を解放する（#534）。
+        state.thumbnails.clear();
         state.last_selected_node = None;
         // 新規一覧はモデルが既定（Name 昇順）。トグル基準もリセットする（#540 経路B P2）。
         state.requested_sort = None;
@@ -1269,6 +1276,22 @@ impl ItemListView {
                 break;
             }
         }
+    }
+
+    /// 非同期に生成されたサムネイル（所有 `HBITMAP`）を安定 ID キーでビュー側 LRU キャッシュへ
+    /// 格納する（#534 Phase 3）。実描画（グリッド/大アイコン）は #535 のため、ここでは格納のみ
+    /// で invalidate はしない（詳細表示にサムネイルは出さない）。ビュー未初期化時は `_thumb` を
+    /// drop して `HBITMAP` を解放する。
+    pub fn apply_resolved_thumbnail(
+        &self,
+        source_id: usize,
+        thumb: Box<dyn crate::application::roles_updater::ThumbBitmap>,
+    ) {
+        let Some(state) = (unsafe { state_mut(self.handle) }) else {
+            // ビュー破棄後など: thumb はここで drop され HBITMAP が解放される。
+            return;
+        };
+        state.thumbnails.insert(source_id, thumb);
     }
 
     /// 1 件のファイルシステム差分をモデル・選択・スクロール・解決済みアイコンへ反映する (#548)。
@@ -1912,6 +1935,13 @@ impl crate::presentation::components::specs::ListViewOperation for ItemListView 
     }
     fn apply_resolved_icon(&self, source_id: usize, icon: i32) {
         self.apply_resolved_icon(source_id, icon);
+    }
+    fn apply_resolved_thumbnail(
+        &self,
+        source_id: usize,
+        thumb: Box<dyn crate::application::roles_updater::ThumbBitmap>,
+    ) {
+        self.apply_resolved_thumbnail(source_id, thumb);
     }
     fn custom_icon_from_svg(&self, res_id: u16) -> i32 {
         self.custom_icon_from_svg(res_id)

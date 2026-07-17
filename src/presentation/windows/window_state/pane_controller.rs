@@ -509,12 +509,14 @@ impl PaneController {
             ) => {
                 lv.apply_resolved_icon(index, icon);
             }
-            // Phase 3 で `apply_resolved_thumbnail`（ビュー側 LRU スロットへ格納）を実装する。
-            // それまでは受理して破棄する（描画は #535）。value drop で HBITMAP は自動解放される。
+            // 生成済みサムネイルをビュー側 LRU スロットへ格納する（#534 Phase 3）。実描画（グリッド/
+            // 大アイコン）は #535。詳細表示にはサムネイルを出さないため格納のみで再描画はしない。
             (
                 crate::application::roles_updater::RoleKind::Thumbnail,
-                crate::application::roles_updater::RoleValue::Thumbnail(_thumb),
-            ) => {}
+                crate::application::roles_updater::RoleValue::Thumbnail(thumb),
+            ) => {
+                lv.apply_resolved_thumbnail(index, thumb);
+            }
             // kind と value の不整合（フォールバック等）は破棄。
             _ => {}
         }
