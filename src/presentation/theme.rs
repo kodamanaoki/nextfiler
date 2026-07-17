@@ -54,6 +54,52 @@ impl TabColors {
     }
 }
 
+/// コマンドバー（#677）描画用カラーセット。
+///
+/// WinUI の `AppBarButton` に倣い、通常時は背景と一体（枠なし・塗りなし）で、
+/// hover / pressed のときだけ subtle なバックプレートを敷く。ライトテーマでは
+/// `SubtleFillColorTertiary`（pressed）が `SubtleFillColorSecondary`（hover）より
+/// **淡い**が、これは WinUI の規定どおりで、押下の手応えは「hover から一段引く」
+/// ことで表現される。
+#[derive(Debug, Clone, Copy)]
+pub struct CommandBarColors {
+    /// バーの地。親ウィンドウの `WM_PAINT` と同じ色を敷き、帯として溶け込ませる。
+    pub bar_bg: COLORREF,
+    /// hover 中のボタンのバックプレート。
+    pub button_hover_bg: COLORREF,
+    /// 押下中のボタンのバックプレート。
+    pub button_pressed_bg: COLORREF,
+    /// 実行可能なボタンのグリフ色。
+    pub icon: COLORREF,
+    /// 実行不能なボタンのグリフ色。
+    pub icon_disabled: COLORREF,
+    /// ボタン群と「…」の間の区切り線。
+    pub separator: COLORREF,
+    /// キーボードフォーカス中のボタンの枠線。
+    pub focus_stroke: COLORREF,
+}
+
+impl Default for CommandBarColors {
+    fn default() -> Self {
+        Self::from_tokens(&ColorTokens::default())
+    }
+}
+
+impl CommandBarColors {
+    /// カラートークンからコマンドバー配色を導出する。
+    pub fn from_tokens(tokens: &ColorTokens) -> Self {
+        Self {
+            bar_bg: tokens.solid_background_base,
+            button_hover_bg: tokens.subtle_fill_secondary,
+            button_pressed_bg: tokens.subtle_fill_tertiary,
+            icon: tokens.text_primary,
+            icon_disabled: tokens.text_disabled,
+            separator: tokens.divider_stroke_default,
+            focus_stroke: tokens.focus_stroke,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeMode {
     System,
@@ -178,6 +224,11 @@ impl Theme {
     /// 現在のテーマモードに応じたタブカラーを返す
     pub fn tab_colors(&self) -> TabColors {
         TabColors::from_tokens(&self.colors)
+    }
+
+    /// 現在のテーマモードに応じたコマンドバーの配色を返す（#677）。
+    pub fn command_bar_colors(&self) -> CommandBarColors {
+        CommandBarColors::from_tokens(&self.colors)
     }
 
     pub fn apply_dark_mode_to_window(&self, hwnd: HWND) {

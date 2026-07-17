@@ -1,5 +1,4 @@
 use crate::presentation::components::menu;
-use crate::presentation::components::toolbar;
 use crate::presentation::dialogs::settings_dialog::SettingsDialog;
 use crate::presentation::panels::PanelHost;
 use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
@@ -62,9 +61,9 @@ impl ViewHandler {
             }
             return Some(LRESULT(0));
         }
-        if id_val == toolbar::ID_BTN_UP as usize {
-            // 親フォルダーへ移動。他のツールバーボタン（copy/move/delete/rename/mkdir）と
-            // 同じく合成キーイベントで発火する。VK_BACK はキーボードディスパッチの
+        if id_val == menu::IDM_NAV_UP {
+            // 親フォルダーへ移動。他のコマンド（copy/move/delete/rename/mkdir）と同じく
+            // 合成キーイベントで発火する。VK_BACK はキーボードディスパッチの
             // handle_navigation で navigate_go_up に解決される。
             send_app_message(window, AppMessage::KeyEvent { vkey: VK_BACK.0 });
             return Some(LRESULT(0));

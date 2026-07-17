@@ -12,4 +12,5 @@ pub mod status_bar;
 pub mod tab_control;
 pub mod toast_notification;
 pub mod toolbar;
+pub mod tooltip;
 pub mod view_factory;

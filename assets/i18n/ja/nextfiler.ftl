@@ -82,6 +82,23 @@ cmd-dropbox-logout = Dropbox からログアウト
 cmd-box-login = Box にログイン
 cmd-box-logout = Box からログアウト
 cmd-cloud-manage = クラウド接続の管理
+cmd-nav-up = 上へ
+cmd-edit-select-all = すべて選択
+
+# コマンドバー（#677）
+cmd-overflow = その他のコマンド
+
+# コマンドバーのツールチップ／オーバーフローメニューに併記するショートカット表記。
+# 本アプリのショートカットは修飾キーなしの単独キー（キーボード操作の項を参照）。
+accel-edit-copy = C
+accel-edit-move = M
+accel-edit-delete = D
+accel-edit-rename = R
+accel-dir-new = K
+accel-file-properties = A
+accel-edit-select-all = Home
+accel-nav-up = Backspace
+
 status-m365-connected = Microsoft 365: {$user}
 status-m365-connected-anonymous = Microsoft 365: 接続済み
 status-reauth-required = 再認証が必要です

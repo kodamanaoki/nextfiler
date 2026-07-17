@@ -1,0 +1,163 @@
+//! コマンドバー（#677）の描画。
+//!
+//! WinUI の `AppBarButton` に倣い、通常時はボタンの枠も塗りも描かず帯と一体にする。
+//! hover / pressed のときだけ角丸バックプレートを敷き、その上へグリフを載せる。
+//! 角丸は #675 で導入した [`AaCanvas`] のアンチエイリアス描画を使う（GDI の `RoundRect` は
+//! 角が階段状に濁る）。GDI+ が使えない場合は角丸なしの矩形へフォールバックする。
+
+use super::state::{ButtonItem, ButtonLayout, CommandBarState};
+use crate::presentation::constants::layout::COMMAND_BAR_CORNER_RADIUS;
+use crate::presentation::gdiplus::AaCanvas;
+use crate::presentation::theme::CommandBarColors;
+use windows::Win32::Foundation::{COLORREF, HWND, LRESULT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
+    DeleteObject, EndPaint, FillRect, HDC, PAINTSTRUCT, SRCCOPY, SelectObject,
+};
+use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, GetClientRect};
+
+/// WM_PAINT ハンドラ。ダブルバッファリングでバー全体を描画する。
+pub(crate) unsafe fn paint(window: HWND, state: &CommandBarState) -> LRESULT {
+    unsafe {
+        let mut client_rect = RECT::default();
+        let _ = GetClientRect(window, &mut client_rect);
+        let width = client_rect.right;
+        let height = client_rect.bottom;
+
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(window, &mut ps);
+
+        let mem_dc = CreateCompatibleDC(Some(hdc));
+        let bmp = CreateCompatibleBitmap(hdc, width, height);
+        let old_bmp = SelectObject(mem_dc, bmp.into());
+
+        // 帯の地。親の WM_PAINT と同色のため、境目が見えないまま溶け込む。
+        let bg_brush = CreateSolidBrush(state.colors.bar_bg);
+        let _ = FillRect(mem_dc, &client_rect, bg_brush);
+        let _ = DeleteObject(bg_brush.into());
+
+        // AaCanvas は WM_PAINT につき 1 枚（行ごとに作ると生成コストが乗る）。
+        let canvas = AaCanvas::new(mem_dc);
+
+        if let Some(sep) = state.separator {
+            let brush = CreateSolidBrush(state.colors.separator);
+            let _ = FillRect(mem_dc, &sep, brush);
+            let _ = DeleteObject(brush.into());
+        }
+
+        for (i, layout) in state.layouts.iter().enumerate() {
+            if let Some(button) = state.button_at(i) {
+                draw_button(
+                    mem_dc,
+                    canvas.as_ref(),
+                    layout,
+                    button,
+                    state.hovered == Some(i),
+                    state.pressed == Some(i),
+                    state.focused == Some(i),
+                    &state.colors,
+                    state.dpi,
+                );
+            }
+        }
+
+        drop(canvas);
+        let _ = BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = EndPaint(window, &ps);
+        LRESULT(0)
+    }
+}
+
+/// ボタン 1 個を描く。
+///
+/// 無効なボタンは hover / pressed のバックプレートを敷かない（触れないことを見た目で示す）。
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_button(
+    hdc: HDC,
+    canvas: Option<&AaCanvas>,
+    layout: &ButtonLayout,
+    button: &ButtonItem,
+    is_hovered: bool,
+    is_pressed: bool,
+    is_focused: bool,
+    colors: &CommandBarColors,
+    dpi: u32,
+) {
+    unsafe {
+        let radius = COMMAND_BAR_CORNER_RADIUS * dpi as i32 / 96;
+
+        if button.enabled {
+            let backplate = if is_pressed {
+                Some(colors.button_pressed_bg)
+            } else if is_hovered {
+                Some(colors.button_hover_bg)
+            } else {
+                None
+            };
+            if let Some(color) = backplate {
+                fill_backplate(hdc, canvas, layout.rect, radius, color);
+            }
+        }
+
+        // キーボードフォーカスの枠は、hover/pressed の有無や有効・無効に関わらず描く
+        // （フォーカスがどこにあるか分からなくなるのを防ぐ）。
+        if is_focused {
+            frame_backplate(hdc, canvas, layout.rect, radius, colors.focus_stroke);
+        }
+
+        let icon = if button.enabled {
+            button.icon
+        } else {
+            button.icon_disabled
+        };
+        if let Some(icon) = icon
+            && !icon.is_invalid()
+        {
+            let _ = DrawIconEx(
+                hdc,
+                layout.icon_rect.left,
+                layout.icon_rect.top,
+                icon,
+                layout.icon_rect.right - layout.icon_rect.left,
+                layout.icon_rect.bottom - layout.icon_rect.top,
+                0,
+                None,
+                DI_NORMAL,
+            );
+        }
+    }
+}
+
+/// 角丸の塗り。GDI+ が使えないときは角丸なしの矩形で代替する。
+unsafe fn fill_backplate(
+    hdc: HDC,
+    canvas: Option<&AaCanvas>,
+    rect: RECT,
+    radius: i32,
+    color: COLORREF,
+) {
+    match canvas {
+        Some(c) => c.fill_round_rect(rect, radius, color),
+        None => unsafe {
+            let brush = CreateSolidBrush(color);
+            let _ = FillRect(hdc, &rect, brush);
+            let _ = DeleteObject(brush.into());
+        },
+    }
+}
+
+/// 角丸の 1px 枠。GDI+ が使えないときは描かない（枠なしでも操作は成立する）。
+unsafe fn frame_backplate(
+    _hdc: HDC,
+    canvas: Option<&AaCanvas>,
+    rect: RECT,
+    radius: i32,
+    color: COLORREF,
+) {
+    if let Some(c) = canvas {
+        c.frame_round_rect(rect, radius, color, 1.0);
+    }
+}

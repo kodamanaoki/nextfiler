@@ -247,6 +247,14 @@ pub unsafe fn handle(
                 tab_index,
             } => on_tab_selected(hwnd, state_ptr, pane_index, tab_index),
 
+            AppMessage::ShowCommandOverflow { x, y } => {
+                if !state_ptr.is_null() {
+                    unsafe {
+                        PaneController::show_command_overflow(&mut *state_ptr, hwnd, x, y);
+                    }
+                }
+            }
+
             // --- 単発 ---
             AppMessage::SyncTree => {
                 if !state_ptr.is_null() {

@@ -10,8 +10,8 @@
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::constants::id;
 use crate::presentation::itemviews::item_list_view::{
-    ILVN_BACKSPACE, ILVN_DROP, ILVN_GOT_FOCUS, ILVN_HEADER_CLICK, ILVN_ITEM_ACTIVATED,
-    ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_VIEWPORT_CHANGED,
+    ILVN_BACKSPACE, ILVN_COMMAND_TARGET_CHANGED, ILVN_DROP, ILVN_GOT_FOCUS, ILVN_HEADER_CLICK,
+    ILVN_ITEM_ACTIVATED, ILVN_SCROLL_BEGIN, ILVN_SCROLL_END, ILVN_VIEWPORT_CHANGED,
 };
 use crate::presentation::keyboard::KeyboardHandler;
 use crate::presentation::panels::PanelHost;
@@ -62,6 +62,12 @@ pub unsafe fn handle(
         }
         ILVN_GOT_FOCUS => {
             handle_got_focus(state, window, pane_index, unsafe { (*nmhdr).hwndFrom });
+            Some(LRESULT(0))
+        }
+        ILVN_COMMAND_TARGET_CHANGED => {
+            // 非アクティブペインの選択変化でも届くが、可否はアクティブペインだけを見て
+            // 決まるため（`command_context`）、そのまま再計算して構わない。
+            PaneController::update_command_states(state);
             Some(LRESULT(0))
         }
         ILVN_ITEM_ACTIVATED => {

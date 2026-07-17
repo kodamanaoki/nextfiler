@@ -82,6 +82,23 @@ cmd-dropbox-logout = Sign out of Dropbox
 cmd-box-login = Sign in to Box
 cmd-box-logout = Sign out of Box
 cmd-cloud-manage = Manage Cloud Connections
+cmd-nav-up = Up
+cmd-edit-select-all = Select All
+
+# Command bar (#677)
+cmd-overflow = More commands
+
+# Shortcut hints shown in command bar tooltips and the overflow menu.
+# This app's shortcuts are single keys without modifiers.
+accel-edit-copy = C
+accel-edit-move = M
+accel-edit-delete = D
+accel-edit-rename = R
+accel-dir-new = K
+accel-file-properties = A
+accel-edit-select-all = Home
+accel-nav-up = Backspace
+
 status-m365-connected = Microsoft 365: {$user}
 status-m365-connected-anonymous = Microsoft 365: Connected
 status-reauth-required = Re-authentication required

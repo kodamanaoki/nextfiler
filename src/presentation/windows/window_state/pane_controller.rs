@@ -5,8 +5,10 @@ use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation, ListDiff};
+use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::panels::PanelHost;
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
 pub struct PaneController;
 
@@ -1128,6 +1130,88 @@ impl PaneController {
         // Part 1: クラウドサービス接続アイコン（オーナードロー）
         if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
             icons.update_state(&state.services);
+        }
+
+        // Part 2: コマンドバーのボタン可否（#677）。ナビゲーション・ファイル操作の完了など、
+        // 状態が動いた後の再描画点は事実上ここへ集まっているため、可否もここで追随させる。
+        // 選択操作だけはこの経路を通らないので、リストから `ILVN_SELECTION_CHANGED` を受けた
+        // 側でも同じ更新を呼ぶ。
+        Self::update_command_states(state);
+    }
+
+    /// アクティブペインの状態からコマンドバーのボタン可否を更新する（#677）。
+    pub fn update_command_states(state: &mut WindowState) {
+        let context = Self::command_context(state);
+        if let Some(tb) = &mut state.ui.ui_components.toolbar {
+            tb.set_command_context(context);
+        }
+    }
+
+    /// アクティブペインから、コマンドの実行可否の判定材料を集める。
+    ///
+    /// 「操作対象があるか」は `Pane::get_selected_items`（チェック集合、無ければフォーカス行）と
+    /// 同じ意味に揃える。パスや名前は要らないため、件数の判定だけで済ませる。
+    fn command_context(state: &WindowState) -> CommandContext {
+        let Some(pane) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)
+        else {
+            return CommandContext::default();
+        };
+
+        let (has_target, has_items) = match &pane.active_tab().list_view {
+            Some(lv) => (
+                lv.has_any_checked() || lv.get_focused_item_index().is_some(),
+                lv.get_item_count() > 0,
+            ),
+            None => (false, false),
+        };
+
+        CommandContext {
+            has_target,
+            has_items,
+            writable: pane.get_current_fs().as_writable().is_some(),
+            has_parent: pane.get_current_path().parent().is_some(),
+        }
+    }
+
+    /// コマンドバーの「…」オーバーフローメニューを `(x, y)`（画面座標）へ出す（#677）。
+    ///
+    /// 選ばれた項目は `WM_COMMAND` としてメインウィンドウへ送り、メニューバーやコマンド
+    /// パレットと同じディスパッチへ合流させる（`TPM_RETURNCMD` は自動送出しないため）。
+    pub fn show_command_overflow(state: &mut WindowState, window: HWND, x: i32, y: i32) {
+        use crate::presentation::components::menu_builder::MenuBuilder;
+        use crate::presentation::components::toolbar::commands;
+
+        let Some(tb) = &state.ui.ui_components.toolbar else {
+            return;
+        };
+        let items = tb.overflow_items();
+        let Ok(mut menu) = MenuBuilder::new_popup() else {
+            return;
+        };
+        for (id, enabled) in items {
+            let text = commands::display_name(id);
+            menu = if enabled {
+                menu.add_item(id, &text)
+            } else {
+                menu.add_disabled_item(id, &text)
+            };
+        }
+
+        if let Ok(cmd) = menu.show_popup(window, x, y)
+            && cmd != 0
+        {
+            unsafe {
+                SendMessageW(
+                    window,
+                    windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
+                    Some(WPARAM(cmd & 0xFFFF)),
+                    Some(LPARAM(0)),
+                );
+            }
         }
     }
 

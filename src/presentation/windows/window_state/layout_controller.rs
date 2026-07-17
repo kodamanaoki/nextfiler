@@ -116,17 +116,14 @@ impl LayoutController {
             ab.apply_font(ui_font);
         }
 
-        // Toolbar (includes DriveBar)
-        // アイコンは Fluent グリフをテーマの主要テキスト色で描く。ここで再生成することで
-        // ライト/ダーク切替（WM_SETTINGCHANGE）と DPI 変更（WM_DPICHANGED）の双方に追従する。
+        // Command Bar (includes DriveBar)
+        // 帯は自前描画（#677）なので、ダークモードは `SetWindowTheme` ではなくカラートークン
+        // から描き分ける。グリフもここで描き直すため、ライト/ダーク切替（WM_SETTINGCHANGE）と
+        // DPI 変更（WM_DPICHANGED）の双方にこの 1 点で追従する。
+        let bar_colors = state.ui.theme_state.theme.command_bar_colors();
         let dpi = state.ui.theme_state.theme.dpi;
-        let icon_color = state.ui.theme_state.theme.colors().text_primary;
-        let is_dark = state.ui.theme_state.theme.get_current_mode()
-            == crate::presentation::theme::ThemeMode::Dark;
         if let Some(tb) = &mut state.ui.ui_components.toolbar {
-            tb.set_font(ui_font);
-            tb.apply_dark_mode(is_dark);
-            tb.update_icons(dpi, icon_color);
+            tb.apply_theme(bar_colors, dpi, ui_font);
         }
     }
 

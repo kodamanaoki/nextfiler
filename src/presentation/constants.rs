@@ -22,6 +22,24 @@ pub mod layout {
     // Tab Corner
     pub const TAB_CORNER_RADIUS: i32 = 4;
 
+    // Command Bar (#677) — 96dpi 基準。WinUI の CommandBar / AppBarButton に倣う。
+    /// ボタンの一辺（正方形）。バー高（TOOLBAR_HEIGHT - 4 = 36）に収まる 4px グリッド値。
+    pub const COMMAND_BAR_BUTTON_SIZE: i32 = 32;
+    /// ボタン内のグリフキャンバス寸法。
+    pub const COMMAND_BAR_ICON_SIZE: i32 = 16;
+    /// ボタン間の間隔。
+    pub const COMMAND_BAR_BUTTON_GAP: i32 = 4;
+    /// hover / pressed バックプレートの角丸半径。
+    pub const COMMAND_BAR_CORNER_RADIUS: i32 = 4;
+    /// 区切り線の左右の余白。
+    pub const COMMAND_BAR_SEPARATOR_MARGIN: i32 = 4;
+    /// 区切り線の高さ（ボタンより短くして帯に馴染ませる）。
+    pub const COMMAND_BAR_SEPARATOR_HEIGHT: i32 = 16;
+    /// ドライブコンボの幅。
+    pub const COMMAND_BAR_DRIVE_WIDTH: i32 = 200;
+    /// ドライブコンボのドロップダウン展開高。
+    pub const COMMAND_BAR_DRIVE_DROPDOWN_HEIGHT: i32 = 200;
+
     // Tab Layout
     pub const TAB_MIN_WIDTH: i32 = 60;
     pub const TAB_LEFT_PADDING: i32 = 8;

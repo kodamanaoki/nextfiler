@@ -1,8 +1,9 @@
 use crate::application::item_model::{ItemModel, SortRole};
 use crate::application::roles_updater::ViewportRange;
 use crate::domain::file_system::FileItem;
-use crate::presentation::theme::Theme;
-use windows::Win32::Foundation::{COLORREF, HWND, POINT};
+use crate::presentation::components::toolbar::CommandContext;
+use crate::presentation::theme::{CommandBarColors, Theme};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
@@ -351,11 +352,23 @@ pub trait StatusBarOperation {
     fn apply_font(&self, font: HFONT);
 }
 
-/// Toolbar操作の抽象インターフェース
+/// コマンドバー（Toolbar）操作の抽象インターフェース。
+///
+/// #677 で帯を自前描画の単一ウィンドウにしたため、ボタンごとの `HWND` は無くなった
+/// （`get_buttons` は廃止）。配色・DPI・フォントは `Theme` から一括で受け取り、
+/// コマンドの実行可否は [`CommandContext`] で受け取る。
 pub trait ToolbarOperation {
-    fn get_buttons(&self) -> &[(HWND, i32)];
+    fn get_handle(&self) -> HWND;
     fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation>;
     fn resize(&mut self, x: i32, y: i32, width: i32, height: i32);
-    fn set_font(&self, font: HFONT);
-    fn update_icons(&mut self, dpi: u32, color: COLORREF);
+    /// 配色・DPI・フォントを反映する。テーマ切替と DPI 変更の双方から呼ばれる。
+    ///
+    /// `&Theme` ではなく Copy な導出値を受け取る。呼び出し側（`LayoutController`）は
+    /// `state.ui.theme_state` と `state.ui.ui_components.toolbar` を同時に借りるため、
+    /// テーマへの参照を持ったままバーを可変借用できない。
+    fn apply_theme(&mut self, colors: CommandBarColors, dpi: u32, font: HFONT);
+    /// コマンドの実行可否を更新する。
+    fn set_command_context(&mut self, context: CommandContext);
+    /// 「…」オーバーフローに載せるコマンドを `(IDM_*, 有効)` の並びで返す。
+    fn overflow_items(&self) -> Vec<(usize, bool)>;
 }

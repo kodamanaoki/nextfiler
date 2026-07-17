@@ -9,7 +9,7 @@ use crate::presentation::theme::Theme;
 use std::cell::RefCell;
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{COLORREF, HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
@@ -437,15 +437,18 @@ impl StatusBarOperation for MockStatusBar {
 
 pub struct MockToolbar;
 impl ToolbarOperation for MockToolbar {
-    fn get_buttons(&self) -> &[(HWND, i32)] {
-        &[]
+    fn get_handle(&self) -> HWND {
+        HWND(std::ptr::null_mut())
     }
     fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation> {
         None
     }
     fn resize(&mut self, _: i32, _: i32, _: i32, _: i32) {}
-    fn set_font(&self, _: HFONT) {}
-    fn update_icons(&mut self, _: u32, _: COLORREF) {}
+    fn apply_theme(&mut self, _: crate::presentation::theme::CommandBarColors, _: u32, _: HFONT) {}
+    fn set_command_context(&mut self, _: crate::presentation::components::toolbar::CommandContext) {}
+    fn overflow_items(&self) -> Vec<(usize, bool)> {
+        Vec::new()
+    }
 }
 
 pub struct MockViewFactory;

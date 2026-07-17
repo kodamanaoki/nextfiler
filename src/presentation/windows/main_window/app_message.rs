@@ -58,6 +58,9 @@ pub enum AppMessage {
     KeyEvent { vkey: u16 },
     CloseTab { pane_index: usize, tab_index: usize },
     TabSelected { pane_index: usize, tab_index: usize },
+    /// コマンドバーの「…」が押された（#677）。`(x, y)` はメニューを出す画面座標。
+    /// メニューの構築には i18n とコマンド可否が要るため、バーではなく親側で組み立てる。
+    ShowCommandOverflow { x: i32, y: i32 },
 
     // --- 単発 ---
     SyncTree,

@@ -37,6 +37,8 @@ pub mod glyph {
     /// 新規フォルダー作成。
     pub const NEW_FOLDER: u16 = 0xE8F4;
     pub const UP: u16 = 0xE74A;
+    /// オーバーフロー（`More`）。コマンドバーの「…」ボタン（#677）。
+    pub const MORE: u16 = 0xE712;
 }
 
 /// フォントが最も鮮明に描画される推奨ピクセルサイズ。これ以外は滲む。
