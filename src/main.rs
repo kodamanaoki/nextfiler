@@ -54,20 +54,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use nextfiler::infrastructure::single_instance;
     let ipc_pipe_name = single_instance::pipe_name();
     let startup_command = single_instance::command_from_args();
-    let ipc_server = match single_instance::acquire(&ipc_pipe_name) {
-        single_instance::InstanceRole::Primary(server) => {
-            log::info!("This is the primary NextFiler instance (pipe: {ipc_pipe_name})");
-            server
-        }
-        single_instance::InstanceRole::Secondary => {
-            // 既存インスタンスへ起動要求を転送して終了する。
-            log::info!("Existing NextFiler instance detected; forwarding command and exiting");
-            if let Err(e) = single_instance::send_command(&ipc_pipe_name, &startup_command) {
-                log::error!("Failed to forward command to existing instance: {e}");
+    // 第 1 インスタンスならサーバーを保持する。フォールバックで単独起動する場合は `None`
+    // （受信サーバーは持たないが、自身の起動引数は後段で開くため要求は失われない, #487 P2）。
+    let ipc_server: Option<single_instance::PipeServer> =
+        match single_instance::acquire(&ipc_pipe_name) {
+            single_instance::InstanceRole::Primary(server) => {
+                log::info!("This is the primary NextFiler instance (pipe: {ipc_pipe_name})");
+                Some(server)
             }
-            return Ok(());
-        }
-    };
+            single_instance::InstanceRole::Secondary => {
+                // 既存インスタンスへ起動要求を転送する。成功なら自身は起動せず終了。
+                match single_instance::send_command(&ipc_pipe_name, &startup_command) {
+                    Ok(()) => {
+                        log::info!("Forwarded command to existing instance; exiting");
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        // 転送失敗（相手が応答しない等）。要求を握り潰さず、単独通常起動へ
+                        // フォールバックして自分でパスを開く。
+                        log::warn!(
+                            "Failed to forward to existing instance ({e}); starting standalone"
+                        );
+                        None
+                    }
+                }
+            }
+            single_instance::InstanceRole::Undetermined => {
+                // 既存インスタンスの有無を確定できない。単独通常起動へフォールバックする。
+                log::warn!("Could not determine existing instance; starting standalone");
+                None
+            }
+        };
 
     // reqwest を rustls-no-provider 構成にしているため、TLS 用の暗号 provider (ring) を
     // プロセス既定として起動時に登録しておく (登録前に Client を生成すると panic する)。
@@ -325,16 +342,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // IPC 受信スレッドを起動する（背景）。受信コマンドは AppMessage 経由で UI スレッドへ渡す。
     // token refresh と同じく HWND は isize 化してスレッドを跨ぐ。ハンドルはプロセス終了まで生きる。
+    // フォールバック起動（ipc_server が None）ではサーバーを持たないためスレッドは起動しない。
     use nextfiler::presentation::windows::main_window::app_message::{
         AppMessage, post_app_message,
     };
-    let hwnd_val = window.handle.0 as isize;
-    std::thread::spawn(move || {
-        ipc_server.serve(|cmd| {
-            let hwnd = windows::Win32::Foundation::HWND(hwnd_val as *mut std::ffi::c_void);
-            post_app_message(hwnd, AppMessage::IpcCommand(cmd));
+    if let Some(ipc_server) = ipc_server {
+        let hwnd_val = window.handle.0 as isize;
+        std::thread::spawn(move || {
+            ipc_server.serve(|cmd| {
+                let hwnd = windows::Win32::Foundation::HWND(hwnd_val as *mut std::ffi::c_void);
+                post_app_message(hwnd, AppMessage::IpcCommand(cmd));
+            });
         });
-    });
+    }
 
     // 第 1 インスタンス自身の起動引数を適用する。メッセージループ開始後に処理されるよう
     // キューへ積む（ApplyTheme と同じ流儀）。引数なし（Activate）は初回起動なので何もしない。

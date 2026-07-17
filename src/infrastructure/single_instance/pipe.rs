@@ -18,7 +18,8 @@ use super::protocol::IpcCommand;
 use crate::domain::error::AppError;
 use std::io::Write;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, GetLastError, HANDLE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    GetLastError, HANDLE,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, ReadFile,
@@ -59,8 +60,13 @@ pub fn pipe_name() -> String {
 pub enum InstanceRole {
     /// 第 1 インスタンス。保持するサーバーで受信ループを回す。
     Primary(PipeServer),
-    /// 既存インスタンスあり。クライアントとしてコマンドを送って終了する。
+    /// 既存インスタンスあり（`ERROR_ACCESS_DENIED` / `ERROR_PIPE_BUSY`）。クライアントとして
+    /// コマンドを送る。
     Secondary,
+    /// パイプを作成できなかったが、既存インスタンスの有無も確定できない（予期しない
+    /// `CreateNamedPipeW` エラー）。要求を握り潰さないよう、呼び出し側は単独通常起動へ
+    /// フォールバックする（#487 レビュー P2）。
+    Undetermined,
 }
 
 /// UTF-16 NUL 終端へ変換する。
@@ -88,14 +94,17 @@ pub fn acquire(pipe_name: &str) -> InstanceRole {
     if !handle.is_invalid() {
         InstanceRole::Primary(PipeServer { handle })
     } else {
-        // ERROR_ACCESS_DENIED / ERROR_PIPE_BUSY は既存インスタンスあり。その他の失敗も、
-        // サーバーを立てられない以上は第 2 インスタンス扱いにフォールバックする。
         // SAFETY: 直前の CreateNamedPipeW 失敗直後に呼ぶ。
         let err = unsafe { GetLastError() };
-        if err != ERROR_ACCESS_DENIED && err != ERROR_PIPE_BUSY {
-            log::warn!("CreateNamedPipeW failed unexpectedly ({err:?}); treating as secondary");
+        if err == ERROR_ACCESS_DENIED || err == ERROR_PIPE_BUSY {
+            // 既存インスタンスがパイプを保持している。
+            InstanceRole::Secondary
+        } else {
+            // 予期しない失敗。既存インスタンスの有無を確定できないため Undetermined を返し、
+            // 呼び出し側で単独通常起動へフォールバックさせる（要求を黙って失わない, #487 P2）。
+            log::warn!("CreateNamedPipeW failed unexpectedly ({err:?}); cannot determine instance");
+            InstanceRole::Undetermined
         }
-        InstanceRole::Secondary
     }
 }
 
@@ -109,21 +118,50 @@ pub struct PipeServer {
 unsafe impl Send for PipeServer {}
 
 impl PipeServer {
+    /// 1 接続を受け入れて 1 コマンドを読み取る（ブロッキング）。
+    ///
+    /// `ConnectNamedPipe` は通常クライアント接続までブロックするが、待つ前にクライアントが
+    /// 接続まで済ませていた場合は即座にエラーで戻る:
+    /// - `ERROR_PIPE_CONNECTED` — `ConnectNamedPipe` 呼出前に接続済み。
+    /// - `ERROR_NO_DATA` — 接続後、サーバーが待つ前に書き込み + close まで完了済み。
+    ///
+    /// パイプは `acquire`（`main` 冒頭）で作成されるが受信ループ開始は `MainWindow::new` 後の
+    /// ため、その間に第 2 プロセスが接続・書込・close を終えるとこの経路に入る。いずれの場合も
+    /// バッファに未読データが残るため、成功扱いにして必ず読み取る（#487 レビュー P1: 起動直後の
+    /// 要求を取りこぼさない）。それ以外のエラーは接続なしとみなし読み取りをスキップする。
+    ///
+    /// 戻り値は復元できたコマンド（未接続・パースエラー時は `None`）。
+    pub fn accept_one(&self) -> Option<IpcCommand> {
+        // SAFETY: self.handle は acquire() が生成した有効なパイプハンドル。
+        let proceed = if unsafe { ConnectNamedPipe(self.handle, None) }.is_ok() {
+            true
+        } else {
+            // SAFETY: 直前の ConnectNamedPipe 失敗直後に呼ぶ。
+            let err = unsafe { GetLastError() };
+            matches!(err, ERROR_PIPE_CONNECTED | ERROR_NO_DATA)
+        };
+
+        let cmd = if proceed {
+            read_command(self.handle)
+        } else {
+            None
+        };
+
+        // SAFETY: 同上。次の接続受け入れのため切断する。失敗しても継続する。
+        let _ = unsafe { DisconnectNamedPipe(self.handle) };
+        cmd
+    }
+
     /// 受信ループ（ブロッキング）。背景スレッドから呼ぶこと。接続ごとに 1 コマンドを読み取り、
     /// 復元できた [`IpcCommand`] を `on_command` へ渡す。ハンドルはプロセス終了まで解放しない。
     pub fn serve<F: FnMut(IpcCommand)>(&self, mut on_command: F) {
         loop {
-            // クライアント接続を待つ。ERROR_PIPE_CONNECTED は「待つ前に既に接続済み」を意味し成功扱い。
-            // SAFETY: self.handle は acquire() が生成した有効なパイプハンドル。
-            let connected = unsafe { ConnectNamedPipe(self.handle, None) }.is_ok()
-                || unsafe { GetLastError() } == windows::Win32::Foundation::ERROR_PIPE_CONNECTED;
-
-            if connected && let Some(cmd) = read_command(self.handle) {
-                on_command(cmd);
+            match self.accept_one() {
+                Some(cmd) => on_command(cmd),
+                // 未接続の予期しないエラーで即時ループしないよう短く待つ（通常は ConnectNamedPipe が
+                // 接続までブロックするため空振りは稀）。
+                None => std::thread::sleep(std::time::Duration::from_millis(10)),
             }
-
-            // SAFETY: 同上。次の接続受け入れのため切断する。失敗しても継続する。
-            let _ = unsafe { DisconnectNamedPipe(self.handle) };
         }
     }
 }
@@ -200,6 +238,51 @@ pub fn send_command(pipe_name: &str, cmd: &IpcCommand) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::path::PathBuf;
+
+    /// テスト専用のユニークなパイプ名（プロセス ID + サフィックスで衝突回避）。
+    fn test_pipe_name(suffix: &str) -> String {
+        format!(r"\\.\pipe\nextfiler-test-{}-{suffix}", std::process::id())
+    }
+
+    /// 2 回目の `acquire` は Secondary になる（`FILE_FLAG_FIRST_PIPE_INSTANCE` の単一保持）。
+    #[test]
+    fn second_acquire_is_secondary() {
+        let name = test_pipe_name("acq");
+        let _primary = match acquire(&name) {
+            InstanceRole::Primary(s) => s,
+            other => panic!("expected Primary, got {:?}", role_label(&other)),
+        };
+        match acquire(&name) {
+            InstanceRole::Secondary => {}
+            other => panic!("expected Secondary, got {:?}", role_label(&other)),
+        }
+    }
+
+    /// 起動時競合の再現: サーバーが `accept_one` を呼ぶ前にクライアントが接続・書込・close を
+    /// 完了しても、バッファの未読データを取りこぼさず回収する（#487 レビュー P1）。
+    #[test]
+    fn accept_one_reads_command_written_before_wait() {
+        let name = test_pipe_name("race");
+        let server = match acquire(&name) {
+            InstanceRole::Primary(s) => s,
+            other => panic!("expected Primary, got {:?}", role_label(&other)),
+        };
+        let cmd = IpcCommand::ShowFolders(vec![PathBuf::from(r"C:\race\test")]);
+        // accept_one 呼出前に送信を完走させる（send_command は書込後に close する）。
+        send_command(&name, &cmd).expect("client send should succeed");
+        let received = server.accept_one();
+        assert_eq!(received, Some(cmd));
+    }
+
+    fn role_label(r: &InstanceRole) -> &'static str {
+        match r {
+            InstanceRole::Primary(_) => "Primary",
+            InstanceRole::Secondary => "Secondary",
+            InstanceRole::Undetermined => "Undetermined",
+        }
+    }
 
     /// パイプ名がユーザー修飾された正しい接頭辞を持つ。
     #[test]
