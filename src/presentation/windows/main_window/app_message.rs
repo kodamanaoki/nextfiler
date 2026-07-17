@@ -34,7 +34,9 @@ pub enum AppMessage {
     // --- ジョブ / 通知（背景ワーカー → UI, PostMessageW, ペイロード内包）---
     FileOpComplete(CompletePayload),
     FileOpProgress(ProgressPayload),
-    FileOpCancel { job_id: JobId },
+    FileOpCancel {
+        job_id: JobId,
+    },
     ListDirComplete(ListDirCompletion),
     ListDirPartial(ListDirPartial),
     RoleResolved(RoleResolvedPayload),
@@ -43,7 +45,9 @@ pub enum AppMessage {
     VirtualMoveDelete(VirtualMoveDeletePayload),
 
     // --- ローカルフォルダー監視（infra → UI, PostMessageW）---
-    FsChanged { pane_index: usize },
+    FsChanged {
+        pane_index: usize,
+    },
     TreeFsChanged,
 
     // --- 認証（背景 → UI, PostMessageW）。サービス種別 `ServiceType` をペイロードに内包し、
@@ -55,9 +59,23 @@ pub enum AppMessage {
     TokenRefreshFailed(ServiceType, AppError),
 
     // --- 同期メッセージ（SendMessageW）---
-    KeyEvent { vkey: u16 },
-    CloseTab { pane_index: usize, tab_index: usize },
-    TabSelected { pane_index: usize, tab_index: usize },
+    KeyEvent {
+        vkey: u16,
+    },
+    CloseTab {
+        pane_index: usize,
+        tab_index: usize,
+    },
+    TabSelected {
+        pane_index: usize,
+        tab_index: usize,
+    },
+    /// コマンドバーの「…」が押された（#677）。`(x, y)` はメニューを出す画面座標。
+    /// メニューの構築には i18n とコマンド可否が要るため、バーではなく親側で組み立てる。
+    ShowCommandOverflow {
+        x: i32,
+        y: i32,
+    },
 
     // --- 単発 ---
     SyncTree,

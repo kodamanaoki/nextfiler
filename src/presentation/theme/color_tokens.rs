@@ -136,6 +136,9 @@ const TEXT_PRIMARY_LIGHT: u32 = 0xE4000000;
 const TEXT_PRIMARY_DARK: u32 = 0xFFFFFFFF;
 const TEXT_SECONDARY_LIGHT: u32 = 0x9E000000;
 const TEXT_SECONDARY_DARK: u32 = 0xC5FFFFFF;
+/// `TextFillColorDisabled` — 実行不能なコマンドのグリフ／文字（#677）。
+const TEXT_DISABLED_LIGHT: u32 = 0x5C000000;
+const TEXT_DISABLED_DARK: u32 = 0x5DFFFFFF;
 
 /// `SubtleFillColorSecondary` — hover 背景。
 const SUBTLE_SECONDARY_LIGHT: u32 = 0x09000000;
@@ -193,6 +196,8 @@ pub struct ColorTokens {
     pub text_primary: COLORREF,
     /// 補助テキスト。
     pub text_secondary: COLORREF,
+    /// 実行不能な要素のテキスト／グリフ（#677 コマンドバーの無効ボタン）。
+    pub text_disabled: COLORREF,
     /// hover 背景。
     pub subtle_fill_secondary: COLORREF,
     /// pressed 背景。
@@ -309,6 +314,14 @@ impl ColorTokens {
                     TEXT_SECONDARY_DARK
                 } else {
                     TEXT_SECONDARY_LIGHT
+                },
+                layer_rgb,
+            ),
+            text_disabled: composite(
+                if is_dark {
+                    TEXT_DISABLED_DARK
+                } else {
+                    TEXT_DISABLED_LIGHT
                 },
                 layer_rgb,
             ),

@@ -1,12 +1,17 @@
-use super::{WindowState, layout_controller::LayoutController};
+use super::{
+    WindowState, layout_controller::LayoutController, state::FocusedPane,
+    tree_controller::TreeController,
+};
 use crate::application::item_model::{FileItemModel, ItemModel};
 use crate::domain::FileItem;
 use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
-use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation, ListDiff};
+use crate::presentation::components::specs::{AddressBarOperation, ListDiff};
+use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::panels::PanelHost;
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
 pub struct PaneController;
 
@@ -1129,6 +1134,95 @@ impl PaneController {
         if let Some(icons) = &mut state.ui.ui_components.cloud_status_icons {
             icons.update_state(&state.services);
         }
+
+        // Part 2: コマンドバーのボタン可否（#677）。ナビゲーション・ファイル操作の完了など、
+        // 状態が動いた後の再描画点は事実上ここへ集まっているため、可否もここで追随させる。
+        // 選択操作だけはこの経路を通らないので、リストから `ILVN_SELECTION_CHANGED` を受けた
+        // 側でも同じ更新を呼ぶ。
+        Self::update_command_states(state);
+    }
+
+    /// アクティブペインの状態からコマンドバーのボタン可否を更新する（#677）。
+    pub fn update_command_states(state: &mut WindowState) {
+        let context = Self::command_context(state);
+        if let Some(tb) = &mut state.ui.ui_components.toolbar {
+            tb.set_command_context(context);
+        }
+    }
+
+    /// コマンドの実行可否の判定材料を集める。
+    ///
+    /// 「操作対象があるか」は `FileOperationController::get_selected_items` と**同じ規則**で数える。
+    /// あれはフォーカスがツリーにあるときツリーのノードを対象にするので、ここでリストだけを
+    /// 見るとボタンが「押せないのにメニューからは実行できる」状態になる。パスや名前は要らない
+    /// ため、有無の判定だけで済ませる。
+    fn command_context(state: &WindowState) -> CommandContext {
+        let Some(pane) = state
+            .ui
+            .pane_manager
+            .panes
+            .get(state.ui.pane_manager.active_pane_index)
+        else {
+            return CommandContext::default();
+        };
+        let list_view = pane.active_tab().list_view.as_ref();
+
+        let has_target = match state.ui.layout_state.last_focused_pane {
+            FocusedPane::TreeView => {
+                TreeController::get_tree_selected_path_with_name(state).is_some()
+            }
+            // チェック集合が空ならフォーカス行が対象になる（`Pane::get_selected_items`）。
+            FocusedPane::ListView => list_view
+                .is_some_and(|lv| lv.has_any_checked() || lv.get_focused_item_index().is_some()),
+        };
+
+        CommandContext {
+            has_target,
+            has_items: list_view.is_some_and(|lv| lv.get_item_count() > 0),
+            // 新規フォルダーはアクティブペインのカレントへ作るため、その FS の書き込み可否で決まる
+            // （アーカイブ等の読み取り専用 FS では作れない）。移動・削除・名前の変更は対象の
+            // FS 次第でこことは一致しないことがあるため、書き込み可否では絞らない。
+            writable: pane.get_current_fs().as_writable().is_some(),
+            has_parent: pane.get_current_path().parent().is_some(),
+        }
+    }
+
+    /// コマンドバーの「…」オーバーフローメニューを `(x, y)`（画面座標）へ出す（#677）。
+    ///
+    /// 選ばれた項目は `WM_COMMAND` としてメインウィンドウへ送り、メニューバーやコマンド
+    /// パレットと同じディスパッチへ合流させる（`TPM_RETURNCMD` は自動送出しないため）。
+    pub fn show_command_overflow(state: &mut WindowState, window: HWND, x: i32, y: i32) {
+        use crate::presentation::components::menu_builder::MenuBuilder;
+        use crate::presentation::components::toolbar::commands;
+
+        let Some(tb) = &state.ui.ui_components.toolbar else {
+            return;
+        };
+        let items = tb.overflow_items();
+        let Ok(mut menu) = MenuBuilder::new_popup() else {
+            return;
+        };
+        for (id, enabled) in items {
+            let text = commands::display_name(id);
+            menu = if enabled {
+                menu.add_item(id, &text)
+            } else {
+                menu.add_disabled_item(id, &text)
+            };
+        }
+
+        if let Ok(cmd) = menu.show_popup(window, x, y)
+            && cmd != 0
+        {
+            unsafe {
+                SendMessageW(
+                    window,
+                    windows::Win32::UI::WindowsAndMessaging::WM_COMMAND,
+                    Some(WPARAM(cmd & 0xFFFF)),
+                    Some(LPARAM(0)),
+                );
+            }
+        }
     }
 
     /// 指定ペインの現在パスに合わせてローカルフォルダー監視 (#536) を張り替える。
@@ -1857,6 +1951,7 @@ mod tests {
     use super::*;
     use crate::domain::archive_provider::ArchiveFileSystemFactory;
     use crate::presentation::components::pane::Pane;
+    use crate::presentation::components::specs::TreeViewOperation;
     use crate::presentation::theme::Theme;
     use crate::presentation::windows::window_state::UIState;
     use crate::presentation::windows::window_state::layout_state::LayoutState;
@@ -1868,10 +1963,10 @@ mod tests {
     use crate::presentation::windows::window_state::ui_components::UIComponents;
     use crate::tests::mocks::{
         CapturingFileOperationNotifier, MockDialogService, MockFactory, MockFileSystem,
-        MockViewFactory,
+        MockToolbar, MockTreeView, MockViewFactory,
     };
     use std::path::PathBuf;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use windows::Win32::Foundation::HWND;
 
     fn create_test_state() -> WindowState {
@@ -1944,6 +2039,128 @@ mod tests {
                 view_factory,
             },
         }
+    }
+
+    /// ツリーに選択済みノードがあり、リスト側には操作対象が無い状態を作る。
+    /// リストは `create_test_state` の時点で未生成（`list_view` が `None`）なので、
+    /// `has_target` はフォーカスの所在だけで決まる。
+    fn with_selected_tree_node(state: &mut WindowState) -> Arc<Mutex<Vec<CommandContext>>> {
+        let tv = MockTreeView::new(vec![FileItem::new(
+            "test".to_string(),
+            PathBuf::from("C:\\test"),
+            crate::domain::file_system::FileType::Directory,
+            0,
+            None,
+            0,
+        )]);
+        TreeViewOperation::select_node(&tv, 0);
+        state.ui.tree_view_state.view = Some(Box::new(tv));
+        state
+            .ui
+            .tree_view_state
+            .item_map
+            .insert(0, VirtualPath::from_physical(PathBuf::from("C:\\test")));
+
+        let toolbar = MockToolbar::new();
+        let contexts = toolbar.contexts.clone();
+        state.ui.ui_components.toolbar = Some(Box::new(toolbar));
+        contexts
+    }
+
+    /// ツリーへフォーカスが移っただけ（選択は動かない）でも、コマンド可否が
+    /// 「対象はツリーのノード」へ追随すること（#677）。
+    ///
+    /// `has_target` は `last_focused_pane` でツリー/リストを切り替えるため、選択変化の通知
+    /// （`ILVN_COMMAND_TARGET_CHANGED`）だけに頼ると、既に選択済みのノードへフォーカスを
+    /// 移しただけのときに可否が古いまま残る（リストが空ならコピー等がグレーのまま、しかし
+    /// メニュー経由では実行できてしまう）。
+    #[test]
+    fn tree_focus_gain_refreshes_command_states() {
+        let mut state = create_test_state();
+        let contexts = with_selected_tree_node(&mut state);
+
+        // 前提: リストにフォーカスがある間は対象なし（リスト未生成）。
+        state.ui.layout_state.last_focused_pane = FocusedPane::ListView;
+        PaneController::update_command_states(&mut state);
+        assert_eq!(
+            contexts.lock().unwrap().last().map(|c| c.has_target),
+            Some(false),
+            "list focus with no list target means nothing to operate on"
+        );
+
+        // ツリーがフォーカスを得た通知だけを流す（選択は動かさない）。
+        let result = unsafe {
+            crate::presentation::windows::treeview_notify_handler::handle(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                windows::Win32::Foundation::LPARAM(0),
+                std::ptr::null(),
+                crate::presentation::itemviews::item_list_view::ILVN_GOT_FOCUS,
+            )
+        };
+        assert!(
+            result.is_some(),
+            "the tree handler must consume ILVN_GOT_FOCUS"
+        );
+
+        assert_eq!(
+            state.ui.layout_state.last_focused_pane,
+            FocusedPane::TreeView
+        );
+        assert_eq!(
+            contexts.lock().unwrap().last().map(|c| c.has_target),
+            Some(true),
+            "the target is now the selected tree node, so the buttons must come back"
+        );
+    }
+
+    /// ツリーからリストへフォーカスが戻ったら、対象もリスト側の規則へ戻ること（#677）。
+    ///
+    /// リスト側のフォーカス獲得は `PanelHost::url_changed` → `update_status_bar` を経由するため
+    /// 可否は自然に追随する。この経路が失われたら気付けるよう、振る舞いとして固定しておく。
+    #[test]
+    fn list_focus_gain_refreshes_command_states() {
+        let mut state = create_test_state();
+        let contexts = with_selected_tree_node(&mut state);
+
+        state.ui.layout_state.last_focused_pane = FocusedPane::TreeView;
+        PaneController::update_command_states(&mut state);
+        assert_eq!(
+            contexts.lock().unwrap().last().map(|c| c.has_target),
+            Some(true)
+        );
+
+        // リストがフォーカスを得た通知。ツリーの選択は残ったままでも、対象はリストへ移る。
+        // リスト側のハンドラは `idFrom` からペイン番号を引くため、NMHDR を実際に渡す。
+        let mut nmhdr = windows::Win32::UI::Controls::NMHDR {
+            hwndFrom: HWND(std::ptr::null_mut()),
+            idFrom: crate::presentation::constants::id::LIST_VIEW as usize,
+            code: crate::presentation::itemviews::item_list_view::ILVN_GOT_FOCUS,
+        };
+        let lparam = windows::Win32::Foundation::LPARAM(&mut nmhdr as *mut _ as isize);
+        let result = unsafe {
+            crate::presentation::windows::listview_notify_handler::handle(
+                &mut state,
+                HWND(std::ptr::null_mut()),
+                lparam,
+                &nmhdr,
+                crate::presentation::itemviews::item_list_view::ILVN_GOT_FOCUS,
+            )
+        };
+        assert!(
+            result.is_some(),
+            "the list handler must consume ILVN_GOT_FOCUS"
+        );
+
+        assert_eq!(
+            state.ui.layout_state.last_focused_pane,
+            FocusedPane::ListView
+        );
+        assert_eq!(
+            contexts.lock().unwrap().last().map(|c| c.has_target),
+            Some(false),
+            "the target follows the focus back to the (empty) list"
+        );
     }
 
     #[test]

@@ -1,197 +1,437 @@
+//! コマンドバー（#677）。Windows 11 Explorer のコマンドバー相当。
+//!
+//! 素の `BS_PUSHBUTTON` を並べる代わりに、帯そのものを 1 枚の自前描画ウィンドウにする。
+//! 通常時は背景と一体のフラットなアイコン、hover / pressed で角丸バックプレート、
+//! 実行不能なコマンドはグレーアウト、低頻度コマンドは「…」オーバーフローメニューへ。
+//!
+//! **子ウィンドウを持たない**のは見た目のためだけではない。ヘッダー帯へ Mica を広げる
+//! （#822）には、帯を覆う GDI の子コントロールが居ないことが前提になる。ドライブコンボ
+//! （`DriveBar`）だけは機能・位置を維持するため子のまま残している。
+//!
+//! コマンドの実体は [`menu`](crate::presentation::components::menu) の `IDM_*` で、クリックは
+//! `WM_COMMAND(IDM_*)` を親へ送るだけ。メニュー／コマンドパレット（#42）と同じ経路のため、
+//! コマンドバー専用のディスパッチも専用の ID 空間も持たない。
+
 use crate::presentation::components::drive_bar::DriveBar;
 use crate::presentation::components::specs::DriveBarOperation;
-use crate::presentation::glyph_icon::{self, glyph};
-use crate::presentation::theme::ColorTokens;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    BM_SETIMAGE, BS_ICON, BS_PUSHBUTTON, CreateWindowExW, HICON, HMENU, IMAGE_ICON, SendMessageW,
-    WINDOW_STYLE, WS_CHILD, WS_TABSTOP, WS_VISIBLE,
+use crate::presentation::components::tooltip::Tooltip;
+use crate::presentation::constants::layout::{
+    COMMAND_BAR_BUTTON_GAP, COMMAND_BAR_BUTTON_SIZE, COMMAND_BAR_DRIVE_DROPDOWN_HEIGHT,
+    COMMAND_BAR_DRIVE_WIDTH, COMMAND_BAR_ICON_SIZE, COMMAND_BAR_SEPARATOR_HEIGHT,
+    COMMAND_BAR_SEPARATOR_MARGIN,
 };
-use windows::core::{PCWSTR, w};
+use crate::presentation::glyph_icon::{self, glyph};
+use crate::presentation::theme::CommandBarColors;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{HBRUSH, HFONT, InvalidateRect};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
+    GWLP_USERDATA, GetWindowLongPtrW, HICON, IDC_ARROW, LoadCursorW, RegisterClassExW,
+    SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND,
+    WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_SETFOCUS, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
+};
+use windows::core::w;
 
-pub const ID_BTN_COPY: i32 = 1001;
-pub const ID_BTN_MOVE: i32 = 1002;
-pub const ID_BTN_DELETE: i32 = 1003;
-pub const ID_BTN_RENAME: i32 = 1004;
-pub const ID_BTN_MKDIR: i32 = 1005;
-pub const ID_BTN_UP: i32 = 1006;
+pub mod commands;
+mod event_handler;
+mod renderer;
+mod state;
 
-/// ツールバー各ボタンに割り当てる Fluent グリフと窓 ID の対応。
-const BUTTON_GLYPHS: [(u16, i32); 6] = [
-    (glyph::COPY, ID_BTN_COPY),
-    (glyph::MOVE, ID_BTN_MOVE),
-    (glyph::DELETE, ID_BTN_DELETE),
-    (glyph::RENAME, ID_BTN_RENAME),
-    (glyph::NEW_FOLDER, ID_BTN_MKDIR),
-    (glyph::UP, ID_BTN_UP),
-];
+pub use commands::CommandContext;
+use state::{ButtonItem, ButtonLayout, CommandBarState};
+
+/// バーのクライアント座標で、`rect` の中央に `size` 四方の矩形を作る。
+fn centered(rect: RECT, size: i32) -> RECT {
+    let left = rect.left + (rect.right - rect.left - size) / 2;
+    let top = rect.top + (rect.bottom - rect.top - size) / 2;
+    RECT {
+        left,
+        top,
+        right: left + size,
+        bottom: top + size,
+    }
+}
 
 pub struct Toolbar {
-    buttons: Vec<(HWND, i32)>,
-    icons: Vec<HICON>,
+    handle: HWND,
+    state: Box<CommandBarState>,
     drive_bar: Option<DriveBar>,
-    dpi: u32,
-    /// 現在のアイコン描画色（テーマの主要テキスト色）。
-    color: COLORREF,
+    tooltip: Option<Tooltip>,
 }
 
 impl Toolbar {
     pub fn new(parent: HWND, drive_bar_id: i32) -> Result<Self, windows::core::Error> {
-        let mut buttons = Vec::new();
+        let handle = unsafe { Self::create_window(parent)? };
 
-        for (_glyph, id) in BUTTON_GLYPHS {
-            unsafe {
-                if let Ok(handle) = CreateWindowExW(
-                    Default::default(),
-                    w!("BUTTON"),
-                    None,
-                    WS_CHILD
-                        | WS_VISIBLE
-                        | WS_TABSTOP
-                        | WINDOW_STYLE((BS_PUSHBUTTON | BS_ICON) as u32),
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(parent),
-                    Some(HMENU(id as isize as *mut _)),
-                    None,
-                    None,
-                ) {
-                    buttons.push((handle, id));
-                }
-            }
+        let colors = CommandBarColors::default();
+        let mut state = Box::new(CommandBarState {
+            buttons: commands::PRIMARY
+                .iter()
+                .map(|spec| ButtonItem {
+                    id: spec.id,
+                    // 可否が届くまでは無効。押せてしまうより、押せないほうが害が小さい。
+                    enabled: false,
+                    icon: None,
+                    icon_disabled: None,
+                })
+                .collect(),
+            overflow: ButtonItem {
+                id: 0,
+                enabled: true,
+                icon: None,
+                icon_disabled: None,
+            },
+            layouts: Vec::new(),
+            primary_shown: 0,
+            separator: None,
+            hovered: None,
+            pressed: None,
+            focused: None,
+            tracking_mouse: false,
+            context: CommandContext::default(),
+            colors,
+            dpi: 96,
+        });
+
+        unsafe {
+            SetWindowLongPtrW(
+                handle,
+                GWLP_USERDATA,
+                state.as_mut() as *mut CommandBarState as isize,
+            );
         }
 
         let drive_bar = DriveBar::new(parent, drive_bar_id).ok();
+        // ツールは主ボタン + 「…」の 1 個。
+        let tooltip = Tooltip::new(parent, handle, commands::PRIMARY.len() + 1);
 
-        let color = ColorTokens::default().text_primary;
         let mut slf = Self {
-            buttons,
-            icons: Vec::new(),
+            handle,
+            state,
             drive_bar,
-            dpi: 96,
-            color,
+            tooltip,
         };
-
-        // Initial icon load（テーマ確定後 apply_theme_all で正しい色に再描画される）
-        slf.update_icons(96, color);
-
+        // テーマ確定前の暫定描画。確定後に apply_theme で正しい色・DPI へ差し替わる。
+        slf.rebuild_icons();
+        slf.refresh_tooltips();
         Ok(slf)
     }
 
-    /// 各ボタンのアイコンを Fluent グリフから再描画する。DPI とテーマ色の
-    /// いずれが変わっても呼ぶ。
-    pub fn update_icons(&mut self, dpi: u32, color: COLORREF) {
-        self.dpi = dpi;
-        self.color = color;
-        // Destroy old icons
-        for h_icon in self.icons.drain(..) {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(h_icon);
-            }
+    unsafe fn create_window(parent: HWND) -> Result<HWND, windows::core::Error> {
+        unsafe {
+            let h_instance = GetModuleHandleW(None)?;
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(Self::wnd_proc),
+                hInstance: h_instance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                // 全面を WM_PAINT で塗るため背景ブラシは持たない。
+                hbrBackground: HBRUSH(std::ptr::null_mut()),
+                lpszClassName: w!("NextfilerCommandBar"),
+                ..Default::default()
+            };
+            RegisterClassExW(&wc); // 既登録エラーは無視
+
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("NextfilerCommandBar"),
+                w!(""),
+                // WS_CLIPSIBLINGS: ドライブコンボは帯を覆う**兄弟**ウィンドウ（親の子）
+                // なので、これが無いとバーの WM_PAINT がコンボの上を塗ってちらつく。
+                WINDOW_STYLE(
+                    WS_CHILD.0
+                        | WS_VISIBLE.0
+                        | WS_CLIPCHILDREN.0
+                        | WS_CLIPSIBLINGS.0
+                        | WS_TABSTOP.0,
+                ),
+                0,
+                0,
+                100,
+                40,
+                Some(parent),
+                None,
+                Some(h_instance.into()),
+                None,
+            )
         }
+    }
 
-        let icon_size = (24.0 * dpi as f32 / 96.0).round() as i32;
+    unsafe extern "system" fn wnd_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe {
+            let state_ptr = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut CommandBarState;
+            if state_ptr.is_null() {
+                return DefWindowProcW(window, message, wparam, lparam);
+            }
 
-        for (codepoint, id) in BUTTON_GLYPHS {
-            if let Some(h_icon) = glyph_icon::render_hicon(codepoint, icon_size, color) {
-                if let Some((handle, _)) = self.buttons.iter().find(|(_, btn_id)| *btn_id == id) {
-                    unsafe {
-                        SendMessageW(
-                            *handle,
-                            BM_SETIMAGE,
-                            Some(WPARAM(IMAGE_ICON.0 as usize)),
-                            Some(LPARAM(h_icon.0 as isize)),
-                        );
-                    }
+            match message {
+                WM_ERASEBKGND => LRESULT(1),
+                WM_PAINT => renderer::paint(window, &*state_ptr),
+                WM_MOUSEMOVE => event_handler::handle_mouse_move(
+                    &mut *state_ptr,
+                    window,
+                    message,
+                    wparam,
+                    lparam,
+                ),
+                WM_MOUSELEAVE => event_handler::handle_mouse_leave(&mut *state_ptr, window),
+                WM_LBUTTONDOWN => {
+                    event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam)
                 }
-                self.icons.push(h_icon);
+                WM_LBUTTONUP => event_handler::handle_lbutton_up(&mut *state_ptr, window, lparam),
+                WM_GETDLGCODE => event_handler::handle_getdlgcode(),
+                WM_KEYDOWN => {
+                    event_handler::handle_key_down(&mut *state_ptr, window, message, wparam, lparam)
+                }
+                WM_SETFOCUS => event_handler::handle_set_focus(&mut *state_ptr, window),
+                WM_KILLFOCUS => event_handler::handle_kill_focus(&mut *state_ptr, window),
+                _ => DefWindowProcW(window, message, wparam, lparam),
             }
         }
     }
 
-    /// 各ボタンにダークモードのテーマを適用/解除する。ボタン面を暗くして、
-    /// テーマ色（ダーク時は白基調）のアイコンを視認可能にする。
-    pub fn apply_dark_mode(&self, is_dark: bool) {
-        use windows::Win32::Graphics::Gdi::InvalidateRect;
-        use windows::Win32::UI::Controls::SetWindowTheme;
-        for (handle, _) in &self.buttons {
-            crate::presentation::dark_mode::allow_dark_mode_for_window(*handle, is_dark);
-            unsafe {
-                let _ = SetWindowTheme(
-                    *handle,
-                    if is_dark {
-                        w!("DarkMode_Explorer")
-                    } else {
-                        PCWSTR::null()
-                    },
-                    PCWSTR::null(),
-                );
-                let _ = InvalidateRect(Some(*handle), None, true);
-            }
-        }
+    pub fn get_handle(&self) -> HWND {
+        self.handle
     }
 
     pub fn get_drive_bar(&self) -> Option<&DriveBar> {
         self.drive_bar.as_ref()
     }
 
-    pub fn resize(&mut self, x: i32, y: i32, _width: i32, height: i32) {
-        let button_count = self.buttons.len() as i32;
-        if button_count == 0 {
-            return;
-        }
+    fn scale(&self, px: i32) -> i32 {
+        px * self.state.dpi as i32 / 96
+    }
 
-        let gap = (4.0 * self.dpi as f32 / 96.0) as i32;
-        // ボタンのサイズは、ツールバー領域（height）に収まる最大サイズとする
-        let actual_btn_size = height;
-
-        // 【修正】個別の中央計算を廃止し、引数の y をそのまま使用（上端揃え）
-        let content_y = y;
-
-        let drive_bar_width = (200.0 * self.dpi as f32 / 96.0) as i32;
-        if let Some(db) = &self.drive_bar {
-            // ドロップダウンの高さもボタン（ツールバー全高）に合わせる
-            let db_item_height = actual_btn_size;
-            db.set_item_height(-1, db_item_height);
-
-            // 【微調整】ドロップダウンをボタン群に対して視覚的に中央揃え（擬似的）に見せるため、4px 下にオフセット
-            let db_offset_y = content_y + (4.0 * self.dpi as f32 / 96.0) as i32;
-
-            // DriveBar uses CBS_DROPDOWNLIST, so height includes dropdown.
-            let dropdown_height = (200.0 * self.dpi as f32 / 96.0) as i32;
-            db.resize(x, db_offset_y, drive_bar_width, dropdown_height);
-        }
-
-        let mut current_x = x + drive_bar_width + gap;
-
-        for (handle, _id) in &self.buttons {
-            unsafe {
-                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                    *handle,
-                    None,
-                    current_x,
-                    content_y,
-                    actual_btn_size,
-                    actual_btn_size,
-                    windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
-                );
-            }
-            current_x += actual_btn_size + gap;
+    fn invalidate(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.handle), None, false);
         }
     }
 
-    pub fn set_font(&self, h_font: windows::Win32::Graphics::Gdi::HFONT) {
+    /// 現在のテーマ色・DPI で全ボタンのグリフを描き直す。有効時・無効時の 2 色分を持つ。
+    fn rebuild_icons(&mut self) {
+        let icon_px = self.scale(COMMAND_BAR_ICON_SIZE);
+        let (normal, disabled) = (self.state.colors.icon, self.state.colors.icon_disabled);
+
+        for (item, spec) in self.state.buttons.iter_mut().zip(commands::PRIMARY) {
+            replace_icon(&mut item.icon, spec.glyph, icon_px, normal);
+            replace_icon(&mut item.icon_disabled, spec.glyph, icon_px, disabled);
+        }
+        replace_icon(&mut self.state.overflow.icon, glyph::MORE, icon_px, normal);
+        replace_icon(
+            &mut self.state.overflow.icon_disabled,
+            glyph::MORE,
+            icon_px,
+            disabled,
+        );
+    }
+
+    /// 配色・DPI・フォントを反映する。DPI 変更とテーマ切替の双方から呼ばれる。
+    pub fn apply_theme(&mut self, colors: CommandBarColors, dpi: u32, font: HFONT) {
+        self.state.colors = colors;
+        self.state.dpi = dpi;
+        self.rebuild_icons();
         if let Some(db) = &self.drive_bar {
-            db.apply_font(h_font);
+            db.apply_font(font);
+        }
+        // 言語切替でもツールチップ文言が変わるため、ここで一緒に張り替える。
+        self.refresh_tooltips();
+        self.invalidate();
+    }
+
+    /// コマンドの実行可否を更新する。変化が無ければ再描画しない。
+    pub fn set_command_context(&mut self, context: CommandContext) {
+        if self.state.context == context {
+            return;
+        }
+        self.state.context = context;
+        for item in &mut self.state.buttons {
+            item.enabled = commands::is_enabled(item.id, &context);
+        }
+        // 無効になったボタンに hover / 押下 / フォーカスを残さない（押しても何も起きない
+        // ボタンがフォーカス枠を持ったままになる）。
+        self.state.hovered = self.state.hovered.filter(|&i| self.state.enabled_at(i));
+        self.state.pressed = self.state.pressed.filter(|&i| self.state.enabled_at(i));
+        self.state.focused = self.state.focused.filter(|&i| self.state.enabled_at(i));
+
+        self.invalidate();
+    }
+
+    /// 「…」に載せるコマンドのうち、現在の文脈で実行可能なものを返す（`(id, 有効)` の順序付き）。
+    /// メニューの構築（i18n 文言・可否）は親側が行うため、可否だけを渡す。
+    pub fn overflow_items(&self) -> Vec<(usize, bool)> {
+        commands::OVERFLOW
+            .iter()
+            .map(|spec| (spec.id, commands::is_enabled(spec.id, &self.state.context)))
+            .collect()
+    }
+
+    pub fn resize(&mut self, x: i32, y: i32, width: i32, height: i32) {
+        let btn = self.scale(COMMAND_BAR_BUTTON_SIZE).min(height);
+        let gap = self.scale(COMMAND_BAR_BUTTON_GAP);
+        let icon_px = self.scale(COMMAND_BAR_ICON_SIZE);
+        let drive_width = self.scale(COMMAND_BAR_DRIVE_WIDTH);
+
+        // バー自体は帯全体を占める（親の地と同色で塗るため、余白も自分で持って構わない）。
+        unsafe {
+            let _ = SetWindowPos(self.handle, None, x, y, width, height, SWP_NOZORDER);
+        }
+
+        // ドライブコンボだけは子ウィンドウのまま。バーの外（親の座標系）に置く。
+        if let Some(db) = &self.drive_bar {
+            db.set_item_height(-1, btn);
+            let dropdown_height = self.scale(COMMAND_BAR_DRIVE_DROPDOWN_HEIGHT);
+            // コンボの高さはボタンと揃え、帯の中で縦中央に置く。
+            db.resize(x, y + (height - btn) / 2, drive_width, dropdown_height);
+        }
+
+        self.recompute_layout(drive_width + gap, width, height, btn, gap, icon_px);
+        self.refresh_tooltips();
+        self.invalidate();
+    }
+
+    /// ボタン・区切り線の配置を計算する。バーのクライアント座標で組み立てる。
+    ///
+    /// 並びは `[ドライブコンボの右] 主ボタン… | 「…」`。区切り線と「…」を置く幅が無ければ、
+    /// 入るところまでのボタンだけを配置する（はみ出して描くよりは落とす）。
+    fn recompute_layout(
+        &mut self,
+        start_x: i32,
+        width: i32,
+        height: i32,
+        btn: i32,
+        gap: i32,
+        icon_px: i32,
+    ) {
+        self.state.layouts.clear();
+        self.state.separator = None;
+        self.state.primary_shown = 0;
+
+        let top = (height - btn) / 2;
+        let sep_margin = self.scale(COMMAND_BAR_SEPARATOR_MARGIN);
+        let sep_height = self.scale(COMMAND_BAR_SEPARATOR_HEIGHT);
+        // 主ボタンの右に「区切り線 + 「…」」を必ず置けるよう、その分の幅を先に確保する。
+        let reserved = sep_margin * 2 + 1 + btn;
+
+        let mut cursor = start_x;
+        let push = |state: &mut CommandBarState, left: i32| {
+            let rect = RECT {
+                left,
+                top,
+                right: left + btn,
+                bottom: top + btn,
+            };
+            state.layouts.push(ButtonLayout {
+                rect,
+                icon_rect: centered(rect, icon_px),
+            });
+        };
+
+        for _ in 0..self.state.buttons.len() {
+            if cursor + btn + reserved > width {
+                break;
+            }
+            push(&mut self.state, cursor);
+            cursor += btn + gap;
+        }
+        self.state.primary_shown = self.state.layouts.len();
+
+        // 主ボタンが 1 個も入らないほど狭ければ「…」も置かない。
+        if self.state.layouts.is_empty() {
+            return;
+        }
+
+        let sep_x = cursor - gap + sep_margin;
+        self.state.separator = Some(RECT {
+            left: sep_x,
+            top: top + (btn - sep_height) / 2,
+            right: sep_x + 1,
+            bottom: top + (btn - sep_height) / 2 + sep_height,
+        });
+
+        push(&mut self.state, sep_x + 1 + sep_margin);
+    }
+
+    /// ツールチップの当たり矩形と文言を現在のレイアウトへ合わせる。
+    ///
+    /// ツールはバー自身（`TTF_SUBCLASS` の `hwnd`）へ紐づけているため、矩形は**バーの
+    /// クライアント座標**で渡す。親の座標へ換算してはいけない。
+    ///
+    /// 幅が足りず落としたボタンのツールは、矩形を空にして当たらなくする（前回の矩形が
+    /// 残ると、そこに居ない ボタンのツールチップが出る）。
+    fn refresh_tooltips(&mut self) {
+        let Some(tooltip) = &mut self.tooltip else {
+            return;
+        };
+        let shown = self.state.primary_shown;
+        // ツールは「主ボタン全部 + 「…」」ぶん登録済み。表示中のものへ順に割り当てる。
+        for i in 0..commands::PRIMARY.len() + 1 {
+            // 「…」のツールは登録順の末尾に固定し、配置は現在の末尾から取る。
+            let (layout_index, is_overflow) = if i == commands::PRIMARY.len() {
+                (shown, true)
+            } else {
+                (i, false)
+            };
+            let rect = self
+                .state
+                .layouts
+                .get(layout_index)
+                .filter(|_| is_overflow || i < shown)
+                .map(|l| l.rect)
+                .unwrap_or_default();
+            let text = tooltip_text(i, commands::PRIMARY.len());
+            tooltip.set_tool(i, rect, &text);
         }
     }
 }
 
+/// ボタン `index` のツールチップ文言。ショートカットがあるコマンドは併記する。
+///
+/// キーは実行時に決まるため、リテラルを要求する `fl!` ではなく [`tr`](crate::infrastructure::i18n::tr)
+/// で解決する（コマンドパレットの表示名と同じ経路）。
+fn tooltip_text(index: usize, primary_count: usize) -> String {
+    use crate::infrastructure::i18n::tr;
+
+    if index == primary_count {
+        return crate::fl!("cmd-overflow");
+    }
+    let Some(spec) = commands::PRIMARY.get(index) else {
+        return String::new();
+    };
+    let name = tr(spec.name_key);
+    match spec.accel_key {
+        Some(key) => format!("{name} ({})", tr(key)),
+        None => name,
+    }
+}
+
+/// `slot` のアイコンを描き直す。古いアイコンは破棄する。
+fn replace_icon(
+    slot: &mut Option<HICON>,
+    codepoint: u16,
+    size: i32,
+    color: windows::Win32::Foundation::COLORREF,
+) {
+    if let Some(old) = slot.take() {
+        unsafe {
+            let _ = DestroyIcon(old);
+        }
+    }
+    *slot = glyph_icon::render_hicon(codepoint, size, color);
+}
+
 impl super::specs::ToolbarOperation for Toolbar {
-    fn get_buttons(&self) -> &[(HWND, i32)] {
-        &self.buttons
+    fn get_handle(&self) -> HWND {
+        self.handle
     }
 
     fn get_drive_bar(&self) -> Option<&dyn super::specs::DriveBarOperation> {
@@ -204,22 +444,266 @@ impl super::specs::ToolbarOperation for Toolbar {
         self.resize(x, y, width, height);
     }
 
-    fn set_font(&self, font: windows::Win32::Graphics::Gdi::HFONT) {
-        self.set_font(font);
+    fn apply_theme(&mut self, colors: CommandBarColors, dpi: u32, font: HFONT) {
+        self.apply_theme(colors, dpi, font);
     }
 
-    fn update_icons(&mut self, dpi: u32, color: COLORREF) {
-        self.update_icons(dpi, color);
+    fn set_command_context(&mut self, context: CommandContext) {
+        self.set_command_context(context);
+    }
+
+    fn overflow_items(&self) -> Vec<(usize, bool)> {
+        self.overflow_items()
     }
 }
 
 impl Drop for Toolbar {
     fn drop(&mut self) {
-        for h_icon in &self.icons {
-            unsafe {
-                use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
-                _ = DestroyIcon(*h_icon);
+        // ウィンドウ破棄後に dangling pointer が読まれないよう先に切る。
+        unsafe {
+            SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
+        }
+        for item in self
+            .state
+            .buttons
+            .iter_mut()
+            .chain(std::iter::once(&mut self.state.overflow))
+        {
+            for slot in [&mut item.icon, &mut item.icon_disabled] {
+                if let Some(icon) = slot.take() {
+                    unsafe {
+                        let _ = DestroyIcon(icon);
+                    }
+                }
             }
         }
+        unsafe {
+            if !self.handle.0.is_null() {
+                let _ = DestroyWindow(self.handle);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// HWND を必要としないダミーの Toolbar を組み立てる。レイアウト計算だけを検証する。
+    fn make_toolbar(dpi: u32) -> Toolbar {
+        Toolbar {
+            handle: HWND(std::ptr::null_mut()),
+            drive_bar: None,
+            tooltip: None,
+            state: Box::new(CommandBarState {
+                buttons: commands::PRIMARY
+                    .iter()
+                    .map(|spec| ButtonItem {
+                        id: spec.id,
+                        enabled: true,
+                        icon: None,
+                        icon_disabled: None,
+                    })
+                    .collect(),
+                overflow: ButtonItem {
+                    id: 0,
+                    enabled: true,
+                    icon: None,
+                    icon_disabled: None,
+                },
+                layouts: Vec::new(),
+                primary_shown: 0,
+                separator: None,
+                hovered: None,
+                pressed: None,
+                focused: None,
+                tracking_mouse: false,
+                context: CommandContext::default(),
+                colors: CommandBarColors::default(),
+                dpi,
+            }),
+        }
+    }
+
+    /// 実レイアウトと同じ引数で recompute_layout を呼ぶ（resize は HWND を触るため使えない）。
+    fn layout(tb: &mut Toolbar, width: i32, height: i32) {
+        let btn = tb.scale(COMMAND_BAR_BUTTON_SIZE).min(height);
+        let gap = tb.scale(COMMAND_BAR_BUTTON_GAP);
+        let icon = tb.scale(COMMAND_BAR_ICON_SIZE);
+        let start = tb.scale(COMMAND_BAR_DRIVE_WIDTH) + gap;
+        tb.recompute_layout(start, width, height, btn, gap, icon);
+    }
+
+    #[test]
+    fn lays_out_every_button_plus_overflow_when_wide() {
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, 800, 36);
+
+        // 主ボタン全部 + 「…」
+        assert_eq!(tb.state.layouts.len(), commands::PRIMARY.len() + 1);
+        assert!(tb.state.separator.is_some());
+        assert_eq!(tb.state.overflow_index(), commands::PRIMARY.len());
+    }
+
+    #[test]
+    fn buttons_start_right_of_the_drive_combo() {
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, 800, 36);
+        assert_eq!(
+            tb.state.layouts[0].rect.left,
+            COMMAND_BAR_DRIVE_WIDTH + COMMAND_BAR_BUTTON_GAP
+        );
+    }
+
+    #[test]
+    fn buttons_are_evenly_spaced_and_square() {
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, 800, 36);
+        for w in tb
+            .state
+            .layouts
+            .windows(2)
+            .take(commands::PRIMARY.len() - 1)
+        {
+            assert_eq!(
+                w[1].rect.left - w[0].rect.left,
+                COMMAND_BAR_BUTTON_SIZE + COMMAND_BAR_BUTTON_GAP
+            );
+        }
+        for l in &tb.state.layouts {
+            assert_eq!(l.rect.right - l.rect.left, COMMAND_BAR_BUTTON_SIZE);
+            assert_eq!(l.rect.bottom - l.rect.top, COMMAND_BAR_BUTTON_SIZE);
+        }
+    }
+
+    #[test]
+    fn separator_sits_between_last_button_and_overflow() {
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, 800, 36);
+        let sep = tb.state.separator.expect("separator");
+        let last_primary = tb.state.layouts[commands::PRIMARY.len() - 1].rect;
+        let overflow = tb.state.layouts[tb.state.overflow_index()].rect;
+
+        assert!(
+            sep.left >= last_primary.right,
+            "separator must follow the buttons"
+        );
+        assert!(
+            sep.right <= overflow.left,
+            "separator must precede the overflow button"
+        );
+        assert_eq!(sep.right - sep.left, 1, "separator is a hairline");
+        assert_eq!(sep.bottom - sep.top, COMMAND_BAR_SEPARATOR_HEIGHT);
+    }
+
+    #[test]
+    fn icon_is_centered_in_the_button() {
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, 800, 36);
+        let l = tb.state.layouts[0];
+        assert_eq!(l.icon_rect.right - l.icon_rect.left, COMMAND_BAR_ICON_SIZE);
+        assert_eq!(
+            l.icon_rect.left - l.rect.left,
+            l.rect.right - l.icon_rect.right,
+            "left and right margins must match"
+        );
+        assert_eq!(
+            l.icon_rect.top - l.rect.top,
+            l.rect.bottom - l.icon_rect.bottom,
+            "top and bottom margins must match"
+        );
+    }
+
+    #[test]
+    fn buttons_are_vertically_centered_in_the_bar() {
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, 800, 36);
+        let l = tb.state.layouts[0];
+        assert_eq!(l.rect.top, (36 - COMMAND_BAR_BUTTON_SIZE) / 2);
+    }
+
+    #[test]
+    fn layout_scales_with_dpi() {
+        let mut tb96 = make_toolbar(96);
+        layout(&mut tb96, 1600, 36);
+        let mut tb192 = make_toolbar(192);
+        layout(&mut tb192, 1600, 72);
+
+        assert_eq!(tb192.state.layouts.len(), tb96.state.layouts.len());
+        assert_eq!(
+            tb192.state.layouts[0].rect.left,
+            tb96.state.layouts[0].rect.left * 2,
+            "200% DPI doubles the offsets"
+        );
+        assert_eq!(
+            tb192.state.layouts[0].rect.right - tb192.state.layouts[0].rect.left,
+            (tb96.state.layouts[0].rect.right - tb96.state.layouts[0].rect.left) * 2
+        );
+    }
+
+    #[test]
+    fn narrow_bar_drops_buttons_but_keeps_the_overflow() {
+        let mut tb = make_toolbar(96);
+        // ドライブコンボ + ボタン 2 個 + 区切り + 「…」がぎりぎり入る程度の幅。
+        layout(&mut tb, COMMAND_BAR_DRIVE_WIDTH + 130, 36);
+
+        let count = tb.state.layouts.len();
+        assert!(count >= 2, "at least one button and the overflow fit");
+        assert!(count < commands::PRIMARY.len() + 1, "not everything fits");
+        // 「…」は必ず最後に残り、バーの外へはみ出さない。
+        assert!(tb.state.separator.is_some());
+        assert!(tb.state.layouts[count - 1].rect.right <= COMMAND_BAR_DRIVE_WIDTH + 130);
+    }
+
+    #[test]
+    fn overflow_index_follows_the_buttons_actually_shown() {
+        // ボタンを落とした幅でも、「…」の位置は最後に並べた配置と一致していなければ
+        // ならない。`buttons.len()` を使うと、落とした分だけ「…」のクリックが
+        // 別コマンド（名前の変更）へずれる。
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, COMMAND_BAR_DRIVE_WIDTH + 130, 36);
+
+        let overflow_index = tb.state.overflow_index();
+        assert_eq!(
+            overflow_index,
+            tb.state.layouts.len() - 1,
+            "the overflow is the last laid-out slot"
+        );
+        assert!(
+            overflow_index < commands::PRIMARY.len(),
+            "this width must actually drop a button, or the test proves nothing"
+        );
+        // 「…」の配置に対応する実体が overflow であること（主ボタンではない）。
+        let button = tb.state.button_at(overflow_index).expect("overflow item");
+        assert!(!tb.state.buttons.iter().any(|b| std::ptr::eq(b, button)));
+    }
+
+    #[test]
+    fn overflow_index_matches_the_last_slot_when_everything_fits() {
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, 800, 36);
+        assert_eq!(tb.state.overflow_index(), commands::PRIMARY.len());
+        assert_eq!(tb.state.overflow_index(), tb.state.layouts.len() - 1);
+    }
+
+    #[test]
+    fn zero_width_lays_out_nothing() {
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, 0, 36);
+        assert!(tb.state.layouts.is_empty());
+        assert!(tb.state.separator.is_none());
+    }
+
+    #[test]
+    fn button_shrinks_to_fit_a_short_bar() {
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, 800, 20);
+        let l = tb.state.layouts[0];
+        assert_eq!(
+            l.rect.bottom - l.rect.top,
+            20,
+            "button is capped by the bar height"
+        );
+        assert_eq!(l.rect.top, 0);
     }
 }

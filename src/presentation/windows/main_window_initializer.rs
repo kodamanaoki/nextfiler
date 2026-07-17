@@ -435,7 +435,7 @@ impl MainWindowInitializer {
                 // Initial selection based on current path (C:\)
                 db.set_cur_sel(0);
             }
-            state.ui.ui_components.toolbar = Some(tb);
+            state.ui.ui_components.toolbar = Some(Box::new(tb));
         }
         if let Ok(sb) = status_bar {
             sb.set_parts(&[-1]);

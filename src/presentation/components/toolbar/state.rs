@@ -1,0 +1,80 @@
+//! コマンドバー（#677）のウィンドウ状態。
+
+use super::commands::CommandContext;
+use crate::presentation::theme::CommandBarColors;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::UI::WindowsAndMessaging::HICON;
+
+/// 帯に置かれる 1 個のボタンの実体。
+pub(crate) struct ButtonItem {
+    /// `menu::IDM_*`。クリックで `WM_COMMAND(id)` として送る。
+    pub(crate) id: usize,
+    /// 実行可能か。false ならグレーアウトし、クリックを無視する。
+    pub(crate) enabled: bool,
+    /// 現在のテーマ色・DPI で描いたグリフ（有効時）。
+    pub(crate) icon: Option<HICON>,
+    /// 同上（無効時）。有効・無効で色が違うため 2 枚持つ。
+    pub(crate) icon_disabled: Option<HICON>,
+}
+
+/// ボタン 1 個の配置。すべてバーのクライアント座標。
+///
+/// `RECT` が `Eq` を実装しないため `PartialEq` のみ導出する。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ButtonLayout {
+    /// バックプレートとヒットテストの矩形。
+    pub(crate) rect: RECT,
+    /// グリフを描くキャンバス矩形（`rect` の中央）。
+    pub(crate) icon_rect: RECT,
+}
+
+/// ウィンドウプロシージャが `GWLP_USERDATA` 経由で触る可変状態。
+pub(crate) struct CommandBarState {
+    /// 主ボタン（[`commands::PRIMARY`](super::commands::PRIMARY) と同順）。
+    pub(crate) buttons: Vec<ButtonItem>,
+    /// 「…」オーバーフローボタン。常に 1 個で、常に有効。
+    pub(crate) overflow: ButtonItem,
+    /// 実際に帯へ並べた配置。先頭から `primary_shown` 個が `buttons` に対応し、その次
+    /// （＝末尾）が `overflow` の配置。幅が足りないときは `primary_shown < buttons.len()` になる。
+    pub(crate) layouts: Vec<ButtonLayout>,
+    /// `layouts` の先頭のうち、`buttons` へ対応づく個数。`overflow` の位置でもある。
+    pub(crate) primary_shown: usize,
+    /// 区切り線（主ボタン群と「…」の間）。幅が足りず描けないときは `None`。
+    pub(crate) separator: Option<RECT>,
+    /// hover 中のボタン（`layouts` のインデックス）。
+    pub(crate) hovered: Option<usize>,
+    /// 押下中のボタン（`layouts` のインデックス）。
+    pub(crate) pressed: Option<usize>,
+    /// キーボードフォーカス中のボタン（`layouts` のインデックス）。フォーカスが無いバーでは `None`。
+    pub(crate) focused: Option<usize>,
+    /// `TrackMouseEvent(TME_LEAVE)` を購読済みか。`WM_MOUSELEAVE` 受信で解除される。
+    pub(crate) tracking_mouse: bool,
+    /// 最後に反映したコマンド可否の文脈。同じなら再描画しない。
+    pub(crate) context: CommandContext,
+    pub(crate) colors: CommandBarColors,
+    pub(crate) dpi: u32,
+}
+
+impl CommandBarState {
+    /// `layouts` のうち「…」ボタンのインデックス。
+    ///
+    /// **並べた個数**（`primary_shown`）であって `buttons.len()` ではない。幅が足りず主ボタンを
+    /// 落としたとき、両者はずれる。
+    pub(crate) fn overflow_index(&self) -> usize {
+        self.primary_shown
+    }
+
+    /// `index` のボタン実体を返す。`overflow_index()` なら「…」。
+    pub(crate) fn button_at(&self, index: usize) -> Option<&ButtonItem> {
+        if index == self.overflow_index() {
+            Some(&self.overflow)
+        } else {
+            self.buttons.get(index)
+        }
+    }
+
+    /// 有効なボタンだけを対象にしたヒットテスト。無効ボタンは hover も押下もしない。
+    pub(crate) fn enabled_at(&self, index: usize) -> bool {
+        self.button_at(index).is_some_and(|b| b.enabled)
+    }
+}

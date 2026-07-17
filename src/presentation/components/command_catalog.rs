@@ -37,6 +37,11 @@ pub const COMMANDS: &[CommandEntry] = &[
         aliases: &["properties", "property", "prop"],
     },
     CommandEntry {
+        id: menu::IDM_NAV_UP,
+        name_key: "cmd-nav-up",
+        aliases: &["up", "parent", "back"],
+    },
+    CommandEntry {
         id: menu::IDM_FILE_EXIT,
         name_key: "cmd-file-exit",
         aliases: &["exit", "quit"],

@@ -154,6 +154,13 @@ pub const ILVN_TREE_SELECTION_CHANGED: u32 = 0x1B07;
 /// 現在の展開状態へ再追従させる（折りたたまれたノードの監視を停止する）。
 pub const ILVN_TREE_EXPANSION_CHANGED: u32 = 0x1B08;
 
+/// コマンドの操作対象が変わった（#677）。親はコマンドバーのボタン可否を更新する。
+///
+/// 「選択が変わるたび」ではなく「`Pane::get_selected_items` が拾う対象の**有無**が変わった
+/// とき」だけ送る。判定材料は毎メッセージ後に [`ViewState`] から導出して前回と比べるため、
+/// 選択を変える経路が増えても通知漏れは起きない（送出側で覚える状態を持たない）。
+pub const ILVN_COMMAND_TARGET_CHANGED: u32 = 0x1B0B;
+
 /// 内部 D&D（#587）。ソースビューでドロップが確定した。親は通知元（`idFrom`）のビューから
 /// [`ItemListView::take_pending_drop`] で確定情報（宛先ビュー/座標/操作種別）を引き取り、
 /// 選択アイテム群を解決して転送（`submit_transfer`）へ合流する。
@@ -447,6 +454,31 @@ struct ViewState {
     hot_index: Option<usize>,
     /// `TrackMouseEvent(TME_LEAVE)` を購読済みか。`WM_MOUSELEAVE` 受信で解除される（#731）。
     mouse_tracking: bool,
+    /// 最後に親へ通知したコマンド対象の要約（#677）。[`command_target_summary`] の戻り値。
+    last_command_target: CommandTargetSummary,
+}
+
+/// コマンドバーのボタン可否に効く、選択状態の要約（#677）。
+///
+/// 選択集合そのものではなく「対象があるか」「一覧が空か」だけを持つ。これが変わったときに
+/// 限って `ILVN_COMMAND_TARGET_CHANGED` を送るため、10 万件の選択でも比較は O(1) で済む。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CommandTargetSummary {
+    /// チェック済みが 1 件以上ある。
+    has_checked: bool,
+    /// フォーカス行がある。
+    has_focus: bool,
+    /// 一覧に項目がある。
+    has_items: bool,
+}
+
+/// 現在の選択状態からコマンド対象の要約を導出する。
+fn command_target_summary(state: &ViewState) -> CommandTargetSummary {
+    CommandTargetSummary {
+        has_checked: state.selection.has_any_checked(),
+        has_focus: state.selection.current().is_some(),
+        has_items: state.selection.count() > 0,
+    }
 }
 
 /// 即時フィルタ中の選択状態を安定 ID で保持するバックアップ（#642）。
@@ -658,6 +690,7 @@ impl ItemListView {
             filter_sel_backup: None,
             hot_index: None,
             mouse_tracking: false,
+            last_command_target: CommandTargetSummary::default(),
         });
 
         // WS_BORDER でリスト外周に枠線を描く（ネイティブ ListView と同じ。2 ペイン時の
@@ -2176,7 +2209,43 @@ fn update_scrollbar(hwnd: HWND, state: &ViewState) {
     }
 }
 
+/// ウィンドウプロシージャ本体。
+///
+/// メッセージ処理そのものは [`dispatch`] が行い、ここでは処理後にコマンド対象の変化を
+/// 見て親へ通知する（#677）。選択を変えうるメッセージは クリック・キー・全選択など多岐に
+/// わたるため、個々のハンドラへ通知を書き足すのではなく、出口 1 箇所で差分を見る。
 unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let result = unsafe { dispatch(hwnd, msg, wparam, lparam) };
+    unsafe { notify_command_target_if_changed(hwnd) };
+    result
+}
+
+/// コマンド対象の要約が前回通知時から変わっていれば `ILVN_COMMAND_TARGET_CHANGED` を送る。
+///
+/// `notify_parent` は親へ同期送信し、親はその中でこのビューを読み返す（可否の再計算）。
+/// `ViewState` の借用を先に閉じてから通知するのはそのため。
+unsafe fn notify_command_target_if_changed(hwnd: HWND) {
+    let summary = {
+        let Some(state) = (unsafe { state_mut(hwnd) }) else {
+            return;
+        };
+        let summary = command_target_summary(state);
+        if state.last_command_target == summary {
+            return;
+        }
+        state.last_command_target = summary;
+        summary
+    };
+    let _ = summary;
+    notify_parent(hwnd, ctrl_id_of(hwnd), ILVN_COMMAND_TARGET_CHANGED);
+}
+
+unsafe extern "system" fn dispatch(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,

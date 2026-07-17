@@ -4,12 +4,13 @@ use crate::presentation::components::specs::{
     AddressBarOperation, DriveBarOperation, ListViewOperation, StatusBarOperation,
     TabControlOperation, ToolbarOperation, TreeViewOperation,
 };
+use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::components::view_factory::ViewFactory;
 use crate::presentation::theme::Theme;
 use std::cell::RefCell;
 use std::ptr::null_mut;
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{COLORREF, HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 
@@ -435,17 +436,40 @@ impl StatusBarOperation for MockStatusBar {
     fn apply_font(&self, _: HFONT) {}
 }
 
-pub struct MockToolbar;
+/// コマンドバー（#677）のモック。反映されたコマンド可否を記録し、フォーカス遷移などで
+/// 可否が追随することを検証できるようにする。
+#[derive(Default)]
+pub struct MockToolbar {
+    /// `set_command_context` に渡された文脈を受け取った順に保持する。
+    pub contexts: Arc<Mutex<Vec<CommandContext>>>,
+}
+
+impl MockToolbar {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 最後に反映されたコマンド可否。一度も更新されていなければ `None`。
+    pub fn last_context(&self) -> Option<CommandContext> {
+        self.contexts.lock().unwrap().last().copied()
+    }
+}
+
 impl ToolbarOperation for MockToolbar {
-    fn get_buttons(&self) -> &[(HWND, i32)] {
-        &[]
+    fn get_handle(&self) -> HWND {
+        HWND(std::ptr::null_mut())
     }
     fn get_drive_bar(&self) -> Option<&dyn DriveBarOperation> {
         None
     }
     fn resize(&mut self, _: i32, _: i32, _: i32, _: i32) {}
-    fn set_font(&self, _: HFONT) {}
-    fn update_icons(&mut self, _: u32, _: COLORREF) {}
+    fn apply_theme(&mut self, _: crate::presentation::theme::CommandBarColors, _: u32, _: HFONT) {}
+    fn set_command_context(&mut self, context: CommandContext) {
+        self.contexts.lock().unwrap().push(context);
+    }
+    fn overflow_items(&self) -> Vec<(usize, bool)> {
+        Vec::new()
+    }
 }
 
 pub struct MockViewFactory;

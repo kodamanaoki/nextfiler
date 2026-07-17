@@ -1,6 +1,6 @@
 use crate::domain::auth::ServiceType;
 use crate::presentation::components::omnibar::OmnibarMode;
-use crate::presentation::components::specs::{AddressBarOperation, DriveBarOperation};
+use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::windows::window_state::{
     OmnibarController, WindowState, pane_controller::PaneController,
     search_controller::SearchController,

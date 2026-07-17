@@ -1,5 +1,4 @@
 use crate::presentation::components::menu;
-use crate::presentation::components::toolbar;
 use crate::presentation::keyboard::constants::{KEY_C, KEY_K, KEY_M};
 use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
 use crate::presentation::windows::window_state::{
@@ -16,30 +15,43 @@ impl FileOpsHandler {
     pub fn handle(window: HWND, state: &mut WindowState, id: u32) -> Option<LRESULT> {
         let id_val = id as usize;
 
-        if id_val == menu::IDM_DIR_NEW || id_val == toolbar::ID_BTN_MKDIR as usize {
+        if id_val == menu::IDM_DIR_NEW {
             send_app_message(window, AppMessage::KeyEvent { vkey: KEY_K });
             return Some(LRESULT(0));
         }
 
-        if id_val == menu::IDM_EDIT_COPY || id_val == toolbar::ID_BTN_COPY as usize {
+        if id_val == menu::IDM_EDIT_COPY {
             send_app_message(window, AppMessage::KeyEvent { vkey: KEY_C });
             return Some(LRESULT(0));
         }
-        if id_val == menu::IDM_EDIT_MOVE
-            || id_val == toolbar::ID_BTN_MOVE as usize
-            || id_val == menu::IDM_EDIT_CUT
-        {
+        if id_val == menu::IDM_EDIT_MOVE || id_val == menu::IDM_EDIT_CUT {
             send_app_message(window, AppMessage::KeyEvent { vkey: KEY_M });
             return Some(LRESULT(0));
         }
 
-        if id_val == menu::IDM_EDIT_DELETE || id_val == toolbar::ID_BTN_DELETE as usize {
+        if id_val == menu::IDM_EDIT_DELETE {
             send_app_message(window, AppMessage::KeyEvent { vkey: VK_DELETE.0 });
             return Some(LRESULT(0));
         }
 
-        if id_val == menu::IDM_EDIT_RENAME || id_val == toolbar::ID_BTN_RENAME as usize {
+        if id_val == menu::IDM_EDIT_RENAME {
             FileOperationController::handle_rename_path(state, window);
+            return Some(LRESULT(0));
+        }
+
+        // すべて選択（#677）。メニューに載っていながら長らく未配線だった
+        // （`command_catalog` の但し書き参照）。コマンドバーの「…」から呼べるようにするため配線する。
+        if id_val == menu::IDM_EDIT_SELECT_ALL {
+            if let Some(pane) = state
+                .ui
+                .pane_manager
+                .panes
+                .get(state.ui.pane_manager.active_pane_index)
+                && let Some(lv) = &pane.active_tab().list_view
+            {
+                lv.select_all(true);
+            }
+            PaneController::update_status_bar(state);
             return Some(LRESULT(0));
         }
 

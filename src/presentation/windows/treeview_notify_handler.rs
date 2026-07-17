@@ -43,6 +43,11 @@ pub unsafe fn handle(
         if let Some(tv) = &state.ui.tree_view_state.view {
             state.ui.last_focused_hwnd = Some(tv.get_handle());
         }
+        // 操作対象はフォーカスのあるペインで決まる（#677）。ツリーへ移った時点で対象は
+        // ツリーの選択ノードへ変わるため、選択そのものが動いていなくてもボタン可否を
+        // 計算し直す。選択変化の通知だけに頼ると、既に選択済みのノードへフォーカスを
+        // 移しただけのときに可否が古いまま残る。
+        PaneController::update_command_states(state);
         Some(LRESULT(0))
     } else if code == ILVN_EXPAND_NEEDED {
         handle_expand_needed(state, window);
