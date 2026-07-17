@@ -217,11 +217,18 @@ impl BreadcrumbBar {
             cursor_x += overflow_mark_width(dpi);
         }
 
+        // 帯の右端。ここを越えて矩形を置かない。
+        let right_limit = self.state.client_width - side;
+
         for (i, &seg_w) in seg_widths.iter().enumerate().skip(first_visible) {
+            // 末尾（カレント）は幅が足りなくても必ず残すため、単独で avail を超えることが
+            // ありうる（長いフォルダー名・極端に狭いウィンドウ）。矩形をクライアント内へ
+            // 収めておかないと、ラベルが帯からはみ出したうえ text_rect も実測幅のままで
+            // DT_END_ELLIPSIS が働かず、ただ切れた表示になる。
             let segment_rect = RECT {
                 left: cursor_x,
                 top: 0,
-                right: cursor_x + seg_w,
+                right: (cursor_x + seg_w).min(right_limit),
                 bottom: height,
             };
             let text_rect = RECT {
@@ -238,7 +245,7 @@ impl BreadcrumbBar {
                 let r = RECT {
                     left: cursor_x,
                     top: 0,
-                    right: cursor_x + chevron_w,
+                    right: (cursor_x + chevron_w).min(right_limit),
                     bottom: height,
                 };
                 cursor_x = r.right;
@@ -355,5 +362,152 @@ impl Drop for BreadcrumbBar {
             SetWindowLongPtrW(self.handle, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::virtual_path::VirtualPath;
+    use windows::Win32::Foundation::POINT;
+
+    /// HWND を必要としないダミーの BreadcrumbBar を組み立てるヘルパー。
+    ///
+    /// フォントが未設定なので `measure_text_width` は近似（文字数 × 8px）へ落ちる。
+    /// レイアウトの分岐はこの近似でも同じ経路を通る。
+    fn make_bar(client_width: i32) -> BreadcrumbBar {
+        let mut state = Box::new(BreadcrumbState::new());
+        state.client_width = client_width;
+        BreadcrumbBar {
+            handle: HWND(std::ptr::null_mut()),
+            state,
+        }
+    }
+
+    fn seg(label: &str) -> BreadcrumbSegment {
+        BreadcrumbSegment {
+            label: label.to_string(),
+            target: VirtualPath::from_string(r"C:\dummy"),
+        }
+    }
+
+    /// 帯の右端（クライアント幅 - 左右余白）。
+    fn right_limit(bar: &BreadcrumbBar) -> i32 {
+        bar.state.client_width - side_padding(bar.state.dpi)
+    }
+
+    #[test]
+    fn single_long_segment_is_clamped_into_client_area() {
+        // 末尾は必ず残す方針のため、単独で幅を超えるラベルが来ても矩形は帯の内側に収まること
+        let mut bar = make_bar(200);
+        bar.state.segments = vec![seg(&"あ".repeat(100))];
+        bar.recompute_layout();
+
+        let layout = &bar.state.layouts[0];
+        assert!(
+            layout.segment_rect.right <= right_limit(&bar),
+            "segment_rect.right={} > right_limit={}",
+            layout.segment_rect.right,
+            right_limit(&bar)
+        );
+        // ラベル矩形も内側。ここが実測幅のままだと DT_END_ELLIPSIS が効かず切れるだけになる
+        assert!(layout.text_rect.right <= right_limit(&bar));
+    }
+
+    #[test]
+    fn no_layout_rect_escapes_client_area_when_overflowing() {
+        // 溢れる長さの祖先列でも、全セグメント・全シェブロンが帯の内側に収まること
+        let mut bar = make_bar(240);
+        bar.state.segments = vec![
+            seg("ドライブ"),
+            seg("C:\\"),
+            seg("とても長いフォルダー名です"),
+            seg("さらに長い現在のフォルダー名"),
+        ];
+        bar.recompute_layout();
+
+        let limit = right_limit(&bar);
+        for layout in &bar.state.layouts {
+            assert!(
+                layout.segment_rect.right <= limit,
+                "segment {} がはみ出した: right={} limit={}",
+                layout.index,
+                layout.segment_rect.right,
+                limit
+            );
+            if let Some(chevron) = layout.chevron_rect {
+                assert!(
+                    chevron.right <= limit,
+                    "chevron {} がはみ出した: right={} limit={}",
+                    layout.index,
+                    chevron.right,
+                    limit
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn overflow_keeps_the_current_folder_and_drops_ancestors() {
+        // 幅が足りないときに落とすのは先頭側。カレント（末尾）は必ず残す
+        let mut bar = make_bar(160);
+        bar.state.segments = vec![seg("ドライブ"), seg("Users"), seg("test"), seg("Documents")];
+        bar.recompute_layout();
+
+        assert!(bar.state.overflowed, "省略記号が立っていない");
+        let last = bar.state.layouts.last().expect("末尾は必ず残る");
+        assert_eq!(
+            last.index,
+            bar.state.segments.len() - 1,
+            "カレントが画面外へ押し出されている"
+        );
+    }
+
+    #[test]
+    fn hit_test_distinguishes_chevron_from_blank() {
+        // シェブロン上のクリックを空白と同一視すると、編集モードへ入ってしまう（#825 の
+        // フライアウトが載るまでは no-op であるべき）
+        let mut bar = make_bar(1000);
+        bar.state.segments = vec![seg("ドライブ"), seg("C:\\")];
+        bar.recompute_layout();
+
+        let chevron = bar.state.layouts[0]
+            .chevron_rect
+            .expect("セグメント間にシェブロンがある");
+        let mid = |r: RECT| POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        };
+
+        assert_eq!(
+            event_handler::hit_zone_for_test(&bar.state, mid(chevron)),
+            state::HitZone::Chevron
+        );
+        assert_eq!(
+            event_handler::hit_zone_for_test(&bar.state, mid(bar.state.layouts[0].segment_rect)),
+            state::HitZone::Segment(0)
+        );
+        // 末尾セグメントより右は真の空白
+        let blank = POINT {
+            x: bar.state.layouts[1].segment_rect.right + 50,
+            y: 5,
+        };
+        assert_eq!(
+            event_handler::hit_zone_for_test(&bar.state, blank),
+            state::HitZone::Blank
+        );
+    }
+
+    #[test]
+    fn everything_fits_without_overflow_mark_when_wide_enough() {
+        let mut bar = make_bar(1000);
+        bar.state.segments = vec![seg("ドライブ"), seg("C:\\")];
+        bar.recompute_layout();
+
+        assert!(!bar.state.overflowed);
+        assert_eq!(bar.state.layouts.len(), 2);
+        // 末尾の後ろにシェブロンは置かない（区切りとしての役割のため, #825 で使う）
+        assert!(bar.state.layouts[0].chevron_rect.is_some());
+        assert!(bar.state.layouts[1].chevron_rect.is_none());
     }
 }

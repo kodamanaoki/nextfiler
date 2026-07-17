@@ -67,8 +67,15 @@ pub fn ancestor_chain(current: &VirtualPath) -> Vec<VirtualPath> {
     // クラウド配下は自サービスのルート疑似ノードを祖先として追加する。旧・バリアント別
     // 5 連続 if（追記漏れ実績あり #657）を、統合スキームレジストリの root_vpath 単一
     // ルックアップへ集約する（#780）。
+    //
+    // ただし **`parent()` が既に返した祖先は足さない**。Google Drive / Box / Dropbox は
+    // ルートの `parent()` が `cloud://` を返すため上の while で「ルート → cloud://」まで
+    // 揃っており、無条件に足すと `cloud > root > cloud > root > child` と階層が丸ごと
+    // 重複する。補完が要るのは `parent()` が `None` で途切れる SharePoint ライブラリルート
+    // と OneDrive ルートだけ。
     if let Some(service) = current.service_type()
         && let Some(root) = root_vpath_for_service(service)
+        && !chain.contains(&root)
     {
         chain.push(root);
     }
@@ -76,8 +83,10 @@ pub fn ancestor_chain(current: &VirtualPath) -> Vec<VirtualPath> {
     // クラウド配下は「クラウドドライブ」セクション見出し（cloud://, #656）も祖先に含める。
     // 「クラウドか」は VirtualPath の単一定義（is_cloud, #777）へ寄せ、Physical 表現の
     // 疑似ルート（SharePoint ルート/サイト・OneDrive ルート）だけを併せて判定する。
-    if current.is_cloud() || is_pseudo_cloud_root(current) {
-        chain.push(VirtualPath::Physical(PathBuf::from(CLOUD_ROOT_PATH)));
+    // ここも上と同じ理由で既出なら足さない。
+    let cloud_root = VirtualPath::Physical(PathBuf::from(CLOUD_ROOT_PATH));
+    if (current.is_cloud() || is_pseudo_cloud_root(current)) && !chain.contains(&cloud_root) {
+        chain.push(cloud_root);
     }
 
     // ここまで「自分 → 祖先」の順で積んだため、最上位が先頭に来るよう反転する。
@@ -132,36 +141,84 @@ mod tests {
         }
     }
 
+    /// チェーンに同じ階層が 2 回現れないこと。
+    ///
+    /// 先頭と末尾だけを見るテストでは、途中で祖先が丸ごと重複していても素通りしてしまう
+    /// （実際に `cloud > root > cloud > root > child` を見逃した）。
+    fn assert_no_duplicates(path: &VirtualPath) {
+        let chain = ancestor_chain(path);
+        for (i, a) in chain.iter().enumerate() {
+            for b in chain.iter().skip(i + 1) {
+                assert_ne!(a, b, "重複した階層がある: {:?}", urls(path));
+            }
+        }
+    }
+
     #[test]
-    fn google_drive_chain_includes_cloud_section_and_service_root() {
+    fn google_drive_chain_is_exactly_cloud_root_then_child() {
         let root = VirtualPath::from_string("gdrive://root");
         let child = root
             .id_based_child("gdrive://abc123", "作業フォルダー")
             .expect("gdrive child");
 
         let chain = ancestor_chain(&child);
-        let urls: Vec<String> = chain.iter().map(|p| p.to_canonical_url()).collect();
 
-        assert_eq!(urls.first(), Some(&"cloud://".to_string()));
-        assert_eq!(chain.last(), Some(&child));
-        // cloud:// が最上位、その次に Google Drive のルートが来る
-        assert!(
-            urls[1].starts_with("gdrive://"),
-            "service root expected at index 1, got {urls:?}"
-        );
+        // GD ルートの parent() は既に cloud:// を返すため、補完で重ねてはいけない。
+        // 期待は cloud:// > Google Drive > 作業フォルダー のちょうど 3 段。
+        assert_eq!(chain.len(), 3, "chain={:?}", urls(&child));
+        assert_eq!(chain[0], VirtualPath::from_string("cloud://"));
+        assert_eq!(chain[1], root);
+        assert_eq!(chain[2], child);
+        assert_no_duplicates(&child);
     }
 
     #[test]
-    fn box_chain_includes_cloud_section() {
+    fn box_chain_is_exactly_cloud_root_then_child() {
         let root = VirtualPath::from_string("box://0");
         let child = root.id_based_child("box://999", "案件").expect("box child");
 
-        let urls = urls(&child);
-        assert_eq!(urls.first(), Some(&"cloud://".to_string()));
+        let chain = ancestor_chain(&child);
+        assert_eq!(chain.len(), 3, "chain={:?}", urls(&child));
+        assert_eq!(chain[0], VirtualPath::from_string("cloud://"));
+        assert_eq!(chain[1], root);
+        assert_eq!(chain[2], child);
+        assert_no_duplicates(&child);
+    }
+
+    #[test]
+    fn cloud_roots_are_not_duplicated_for_any_service() {
+        // parent() が cloud:// まで繋がる系（GD/Box/Dropbox）で補完が二重にならないこと
+        for root in ["gdrive://root", "box://0", "https://www.dropbox.com/home"] {
+            let path = VirtualPath::from_string(root);
+            let chain = ancestor_chain(&path);
+            assert_eq!(
+                chain.len(),
+                2,
+                "root={root} は cloud:// > 自分 の 2 段のはず: {:?}",
+                urls(&path)
+            );
+            assert_eq!(chain[0], VirtualPath::from_string("cloud://"));
+            assert_no_duplicates(&path);
+        }
+    }
+
+    #[test]
+    fn onedrive_root_gets_service_root_supplemented() {
+        // OneDrive ルートは parent() が None で途切れるため、補完が効かないと
+        // チェーンが自分 1 件だけになり、パンくずが上位階層を失う
+        let path = VirtualPath::OneDrive {
+            url: "https://graph.microsoft.com/v1.0/me/drive/root".to_string(),
+        };
+        let chain = ancestor_chain(&path);
+
         assert!(
-            urls.iter().any(|u| u.starts_with("box://")),
-            "box segments expected, got {urls:?}"
+            chain.len() >= 2,
+            "parent() 断絶の補完が効いていない: {:?}",
+            urls(&path)
         );
+        assert_eq!(chain[0], VirtualPath::from_string("cloud://"));
+        assert_eq!(chain.last(), Some(&path));
+        assert_no_duplicates(&path);
     }
 
     #[test]

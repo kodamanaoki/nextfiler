@@ -1,4 +1,4 @@
-use super::state::BreadcrumbState;
+use super::state::{BreadcrumbState, HitZone};
 use crate::presentation::windows::main_window::app_message::{AppMessage, send_app_message};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, PtInRect};
@@ -14,13 +14,33 @@ pub(crate) fn lparam_to_point(lparam: LPARAM) -> POINT {
     }
 }
 
-/// `pt` が乗っているセグメントの絶対インデックス。空白部なら `None`。
-fn hit_test(state: &BreadcrumbState, pt: POINT) -> Option<usize> {
-    state
-        .layouts
-        .iter()
-        .find(|l| unsafe { PtInRect(&l.segment_rect, pt).as_bool() })
-        .map(|l| l.index)
+/// `pt` が乗っている領域を判定する。
+fn hit_test(state: &BreadcrumbState, pt: POINT) -> HitZone {
+    for layout in &state.layouts {
+        if unsafe { PtInRect(&layout.segment_rect, pt).as_bool() } {
+            return HitZone::Segment(layout.index);
+        }
+        if let Some(chevron) = layout.chevron_rect
+            && unsafe { PtInRect(&chevron, pt).as_bool() }
+        {
+            return HitZone::Chevron;
+        }
+    }
+    HitZone::Blank
+}
+
+/// [`hit_test`] のテスト用公開ラッパー（判定表そのものを検証するため）。
+#[cfg(test)]
+pub(crate) fn hit_zone_for_test(state: &BreadcrumbState, pt: POINT) -> HitZone {
+    hit_test(state, pt)
+}
+
+/// ホバー表示に使うセグメント。セグメント以外なら `None`。
+fn hovered_segment(state: &BreadcrumbState, pt: POINT) -> Option<usize> {
+    match hit_test(state, pt) {
+        HitZone::Segment(i) => Some(i),
+        HitZone::Chevron | HitZone::Blank => None,
+    }
 }
 
 /// WM_MOUSEMOVE ハンドラ。ホバー状態を更新し、変化時のみ再描画する。
@@ -32,7 +52,7 @@ pub(crate) unsafe fn handle_mouse_move(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        let new_hovered = hit_test(state, lparam_to_point(lparam));
+        let new_hovered = hovered_segment(state, lparam_to_point(lparam));
 
         if state.hovered != new_hovered {
             state.hovered = new_hovered;
@@ -74,8 +94,9 @@ pub(crate) unsafe fn handle_lbutton_down(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe {
-        state.pressed = hit_test(state, lparam_to_point(lparam));
-        if state.pressed.is_some() {
+        let zone = hit_test(state, lparam_to_point(lparam));
+        state.pressed = Some(zone);
+        if matches!(zone, HitZone::Segment(_)) {
             let _ = InvalidateRect(Some(window), None, false);
         }
         SetCapture(window);
@@ -87,6 +108,7 @@ pub(crate) unsafe fn handle_lbutton_down(
 ///
 /// 押下と同じセグメント上で離されたらそこへ移動、空白部で押して離されたら編集モードへ。
 /// 押下位置と離した位置が食い違う場合は、誤クリック扱いで何もしない。
+/// シェブロン上の押下・離しはどちらも no-op（フライアウトは #825 の範囲）。
 pub(crate) unsafe fn handle_lbutton_up(
     state: &mut BreadcrumbState,
     window: HWND,
@@ -94,8 +116,7 @@ pub(crate) unsafe fn handle_lbutton_up(
 ) -> LRESULT {
     unsafe {
         let _ = ReleaseCapture();
-        let pt = lparam_to_point(lparam);
-        let released_on = hit_test(state, pt);
+        let released_on = hit_test(state, lparam_to_point(lparam));
         let pressed = state.pressed.take();
         let _ = InvalidateRect(Some(window), None, false);
 
@@ -105,14 +126,15 @@ pub(crate) unsafe fn handle_lbutton_up(
 
         match (pressed, released_on) {
             // セグメントのクリック → その階層へ移動
-            (Some(p), Some(r)) if p == r => {
+            (Some(HitZone::Segment(p)), HitZone::Segment(r)) if p == r => {
                 send_app_message(
                     parent,
                     AppMessage::BreadcrumbSegmentClicked { segment_index: p },
                 );
             }
-            // 空白部のクリック → 編集モードへ（Explorer / Files と同じ）
-            (None, None) => {
+            // 空白部のクリック → 編集モードへ（Explorer / Files と同じ）。
+            // シェブロン上のクリックはここに落とさない。
+            (Some(HitZone::Blank), HitZone::Blank) => {
                 send_app_message(parent, AppMessage::BreadcrumbEditRequested);
             }
             _ => {}

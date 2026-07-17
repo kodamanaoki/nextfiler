@@ -3,6 +3,21 @@ use crate::presentation::theme::BreadcrumbColors;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::HFONT;
 
+/// クリック位置が帯のどこに当たったか。
+///
+/// シェブロンと真の空白を区別する。両者を混ぜると、シェブロン上のクリックが空白扱いになり
+/// 編集モードへ入ってしまう（編集の入口は「空白部クリック」で、シェブロンのフライアウトは
+/// #825 の範囲）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HitZone {
+    /// セグメントのラベル/バックプレート上。値は `segments` の絶対インデックス。
+    Segment(usize),
+    /// セグメント間のシェブロン上。現時点では何もしない（#825 でフライアウトを出す）。
+    Chevron,
+    /// どのセグメントにもシェブロンにも当たらない空白。
+    Blank,
+}
+
 /// 画面に置かれたセグメント 1 つ分の矩形。
 ///
 /// 幅が足りないときは先頭側のセグメントが省略されるため、`segments` と 1:1 では
@@ -24,8 +39,11 @@ pub(crate) struct BreadcrumbState {
     pub layouts: Vec<SegmentLayout>,
     /// 幅不足で先頭側を省略したか（省略記号を描く）。
     pub overflowed: bool,
+    /// hover 中のセグメント（バックプレートを描く対象）。シェブロン/空白上では `None`。
     pub hovered: Option<usize>,
-    pub pressed: Option<usize>,
+    /// 押下が始まった位置。`None` はボタンが押されていない状態で、
+    /// `Some(HitZone::Blank)`（空白で押した）とは区別する。
+    pub pressed: Option<HitZone>,
     pub font: HFONT,
     pub dpi: u32,
     pub colors: BreadcrumbColors,

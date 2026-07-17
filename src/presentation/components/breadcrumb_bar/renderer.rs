@@ -1,4 +1,4 @@
-use super::state::{BreadcrumbState, SegmentLayout};
+use super::state::{BreadcrumbState, HitZone, SegmentLayout};
 use crate::presentation::constants::layout::BREADCRUMB_CORNER_RADIUS;
 use crate::presentation::glyph_icon;
 use crate::presentation::theme::BreadcrumbColors;
@@ -53,7 +53,7 @@ pub(crate) unsafe fn paint(window: HWND, state: &BreadcrumbState) -> LRESULT {
                 layout,
                 &segment.label,
                 state.hovered == Some(layout.index),
-                state.pressed == Some(layout.index),
+                state.pressed == Some(HitZone::Segment(layout.index)),
                 state,
             );
         }
