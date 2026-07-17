@@ -1,7 +1,10 @@
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::UI::Controls::{SB_GETRECT, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW};
+use windows::Win32::UI::Controls::{
+    CCS_NORESIZE, SB_GETRECT, SB_SETPARTS, SB_SETTEXTW, STATUSCLASSNAMEW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, HMENU, SWP_NOZORDER, SendMessageW, SetWindowPos, WS_CHILD, WS_VISIBLE,
+    CreateWindowExW, HMENU, SWP_NOZORDER, SendMessageW, SetWindowPos, WINDOW_STYLE, WS_CHILD,
+    WS_VISIBLE,
 };
 
 pub struct StatusBar {
@@ -10,7 +13,10 @@ pub struct StatusBar {
 
 impl StatusBar {
     pub fn new(parent: HWND, id: i32) -> Result<Self, windows::core::Error> {
-        let style = WS_CHILD | WS_VISIBLE;
+        // CCS_NORESIZE: これが無いとステータスバーは自身の WM_SIZE でフォント高さ由来の
+        // 固有高さへ自己再配置し、レイアウトが指定した scale(STATUS_BAR_HEIGHT) を無視する。
+        // その差分がリスト/ツリー下端との隙間になる (#817)。
+        let style = WS_CHILD | WS_VISIBLE | WINDOW_STYLE(CCS_NORESIZE as u32);
         let handle = unsafe {
             CreateWindowExW(
                 windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE::default(),
