@@ -31,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetWindowLongPtrW, HICON, IDC_ARROW, LoadCursorW, RegisterClassExW,
     SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND,
     WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETFOCUS, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_TABSTOP, WS_VISIBLE,
+    WM_SETFOCUS, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -85,6 +85,7 @@ impl Toolbar {
                 icon_disabled: None,
             },
             layouts: Vec::new(),
+            primary_shown: 0,
             separator: None,
             hovered: None,
             pressed: None,
@@ -115,7 +116,7 @@ impl Toolbar {
         };
         // テーマ確定前の暫定描画。確定後に apply_theme で正しい色・DPI へ差し替わる。
         slf.rebuild_icons();
-        slf.update_tooltip_texts();
+        slf.refresh_tooltips();
         Ok(slf)
     }
 
@@ -139,7 +140,15 @@ impl Toolbar {
                 WINDOW_EX_STYLE::default(),
                 w!("NextfilerCommandBar"),
                 w!(""),
-                WINDOW_STYLE(WS_CHILD.0 | WS_VISIBLE.0 | WS_CLIPCHILDREN.0 | WS_TABSTOP.0),
+                // WS_CLIPSIBLINGS: ドライブコンボは帯を覆う**兄弟**ウィンドウ（親の子）
+                // なので、これが無いとバーの WM_PAINT がコンボの上を塗ってちらつく。
+                WINDOW_STYLE(
+                    WS_CHILD.0
+                        | WS_VISIBLE.0
+                        | WS_CLIPCHILDREN.0
+                        | WS_CLIPSIBLINGS.0
+                        | WS_TABSTOP.0,
+                ),
                 0,
                 0,
                 100,
@@ -167,11 +176,17 @@ impl Toolbar {
             match message {
                 WM_ERASEBKGND => LRESULT(1),
                 WM_PAINT => renderer::paint(window, &*state_ptr),
-                WM_MOUSEMOVE => {
-                    event_handler::handle_mouse_move(&mut *state_ptr, window, message, wparam, lparam)
-                }
+                WM_MOUSEMOVE => event_handler::handle_mouse_move(
+                    &mut *state_ptr,
+                    window,
+                    message,
+                    wparam,
+                    lparam,
+                ),
                 WM_MOUSELEAVE => event_handler::handle_mouse_leave(&mut *state_ptr, window),
-                WM_LBUTTONDOWN => event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam),
+                WM_LBUTTONDOWN => {
+                    event_handler::handle_lbutton_down(&mut *state_ptr, window, lparam)
+                }
                 WM_LBUTTONUP => event_handler::handle_lbutton_up(&mut *state_ptr, window, lparam),
                 WM_GETDLGCODE => event_handler::handle_getdlgcode(),
                 WM_KEYDOWN => {
@@ -229,7 +244,7 @@ impl Toolbar {
             db.apply_font(font);
         }
         // 言語切替でもツールチップ文言が変わるため、ここで一緒に張り替える。
-        self.update_tooltip_texts();
+        self.refresh_tooltips();
         self.invalidate();
     }
 
@@ -242,29 +257,11 @@ impl Toolbar {
         for item in &mut self.state.buttons {
             item.enabled = commands::is_enabled(item.id, &context);
         }
-        // 無効化されたボタンに hover / 押下 / フォーカスが残らないようにする。
-        let stale = |slot: &mut Option<usize>, enabled: &dyn Fn(usize) -> bool| {
-            if let Some(i) = *slot
-                && !enabled(i)
-            {
-                *slot = None;
-            }
-        };
-        let enabled_at = |i: usize| -> bool {
-            if i == self.state.buttons.len() {
-                true
-            } else {
-                self.state.buttons.get(i).is_some_and(|b| b.enabled)
-            }
-        };
-        let (mut hovered, mut pressed, mut focused) =
-            (self.state.hovered, self.state.pressed, self.state.focused);
-        stale(&mut hovered, &enabled_at);
-        stale(&mut pressed, &enabled_at);
-        stale(&mut focused, &enabled_at);
-        self.state.hovered = hovered;
-        self.state.pressed = pressed;
-        self.state.focused = focused;
+        // 無効になったボタンに hover / 押下 / フォーカスを残さない（押しても何も起きない
+        // ボタンがフォーカス枠を持ったままになる）。
+        self.state.hovered = self.state.hovered.filter(|&i| self.state.enabled_at(i));
+        self.state.pressed = self.state.pressed.filter(|&i| self.state.enabled_at(i));
+        self.state.focused = self.state.focused.filter(|&i| self.state.enabled_at(i));
 
         self.invalidate();
     }
@@ -298,7 +295,7 @@ impl Toolbar {
         }
 
         self.recompute_layout(drive_width + gap, width, height, btn, gap, icon_px);
-        self.update_tooltip_rects(x, y);
+        self.refresh_tooltips();
         self.invalidate();
     }
 
@@ -317,6 +314,7 @@ impl Toolbar {
     ) {
         self.state.layouts.clear();
         self.state.separator = None;
+        self.state.primary_shown = 0;
 
         let top = (height - btn) / 2;
         let sep_margin = self.scale(COMMAND_BAR_SEPARATOR_MARGIN);
@@ -345,6 +343,7 @@ impl Toolbar {
             push(&mut self.state, cursor);
             cursor += btn + gap;
         }
+        self.state.primary_shown = self.state.layouts.len();
 
         // 主ボタンが 1 個も入らないほど狭ければ「…」も置かない。
         if self.state.layouts.is_empty() {
@@ -362,34 +361,35 @@ impl Toolbar {
         push(&mut self.state, sep_x + 1 + sep_margin);
     }
 
-    /// ツールチップの当たり矩形を更新する。
+    /// ツールチップの当たり矩形と文言を現在のレイアウトへ合わせる。
     ///
-    /// ツールチップは親ウィンドウ側に紐づけているため、バーのクライアント座標を親の座標へ
-    /// 移して渡す（バーの原点が `(x, y)`）。
-    fn update_tooltip_rects(&mut self, x: i32, y: i32) {
+    /// ツールはバー自身（`TTF_SUBCLASS` の `hwnd`）へ紐づけているため、矩形は**バーの
+    /// クライアント座標**で渡す。親の座標へ換算してはいけない。
+    ///
+    /// 幅が足りず落としたボタンのツールは、矩形を空にして当たらなくする（前回の矩形が
+    /// 残ると、そこに居ない ボタンのツールチップが出る）。
+    fn refresh_tooltips(&mut self) {
         let Some(tooltip) = &mut self.tooltip else {
             return;
         };
-        for (i, layout) in self.state.layouts.iter().enumerate() {
-            let rect = RECT {
-                left: layout.rect.left + x,
-                top: layout.rect.top + y,
-                right: layout.rect.right + x,
-                bottom: layout.rect.bottom + y,
+        let shown = self.state.primary_shown;
+        // ツールは「主ボタン全部 + 「…」」ぶん登録済み。表示中のものへ順に割り当てる。
+        for i in 0..commands::PRIMARY.len() + 1 {
+            // 「…」のツールは登録順の末尾に固定し、配置は現在の末尾から取る。
+            let (layout_index, is_overflow) = if i == commands::PRIMARY.len() {
+                (shown, true)
+            } else {
+                (i, false)
             };
-            let text = tooltip_text(i, self.state.buttons.len());
+            let rect = self
+                .state
+                .layouts
+                .get(layout_index)
+                .filter(|_| is_overflow || i < shown)
+                .map(|l| l.rect)
+                .unwrap_or_default();
+            let text = tooltip_text(i, commands::PRIMARY.len());
             tooltip.set_tool(i, rect, &text);
-        }
-    }
-
-    /// ツールチップの文言だけを張り替える（言語・テーマ切替時）。矩形は前回のものが残る。
-    fn update_tooltip_texts(&mut self) {
-        let Some(tooltip) = &mut self.tooltip else {
-            return;
-        };
-        for (i, layout) in self.state.layouts.iter().enumerate() {
-            let text = tooltip_text(i, self.state.buttons.len());
-            tooltip.set_tool(i, layout.rect, &text);
         }
     }
 }
@@ -512,6 +512,7 @@ mod tests {
                     icon_disabled: None,
                 },
                 layouts: Vec::new(),
+                primary_shown: 0,
                 separator: None,
                 hovered: None,
                 pressed: None,
@@ -558,8 +559,16 @@ mod tests {
     fn buttons_are_evenly_spaced_and_square() {
         let mut tb = make_toolbar(96);
         layout(&mut tb, 800, 36);
-        for w in tb.state.layouts.windows(2).take(commands::PRIMARY.len() - 1) {
-            assert_eq!(w[1].rect.left - w[0].rect.left, COMMAND_BAR_BUTTON_SIZE + COMMAND_BAR_BUTTON_GAP);
+        for w in tb
+            .state
+            .layouts
+            .windows(2)
+            .take(commands::PRIMARY.len() - 1)
+        {
+            assert_eq!(
+                w[1].rect.left - w[0].rect.left,
+                COMMAND_BAR_BUTTON_SIZE + COMMAND_BAR_BUTTON_GAP
+            );
         }
         for l in &tb.state.layouts {
             assert_eq!(l.rect.right - l.rect.left, COMMAND_BAR_BUTTON_SIZE);
@@ -575,8 +584,14 @@ mod tests {
         let last_primary = tb.state.layouts[commands::PRIMARY.len() - 1].rect;
         let overflow = tb.state.layouts[tb.state.overflow_index()].rect;
 
-        assert!(sep.left >= last_primary.right, "separator must follow the buttons");
-        assert!(sep.right <= overflow.left, "separator must precede the overflow button");
+        assert!(
+            sep.left >= last_primary.right,
+            "separator must follow the buttons"
+        );
+        assert!(
+            sep.right <= overflow.left,
+            "separator must precede the overflow button"
+        );
         assert_eq!(sep.right - sep.left, 1, "separator is a hairline");
         assert_eq!(sep.bottom - sep.top, COMMAND_BAR_SEPARATOR_HEIGHT);
     }
@@ -641,6 +656,37 @@ mod tests {
     }
 
     #[test]
+    fn overflow_index_follows_the_buttons_actually_shown() {
+        // ボタンを落とした幅でも、「…」の位置は最後に並べた配置と一致していなければ
+        // ならない。`buttons.len()` を使うと、落とした分だけ「…」のクリックが
+        // 別コマンド（名前の変更）へずれる。
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, COMMAND_BAR_DRIVE_WIDTH + 130, 36);
+
+        let overflow_index = tb.state.overflow_index();
+        assert_eq!(
+            overflow_index,
+            tb.state.layouts.len() - 1,
+            "the overflow is the last laid-out slot"
+        );
+        assert!(
+            overflow_index < commands::PRIMARY.len(),
+            "this width must actually drop a button, or the test proves nothing"
+        );
+        // 「…」の配置に対応する実体が overflow であること（主ボタンではない）。
+        let button = tb.state.button_at(overflow_index).expect("overflow item");
+        assert!(!tb.state.buttons.iter().any(|b| std::ptr::eq(b, button)));
+    }
+
+    #[test]
+    fn overflow_index_matches_the_last_slot_when_everything_fits() {
+        let mut tb = make_toolbar(96);
+        layout(&mut tb, 800, 36);
+        assert_eq!(tb.state.overflow_index(), commands::PRIMARY.len());
+        assert_eq!(tb.state.overflow_index(), tb.state.layouts.len() - 1);
+    }
+
+    #[test]
     fn zero_width_lays_out_nothing() {
         let mut tb = make_toolbar(96);
         layout(&mut tb, 0, 36);
@@ -653,7 +699,11 @@ mod tests {
         let mut tb = make_toolbar(96);
         layout(&mut tb, 800, 20);
         let l = tb.state.layouts[0];
-        assert_eq!(l.rect.bottom - l.rect.top, 20, "button is capped by the bar height");
+        assert_eq!(
+            l.rect.bottom - l.rect.top,
+            20,
+            "button is capped by the bar height"
+        );
         assert_eq!(l.rect.top, 0);
     }
 }

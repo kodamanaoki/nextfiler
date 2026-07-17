@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RIGHT, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DLGC_WANTARROWS, DLGC_WANTCHARS, GetParent, SendMessageW, WM_COMMAND,
+    DLGC_WANTARROWS, DLGC_WANTCHARS, DefWindowProcW, GetParent, SendMessageW, WM_COMMAND,
 };
 
 /// クライアント座標 `pt` にある**有効な**ボタンのインデックス。

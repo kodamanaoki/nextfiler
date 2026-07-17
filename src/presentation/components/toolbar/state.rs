@@ -34,8 +34,11 @@ pub(crate) struct CommandBarState {
     pub(crate) buttons: Vec<ButtonItem>,
     /// 「…」オーバーフローボタン。常に 1 個で、常に有効。
     pub(crate) overflow: ButtonItem,
-    /// `buttons` と同順の配置。末尾に `overflow` の配置が 1 個続く。
+    /// 実際に帯へ並べた配置。先頭から `primary_shown` 個が `buttons` に対応し、その次
+    /// （＝末尾）が `overflow` の配置。幅が足りないときは `primary_shown < buttons.len()` になる。
     pub(crate) layouts: Vec<ButtonLayout>,
+    /// `layouts` の先頭のうち、`buttons` へ対応づく個数。`overflow` の位置でもある。
+    pub(crate) primary_shown: usize,
     /// 区切り線（主ボタン群と「…」の間）。幅が足りず描けないときは `None`。
     pub(crate) separator: Option<RECT>,
     /// hover 中のボタン（`layouts` のインデックス）。
@@ -53,9 +56,12 @@ pub(crate) struct CommandBarState {
 }
 
 impl CommandBarState {
-    /// `layouts` のうち「…」ボタンのインデックス（＝主ボタンの数）。
+    /// `layouts` のうち「…」ボタンのインデックス。
+    ///
+    /// **並べた個数**（`primary_shown`）であって `buttons.len()` ではない。幅が足りず主ボタンを
+    /// 落としたとき、両者はずれる。
     pub(crate) fn overflow_index(&self) -> usize {
-        self.buttons.len()
+        self.primary_shown
     }
 
     /// `index` のボタン実体を返す。`overflow_index()` なら「…」。

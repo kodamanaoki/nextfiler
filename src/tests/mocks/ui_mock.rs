@@ -445,7 +445,8 @@ impl ToolbarOperation for MockToolbar {
     }
     fn resize(&mut self, _: i32, _: i32, _: i32, _: i32) {}
     fn apply_theme(&mut self, _: crate::presentation::theme::CommandBarColors, _: u32, _: HFONT) {}
-    fn set_command_context(&mut self, _: crate::presentation::components::toolbar::CommandContext) {}
+    fn set_command_context(&mut self, _: crate::presentation::components::toolbar::CommandContext) {
+    }
     fn overflow_items(&self) -> Vec<(usize, bool)> {
         Vec::new()
     }
