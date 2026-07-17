@@ -3,7 +3,7 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::specs::AddressBarOperation;
 use crate::presentation::windows::window_state::FocusedPane;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::Graphics::Gdi::{DeleteObject, InvalidateRect};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_SETFONT};
 
@@ -29,9 +29,21 @@ impl LayoutController {
             dark_mode::flush_menu_themes();
         }
 
-        // メインウィンドウのタイトルバーにダークモードを適用（DWM）
+        // メインウィンドウのフレームへダークモードと Mica を適用（DWM）
         if !window.0.is_null() {
-            state.ui.theme_state.theme.apply_dark_titlebar(window);
+            state
+                .ui
+                .theme_state
+                .theme
+                .apply_window_frame_attributes(window);
+
+            // 親クライアント領域を明示的に無効化する。WM_PAINT の下地は refresh_colors() 後の
+            // トークンを読むが、子コントロールの再描画では子に覆われていない親の隙間が
+            // 再描画対象にならず、次の偶発的な WM_PAINT（リサイズ・被覆解除など）まで
+            // 旧色が残ってしまう。
+            unsafe {
+                let _ = InvalidateRect(Some(window), None, true);
+            }
         }
 
         if let Some(old_h_font) = state.ui.theme_state.h_font {
