@@ -5,7 +5,7 @@ use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::breadcrumb::BreadcrumbSegment;
 use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::theme::{CommandBarColors, Theme};
-use windows::Win32::Foundation::{COLORREF, HWND, POINT};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::HFONT;
 use windows::Win32::UI::WindowsAndMessaging::HICON;
 

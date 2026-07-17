@@ -8,7 +8,7 @@ use crate::domain::error::AppError;
 use crate::domain::virtual_path::VirtualPath;
 use crate::presentation::components::pane::Pane;
 use crate::presentation::components::specs::{
-    AddressBarOperation, BreadcrumbBarOperation, DriveBarOperation, ListDiff,
+    AddressBarOperation, BreadcrumbBarOperation, ListDiff,
 };
 use crate::presentation::components::toolbar::CommandContext;
 use crate::presentation::panels::PanelHost;
