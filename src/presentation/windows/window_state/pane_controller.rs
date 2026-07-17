@@ -1,4 +1,7 @@
-use super::{WindowState, layout_controller::LayoutController};
+use super::{
+    WindowState, layout_controller::LayoutController, state::FocusedPane,
+    tree_controller::TreeController,
+};
 use crate::application::item_model::{FileItemModel, ItemModel};
 use crate::domain::FileItem;
 use crate::domain::error::AppError;
@@ -1147,10 +1150,12 @@ impl PaneController {
         }
     }
 
-    /// アクティブペインから、コマンドの実行可否の判定材料を集める。
+    /// コマンドの実行可否の判定材料を集める。
     ///
-    /// 「操作対象があるか」は `Pane::get_selected_items`（チェック集合、無ければフォーカス行）と
-    /// 同じ意味に揃える。パスや名前は要らないため、件数の判定だけで済ませる。
+    /// 「操作対象があるか」は `FileOperationController::get_selected_items` と**同じ規則**で数える。
+    /// あれはフォーカスがツリーにあるときツリーのノードを対象にするので、ここでリストだけを
+    /// 見るとボタンが「押せないのにメニューからは実行できる」状態になる。パスや名前は要らない
+    /// ため、有無の判定だけで済ませる。
     fn command_context(state: &WindowState) -> CommandContext {
         let Some(pane) = state
             .ui
@@ -1160,18 +1165,23 @@ impl PaneController {
         else {
             return CommandContext::default();
         };
+        let list_view = pane.active_tab().list_view.as_ref();
 
-        let (has_target, has_items) = match &pane.active_tab().list_view {
-            Some(lv) => (
-                lv.has_any_checked() || lv.get_focused_item_index().is_some(),
-                lv.get_item_count() > 0,
-            ),
-            None => (false, false),
+        let has_target = match state.ui.layout_state.last_focused_pane {
+            FocusedPane::TreeView => {
+                TreeController::get_tree_selected_path_with_name(state).is_some()
+            }
+            // チェック集合が空ならフォーカス行が対象になる（`Pane::get_selected_items`）。
+            FocusedPane::ListView => list_view
+                .is_some_and(|lv| lv.has_any_checked() || lv.get_focused_item_index().is_some()),
         };
 
         CommandContext {
             has_target,
-            has_items,
+            has_items: list_view.is_some_and(|lv| lv.get_item_count() > 0),
+            // 新規フォルダーはアクティブペインのカレントへ作るため、その FS の書き込み可否で決まる
+            // （アーカイブ等の読み取り専用 FS では作れない）。移動・削除・名前の変更は対象の
+            // FS 次第でこことは一致しないことがあるため、書き込み可否では絞らない。
             writable: pane.get_current_fs().as_writable().is_some(),
             has_parent: pane.get_current_path().parent().is_some(),
         }

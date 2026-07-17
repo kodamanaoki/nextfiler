@@ -108,7 +108,7 @@ pub struct CommandContext {
     pub has_target: bool,
     /// 一覧に項目がある。
     pub has_items: bool,
-    /// 現在のファイルシステムが書き込み可能（アーカイブ等の読み取り専用 FS では false）。
+    /// アクティブペインのカレントが書き込み可能（アーカイブ等の読み取り専用 FS では false）。
     pub writable: bool,
     /// 親フォルダーがある（ルートでは false）。
     pub has_parent: bool,
@@ -116,14 +116,20 @@ pub struct CommandContext {
 
 /// `id` のコマンドが `ctx` の状態で実行可能か。
 ///
-/// コピーは**コピー元**しか触らないため読み取り専用 FS でも可能（宛先は別ペイン）。
-/// 移動・削除・名前の変更・新規フォルダーは現在の FS を書き換えるため `writable` を要求する。
+/// 判定は**確実に外せる条件だけ**で行う。押せるのに何も起きないのは軽い不満で済むが、
+/// 実行できるのにグレーで押せないのは機能の喪失なので、迷ったら有効にする。
+///
+/// そのため書き込み可否で絞るのは新規フォルダーだけにしている。移動・削除・名前の変更の
+/// 対象は「フォーカスがどちらのペインにあるか」で決まり（[`CommandContext::writable`] の
+/// 出どころであるアクティブペインの FS とは限らない）、ここで絞ると読み取り専用ペインを
+/// 開いたままツリーのローカルノードを消す、といった正当な操作まで潰しかねない。
 pub fn is_enabled(id: usize, ctx: &CommandContext) -> bool {
     match id {
-        menu::IDM_EDIT_COPY | menu::IDM_FILE_PROPERTIES => ctx.has_target,
-        menu::IDM_EDIT_MOVE | menu::IDM_EDIT_DELETE | menu::IDM_EDIT_RENAME => {
-            ctx.has_target && ctx.writable
-        }
+        menu::IDM_EDIT_COPY
+        | menu::IDM_EDIT_MOVE
+        | menu::IDM_EDIT_DELETE
+        | menu::IDM_EDIT_RENAME
+        | menu::IDM_FILE_PROPERTIES => ctx.has_target,
         menu::IDM_DIR_NEW => ctx.writable,
         menu::IDM_NAV_UP => ctx.has_parent,
         menu::IDM_EDIT_SELECT_ALL => ctx.has_items,
@@ -164,19 +170,25 @@ mod tests {
     }
 
     #[test]
-    fn copy_works_on_read_only_fs_but_mutations_do_not() {
-        // アーカイブ内（読み取り専用）でも、別ペインへのコピーは成立する。
+    fn read_only_pane_only_blocks_new_folder() {
+        // アーカイブ等の読み取り専用ペインでも、対象があるコマンドは塞がない。対象は
+        // フォーカス次第（ツリーのローカルノードかもしれない）で、このペインの FS とは
+        // 限らないため。カレントへ直接作る新規フォルダーだけが確実に不可能。
         let ctx = CommandContext {
             writable: false,
             ..full()
         };
-        assert!(is_enabled(menu::IDM_EDIT_COPY, &ctx));
-        assert!(is_enabled(menu::IDM_FILE_PROPERTIES, &ctx));
-
-        assert!(!is_enabled(menu::IDM_EDIT_MOVE, &ctx));
-        assert!(!is_enabled(menu::IDM_EDIT_DELETE, &ctx));
-        assert!(!is_enabled(menu::IDM_EDIT_RENAME, &ctx));
         assert!(!is_enabled(menu::IDM_DIR_NEW, &ctx));
+
+        for id in [
+            menu::IDM_EDIT_COPY,
+            menu::IDM_EDIT_MOVE,
+            menu::IDM_EDIT_DELETE,
+            menu::IDM_EDIT_RENAME,
+            menu::IDM_FILE_PROPERTIES,
+        ] {
+            assert!(is_enabled(id, &ctx), "id={id} should stay enabled");
+        }
     }
 
     #[test]

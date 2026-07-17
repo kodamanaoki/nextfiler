@@ -84,9 +84,11 @@ pub(crate) unsafe fn handle_lbutton_down(
 ) -> LRESULT {
     unsafe {
         let pressed = hit_test(state, lparam_to_point(lparam));
+        // 帯のどこを押してもフォーカスを取る。ボタン上でしかフォーカスしないと、キーボード
+        // 操作（←→ / Space）へ入る唯一の手段が「まずコマンドを 1 個実行すること」になる
+        // （このバーはまだ Tab 巡回に入っていない）。
+        let _ = SetFocus(Some(window));
         if pressed.is_some() {
-            // クリックで帯へフォーカスを移し、以後の ←→ 操作を受けられるようにする。
-            let _ = SetFocus(Some(window));
             state.focused = pressed;
         }
         state.pressed = pressed;
@@ -208,33 +210,42 @@ pub(crate) unsafe fn handle_key_down(
     }
 }
 
-/// フォーカスを `step` 方向の次の有効ボタンへ移す。端で止まる（巡回しない）。
+/// フォーカスを `step` 方向の次の有効ボタンへ移し、変わったら再描画する。
 fn move_focus(state: &mut CommandBarState, window: HWND, step: i32) {
-    let count = state.layouts.len();
+    if let Some(next) = next_focus(state, step) {
+        state.focused = Some(next);
+        invalidate(window);
+    }
+}
+
+/// `step` 方向にある次の有効ボタン。端で止まる（巡回しない）。移動先が無ければ `None`。
+///
+/// **有効なボタンだけ**を辿る（無効ボタンにフォーカスが止まると、押しても何も起きない
+/// 行き止まりになる）。未フォーカスなら進行方向の端の外から歩き始める。
+fn next_focus(state: &CommandBarState, step: i32) -> Option<usize> {
+    let count = state.layouts.len() as i32;
     if count == 0 {
-        return;
+        return None;
     }
     let current = match state.focused {
         Some(i) => i as i32,
-        // 未フォーカスなら、進行方向の端の外から歩き始める。
         None => {
             if step > 0 {
                 -1
             } else {
-                count as i32
+                count
             }
         }
     };
 
     let mut next = current + step;
-    while next >= 0 && next < count as i32 {
+    while next >= 0 && next < count {
         if state.enabled_at(next as usize) {
-            state.focused = Some(next as usize);
-            invalidate(window);
-            return;
+            return Some(next as usize);
         }
         next += step;
     }
+    None
 }
 
 /// WM_SETFOCUS ハンドラ。フォーカスが無いときは先頭の有効ボタンから始める。
@@ -251,4 +262,104 @@ pub(crate) unsafe fn handle_kill_focus(state: &mut CommandBarState, window: HWND
     state.focused = None;
     invalidate(window);
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::presentation::components::toolbar::state::{ButtonItem, ButtonLayout};
+    use crate::presentation::theme::CommandBarColors;
+    use windows::Win32::Foundation::RECT;
+
+    /// `enabled` の並びどおりの主ボタン + 常に有効な「…」を持つ状態を組み立てる。
+    /// 配置は 1 個 10px 幅で隙間なく並べる（`next_focus` は矩形を見ないので値は任意）。
+    fn state_with(enabled: &[bool]) -> CommandBarState {
+        let layouts = (0..enabled.len() + 1)
+            .map(|i| {
+                let rect = RECT {
+                    left: i as i32 * 10,
+                    top: 0,
+                    right: i as i32 * 10 + 10,
+                    bottom: 10,
+                };
+                ButtonLayout {
+                    rect,
+                    icon_rect: rect,
+                }
+            })
+            .collect();
+        CommandBarState {
+            buttons: enabled
+                .iter()
+                .map(|&e| ButtonItem {
+                    id: 1,
+                    enabled: e,
+                    icon: None,
+                    icon_disabled: None,
+                })
+                .collect(),
+            overflow: ButtonItem {
+                id: 0,
+                enabled: true,
+                icon: None,
+                icon_disabled: None,
+            },
+            layouts,
+            primary_shown: enabled.len(),
+            separator: None,
+            hovered: None,
+            pressed: None,
+            focused: None,
+            tracking_mouse: false,
+            context: Default::default(),
+            colors: CommandBarColors::default(),
+            dpi: 96,
+        }
+    }
+
+    #[test]
+    fn unfocused_right_starts_at_the_first_enabled_button() {
+        let s = state_with(&[true, true]);
+        assert_eq!(next_focus(&s, 1), Some(0));
+    }
+
+    #[test]
+    fn unfocused_left_starts_at_the_last_slot() {
+        let s = state_with(&[true, true]);
+        // 末尾は常に有効な「…」。
+        assert_eq!(next_focus(&s, -1), Some(2));
+    }
+
+    #[test]
+    fn walk_skips_disabled_buttons() {
+        // 1 と 2 が無効 → 0 から右へ動くと 3（「…」）まで飛ぶ。
+        let mut s = state_with(&[true, false, false]);
+        s.focused = Some(0);
+        assert_eq!(next_focus(&s, 1), Some(3));
+    }
+
+    #[test]
+    fn walk_stops_at_the_ends_without_wrapping() {
+        let mut s = state_with(&[true, true]);
+        s.focused = Some(2); // 「…」= 末尾
+        assert_eq!(next_focus(&s, 1), None, "must not wrap around to the front");
+
+        s.focused = Some(0);
+        assert_eq!(next_focus(&s, -1), None, "must not wrap around to the back");
+    }
+
+    #[test]
+    fn all_primaries_disabled_still_reaches_the_overflow() {
+        // 選択が無い状態（実機で確認した「全部グレー」）でも「…」へは行ける。
+        let s = state_with(&[false, false, false, false]);
+        assert_eq!(next_focus(&s, 1), Some(4));
+    }
+
+    #[test]
+    fn no_layout_means_nowhere_to_go() {
+        let mut s = state_with(&[true]);
+        s.layouts.clear();
+        assert_eq!(next_focus(&s, 1), None);
+        assert_eq!(next_focus(&s, -1), None);
+    }
 }
