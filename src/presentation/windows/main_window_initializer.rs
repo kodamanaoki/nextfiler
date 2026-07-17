@@ -10,10 +10,7 @@ use crate::presentation::components::status_bar::StatusBar;
 use crate::presentation::components::toolbar::Toolbar;
 use crate::presentation::itemviews::item_list_view::ItemListView;
 use crate::presentation::windows::window_state::{WindowState, pane_controller::PaneController};
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
-use windows::Win32::UI::WindowsAndMessaging::{IDC_ARROW, LoadCursorW, RegisterClassW, WNDCLASSW};
-use windows::core::w;
+use windows::Win32::Foundation::HWND;
 
 pub struct MainWindowInitializer;
 
@@ -341,27 +338,6 @@ impl MainWindowInitializer {
             Self::build_tree_roots(state, view.as_ref());
             state.ui.tree_view_state.view = Some(view);
         }
-    }
-
-    /// # Safety
-    ///
-    /// This function is unsafe because it registers a window class with Win32 API and handles raw pointer operations.
-    pub unsafe fn register_window_class(
-        instance: HMODULE,
-        wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-    ) -> Result<(), windows::core::Error> {
-        let class_name = w!("NextFilerWindow");
-        let wc = WNDCLASSW {
-            hCursor: unsafe { LoadCursorW(None, IDC_ARROW)? },
-            hInstance: instance.into(),
-            lpszClassName: class_name,
-            lpfnWndProc: Some(wnd_proc),
-            hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as *mut core::ffi::c_void),
-            ..Default::default()
-        };
-
-        unsafe { RegisterClassW(&wc) };
-        Ok(())
     }
 
     /// # Safety
