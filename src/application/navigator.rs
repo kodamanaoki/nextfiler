@@ -1,3 +1,4 @@
+mod ancestry;
 mod cloud_file_systems;
 mod filesystem_router;
 mod navigation_history;
@@ -6,6 +7,7 @@ mod scheme_provider;
 mod scheme_registry;
 mod sharing_url_resolver;
 
+pub use ancestry::ancestor_chain;
 pub use cloud_file_systems::CloudFileSystems;
 pub use filesystem_router::FileSystemRouter;
 pub use navigation_history::NavigationHistory;
