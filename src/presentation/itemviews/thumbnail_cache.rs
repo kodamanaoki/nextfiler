@@ -144,7 +144,11 @@ mod tests {
         assert_eq!(freed.load(Ordering::SeqCst), 0);
         // 3 件目で最古（source_id=1）が退避され解放される。
         cache.insert(3, mock(103, &freed));
-        assert_eq!(freed.load(Ordering::SeqCst), 1, "one thumbnail must be freed");
+        assert_eq!(
+            freed.load(Ordering::SeqCst),
+            1,
+            "one thumbnail must be freed"
+        );
         assert!(!cache.contains(1), "oldest entry must be evicted");
         assert!(cache.contains(2));
         assert!(cache.contains(3));
@@ -159,12 +163,19 @@ mod tests {
         cache.insert(2, mock(102, &freed));
         // 同一キー 1 を上書き: 旧ハンドルが解放され、1 が最新になる。
         cache.insert(1, mock(111, &freed));
-        assert_eq!(freed.load(Ordering::SeqCst), 1, "previous handle freed on replace");
+        assert_eq!(
+            freed.load(Ordering::SeqCst),
+            1,
+            "previous handle freed on replace"
+        );
         assert_eq!(cache.get_raw(1), Some(111));
         // 3 件目 3 を入れると、最新化された 1 ではなく最古の 2 が退避される。
         cache.insert(3, mock(103, &freed));
         assert!(cache.contains(1));
-        assert!(!cache.contains(2), "2 is now the oldest and must be evicted");
+        assert!(
+            !cache.contains(2),
+            "2 is now the oldest and must be evicted"
+        );
         assert!(cache.contains(3));
     }
 
@@ -176,7 +187,11 @@ mod tests {
         cache.insert(2, mock(102, &freed));
         cache.insert(3, mock(103, &freed));
         cache.clear();
-        assert_eq!(freed.load(Ordering::SeqCst), 3, "clear must free all handles");
+        assert_eq!(
+            freed.load(Ordering::SeqCst),
+            3,
+            "clear must free all handles"
+        );
         assert!(cache.is_empty());
         assert_eq!(cache.get_raw(1), None);
     }

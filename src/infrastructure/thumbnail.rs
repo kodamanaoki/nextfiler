@@ -54,8 +54,8 @@ impl Drop for GdiThumbBitmap {
 }
 
 /// サムネイル解決バックエンド（`IShellItemImageFactory`）。`RoleKind::Thumbnail` の投入時に
-/// `WindowServices::resolver_for` が選択する（#534）。生成に失敗した場合や仮想パス
-/// （クラウド/アーカイブ）の場合はアイコン索引へフォールバックする。
+/// submitter（`PaneController::submit_role_jobs`）が kind で選び分けて使う（#534）。生成に
+/// 失敗した場合や仮想パス（クラウド/アーカイブ）の場合はアイコン索引へフォールバックする。
 pub struct ThumbnailResolver {
     /// 要求サイズ（正方・ピクセル）。
     size: i32,
@@ -78,7 +78,8 @@ impl ThumbnailResolver {
         unsafe {
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path_wide.as_ptr()), None)
                 .map_err(|e| AppError::Io(e.into()))?;
-            let factory: IShellItemImageFactory = item.cast().map_err(|e| AppError::Io(e.into()))?;
+            let factory: IShellItemImageFactory =
+                item.cast().map_err(|e| AppError::Io(e.into()))?;
             let size = SIZE {
                 cx: self.size,
                 cy: self.size,
@@ -204,7 +205,11 @@ mod tests {
             .expect("resolve should succeed");
         match value {
             RoleValue::Thumbnail(thumb) => {
-                assert_ne!(thumb.hbitmap(), 0, "generated HBITMAP handle must be non-null");
+                assert_ne!(
+                    thumb.hbitmap(),
+                    0,
+                    "generated HBITMAP handle must be non-null"
+                );
                 // Drop で DeleteObject が呼ばれる（リーク検証は Phase 3 のキャッシュ側で行う）。
             }
             RoleValue::Icon(_) => {
